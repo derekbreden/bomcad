@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
+use bomcad_cad_bridge::service::CadHostRoots;
 use bomcad_erp_core::{CompanyCode, Currency, ErpError, ErpResult, FxTable, PlantId, Role};
 use bomcad_integrations::service::{IntegrationError, IntegrationResult, WebhookTenantLookup};
 use bomcad_integrations::vault::{MasterKey, TenantCredentialVault, VaultError};
@@ -156,6 +157,19 @@ impl App {
         principal: &AuthenticatedPrincipal,
     ) -> ErpResult<HanaHostRoots> {
         Ok(HanaHostRoots {
+            tenant_dir: self.inner.tenants.tenant_dir(&principal.tenant_slug)?,
+            tenants_dir: self.inner.tenants.tenants_dir().to_path_buf(),
+            workspace_root: self.inner.workspace_root.clone(),
+        })
+    }
+
+    /// Returns the confined filesystem roots for CAD vault, sync, and analysis access on a
+    /// verified caller principal's tenant.
+    pub(crate) fn verified_cad_host_roots(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> ErpResult<CadHostRoots> {
+        Ok(CadHostRoots {
             tenant_dir: self.inner.tenants.tenant_dir(&principal.tenant_slug)?,
             tenants_dir: self.inner.tenants.tenants_dir().to_path_buf(),
             workspace_root: self.inner.workspace_root.clone(),

@@ -2,9 +2,10 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, configurator, crm, docs, escalations, finance, hana, integrations, issues,
-    ledger, maintenance, master, mes, migrations, mrp, odata, ops, ops_work_orders, procure,
-    proposals, quality, sales_orders, sales_workbench, system, tenants, wms,
+    analyzers, auth, cad_geometry, cad_pdm, configurator, crm, docs, escalations, eto, finance,
+    hana, integrations, issues, ledger, maintenance, master, mes, migrations, mrp, odata, ops,
+    ops_work_orders, procure, proposals, quality, sales_orders, sales_workbench, system, tenants,
+    wms,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -344,6 +345,47 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/sales/quotes/{id}/award", post(sales_orders::post_award_sales_quote), Gate::tenant_human_any(bomcad_sales::orders_service::PERMS_WRITE_OR_CANCEL_SALES), doc("sales", "award_sales_quote", "Award a sales quote into a sales order with optional work order and customer deposit"))
         .route("/api/tenants/{tenant}/sales/quotes/{id}/pdf", get(sales_orders::get_sales_quote_pdf), Gate::tenant_read(), doc("sales", "get_sales_quote_pdf", "Render a persisted sales quote as a white-label PDF document"))
         .route("/api/tenants/{tenant}/ops/estimates/{estimate_id}/convert-to-sales-order", post(sales_orders::post_convert_estimate_to_sales_order), Gate::tenant_human_any(bomcad_sales::orders_service::PERMS_WRITE_OR_CANCEL_SALES), doc("sales", "convert_estimate_to_sales_order", "Convert a Books estimate into a catalog-backed sales order"))
+        // PDM File Vault, 2D Drawing Balloons, Redlines & Revision Comparison
+        .route("/api/tenants/{tenant}/files", get(cad_pdm::get_list_files), Gate::tenant_read(), doc("pdm", "list_tenant_files", "List files in the content-addressed tenant PDM vault"))
+        .route("/api/tenants/{tenant}/files", post(cad_pdm::post_upload_file), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "upload_tenant_file", "Upload a base64-encoded file into the SHA-256 tenant PDM vault"))
+        .route("/api/tenants/{tenant}/files/{file_id}", get(cad_pdm::get_download_file), Gate::tenant_read(), doc("pdm", "download_tenant_file", "Download raw bytes of a tenant PDM vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/checkout", post(cad_pdm::post_checkout_file), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "checkout_tenant_file", "Acquire an exclusive PDM checkout lock on a vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/checkin", post(cad_pdm::post_checkin_file), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "checkin_tenant_file", "Check in a checked-out file with optional updated bytes and revision bump"))
+        .route("/api/tenants/{tenant}/files/{file_id}/undo-checkout", post(cad_pdm::post_undo_checkout), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "undo_checkout_tenant_file", "Release a PDM checkout lock held by the caller without creating a revision"))
+        .route("/api/tenants/{tenant}/cad/files/{file_id}/undo-checkout", post(cad_pdm::post_undo_checkout), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "undo_checkout_cad_file", "Release a PDM checkout lock held by the caller via the CAD alias"))
+        .route("/api/tenants/{tenant}/files/{file_id}/force-unlock", post(cad_pdm::post_force_unlock), Gate::tenant_admin(), doc("pdm", "force_unlock_tenant_file", "Administrator override to forcibly break an active PDM checkout lock"))
+        .route("/api/tenants/{tenant}/cad/files/{file_id}/force-unlock", post(cad_pdm::post_force_unlock), Gate::tenant_admin(), doc("pdm", "force_unlock_cad_file", "Administrator override to forcibly break a PDM checkout lock via the CAD alias"))
+        .route("/api/tenants/{tenant}/files/{file_id}/revise", post(cad_pdm::post_revise_file), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "revise_tenant_file", "Create a new In-Work PDM revision derived from an existing vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/transition", post(cad_pdm::post_transition_file), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "transition_tenant_file", "Transition a vault file across In-Work, Pending Approval, Released, and Obsolete states"))
+        .route("/api/tenants/{tenant}/files/{file_id}/history", get(cad_pdm::get_file_history_view), Gate::tenant_read(), doc("pdm", "get_tenant_file_history", "Get PDM revision chain and lifecycle audit events for a vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/references", get(cad_pdm::get_file_references_view), Gate::tenant_read(), doc("pdm", "get_tenant_file_references", "List PDM contains and where-used references derived from vault links and BOMs"))
+        .route("/api/tenants/{tenant}/cad/files/{file_id}/references", get(cad_pdm::get_file_references_view), Gate::tenant_read(), doc("pdm", "get_cad_file_references", "List PDM contains and where-used references via the CAD alias"))
+        .route("/api/tenants/{tenant}/files/{file_id}/balloons", get(cad_pdm::get_file_balloons), Gate::tenant_read(), doc("pdm", "list_drawing_balloons", "List 2D drawing inspection balloons placed on a vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/balloons", post(cad_pdm::post_file_balloon), Gate::tenant_human_write(), doc("pdm", "upsert_drawing_balloon", "Create or update a 2D drawing inspection balloon pin"))
+        .route("/api/tenants/{tenant}/files/{file_id}/balloons/{balloon_id}", delete(cad_pdm::delete_file_balloon), Gate::tenant_human_write(), doc("pdm", "delete_drawing_balloon", "Delete a 2D drawing inspection balloon pin"))
+        .route("/api/tenants/{tenant}/files/{file_id}/redlines", get(cad_pdm::get_file_redlines), Gate::tenant_read(), doc("pdm", "list_drawing_redlines", "List persisted 2D drawing redline annotations for a vault file"))
+        .route("/api/tenants/{tenant}/files/{file_id}/redlines", post(cad_pdm::post_file_redline), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "create_drawing_redline", "Create a 2D drawing redline callout, revision cloud, note, or dimension mark"))
+        .route("/api/tenants/{tenant}/files/{file_id}/redlines/{redline_id}", patch(cad_pdm::patch_file_redline), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "update_drawing_redline", "Update geometry, text, or resolution state on a 2D drawing redline"))
+        .route("/api/tenants/{tenant}/files/{file_id}/redlines/{redline_id}", delete(cad_pdm::delete_file_redline), Gate::tenant_human_any(bomcad_cad_bridge::service::PERMS_PDM_WRITE), doc("pdm", "delete_drawing_redline", "Delete a 2D drawing redline annotation"))
+        .route("/api/tenants/{tenant}/cad/drawings/compare", get(cad_pdm::get_compare_drawings), Gate::tenant_read(), doc("cad", "compare_drawings", "Compare two engineering drawing revisions, redlines, and linked ECO changes"))
+        // CAD Project Sync, CNC/NC Analysis, 3D Models, Fit/Clash Checks, Print & Stock Overlay
+        .route("/api/tenants/{tenant}/cad/sync", post(cad_geometry::post_cad_sync), Gate::tenant_human_write(), doc("cad", "sync_cad_project", "Synchronize a CAD project directory into tenant items and BOMs"))
+        .route("/api/tenants/{tenant}/cad/cnc-analyze", post(cad_geometry::post_cnc_analyze), Gate::tenant_read(), doc("cad", "analyze_cnc_geometry", "Analyze a 3D CAD model for CNC billet sizing, holes, pockets, and mass"))
+        .route("/api/tenants/{tenant}/cad/nc-analyze", post(cad_geometry::post_nc_analyze), Gate::tenant_read(), doc("cad", "analyze_nc_program", "Parse a CNC G-code program for cycle time, tools, and CAD staleness"))
+        .route("/api/tenants/{tenant}/cad/models/{file_id}", get(cad_geometry::get_cad_model_mesh), Gate::tenant_read(), doc("cad", "get_cad_model_mesh", "Serve a cached binary 3D .mesh payload for a vaulted STEP, STL, 3MF, or GLB model"))
+        .route("/api/tenants/{tenant}/cad/fit", post(cad_geometry::post_cad_fit), Gate::tenant_read(), doc("cad", "check_cad_fit", "Evaluate pairwise 3D clearance, interference, or withdrawal path fit"))
+        .route("/api/tenants/{tenant}/cad/clash-scan", post(cad_geometry::post_cad_clash_scan), Gate::tenant_human_write(), doc("cad", "run_cad_clash_scan", "Run an all-pairs 3D clash and minimum-clearance scan and record a fit run"))
+        .route("/api/tenants/{tenant}/cad/fit-rules", get(cad_geometry::get_cad_fit_rules), Gate::tenant_read(), doc("cad", "list_cad_fit_rules", "List persisted 3D clearance fit rules for a company or part"))
+        .route("/api/tenants/{tenant}/cad/fit-rules", post(cad_geometry::post_cad_fit_rule), Gate::tenant_human_write(), doc("cad", "upsert_cad_fit_rule", "Create or update a persisted 3D clearance fit rule"))
+        .route("/api/tenants/{tenant}/cad/fit-rules/{rule_id}", delete(cad_geometry::delete_cad_fit_rule), Gate::tenant_human_write(), doc("cad", "delete_cad_fit_rule", "Delete a persisted 3D clearance fit rule"))
+        .route("/api/tenants/{tenant}/cad/fit-rules/run", post(cad_geometry::post_cad_fit_rules_run), Gate::tenant_human_write(), doc("cad", "run_cad_fit_rules", "Execute persisted 3D fit rules against a CAD assembly and log a fit run"))
+        .route("/api/tenants/{tenant}/cad/fit-runs", get(cad_geometry::get_cad_fit_runs), Gate::tenant_read(), doc("cad", "list_cad_fit_runs", "List persisted 3D clash scan and fit-rule execution runs"))
+        .route("/api/tenants/{tenant}/cad/print", post(cad_geometry::post_cad_print), Gate::tenant_read(), doc("cad", "estimate_cad_print", "Estimate FFF 3D-print filament mass, print duration, and unit cost"))
+        .route("/api/tenants/{tenant}/cad/materials-stock-overlay", get(cad_geometry::get_cad_materials_stock_overlay), Gate::tenant_read(), doc("cad", "get_cad_materials_stock_overlay", "Overlay live BOM stock, remnant bar lengths, and shortage badges onto 3D solids"))
+        // Engineer-to-Order (ETO) Projects & Progressive BOMs
+        .route("/api/tenants/{tenant}/eto/projects", get(eto::get_eto_projects), Gate::tenant_read(), doc("eto", "list_eto_projects", "List Engineer-to-Order WBS projects with progressive BOM maturity and earned value"))
+        .route("/api/tenants/{tenant}/eto/projects", post(eto::post_eto_project), Gate::tenant_human_write(), doc("eto", "create_eto_project", "Create an Engineer-to-Order WBS project with optional progressive BOM lines"))
+        .route("/api/tenants/{tenant}/eto/projects/{id}/phase", post(eto::post_eto_project_phase), Gate::tenant_human_write(), doc("eto", "update_eto_project_phase", "Update WBS phase progress or freeze progressive BOM lines on an ETO project"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

@@ -1,9 +1,12 @@
 pub mod analyzers;
 pub mod auth;
+pub mod cad_geometry;
+pub mod cad_pdm;
 pub mod configurator;
 pub mod crm;
 pub mod docs;
 pub mod escalations;
+pub mod eto;
 pub mod finance;
 pub mod hana;
 pub mod integrations;

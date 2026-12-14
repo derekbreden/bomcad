@@ -15,6 +15,8 @@
 //!   (strictly excluding [`StockBucket::ProjectQStock`], `Quarantine`, `Blocked`, and `InTransit`),
 //!   so receiving stock in Books/Operations immediately clears Engineering's BOM shortages.
 
+pub mod service;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;

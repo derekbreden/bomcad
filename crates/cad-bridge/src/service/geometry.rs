@@ -1,0 +1,978 @@
+//! 3D model `.mesh` payload serving, CAD project sync, CNC/NC analysis,
+//! fit/clearance verification, all-pairs clash scans, and persisted fit rules/runs.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use bomcad_erp_core::Permission;
+use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, State as FitState};
+use bomcad_ledger::inventory_service::{enforce_read, enforce_write, resolve_company_code};
+use bomcad_platform_db::{CadFitRuleRow, CadFitRunRow, TenantDb};
+use bomcad_print::{NcAnalysisOptions, parse_nc_str};
+use bomcad_query::{
+    DisplayUnits, Prepared, StockAllowances, analyze_scene, geometry as cad_geometry,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::sync_cad_project_to_tenant_db;
+
+use super::{
+    CadBinaryReply, CadCaller, CadOutcome, CadServiceError, CadServiceResult, CompanyOnlyQuery,
+    InlineSceneInput, SceneOrPath, confine_host_path, load_scene_from_bytes, load_tenant_file_row,
+    read_tenant_file_bytes, resolve_default_plant, resolve_scene_with_file_id,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct CadSyncRequest {
+    pub project_root: String,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub plant: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CncAnalyzeRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub scene: Option<InlineSceneInput>,
+    #[serde(default, alias = "path")]
+    pub cad_path: Option<String>,
+    #[serde(default)]
+    pub display_units: Option<String>,
+    #[serde(default)]
+    pub allowances: Option<StockAllowances>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NcAnalyzeRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default, alias = "gcode")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub nc_path: Option<String>,
+    #[serde(default)]
+    pub options: Option<NcAnalysisOptions>,
+    #[serde(default)]
+    pub expected_cad_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CadFitRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub scene: Option<SceneOrPath>,
+    #[serde(default, alias = "path")]
+    pub cad_path: Option<String>,
+    pub part_a: String,
+    pub part_b: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub min_clearance_mm: Option<f64>,
+    #[serde(default)]
+    pub max_clearance_mm: Option<f64>,
+    #[serde(default)]
+    pub pull: Option<[f64; 3]>,
+    #[serde(default)]
+    pub travel_mm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CadClashScanRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub scene: Option<SceneOrPath>,
+    #[serde(default, alias = "path")]
+    pub cad_path: Option<String>,
+    #[serde(default)]
+    pub clearance_threshold_mm: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListFitRulesQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertFitRuleRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    pub part_id: String,
+    pub name: String,
+    pub solid_a: String,
+    pub solid_b: String,
+    pub min_clearance_mm: f64,
+    #[serde(default)]
+    pub max_clearance_mm: Option<f64>,
+    #[serde(default)]
+    pub gate_eco: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunFitRulesRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+    #[serde(default)]
+    pub scene: Option<SceneOrPath>,
+    #[serde(default, alias = "path")]
+    pub cad_path: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListFitRunsQuery {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+}
+
+fn match_solids_flex(prepared: &Prepared, selector: &str) -> Vec<usize> {
+    let direct = prepared.matches(selector);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let needle = selector.trim().to_ascii_lowercase();
+    prepared
+        .names()
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| name.to_ascii_lowercase().contains(&needle))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn aabb_distance_mm(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    (0..3)
+        .map(|k| (b[0][k] - a[1][k]).max(a[0][k] - b[1][k]).max(0.0).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Synchronizes a CAD project directory read-only into `MasterStore` (`ItemRecord` + `BomRecord`).
+pub fn sync_project(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: CadSyncRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    let plant = resolve_default_plant(db, &company, req.plant.as_deref())?;
+    enforce_write(lc, &company, Some(&plant), Permission::WriteDraft)?;
+
+    let root = confine_host_path(caller.host_roots, &req.project_root)?;
+    if !root.is_dir() {
+        return Err(CadServiceError::Validation(
+            "project_root must point to an existing CAD project directory".into(),
+        ));
+    }
+
+    let report = sync_cad_project_to_tenant_db(&root, company.as_str(), plant.as_str(), db)?;
+    let data = serde_json::to_value(&report)
+        .map_err(|e| CadServiceError::Internal(format!("serializing CAD sync report: {e}")))?;
+
+    let event = json!({
+        "kind": "cad.project_synced",
+        "company": company.as_str(),
+        "plant": plant.as_str(),
+        "project_id": report.project_id,
+        "items_created": report.items_created,
+        "items_updated": report.items_updated,
+        "boms_created": report.boms_created,
+        "boms_updated": report.boms_updated,
+        "actor": caller.actor.id,
+    });
+    Ok(CadOutcome::with_event(data, event))
+}
+
+/// Analyzes a 3D scene for CNC machining properties (OBB, MRR, billet sizing, holes/pockets, mass).
+pub fn cnc_analyze(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: CncAnalyzeRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let units = match req.display_units.as_deref() {
+        None => DisplayUnits::Dual,
+        Some(raw) => DisplayUnits::parse(raw).ok_or_else(|| {
+            CadServiceError::Validation(format!(
+                "invalid display_units '{raw}'; expected 'mm', 'in', or 'dual'"
+            ))
+        })?,
+    };
+    let allowances = req.allowances.unwrap_or_default();
+    let scene = resolve_scene_with_file_id(
+        caller.host_roots,
+        db,
+        &company,
+        req.file_id.as_deref(),
+        req.scene,
+        req.cad_path.as_deref(),
+        "scene",
+    )?;
+    let analysis = analyze_scene(&scene, units, &allowances);
+    let data = serde_json::to_value(&analysis)
+        .map_err(|e| CadServiceError::Internal(format!("serializing CNC analysis: {e}")))?;
+    Ok(CadOutcome::ok(data))
+}
+
+/// Parses NC/G-code source text or stored file for tool tables, RPMs, feeds, work offsets, and staleness.
+pub fn nc_analyze(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: NcAnalyzeRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let source = if let Some(s) = req.source.filter(|s| !s.trim().is_empty()) {
+        s
+    } else if let Some(fid) = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_meta, bytes) = read_tenant_file_bytes(caller.host_roots, db, &company, fid)?;
+        String::from_utf8(bytes)
+            .map_err(|_| CadServiceError::Validation("stored NC file is not valid UTF-8 text".into()))?
+    } else if let Some(path_str) = req
+        .nc_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = confine_host_path(caller.host_roots, path_str)?;
+        if !p.is_file() {
+            return Err(CadServiceError::NotFound("NC program file not found".into()));
+        }
+        std::fs::read_to_string(&p)
+            .map_err(|e| CadServiceError::Validation(format!("cannot read NC file: {e}")))?
+    } else {
+        return Err(CadServiceError::Validation(
+            "nc-analyze requires non-empty 'source' text, 'file_id', or 'nc_path'".into(),
+        ));
+    };
+
+    let options = req.options.unwrap_or_default();
+    let analysis = parse_nc_str(&source, &options)
+        .map_err(|e| CadServiceError::Validation(format!("NC G-code analysis failed: {e}")))?;
+    let staleness = req
+        .expected_cad_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|expected| analysis.check_cad_staleness(expected));
+
+    Ok(CadOutcome::ok(json!({
+        "analysis": analysis,
+        "staleness": staleness,
+    })))
+}
+
+/// Returns a binary `.mesh` payload for `<bomcad-viewer>`, converting non-`.mesh` CAD formats on the fly.
+pub fn get_model_mesh(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    file_id: &str,
+    query: &CompanyOnlyQuery,
+) -> CadServiceResult<CadBinaryReply> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let (meta, raw_bytes) = read_tenant_file_bytes(caller.host_roots, db, &company, file_id)?;
+    let mesh_bytes = if meta.filename.to_ascii_lowercase().ends_with(".mesh") {
+        raw_bytes
+    } else {
+        let scene = load_scene_from_bytes(&raw_bytes, &meta.filename)?;
+        bomcad_io::write_payload(&scene).map_err(|e| {
+            CadServiceError::Internal(format!("serializing .mesh payload failed: {e}"))
+        })?
+    };
+
+    let sha256 = format!("{:x}", Sha256::digest(&mesh_bytes));
+    Ok(CadBinaryReply {
+        content_type: "application/octet-stream".to_string(),
+        filename: None,
+        sha256,
+        cache_control: Some("private, max-age=300".to_string()),
+        bytes: mesh_bytes,
+    })
+}
+
+/// Evaluates pairwise 3D clearance and interference between `part_a` and `part_b`.
+pub fn check_fit(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: CadFitRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let (inline_scene, scene_path) = match req.scene {
+        Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
+        Some(SceneOrPath::Path(p)) => (None, Some(p)),
+        None => (None, req.cad_path),
+    };
+    let scene = resolve_scene_with_file_id(
+        caller.host_roots,
+        db,
+        &company,
+        req.file_id.as_deref(),
+        inline_scene,
+        scene_path.as_deref(),
+        "scene",
+    )?;
+
+    let prepared = Prepared::new(Arc::new(scene));
+    let a_ids = match_solids_flex(&prepared, &req.part_a);
+    let b_ids = match_solids_flex(&prepared, &req.part_b);
+    if a_ids.is_empty() {
+        return Err(CadServiceError::Validation(format!(
+            "part_a '{}' matched zero solids in scene (available: {:?})",
+            req.part_a,
+            prepared.names()
+        )));
+    }
+    if b_ids.is_empty() {
+        return Err(CadServiceError::Validation(format!(
+            "part_b '{}' matched zero solids in scene (available: {:?})",
+            req.part_b,
+            prepared.names()
+        )));
+    }
+
+    let kind = match req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => FitKind::parse(k).ok_or_else(|| {
+            CadServiceError::Validation(format!(
+                "invalid fit kind '{k}'; expected fixed, sliding, press, or clear"
+            ))
+        })?,
+        None => FitKind::Clear,
+    };
+    let gap = match (req.min_clearance_mm, req.max_clearance_mm) {
+        (Some(lo), Some(hi)) => Some([lo, hi]),
+        (Some(lo), None) => Some([lo, f64::INFINITY]),
+        (None, Some(hi)) => Some([kind.gap()[0], hi]),
+        (None, None) => None,
+    };
+    let meant = FitMeant {
+        kind,
+        gap,
+        pull: req.pull,
+        travel: req.travel_mm,
+    };
+
+    let around: Vec<usize> = (0..prepared.names().len())
+        .filter(|i| !a_ids.contains(i) && !b_ids.contains(i))
+        .collect();
+    let report = bomcad_fit::measure(
+        &prepared,
+        &a_ids,
+        &b_ids,
+        &around,
+        &meant,
+        &FitOptions::default(),
+    )
+    .map_err(|e| CadServiceError::Validation(format!("fit clearance check failed: {e}")))?;
+
+    let least_clearance_mm = report.least.as_ref().map(|l| l.mm);
+    let passed = report.state == FitState::Fits;
+    let summary = report.summary_of(&req.part_a, &req.part_b);
+    let reasons = report.reasons_of(&req.part_a, &req.part_b);
+
+    Ok(CadOutcome::ok(json!({
+        "company": company.as_str(),
+        "part_a": req.part_a,
+        "part_b": req.part_b,
+        "state": report.state,
+        "passed": passed,
+        "least_clearance_mm": least_clearance_mm,
+        "interference_mm3": report.interference_mm3,
+        "summary": summary,
+        "reasons": reasons,
+        "report": report,
+    })))
+}
+
+/// Runs an all-pairs interference and clearance scan across solids in a 3D scene and
+/// persists the run in `cad_fit_runs`.
+pub fn clash_scan(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: CadClashScanRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let file_id_str = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let file_linked_part = file_id_str
+        .as_deref()
+        .and_then(|fid| load_tenant_file_row(db, &company, fid).ok())
+        .and_then(|f| f.linked_entity_id);
+
+    let (inline_scene, scene_path) = match req.scene {
+        Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
+        Some(SceneOrPath::Path(p)) => (None, Some(p)),
+        None => (None, req.cad_path),
+    };
+    let scene = resolve_scene_with_file_id(
+        caller.host_roots,
+        db,
+        &company,
+        file_id_str.as_deref(),
+        inline_scene,
+        scene_path.as_deref(),
+        "scene",
+    )?;
+
+    let prepared = Prepared::new(Arc::new(scene));
+    let names = prepared.names();
+    let solid_count = names.len();
+    let threshold_mm = req
+        .clearance_threshold_mm
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    let mut pairs_checked: usize = 0;
+    let mut clash_count: usize = 0;
+    let mut tight_count: usize = 0;
+    let mut min_clearance_mm: Option<f64> = None;
+    let mut pairs_out: Vec<Value> = Vec::new();
+
+    for i in 0..solid_count {
+        for j in (i + 1)..solid_count {
+            pairs_checked += 1;
+            let box_dist = match (prepared.bounds(i), prepared.bounds(j)) {
+                (Some(ba), Some(bb)) => aabb_distance_mm(ba, bb),
+                _ => 0.0,
+            };
+
+            let measure_exact = box_dist <= threshold_mm.max(0.001) || solid_count <= 25;
+            if !measure_exact {
+                min_clearance_mm = Some(match min_clearance_mm {
+                    Some(cur) => cur.min(box_dist),
+                    None => box_dist,
+                });
+                continue;
+            }
+
+            let (mesh_a, mesh_b) = match (prepared.mesh(i), prepared.mesh(j)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": "unknown",
+                        "clash": false,
+                        "clearance_mm": null,
+                        "intersection_volume_mm3": null,
+                        "error": format!("{e:#}"),
+                    }));
+                    continue;
+                }
+            };
+
+            match cad_geometry::gap(&mesh_a, &mesh_b, [0.0; 3]) {
+                Ok(gap) => {
+                    let overlap_vol = gap.intersection_volume_mm3.unwrap_or(0.0);
+                    let is_clash = overlap_vol > cad_geometry::CONTACT_RESIDUE_MM3;
+                    let clearance = gap.clearance_mm.unwrap_or(gap.surface_distance_mm);
+                    let is_tight = !is_clash && threshold_mm > 0.0 && clearance < threshold_mm;
+
+                    if is_clash {
+                        clash_count += 1;
+                    } else if is_tight {
+                        tight_count += 1;
+                    }
+                    min_clearance_mm = Some(match min_clearance_mm {
+                        Some(cur) => cur.min(clearance),
+                        None => clearance,
+                    });
+
+                    let status = if is_clash {
+                        "clash"
+                    } else if is_tight {
+                        "tight"
+                    } else {
+                        "clear"
+                    };
+
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": status,
+                        "clash": is_clash,
+                        "clearance_mm": (clearance * 10000.0).round() / 10000.0,
+                        "surface_distance_mm": (gap.surface_distance_mm * 10000.0).round() / 10000.0,
+                        "intersection_volume_mm3": (overlap_vol * 10000.0).round() / 10000.0,
+                        "point_a": gap.point_a,
+                        "point_b": gap.point_b,
+                        "volume_error": gap.volume_error,
+                    }));
+                }
+                Err(e) => {
+                    pairs_out.push(json!({
+                        "solid_a": names[i],
+                        "solid_b": names[j],
+                        "status": "unknown",
+                        "clash": false,
+                        "clearance_mm": null,
+                        "intersection_volume_mm3": null,
+                        "error": format!("{e:#}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    pairs_out.sort_by(|a, b| {
+        let a_clash = a["clash"].as_bool().unwrap_or(false);
+        let b_clash = b["clash"].as_bool().unwrap_or(false);
+        b_clash
+            .cmp(&a_clash)
+            .then_with(|| {
+                let av = a["intersection_volume_mm3"].as_f64().unwrap_or(0.0);
+                let bv = b["intersection_volume_mm3"].as_f64().unwrap_or(0.0);
+                bv.total_cmp(&av)
+            })
+            .then_with(|| {
+                let ac = a["clearance_mm"].as_f64().unwrap_or(f64::INFINITY);
+                let bc = b["clearance_mm"].as_f64().unwrap_or(f64::INFINITY);
+                ac.total_cmp(&bc)
+            })
+    });
+
+    let verdict = if clash_count > 0 {
+        "fail"
+    } else if tight_count > 0 {
+        "warn"
+    } else {
+        "pass"
+    };
+    let passed = clash_count == 0 && tight_count == 0;
+    let rounded_min = min_clearance_mm.map(|v| (v * 10000.0).round() / 10000.0);
+
+    let part_id = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(file_linked_part)
+        .or_else(|| names.first().cloned())
+        .unwrap_or_else(|| "ASSEMBLY".to_string());
+
+    let seq = db.next_sequence(&format!("FITRUN-{}", company.as_str()))?;
+    let run_id = format!("FITRUN-{seq:06}");
+    let results_payload = json!({
+        "kind": "clash_scan",
+        "solid_count": solid_count,
+        "pairs_checked": pairs_checked,
+        "clash_count": clash_count,
+        "tight_count": tight_count,
+        "clearance_threshold_mm": threshold_mm,
+        "min_clearance_mm": rounded_min,
+        "pairs": pairs_out,
+    });
+    let run_row = CadFitRunRow {
+        run_id: run_id.clone(),
+        company: company.clone(),
+        file_id: file_id_str.clone().unwrap_or_else(|| "inline".to_string()),
+        part_id: part_id.clone(),
+        verdict: verdict.to_string(),
+        results_json: serde_json::to_string(&results_payload)
+            .map_err(|e| CadServiceError::Internal(format!("serializing clash scan run: {e}")))?,
+        created_at: Utc::now().to_rfc3339(),
+        actor_id: caller.user_id.to_string(),
+    };
+    db.insert_cad_fit_run(&run_row)?;
+
+    let event = json!({
+        "kind": "cad.clash_scan_completed",
+        "company": company.as_str(),
+        "run_id": run_id,
+        "file_id": run_row.file_id,
+        "part_id": part_id,
+        "clash_count": clash_count,
+        "verdict": verdict,
+        "actor": caller.user_id,
+    });
+    Ok(CadOutcome::with_event(
+        json!({
+            "run_id": run_id,
+            "company": company.as_str(),
+            "file_id": run_row.file_id,
+            "part_id": part_id,
+            "solid_count": solid_count,
+            "pairs_checked": pairs_checked,
+            "clash_count": clash_count,
+            "tight_count": tight_count,
+            "clearance_threshold_mm": threshold_mm,
+            "min_clearance_mm": rounded_min,
+            "verdict": verdict,
+            "passed": passed,
+            "pairs": pairs_out,
+        }),
+        event,
+    ))
+}
+
+pub fn list_fit_rules(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    query: &ListFitRulesQuery,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let rules = db.list_cad_fit_rules(&company, query.part_id.as_deref())?;
+    Ok(CadOutcome::ok(json!({
+        "company": company.as_str(),
+        "rules": rules,
+    })))
+}
+
+pub fn upsert_fit_rule(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: UpsertFitRuleRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let part_id = req.part_id.trim();
+    let name = req.name.trim();
+    let solid_a = req.solid_a.trim();
+    let solid_b = req.solid_b.trim();
+    if part_id.is_empty() || name.is_empty() || solid_a.is_empty() || solid_b.is_empty() {
+        return Err(CadServiceError::Validation(
+            "part_id, name, solid_a, and solid_b must not be empty".into(),
+        ));
+    }
+    if !req.min_clearance_mm.is_finite() {
+        return Err(CadServiceError::Validation(
+            "min_clearance_mm must be finite".into(),
+        ));
+    }
+    if let Some(max_c) = req.max_clearance_mm
+        && (!max_c.is_finite() || max_c < req.min_clearance_mm)
+    {
+        return Err(CadServiceError::Validation(
+            "max_clearance_mm must be finite and >= min_clearance_mm".into(),
+        ));
+    }
+
+    let rule_id = match req
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => {
+            let seq = db.next_sequence(&format!("FITRULE-{}", company.as_str()))?;
+            format!("FITRULE-{seq:05}")
+        }
+    };
+
+    let row = CadFitRuleRow {
+        rule_id,
+        company: company.clone(),
+        part_id: part_id.to_string(),
+        name: name.to_string(),
+        solid_a: solid_a.to_string(),
+        solid_b: solid_b.to_string(),
+        min_clearance_mm: req.min_clearance_mm,
+        max_clearance_mm: req.max_clearance_mm,
+        gate_eco: req.gate_eco,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_cad_fit_rule(&row)?;
+
+    Ok(CadOutcome::ok(json!({ "rule": row })))
+}
+
+pub fn delete_fit_rule(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    rule_id: &str,
+    query: &CompanyOnlyQuery,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let rules = db.list_cad_fit_rules(&company, None)?;
+    if !rules.iter().any(|r| r.rule_id == rule_id) {
+        return Err(CadServiceError::NotFound(format!(
+            "CAD fit rule '{rule_id}' not found"
+        )));
+    }
+    let deleted = db.delete_cad_fit_rule(rule_id)?;
+    Ok(CadOutcome::ok(json!({
+        "deleted": deleted,
+        "rule_id": rule_id,
+    })))
+}
+
+pub fn run_fit_rules(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    req: RunFitRulesRequest,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write(lc, &company, None, Permission::WriteDraft)?;
+
+    let file_id_str = req
+        .file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let part_filter = req
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut rules = db.list_cad_fit_rules(&company, part_filter)?;
+    if !req.rule_ids.is_empty() {
+        let wanted: BTreeSet<&str> = req.rule_ids.iter().map(String::as_str).collect();
+        rules.retain(|r| wanted.contains(r.rule_id.as_str()));
+    }
+    if rules.is_empty() {
+        return Err(CadServiceError::Validation(
+            "no CAD fit rules found matching the requested part_id / rule_ids".into(),
+        ));
+    }
+
+    let (inline_scene, scene_path) = match req.scene {
+        Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
+        Some(SceneOrPath::Path(p)) => (None, Some(p)),
+        None => (None, req.cad_path),
+    };
+    let scene = resolve_scene_with_file_id(
+        caller.host_roots,
+        db,
+        &company,
+        file_id_str.as_deref(),
+        inline_scene,
+        scene_path.as_deref(),
+        "scene",
+    )?;
+    let prepared = Prepared::new(Arc::new(scene));
+
+    let mut results = Vec::with_capacity(rules.len());
+    let mut passed_count: usize = 0;
+    let mut failed_count: usize = 0;
+
+    for rule in &rules {
+        let a_ids = match_solids_flex(&prepared, &rule.solid_a);
+        let b_ids = match_solids_flex(&prepared, &rule.solid_b);
+        if a_ids.is_empty() || b_ids.is_empty() {
+            failed_count += 1;
+            results.push(json!({
+                "rule_id": rule.rule_id,
+                "name": rule.name,
+                "solid_a": rule.solid_a,
+                "solid_b": rule.solid_b,
+                "min_clearance_mm": rule.min_clearance_mm,
+                "max_clearance_mm": rule.max_clearance_mm,
+                "gate_eco": rule.gate_eco,
+                "state": "unmeasured",
+                "passed": false,
+                "least_clearance_mm": null,
+                "interference_mm3": null,
+                "error": format!(
+                    "solid selector matched {} solids for '{}' and {} solids for '{}'",
+                    a_ids.len(), rule.solid_a, b_ids.len(), rule.solid_b
+                ),
+            }));
+            continue;
+        }
+
+        let hi = rule.max_clearance_mm.unwrap_or(f64::INFINITY);
+        let meant = FitMeant {
+            kind: FitKind::Clear,
+            gap: Some([rule.min_clearance_mm, hi]),
+            pull: None,
+            travel: None,
+        };
+        let around: Vec<usize> = (0..prepared.names().len())
+            .filter(|i| !a_ids.contains(i) && !b_ids.contains(i))
+            .collect();
+
+        match bomcad_fit::measure(
+            &prepared,
+            &a_ids,
+            &b_ids,
+            &around,
+            &meant,
+            &FitOptions::default(),
+        ) {
+            Ok(report) => {
+                let passed = report.state == FitState::Fits;
+                if passed {
+                    passed_count += 1;
+                } else {
+                    failed_count += 1;
+                }
+                results.push(json!({
+                    "rule_id": rule.rule_id,
+                    "name": rule.name,
+                    "solid_a": rule.solid_a,
+                    "solid_b": rule.solid_b,
+                    "min_clearance_mm": rule.min_clearance_mm,
+                    "max_clearance_mm": rule.max_clearance_mm,
+                    "gate_eco": rule.gate_eco,
+                    "state": report.state,
+                    "passed": passed,
+                    "least_clearance_mm": report.least.as_ref().map(|l| l.mm),
+                    "interference_mm3": report.interference_mm3,
+                    "summary": report.summary_of(&rule.solid_a, &rule.solid_b),
+                    "reasons": report.reasons_of(&rule.solid_a, &rule.solid_b),
+                }));
+            }
+            Err(e) => {
+                failed_count += 1;
+                results.push(json!({
+                    "rule_id": rule.rule_id,
+                    "name": rule.name,
+                    "solid_a": rule.solid_a,
+                    "solid_b": rule.solid_b,
+                    "min_clearance_mm": rule.min_clearance_mm,
+                    "max_clearance_mm": rule.max_clearance_mm,
+                    "gate_eco": rule.gate_eco,
+                    "state": "unmeasured",
+                    "passed": false,
+                    "error": format!("{e:#}"),
+                }));
+            }
+        }
+    }
+
+    let passed = failed_count == 0;
+    let verdict = if passed { "pass" } else { "fail" };
+    let resolved_part_id = part_filter
+        .map(ToOwned::to_owned)
+        .or_else(|| rules.first().map(|r| r.part_id.clone()))
+        .unwrap_or_else(|| "ASSEMBLY".to_string());
+
+    let seq = db.next_sequence(&format!("FITRUN-{}", company.as_str()))?;
+    let run_id = format!("FITRUN-{seq:06}");
+    let run_payload = json!({
+        "kind": "fit_rules_run",
+        "rules_evaluated": rules.len(),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "results": results,
+    });
+    let run_row = CadFitRunRow {
+        run_id: run_id.clone(),
+        company: company.clone(),
+        file_id: file_id_str.unwrap_or_else(|| "inline".to_string()),
+        part_id: resolved_part_id.clone(),
+        verdict: verdict.to_string(),
+        results_json: serde_json::to_string(&run_payload)
+            .map_err(|e| CadServiceError::Internal(format!("serializing fit rules run: {e}")))?,
+        created_at: Utc::now().to_rfc3339(),
+        actor_id: caller.user_id.to_string(),
+    };
+    db.insert_cad_fit_run(&run_row)?;
+
+    Ok(CadOutcome::ok(json!({
+        "run_id": run_id,
+        "company": company.as_str(),
+        "file_id": run_row.file_id,
+        "part_id": resolved_part_id,
+        "verdict": verdict,
+        "passed": passed,
+        "rules_evaluated": rules.len(),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "results": results,
+    })))
+}
+
+pub fn list_fit_runs(
+    db: &TenantDb,
+    caller: &CadCaller<'_>,
+    query: &ListFitRunsQuery,
+) -> CadServiceResult<CadOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lc, &company)?;
+
+    let rows = db.list_cad_fit_runs(
+        &company,
+        query.part_id.as_deref(),
+        query.file_id.as_deref(),
+    )?;
+    let runs: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let parsed: Value = serde_json::from_str(&r.results_json).unwrap_or(Value::Null);
+            json!({
+                "run_id": r.run_id,
+                "company": r.company.as_str(),
+                "file_id": r.file_id,
+                "part_id": r.part_id,
+                "verdict": r.verdict,
+                "results": parsed,
+                "created_at": r.created_at,
+                "actor_id": r.actor_id,
+            })
+        })
+        .collect();
+
+    Ok(CadOutcome::ok(json!({
+        "company": company.as_str(),
+        "runs": runs,
+    })))
+}

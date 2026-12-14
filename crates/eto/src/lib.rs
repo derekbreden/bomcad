@@ -1,20 +1,22 @@
-//! Engineer-to-Order Project Systems (SAP PS / WBS) for BOMCAD Horizon 4.
+//! Engineer-to-Order Project Systems (SAP PS / WBS) for Bomcad.
 //!
 //! Provides:
 //! - [`project`]: [`EtoProject`] and hierarchical [`WbsElement`] tree (`Engineering`,
 //!   `LongLeadProcurement`, `Fabrication`, `FactoryAcceptanceTest`, `Commissioning`) with
 //!   deterministic `EventStore` replay (`wbs.*`).
-//! - [`bom`]: [`ProgressiveBom`] with maturity gates (`DraftEngineering`, `ProvisionalLongLead`,
+//! - [`bom`]: [`ProgressiveBom`] with maturity stages (`DraftEngineering`, `ProvisionalLongLead`,
 //!   `EngineeredFrozen`, `Superseded`), [`release_provisional_procurement`] into WBS-tagged POs,
 //!   [`receive_q_stock_from_po`] into project-dedicated Q-Stock (`1330`), and
 //!   [`freeze_progressive_bom`] pinned to a Git commit SHA.
 //! - [`earned_value`]: ANSI/EIA-748 [`earned_value`] (`EV`, `PV`, `AC`, `CPI`, `SPI`, `EAC`,
 //!   `margin_pct`) and [`bill_milestone`] generating canonical `TaxInvoice` + balanced
 //!   `DR AR (1200) / CR ETO_PROJECT_REVENUE (4100)` or `DEFERRED_REVENUE` (`2400`) postings.
+//! - [`service`]: Tenant-scoped ETO project listing, creation, and WBS progress/BOM freeze actions.
 
 pub mod bom;
 pub mod earned_value;
 pub mod project;
+pub mod service;
 
 pub use bom::{
     BomFreezeResult, BomLineMaturity, BomLineSupersession, ProgressiveBom, ProgressiveBomLine,

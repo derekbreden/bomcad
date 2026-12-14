@@ -12,6 +12,7 @@ use bomcad_auth::{
     AuthMethod, AuthMode, AuthenticatedPrincipal, TenantMemberRecord, TenantMembership, UserRecord,
     extract_bearer_token, extract_session_cookie,
 };
+use bomcad_cad_bridge::service::CadHostRoots;
 use bomcad_erp_core::{
     Actor, CompanyCode, Currency, ErpError, ErpResult, FxTable, Permission, PlantId, Role,
     capabilities_for_actor,
@@ -304,6 +305,27 @@ impl TenantContext {
 
     pub fn hana_host_roots(&self) -> ErpResult<HanaHostRoots> {
         self.app.verified_hana_host_roots(&self.principal)
+    }
+
+    pub fn cad_host_roots(&self) -> ErpResult<CadHostRoots> {
+        self.app.verified_cad_host_roots(&self.principal)
+    }
+
+    pub fn member_display_names(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        if let Ok(members) = self.tenant_members() {
+            for m in members {
+                if let Some(label) = pick_human_label(&m.user.display_name, &m.user.email) {
+                    map.insert(m.user.user_id, label);
+                }
+            }
+        }
+        if !map.contains_key(&self.principal.user_id)
+            && let Some(label) = pick_human_label(&self.principal.display_name, &self.principal.email)
+        {
+            map.insert(self.principal.user_id.clone(), label);
+        }
+        map
     }
 
     pub fn credential_vault(&self) -> Result<TenantCredentialVault, VaultError> {
@@ -868,4 +890,25 @@ async fn verify_tenant_roles_request(
         db,
         _sealed: Sealed,
     })
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn pick_human_label(display_name: &str, email: &str) -> Option<String> {
+    let dn = display_name.trim();
+    if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like(dn) {
+        return Some(dn.to_string());
+    }
+    let em = email.trim();
+    if !em.is_empty() && !em.eq_ignore_ascii_case("local-owner") {
+        return Some(em.to_string());
+    }
+    None
 }
