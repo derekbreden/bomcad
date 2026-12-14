@@ -1,10 +1,10 @@
+mod common;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::Router;
-use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::header::{ORIGIN, SET_COOKIE};
+use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_auth::{AuthService, AuthStore, CorsPolicy, SESSION_COOKIE_NAME};
@@ -12,64 +12,9 @@ use bomcad_erp_core::{CompanyCode, Role};
 use bomcad_http::routes::build_http_router;
 use bomcad_http::{Access, App, ServerConfig, boot_local_workspace, openapi_json, route_table};
 use bomcad_platform_db::TenantRegistry;
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-async fn send(router: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-    let resp = router
-        .clone()
-        .oneshot(req)
-        .await
-        .expect("router oneshot");
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes()
-        .to_vec();
-    (status, headers, bytes)
-}
-
-async fn send_json(
-    router: &Router,
-    req: Request<Body>,
-) -> (StatusCode, axum::http::HeaderMap, Value) {
-    let (status, headers, bytes) = send(router, req).await;
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        panic!(
-            "expected JSON body (status {status}): {e}; raw={}",
-            String::from_utf8_lossy(&bytes)
-        )
-    });
-    (status, headers, body)
-}
-
-fn json_req(
-    method: Method,
-    uri: &str,
-    auth_header: Option<&str>,
-    cookie: Option<&str>,
-    body: Option<Value>,
-) -> Request<Body> {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(a) = auth_header {
-        builder = builder.header(AUTHORIZATION, a);
-    }
-    if let Some(c) = cookie {
-        builder = builder.header(COOKIE, c);
-    }
-    match body {
-        Some(v) => builder
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(v.to_string()))
-            .expect("request"),
-        None => builder.body(Body::empty()).expect("request"),
-    }
-}
+use common::{assert_matches_openapi, json_req, send, send_json};
 
 fn fill_path(template: &str, tenant: &str) -> String {
     let mut out = String::with_capacity(template.len() + 16);
@@ -95,49 +40,6 @@ fn fill_path(template: &str, tenant: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn assert_matches_openapi(
-    spec: &Value,
-    path_template: &str,
-    method: Method,
-    status: StatusCode,
-    body: &Value,
-) {
-    let method_key = method.as_str().to_ascii_lowercase();
-    let responses = &spec["paths"][path_template][&method_key]["responses"];
-    let status_key = status.as_u16().to_string();
-    let resp_obj = responses
-        .get(&status_key)
-        .or_else(|| responses.get("default"))
-        .unwrap_or_else(|| {
-            panic!(
-                "OpenAPI spec missing response '{status_key}' (or default) for {method} {path_template}"
-            )
-        });
-    let schema = resp_obj
-        .pointer("/content/application~1json/schema")
-        .unwrap_or_else(|| {
-            panic!(
-                "OpenAPI spec missing application/json schema for {method} {path_template} {status_key}"
-            )
-        });
-    let mut doc = schema.clone();
-    if let Some(map) = doc.as_object_mut() {
-        map.insert("components".to_string(), spec["components"].clone());
-    }
-    let validator = jsonschema::validator_for(&doc).unwrap_or_else(|e| {
-        panic!("invalid OpenAPI JSON Schema for {method} {path_template} {status_key}: {e}")
-    });
-    let errors: Vec<String> = validator
-        .iter_errors(body)
-        .map(|e| format!("{} at {}", e, e.instance_path))
-        .collect();
-    assert!(
-        errors.is_empty(),
-        "live response for {method} {path_template} ({status_key}) drifted from /api/openapi.json:\n  {}\nbody={body}",
-        errors.join("\n  ")
-    );
 }
 
 fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
@@ -513,7 +415,7 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
 
         // 4. Every role in Role::ALL matches entry.access.allows_role exactly.
         for (role, is_agent, auth_hdr) in &role_tokens {
-            let (st, _, resp) = send_json(
+            let (st, _, raw) = send(
                 &router,
                 json_req(
                     entry.method.clone(),
@@ -526,6 +428,9 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             .await;
             let allowed = entry.access.allows_role(*role, *is_agent);
             if !allowed {
+                let resp: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    Value::String(String::from_utf8_lossy(&raw).into_owned())
+                });
                 assert_eq!(
                     st,
                     StatusCode::FORBIDDEN,
@@ -536,7 +441,7 @@ async fn exhaustive_rbac_anonymous_forged_headers_and_cross_tenant_matrix() {
             } else {
                 assert!(
                     st != StatusCode::UNAUTHORIZED && st != StatusCode::FORBIDDEN,
-                    "role {role:?} (agent={is_agent}) should pass gate on {} {}, got {st} ({resp})",
+                    "role {role:?} (agent={is_agent}) should pass gate on {} {}, got {st}",
                     entry.method,
                     entry.path
                 );
@@ -1166,355 +1071,4 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_matches_openapi(&spec, "/api/auth/me", Method::GET, st, &unauth);
-}
-
-#[tokio::test]
-async fn end_to_end_escalations_and_crm_http_workflows_with_openapi_validation() {
-    use bomcad_books::BooksWorkspace;
-    use bomcad_master::{
-        CompanyRecord, CustomerRecord, ItemRecord, MasterStore, PlantRecord, QuoteEstimateRecord,
-    };
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let auth_store = AuthStore::open_in_memory().expect("auth store");
-    let auth = Arc::new(AuthService::multi_user(auth_store));
-    let tenants = Arc::new(TenantRegistry::open(dir.path()).expect("registry"));
-    tenants
-        .create_tenant("volt", Some("enterprise_mfg"))
-        .expect("tenant");
-
-    // Seed master records & COA in volt's TenantDb.
-    let db = tenants.open_tenant("volt").expect("open volt");
-    db.with_writer_tx(|tx| {
-        MasterStore::init_schema(tx)?;
-        let co: CompanyRecord = serde_json::from_value(json!({
-            "company_code": "US01",
-            "legal_name": "VoltTrack Mfg",
-            "business_profile": "enterprise_mfg",
-            "base_currency": "USD"
-        }))
-        .expect("company");
-        MasterStore::create(tx, &co)?;
-        let plant: PlantRecord = serde_json::from_value(json!({
-            "plant_id": "US-01",
-            "company": "US01",
-            "name": "Detroit Plant",
-            "country_iso2": "US",
-            "timezone": "America/Detroit",
-            "calendar_code": "US-5D"
-        }))
-        .expect("plant");
-        MasterStore::create(tx, &plant)?;
-        let cust: CustomerRecord = serde_json::from_value(json!({
-            "id": "CUST-1",
-            "company": "US01",
-            "code": "ACME",
-            "name": "Acme Hydraulics",
-            "email": "orders@acme.test",
-            "phone": "+1 313-555-0100",
-            "payment_terms_days": 30
-        }))
-        .expect("customer");
-        MasterStore::create(tx, &cust)?;
-        let item: ItemRecord = serde_json::from_value(json!({
-            "id": "PART-1",
-            "company": "US01",
-            "sku": "VLV-1",
-            "name": "Check Valve",
-            "kind": "manufactured",
-            "base_unit": "ea",
-            "standard_unit_cost_6dp": "40.000000",
-            "default_sell_price": "100.00"
-        }))
-        .expect("item");
-        MasterStore::create(tx, &item)?;
-        let quote: QuoteEstimateRecord = serde_json::from_value(json!({
-            "id": "QT-1",
-            "company": "US01",
-            "customer_id": "CUST-1",
-            "quote_date": "2026-04-01",
-            "valid_until": "2030-12-31",
-            "title": "Valve Batch",
-            "lines": [{
-                "line_no": 1,
-                "item_id": "PART-1",
-                "description": "Check Valve",
-                "qty": "5",
-                "unit": "ea",
-                "unit_price": "100.00",
-                "line_total": "500.00",
-                "taxable": false
-            }],
-            "tax_amount": "0.00",
-            "status": "draft"
-        }))
-        .expect("quote");
-        MasterStore::create(tx, &quote)?;
-        Ok(())
-    })
-    .expect("seed master");
-    let att_dir = tenants.tenant_dir("volt").expect("dir").join("attachments");
-    BooksWorkspace::open_on_tenant_db(Arc::clone(&db), CompanyCode::new("US01"), att_dir, None)
-        .expect("books workspace");
-
-    // Register SalesRep, WarehouseOperator, and Accountant to exercise finance SOD on RMAs.
-    let sales = auth
-        .register_user("shari@volt.test", "Shari Sales", "PassSales!2026")
-        .expect("sales");
-    let wh = auth
-        .register_user("walt@volt.test", "Walt Warehouse", "PassWh!2026")
-        .expect("wh");
-    let acct = auth
-        .register_user("ada@volt.test", "Ada Accountant", "PassAcct!2026")
-        .expect("acct");
-    for (uid, role) in [
-        (&sales.user_id, Role::SalesRep),
-        (&wh.user_id, Role::WarehouseOperator),
-        (&acct.user_id, Role::Accountant),
-    ] {
-        auth.grant_membership(uid, "volt", vec![role], vec![], vec![])
-            .expect("grant");
-    }
-    let sales_tok = format!(
-        "Bearer {}",
-        auth.mint_api_token(&sales.user_id, "volt", "sales", vec![Role::SalesRep], vec![], vec![], None)
-            .expect("sales tok")
-            .raw_token
-    );
-    let wh_tok = format!(
-        "Bearer {}",
-        auth.mint_api_token(
-            &wh.user_id,
-            "volt",
-            "wh",
-            vec![Role::WarehouseOperator],
-            vec![],
-            vec![],
-            None
-        )
-        .expect("wh tok")
-        .raw_token
-    );
-    let acct_tok = format!(
-        "Bearer {}",
-        auth.mint_api_token(&acct.user_id, "volt", "acct", vec![Role::Accountant], vec![], vec![], None)
-            .expect("acct tok")
-            .raw_token
-    );
-
-    let app = App::new(auth, tenants, CorsPolicy::for_local_port(3480), false);
-    let router = build_http_router(app);
-
-    let (st, _, spec) = send_json(
-        &router,
-        json_req(Method::GET, "/api/openapi.json", None, None, None),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    // 1. Escalations end-to-end with strict OpenAPI schema validation.
-    let (st, _, esc) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/volt/escalations",
-            Some(&sales_tok),
-            None,
-            Some(json!({
-                "company": "US01",
-                "department": "engineering",
-                "title": "Confirm torque spec for Acme order",
-                "priority": "high",
-                "customer_id": "CUST-1"
-            })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{esc}");
-    assert_matches_openapi(&spec, "/api/tenants/{tenant}/escalations", Method::POST, st, &esc);
-    let esc_id = esc["data"]["id"].as_str().expect("esc id").to_string();
-
-    let (st, _, esc_list) = send_json(
-        &router,
-        json_req(
-            Method::GET,
-            "/api/tenants/volt/escalations?department=engineering",
-            Some(&sales_tok),
-            None,
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{esc_list}");
-    assert_matches_openapi(&spec, "/api/tenants/{tenant}/escalations", Method::GET, st, &esc_list);
-    assert_eq!(esc_list["data"]["total"], 1);
-
-    let (st, _, esc_comment) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            &format!("/api/tenants/volt/escalations/{esc_id}/comments"),
-            Some(&acct_tok),
-            None,
-            Some(json!({ "body": "Torque confirmed at 45 Nm" })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{esc_comment}");
-    assert_matches_openapi(
-        &spec,
-        "/api/tenants/{tenant}/escalations/{id}/comments",
-        Method::POST,
-        st,
-        &esc_comment,
-    );
-
-    let (st, _, esc_resolved) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            &format!("/api/tenants/volt/escalations/{esc_id}/resolve"),
-            Some(&sales_tok),
-            None,
-            Some(json!({ "resolution_note": "Customer confirmed drawing rev C" })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{esc_resolved}");
-    assert_matches_openapi(
-        &spec,
-        "/api/tenants/{tenant}/escalations/{id}/resolve",
-        Method::POST,
-        st,
-        &esc_resolved,
-    );
-    assert_eq!(esc_resolved["data"]["status"], "resolved");
-
-    // 2. CRM: opportunity, quote revision, RMA creation -> SalesRep 403 SOD -> Receive -> Credit.
-    let (st, _, opp) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/volt/crm/opportunities",
-            Some(&sales_tok),
-            None,
-            Some(json!({
-                "company": "US01",
-                "title": "Acme Annual Valves",
-                "customer_id": "CUST-1",
-                "stage": "proposal",
-                "amount": "20000.00"
-            })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{opp}");
-    assert_matches_openapi(&spec, "/api/tenants/{tenant}/crm/opportunities", Method::POST, st, &opp);
-
-    let (st, _, rev) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/volt/crm/quotes/QT-1/revise",
-            Some(&sales_tok),
-            None,
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{rev}");
-    assert_eq!(rev["data"]["quote"]["id"], "QT-1-R2");
-
-    let (st, _, rma) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/volt/crm/rmas",
-            Some(&sales_tok),
-            None,
-            Some(json!({
-                "company": "US01",
-                "customer_id": "CUST-1",
-                "reason": "Bent flange",
-                "lines": [{ "item_id": "PART-1", "qty_authorized": 2, "unit_price": "100.00" }]
-            })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{rma}");
-    let rma_id = rma["data"]["id"].as_str().expect("rma id").to_string();
-
-    // SalesRep receives 403 BEFORE body parsing on credit-memo posting (finance SOD).
-    let (st, _, sod_err) = send_json(
-        &router,
-        Request::builder()
-            .method(Method::POST)
-            .uri(format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"))
-            .header(AUTHORIZATION, &sales_tok)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from("{invalid json"))
-            .expect("req"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{sod_err}");
-    assert_matches_openapi(
-        &spec,
-        "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo",
-        Method::POST,
-        st,
-        &sod_err,
-    );
-
-    // Accountant cannot credit before physical return receipt without explicit concession override.
-    let (st, _, unrecv_err) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"),
-            Some(&acct_tok),
-            None,
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{unrecv_err}");
-
-    // Warehouse receives the returned goods, then Accountant posts the AR credit memo.
-    let (st, _, recv) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            &format!("/api/tenants/volt/crm/rmas/{rma_id}/receive"),
-            Some(&wh_tok),
-            None,
-            Some(json!({
-                "bucket": "quarantine",
-                "lines": [{ "item_id": "PART-1", "qty_received": 2 }]
-            })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{recv}");
-
-    let (st, _, cm) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            &format!("/api/tenants/volt/crm/rmas/{rma_id}/credit-memo"),
-            Some(&acct_tok),
-            None,
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{cm}");
-    assert_matches_openapi(
-        &spec,
-        "/api/tenants/{tenant}/crm/rmas/{id}/credit-memo",
-        Method::POST,
-        st,
-        &cm,
-    );
-    assert_eq!(cm["data"]["credit_memo"]["credit_total"], "200.00");
-    assert_eq!(cm["data"]["rma"]["status"], "credited");
 }

@@ -65,3 +65,13 @@ pub fn ensure_master_schema(conn: &Connection) -> ErpResult<()> {
     conn.execute_batch(MASTER_SCHEMA_SQL)?;
     Ok(())
 }
+
+/// Returns `true` when the master-data tables already exist in `conn`.
+pub fn has_master_schema(conn: &Connection) -> ErpResult<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'master_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}

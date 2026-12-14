@@ -10,7 +10,7 @@ use serde_json::{Map, Value as JsonValue, json};
 use crate::caller::SessionCookie;
 use crate::envelope::{
     ApiCreatedResult, ApiError, ApiResult, BinaryReply, JsonBody, OptionalJsonBody, PathParams,
-    QueryParams, RawJson,
+    QueryParams, RawBody, RawJson, VersionSpec,
 };
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
@@ -134,6 +134,21 @@ impl<T: QuerySchema> ContractInput for QueryParams<T> {
 impl<T> ContractInput for PathParams<T> {}
 
 impl ContractInput for SessionCookie {}
+
+impl ContractInput for VersionSpec {
+    fn describe_input(reg: &mut SchemaRegistry) -> Option<InputContract> {
+        Some(InputContract::Query(vec![qparam(
+            "expected_version",
+            u64::schema(reg),
+        )]))
+    }
+}
+
+impl ContractInput for RawBody {
+    fn describe_input(_reg: &mut SchemaRegistry) -> Option<InputContract> {
+        Some(InputContract::Body(json!({})))
+    }
+}
 
 /// Extracts OpenAPI status code and response schema directly from a handler's return type.
 pub trait ContractReply {

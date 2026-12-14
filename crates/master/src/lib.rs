@@ -2,15 +2,28 @@
 //! and industry-specific Chart of Accounts templates over tenant SQLite WAL connections.
 
 pub mod coa_templates;
+pub mod governance;
 pub mod schema;
+pub mod service;
 pub mod store;
 pub mod types;
+pub mod where_used;
 
 pub use coa_templates::{
     CoaTemplateAccount, MasterAccount, UpsertAccountInput, account_type_from_str,
     account_type_to_str, ag_farm_schedule_f_line_hint, ag_farm_template_account,
     coa_template_for_profile, template_account_for_profile,
 };
-pub use schema::{MASTER_SCHEMA_SQL, ensure_master_schema};
+pub use governance::{
+    FINANCE_MASTER_PERMS, MASTER_ANY_WRITE_PERMS, MasterError, MasterResult, MasterWriteAction,
+    check_item_mmsta_block, check_item_mmsta_block_db, parse_entity_slug,
+    permissions_for_master_kind, permissions_for_sequence_prefix,
+};
+pub use schema::{MASTER_SCHEMA_SQL, ensure_master_schema, has_master_schema};
+pub use service::{
+    AccountsListParams, ApplyCoaTemplateRequest, MasterEngine, MasterListParams,
+    NextSequenceRequest,
+};
 pub use store::{ListPage, ListQuery, MasterStore, StoredEntity};
 pub use types::*;
+pub use where_used::compute_item_where_used;

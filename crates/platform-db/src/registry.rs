@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult};
 
@@ -83,6 +84,28 @@ pub struct TenantBackupReport {
     pub archive_sha256: String,
     pub archive_bytes: u64,
     pub manifest: TenantBackupManifest,
+}
+
+/// Metadata for the safety snapshot captured prior to an in-place tenant backup restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreRestoreSnapshotInfo {
+    pub filename: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// Report returned by [`TenantRegistry::restore_tenant_in_place`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InPlaceRestoreReport {
+    pub tenant: String,
+    pub restored: bool,
+    pub integrity_check: String,
+    pub event_count: u64,
+    pub last_seq: u64,
+    pub companies: Vec<CompanyCode>,
+    pub business_profile: Option<String>,
+    pub restored_attachments: usize,
+    pub pre_restore_snapshot: PreRestoreSnapshotInfo,
 }
 
 /// Manages database-per-tenant SQLite WAL vaults under `<root>/tenants/<slug>/workspace.sqlite`.
@@ -614,6 +637,183 @@ impl TenantRegistry {
         let arc = Arc::new(db);
         cache.insert(target_slug.to_string(), Arc::clone(&arc));
         Ok((arc, manifest))
+    }
+
+    /// Validates, stages, snapshots the existing vault, and atomically restores a `.tar.gz`
+    /// backup archive in place onto an existing tenant `slug`.
+    pub fn restore_tenant_in_place(
+        &self,
+        slug: &str,
+        archive_bytes: &[u8],
+    ) -> ErpResult<InPlaceRestoreReport> {
+        validate_tenant_slug(slug)?;
+        if archive_bytes.is_empty() {
+            return Err(ErpError::Validation(
+                "backup restore archive payload is empty".into(),
+            ));
+        }
+
+        let extracted = decode_tar_gz(archive_bytes)?;
+        if let Some(manifest_bytes) = extracted.get("manifest.json") {
+            let manifest: TenantBackupManifest = serde_json::from_slice(manifest_bytes)
+                .map_err(|e| ErpError::Validation(format!("corrupt manifest.json: {e}")))?;
+            if manifest.format_version != TENANT_BACKUP_FORMAT_VERSION {
+                return Err(ErpError::Validation(format!(
+                    "unsupported tenant backup format version {}",
+                    manifest.format_version
+                )));
+            }
+            for (rel, expected_sha) in &manifest.files_sha256 {
+                validate_backup_entry_name(rel)?;
+                let data = extracted.get(rel).ok_or_else(|| {
+                    ErpError::Validation(format!("backup archive missing manifest entry '{rel}'"))
+                })?;
+                let actual_sha = sha256_hex(data);
+                if &actual_sha != expected_sha {
+                    return Err(ErpError::Validation(format!(
+                        "SHA-256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
+                    )));
+                }
+            }
+        }
+
+        let sqlite_bytes = extracted.get(TENANT_DB_FILENAME).ok_or_else(|| {
+            ErpError::Validation(format!(
+                "backup archive missing required '{TENANT_DB_FILENAME}'"
+            ))
+        })?;
+        if sqlite_bytes.len() < 16 || &sqlite_bytes[..16] != b"SQLite format 3\0" {
+            return Err(ErpError::Validation(
+                "backup workspace.sqlite does not have a valid SQLite 3 header".into(),
+            ));
+        }
+
+        let _existing = self.open_tenant(slug)?;
+        drop(_existing);
+
+        let dir = self.tenant_dir(slug)?;
+        let canon_dir = fs::canonicalize(&dir)?;
+        if !canon_dir.starts_with(&self.canon_tenants_dir) {
+            return Err(ErpError::Validation(
+                "tenant directory escapes registry boundary".into(),
+            ));
+        }
+        let db_path = self.tenant_db_path(slug)?;
+
+        let nonce = Uuid::now_v7();
+        let staging_path = canon_dir.join(format!(".restore-staging-{nonce}.sqlite"));
+        let verify_result: ErpResult<()> = (|| {
+            fs::write(&staging_path, sqlite_bytes)?;
+            set_private_file_perms(&staging_path)?;
+            let conn = Connection::open_with_flags(&staging_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| {
+                    ErpError::Validation(format!(
+                        "backup workspace.sqlite could not be opened by SQLite: {e}"
+                    ))
+                })?;
+            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if rows.len() != 1 || !rows[0].eq_ignore_ascii_case("ok") {
+                return Err(ErpError::Validation(format!(
+                    "backup workspace.sqlite failed PRAGMA integrity_check: {}",
+                    rows.join("; ")
+                )));
+            }
+            let has_events: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_events == 0 {
+                return Err(ErpError::Validation(
+                    "backup workspace.sqlite is missing the events table".into(),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(err) = verify_result {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err);
+        }
+
+        let pre_restore_dir = canon_dir.join(".pre-restore-backups");
+        if let Err(err) = fs::create_dir_all(&pre_restore_dir) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err.into());
+        }
+        set_private_dir_perms(&pre_restore_dir)?;
+        let snapshot_filename = format!(
+            "pre-restore-{}-{}.tar.gz",
+            Utc::now().format("%Y%m%dT%H%M%SZ"),
+            &nonce.to_string()[..8]
+        );
+        let snapshot_path = pre_restore_dir.join(&snapshot_filename);
+        let snapshot_report = match self.backup_tenant(slug, &snapshot_path) {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.evict_cached(slug) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+            if sidecar.exists() {
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
+        if let Err(err) = fs::rename(&staging_path, &db_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err.into());
+        }
+        set_private_file_perms(&db_path)?;
+
+        let mut restored_attachments = 0usize;
+        for (rel, data) in &extracted {
+            if !(rel.starts_with("attachments/") || rel.starts_with("files/")) {
+                continue;
+            }
+            validate_backup_entry_name(rel)?;
+            let target_path = canon_dir.join(rel);
+            if let Some(parent) = target_path.parent() {
+                let _ = fs::create_dir_all(parent);
+                if let Ok(canon_parent) = fs::canonicalize(parent)
+                    && canon_parent.starts_with(&canon_dir)
+                {
+                    let is_symlink = fs::symlink_metadata(&target_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_symlink && fs::write(&target_path, data).is_ok() {
+                        let _ = set_private_file_perms(&target_path);
+                        restored_attachments += 1;
+                    }
+                }
+            }
+        }
+
+        let restored_db = self.open_tenant(slug)?;
+        let stats = restored_db.health_stats()?;
+        Ok(InPlaceRestoreReport {
+            tenant: slug.to_string(),
+            restored: true,
+            integrity_check: "ok".to_string(),
+            event_count: stats.event_count,
+            last_seq: stats.last_seq,
+            companies: stats.companies,
+            business_profile: stats.business_profile,
+            restored_attachments,
+            pre_restore_snapshot: PreRestoreSnapshotInfo {
+                filename: snapshot_filename,
+                sha256: snapshot_report.archive_sha256,
+                bytes: snapshot_report.archive_bytes,
+            },
+        })
     }
 
     /// Opens an ephemeral in-memory SQLite coordinator connection, attaches up to 10 tenant

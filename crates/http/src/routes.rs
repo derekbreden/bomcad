@@ -12,7 +12,7 @@ use axum::routing::MethodRouter;
 
 use crate::caller::{Access, Gate, RouteGate};
 use crate::envelope::ApiError;
-use crate::handlers::{auth, crm, escalations, issues, system, tenants};
+use crate::handlers::{auth, crm, escalations, issues, master, migrations, system, tenants};
 use crate::schema::{
     ContractInput, ContractReply, HandlerContract, InputContract, QueryParamSpec, SchemaRegistry,
 };
@@ -300,6 +300,55 @@ where
     }
 }
 
+impl<Ctx, F, Fut, Res, A, B, C> BoundHandler<Ctx, (ViaBody, A, B, C)> for F
+where
+    Ctx: Send + 'static,
+    F: FnOnce(Ctx, A, B, C) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Res> + Send + 'static,
+    Res: IntoResponse + ContractReply,
+    A: FromRequestParts<App> + ContractInput + Send + 'static,
+    B: FromRequestParts<App> + ContractInput + Send + 'static,
+    C: FromRequest<App> + ContractInput + Send + 'static,
+{
+    fn describe(schemas: &mut SchemaRegistry) -> HandlerContract {
+        let mut request_body = None;
+        let mut query_params = Vec::new();
+        apply_input(A::describe_input(schemas), &mut request_body, &mut query_params);
+        apply_input(B::describe_input(schemas), &mut request_body, &mut query_params);
+        apply_input(C::describe_input(schemas), &mut request_body, &mut query_params);
+        HandlerContract {
+            request_body,
+            query_params,
+            response: Res::describe_reply(schemas),
+        }
+    }
+
+    fn invoke(
+        self,
+        ctx: Ctx,
+        app: App,
+        req: Request<Body>,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+        Box::pin(async move {
+            let (mut parts, body) = req.into_parts();
+            let a = match A::from_request_parts(&mut parts, &app).await {
+                Ok(v) => v,
+                Err(rej) => return rej.into_response(),
+            };
+            let b = match B::from_request_parts(&mut parts, &app).await {
+                Ok(v) => v,
+                Err(rej) => return rej.into_response(),
+            };
+            let req = Request::from_parts(parts, body);
+            let c = match C::from_request(req, &app).await {
+                Ok(v) => v,
+                Err(rej) => return rej.into_response(),
+            };
+            self(ctx, a, b, c).await.into_response()
+        })
+    }
+}
+
 /// Single authoritative table of every route the HTTP server answers.
 ///
 /// Builds the Axum router, the OpenAPI 3.1 contract, and the automated RBAC security test suite
@@ -493,6 +542,30 @@ pub fn route_table() -> RouteTable {
             RouteDoc::new("tenants", "create_tenant", "Create a new tenant vault"),
         )
         .route(
+            "/api/tenants/{tenant}",
+            get(tenants::get_tenant),
+            Gate::tenant_read(),
+            RouteDoc::new("tenants", "get_tenant", "Get tenant health and profile summary"),
+        )
+        .route(
+            "/api/tenants/{tenant}/backup",
+            get(tenants::download_backup),
+            Gate::tenant_human_any(tenants::BACKUP_DOWNLOAD_PERMS),
+            RouteDoc::new("tenants", "download_tenant_backup", "Download a portable tenant backup archive"),
+        )
+        .route(
+            "/api/tenants/{tenant}/backups/restore",
+            post(tenants::restore_backup),
+            Gate::tenant_admin(),
+            RouteDoc::new("tenants", "restore_tenant_backup", "Restore a tenant vault from a backup archive"),
+        )
+        .route(
+            "/api/tenants/{tenant}/members",
+            get(tenants::list_members),
+            Gate::tenant_admin(),
+            RouteDoc::new("tenants", "list_members", "List all RBAC memberships on a tenant"),
+        )
+        .route(
             "/api/tenants/{tenant}/members/{user_id}",
             get(tenants::get_member),
             Gate::tenant_admin(),
@@ -503,6 +576,12 @@ pub fn route_table() -> RouteTable {
             post(tenants::grant_member),
             Gate::tenant_admin(),
             RouteDoc::new("tenants", "grant_member", "Grant or update a tenant membership"),
+        )
+        .route(
+            "/api/tenants/{tenant}/members/{user_id}",
+            put(tenants::update_member),
+            Gate::tenant_admin(),
+            RouteDoc::new("tenants", "update_member", "Update a user's tenant RBAC membership"),
         )
         .route(
             "/api/tenants/{tenant}/members/{user_id}",
@@ -951,6 +1030,146 @@ pub fn route_table() -> RouteTable {
                 "crm",
                 "issue_rma_credit_memo",
                 "Post an AR credit memo journal entry for an RMA",
+            ),
+        )
+        // Master Data, Chart of Accounts & Document Sequences
+        .route(
+            "/api/tenants/{tenant}/master/accounts",
+            get(master::list_accounts),
+            Gate::tenant_read(),
+            RouteDoc::new("master", "list_accounts", "List Chart of Accounts entries"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/accounts",
+            post(master::upsert_account),
+            Gate::tenant_human_any(bomcad_master::FINANCE_MASTER_PERMS),
+            RouteDoc::new("master", "upsert_account", "Create or update a Chart of Accounts entry"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/accounts/apply-template",
+            post(master::apply_coa_template),
+            Gate::tenant_human_any(bomcad_master::FINANCE_MASTER_PERMS),
+            RouteDoc::new(
+                "master",
+                "apply_coa_template",
+                "Seed an industry Chart of Accounts template",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/accounts/{code}",
+            get(master::get_account),
+            Gate::tenant_read(),
+            RouteDoc::new("master", "get_account", "Get one Chart of Accounts entry"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/accounts/{code}",
+            put(master::put_account),
+            Gate::tenant_human_any(bomcad_master::FINANCE_MASTER_PERMS),
+            RouteDoc::new("master", "put_account", "Update a Chart of Accounts entry"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/accounts/{code}",
+            delete(master::deactivate_account),
+            Gate::tenant_human_any(bomcad_master::FINANCE_MASTER_PERMS),
+            RouteDoc::new(
+                "master",
+                "deactivate_account",
+                "Deactivate an unused Chart of Accounts entry",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/sequences/next",
+            post(master::next_sequence_number),
+            Gate::tenant_human_any(bomcad_master::MASTER_ANY_WRITE_PERMS),
+            RouteDoc::new(
+                "master",
+                "next_sequence_number",
+                "Allocate the next sequential document number",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/items/{id}/where-used",
+            get(master::get_item_where_used),
+            Gate::tenant_read(),
+            RouteDoc::new(
+                "master",
+                "get_item_where_used",
+                "Multi-level reverse-BOM where-used explosion for an item",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}",
+            get(master::list_entities),
+            Gate::tenant_read(),
+            RouteDoc::new("master", "list_master_entities", "List master data entities"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}",
+            post(master::create_entity),
+            Gate::tenant_human_any(bomcad_master::MASTER_ANY_WRITE_PERMS),
+            RouteDoc::new("master", "create_master_entity", "Create a master data entity"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}/{id}",
+            get(master::get_entity),
+            Gate::tenant_read(),
+            RouteDoc::new("master", "get_master_entity", "Get one master data entity"),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}/{id}",
+            put(master::update_entity),
+            Gate::tenant_human_any(bomcad_master::MASTER_ANY_WRITE_PERMS),
+            RouteDoc::new(
+                "master",
+                "update_master_entity",
+                "Update a master data entity with CAS version check",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}/{id}",
+            delete(master::archive_entity),
+            Gate::tenant_human_any(bomcad_master::MASTER_ANY_WRITE_PERMS),
+            RouteDoc::new(
+                "master",
+                "archive_master_entity",
+                "Archive a master data entity with CAS version check",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/master/{kind}/{id}/restore",
+            post(master::restore_entity),
+            Gate::tenant_human_any(bomcad_master::MASTER_ANY_WRITE_PERMS),
+            RouteDoc::new("master", "restore_master_entity", "Restore an archived master entity"),
+        )
+        // Data Migrations (QuickBooks, PcMars, SAP LTMC)
+        .route(
+            "/api/tenants/{tenant}/migrations/quickbooks",
+            post(migrations::post_quickbooks),
+            Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS),
+            RouteDoc::new(
+                "migrations",
+                "migrate_quickbooks",
+                "Dry-run or commit a QuickBooks IIF, CSV, QBO JSON, or ZIP migration",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/migrations/pcmars",
+            post(migrations::post_pcmars),
+            Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS),
+            RouteDoc::new(
+                "migrations",
+                "migrate_pcmars",
+                "Dry-run or commit a PcMars farm CSV migration",
+            ),
+        )
+        .route(
+            "/api/tenants/{tenant}/migrations/sap",
+            post(migrations::post_sap),
+            Gate::tenant_human_any(bomcad_integrations::migrate::MIGRATION_WRITE_PERMS),
+            RouteDoc::new(
+                "migrations",
+                "migrate_sap",
+                "Dry-run or commit an SAP S/4HANA LTMC or Business One cutover migration",
             ),
         )
 }

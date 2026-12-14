@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -15,7 +15,9 @@ use bomcad_auth::{
 use bomcad_erp_core::{
     Actor, CompanyCode, ErpError, ErpResult, Permission, PlantId, Role, capabilities_for_actor,
 };
-use bomcad_platform_db::{TenantDb, TenantDescriptor};
+use bomcad_platform_db::{
+    InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor,
+};
 
 use crate::envelope::ApiError;
 use crate::handlers::auth::MembershipView;
@@ -200,6 +202,16 @@ impl TenantContext {
 
     pub fn tenant_members(&self) -> ErpResult<Vec<TenantMemberRecord>> {
         self.app.auth().store().list_tenant_members(self.tenant())
+    }
+
+    pub fn backup_tenant(&self, dest_archive: &Path) -> ErpResult<TenantBackupReport> {
+        self.app
+            .backup_verified_tenant(&self.principal, dest_archive)
+    }
+
+    pub fn restore_tenant_in_place(&self, archive_bytes: &[u8]) -> ErpResult<InPlaceRestoreReport> {
+        self.app
+            .restore_verified_tenant_in_place(&self.principal, archive_bytes)
     }
 }
 

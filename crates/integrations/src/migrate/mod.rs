@@ -4,6 +4,7 @@
 pub mod pcmars;
 pub mod quickbooks;
 pub mod sap_cutover;
+pub mod service;
 
 pub use pcmars::{PcMarsImportOptions, PcMarsImportReport, PcMarsImporter, PcMarsPreviewEntry};
 pub use quickbooks::{
@@ -11,3 +12,7 @@ pub use quickbooks::{
     QuickBooksImportOptions, QuickBooksImporter,
 };
 pub use sap_cutover::{SapCutoverImporter, SapCutoverOptions, SapCutoverReport, SapEntityCounts};
+pub use service::{
+    MIGRATION_WRITE_PERMS, MigrationEngine, MigrationError, MigrationResult,
+    PcMarsMigrationRequest, QuickBooksMigrationRequest, SapMigrationRequest,
+};

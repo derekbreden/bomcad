@@ -1,10 +1,10 @@
 use axum::Json;
-use axum::body::to_bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, IF_MATCH};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bomcad_erp_core::ErpError;
 use chrono::{DateTime, Utc};
@@ -146,6 +146,29 @@ pub struct BinaryReply {
     pub content_type: String,
     pub filename: String,
     pub bytes: Vec<u8>,
+    pub extra_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl BinaryReply {
+    pub fn new(
+        content_type: impl Into<String>,
+        filename: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            content_type: content_type.into(),
+            filename: filename.into(),
+            bytes,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: HeaderName, value: &str) -> Self {
+        if let Ok(val) = HeaderValue::from_str(value) {
+            self.extra_headers.push((name, val));
+        }
+        self
+    }
 }
 
 impl IntoResponse for BinaryReply {
@@ -163,6 +186,9 @@ impl IntoResponse for BinaryReply {
             HeaderName::from_static("x-content-type-options"),
             HeaderValue::from_static("nosniff"),
         );
+        for (name, val) in self.extra_headers {
+            headers.insert(name, val);
+        }
         resp
     }
 }
@@ -413,5 +439,137 @@ where
             .await
             .map(|Path(v)| PathParams(v))
             .map_err(|err: PathRejection| ApiError::validation(err.body_text()))
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ExpectedVersionQuery {
+    #[serde(default)]
+    expected_version: Option<u64>,
+}
+
+/// Optional optimistic concurrency version extracted from `?expected_version=` or `If-Match`.
+pub struct VersionSpec(pub Option<u64>);
+
+impl<S: Send + Sync> FromRequestParts<S> for VersionSpec {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let query_ver = Query::<ExpectedVersionQuery>::from_request_parts(parts, state)
+            .await
+            .map(|Query(q)| q.expected_version)
+            .map_err(|err: QueryRejection| ApiError::validation(err.body_text()))?;
+        let header_ver = parts
+            .headers
+            .get(IF_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .map(|raw| raw.strip_prefix("W/").unwrap_or(raw).trim_matches('"').trim())
+            .and_then(|s| s.parse::<u64>().ok());
+        Ok(VersionSpec(query_ver.or(header_ver)))
+    }
+}
+
+const MAX_RAW_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Raw HTTP body with request headers for binary uploads, multipart forms, and signed webhooks.
+pub struct RawBody {
+    pub headers: HeaderMap,
+    pub bytes: Bytes,
+}
+
+impl RawBody {
+    pub fn content_type(&self) -> &str {
+        self.headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    }
+
+    /// Extracts the first file part payload from a `multipart/form-data` body.
+    pub fn multipart_file_bytes(&self) -> Result<Vec<u8>, ApiError> {
+        let ct = self.content_type();
+        let boundary = ct
+            .split(';')
+            .find_map(|seg| {
+                let s = seg.trim();
+                s.strip_prefix("boundary=")
+                    .or_else(|| s.strip_prefix("BOUNDARY="))
+                    .map(|v| v.trim().trim_matches('"').to_string())
+            })
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| {
+                ApiError::validation("multipart/form-data request missing boundary parameter")
+            })?;
+
+        let delim = format!("--{boundary}").into_bytes();
+        let raw = self.bytes.as_ref();
+        let mut cursor = 0usize;
+        while let Some(pos) = find_subslice(&raw[cursor..], &delim) {
+            let part_start = cursor + pos + delim.len();
+            if raw.get(part_start..part_start + 2) == Some(b"--") {
+                break;
+            }
+            let after_delim = if raw.get(part_start..part_start + 2) == Some(b"\r\n") {
+                part_start + 2
+            } else if raw.get(part_start..part_start + 1) == Some(b"\n") {
+                part_start + 1
+            } else {
+                part_start
+            };
+            let next_pos = find_subslice(&raw[after_delim..], &delim)
+                .map(|p| after_delim + p)
+                .unwrap_or(raw.len());
+            let part = &raw[after_delim..next_pos];
+
+            let (hdr_end, sep_len) = if let Some(p) = find_subslice(part, b"\r\n\r\n") {
+                (p, 4)
+            } else if let Some(p) = find_subslice(part, b"\n\n") {
+                (p, 2)
+            } else {
+                cursor = next_pos;
+                continue;
+            };
+            let mut payload = &part[hdr_end + sep_len..];
+            if payload.ends_with(b"\r\n") {
+                payload = &payload[..payload.len() - 2];
+            } else if payload.ends_with(b"\n") {
+                payload = &payload[..payload.len() - 1];
+            }
+            let headers_str = String::from_utf8_lossy(&part[..hdr_end]).to_ascii_lowercase();
+            if headers_str.contains("filename=")
+                || headers_str.contains("name=\"file\"")
+                || headers_str.contains("name=\"backup\"")
+                || headers_str.contains("name=\"archive\"")
+            {
+                return Ok(payload.to_vec());
+            }
+            cursor = next_pos;
+        }
+        Err(ApiError::validation(
+            "multipart/form-data upload did not contain a file part",
+        ))
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = to_bytes(body, MAX_RAW_BODY_BYTES)
+            .await
+            .map_err(|e| ApiError::validation(format!("failed reading request body: {e}")))?;
+        Ok(RawBody {
+            headers: parts.headers,
+            bytes,
+        })
     }
 }

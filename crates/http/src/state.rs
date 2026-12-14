@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use bomcad_auth::{AuthService, AuthenticatedPrincipal, CorsPolicy};
 use bomcad_erp_core::{CompanyCode, ErpError, ErpResult, PlantId, Role};
-use bomcad_platform_db::{TenantDb, TenantDescriptor, TenantRegistry};
+use bomcad_platform_db::{
+    InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor, TenantRegistry,
+};
 
 /// Shared application state for the HTTP server.
 ///
@@ -64,6 +66,28 @@ impl App {
         principal: &AuthenticatedPrincipal,
     ) -> ErpResult<PathBuf> {
         self.inner.tenants.tenant_dir(&principal.tenant_slug)
+    }
+
+    /// Creates a portable `.tar.gz` backup of a verified caller principal's tenant vault.
+    pub(crate) fn backup_verified_tenant(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        dest_archive: &Path,
+    ) -> ErpResult<TenantBackupReport> {
+        self.inner
+            .tenants
+            .backup_tenant(&principal.tenant_slug, dest_archive)
+    }
+
+    /// Restores a verified caller principal's tenant vault in place from a `.tar.gz` archive.
+    pub(crate) fn restore_verified_tenant_in_place(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        archive_bytes: &[u8],
+    ) -> ErpResult<InPlaceRestoreReport> {
+        self.inner
+            .tenants
+            .restore_tenant_in_place(&principal.tenant_slug, archive_bytes)
     }
 
     /// Lists vaults visible to the authenticated user.

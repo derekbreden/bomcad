@@ -1,0 +1,706 @@
+use bomcad_erp_core::{Actor, Authorizer, CompanyCode, ErpError, Permission, Role};
+use bomcad_platform_db::TenantDb;
+use chrono::Utc;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::schema::has_master_schema;
+use crate::store::MasterStore;
+use crate::types::{
+    BomRecord, CustomerRecord, EntityKind, ItemRecord, PurchaseOrderRecord, PurchaseOrderStatus,
+    RoutingRecord, SalesOrderRecord, WorkOrderRecord,
+};
+
+/// Domain error returned by [`crate::MasterEngine`] operations.
+#[derive(Debug, Error)]
+pub enum MasterError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Validation(String),
+    #[error("{message}")]
+    ReleasedRevisionConflict { message: String, details: Value },
+    #[error("{message}")]
+    MaterialStatusBlocked { message: String, details: Value },
+    #[error(transparent)]
+    Erp(#[from] ErpError),
+}
+
+pub type MasterResult<T> = Result<T, MasterError>;
+
+/// Mutation kind evaluated against master-data RBAC and governance policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MasterWriteAction {
+    Create,
+    Update,
+    Archive,
+    Restore,
+}
+
+/// Finance and organizational master permissions.
+pub const FINANCE_MASTER_PERMS: &[Permission] = &[
+    Permission::ManageFinanceMaster,
+    Permission::PostJournal,
+    Permission::ManageMasterData,
+];
+
+/// Union of all human write permissions that can modify at least one master entity kind.
+pub const MASTER_ANY_WRITE_PERMS: &[Permission] = &[
+    Permission::ManageMasterData,
+    Permission::ManageFinanceMaster,
+    Permission::PostJournal,
+    Permission::EditEngineeringMaster,
+    Permission::EditPlanningParams,
+    Permission::ReleaseProduction,
+    Permission::PostStock,
+    Permission::ManageProcurementMaster,
+    Permission::ApprovePo,
+    Permission::WriteSales,
+    Permission::PostInvoice,
+    Permission::ApproveEco,
+    Permission::ManageQuality,
+];
+
+/// Maps all 21 REST path slugs to [`EntityKind`].
+pub fn parse_entity_slug(slug: &str) -> Option<EntityKind> {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "companies" => Some(EntityKind::Company),
+        "plants" => Some(EntityKind::Plant),
+        "bins" => Some(EntityKind::WarehouseBin),
+        "customers" => Some(EntityKind::Customer),
+        "vendors" => Some(EntityKind::Vendor),
+        "items" => Some(EntityKind::Item),
+        "service-items" => Some(EntityKind::ServiceItem),
+        "boms" => Some(EntityKind::Bom),
+        "routings" => Some(EntityKind::Routing),
+        "work-centers" => Some(EntityKind::WorkCenter),
+        "sales-orders" => Some(EntityKind::SalesOrder),
+        "quotes" => Some(EntityKind::QuoteEstimate),
+        "work-orders" => Some(EntityKind::WorkOrder),
+        "purchase-orders" => Some(EntityKind::PurchaseOrder),
+        "requisitions" => Some(EntityKind::PurchaseRequisition),
+        "planned-orders" => Some(EntityKind::PlannedOrder),
+        "fixed-assets" => Some(EntityKind::FixedAsset),
+        "loans" => Some(EntityKind::Loan),
+        "tax-profiles" => Some(EntityKind::TaxProfile),
+        "recurring-schedules" => Some(EntityKind::RecurringSchedule),
+        "bank-connections" => Some(EntityKind::BankConnection),
+        _ => None,
+    }
+}
+
+/// Returns the permitted write permissions for one master entity kind and mutation action.
+pub fn permissions_for_master_kind(
+    kind: EntityKind,
+    action: MasterWriteAction,
+) -> &'static [Permission] {
+    match kind {
+        EntityKind::Item => match action {
+            MasterWriteAction::Update => &[
+                Permission::EditEngineeringMaster,
+                Permission::EditPlanningParams,
+                Permission::ManageMasterData,
+            ],
+            MasterWriteAction::Create
+            | MasterWriteAction::Archive
+            | MasterWriteAction::Restore => &[
+                Permission::EditEngineeringMaster,
+                Permission::ManageMasterData,
+            ],
+        },
+        EntityKind::Bom | EntityKind::Routing => &[
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::WorkCenter => &[
+            Permission::EditPlanningParams,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PurchaseRequisition => &[
+            Permission::EditPlanningParams,
+            Permission::ManageProcurementMaster,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::WorkOrder => &[
+            Permission::EditPlanningParams,
+            Permission::ReleaseProduction,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PlannedOrder => &[
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::WarehouseBin => &[
+            Permission::PostStock,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::Vendor => &[
+            Permission::ManageProcurementMaster,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::PurchaseOrder => match action {
+            MasterWriteAction::Create | MasterWriteAction::Update => &[
+                Permission::ManageProcurementMaster,
+                Permission::ApprovePo,
+                Permission::EditPlanningParams,
+                Permission::ManageMasterData,
+            ],
+            MasterWriteAction::Archive | MasterWriteAction::Restore => &[
+                Permission::ManageProcurementMaster,
+                Permission::ApprovePo,
+                Permission::ManageMasterData,
+            ],
+        },
+        EntityKind::Customer | EntityKind::QuoteEstimate | EntityKind::SalesOrder => &[
+            Permission::WriteSales,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::ServiceItem => &[
+            Permission::EditEngineeringMaster,
+            Permission::WriteSales,
+            Permission::ManageProcurementMaster,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        EntityKind::Company
+        | EntityKind::Plant
+        | EntityKind::FixedAsset
+        | EntityKind::Loan
+        | EntityKind::TaxProfile
+        | EntityKind::RecurringSchedule
+        | EntityKind::BankConnection => FINANCE_MASTER_PERMS,
+    }
+}
+
+/// Returns the permitted write permissions for allocating a document sequence under `prefix`.
+pub fn permissions_for_sequence_prefix(prefix: &str) -> &'static [Permission] {
+    match prefix.trim().to_ascii_uppercase().as_str() {
+        "SO" | "QT" | "QTE" | "QUOTE" | "EST" | "CUST" | "CUS" | "INV" | "CR" | "CN" | "RMA" => &[
+            Permission::WriteSales,
+            Permission::PostInvoice,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        "PO" | "PR" | "REQ" | "VEND" | "VEN" | "RFQ" => &[
+            Permission::ManageProcurementMaster,
+            Permission::ApprovePo,
+            Permission::EditPlanningParams,
+            Permission::ManageFinanceMaster,
+            Permission::ManageMasterData,
+        ],
+        "ITEM" | "PART" | "PN" | "SKU" | "BOM" | "RTG" | "ROUT" | "ECO" | "ECN" | "DWG" => &[
+            Permission::EditEngineeringMaster,
+            Permission::ApproveEco,
+            Permission::ManageMasterData,
+        ],
+        "WO" | "PLO" | "PO-PLAN" | "WC" | "MO" | "JOB" => &[
+            Permission::EditPlanningParams,
+            Permission::ReleaseProduction,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        "GR" | "GI" | "SHP" | "SHIP" | "DEL" | "BIN" | "LOT" | "SER" | "PICK" | "WAVE" | "REM" => &[
+            Permission::PostStock,
+            Permission::EditPlanningParams,
+            Permission::ManageMasterData,
+        ],
+        "NCR" | "CAPA" | "INSP" | "FAI" | "COC" | "GAUGE" | "CAL" | "QPLAN" => &[
+            Permission::ManageQuality,
+            Permission::EditEngineeringMaster,
+            Permission::ManageMasterData,
+        ],
+        "JE" | "JRN" | "BILL" | "CHK" | "PAY" | "PMT" | "FA" | "ASSET" | "LOAN" | "TAX" => {
+            FINANCE_MASTER_PERMS
+        }
+        _ => &[
+            Permission::ManageMasterData,
+            Permission::ManageFinanceMaster,
+            Permission::EditEngineeringMaster,
+            Permission::EditPlanningParams,
+            Permission::ManageProcurementMaster,
+            Permission::WriteSales,
+            Permission::ManageQuality,
+        ],
+    }
+}
+
+pub(crate) fn is_agent_actor(actor: &Actor) -> bool {
+    !actor.roles.is_empty() && actor.roles.iter().all(|r| *r == Role::Agent)
+}
+
+pub(crate) fn require_human_with_any_permission(
+    actor: &Actor,
+    perms: &[Permission],
+) -> MasterResult<()> {
+    if is_agent_actor(actor) {
+        return Err(MasterError::Forbidden(
+            "agent tokens are read-only on master data mutations".into(),
+        ));
+    }
+    if perms.iter().any(|p| actor.has_permission(*p)) {
+        return Ok(());
+    }
+    let joined = perms
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Err(MasterError::Forbidden(format!(
+        "insufficient permission: {joined}"
+    )))
+}
+
+pub(crate) fn authorize_any_for_company(
+    actor: &Actor,
+    company: &CompanyCode,
+    perms: &[Permission],
+) -> MasterResult<()> {
+    if is_agent_actor(actor) {
+        let joined = perms
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        return Err(MasterError::Erp(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: joined,
+            company: company.to_string(),
+        }));
+    }
+    Authorizer::check_any(actor, perms, company, None)?;
+    Ok(())
+}
+
+pub(crate) fn authorize_read_for_company(actor: &Actor, company: &CompanyCode) -> MasterResult<()> {
+    Authorizer::check(actor, Permission::ReadAll, company, None)?;
+    Ok(())
+}
+
+fn has_finance_or_admin_control(actor: &Actor) -> bool {
+    !is_agent_actor(actor)
+        && (actor.has_permission(Permission::PostJournal)
+            || actor.has_permission(Permission::ManageFinanceMaster)
+            || actor.has_permission(Permission::Admin))
+}
+
+fn has_procurement_po_issue_control(actor: &Actor) -> bool {
+    !is_agent_actor(actor)
+        && (actor.has_permission(Permission::ApprovePo)
+            || actor.has_permission(Permission::ManageProcurementMaster)
+            || actor.has_permission(Permission::ManageMasterData))
+}
+
+fn norm_opt_control(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn is_non_stock_po_category(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "non_stock" | "n" | "service" | "d")
+}
+
+/// Checks whether an item's plant-specific or global material status (`MMSTA`) blocks `action`
+/// (`"PO"`, `"WO"`, or `"SO"`).
+pub fn check_item_mmsta_block(
+    conn: &Connection,
+    item_id: &str,
+    plant_id: &str,
+    action: &str,
+) -> MasterResult<()> {
+    let trimmed_item = item_id.trim();
+    if trimmed_item.is_empty() || !has_master_schema(conn)? {
+        return Ok(());
+    }
+    let Some(stored) = MasterStore::get::<ItemRecord>(conn, trimmed_item)? else {
+        return Ok(());
+    };
+    let item = &stored.data;
+    let plant_trim = plant_id.trim();
+    let plant_status = if !plant_trim.is_empty() {
+        item.plant_mrp
+            .get(plant_trim)
+            .and_then(|s| s.material_status.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let Some(raw_code) = plant_status.or_else(|| {
+        item.material_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) else {
+        return Ok(());
+    };
+
+    let norm_full = raw_code.trim().to_ascii_lowercase();
+    let leading_code = raw_code
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '—' || c == ':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+
+    let action_upper = action.trim().to_ascii_uppercase();
+    let is_blocked_all =
+        leading_code == "04" || norm_full == "blocked" || norm_full == "obsolete";
+    let blocked = match action_upper.as_str() {
+        "PO" => {
+            leading_code == "01"
+                || is_blocked_all
+                || norm_full.contains("blocked for proc")
+                || norm_full.contains("procurement block")
+        }
+        "WO" => {
+            leading_code == "02"
+                || is_blocked_all
+                || norm_full.contains("blocked for prod")
+                || norm_full.contains("production block")
+        }
+        "SO" => is_blocked_all || norm_full.contains("blocked for sales"),
+        _ => false,
+    };
+    if !blocked {
+        return Ok(());
+    }
+
+    let display_code = if matches!(leading_code.as_str(), "01" | "02" | "04") {
+        leading_code.as_str()
+    } else {
+        raw_code
+    };
+    let plant_label = if plant_trim.is_empty() {
+        "default plant"
+    } else {
+        plant_trim
+    };
+    let message = match (action_upper.as_str(), display_code) {
+        ("PO", "01") => format!(
+            "Material '{}' at plant '{}' is blocked for purchasing (material status MMSTA 01: Blocked for procurement/warehouse). Clear or update the material status before creating or issuing a purchase order.",
+            item.id.as_str(),
+            plant_label
+        ),
+        ("WO", "02") => format!(
+            "Material '{}' at plant '{}' is blocked for production (material status MMSTA 02: Blocked for production/task list). Clear or update the material status before creating or releasing a work order.",
+            item.id.as_str(),
+            plant_label
+        ),
+        (_, "04") => format!(
+            "Material '{}' at plant '{}' is blocked for all purchasing, production, and sales (material status MMSTA 04). Clear or update the material status before proceeding.",
+            item.id.as_str(),
+            plant_label
+        ),
+        ("PO", code) => format!(
+            "Material '{}' at plant '{}' is blocked for purchasing (material status MMSTA '{}'). Clear or update the material status before creating or issuing a purchase order.",
+            item.id.as_str(),
+            plant_label,
+            code
+        ),
+        ("WO", code) => format!(
+            "Material '{}' at plant '{}' is blocked for production (material status MMSTA '{}'). Clear or update the material status before creating or releasing a work order.",
+            item.id.as_str(),
+            plant_label,
+            code
+        ),
+        (_, code) => format!(
+            "Material '{}' at plant '{}' is blocked for sales (material status MMSTA '{}'). Clear or update the material status before proceeding.",
+            item.id.as_str(),
+            plant_label,
+            code
+        ),
+    };
+
+    Err(MasterError::MaterialStatusBlocked {
+        message,
+        details: json!({
+            "item_id": item.id.as_str(),
+            "plant_id": plant_trim,
+            "action": action_upper,
+            "material_status": display_code,
+            "raw_material_status": raw_code,
+        }),
+    })
+}
+
+/// Checks material status (`MMSTA`) blocks on a [`TenantDb`] reader connection.
+pub fn check_item_mmsta_block_db(
+    db: &TenantDb,
+    item_id: &str,
+    plant_id: &str,
+    action: &str,
+) -> MasterResult<()> {
+    db.with_reader(|conn| Ok(check_item_mmsta_block(conn, item_id, plant_id, action)))?
+}
+
+fn is_draft_revision_label(rev: &str) -> bool {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper == "0"
+        || upper == "00"
+        || upper == "DRAFT"
+        || upper == "WIP"
+        || upper == "PRELIM"
+        || upper == "PRELIMINARY"
+        || upper.starts_with("DRAFT-")
+        || upper.starts_with("DRAFT_")
+        || upper.starts_with("WIP-")
+        || upper.starts_with("WIP_")
+        || upper.ends_with("-DRAFT")
+        || upper.ends_with("_DRAFT")
+        || upper.ends_with("-WIP")
+        || upper.ends_with("_WIP")
+}
+
+fn is_bom_or_routing_released(
+    db: &TenantDb,
+    company: &CompanyCode,
+    part_id: &str,
+    revision: &str,
+    valid_from: Option<chrono::NaiveDate>,
+    valid_to: Option<chrono::NaiveDate>,
+) -> MasterResult<bool> {
+    let rev = revision.trim();
+    if is_draft_revision_label(rev) {
+        return Ok(false);
+    }
+
+    let item_matches_rev = db.with_reader(|conn| {
+        if !has_master_schema(conn)? {
+            return Ok(false);
+        }
+        Ok(MasterStore::get::<ItemRecord>(conn, part_id)?
+            .filter(|s| s.data.company == *company)
+            .and_then(|s| s.data.revision)
+            .is_some_and(|r| r.as_str().trim().eq_ignore_ascii_case(rev)))
+    })?;
+    if item_matches_rev {
+        return Ok(true);
+    }
+
+    let implemented_ecos = db.list_ecos(company, Some(part_id), Some("implemented"))?;
+    if implemented_ecos.iter().any(|e| {
+        e.from_rev.trim().eq_ignore_ascii_case(rev) || e.to_rev.trim().eq_ignore_ascii_case(rev)
+    }) {
+        return Ok(true);
+    }
+
+    let part_files = db.list_tenant_files(company, Some(part_id))?;
+    if part_files.iter().any(|f| {
+        f.pdm_state.trim().eq_ignore_ascii_case("released")
+            && f.revision
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case(rev))
+    }) {
+        return Ok(true);
+    }
+
+    let today = Utc::now().date_naive();
+    Ok(valid_to.is_some() || valid_from.is_some_and(|d| d <= today))
+}
+
+pub(crate) fn validate_master_create_governance(
+    db: &TenantDb,
+    actor: &Actor,
+    kind: EntityKind,
+    payload: &Value,
+) -> MasterResult<()> {
+    match kind {
+        EntityKind::Customer if !has_finance_or_admin_control(actor) => {
+            if let Ok(c) = serde_json::from_value::<CustomerRecord>(payload.clone())
+                && (c.credit_hold
+                    || c.credit_limit.is_some()
+                    || norm_opt_control(&c.delivery_block).is_some()
+                    || norm_opt_control(&c.billing_block).is_some())
+            {
+                return Err(MasterError::Forbidden(
+                    "Finance or Admin permission is required to set customer credit_limit, credit_hold, delivery_block, or billing_block.".into(),
+                ));
+            }
+        }
+        EntityKind::SalesOrder if !has_finance_or_admin_control(actor) => {
+            if let Ok(so) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
+                && norm_opt_control(&so.credit_status)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("released"))
+            {
+                return Err(MasterError::Forbidden(
+                    "Finance or Admin permission is required to set credit_status = 'released' on a sales order.".into(),
+                ));
+            }
+        }
+        EntityKind::PurchaseOrder => {
+            if let Ok(po) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
+                if !has_procurement_po_issue_control(actor) && po.status != PurchaseOrderStatus::Draft
+                {
+                    return Err(MasterError::Forbidden(
+                        "Buyer approval is required to issue a purchase order; planners may only create draft purchase orders.".into(),
+                    ));
+                }
+                for line in &po.lines {
+                    if !is_non_stock_po_category(&line.item_category) {
+                        check_item_mmsta_block_db(
+                            db,
+                            line.item_id.as_str(),
+                            po.plant_id.as_str(),
+                            "PO",
+                        )?;
+                    }
+                }
+            }
+        }
+        EntityKind::WorkOrder => {
+            if let Ok(wo) = serde_json::from_value::<WorkOrderRecord>(payload.clone()) {
+                check_item_mmsta_block_db(db, wo.item_id.as_str(), wo.plant_id.as_str(), "WO")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_master_update_governance(
+    db: &TenantDb,
+    actor: &Actor,
+    kind: EntityKind,
+    path_id: &str,
+    payload: &Value,
+) -> MasterResult<()> {
+    match kind {
+        EntityKind::Bom => {
+            let existing = db.with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(None);
+                }
+                MasterStore::get::<BomRecord>(conn, path_id)
+            })?;
+            if let Some(existing) = existing
+                && is_bom_or_routing_released(
+                    db,
+                    &existing.data.company,
+                    existing.data.parent_item_id.as_str(),
+                    existing.data.revision.as_str(),
+                    existing.data.valid_from,
+                    existing.data.valid_to,
+                )?
+            {
+                return Err(MasterError::ReleasedRevisionConflict {
+                    message: "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision".into(),
+                    details: json!({
+                        "entity_kind": "bom",
+                        "id": existing.data.id,
+                        "part_id": existing.data.parent_item_id.as_str(),
+                        "revision": existing.data.revision.as_str(),
+                    }),
+                });
+            }
+        }
+        EntityKind::Routing => {
+            let existing = db.with_reader(|conn| {
+                if !has_master_schema(conn)? {
+                    return Ok(None);
+                }
+                MasterStore::get::<RoutingRecord>(conn, path_id)
+            })?;
+            if let Some(existing) = existing
+                && is_bom_or_routing_released(
+                    db,
+                    &existing.data.company,
+                    existing.data.item_id.as_str(),
+                    existing.data.revision.as_str(),
+                    None,
+                    None,
+                )?
+            {
+                return Err(MasterError::ReleasedRevisionConflict {
+                    message: "Released BOM/Routing cannot be edited in place; create an ECO or a new Draft revision".into(),
+                    details: json!({
+                        "entity_kind": "routing",
+                        "id": existing.data.id,
+                        "part_id": existing.data.item_id.as_str(),
+                        "revision": existing.data.revision.as_str(),
+                    }),
+                });
+            }
+        }
+        EntityKind::Customer if !has_finance_or_admin_control(actor) => {
+            if let Ok(incoming) = serde_json::from_value::<CustomerRecord>(payload.clone())
+                && let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<CustomerRecord>(conn, path_id)
+                })?
+            {
+                let cur = &existing.data;
+                if incoming.credit_limit != cur.credit_limit
+                    || incoming.credit_hold != cur.credit_hold
+                    || norm_opt_control(&incoming.delivery_block)
+                        != norm_opt_control(&cur.delivery_block)
+                    || norm_opt_control(&incoming.billing_block)
+                        != norm_opt_control(&cur.billing_block)
+                {
+                    return Err(MasterError::Forbidden(
+                        "Finance or Admin permission is required to modify customer credit_limit, credit_hold, delivery_block, or billing_block.".into(),
+                    ));
+                }
+            }
+        }
+        EntityKind::SalesOrder if !has_finance_or_admin_control(actor) => {
+            if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone())
+                && let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<SalesOrderRecord>(conn, path_id)
+                })?
+            {
+                let cur = &existing.data;
+                if norm_opt_control(&incoming.credit_status)
+                    != norm_opt_control(&cur.credit_status)
+                    || norm_opt_control(&incoming.delivery_block)
+                        != norm_opt_control(&cur.delivery_block)
+                    || norm_opt_control(&incoming.billing_block)
+                        != norm_opt_control(&cur.billing_block)
+                {
+                    return Err(MasterError::Forbidden(
+                        "Finance or Admin permission is required to modify sales order credit_status, delivery_block, or billing_block. Request a governed block release instead.".into(),
+                    ));
+                }
+            }
+        }
+        EntityKind::PurchaseOrder if !has_procurement_po_issue_control(actor) => {
+            if let Ok(incoming) = serde_json::from_value::<PurchaseOrderRecord>(payload.clone()) {
+                if incoming.status != PurchaseOrderStatus::Draft {
+                    return Err(MasterError::Forbidden(
+                        "Buyer approval is required to issue a purchase order; planners may only edit draft purchase orders.".into(),
+                    ));
+                }
+                if let Some(existing) = db.with_reader(|conn| {
+                    if !has_master_schema(conn)? {
+                        return Ok(None);
+                    }
+                    MasterStore::get::<PurchaseOrderRecord>(conn, path_id)
+                })? && existing.data.status != PurchaseOrderStatus::Draft
+                {
+                    return Err(MasterError::Forbidden(
+                        "Buyer approval is required to modify an issued or closed purchase order.".into(),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

@@ -25,8 +25,9 @@ pub use projections::{
     stock_position_key_hash,
 };
 pub use registry::{
-    MAX_ATTACHED_TENANTS, TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest,
-    TenantBackupReport, TenantDescriptor, TenantRegistry, validate_tenant_slug,
+    InPlaceRestoreReport, MAX_ATTACHED_TENANTS, PreRestoreSnapshotInfo,
+    TENANT_BACKUP_FORMAT_VERSION, TENANT_DB_FILENAME, TenantBackupManifest, TenantBackupReport,
+    TenantDescriptor, TenantRegistry, validate_tenant_slug,
 };
 pub use sqlite_pool::{
     DEFAULT_READER_POOL_SIZE, MAX_READER_POOL_SIZE, MIN_READER_POOL_SIZE, ReadConnGuard, TenantDb,

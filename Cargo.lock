@@ -825,6 +825,7 @@ dependencies = [
  "bomcad-crm",
  "bomcad-erp-core",
  "bomcad-escalations",
+ "bomcad-integrations",
  "bomcad-issues",
  "bomcad-master",
  "bomcad-platform-db",

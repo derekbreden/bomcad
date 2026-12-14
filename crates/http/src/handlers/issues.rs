@@ -239,11 +239,11 @@ pub async fn get_attachment(
     PathParams(path): PathParams<IssueAttachmentPath>,
 ) -> Result<BinaryReply, ApiError> {
     let att = IssueEngine::get_attachment(&ctx.db, ctx.actor(), &path.issue_key, &path.attachment_id)?;
-    Ok(BinaryReply {
-        content_type: att.meta.content_type,
-        filename: att.meta.filename,
-        bytes: att.bytes,
-    })
+    Ok(BinaryReply::new(
+        att.meta.content_type,
+        att.meta.filename,
+        att.bytes,
+    ))
 }
 
 pub async fn delete_attachment(
