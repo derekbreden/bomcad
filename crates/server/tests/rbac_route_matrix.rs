@@ -2170,3 +2170,669 @@ async fn omdu_expedite_never_fakes_vendor_confirmed_date() {
         "prior line supplier-confirmed date must remain untouched: {po_doc2}"
     );
 }
+
+#[tokio::test]
+async fn wave2_foundation6_rbac_matrix_and_zero_pre_auth_mutations() {
+    let fx = RbacFixture::open("wave2-f6-rbac", "W201").await;
+    let t = &fx.tenant;
+    let co = &fx.company;
+    let pl = &fx.plant;
+    let pl2 = format!("{co}-02");
+
+    // Seed second plant, items, customer, quote, SO, ECO, and 2D drawing file as Admin.
+    let plant2 = PlantRecord {
+        plant_id: PlantId::new(&pl2),
+        company: CompanyCode::new(co),
+        name: "Secondary Regional Plant".into(),
+        address: sample_address(),
+        country_iso2: "US".into(),
+        timezone: "America/Chicago".into(),
+        calendar_code: "US-5DAY".into(),
+    };
+    let (st, r) = fx
+        .call_json(
+            Role::Admin,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/master/plants"),
+            Some(&serde_json::to_value(&plant2).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed plant2: {r}");
+
+    for (id, kind, cost) in [
+        ("F6-PART-A", ItemKind::Manufactured, "25.00"),
+        ("F6-PART-B", ItemKind::Manufactured, "28.00"),
+        ("F6-COMP-1", ItemKind::Purchased, "5.00"),
+    ] {
+        let item = make_item(co, id, kind, cost);
+        let (st, r) = fx
+            .call_json(
+                Role::Admin,
+                Method::POST,
+                &format!("/api/v2/tenants/{t}/master/items"),
+                Some(&serde_json::to_value(&item).unwrap()),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "seed item {id}: {r}");
+    }
+
+    let cust = make_customer(co, "CUST-F6", Some(dec("100000")));
+    let (st, r) = fx
+        .call_json(
+            Role::Admin,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/master/customers"),
+            Some(&serde_json::to_value(&cust).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed customer: {r}");
+
+    let so = SalesOrderRecord {
+        id: "SO-F6-01".to_string(),
+        company: CompanyCode::new(co),
+        plant_id: PlantId::new(pl),
+        customer_id: CustomerId::new("CUST-F6"),
+        customer_po: Some("PO-CUST-F6".into()),
+        order_date: date(2026, 6, 10),
+        requested_date: Some(date(2026, 6, 25)),
+        currency: Currency::USD,
+        payment_terms_days: 30,
+        bill_to: Some(sample_address()),
+        ship_to: Some(sample_address()),
+        status: SalesOrderStatus::Confirmed,
+        lines: vec![SalesOrderLineRecord {
+            line_no: 10,
+            item_id: PartId::new("F6-PART-A"),
+            description: "Assembly A".into(),
+            qty_ordered: dec("10"),
+            qty_shipped: Decimal::ZERO,
+            unit: Unit::Ea,
+            unit_price: dec("100.00"),
+            requested_date: Some(date(2026, 6, 25)),
+            wbs_id: None,
+            configuration_json: None,
+            configured_sku: None,
+            configured_file_id: None,
+            is_configured_mto: false,
+            configured_bom_json: None,
+            configured_routing_json: None,
+        }],
+        delivery_block: None,
+        billing_block: None,
+        credit_status: None,
+        partners: None,
+        notes: Vec::new(),
+    };
+    let (st, r) = fx
+        .call_json(
+            Role::Admin,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/master/sales-orders"),
+            Some(&serde_json::to_value(&so).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed SO-F6-01: {r}");
+
+    let quote = QuoteEstimateRecord {
+        id: "QT-F6-01".to_string(),
+        company: CompanyCode::new(co),
+        customer_id: CustomerId::new("CUST-F6"),
+        quote_date: date(2026, 6, 1),
+        valid_until: Some(date(2026, 12, 31)),
+        title: "F6 Initial Quote".into(),
+        mode: QuoteMode::StandardLines,
+        lines: vec![],
+        qty_options: vec![],
+        tax_amount: Decimal::ZERO,
+        status: QuoteStatus::Draft,
+        converted_invoice_ids: vec![],
+        converted_so_id: None,
+        approval_token: None,
+        approved_at: None,
+        notes: Some("Initial quote".into()),
+    };
+    let (st, r) = fx
+        .call_json(
+            Role::Admin,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/master/quotes"),
+            Some(&serde_json::to_value(&quote).unwrap()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed QT-F6-01: {r}");
+
+    // Seed an active expense account for Non-Stock PR validation.
+    let exp_acct = UpsertAccountInput {
+        code: AccountCode::new("6300"),
+        company: CompanyCode::new(co),
+        name: "Shop Supplies & MRO".into(),
+        account_type: AccountType::Expense,
+        parent_code: None,
+        role: None,
+        tax_line_hint: None,
+        is_control: false,
+        is_active: true,
+    };
+    let (st, r) = fx
+        .call_json(
+            Role::Admin,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/master/accounts"),
+            Some(&serde_json::to_value(&exp_acct).unwrap()),
+        )
+        .await;
+    assert!(
+        st == StatusCode::CREATED || st == StatusCode::OK,
+        "seed expense account 6300: {r}"
+    );
+
+    // Seed a 2D drawing file & ECO as Engineer.
+    let (st, r_file) = fx
+        .call_json(
+            Role::Engineer,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/files"),
+            Some(&json!({
+                "company": co,
+                "filename": "F6-PART-A-revA.pdf",
+                "content_type": "application/pdf",
+                "content_base64": "JVBERi0xLjQK",
+                "part_id": "F6-PART-A",
+                "revision": "A"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed drawing file: {r_file}");
+    let file_id = r_file["data"]["file"]["file_id"]
+        .as_str()
+        .or_else(|| r_file["data"]["file_id"].as_str())
+        .expect("file_id")
+        .to_string();
+
+    let (st, r_eco) = fx
+        .call_json(
+            Role::Engineer,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/ecm/ecos"),
+            Some(&json!({
+                "company": co,
+                "part_id": "F6-PART-A",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "F6 Special Order ECO",
+                "reason": "Tighten bore tolerance"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "seed ECO: {r_eco}");
+    let eco_id = r_eco["data"]["eco"]["eco_id"]
+        .as_str()
+        .or_else(|| r_eco["data"]["eco"]["id"].as_str())
+        .or_else(|| r_eco["data"]["eco_id"].as_str())
+        .or_else(|| r_eco["data"]["id"].as_str())
+        .unwrap_or_else(|| panic!("missing eco_id in response: {r_eco}"))
+        .to_string();
+
+    // Seed one Escalation, one RMA, and one One-Time Vendor Request to test follow-up routes.
+    let (st, r_esc) = fx
+        .call_json(
+            Role::SalesRep,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/escalations"),
+            Some(&json!({
+                "company": co,
+                "department": "finance",
+                "title": "Pre-order credit check",
+                "summary": "Customer requesting $50k limit before PO",
+                "pre_order": true,
+                "customer_id": "CUST-F6"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "SalesRep create pre-order escalation: {r_esc}");
+    let esc_id = r_esc["data"]["id"].as_str().expect("esc_id").to_string();
+
+    let (st, r_rma) = fx
+        .call_json(
+            Role::SalesRep,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/crm/rmas"),
+            Some(&json!({
+                "company": co,
+                "sales_order_id": "SO-F6-01",
+                "reason": "Damaged housing in transit",
+                "lines": [{ "item_id": "F6-PART-A", "qty_authorized": "2", "unit_price": "100.00" }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "SalesRep create RMA: {r_rma}");
+    let rma_id = r_rma["data"]["id"].as_str().expect("rma_id").to_string();
+
+    let (st, r_otv) = fx
+        .call_json(
+            Role::Planner,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/procure/one-time-vendor-requests"),
+            Some(&json!({
+                "company": co,
+                "vendor_name": "Emergency Calibration Co",
+                "justification": "Line-down gauge calibration"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "Planner create OTV request: {r_otv}");
+    let otv_id = r_otv["data"]["request"]["id"]
+        .as_str()
+        .expect("otv_id")
+        .to_string();
+
+    // Helper: assert every role in `denied` receives 403 FORBIDDEN with ZERO EventStore drift,
+    // even on intentionally empty/incomplete JSON body (proving pre-parse RBAC!).
+    async fn assert_denied_pre_parse(
+        fx: &RbacFixture,
+        label: &str,
+        method: Method,
+        uri: &str,
+        denied: &[Role],
+    ) {
+        for &role in denied {
+            let seq_before = fx.latest_seq();
+            let (st, r) = fx
+                .call_json(role, method.clone(), uri, Some(&json!({})))
+                .await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "[{label}] expected 403 FORBIDDEN for {role:?}, got {st}: {r}"
+            );
+            assert_eq!(
+                fx.latest_seq(),
+                seq_before,
+                "[{label}] PRE-AUTH EVENT MUTATION for {role:?}!"
+            );
+        }
+    }
+
+    // 1. Cross-Department Escalation Hub: Auditor & Agent strictly denied (pre-parse 403, 0 drift).
+    assert_denied_pre_parse(
+        &fx,
+        "POST /escalations",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/escalations"),
+        &[Role::Auditor, Role::Agent],
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /escalations/{id}/comments",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/escalations/{esc_id}/comments"),
+        &[Role::Auditor, Role::Agent],
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /escalations/{id}/resolve",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/escalations/{esc_id}/resolve"),
+        &[Role::Auditor, Role::Agent],
+    )
+    .await;
+
+    // Every operational human role CAN comment on escalations!
+    for role in [
+        Role::Admin,
+        Role::SalesRep,
+        Role::Engineer,
+        Role::Planner,
+        Role::Buyer,
+        Role::Accountant,
+        Role::QualityInspector,
+        Role::ShopFloorOperator,
+        Role::WarehouseOperator,
+    ] {
+        let (st, r) = fx
+            .call_json(
+                role,
+                Method::POST,
+                &format!("/api/v2/tenants/{t}/escalations/{esc_id}/comments"),
+                Some(&json!({ "company": co, "body": format!("Ack from {role:?}") })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "Escalation comment failed for {role:?}: {r}");
+    }
+
+    // 2. Order-Rescue Workarounds (split-line, swap-sku, plant override): WriteSales | ManageFinanceMaster | Admin
+    let order_rescue_denied = [
+        Role::Engineer,
+        Role::Buyer,
+        Role::Planner,
+        Role::WarehouseOperator,
+        Role::ShopFloorOperator,
+        Role::QualityInspector,
+        Role::Auditor,
+        Role::Agent,
+    ];
+    assert_denied_pre_parse(
+        &fx,
+        "POST /sales/orders/{id}/split-line",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/sales/orders/SO-F6-01/split-line"),
+        &order_rescue_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /sales/orders/{id}/lines/10/swap-sku",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/sales/orders/SO-F6-01/lines/10/swap-sku"),
+        &order_rescue_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "PATCH /sales/orders/{id}/lines/10/plant",
+        Method::PATCH,
+        &format!("/api/v2/tenants/{t}/sales/orders/SO-F6-01/lines/10/plant"),
+        &order_rescue_denied,
+    )
+    .await;
+
+    // SalesRep executes line plant override cleanly.
+    let (st, r) = fx
+        .call_json(
+            Role::SalesRep,
+            Method::PATCH,
+            &format!("/api/v2/tenants/{t}/sales/orders/SO-F6-01/lines/10/plant"),
+            Some(&json!({ "company": co, "fulfillment_plant_id": pl2, "reason": "Regional stock" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "SalesRep plant override failed: {r}");
+
+    // 3. Real Custom Configurator Families: ConfigureQuote | EditEngineeringMaster | Admin
+    let cpq_denied = [
+        Role::Buyer,
+        Role::Planner,
+        Role::WarehouseOperator,
+        Role::ShopFloorOperator,
+        Role::Accountant,
+        Role::QualityInspector,
+        Role::Auditor,
+        Role::Agent,
+    ];
+    assert_denied_pre_parse(
+        &fx,
+        "POST /configurator/custom-families",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/configurator/custom-families"),
+        &cpq_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /sales/orders/{id}/lines/10/reconfigure",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/sales/orders/SO-F6-01/lines/10/reconfigure"),
+        &[
+            Role::Buyer,
+            Role::Planner,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+
+    // 4. Real CRM Depth: Opportunities, Activities, Blanket Orders, Quote Lifecycle, RMAs
+    let crm_sales_denied = [
+        Role::Engineer,
+        Role::Buyer,
+        Role::Planner,
+        Role::WarehouseOperator,
+        Role::ShopFloorOperator,
+        Role::QualityInspector,
+        Role::Auditor,
+        Role::Agent,
+    ];
+    assert_denied_pre_parse(
+        &fx,
+        "POST /crm/opportunities",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/crm/opportunities"),
+        &crm_sales_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /crm/blanket-orders",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/crm/blanket-orders"),
+        &crm_sales_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /crm/quotes/{id}/send",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/crm/quotes/QT-F6-01/send"),
+        &crm_sales_denied,
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /crm/rmas/{id}/receive",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/crm/rmas/{rma_id}/receive"),
+        &[
+            Role::SalesRep,
+            Role::Accountant,
+            Role::Buyer,
+            Role::Planner,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /crm/rmas/{id}/credit-memo",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/crm/rmas/{rma_id}/credit-memo"),
+        &[
+            Role::Engineer,
+            Role::Buyer,
+            Role::Planner,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+
+    // WarehouseOperator receives RMA into Quarantine, Accountant issues real balanced Credit Memo!
+    let (st, r) = fx
+        .call_json(
+            Role::WarehouseOperator,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/crm/rmas/{rma_id}/receive"),
+            Some(&json!({
+                "company": co,
+                "plant_id": pl,
+                "bucket": "quarantine",
+                "lines": [{ "item_id": "F6-PART-A", "qty_received": "2" }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "WarehouseOperator RMA receive failed: {r}");
+
+    let (st, r) = fx
+        .call_json(
+            Role::Accountant,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/crm/rmas/{rma_id}/credit-memo"),
+            Some(&json!({ "company": co })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "Accountant RMA credit memo failed: {r}");
+
+    // 5. 2D Drawing Redlining & Special-Order ECO Linkage
+    assert_denied_pre_parse(
+        &fx,
+        "POST /files/{file_id}/redlines",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/files/{file_id}/redlines"),
+        &[
+            Role::SalesRep,
+            Role::Buyer,
+            Role::Planner,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::Accountant,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    let (st, r) = fx
+        .call_json(
+            Role::QualityInspector,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/files/{file_id}/redlines"),
+            Some(&json!({
+                "company": co,
+                "kind": "callout",
+                "page": 1,
+                "x": 0.4,
+                "y": 0.5,
+                "text": "Verify bore runout <= 0.02mm",
+                "eco_id": eco_id
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "QA create drawing redline failed: {r}");
+
+    assert_denied_pre_parse(
+        &fx,
+        "POST /ecm/ecos/{id}/link-sales-order",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/ecm/ecos/{eco_id}/link-sales-order"),
+        &[
+            Role::Buyer,
+            Role::Planner,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    let (st, r) = fx
+        .call_json(
+            Role::SalesRep,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/ecm/ecos/{eco_id}/link-sales-order"),
+            Some(&json!({ "company": co, "sales_order_id": "SO-F6-01", "reason": "Customer requested rev change" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "SalesRep link ECO to SO failed: {r}");
+
+    // 6. Non-Stock PR (`ME51N`), One-Time Vendor Approval & Multi-Plant Transfer Expedite
+    assert_denied_pre_parse(
+        &fx,
+        "POST /procure/requisitions/non-stock",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/procure/requisitions/non-stock"),
+        &[
+            Role::SalesRep,
+            Role::Accountant,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    assert_denied_pre_parse(
+        &fx,
+        "POST /procure/one-time-vendor-requests/{id}/approve",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/procure/one-time-vendor-requests/{otv_id}/approve"),
+        &[
+            Role::Planner,
+            Role::Engineer,
+            Role::SalesRep,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    let (st, r) = fx
+        .call_json(
+            Role::Planner,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/procure/requisitions/non-stock"),
+            Some(&json!({
+                "company": co,
+                "plant_id": pl,
+                "description": "Emergency CMM probe tip",
+                "quantity": "2",
+                "estimated_unit_cost": "145.00",
+                "needed_by_date": "2026-06-20",
+                "expense_account": "6300",
+                "urgency": "urgent"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "Planner create non-stock PR failed: {r}");
+
+    let (st, r) = fx
+        .call_json(
+            Role::Buyer,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/procure/one-time-vendor-requests/{otv_id}/approve"),
+            Some(&json!({ "company": co })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "Buyer approve OTV failed: {r}");
+
+    assert_denied_pre_parse(
+        &fx,
+        "POST /ops/transfers/expedite",
+        Method::POST,
+        &format!("/api/v2/tenants/{t}/ops/transfers/expedite"),
+        &[
+            Role::SalesRep,
+            Role::Accountant,
+            Role::Engineer,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ],
+    )
+    .await;
+    let (st, r) = fx
+        .call_json(
+            Role::Planner,
+            Method::POST,
+            &format!("/api/v2/tenants/{t}/ops/transfers/expedite"),
+            Some(&json!({
+                "company": co,
+                "from_plant_id": pl2,
+                "to_plant_id": pl,
+                "part_id": "F6-COMP-1",
+                "qty": "5",
+                "priority": "expedite",
+                "dispatch_now": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "Planner expedite transfer failed: {r}");
+}

@@ -31,11 +31,12 @@ use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, Stat
 use bomcad_io::LoadOptions;
 use bomcad_ledger::{RemnantLedger, RemnantStatus, StockBucket, StockLedger};
 use bomcad_master::{
-    BomLineRecord, BomRecord, CompanyRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord,
-    ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore, PlantRecord, PurchaseOrderRecord,
-    PurchaseOrderStatus as MasterPoStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus,
-    RoutingOpRecord, RoutingRecord, WorkOrderComponentRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    BomLineRecord, BomRecord, CompanyRecord, CustomerRecord, EcoBomChangeRecord, EcoRecord,
+    EcoRoutingChangeRecord, ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore,
+    PlantMrpSettings, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus as MasterPoStatus,
+    PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingOpRecord, RoutingRecord,
+    SalesOrderRecord, SalesOrderStatus, WorkCenterRecord, WorkOrderComponentRecord,
+    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_ops::{OpsEngine, WorkOrder, WorkOrderId};
 use bomcad_platform_db::{
@@ -51,6 +52,7 @@ use bomcad_scene::{Format, Scene, Solid, Units, Up};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::params;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,6 +81,16 @@ const PDM_WRITE_PERMISSIONS: &[Permission] = &[
     Permission::ManageQuality,
     Permission::Admin,
 ];
+
+const ECO_SO_LINK_PERMISSIONS: &[Permission] = &[
+    Permission::EditEngineeringMaster,
+    Permission::ManageQuality,
+    Permission::WriteSales,
+    Permission::Admin,
+];
+
+const DEFAULT_SHOP_LABOR_RATE_PER_HR: i64 = 85;
+const SHIFT_MINUTES_PER_DAY: i64 = 480;
 
 fn enforce_ccb_reviewer_write(
     principal: &bomcad_auth::AuthenticatedPrincipal,
@@ -110,6 +122,91 @@ fn enforce_pdm_write(
             "PDM vault operations require Engineering or Quality management permission",
         )
     })
+}
+
+fn enforce_eco_so_link_write(
+    principal: &bomcad_auth::AuthenticatedPrincipal,
+    company: &CompanyCode,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent {
+        return Err(ApiV2Err::forbidden(
+            "agent tokens are read-only on /api/v2/tenants/* write endpoints; submit a proposal instead",
+        ));
+    }
+    Authorizer::check_any(&principal.actor, ECO_SO_LINK_PERMISSIONS, company, None).map_err(|_| {
+        ApiV2Err::forbidden(
+            "Linking a sales order to an ECO requires Engineering, Quality, Sales, or Administrator permission",
+        )
+    })
+}
+
+/// Peeks an optional `company` field from raw JSON bytes without failing on malformed or
+/// incomplete request bodies so RBAC checks always run before body validation (`403` vs `422`).
+fn peek_company_from_body(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        v.get("company")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn is_uuid_like_str(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// Resolves a user/actor ID into a real human display name via `state.auth.store()` so drawing
+/// redlines and ECO impact rollups never expose raw user UUIDs.
+fn resolve_actor_display_name(
+    state: &V2State,
+    user_id: &str,
+    fallback_name: Option<&str>,
+) -> String {
+    let trimmed = user_id.trim();
+    if !trimmed.is_empty()
+        && let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed)
+    {
+        let dn = user.display_name.trim();
+        if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(dn) {
+            return dn.to_string();
+        }
+        let email = user.email.trim();
+        if !email.is_empty() && !email.eq_ignore_ascii_case("local-owner") {
+            return email.to_string();
+        }
+    }
+    if let Some(fb) = fallback_name.map(str::trim)
+        && !fb.is_empty()
+        && !fb.eq_ignore_ascii_case("local-owner")
+        && !is_uuid_like_str(fb)
+    {
+        return fb.to_string();
+    }
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("local-owner")
+        && !is_uuid_like_str(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    "Team Member".to_string()
+}
+
+fn fmt_money_2dp(d: Decimal) -> String {
+    let rounded = d.round_dp(2);
+    if rounded.is_zero() {
+        "0.00".to_string()
+    } else {
+        format!("{:.2}", rounded)
+    }
 }
 
 // ============================================================================
@@ -2561,6 +2658,918 @@ async fn delete_file_balloon(
         "deleted": deleted,
         "file_id": file_id,
         "balloon_id": balloon_id,
+    }))
+}
+
+// ============================================================================
+// 2D Drawing Redlining & Rev A vs Rev B Comparison
+// ============================================================================
+
+const DEFAULT_REDLINE_COLOR: &str = "#dc2626";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DrawingRedlineRecord {
+    redline_id: String,
+    file_id: String,
+    company: String,
+    kind: String,
+    page: u32,
+    x: f64,
+    y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    points: Option<Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    text: String,
+    color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eco_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    characteristic_no: Option<u32>,
+    status: String,
+    author_id: String,
+    author_name: String,
+    created_at: String,
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_by_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution_note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DrawingRedlinesQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDrawingRedlineBody {
+    #[serde(default)]
+    company: Option<String>,
+    kind: String,
+    #[serde(default = "default_page_one")]
+    page: u32,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default)]
+    points: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    label: Option<String>,
+    text: String,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
+    #[serde(default)]
+    characteristic_no: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateDrawingRedlineBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default)]
+    points: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    eco_id: Option<String>,
+    #[serde(default)]
+    characteristic_no: Option<u32>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    resolution_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareDrawingsQuery {
+    #[serde(default)]
+    company: Option<String>,
+    before_file_id: String,
+    after_file_id: String,
+}
+
+fn normalize_redline_kind(raw: &str) -> Result<String, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "callout" => Ok("callout".to_string()),
+        "revision_cloud" => Ok("revision_cloud".to_string()),
+        "note" => Ok("note".to_string()),
+        "dimension_mark" => Ok("dimension_mark".to_string()),
+        other => Err(ApiV2Err::validation(format!(
+            "unsupported redline kind '{other}'; expected callout, revision_cloud, note, or dimension_mark"
+        ))),
+    }
+}
+
+fn normalize_redline_status(raw: &str) -> Result<String, ApiV2Err> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok("open".to_string()),
+        "resolved" => Ok("resolved".to_string()),
+        other => Err(ApiV2Err::validation(format!(
+            "unsupported redline status '{other}'; expected open or resolved"
+        ))),
+    }
+}
+
+fn validate_normalized_coord(val: f64, field: &str) -> Result<(), ApiV2Err> {
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(ApiV2Err::validation(format!(
+            "'{field}' must be a finite normalized coordinate between 0.0 and 1.0"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_redline_points(points: &[[f64; 2]]) -> Result<(), ApiV2Err> {
+    for (idx, pt) in points.iter().enumerate() {
+        if !pt[0].is_finite()
+            || !pt[1].is_finite()
+            || !(0.0..=1.0).contains(&pt[0])
+            || !(0.0..=1.0).contains(&pt[1])
+        {
+            return Err(ApiV2Err::validation(format!(
+                "points[{idx}] must contain finite normalized coordinates between 0.0 and 1.0"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn replay_file_redlines(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    file_id: &str,
+) -> Result<Vec<DrawingRedlineRecord>, ApiV2Err> {
+    let mut events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("file".to_string()),
+            aggregate_id: Some(file_id.to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: BTreeMap<String, DrawingRedlineRecord> = BTreeMap::new();
+
+    for ev in events {
+        match ev.event_type.as_str() {
+            "drawing.redline_added" => {
+                let raw_val = ev.payload.get("redline").unwrap_or(&ev.payload);
+                if let Ok(mut rec) = serde_json::from_value::<DrawingRedlineRecord>(raw_val.clone())
+                {
+                    rec.author_name = resolve_actor_display_name(
+                        state,
+                        &rec.author_id,
+                        Some(&rec.author_name),
+                    );
+                    if let Some(ref r_by) = rec.resolved_by {
+                        rec.resolved_by_name = Some(resolve_actor_display_name(
+                            state,
+                            r_by,
+                            rec.resolved_by_name.as_deref(),
+                        ));
+                    }
+                    if !by_id.contains_key(&rec.redline_id) {
+                        order.push(rec.redline_id.clone());
+                    }
+                    by_id.insert(rec.redline_id.clone(), rec);
+                }
+            }
+            "drawing.redline_updated" => {
+                let raw_val = ev.payload.get("redline").unwrap_or(&ev.payload);
+                if let Ok(mut rec) = serde_json::from_value::<DrawingRedlineRecord>(raw_val.clone())
+                {
+                    if let Some(existing) = by_id.get(&rec.redline_id) {
+                        rec.author_id = existing.author_id.clone();
+                        rec.created_at = existing.created_at.clone();
+                    } else {
+                        order.push(rec.redline_id.clone());
+                    }
+                    rec.author_name = resolve_actor_display_name(
+                        state,
+                        &rec.author_id,
+                        Some(&rec.author_name),
+                    );
+                    if let Some(ref r_by) = rec.resolved_by {
+                        rec.resolved_by_name = Some(resolve_actor_display_name(
+                            state,
+                            r_by,
+                            rec.resolved_by_name.as_deref(),
+                        ));
+                    }
+                    by_id.insert(rec.redline_id.clone(), rec);
+                }
+            }
+            "drawing.redline_deleted" => {
+                if let Some(id) = ev.payload.get("redline_id").and_then(Value::as_str) {
+                    by_id.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_id.len());
+    for id in order {
+        if let Some(rec) = by_id.remove(&id) {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+async fn get_file_redlines(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<DrawingRedlinesQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let file_row = load_tenant_file_row(&db, &company, &file_id)?;
+
+    let status_filter = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_redline_status(raw)?),
+        None => None,
+    };
+    let kind_filter = match query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_redline_kind(raw)?),
+        None => None,
+    };
+    let eco_filter = query
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let all_redlines = replay_file_redlines(&state, &db, &company, &file_id)?;
+    let filtered: Vec<DrawingRedlineRecord> = all_redlines
+        .into_iter()
+        .filter(|r| query.page.is_none_or(|p| r.page == p))
+        .filter(|r| status_filter.as_deref().is_none_or(|st| r.status == st))
+        .filter(|r| kind_filter.as_deref().is_none_or(|k| r.kind == k))
+        .filter(|r| {
+            eco_filter
+                .as_deref()
+                .is_none_or(|eid| r.eco_id.as_deref() == Some(eid))
+        })
+        .collect();
+
+    let open_count = filtered.iter().filter(|r| r.status == "open").count();
+    let resolved_count = filtered.iter().filter(|r| r.status == "resolved").count();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "file_id": file_row.file_id,
+        "filename": file_row.filename,
+        "revision": file_row.revision,
+        "total": filtered.len(),
+        "open_count": open_count,
+        "resolved_count": resolved_count,
+        "redlines": filtered,
+    }))
+}
+
+async fn post_file_redline(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company_hint = query
+        .company
+        .clone()
+        .or_else(|| peek_company_from_body(&body));
+    let mut company = resolve_company_code(&db, &principal, company_hint.as_deref())?;
+    enforce_pdm_write(&principal, &company)?;
+
+    let req: CreateDrawingRedlineBody = parse_json_body(&body)?;
+    if let Some(ref body_co) = req.company {
+        company = resolve_company_code(&db, &principal, Some(body_co.as_str()))?;
+        enforce_pdm_write(&principal, &company)?;
+    }
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+
+    let kind = normalize_redline_kind(&req.kind)?;
+    if req.page == 0 {
+        return Err(ApiV2Err::validation("page must be >= 1"));
+    }
+    validate_normalized_coord(req.x, "x")?;
+    validate_normalized_coord(req.y, "y")?;
+    if let Some(w) = req.width {
+        validate_normalized_coord(w, "width")?;
+    }
+    if let Some(h) = req.height {
+        validate_normalized_coord(h, "height")?;
+    }
+    if let Some(ref pts) = req.points {
+        validate_redline_points(pts)?;
+    }
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(ApiV2Err::validation("redline text must not be empty"));
+    }
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let color = req
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REDLINE_COLOR)
+        .to_string();
+    let eco_id = req
+        .eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let now = Utc::now().to_rfc3339();
+    let author_name =
+        resolve_actor_display_name(&state, &principal.user_id, Some(&principal.display_name));
+    let record = DrawingRedlineRecord {
+        redline_id: format!("RDL-{}", Uuid::now_v7()),
+        file_id: file_id.clone(),
+        company: company.as_str().to_string(),
+        kind,
+        page: req.page,
+        x: req.x,
+        y: req.y,
+        width: req.width,
+        height: req.height,
+        points: req.points,
+        label,
+        text: text.to_string(),
+        color,
+        eco_id,
+        characteristic_no: req.characteristic_no,
+        status: "open".to_string(),
+        author_id: principal.user_id.clone(),
+        author_name: author_name.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+        resolved_by: None,
+        resolved_by_name: None,
+        resolved_at: None,
+        resolution_note: None,
+    };
+
+    let payload = serde_json::to_value(&record)
+        .map_err(|e| ApiV2Err::internal(format!("serializing drawing redline: {e}")))?;
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "file",
+        &file_id,
+        "drawing.redline_added",
+        payload,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "drawing.redline_added",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "redline_id": record.redline_id,
+            "eco_id": record.eco_id,
+            "actor": principal.user_id,
+            "actor_name": author_name,
+        }),
+    );
+
+    created_v2(json!({
+        "company": company.as_str(),
+        "file_id": file_id,
+        "redline_id": record.redline_id,
+        "redline": record,
+    }))
+}
+
+async fn patch_file_redline(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id, redline_id)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company_hint = query
+        .company
+        .clone()
+        .or_else(|| peek_company_from_body(&body));
+    let mut company = resolve_company_code(&db, &principal, company_hint.as_deref())?;
+    enforce_pdm_write(&principal, &company)?;
+
+    let req: UpdateDrawingRedlineBody = parse_json_body(&body)?;
+    if let Some(ref body_co) = req.company {
+        company = resolve_company_code(&db, &principal, Some(body_co.as_str()))?;
+        enforce_pdm_write(&principal, &company)?;
+    }
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+
+    let mut current = replay_file_redlines(&state, &db, &company, &file_id)?
+        .into_iter()
+        .find(|r| r.redline_id == redline_id)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "drawing redline '{redline_id}' not found on file '{file_id}'"
+            ))
+        })?;
+
+    if let Some(ref raw_kind) = req.kind {
+        current.kind = normalize_redline_kind(raw_kind)?;
+    }
+    if let Some(page) = req.page {
+        if page == 0 {
+            return Err(ApiV2Err::validation("page must be >= 1"));
+        }
+        current.page = page;
+    }
+    if let Some(x) = req.x {
+        validate_normalized_coord(x, "x")?;
+        current.x = x;
+    }
+    if let Some(y) = req.y {
+        validate_normalized_coord(y, "y")?;
+        current.y = y;
+    }
+    if let Some(w) = req.width {
+        validate_normalized_coord(w, "width")?;
+        current.width = Some(w);
+    }
+    if let Some(h) = req.height {
+        validate_normalized_coord(h, "height")?;
+        current.height = Some(h);
+    }
+    if let Some(ref pts) = req.points {
+        validate_redline_points(pts)?;
+        current.points = Some(pts.clone());
+    }
+    if let Some(ref raw_text) = req.text {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return Err(ApiV2Err::validation("redline text must not be empty"));
+        }
+        current.text = trimmed.to_string();
+    }
+    if let Some(ref raw_label) = req.label {
+        let trimmed = raw_label.trim();
+        current.label = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ref raw_color) = req.color {
+        let trimmed = raw_color.trim();
+        if trimmed.is_empty() {
+            return Err(ApiV2Err::validation("redline color must not be empty"));
+        }
+        current.color = trimmed.to_string();
+    }
+    if let Some(ref raw_eco) = req.eco_id {
+        let trimmed = raw_eco.trim();
+        current.eco_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(ch_no) = req.characteristic_no {
+        current.characteristic_no = Some(ch_no);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let actor_name =
+        resolve_actor_display_name(&state, &principal.user_id, Some(&principal.display_name));
+
+    if let Some(ref raw_status) = req.status {
+        let next_status = normalize_redline_status(raw_status)?;
+        current.status = next_status.clone();
+        if next_status == "resolved" {
+            current.resolved_by = Some(principal.user_id.clone());
+            current.resolved_by_name = Some(actor_name.clone());
+            current.resolved_at = Some(now.clone());
+            if let Some(ref note) = req.resolution_note {
+                let trimmed = note.trim();
+                current.resolution_note = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+        } else {
+            current.resolved_by = None;
+            current.resolved_by_name = None;
+            current.resolved_at = None;
+            current.resolution_note = None;
+        }
+    } else if let Some(ref note) = req.resolution_note {
+        let trimmed = note.trim();
+        current.resolution_note = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+
+    current.updated_at = now.clone();
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "file",
+        &file_id,
+        "drawing.redline_updated",
+        json!({
+            "redline_id": current.redline_id,
+            "file_id": file_id,
+            "redline": current,
+            "updated_by": principal.user_id,
+            "updated_by_name": actor_name,
+            "updated_at": now,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "drawing.redline_updated",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "redline_id": current.redline_id,
+            "status": current.status,
+            "actor": principal.user_id,
+            "actor_name": actor_name,
+        }),
+    );
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "file_id": file_id,
+        "redline_id": current.redline_id,
+        "redline": current,
+    }))
+}
+
+async fn delete_file_redline(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, file_id, redline_id)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_pdm_write(&principal, &company)?;
+
+    let _ = load_tenant_file_row(&db, &company, &file_id)?;
+
+    let existing = replay_file_redlines(&state, &db, &company, &file_id)?;
+    if !existing.iter().any(|r| r.redline_id == redline_id) {
+        return Err(ApiV2Err::not_found(format!(
+            "drawing redline '{redline_id}' not found on file '{file_id}'"
+        )));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let actor_name =
+        resolve_actor_display_name(&state, &principal.user_id, Some(&principal.display_name));
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "file",
+        &file_id,
+        "drawing.redline_deleted",
+        json!({
+            "redline_id": redline_id,
+            "file_id": file_id,
+            "deleted_by": principal.user_id,
+            "deleted_by_name": actor_name,
+            "deleted_at": now,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "drawing.redline_deleted",
+            "company": company.as_str(),
+            "file_id": file_id,
+            "redline_id": redline_id,
+            "actor": principal.user_id,
+            "actor_name": actor_name,
+        }),
+    );
+
+    ok_v2(json!({
+        "deleted": true,
+        "company": company.as_str(),
+        "file_id": file_id,
+        "redline_id": redline_id,
+    }))
+}
+
+fn drawing_compare_file_meta(row: &TenantFileRow, tenant: &str) -> Value {
+    let part_id = row
+        .linked_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    json!({
+        "file_id": row.file_id,
+        "filename": row.filename,
+        "revision": row.revision,
+        "sha256": row.sha256,
+        "byte_size": row.size_bytes,
+        "mime_type": row.mime_type,
+        "pdm_state": row.pdm_state,
+        "part_id": part_id,
+        "content_url": format!("/api/v2/tenants/{tenant}/files/{}", row.file_id),
+    })
+}
+
+fn format_revision_label(rev: Option<&str>, fallback: &str) -> String {
+    match rev.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if r.to_ascii_lowercase().starts_with("rev ") {
+                r.to_string()
+            } else {
+                format!("Rev {r}")
+            }
+        }
+        None => fallback.to_string(),
+    }
+}
+
+async fn get_cad_drawings_compare(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<CompareDrawingsQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let before_id = query.before_file_id.trim();
+    let after_id = query.after_file_id.trim();
+    if before_id.is_empty() || after_id.is_empty() {
+        return Err(ApiV2Err::validation(
+            "before_file_id and after_file_id query parameters are required",
+        ));
+    }
+
+    let before_row = load_tenant_file_row(&db, &company, before_id)?;
+    let after_row = load_tenant_file_row(&db, &company, after_id)?;
+
+    let content_changed = before_row.sha256 != after_row.sha256;
+
+    let before_balloons = db
+        .list_drawing_balloons(&company, &before_row.file_id)
+        .map_err(map_erp_err_v2)?;
+    let after_balloons = db
+        .list_drawing_balloons(&company, &after_row.file_id)
+        .map_err(map_erp_err_v2)?;
+
+    let before_by_no: BTreeMap<u32, &DrawingBalloonRow> =
+        before_balloons.iter().map(|b| (b.balloon_no, b)).collect();
+    let after_by_no: BTreeMap<u32, &DrawingBalloonRow> =
+        after_balloons.iter().map(|b| (b.balloon_no, b)).collect();
+
+    let mut added: Vec<DrawingBalloonRow> = Vec::new();
+    let mut removed: Vec<DrawingBalloonRow> = Vec::new();
+    let mut changed: Vec<Value> = Vec::new();
+    let mut unchanged_count: usize = 0;
+
+    for (&no, &after_b) in &after_by_no {
+        if let Some(&before_b) = before_by_no.get(&no) {
+            let mut changed_fields: Vec<&'static str> = Vec::new();
+            if before_b.label.trim() != after_b.label.trim() {
+                changed_fields.push("label");
+            }
+            if before_b.characteristic_id != after_b.characteristic_id {
+                changed_fields.push("characteristic_id");
+            }
+            if before_b.plan_id != after_b.plan_id {
+                changed_fields.push("plan_id");
+            }
+            if before_b.page != after_b.page {
+                changed_fields.push("page");
+            }
+            if (before_b.x_pct - after_b.x_pct).abs() > 0.01 {
+                changed_fields.push("x_pct");
+            }
+            if (before_b.y_pct - after_b.y_pct).abs() > 0.01 {
+                changed_fields.push("y_pct");
+            }
+            if changed_fields.is_empty() {
+                unchanged_count += 1;
+            } else {
+                changed.push(json!({
+                    "balloon_no": no,
+                    "before": before_b,
+                    "after": after_b,
+                    "changed_fields": changed_fields,
+                }));
+            }
+        } else {
+            added.push(after_b.clone());
+        }
+    }
+    for (&no, &before_b) in &before_by_no {
+        if !after_by_no.contains_key(&no) {
+            removed.push(before_b.clone());
+        }
+    }
+
+    let before_redlines = replay_file_redlines(&state, &db, &company, &before_row.file_id)?;
+    let after_redlines = replay_file_redlines(&state, &db, &company, &after_row.file_id)?;
+    let open_before_count = before_redlines
+        .iter()
+        .filter(|r| r.status == "open")
+        .count();
+    let open_after_count = after_redlines.iter().filter(|r| r.status == "open").count();
+    let resolved_after_count = after_redlines
+        .iter()
+        .filter(|r| r.status == "resolved")
+        .count();
+
+    let mut linked_eco_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref eid) = before_row.eco_id
+        && !eid.trim().is_empty()
+    {
+        linked_eco_ids.insert(eid.trim().to_string());
+    }
+    if let Some(ref eid) = after_row.eco_id
+        && !eid.trim().is_empty()
+    {
+        linked_eco_ids.insert(eid.trim().to_string());
+    }
+    for r in before_redlines.iter().chain(after_redlines.iter()) {
+        if let Some(ref eid) = r.eco_id
+            && !eid.trim().is_empty()
+        {
+            linked_eco_ids.insert(eid.trim().to_string());
+        }
+    }
+    for eco in load_company_ecos(&db, &company)? {
+        let matches_file = eco.before_file_id.as_deref() == Some(before_row.file_id.as_str())
+            || eco.after_file_id.as_deref() == Some(before_row.file_id.as_str())
+            || eco.before_file_id.as_deref() == Some(after_row.file_id.as_str())
+            || eco.after_file_id.as_deref() == Some(after_row.file_id.as_str());
+        if matches_file {
+            linked_eco_ids.insert(eco.eco_id);
+        }
+    }
+
+    let rev_before = format_revision_label(before_row.revision.as_deref(), "Before");
+    let rev_after = format_revision_label(after_row.revision.as_deref(), "After");
+    let mut summary_parts: Vec<String> = Vec::new();
+    if !content_changed {
+        summary_parts.push("file content unchanged".to_string());
+    }
+    if !changed.is_empty() {
+        let noun = if changed.len() == 1 {
+            "balloon dimension"
+        } else {
+            "balloon dimensions"
+        };
+        summary_parts.push(format!("{} {noun} changed", changed.len()));
+    }
+    if !added.is_empty() {
+        let suffix = if changed.is_empty() {
+            if added.len() == 1 {
+                "balloon added"
+            } else {
+                "balloons added"
+            }
+        } else {
+            "added"
+        };
+        summary_parts.push(format!("{} {suffix}", added.len()));
+    }
+    if !removed.is_empty() {
+        let suffix = if changed.is_empty() && added.is_empty() {
+            if removed.len() == 1 {
+                "balloon removed"
+            } else {
+                "balloons removed"
+            }
+        } else {
+            "removed"
+        };
+        summary_parts.push(format!("{} {suffix}", removed.len()));
+    }
+    if open_after_count > 0 {
+        let noun = if open_after_count == 1 {
+            "open redline"
+        } else {
+            "open redlines"
+        };
+        summary_parts.push(format!("{open_after_count} {noun}"));
+    }
+    if summary_parts.is_empty() {
+        summary_parts.push(if content_changed {
+            "drawing content updated with no balloon or redline changes".to_string()
+        } else {
+            "no drawing differences detected".to_string()
+        });
+    }
+    let summary = format!("{rev_before} -> {rev_after}: {}", summary_parts.join(", "));
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "before": drawing_compare_file_meta(&before_row, &tenant),
+        "after": drawing_compare_file_meta(&after_row, &tenant),
+        "content_changed": content_changed,
+        "balloon_diff": {
+            "added": added,
+            "removed": removed,
+            "changed": changed,
+            "unchanged_count": unchanged_count,
+        },
+        "redlines": {
+            "before": before_redlines,
+            "after": after_redlines,
+            "open_before_count": open_before_count,
+            "open_after_count": open_after_count,
+            "resolved_after_count": resolved_after_count,
+        },
+        "linked_eco_ids": linked_eco_ids.into_iter().collect::<Vec<_>>(),
+        "summary": summary,
     }))
 }
 
@@ -6713,6 +7722,7 @@ async fn get_ecm_eco_detail(
         &checklist,
     )?;
     let fit_gate_failures = evaluate_eco_fit_rule_gates(&db, &company, &eco)?;
+    let special_order_impact = compute_special_order_eco_impact(&state, &db, &company, &eco)?;
 
     ok_v2(json!({
         "company": company.as_str(),
@@ -6729,6 +7739,7 @@ async fn get_ecm_eco_detail(
         "open_work_orders": open_work_orders,
         "open_po_exposure": open_po_exposure,
         "fit_gate_failures": fit_gate_failures,
+        "special_order_impact": special_order_impact,
         "approval_progress": {
             "ready_to_approve": progress.ready_to_approve && fit_gate_failures.is_empty(),
             "remaining_stages": progress.remaining_stages,
@@ -6738,6 +7749,1255 @@ async fn get_ecm_eco_detail(
             "fit_gate_failures": fit_gate_failures,
         },
     }))
+}
+
+// ============================================================================
+// Special-Order ECO Impact Rollup & Sales Order Linkage
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct LinkEcoSalesOrderBody {
+    #[serde(default)]
+    company: Option<String>,
+    sales_order_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    customer_notified: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct ExplicitEcoSoLink {
+    reason: Option<String>,
+    customer_notified: bool,
+    linked_by: Option<String>,
+    linked_by_name: Option<String>,
+    linked_at: Option<String>,
+}
+
+struct ResolvedWorkCenterRates {
+    work_center_id: String,
+    work_center_name: Option<String>,
+    setup_hourly_rate: Decimal,
+    run_hourly_rate: Decimal,
+    rate_source: &'static str,
+}
+
+fn is_open_sales_order_status(status: SalesOrderStatus) -> bool {
+    matches!(
+        status,
+        SalesOrderStatus::Draft
+            | SalesOrderStatus::Confirmed
+            | SalesOrderStatus::InProduction
+            | SalesOrderStatus::PartiallyShipped
+    )
+}
+
+fn plant_mrp_lead_time_days(mrp: &PlantMrpSettings) -> u32 {
+    let base = mrp
+        .planned_delivery_days
+        .or(mrp.in_house_production_days)
+        .unwrap_or(0)
+        .max(mrp.lead_time_days);
+    if base > 0 {
+        base.saturating_add(mrp.gr_processing_days)
+    } else {
+        mrp.gr_processing_days
+    }
+}
+
+fn item_lead_time_days(item: &ItemRecord, preferred_plant: Option<&str>) -> u32 {
+    if let Some(plant) = preferred_plant
+        && let Some(mrp) = item.plant_mrp.get(plant)
+    {
+        return plant_mrp_lead_time_days(mrp);
+    }
+    item.plant_mrp
+        .values()
+        .map(plant_mrp_lead_time_days)
+        .max()
+        .unwrap_or(0)
+}
+
+fn select_primary_bom_for_parent<'a>(
+    boms: &[&'a BomRecord],
+    preferred_rev: Option<&str>,
+) -> Option<&'a BomRecord> {
+    if let Some(rev) = preferred_rev
+        && let Some(found) = boms.iter().copied().find(|b| b.revision.as_str() == rev)
+    {
+        return Some(found);
+    }
+    boms.iter()
+        .copied()
+        .max_by(|a, b| a.revision.as_str().cmp(b.revision.as_str()).then(a.id.cmp(&b.id)))
+}
+
+fn select_primary_routing_for_part<'a>(
+    routings: &[&'a RoutingRecord],
+    preferred_rev: Option<&str>,
+) -> Option<&'a RoutingRecord> {
+    if let Some(rev) = preferred_rev
+        && let Some(found) = routings.iter().copied().find(|r| r.revision.as_str() == rev)
+    {
+        return Some(found);
+    }
+    routings
+        .iter()
+        .copied()
+        .max_by(|a, b| a.revision.as_str().cmp(b.revision.as_str()).then(a.id.cmp(&b.id)))
+}
+
+fn collect_bom_descendants_recursive(
+    part_id: &str,
+    parent_multiplier: Decimal,
+    primary_bom_by_parent: &BTreeMap<String, &BomRecord>,
+    ancestors: &mut BTreeSet<String>,
+    out: &mut BTreeMap<String, Decimal>,
+    depth: usize,
+) {
+    if depth >= 12 {
+        return;
+    }
+    let Some(bom) = primary_bom_by_parent.get(part_id) else {
+        return;
+    };
+    let base = if bom.base_qty > Decimal::ZERO {
+        bom.base_qty
+    } else {
+        Decimal::ONE
+    };
+    for line in &bom.lines {
+        let comp = line.component_item_id.as_str().trim();
+        if comp.is_empty() || ancestors.contains(comp) {
+            continue;
+        }
+        let comp_qty = ((parent_multiplier * line.qty_per) / base).round_dp(6);
+        *out.entry(comp.to_string()).or_insert(Decimal::ZERO) += comp_qty;
+        ancestors.insert(comp.to_string());
+        collect_bom_descendants_recursive(
+            comp,
+            comp_qty,
+            primary_bom_by_parent,
+            ancestors,
+            out,
+            depth + 1,
+        );
+        ancestors.remove(comp);
+    }
+}
+
+fn collect_configured_bom_components(
+    val: &Value,
+    primary_bom_by_parent: &BTreeMap<String, &BomRecord>,
+    out: &mut BTreeMap<String, Decimal>,
+) {
+    let entries = match val {
+        Value::Array(arr) => Some(arr.as_slice()),
+        Value::Object(map) => map.get("lines").and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    };
+    let Some(items) = entries else {
+        return;
+    };
+    for entry in items {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let comp = obj
+            .get("component_item_id")
+            .or_else(|| obj.get("part_id"))
+            .or_else(|| obj.get("item_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(comp_id) = comp else {
+            continue;
+        };
+        let qty = obj
+            .get("qty_per")
+            .or_else(|| obj.get("qty"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.trim().parse::<Decimal>().ok())
+                    .or_else(|| v.as_i64().map(Decimal::from))
+                    .or_else(|| v.as_f64().and_then(|f| Decimal::try_from(f).ok()))
+            })
+            .filter(|q| *q > Decimal::ZERO)
+            .unwrap_or(Decimal::ONE);
+        *out.entry(comp_id.to_string()).or_insert(Decimal::ZERO) += qty;
+        let mut ancestors = BTreeSet::new();
+        ancestors.insert(comp_id.to_string());
+        collect_bom_descendants_recursive(
+            comp_id,
+            qty,
+            primary_bom_by_parent,
+            &mut ancestors,
+            out,
+            0,
+        );
+    }
+}
+
+fn resolve_work_center_rates(
+    wc_key: &str,
+    work_centers: &[WorkCenterRecord],
+) -> ResolvedWorkCenterRates {
+    let trimmed = wc_key.trim();
+    let default_rate = Decimal::from(DEFAULT_SHOP_LABOR_RATE_PER_HR);
+    let matched = if trimmed.is_empty() {
+        None
+    } else {
+        work_centers
+            .iter()
+            .find(|wc| wc.id == trimmed || wc.code == trimmed)
+            .or_else(|| {
+                work_centers.iter().find(|wc| {
+                    wc.id.eq_ignore_ascii_case(trimmed) || wc.code.eq_ignore_ascii_case(trimmed)
+                })
+            })
+    };
+
+    if let Some(wc) = matched {
+        let labor = wc.labor_rate_per_hr.max(Decimal::ZERO);
+        let setup_labor = wc
+            .setup_rate_per_hr
+            .filter(|r| *r > Decimal::ZERO)
+            .unwrap_or(labor);
+        let overhead = wc.machine_overhead_rate_per_hr.max(Decimal::ZERO);
+        let setup_total = setup_labor + overhead;
+        let run_total = labor + overhead;
+        if setup_total > Decimal::ZERO || run_total > Decimal::ZERO {
+            return ResolvedWorkCenterRates {
+                work_center_id: wc.id.clone(),
+                work_center_name: Some(wc.name.clone()),
+                setup_hourly_rate: if setup_total > Decimal::ZERO {
+                    setup_total
+                } else {
+                    run_total
+                },
+                run_hourly_rate: if run_total > Decimal::ZERO {
+                    run_total
+                } else {
+                    setup_total
+                },
+                rate_source: "work_center",
+            };
+        }
+        return ResolvedWorkCenterRates {
+            work_center_id: wc.id.clone(),
+            work_center_name: Some(wc.name.clone()),
+            setup_hourly_rate: default_rate,
+            run_hourly_rate: default_rate,
+            rate_source: "default_fallback_zero_wc_rate",
+        };
+    }
+
+    ResolvedWorkCenterRates {
+        work_center_id: if trimmed.is_empty() {
+            "WC-UNSPECIFIED".to_string()
+        } else {
+            trimmed.to_string()
+        },
+        work_center_name: None,
+        setup_hourly_rate: default_rate,
+        run_hourly_rate: default_rate,
+        rate_source: "default_fallback_missing_wc",
+    }
+}
+
+fn load_explicit_eco_so_links(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+) -> Result<BTreeMap<String, ExplicitEcoSoLink>, ApiV2Err> {
+    let mut links: BTreeMap<String, ExplicitEcoSoLink> = BTreeMap::new();
+    if let Some(ref header_so) = eco.sales_order_id {
+        let trimmed = header_so.trim();
+        if !trimmed.is_empty() {
+            links.insert(
+                trimmed.to_string(),
+                ExplicitEcoSoLink {
+                    reason: Some("Linked on ECO header".to_string()),
+                    customer_notified: false,
+                    linked_by: eco.drafted_by.clone(),
+                    linked_by_name: eco
+                        .drafted_by
+                        .as_deref()
+                        .map(|id| resolve_actor_display_name(state, id, None)),
+                    linked_at: eco.created_at.clone(),
+                },
+            );
+        }
+    }
+
+    let mut events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("eco".to_string()),
+            aggregate_id: Some(eco.eco_id.clone()),
+            event_type: Some("eco.sales_order_linked".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    events.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.occurred_at.cmp(&b.occurred_at)));
+
+    for ev in events {
+        let Some(so_id) = ev
+            .payload
+            .get("sales_order_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let reason = ev
+            .payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let customer_notified = ev
+            .payload
+            .get("customer_notified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let linked_by = ev
+            .payload
+            .get("linked_by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| (!ev.actor_id.trim().is_empty()).then(|| ev.actor_id.clone()));
+        let stored_name = ev
+            .payload
+            .get("linked_by_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let linked_by_name = linked_by
+            .as_deref()
+            .map(|id| resolve_actor_display_name(state, id, stored_name))
+            .or_else(|| stored_name.map(ToOwned::to_owned));
+        let linked_at = ev
+            .payload
+            .get("linked_at")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| Some(ev.occurred_at.to_rfc3339()));
+
+        links.insert(
+            so_id.to_string(),
+            ExplicitEcoSoLink {
+                reason,
+                customer_notified,
+                linked_by,
+                linked_by_name,
+                linked_at,
+            },
+        );
+    }
+
+    Ok(links)
+}
+
+fn compute_special_order_eco_impact(
+    state: &V2State,
+    db: &TenantDb,
+    company: &CompanyCode,
+    eco: &EcoRecord,
+) -> Result<Value, ApiV2Err> {
+    let all_items = list_all_master_cad::<ItemRecord>(db, company)?;
+    let all_boms = list_all_master_cad::<BomRecord>(db, company)?;
+    let all_routings = list_all_master_cad::<RoutingRecord>(db, company)?;
+    let all_work_centers = list_all_master_cad::<WorkCenterRecord>(db, company)?;
+    let all_sales_orders = list_all_master_cad::<SalesOrderRecord>(db, company)?;
+    let all_customers = list_all_master_cad::<CustomerRecord>(db, company)?;
+    let all_work_orders = list_all_master_cad::<WorkOrderRecord>(db, company)?;
+    let stock_ledger = StockLedger::project(db, company).map_err(map_erp_err_v2)?;
+    let explicit_links = load_explicit_eco_so_links(state, db, company, eco)?;
+
+    let item_by_id: BTreeMap<&str, &ItemRecord> =
+        all_items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let customer_by_id: BTreeMap<&str, &CustomerRecord> =
+        all_customers.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    let mut boms_by_parent_all: BTreeMap<String, Vec<&BomRecord>> = BTreeMap::new();
+    for b in &all_boms {
+        boms_by_parent_all
+            .entry(b.parent_item_id.as_str().to_string())
+            .or_default()
+            .push(b);
+    }
+    let mut primary_bom_by_parent: BTreeMap<String, &BomRecord> = BTreeMap::new();
+    for (parent_id, list) in &boms_by_parent_all {
+        let pref_rev = if parent_id == eco.part_id.as_str() {
+            Some(eco.from_rev.as_str())
+        } else {
+            None
+        };
+        if let Some(primary) = select_primary_bom_for_parent(list, pref_rev) {
+            primary_bom_by_parent.insert(parent_id.clone(), primary);
+        }
+    }
+
+    let mut affected_part_ids: BTreeSet<String> = BTreeSet::new();
+    affected_part_ids.insert(eco.part_id.as_str().to_string());
+    for ch in &eco.bom_changes {
+        let p = ch.part_id.as_str().trim();
+        if !p.is_empty() {
+            affected_part_ids.insert(p.to_string());
+        }
+        if let Some(ref repl) = ch.replacement_part_id {
+            let r = repl.as_str().trim();
+            if !r.is_empty() {
+                affected_part_ids.insert(r.to_string());
+            }
+        }
+    }
+
+    // Current BOM quantities for eco.part_id (per 1 unit of parent assembly).
+    let mut current_bom_qty_by_comp: BTreeMap<String, Decimal> = BTreeMap::new();
+    if let Some(parent_bom) = primary_bom_by_parent.get(eco.part_id.as_str()) {
+        let base = if parent_bom.base_qty > Decimal::ZERO {
+            parent_bom.base_qty
+        } else {
+            Decimal::ONE
+        };
+        for line in &parent_bom.lines {
+            let per_unit = (line.qty_per / base).round_dp(6);
+            *current_bom_qty_by_comp
+                .entry(line.component_item_id.as_str().to_string())
+                .or_insert(Decimal::ZERO) += per_unit;
+        }
+    }
+
+    // 1. Material Cost Delta (per unit) + incremental procurement requirements.
+    let mut material_changes: Vec<Value> = Vec::new();
+    let mut material_delta_per_unit_exact = Decimal::ZERO;
+    let mut extra_qty_per_unit_by_part: BTreeMap<String, Decimal> = BTreeMap::new();
+
+    for ch in &eco.bom_changes {
+        let comp_id = ch.part_id.as_str().trim();
+        let action_norm = match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" => "add",
+            "remove" => "remove",
+            "replace_part" | "replace" => "replace",
+            "change_qty" | "update_qty" => "change_qty",
+            _ => continue,
+        };
+        let comp_cost = item_by_id
+            .get(comp_id)
+            .map(|i| i.standard_unit_cost_6dp)
+            .unwrap_or(Decimal::ZERO);
+
+        match action_norm {
+            "add" => {
+                let qty_delta = ch.qty_per.unwrap_or(Decimal::ONE);
+                let cost_delta = (qty_delta * comp_cost).round_dp(6);
+                let lead_time = item_by_id
+                    .get(comp_id)
+                    .map(|i| item_lead_time_days(i, None))
+                    .unwrap_or(0);
+                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
+                material_delta_per_unit_exact += cost_delta;
+                if qty_delta > Decimal::ZERO {
+                    *extra_qty_per_unit_by_part
+                        .entry(comp_id.to_string())
+                        .or_insert(Decimal::ZERO) += qty_delta;
+                }
+                material_changes.push(json!({
+                    "action": "add",
+                    "parent_part_id": eco.part_id.as_str(),
+                    "component_part_id": comp_id,
+                    "old_qty": "0",
+                    "new_qty": qty_delta.normalize().to_string(),
+                    "qty_delta": qty_delta.normalize().to_string(),
+                    "unit_cost": fmt_money_2dp(comp_cost),
+                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
+                    "lead_time_days": lead_time,
+                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
+                    "note": ch.note,
+                }));
+            }
+            "remove" => {
+                let old_qty = ch
+                    .qty_per
+                    .or_else(|| current_bom_qty_by_comp.get(comp_id).copied())
+                    .unwrap_or(Decimal::ONE);
+                let qty_delta = -old_qty;
+                let cost_delta = (qty_delta * comp_cost).round_dp(6);
+                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
+                material_delta_per_unit_exact += cost_delta;
+                material_changes.push(json!({
+                    "action": "remove",
+                    "parent_part_id": eco.part_id.as_str(),
+                    "component_part_id": comp_id,
+                    "old_qty": old_qty.normalize().to_string(),
+                    "new_qty": "0",
+                    "qty_delta": qty_delta.normalize().to_string(),
+                    "unit_cost": fmt_money_2dp(comp_cost),
+                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
+                    "lead_time_days": 0u32,
+                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
+                    "note": ch.note,
+                }));
+            }
+            "replace" => {
+                let repl_id = ch
+                    .replacement_part_id
+                    .as_ref()
+                    .map(|p| p.as_str().trim())
+                    .unwrap_or("");
+                let old_qty = current_bom_qty_by_comp
+                    .get(comp_id)
+                    .copied()
+                    .or(ch.qty_per)
+                    .unwrap_or(Decimal::ONE);
+                let new_qty = ch.qty_per.unwrap_or(old_qty);
+                let qty_delta = new_qty - old_qty;
+                let new_cost = item_by_id
+                    .get(repl_id)
+                    .map(|i| i.standard_unit_cost_6dp)
+                    .unwrap_or(Decimal::ZERO);
+                let cost_delta = (new_qty * new_cost - old_qty * comp_cost).round_dp(6);
+                let lead_time = item_by_id
+                    .get(repl_id)
+                    .map(|i| item_lead_time_days(i, None))
+                    .unwrap_or(0);
+                let avail_stock = if repl_id.is_empty() {
+                    Decimal::ZERO
+                } else {
+                    stock_ledger.part_summary(&PartId::new(repl_id)).available
+                };
+                material_delta_per_unit_exact += cost_delta;
+                if !repl_id.is_empty() && new_qty > Decimal::ZERO {
+                    *extra_qty_per_unit_by_part
+                        .entry(repl_id.to_string())
+                        .or_insert(Decimal::ZERO) += new_qty;
+                }
+                material_changes.push(json!({
+                    "action": "replace",
+                    "parent_part_id": eco.part_id.as_str(),
+                    "component_part_id": comp_id,
+                    "replaced_by_part_id": (!repl_id.is_empty()).then_some(repl_id),
+                    "old_qty": old_qty.normalize().to_string(),
+                    "new_qty": new_qty.normalize().to_string(),
+                    "qty_delta": qty_delta.normalize().to_string(),
+                    "old_unit_cost": fmt_money_2dp(comp_cost),
+                    "unit_cost": fmt_money_2dp(new_cost),
+                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
+                    "lead_time_days": lead_time,
+                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
+                    "note": ch.note,
+                }));
+            }
+            "change_qty" => {
+                let old_qty = current_bom_qty_by_comp
+                    .get(comp_id)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let new_qty = ch.qty_per.unwrap_or(old_qty);
+                let qty_delta = new_qty - old_qty;
+                let cost_delta = (qty_delta * comp_cost).round_dp(6);
+                let lead_time = if qty_delta > Decimal::ZERO {
+                    item_by_id
+                        .get(comp_id)
+                        .map(|i| item_lead_time_days(i, None))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
+                material_delta_per_unit_exact += cost_delta;
+                if qty_delta > Decimal::ZERO {
+                    *extra_qty_per_unit_by_part
+                        .entry(comp_id.to_string())
+                        .or_insert(Decimal::ZERO) += qty_delta;
+                }
+                material_changes.push(json!({
+                    "action": "change_qty",
+                    "parent_part_id": eco.part_id.as_str(),
+                    "component_part_id": comp_id,
+                    "old_qty": old_qty.normalize().to_string(),
+                    "new_qty": new_qty.normalize().to_string(),
+                    "qty_delta": qty_delta.normalize().to_string(),
+                    "unit_cost": fmt_money_2dp(comp_cost),
+                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
+                    "lead_time_days": lead_time,
+                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
+                    "note": ch.note,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Routing Labor & Setup Cost Delta against WorkCenterRecord rates.
+    let part_routings: Vec<&RoutingRecord> = all_routings
+        .iter()
+        .filter(|r| r.item_id == eco.part_id)
+        .collect();
+    let existing_ops_by_seq: BTreeMap<u32, &RoutingOpRecord> =
+        select_primary_routing_for_part(&part_routings, Some(eco.from_rev.as_str()))
+            .map(|r| r.ops.iter().map(|op| (op.op_seq, op)).collect())
+            .unwrap_or_default();
+
+    let mut routing_changes: Vec<Value> = Vec::new();
+    let mut setup_minutes_delta = Decimal::ZERO;
+    let mut run_minutes_delta_per_unit = Decimal::ZERO;
+    let mut setup_cost_delta_per_batch_exact = Decimal::ZERO;
+    let mut labor_cost_delta_per_unit_exact = Decimal::ZERO;
+
+    for ch in &eco.routing_changes {
+        let action_norm = match ch.action.trim().to_ascii_lowercase().as_str() {
+            "add" => "add",
+            "update" | "modify" => "update",
+            "remove" | "delete" => "remove",
+            _ => continue,
+        };
+        let existing_op = existing_ops_by_seq.get(&ch.seq).copied();
+        let before_wc_key = existing_op
+            .map(|o| o.work_center_id.as_str())
+            .or(ch.work_center.as_deref())
+            .unwrap_or("");
+        let after_wc_key = ch
+            .work_center
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing_op.map(|o| o.work_center_id.as_str()))
+            .unwrap_or("");
+
+        let before_wc = resolve_work_center_rates(before_wc_key, &all_work_centers);
+        let after_wc = resolve_work_center_rates(after_wc_key, &all_work_centers);
+
+        let (before_setup_min, before_run_min, after_setup_min, after_run_min) = match action_norm {
+            "add" => {
+                let bs = existing_op.map(|o| o.setup_minutes).unwrap_or(Decimal::ZERO);
+                let br = existing_op
+                    .map(|o| o.run_minutes_per_unit)
+                    .unwrap_or(Decimal::ZERO);
+                let as_m = ch.setup_min.unwrap_or(bs);
+                let ar_m = ch.run_min_per_unit.unwrap_or(br);
+                (bs, br, as_m, ar_m)
+            }
+            "update" => {
+                let bs = existing_op.map(|o| o.setup_minutes).unwrap_or(Decimal::ZERO);
+                let br = existing_op
+                    .map(|o| o.run_minutes_per_unit)
+                    .unwrap_or(Decimal::ZERO);
+                let as_m = ch.setup_min.unwrap_or(bs);
+                let ar_m = ch.run_min_per_unit.unwrap_or(br);
+                (bs, br, as_m, ar_m)
+            }
+            "remove" => {
+                let bs = existing_op
+                    .map(|o| o.setup_minutes)
+                    .or(ch.setup_min)
+                    .unwrap_or(Decimal::ZERO);
+                let br = existing_op
+                    .map(|o| o.run_minutes_per_unit)
+                    .or(ch.run_min_per_unit)
+                    .unwrap_or(Decimal::ZERO);
+                (bs, br, Decimal::ZERO, Decimal::ZERO)
+            }
+            _ => continue,
+        };
+
+        let before_setup_cost =
+            ((before_setup_min * before_wc.setup_hourly_rate) / Decimal::from(60)).round_dp(6);
+        let after_setup_cost =
+            ((after_setup_min * after_wc.setup_hourly_rate) / Decimal::from(60)).round_dp(6);
+        let before_run_cost =
+            ((before_run_min * before_wc.run_hourly_rate) / Decimal::from(60)).round_dp(6);
+        let after_run_cost =
+            ((after_run_min * after_wc.run_hourly_rate) / Decimal::from(60)).round_dp(6);
+
+        let op_setup_min_delta = after_setup_min - before_setup_min;
+        let op_run_min_delta = after_run_min - before_run_min;
+        let op_setup_cost_delta = (after_setup_cost - before_setup_cost).round_dp(6);
+        let op_labor_cost_delta = (after_run_cost - before_run_cost).round_dp(6);
+
+        setup_minutes_delta += op_setup_min_delta;
+        run_minutes_delta_per_unit += op_run_min_delta;
+        setup_cost_delta_per_batch_exact += op_setup_cost_delta;
+        labor_cost_delta_per_unit_exact += op_labor_cost_delta;
+
+        let display_wc = if action_norm == "remove" {
+            &before_wc
+        } else {
+            &after_wc
+        };
+        let resolved_op_name = ch
+            .op_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| existing_op.map(|o| o.name.clone()))
+            .unwrap_or_else(|| format!("Operation {}", ch.seq));
+
+        routing_changes.push(json!({
+            "action": action_norm,
+            "part_id": eco.part_id.as_str(),
+            "seq": ch.seq,
+            "op_name": resolved_op_name,
+            "work_center_id": display_wc.work_center_id,
+            "work_center_name": display_wc.work_center_name,
+            "rate_source": display_wc.rate_source,
+            "setup_hourly_rate": fmt_money_2dp(display_wc.setup_hourly_rate),
+            "run_hourly_rate": fmt_money_2dp(display_wc.run_hourly_rate),
+            "before_setup_min": before_setup_min.normalize().to_string(),
+            "after_setup_min": after_setup_min.normalize().to_string(),
+            "setup_minutes_delta": op_setup_min_delta.normalize().to_string(),
+            "before_run_min_per_unit": before_run_min.normalize().to_string(),
+            "after_run_min_per_unit": after_run_min.normalize().to_string(),
+            "run_minutes_delta_per_unit": op_run_min_delta.normalize().to_string(),
+            "setup_cost_delta_per_batch": fmt_money_2dp(op_setup_cost_delta),
+            "labor_cost_delta_per_unit": fmt_money_2dp(op_labor_cost_delta),
+            "note": ch.note,
+        }));
+    }
+
+    // Map linked MTO WorkOrders by sales_order_id for special-order classification.
+    let mut linked_wos_by_so: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for wo in &all_work_orders {
+        if let Some(ref so_id) = wo.sales_order_id {
+            let trimmed = so_id.trim();
+            if !trimmed.is_empty() {
+                linked_wos_by_so
+                    .entry(trimmed.to_string())
+                    .or_default()
+                    .push(wo.id.clone());
+            }
+        }
+    }
+
+    // 3. Discover impacted Sales Orders (explicitly linked OR auto-matched via BOM/item/configured SKU).
+    struct CandidateSo<'a> {
+        so: &'a SalesOrderRecord,
+        explicit_link: Option<&'a ExplicitEcoSoLink>,
+        impacted_qty: Decimal,
+        original_promised_date: Option<NaiveDate>,
+    }
+
+    let mut candidates: Vec<CandidateSo<'_>> = Vec::new();
+    for so in &all_sales_orders {
+        let explicit_link = explicit_links.get(&so.id);
+        let is_explicit = explicit_link.is_some();
+
+        if is_explicit {
+            if matches!(so.status, SalesOrderStatus::Closed | SalesOrderStatus::Cancelled) {
+                continue;
+            }
+        } else if !is_open_sales_order_status(so.status) {
+            continue;
+        }
+
+        let mut matched_qty = Decimal::ZERO;
+        let mut matched_any_line = false;
+        let mut earliest_matched_line_date: Option<NaiveDate> = None;
+
+        for line in &so.lines {
+            let open_line_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+            let sku_matches_eco_part = line
+                .configured_sku
+                .as_deref()
+                .is_some_and(|s| s.trim() == eco.part_id.as_str());
+            let direct_eco_match = line.item_id == eco.part_id || sku_matches_eco_part;
+
+            let line_contribution = if direct_eco_match {
+                matched_any_line = true;
+                open_line_qty
+            } else {
+                let mut descendants: BTreeMap<String, Decimal> = BTreeMap::new();
+                let mut ancestors = BTreeSet::new();
+                ancestors.insert(line.item_id.as_str().to_string());
+                collect_bom_descendants_recursive(
+                    line.item_id.as_str(),
+                    Decimal::ONE,
+                    &primary_bom_by_parent,
+                    &mut ancestors,
+                    &mut descendants,
+                    0,
+                );
+                if let Some(ref cfg_sku) = line.configured_sku {
+                    let s = cfg_sku.trim();
+                    if !s.is_empty() && s != line.item_id.as_str() {
+                        let mut sku_anc = BTreeSet::new();
+                        sku_anc.insert(s.to_string());
+                        collect_bom_descendants_recursive(
+                            s,
+                            Decimal::ONE,
+                            &primary_bom_by_parent,
+                            &mut sku_anc,
+                            &mut descendants,
+                            0,
+                        );
+                    }
+                }
+                if let Some(ref cfg_bom) = line.configured_bom_json {
+                    collect_configured_bom_components(
+                        cfg_bom,
+                        &primary_bom_by_parent,
+                        &mut descendants,
+                    );
+                }
+
+                if let Some(&eco_part_mult) = descendants.get(eco.part_id.as_str())
+                    && eco_part_mult > Decimal::ZERO
+                {
+                    matched_any_line = true;
+                    (open_line_qty * eco_part_mult).round_dp(6)
+                } else if affected_part_ids.contains(line.item_id.as_str())
+                    || line
+                        .configured_sku
+                        .as_deref()
+                        .is_some_and(|s| affected_part_ids.contains(s.trim()))
+                    || descendants.keys().any(|k| affected_part_ids.contains(k))
+                {
+                    matched_any_line = true;
+                    open_line_qty
+                } else {
+                    Decimal::ZERO
+                }
+            };
+
+            if line_contribution > Decimal::ZERO {
+                matched_qty += line_contribution;
+                if let Some(ld) = line.requested_date {
+                    earliest_matched_line_date = Some(match earliest_matched_line_date {
+                        Some(cur) => cur.min(ld),
+                        None => ld,
+                    });
+                }
+            }
+        }
+
+        let impacted_qty = if is_explicit {
+            if matched_qty > Decimal::ZERO {
+                matched_qty
+            } else {
+                let open_total: Decimal = so
+                    .lines
+                    .iter()
+                    .map(|l| (l.qty_ordered - l.qty_shipped).max(Decimal::ZERO))
+                    .sum();
+                if open_total > Decimal::ZERO {
+                    open_total
+                } else {
+                    let ordered_total: Decimal = so.lines.iter().map(|l| l.qty_ordered).sum();
+                    if ordered_total > Decimal::ZERO {
+                        ordered_total
+                    } else {
+                        Decimal::ONE
+                    }
+                }
+            }
+        } else if matched_any_line && matched_qty > Decimal::ZERO {
+            matched_qty
+        } else {
+            continue;
+        };
+
+        let original_promised_date = so.requested_date.or(earliest_matched_line_date).or_else(|| {
+            so.lines
+                .iter()
+                .filter_map(|l| l.requested_date)
+                .min()
+        });
+
+        candidates.push(CandidateSo {
+            so,
+            explicit_link,
+            impacted_qty,
+            original_promised_date,
+        });
+    }
+
+    // Deterministic ATP/FIFO order by promised ship date, then SO ID.
+    candidates.sort_by(|a, b| {
+        a.original_promised_date
+            .cmp(&b.original_promised_date)
+            .then(a.so.id.cmp(&b.so.id))
+    });
+
+    // Track remaining unrestricted stock across impacted SOs for material shortage/slip checks.
+    let mut remaining_unrestricted_by_part: BTreeMap<String, Decimal> = extra_qty_per_unit_by_part
+        .keys()
+        .map(|part_id| {
+            let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
+            (part_id.clone(), avail)
+        })
+        .collect();
+
+    let mut impacted_sales_orders: Vec<Value> = Vec::with_capacity(candidates.len());
+    let mut total_cost_delta_across_orders = Decimal::ZERO;
+    let mut total_margin_delta_across_orders = Decimal::ZERO;
+    let mut max_delivery_slip_days: u32 = 0;
+    let mut max_material_lead_time_days: u32 = 0;
+    let mut max_routing_schedule_days: u32 = 0;
+    let mut total_special_orders: usize = 0;
+
+    for cand in candidates {
+        let so = cand.so;
+        let impacted_qty = cand.impacted_qty;
+        let order_total: Decimal = so
+            .lines
+            .iter()
+            .map(|l| (l.qty_ordered * l.unit_price).round_dp(2))
+            .sum();
+
+        let material_ext = (material_delta_per_unit_exact * impacted_qty).round_dp(2);
+        let labor_ext = (labor_cost_delta_per_unit_exact * impacted_qty).round_dp(2);
+        let setup_ext = setup_cost_delta_per_batch_exact.round_dp(2);
+        let total_cost_delta = (material_ext + labor_ext + setup_ext).round_dp(2);
+        let margin_delta = (-total_cost_delta).round_dp(2);
+
+        // Per-SO material lead-time slip check against live unrestricted stock.
+        let mut so_material_lead_time_days: u32 = 0;
+        let mut short_components: Vec<Value> = Vec::new();
+        for (part_id, extra_per_unit) in &extra_qty_per_unit_by_part {
+            let req_qty = (*extra_per_unit * impacted_qty).max(Decimal::ZERO);
+            if req_qty <= Decimal::ZERO {
+                continue;
+            }
+            let avail = remaining_unrestricted_by_part
+                .get(part_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if avail >= req_qty {
+                remaining_unrestricted_by_part.insert(part_id.clone(), avail - req_qty);
+            } else {
+                let shortage = (req_qty - avail).max(Decimal::ZERO);
+                remaining_unrestricted_by_part.insert(part_id.clone(), Decimal::ZERO);
+                let lt = item_by_id
+                    .get(part_id.as_str())
+                    .map(|i| item_lead_time_days(i, Some(so.plant_id.as_str())))
+                    .unwrap_or(0);
+                so_material_lead_time_days = so_material_lead_time_days.max(lt);
+                short_components.push(json!({
+                    "part_id": part_id,
+                    "required_qty": req_qty.normalize().to_string(),
+                    "available_unrestricted": avail.normalize().to_string(),
+                    "shortage_qty": shortage.normalize().to_string(),
+                    "lead_time_days": lt,
+                }));
+            }
+        }
+
+        // Per-SO routing schedule slip: ceil((max(0, setup_delta) + max(0, run_delta * qty)) / 480).
+        let added_setup_min = setup_minutes_delta.max(Decimal::ZERO);
+        let added_run_min = (run_minutes_delta_per_unit * impacted_qty).max(Decimal::ZERO);
+        let added_shop_min = added_setup_min + added_run_min;
+        let so_routing_schedule_days = if added_shop_min > Decimal::ZERO {
+            (added_shop_min / Decimal::from(SHIFT_MINUTES_PER_DAY))
+                .ceil()
+                .to_u32()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let (delivery_slip_days, slip_rule) =
+            if so_material_lead_time_days > 0 && so_routing_schedule_days > 0 {
+                (
+                    so_material_lead_time_days.saturating_add(so_routing_schedule_days),
+                    "sequential_material_then_routing",
+                )
+            } else if so_material_lead_time_days > 0 {
+                (so_material_lead_time_days, "material_lead_time_only")
+            } else if so_routing_schedule_days > 0 {
+                (so_routing_schedule_days, "routing_capacity_only")
+            } else {
+                (0, "no_schedule_slip")
+            };
+
+        let revised_projected_ship_date = cand
+            .original_promised_date
+            .map(|d| (d + Duration::days(i64::from(delivery_slip_days))).to_string());
+
+        let linked_wos = linked_wos_by_so.get(&so.id).cloned().unwrap_or_default();
+        let link_source = if cand.explicit_link.is_some() {
+            "explicit"
+        } else {
+            "auto_bom_match"
+        };
+        let is_special_order = cand.explicit_link.is_some()
+            || so.lines.iter().any(|l| {
+                l.is_configured_mto
+                    || l.configured_sku.is_some()
+                    || l.configuration_json.is_some()
+            })
+            || !linked_wos.is_empty();
+        if is_special_order {
+            total_special_orders += 1;
+        }
+
+        let customer_name = customer_by_id
+            .get(so.customer_id.as_str())
+            .map(|c| c.name.clone())
+            .or_else(|| so.partners.as_ref().and_then(|p| p.sold_to.clone()))
+            .unwrap_or_else(|| so.customer_id.as_str().to_string());
+        let customer_notified = cand
+            .explicit_link
+            .is_some_and(|l| l.customer_notified);
+
+        total_cost_delta_across_orders += total_cost_delta;
+        total_margin_delta_across_orders += margin_delta;
+        max_delivery_slip_days = max_delivery_slip_days.max(delivery_slip_days);
+        max_material_lead_time_days = max_material_lead_time_days.max(so_material_lead_time_days);
+        max_routing_schedule_days = max_routing_schedule_days.max(so_routing_schedule_days);
+
+        impacted_sales_orders.push(json!({
+            "sales_order_id": so.id,
+            "customer_id": so.customer_id.as_str(),
+            "customer_name": customer_name,
+            "customer_po_number": so.customer_po,
+            "status": so.status.as_str(),
+            "link_source": link_source,
+            "is_special_order": is_special_order,
+            "impacted_qty": impacted_qty.normalize().to_string(),
+            "order_total": fmt_money_2dp(order_total),
+            "material_cost_delta_extended": fmt_money_2dp(material_ext),
+            "labor_cost_delta_extended": fmt_money_2dp(labor_ext),
+            "setup_cost_delta": fmt_money_2dp(setup_ext),
+            "total_cost_delta": fmt_money_2dp(total_cost_delta),
+            "margin_delta": fmt_money_2dp(margin_delta),
+            "original_promised_date": cand.original_promised_date.map(|d| d.to_string()),
+            "delivery_slip_days": delivery_slip_days,
+            "revised_projected_ship_date": revised_projected_ship_date,
+            "customer_notified": customer_notified,
+            "linked_work_order_ids": linked_wos,
+            "linked_reason": cand.explicit_link.and_then(|l| l.reason.clone()),
+            "linked_by": cand.explicit_link.and_then(|l| l.linked_by.clone()),
+            "linked_by_name": cand.explicit_link.and_then(|l| l.linked_by_name.clone()),
+            "linked_at": cand.explicit_link.and_then(|l| l.linked_at.clone()),
+            "slip_breakdown": {
+                "material_lead_time_delta_days": so_material_lead_time_days,
+                "routing_schedule_delta_days": so_routing_schedule_days,
+                "slip_rule": slip_rule,
+                "shift_minutes_per_day": SHIFT_MINUTES_PER_DAY,
+                "short_components": short_components,
+            },
+        }));
+    }
+
+    // 1-unit engineering baseline when no open SOs are impacted yet.
+    let (agg_material_lt_days, agg_routing_days, estimated_slip_days, agg_slip_rule) =
+        if !impacted_sales_orders.is_empty() {
+            let rule = if max_material_lead_time_days > 0 && max_routing_schedule_days > 0 {
+                "sequential_material_then_routing"
+            } else if max_material_lead_time_days > 0 {
+                "material_lead_time_only"
+            } else if max_routing_schedule_days > 0 {
+                "routing_capacity_only"
+            } else {
+                "no_schedule_slip"
+            };
+            (
+                max_material_lead_time_days,
+                max_routing_schedule_days,
+                max_delivery_slip_days,
+                rule,
+            )
+        } else {
+            let mut base_mat_lt: u32 = 0;
+            for (part_id, extra_per_unit) in &extra_qty_per_unit_by_part {
+                if *extra_per_unit <= Decimal::ZERO {
+                    continue;
+                }
+                let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
+                if avail < *extra_per_unit {
+                    let lt = item_by_id
+                        .get(part_id.as_str())
+                        .map(|i| item_lead_time_days(i, None))
+                        .unwrap_or(0);
+                    base_mat_lt = base_mat_lt.max(lt);
+                }
+            }
+            let base_shop_min = setup_minutes_delta.max(Decimal::ZERO)
+                + run_minutes_delta_per_unit.max(Decimal::ZERO);
+            let base_routing_days = if base_shop_min > Decimal::ZERO {
+                (base_shop_min / Decimal::from(SHIFT_MINUTES_PER_DAY))
+                    .ceil()
+                    .to_u32()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let (est, rule) = if base_mat_lt > 0 && base_routing_days > 0 {
+                (
+                    base_mat_lt.saturating_add(base_routing_days),
+                    "sequential_material_then_routing",
+                )
+            } else if base_mat_lt > 0 {
+                (base_mat_lt, "material_lead_time_only")
+            } else if base_routing_days > 0 {
+                (base_routing_days, "routing_capacity_only")
+            } else {
+                (0, "no_schedule_slip")
+            };
+            (base_mat_lt, base_routing_days, est, rule)
+        };
+
+    Ok(json!({
+        "company": company.as_str(),
+        "eco_id": eco.eco_id,
+        "part_id": eco.part_id.as_str(),
+        "from_rev": eco.from_rev.as_str(),
+        "to_rev": eco.to_rev.as_str(),
+        "affected_part_ids": affected_part_ids.into_iter().collect::<Vec<_>>(),
+        "material_cost_delta_per_unit": fmt_money_2dp(material_delta_per_unit_exact),
+        "labor_cost_delta_per_unit": fmt_money_2dp(labor_cost_delta_per_unit_exact),
+        "setup_cost_delta_per_batch": fmt_money_2dp(setup_cost_delta_per_batch_exact),
+        "setup_minutes_delta": setup_minutes_delta.normalize().to_string(),
+        "run_minutes_delta_per_unit": run_minutes_delta_per_unit.normalize().to_string(),
+        "material_lead_time_delta_days": agg_material_lt_days,
+        "routing_schedule_delta_days": agg_routing_days,
+        "estimated_slip_days": estimated_slip_days,
+        "slip_breakdown": {
+            "material_lead_time_delta_days": agg_material_lt_days,
+            "routing_schedule_delta_days": agg_routing_days,
+            "estimated_slip_days": estimated_slip_days,
+            "shift_minutes_per_day": SHIFT_MINUTES_PER_DAY,
+            "slip_rule": agg_slip_rule,
+        },
+        "total_impacted_sales_orders": impacted_sales_orders.len(),
+        "total_special_orders": total_special_orders,
+        "total_cost_delta_across_orders": fmt_money_2dp(total_cost_delta_across_orders),
+        "total_margin_delta_across_orders": fmt_money_2dp(total_margin_delta_across_orders),
+        "max_delivery_slip_days": max_delivery_slip_days,
+        "material_changes": material_changes,
+        "routing_changes": routing_changes,
+        "impacted_sales_orders": impacted_sales_orders,
+    }))
+}
+
+async fn post_ecm_eco_link_sales_order(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company_hint = query
+        .company
+        .clone()
+        .or_else(|| peek_company_from_body(&body));
+    let mut company = resolve_company_code(&db, &principal, company_hint.as_deref())?;
+    enforce_eco_so_link_write(&principal, &company)?;
+
+    let req: LinkEcoSalesOrderBody = parse_json_body(&body)?;
+    if let Some(ref body_co) = req.company {
+        company = resolve_company_code(&db, &principal, Some(body_co.as_str()))?;
+        enforce_eco_so_link_write(&principal, &company)?;
+    }
+
+    let sales_order_id = req.sales_order_id.trim();
+    if sales_order_id.is_empty() {
+        return Err(ApiV2Err::validation("sales_order_id must not be empty"));
+    }
+
+    let eco = find_company_eco(&db, &company, &eco_id)?;
+    let so = db
+        .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, sales_order_id))
+        .map_err(map_erp_err_v2)?
+        .filter(|s| s.data.company == company)
+        .map(|s| s.data)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "Sales order '{sales_order_id}' not found in company '{}'",
+                company.as_str()
+            ))
+        })?;
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let customer_notified = req.customer_notified.unwrap_or(false);
+    let linked_by_name =
+        resolve_actor_display_name(&state, &principal.user_id, Some(&principal.display_name));
+    let linked_at = Utc::now().to_rfc3339();
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        CAD_WRITER_ID,
+        "eco",
+        &eco.eco_id,
+        "eco.sales_order_linked",
+        json!({
+            "eco_id": eco.eco_id,
+            "sales_order_id": so.id,
+            "customer_id": so.customer_id.as_str(),
+            "reason": reason,
+            "customer_notified": customer_notified,
+            "linked_by": principal.user_id,
+            "linked_by_name": linked_by_name,
+            "linked_at": linked_at,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "eco.sales_order_linked",
+            "company": company.as_str(),
+            "eco_id": eco.eco_id,
+            "sales_order_id": so.id,
+            "customer_notified": customer_notified,
+            "actor": principal.user_id,
+            "actor_name": linked_by_name,
+        }),
+    );
+
+    let special_order_impact = compute_special_order_eco_impact(&state, &db, &company, &eco)?;
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "eco_id": eco.eco_id,
+        "sales_order_id": so.id,
+        "customer_id": so.customer_id.as_str(),
+        "reason": reason,
+        "customer_notified": customer_notified,
+        "linked_by": principal.user_id,
+        "linked_by_name": linked_by_name,
+        "linked_at": linked_at,
+        "special_order_impact": special_order_impact,
+    }))
+}
+
+async fn get_ecm_eco_special_order_impact(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, eco_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyOnlyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let eco = find_company_eco(&db, &company, &eco_id)?;
+    let impact = compute_special_order_eco_impact(&state, &db, &company, &eco)?;
+    ok_v2(impact)
 }
 
 async fn patch_ecm_eco(
@@ -9968,6 +12228,18 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             "/tenants/{tenant}/files/{file_id}/balloons/{balloon_id}",
             delete(delete_file_balloon),
         )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/redlines",
+            get(get_file_redlines).post(post_file_redline),
+        )
+        .route(
+            "/tenants/{tenant}/files/{file_id}/redlines/{redline_id}",
+            patch(patch_file_redline).delete(delete_file_redline),
+        )
+        .route(
+            "/tenants/{tenant}/cad/drawings/compare",
+            get(get_cad_drawings_compare),
+        )
         // 3D Models, Fit, Clash Scan, Persisted Fit Rules/Runs, Print & Stock Overlay
         .route(
             "/tenants/{tenant}/cad/models/{file_id}",
@@ -10046,6 +12318,14 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/ecm/ecos/{id}/push-work-orders",
             post(post_ecm_eco_push_work_orders),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/link-sales-order",
+            post(post_ecm_eco_link_sales_order),
+        )
+        .route(
+            "/tenants/{tenant}/ecm/ecos/{id}/special-order-impact",
+            get(get_ecm_eco_special_order_impact),
         )
         // ETO Projects & Progressive BOM Maturity Gates
         .route(
@@ -12330,5 +14610,837 @@ mod eco_governance_and_pdm_tests {
         .await;
         assert_eq!(st_ref_c, StatusCode::OK, "{ref_c_res}");
         assert_eq!(ref_c_res["data"]["where_used"][0]["file_id"], parent_fid);
+    }
+
+    async fn req_json_bearer(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        bearer_token: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer_token}"));
+        let req_body = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app.clone().oneshot(b.body(req_body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn drawing_redlines_crud_rbac_and_rev_compare_end_to_end() {
+        let (state, app, _admin_cookie, eng_cookie, qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let sales = state
+            .auth
+            .register_user("sam@ccb.example", "Sam Sales", "SalesPass!2026")
+            .unwrap();
+        let auditor = state
+            .auth
+            .register_user("audrey@ccb.example", "Audrey Auditor", "AuditPass!2026")
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&sales.user_id, "ccb-org", vec![Role::SalesRep], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&auditor.user_id, "ccb-org", vec![Role::Auditor], vec![], vec![])
+            .unwrap();
+        let sales_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("sam@ccb.example", "SalesPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let auditor_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("audrey@ccb.example", "AuditPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let agent_tok = state
+            .auth
+            .mint_agent_token(&sales.user_id, "ccb-org", "Drawing Agent", vec![], vec![], None)
+            .unwrap();
+
+        // Upload Rev A and Rev B drawing PDFs with distinct bytes (content_changed = true).
+        let (st_a, res_a) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "BRACKET-100.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "UkVWX0FfRFJBV0lORw==",
+                "revision": "A",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "BRACKET-100"
+            })),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::CREATED, "{res_a}");
+        let rev_a_id = res_a["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_b, res_b) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "BRACKET-100.pdf",
+                "mime_type": "application/pdf",
+                "content_base64": "UkVWX0JfRFJBV0lOR19VUERBVEVE",
+                "revision": "B",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "BRACKET-100"
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::CREATED, "{res_b}");
+        let rev_b_id = res_b["data"]["file_id"].as_str().unwrap().to_string();
+
+        // RBAC before JSON body parse: SalesRep, Auditor, and Agent sending incomplete `{}` MUST get 403 (never 422)!
+        for (label, cookie) in [("SalesRep", &sales_cookie), ("Auditor", &auditor_cookie)] {
+            let (st_forb, forb_res) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{rev_a_id}/redlines"),
+                cookie,
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(st_forb, StatusCode::FORBIDDEN, "{label}: {forb_res}");
+        }
+        let (st_agent, agent_res) = req_json_bearer(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_a_id}/redlines"),
+            &agent_tok.raw_token,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_agent, StatusCode::FORBIDDEN, "{agent_res}");
+
+        // Validation guards on authorized Engineer writes.
+        let (st_bad_kind, _) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_a_id}/redlines"),
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "kind": "freehand_doodle",
+                "x": 0.25,
+                "y": 0.40,
+                "text": "Invalid kind"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_kind, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (st_bad_coord, _) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_a_id}/redlines"),
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "kind": "callout",
+                "x": 1.5,
+                "y": 0.40,
+                "text": "Out of range X"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_coord, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (st_missing_file, _) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/files/NONEXISTENT-FILE/redlines?company=CCB1",
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_missing_file, StatusCode::NOT_FOUND);
+
+        // Engineer creates 2 redlines on Rev B (1 revision_cloud linked to ECO-RED-1, 1 dimension_mark).
+        let (st_r1, r1_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines"),
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "kind": "revision_cloud",
+                "page": 1,
+                "x": 0.22,
+                "y": 0.35,
+                "width": 0.18,
+                "height": 0.12,
+                "points": [[0.22, 0.35], [0.40, 0.35], [0.40, 0.47], [0.22, 0.47]],
+                "label": "REV-B1",
+                "text": "Tighten bore tolerance to +/-0.02 mm for bearing press fit",
+                "eco_id": "ECO-RED-1",
+                "characteristic_no": 1
+            })),
+        )
+        .await;
+        assert_eq!(st_r1, StatusCode::CREATED, "{r1_res}");
+        assert_eq!(r1_res["data"]["redline"]["status"], "open");
+        assert_eq!(r1_res["data"]["redline"]["color"], "#dc2626");
+        assert_eq!(r1_res["data"]["redline"]["author_name"], "Kelly Engineer");
+        let r1_id = r1_res["data"]["redline_id"].as_str().unwrap().to_string();
+
+        let (st_r2, r2_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines"),
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "kind": "dimension_mark",
+                "page": 2,
+                "x": 0.65,
+                "y": 0.72,
+                "label": "Ø12.00 ±0.02",
+                "text": "Verify CMM callout on sheet 2",
+                "color": "#2563eb",
+                "eco_id": "ECO-RED-1"
+            })),
+        )
+        .await;
+        assert_eq!(st_r2, StatusCode::CREATED, "{r2_res}");
+        let r2_id = r2_res["data"]["redline_id"].as_str().unwrap().to_string();
+
+        // SalesRep attempting PATCH with `{}` MUST get 403 before body parse!
+        let (st_patch_forb, _) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines/{r1_id}"),
+            &sales_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_patch_forb, StatusCode::FORBIDDEN);
+
+        // QualityInspector resolves r2 with resolution_note -> records human display name!
+        let (st_res_ok, res_ok) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines/{r2_id}"),
+            &qa_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "status": "resolved",
+                "resolution_note": "CMM inspection plan updated to Rev B"
+            })),
+        )
+        .await;
+        assert_eq!(st_res_ok, StatusCode::OK, "{res_ok}");
+        assert_eq!(res_ok["data"]["redline"]["status"], "resolved");
+        assert_eq!(res_ok["data"]["redline"]["resolved_by_name"], "Quinn QA");
+        assert_eq!(
+            res_ok["data"]["redline"]["resolution_note"],
+            "CMM inspection plan updated to Rev B"
+        );
+        assert!(res_ok["data"]["redline"]["resolved_at"].is_string());
+
+        // GET redlines with filters + verify counts.
+        let (st_list, list_res) = req_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines?company=CCB1&eco_id=ECO-RED-1"),
+            &auditor_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        assert_eq!(list_res["data"]["total"], 2);
+        assert_eq!(list_res["data"]["open_count"], 1);
+        assert_eq!(list_res["data"]["resolved_count"], 1);
+        assert_eq!(list_res["data"]["filename"], "BRACKET-100.pdf");
+        assert_eq!(list_res["data"]["revision"], "B");
+
+        let (st_filt, filt_res) = req_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines?company=CCB1&status=open&kind=revision_cloud&page=1"
+            ),
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_filt, StatusCode::OK, "{filt_res}");
+        assert_eq!(filt_res["data"]["total"], 1);
+        assert_eq!(filt_res["data"]["redlines"][0]["redline_id"], r1_id);
+
+        // Add balloons on Rev A (#1, #2, #3) and Rev B (#1 changed, #2 unchanged, #4 added; #3 removed).
+        for (fid, bno, x, y, lbl) in [
+            (&rev_a_id, 1u32, 20.0, 30.0, "Ø12.00 ±0.05"),
+            (&rev_a_id, 2u32, 40.0, 50.0, "R4.0 TYP"),
+            (&rev_a_id, 3u32, 60.0, 70.0, "M6x1.0 THRU"),
+            (&rev_b_id, 1u32, 20.0, 30.0, "Ø12.00 ±0.02"),
+            (&rev_b_id, 2u32, 40.0, 50.0, "R4.0 TYP"),
+            (&rev_b_id, 4u32, 75.0, 25.0, "CHAMFER 1x45°"),
+        ] {
+            let (st_b_add, b_add) = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/ccb-org/files/{fid}/balloons"),
+                &eng_cookie,
+                Some(json!({
+                    "company": "CCB1",
+                    "balloon_no": bno,
+                    "page": 1,
+                    "x_pct": x,
+                    "y_pct": y,
+                    "label": lbl
+                })),
+            )
+            .await;
+            assert_eq!(st_b_add, StatusCode::CREATED, "{b_add}");
+        }
+
+        // Compare Rev A vs Rev B!
+        let (st_cmp, cmp_res) = req_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v2/tenants/ccb-org/cad/drawings/compare?company=CCB1&before_file_id={rev_a_id}&after_file_id={rev_b_id}"
+            ),
+            &auditor_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_cmp, StatusCode::OK, "{cmp_res}");
+        assert_eq!(cmp_res["data"]["content_changed"], true);
+        assert_eq!(cmp_res["data"]["before"]["revision"], "A");
+        assert_eq!(cmp_res["data"]["after"]["revision"], "B");
+        assert_eq!(cmp_res["data"]["before"]["part_id"], "BRACKET-100");
+        assert_eq!(
+            cmp_res["data"]["after"]["content_url"],
+            format!("/api/v2/tenants/ccb-org/files/{rev_b_id}")
+        );
+        assert_eq!(cmp_res["data"]["balloon_diff"]["changed"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["changed"][0]["balloon_no"], 1);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["changed"][0]["changed_fields"][0], "label");
+        assert_eq!(cmp_res["data"]["balloon_diff"]["added"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["added"][0]["balloon_no"], 4);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["removed"][0]["balloon_no"], 3);
+        assert_eq!(cmp_res["data"]["balloon_diff"]["unchanged_count"], 1);
+        assert_eq!(cmp_res["data"]["redlines"]["open_before_count"], 0);
+        assert_eq!(cmp_res["data"]["redlines"]["open_after_count"], 1);
+        assert_eq!(cmp_res["data"]["redlines"]["resolved_after_count"], 1);
+        assert_eq!(cmp_res["data"]["linked_eco_ids"][0], "ECO-RED-1");
+        let summary = cmp_res["data"]["summary"].as_str().unwrap();
+        assert!(summary.contains("Rev A -> Rev B"), "{summary}");
+        assert!(summary.contains("1 balloon dimension changed"), "{summary}");
+        assert!(summary.contains("1 open redline"), "{summary}");
+
+        // DELETE redline -> succeeds for Engineer, 403 for SalesRep, 404 on repeat delete.
+        let (st_del_forb, _) = req_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines/{r1_id}?company=CCB1"),
+            &sales_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_del_forb, StatusCode::FORBIDDEN);
+
+        let (st_del, del_res) = req_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines/{r1_id}?company=CCB1"),
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK, "{del_res}");
+        assert_eq!(del_res["data"]["deleted"], true);
+
+        let (st_del2, _) = req_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v2/tenants/ccb-org/files/{rev_b_id}/redlines/{r1_id}?company=CCB1"),
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_del2, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn special_order_eco_impact_rollup_and_so_linkage_end_to_end() {
+        use bomcad_erp_core::Actor;
+        use bomcad_ledger::{LedgerPolicy, LedgerService, MovementRequest};
+        use bomcad_master::SalesOrderLineRecord;
+
+        let (state, app, _admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let sales = state
+            .auth
+            .register_user("sam@ccb.example", "Sam Sales", "SalesPass!2026")
+            .unwrap();
+        let auditor = state
+            .auth
+            .register_user("audrey@ccb.example", "Audrey Auditor", "AuditPass!2026")
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&sales.user_id, "ccb-org", vec![Role::SalesRep], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&auditor.user_id, "ccb-org", vec![Role::Auditor], vec![], vec![])
+            .unwrap();
+        let sales_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("sam@ccb.example", "SalesPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let auditor_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("audrey@ccb.example", "AuditPass!2026")
+                .unwrap()
+                .raw_token
+        );
+        let agent_tok = state
+            .auth
+            .mint_agent_token(&sales.user_id, "ccb-org", "Sales Agent", vec![], vec![], None)
+            .unwrap();
+
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+        let plant_id = resolve_default_plant(&db, &co, None).unwrap();
+        let today = Utc::now().date_naive();
+
+        let make_item = |id: &str,
+                         name: &str,
+                         kind: ItemKind,
+                         cost: Decimal,
+                         lead_time: u32,
+                         plifz: Option<u32>|
+         -> ItemRecord {
+            let mut plant_mrp = BTreeMap::new();
+            if lead_time > 0 || plifz.is_some() {
+                plant_mrp.insert(
+                    plant_id.as_str().to_string(),
+                    PlantMrpSettings {
+                        lead_time_days: lead_time,
+                        planned_delivery_days: plifz,
+                        ..Default::default()
+                    },
+                );
+            }
+            ItemRecord {
+                id: PartId::new(id),
+                company: co.clone(),
+                sku: id.to_string(),
+                name: name.to_string(),
+                description: String::new(),
+                kind,
+                base_unit: Unit::Ea,
+                uom_conversions: Vec::new(),
+                standard_unit_cost_6dp: cost,
+                default_sell_price: cost * Decimal::from(2),
+                revenue_account: None,
+                cogs_account: None,
+                inventory_account: None,
+                service_tax_category: None,
+                cad_part_id: None,
+                cad_file: None,
+                cad_digest: None,
+                min_remaining_shelf_life_days: None,
+                total_shelf_life_days: None,
+                valuation_method: None,
+                plant_mrp,
+                revision: Some(Revision::new("A")),
+                material_status: None,
+                purchasing_group: None,
+                procurement_type: None,
+            }
+        };
+
+        db.with_writer_tx(|tx| {
+            // Work center: labor $75/hr + overhead $30/hr = $105/hr run; setup $90/hr + overhead $30/hr = $120/hr setup.
+            let wc = WorkCenterRecord {
+                id: "WC-CNC-01".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                code: "CNC-01".to_string(),
+                name: "5-Axis Mill #1".to_string(),
+                daily_capacity_minutes: 480,
+                shifts_per_day: 1,
+                machine_count: 1,
+                labor_rate_per_hr: Decimal::from(75),
+                setup_rate_per_hr: Some(Decimal::from(90)),
+                machine_overhead_rate_per_hr: Decimal::from(30),
+                alternate_wc_id: None,
+                equipment_ids: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &wc)?;
+
+            for item in [
+                make_item("VALVE-SO-1", "High-Pressure Valve", ItemKind::Manufactured, Decimal::from(180), 0, None),
+                make_item("SEAL-OLD", "Buna-N Seal", ItemKind::Purchased, Decimal::from(5), 5, None),
+                make_item("SEAL-VITON", "Viton High-Temp Seal", ItemKind::Purchased, Decimal::from(15), 0, Some(10)),
+                make_item("SENSOR-HI", "Pressure Transducer", ItemKind::Purchased, Decimal::from(40), 14, None),
+                make_item("STOCKED-PIN", "Dowel Pin 6mm", ItemKind::Purchased, Decimal::from(2), 20, None),
+            ] {
+                let _ = MasterStore::create(tx, &item)?;
+            }
+
+            let bom = BomRecord {
+                id: "BOM-VALVE-SO-A".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                parent_item_id: PartId::new("VALVE-SO-1"),
+                revision: Revision::new("A"),
+                alt_bom: "01".to_string(),
+                valid_from: None,
+                valid_to: None,
+                base_qty: Decimal::ONE,
+                lines: vec![BomLineRecord {
+                    component_item_id: PartId::new("SEAL-OLD"),
+                    qty_per: Decimal::from(2),
+                    unit: Unit::Ea,
+                    component_scrap_pct: Decimal::ZERO,
+                    is_phantom: false,
+                    operation_seq: Some(10),
+                    is_optional: false,
+                    effective_from: None,
+                    effective_to: None,
+                    alt_group: None,
+                    usage_probability_pct: None,
+                    is_co_product: false,
+                    is_by_product: false,
+                }],
+            };
+            let _ = MasterStore::create(tx, &bom)?;
+
+            let routing = RoutingRecord {
+                id: "RTG-VALVE-SO-A".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                item_id: PartId::new("VALVE-SO-1"),
+                revision: Revision::new("A"),
+                ops: vec![RoutingOpRecord {
+                    op_seq: 10,
+                    name: "Machine Valve Body".to_string(),
+                    work_center_id: "WC-CNC-01".to_string(),
+                    setup_minutes: Decimal::from(30),
+                    run_minutes_per_unit: Decimal::from(10),
+                    is_outside_process: false,
+                    subcontract_vendor_id: None,
+                    outside_min_lot_charge: None,
+                    outside_per_unit_charge: None,
+                    inspection_plan_id: None,
+                }],
+            };
+            let _ = MasterStore::create(tx, &routing)?;
+
+            let cust = CustomerRecord {
+                id: CustomerId::new("CUST-AERO"),
+                company: co.clone(),
+                code: "AERO".to_string(),
+                name: "AeroDynamics Defense LLC".to_string(),
+                email: Some("buying@aerodynamics.example".to_string()),
+                phone: None,
+                sms_opt_in: false,
+                billing_address: None,
+                shipping_address: None,
+                payment_terms_days: 30,
+                credit_limit: None,
+                tax_exempt: false,
+                exemption_cert_no: None,
+                saved_payment_ref: None,
+                properties: Vec::new(),
+                credit_hold: false,
+                delivery_block: None,
+                billing_block: None,
+                contacts: Vec::new(),
+                customer_tier: None,
+                price_list_id: None,
+            };
+            let _ = MasterStore::create(tx, &cust)?;
+
+            let so_auto = SalesOrderRecord {
+                id: "SO-AUTO-1".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                customer_id: CustomerId::new("CUST-AERO"),
+                customer_po: Some("PO-AERO-77".to_string()),
+                order_date: today,
+                requested_date: Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+                currency: Currency::USD,
+                payment_terms_days: 30,
+                bill_to: None,
+                ship_to: None,
+                status: SalesOrderStatus::Confirmed,
+                lines: vec![SalesOrderLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("VALVE-SO-1"),
+                    description: "Configured High-Pressure Valve".to_string(),
+                    qty_ordered: Decimal::from(10),
+                    qty_shipped: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: Decimal::from(500),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+                    wbs_id: None,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: true,
+                    configured_bom_json: None,
+                    configured_routing_json: None,
+                }],
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &so_auto)?;
+
+            let so_explicit = SalesOrderRecord {
+                id: "SO-EXPLICIT-2".to_string(),
+                company: co.clone(),
+                plant_id: plant_id.clone(),
+                customer_id: CustomerId::new("CUST-AERO"),
+                customer_po: Some("PO-AERO-88".to_string()),
+                order_date: today,
+                requested_date: Some(NaiveDate::from_ymd_opt(2026, 7, 10).unwrap()),
+                currency: Currency::USD,
+                payment_terms_days: 30,
+                bill_to: None,
+                ship_to: None,
+                status: SalesOrderStatus::InProduction,
+                lines: vec![SalesOrderLineRecord {
+                    line_no: 1,
+                    item_id: PartId::new("CUSTOM-SKID-99"),
+                    description: "Custom Hydraulic Skid Special Order".to_string(),
+                    qty_ordered: Decimal::from(4),
+                    qty_shipped: Decimal::ZERO,
+                    unit: Unit::Ea,
+                    unit_price: Decimal::from(800),
+                    requested_date: Some(NaiveDate::from_ymd_opt(2026, 7, 10).unwrap()),
+                    wbs_id: None,
+                    configuration_json: None,
+                    configured_sku: None,
+                    configured_file_id: None,
+                    is_configured_mto: false,
+                    configured_bom_json: None,
+                    configured_routing_json: None,
+                }],
+                delivery_block: None,
+                billing_block: None,
+                credit_status: None,
+                partners: None,
+                notes: Vec::new(),
+            };
+            let _ = MasterStore::create(tx, &so_explicit)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Receive 100 unrestricted STOCKED-PINs so its 20-day lead time does NOT cause a material slip!
+        let gr = MovementRequest::goods_receipt_po(
+            co.clone(),
+            plant_id.clone(),
+            StorageLocation::new("MAIN"),
+            PartId::new("STOCKED-PIN"),
+            Qty::new(Decimal::from(100), Unit::Ea),
+            Decimal::from(2),
+            today,
+            "PO-PIN-SEED",
+        );
+        LedgerService::post_movement(
+            db.as_ref(),
+            &Actor::system_admin("seed"),
+            &LedgerPolicy::new(Currency::USD),
+            gr,
+        )
+        .unwrap();
+
+        // Create ECO-SO-01 with BOM changes (+$64.00/unit) and routing change (+$120/batch setup, +$42.00/unit labor).
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-SO-01",
+                "part_id": "VALVE-SO-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Upgrade to Viton seal + transducer port",
+                "bom_changes": [
+                    {
+                        "action": "replace_part",
+                        "part_id": "SEAL-OLD",
+                        "replacement_part_id": "SEAL-VITON"
+                    },
+                    {
+                        "action": "add",
+                        "part_id": "SENSOR-HI",
+                        "qty_per": "1"
+                    },
+                    {
+                        "action": "add",
+                        "part_id": "STOCKED-PIN",
+                        "qty_per": "2"
+                    }
+                ],
+                "routing_changes": [
+                    {
+                        "action": "add",
+                        "seq": 20,
+                        "op_name": "Viton Groove & Sensor Bore",
+                        "work_center": "WC-CNC-01",
+                        "setup_min": "60",
+                        "run_min_per_unit": "24"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        // RBAC before JSON parse on link-sales-order: Auditor & Agent MUST get 403 on empty `{}`!
+        let (st_aud_forb, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SO-01/link-sales-order",
+            &auditor_cookie,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_aud_forb, StatusCode::FORBIDDEN);
+
+        let (st_ag_forb, _) = req_json_bearer(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SO-01/link-sales-order",
+            &agent_tok.raw_token,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_ag_forb, StatusCode::FORBIDDEN);
+
+        // SalesRep explicitly links SO-EXPLICIT-2 with customer_notified = true!
+        let (st_link, link_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SO-01/link-sales-order",
+            &sales_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "sales_order_id": "SO-EXPLICIT-2",
+                "reason": "Customer requested Viton upgrade on custom skid",
+                "customer_notified": true
+            })),
+        )
+        .await;
+        assert_eq!(st_link, StatusCode::OK, "{link_res}");
+        assert_eq!(link_res["data"]["linked_by_name"], "Sam Sales");
+        assert_eq!(link_res["data"]["sales_order_id"], "SO-EXPLICIT-2");
+
+        // Fetch standalone /special-order-impact AND embedded in /detail and assert exact financial + schedule math!
+        let (st_imp, imp_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SO-01/special-order-impact?company=CCB1",
+            &auditor_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_imp, StatusCode::OK, "{imp_res}");
+
+        let (st_det, det_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-SO-01/detail?company=CCB1",
+            &eng_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK, "{det_res}");
+        assert_eq!(imp_res["data"], det_res["data"]["special_order_impact"]);
+
+        let impact = &imp_res["data"];
+        assert_eq!(impact["material_cost_delta_per_unit"], "64.00");
+        assert_eq!(impact["labor_cost_delta_per_unit"], "42.00");
+        assert_eq!(impact["setup_cost_delta_per_batch"], "120.00");
+        assert_eq!(impact["total_impacted_sales_orders"], 2);
+        assert_eq!(impact["total_cost_delta_across_orders"], "1724.00");
+        assert_eq!(impact["max_delivery_slip_days"], 15);
+
+        let orders = impact["impacted_sales_orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2);
+
+        // SO-AUTO-1 (due 2026-07-01, qty 10): mat $640 + labor $420 + setup $120 = $1180, slip 14d mat + 1d routing = 15d -> 2026-07-16.
+        assert_eq!(orders[0]["sales_order_id"], "SO-AUTO-1");
+        assert_eq!(orders[0]["customer_name"], "AeroDynamics Defense LLC");
+        assert_eq!(orders[0]["customer_po_number"], "PO-AERO-77");
+        assert_eq!(orders[0]["link_source"], "auto_bom_match");
+        assert_eq!(orders[0]["is_special_order"], true);
+        assert_eq!(orders[0]["impacted_qty"], "10");
+        assert_eq!(orders[0]["order_total"], "5000.00");
+        assert_eq!(orders[0]["material_cost_delta_extended"], "640.00");
+        assert_eq!(orders[0]["labor_cost_delta_extended"], "420.00");
+        assert_eq!(orders[0]["setup_cost_delta"], "120.00");
+        assert_eq!(orders[0]["total_cost_delta"], "1180.00");
+        assert_eq!(orders[0]["margin_delta"], "-1180.00");
+        assert_eq!(orders[0]["original_promised_date"], "2026-07-01");
+        assert_eq!(orders[0]["delivery_slip_days"], 15);
+        assert_eq!(orders[0]["revised_projected_ship_date"], "2026-07-16");
+        assert_eq!(orders[0]["customer_notified"], false);
+
+        // SO-EXPLICIT-2 (due 2026-07-10, qty 4): mat $256 + labor $168 + setup $120 = $544, slip 14d + 1d = 15d -> 2026-07-25.
+        assert_eq!(orders[1]["sales_order_id"], "SO-EXPLICIT-2");
+        assert_eq!(orders[1]["link_source"], "explicit");
+        assert_eq!(orders[1]["is_special_order"], true);
+        assert_eq!(orders[1]["impacted_qty"], "4");
+        assert_eq!(orders[1]["order_total"], "3200.00");
+        assert_eq!(orders[1]["material_cost_delta_extended"], "256.00");
+        assert_eq!(orders[1]["labor_cost_delta_extended"], "168.00");
+        assert_eq!(orders[1]["setup_cost_delta"], "120.00");
+        assert_eq!(orders[1]["total_cost_delta"], "544.00");
+        assert_eq!(orders[1]["margin_delta"], "-544.00");
+        assert_eq!(orders[1]["original_promised_date"], "2026-07-10");
+        assert_eq!(orders[1]["delivery_slip_days"], 15);
+        assert_eq!(orders[1]["revised_projected_ship_date"], "2026-07-25");
+        assert_eq!(orders[1]["customer_notified"], true);
+        assert_eq!(orders[1]["linked_by_name"], "Sam Sales");
     }
 }

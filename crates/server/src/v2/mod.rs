@@ -3,7 +3,9 @@
 pub mod analyzers_routes;
 pub mod auth_routes;
 pub mod cad_routes;
+pub mod crm_routes;
 pub mod docs_routes;
+pub mod escalations_routes;
 pub mod finance_routes;
 pub mod hana_routes;
 pub mod health;
@@ -296,6 +298,8 @@ pub fn v2_nested_router(state: Arc<V2State>) -> Router {
         .merge(quality_routes::router())
         .merge(auth_routes::members_router())
         .merge(sales_workbench_routes::sales_workbench_router())
+        .merge(escalations_routes::router())
+        .merge(crm_routes::router())
         .merge(finance_routes::extra_router())
         .merge(mrp_routes::extra_router())
         .merge(ops_routes::extra_router())

@@ -528,19 +528,19 @@ pub fn members_router() -> Router<Arc<V2State>> {
 }
 
 #[derive(Debug, Clone)]
-struct TenantMemberView {
-    user_id: String,
-    email: String,
-    display_name: String,
-    is_active: bool,
-    created_at: String,
-    roles: Vec<Role>,
-    allowed_companies: Vec<CompanyCode>,
-    allowed_plants: Vec<PlantId>,
-    is_local_owner: bool,
+pub(crate) struct TenantMemberView {
+    pub(crate) user_id: String,
+    pub(crate) email: String,
+    pub(crate) display_name: String,
+    pub(crate) is_active: bool,
+    pub(crate) created_at: String,
+    pub(crate) roles: Vec<Role>,
+    pub(crate) allowed_companies: Vec<CompanyCode>,
+    pub(crate) allowed_plants: Vec<PlantId>,
+    pub(crate) is_local_owner: bool,
 }
 
-fn parse_member_role(raw: &str) -> Result<Role, ApiV2Err> {
+pub(crate) fn parse_member_role(raw: &str) -> Result<Role, ApiV2Err> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "admin" | "administrator" | "owner" => Ok(Role::Admin),
         "engineer" | "engineering" => Ok(Role::Engineer),
@@ -591,7 +591,7 @@ fn parse_member_roles(
     Ok(parsed)
 }
 
-fn format_friendly_role(role: Role) -> &'static str {
+pub(crate) fn format_friendly_role(role: Role) -> &'static str {
     match role {
         Role::Admin => "admin",
         Role::Engineer => "engineer",
@@ -649,7 +649,7 @@ fn require_tenant_admin(
     Ok(principal)
 }
 
-fn load_tenant_members_view(
+pub(crate) fn load_tenant_members_view(
     state: &V2State,
     tenant: &str,
 ) -> Result<Vec<TenantMemberView>, ApiV2Err> {

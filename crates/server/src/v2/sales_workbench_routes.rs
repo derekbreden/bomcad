@@ -1,8 +1,12 @@
 //! Sales Workbench routes under `/api/v2/tenants/{tenant}/*`:
 //! - 3D Geometry-Coupled Variant Configurator (`GET /configurator/families`, `POST /configurator/configure`,
-//!   `POST /configurator/domains`, `GET/POST /configurator/custom-families`)
+//!   `POST /configurator/evaluate`, `POST /configurator/domains`,
+//!   `GET/POST /configurator/custom-families`, `GET/PUT/DELETE /configurator/custom-families/{code}`)
 //! - Shared Sales Order Diagnostics & Plain-English Blockers (`GET /sales/orders/{id}/diagnostics`,
 //!   `GET /sales/orders/readiness-summary`)
+//! - Executable Order-Rescue Workarounds (`POST /sales/orders/{id}/split-line`,
+//!   `POST /sales/orders/{id}/lines/{line_no}/swap-sku`, `PATCH /sales/orders/{id}/lines/{line_no}/plant`,
+//!   `POST /sales/orders/{id}/lines/{line_no}/reconfigure`)
 //! - Sales Order Blocks & RBAC Credit/Block Release with Approvals Routing (`POST /sales/orders/{id}/blocks`)
 //! - Structured Cross-Department Escalations & Workarounds (`POST /sales/orders/{id}/notes`,
 //!   `PATCH /sales/orders/{id}/notes/{note_id}`, `POST /sales/orders/{id}/notes/{note_id}/resolve`,
@@ -23,10 +27,12 @@ use axum::routing::{get, patch, post};
 use bomcad_auth::AuthenticatedPrincipal;
 use bomcad_books::list_customer_invoices;
 use bomcad_configurator::{
-    AvailableDomain, CharacteristicValue, ConfigurationSolver, ConfiguratorError,
-    ConfiguredQuoteEngine, DynamicFamilyCatalog, DynamicProductFamily, FamilySummary,
-    PriceBreakdownLine, ProductModel, PrunedOption, QuotePricing,
-    QuoteStatus as ConfiguratorQuoteStatus,
+    AvailableDomain, Characteristic, CharacteristicDef, CharacteristicValue, ConfigurationSolver,
+    ConfiguratorError, ConfiguredQuoteEngine, ConstraintRule, DynamicFamilyCatalog,
+    DynamicGeometrySpec, DynamicProductFamily, ExplodedBom, ExplodedBomLine, FamilySummary,
+    FitCheckResult, GeometryViolation, Predicate, PriceBreakdownLine, PricingRule, PricingSchedule,
+    ProductModel, PrunedOption, QuantityExpr, QuotePricing, QuoteStatus as ConfiguratorQuoteStatus,
+    SolvedConfiguration, SuperBomItem, SuperRoutingOp,
 };
 use bomcad_copilots::{
     BlockReleasePayload, CreditReleasePayload, PricingApprovalPayload, ProposalBus, ProposalKind,
@@ -35,15 +41,15 @@ use bomcad_copilots::{
 use bomcad_erp_core::contracts::{ProposalSource, WorkspaceArea};
 use bomcad_erp_core::{
     BusinessCalendar, CompanyCode, Currency, CustomerId, EventEnvelope, EventFilter, EventStore,
-    Money, PartId, PartyTaxInfo, Permission, PlantId, Qty, Role, Unit,
+    Money, PartId, PartyTaxInfo, Permission, PlantId, Qty, Revision, Role, Unit,
 };
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     BomRecord, CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, ListQuery,
-    MasterEntity, MasterStore, PlantRecord, PostalAddress, PurchaseOrderRecord,
-    PurchaseOrderStatus, QuoteEstimateRecord, RoutingRecord, SalesOrderNoteRecord,
-    SalesOrderRecord, SalesOrderStatus, StoredEntity, WorkCenterRecord, WorkOrderRecord,
-    WorkOrderStatus as MasterWorkOrderStatus,
+    MasterEntity, MasterStore, PlantMrpSettings, PlantRecord, PostalAddress, PurchaseOrderRecord,
+    PurchaseOrderStatus, QuoteEstimateRecord, RoutingRecord, SalesOrderLineRecord,
+    SalesOrderNoteRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, WorkCenterRecord,
+    WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::{
     ApsConfig, BomEdge, LotSizingRule, MakeOrBuy, MrpPart, PmBreakdownOutage, ScheduledReceipt,
@@ -66,11 +72,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ops_api::{
-    ConfiguratorFamilyInfo, deserialize_decimal_flex, deserialize_opt_decimal_flex,
-    list_configurator_families, parse_configuration_selections, resolve_family,
+    ConfiguratorFamilyInfo, decimal_from_json, deserialize_decimal_flex,
+    deserialize_opt_decimal_flex, list_configurator_families, parse_configuration_selections,
+    resolve_family,
 };
 use crate::v2::finance_routes::{
-    enforce_tenant_read, enforce_tenant_write, open_synced_books_workspace, resolve_company_code,
+    enforce_tenant_read, enforce_tenant_write, enforce_tenant_write_any,
+    open_synced_books_workspace, resolve_company_code,
 };
 use crate::v2::middleware::{
     ApiV2Err, ApiV2Result, authenticate_for_tenant, created_v2, json_v2_with_headers,
@@ -92,12 +100,22 @@ pub fn sales_workbench_router() -> Router<Arc<V2State>> {
             post(post_configurator_configure),
         )
         .route(
+            "/tenants/{tenant}/configurator/evaluate",
+            post(post_configurator_configure),
+        )
+        .route(
             "/tenants/{tenant}/configurator/domains",
             post(post_configurator_domains),
         )
         .route(
             "/tenants/{tenant}/configurator/custom-families",
             get(get_configurator_custom_families).post(post_configurator_custom_family),
+        )
+        .route(
+            "/tenants/{tenant}/configurator/custom-families/{code}",
+            get(get_configurator_custom_family)
+                .put(put_configurator_custom_family)
+                .delete(delete_configurator_custom_family),
         )
         .route(
             "/tenants/{tenant}/sales/orders/readiness-summary",
@@ -114,6 +132,22 @@ pub fn sales_workbench_router() -> Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/sales/orders/{id}/request-pricing-approval",
             post(post_sales_order_request_pricing_approval),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/split-line",
+            post(post_sales_order_split_line),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/swap-sku",
+            post(post_sales_order_line_swap_sku),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/plant",
+            patch(patch_sales_order_line_plant),
+        )
+        .route(
+            "/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/reconfigure",
+            post(post_sales_order_line_reconfigure),
         )
         .route(
             "/tenants/{tenant}/sales/orders/{id}/notes",
@@ -208,6 +242,126 @@ fn actor_display_label(principal: &AuthenticatedPrincipal) -> String {
     } else {
         principal.actor.id.clone()
     }
+}
+
+const ORDER_RESCUE_WRITE_PERMS: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::ManageFinanceMaster,
+    Permission::Admin,
+];
+
+const CUSTOM_FAMILY_WRITE_PERMS: &[Permission] = &[
+    Permission::ConfigureQuote,
+    Permission::EditEngineeringMaster,
+    Permission::Admin,
+];
+
+const RECONFIGURE_WRITE_PERMS: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::ConfigureQuote,
+    Permission::Admin,
+];
+
+/// Rejects agents and humans lacking ANY permission in `permissions` immediately after
+/// authentication — BEFORE JSON body parsing — so unauthorized callers always receive
+/// `403 FORBIDDEN` rather than `422 VALIDATION_ERROR`.
+fn require_human_any_permission_early(
+    principal: &AuthenticatedPrincipal,
+    permissions: &[Permission],
+    context: &str,
+) -> Result<(), ApiV2Err> {
+    if principal.is_agent
+        || principal.actor.roles.is_empty()
+        || principal.actor.roles.iter().all(|r| *r == Role::Agent)
+    {
+        return Err(ApiV2Err::forbidden(format!(
+            "automated agents cannot {context}; human authorization is required"
+        )));
+    }
+    if !permissions
+        .iter()
+        .any(|p| principal.actor.has_permission(*p))
+    {
+        return Err(ApiV2Err::forbidden(format!(
+            "insufficient permissions to {context}"
+        )));
+    }
+    Ok(())
+}
+
+/// Ensures `line.configuration_json` is a JSON object and returns a mutable reference to its map.
+fn ensure_line_config_object(
+    line: &mut SalesOrderLineRecord,
+) -> &mut serde_json::Map<String, Value> {
+    let needs_init = !matches!(line.configuration_json, Some(Value::Object(_)));
+    if needs_init {
+        let mut map = serde_json::Map::new();
+        if let Some(prev) = line.configuration_json.take()
+            && !prev.is_null()
+        {
+            map.insert("previous_configuration".to_string(), prev);
+        }
+        line.configuration_json = Some(Value::Object(map));
+    }
+    match line.configuration_json.as_mut() {
+        Some(Value::Object(map)) => map,
+        _ => unreachable!("line.configuration_json was just initialized as an object"),
+    }
+}
+
+/// Returns the effective fulfillment plant for a sales order line, honoring per-line
+/// `configuration_json.fulfillment_plant_id` overrides before falling back to `order.plant_id`.
+fn effective_line_plant(order: &SalesOrderRecord, line: &SalesOrderLineRecord) -> PlantId {
+    line.configuration_json
+        .as_ref()
+        .and_then(|v| v.get("fulfillment_plant_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new)
+        .unwrap_or_else(|| order.plant_id.clone())
+}
+
+fn default_owner_role(department: &str) -> String {
+    match department {
+        "Sales" => "sales_rep",
+        "Finance" | "Pricing" => "accountant",
+        "Engineering" => "engineer",
+        "Operations" => "planner",
+        "Master Data" => "admin",
+        _ => "sales_rep",
+    }
+    .to_string()
+}
+
+fn append_so_audit_note(
+    db: &TenantDb,
+    company: &CompanyCode,
+    order: &mut SalesOrderRecord,
+    principal: &AuthenticatedPrincipal,
+    department: &str,
+    body: String,
+) -> Result<SalesOrderNoteRecord, ApiV2Err> {
+    let note_seq = db
+        .next_sequence(&format!("NOTE-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let note = SalesOrderNoteRecord {
+        id: format!("NOTE-{note_seq:04}"),
+        created_at: Utc::now().to_rfc3339(),
+        author: actor_display_label(principal),
+        department: Some(department.to_string()),
+        kind: "note".to_string(),
+        body,
+        resolved: true,
+        status: "resolved".to_string(),
+        assignee: None,
+        priority: None,
+        linked_blocker_code: None,
+        workaround_summary: None,
+        proposal_id: None,
+    };
+    order.notes.push(note.clone());
+    Ok(note)
 }
 
 /// Rejects agents and read-only viewer roles immediately after authentication (before JSON parsing).
@@ -646,13 +800,1806 @@ fn load_custom_families_for_company(
     let mut latest: BTreeMap<String, DynamicProductFamily> = BTreeMap::new();
     for ev in events {
         if ev.event_type == "cpq.family_upserted"
-            && let Ok(fam) = DynamicProductFamily::from_json_value(ev.payload)
+            && let Ok(fam) = DynamicProductFamily::from_json_value(ev.payload.clone())
             && fam.company == *company
         {
             latest.insert(fam.family_code.clone(), fam);
+        } else if ev.event_type == "cpq.family_deleted" && ev.company == *company {
+            let code = ev
+                .payload
+                .get("family_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ev.aggregate_id.trim());
+            if !code.is_empty() {
+                if latest.remove(code).is_none() {
+                    let matching_key = latest
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(code))
+                        .cloned();
+                    if let Some(k) = matching_key {
+                        latest.remove(&k);
+                    }
+                }
+            }
         }
     }
     Ok(latest.into_values().collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomLeadTimeRule {
+    pub id: String,
+    pub condition: Predicate,
+    pub delta_days: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthoringCompatibilityRule {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub when: Value,
+    #[serde(default)]
+    pub then: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub delta_amount: Option<Decimal>,
+    #[serde(default)]
+    pub delta_days: Option<i64>,
+    #[serde(default, alias = "explanation")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComponentPlantStock {
+    pub plant_id: String,
+    pub unrestricted: String,
+    pub available: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComponentAtpLine {
+    pub part_id: String,
+    pub description: String,
+    pub required_qty: String,
+    pub stock_by_plant: Vec<ComponentPlantStock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_plant_id: Option<String>,
+    pub total_available: String,
+    pub shortage_qty: String,
+    pub item_lead_time_days: u32,
+    pub component_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlantAtpSummary {
+    pub plant_id: String,
+    pub plant_name: String,
+    pub all_components_in_stock: bool,
+    pub missing_components_count: usize,
+    pub bottleneck_lead_time_days: u32,
+    pub total_lead_time_days: u32,
+    pub estimated_ship_date: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfiguratorComponentAtp {
+    pub per_component: Vec<ComponentAtpLine>,
+    pub per_plant_summary: Vec<PlantAtpSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_plant_id: Option<String>,
+    pub earliest_ship_date: String,
+    pub all_components_available: bool,
+    pub total_lead_time_days: u32,
+    pub shop_lead_time_days: u32,
+    pub routing_hours: String,
+    pub custom_lead_time_delta_days: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_lead_time_rules: Vec<Value>,
+}
+
+fn validate_tenant_cad_file(
+    db: &TenantDb,
+    company: &CompanyCode,
+    file_id: &str,
+    field_name: &str,
+) -> Result<String, ApiV2Err> {
+    let trimmed = file_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiV2Err::validation(format!(
+            "{field_name} must not be empty when provided"
+        )));
+    }
+    let row = db.get_file(trimmed).map_err(map_erp_err_v2)?;
+    match row {
+        Some(f) if f.company == *company => Ok(f.file_id),
+        _ => Err(ApiV2Err::validation(format!(
+            "{field_name} '{trimmed}' was not found in files for company '{}'",
+            company.as_str()
+        ))),
+    }
+}
+
+fn extract_family_cad_metadata(
+    family: &DynamicProductFamily,
+    tenant: &str,
+) -> (Option<String>, Option<String>, BTreeMap<String, String>) {
+    let cad_file_id = family
+        .metadata
+        .get("cad_file_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cad_model_url = cad_file_id
+        .as_ref()
+        .map(|fid| format!("/api/v2/tenants/{tenant}/cad/models/{fid}"));
+    let variant_cad_files: BTreeMap<String, String> = family
+        .metadata
+        .get("variant_cad_files_json")
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+        .unwrap_or_default();
+    (cad_file_id, cad_model_url, variant_cad_files)
+}
+
+fn resolve_family_cad_file(
+    custom_family: Option<&DynamicProductFamily>,
+    solved: &SolvedConfiguration,
+    configured_sku: &str,
+) -> Option<String> {
+    let fam = custom_family?;
+    if let Some(raw_map) = fam.metadata.get("variant_cad_files_json")
+        && let Ok(variants) = serde_json::from_str::<BTreeMap<String, String>>(raw_map)
+    {
+        // 1. Exact configured SKU match (case-insensitive).
+        for (k, fid) in &variants {
+            if !fid.trim().is_empty() && k.trim().eq_ignore_ascii_case(configured_sku) {
+                return Some(fid.trim().to_string());
+            }
+        }
+        // 2. Multi-condition `char1=val1,char2=val2` or single `char=val` / `char:val` matches,
+        //    preferring more specific keys (more conditions first).
+        let mut pair_candidates: Vec<(usize, &str, &str)> = Vec::new();
+        for (k, fid) in &variants {
+            let trimmed_fid = fid.trim();
+            if trimmed_fid.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = k
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            if parts.is_empty() || !parts.iter().all(|p| p.contains('=') || p.contains(':')) {
+                continue;
+            }
+            let all_match = parts.iter().all(|part| {
+                let Some((ck, cv)) = part.split_once('=').or_else(|| part.split_once(':')) else {
+                    return false;
+                };
+                let ck = ck.trim();
+                let cv = cv.trim();
+                solved
+                    .values
+                    .get(ck)
+                    .is_some_and(|actual| actual.to_string().eq_ignore_ascii_case(cv))
+            });
+            if all_match {
+                pair_candidates.push((parts.len(), k.as_str(), trimmed_fid));
+            }
+        }
+        pair_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        if let Some((_, _, fid)) = pair_candidates.first() {
+            return Some((*fid).to_string());
+        }
+        // 3. Bare option value match (e.g. `"Mechanical"` or `"Titanium"`).
+        for (k, fid) in &variants {
+            let trimmed_k = k.trim();
+            let trimmed_fid = fid.trim();
+            if trimmed_fid.is_empty() || trimmed_k.contains('=') || trimmed_k.contains(':') {
+                continue;
+            }
+            if solved
+                .values
+                .values()
+                .any(|v| v.to_string().eq_ignore_ascii_case(trimmed_k))
+            {
+                return Some(trimmed_fid.to_string());
+            }
+        }
+    }
+
+    fam.metadata
+        .get("cad_file_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_i64_flex(val: &Value, field: &str) -> Result<i64, ApiV2Err> {
+    match val {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && (f.fract().abs() < 1e-9))
+                    .map(|f| f.round() as i64)
+            })
+            .ok_or_else(|| ApiV2Err::validation(format!("'{field}' must be an integer, got {n}"))),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| ApiV2Err::validation(format!("'{field}' must be an integer, got '{s}'"))),
+        other => Err(ApiV2Err::validation(format!(
+            "'{field}' must be an integer, got {other}"
+        ))),
+    }
+}
+
+fn parse_char_value_for_characteristic(
+    char_opt: Option<&Characteristic>,
+    raw: &Value,
+    char_name: &str,
+) -> Result<CharacteristicValue, ApiV2Err> {
+    if let Ok(tagged) = serde_json::from_value::<CharacteristicValue>(raw.clone()) {
+        return Ok(tagged);
+    }
+    match (char_opt, raw) {
+        (Some(Characteristic::IntRange { .. }), v) => {
+            Ok(CharacteristicValue::Int(parse_i64_flex(v, char_name)?))
+        }
+        (Some(Characteristic::DecimalRange { .. }), v) => {
+            let d = decimal_from_json(v)
+                .map_err(|e| ApiV2Err::validation(format!("invalid decimal for '{char_name}': {e}")))?;
+            Ok(CharacteristicValue::Decimal(d))
+        }
+        (Some(Characteristic::Bool), Value::Bool(b)) => Ok(CharacteristicValue::Bool(*b)),
+        (Some(Characteristic::Bool), Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(CharacteristicValue::Bool(true)),
+            "false" | "0" | "no" => Ok(CharacteristicValue::Bool(false)),
+            _ => Err(ApiV2Err::validation(format!(
+                "characteristic '{char_name}' expects boolean, got '{s}'"
+            ))),
+        },
+        (Some(Characteristic::Enum(_)), Value::String(s)) => {
+            Ok(CharacteristicValue::Enum(s.clone()))
+        }
+        (Some(Characteristic::Enum(_)), Value::Number(n)) => {
+            Ok(CharacteristicValue::Enum(n.to_string()))
+        }
+        (Some(Characteristic::Enum(_)), Value::Bool(b)) => {
+            Ok(CharacteristicValue::Enum(b.to_string()))
+        }
+        (_, Value::Bool(b)) => Ok(CharacteristicValue::Bool(*b)),
+        (_, Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(CharacteristicValue::Int(i))
+            } else {
+                let d = decimal_from_json(raw).map_err(|e| {
+                    ApiV2Err::validation(format!("invalid numeric value for '{char_name}': {e}"))
+                })?;
+                Ok(CharacteristicValue::Decimal(d))
+            }
+        }
+        (_, Value::String(s)) => Ok(CharacteristicValue::Enum(s.clone())),
+        (_, other) => Err(ApiV2Err::validation(format!(
+            "unsupported value for characteristic '{char_name}': {other}"
+        ))),
+    }
+}
+
+fn build_predicate_from_when_value(
+    when_val: &Value,
+    char_defs: &BTreeMap<String, Characteristic>,
+) -> Result<Predicate, ApiV2Err> {
+    if when_val.is_null() {
+        return Ok(Predicate::Always);
+    }
+    if let Ok(native_pred) = serde_json::from_value::<Predicate>(when_val.clone()) {
+        return Ok(native_pred);
+    }
+    let Some(map) = when_val.as_object() else {
+        return Err(ApiV2Err::validation(
+            "rule condition ('when'/'then') must be an object mapping characteristic codes to values",
+        ));
+    };
+    if map.is_empty() {
+        return Ok(Predicate::Always);
+    }
+    let mut preds: Vec<Predicate> = Vec::with_capacity(map.len());
+    for (char_code, raw_val) in map {
+        let def = char_defs.get(char_code);
+        if let Value::Array(arr) = raw_val {
+            if arr.is_empty() {
+                return Err(ApiV2Err::validation(format!(
+                    "condition value list for characteristic '{char_code}' must not be empty"
+                )));
+            }
+            let mut vals = Vec::with_capacity(arr.len());
+            for elem in arr {
+                vals.push(parse_char_value_for_characteristic(def, elem, char_code)?);
+            }
+            if vals.len() == 1 {
+                preds.push(Predicate::Equals {
+                    characteristic: char_code.clone(),
+                    value: vals.remove(0),
+                });
+            } else {
+                preds.push(Predicate::In {
+                    characteristic: char_code.clone(),
+                    values: vals,
+                });
+            }
+        } else {
+            let val = parse_char_value_for_characteristic(def, raw_val, char_code)?;
+            preds.push(Predicate::Equals {
+                characteristic: char_code.clone(),
+                value: val,
+            });
+        }
+    }
+    if preds.len() == 1 {
+        Ok(preds.remove(0))
+    } else {
+        Ok(Predicate::And(preds))
+    }
+}
+
+fn parse_quantity_expr_flex(
+    val: Option<&Value>,
+    default_val: Decimal,
+    field_name: &str,
+) -> Result<QuantityExpr, ApiV2Err> {
+    match val {
+        None | Some(Value::Null) => Ok(QuantityExpr::Fixed(default_val)),
+        Some(v) => {
+            if let Ok(native) = serde_json::from_value::<QuantityExpr>(v.clone()) {
+                return Ok(native);
+            }
+            let d = decimal_from_json(v)
+                .map_err(|e| ApiV2Err::validation(format!("invalid {field_name}: {e}")))?;
+            Ok(QuantityExpr::Fixed(d))
+        }
+    }
+}
+
+fn parse_characteristic_def_flex(entry: &Value) -> Result<CharacteristicDef, ApiV2Err> {
+    if let Ok(native) = serde_json::from_value::<CharacteristicDef>(entry.clone()) {
+        return Ok(native);
+    }
+    let obj = entry.as_object().ok_or_else(|| {
+        ApiV2Err::validation("each characteristic definition must be a JSON object")
+    })?;
+    let code_opt = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name_opt = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = code_opt
+        .or(name_opt)
+        .ok_or_else(|| {
+            ApiV2Err::validation("characteristic definition requires non-empty 'code' (or 'name')")
+        })?
+        .to_string();
+    let label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(name_opt)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| name.clone());
+    let unit = obj
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let required = obj
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let characteristic = if let Some(ch_val) = obj.get("characteristic") {
+        if let Ok(native_ch) = serde_json::from_value::<Characteristic>(ch_val.clone()) {
+            native_ch
+        } else {
+            return Err(ApiV2Err::validation(format!(
+                "invalid 'characteristic' domain definition for '{name}'"
+            )));
+        }
+    } else {
+        let kind_str = obj
+            .get("type")
+            .or_else(|| obj.get("kind"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(arr) = obj
+            .get("options")
+            .or_else(|| obj.get("values"))
+            .or_else(|| obj.get("domain"))
+            .and_then(Value::as_array)
+            && !matches!(
+                kind_str.as_deref(),
+                Some("int_range" | "decimal_range" | "bool" | "boolean")
+            )
+        {
+            let opts: Vec<String> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .collect();
+            Characteristic::Enum(opts)
+        } else if matches!(kind_str.as_deref(), Some("bool" | "boolean")) {
+            Characteristic::Bool
+        } else if matches!(
+            kind_str.as_deref(),
+            Some("decimal_range" | "decimal" | "float" | "number")
+        ) {
+            let min = decimal_from_json(
+                obj.get("min").ok_or_else(|| {
+                    ApiV2Err::validation(format!("characteristic '{name}' requires 'min'"))
+                })?,
+            )
+            .map_err(|e| ApiV2Err::validation(format!("invalid min for '{name}': {e}")))?;
+            let max = decimal_from_json(
+                obj.get("max").ok_or_else(|| {
+                    ApiV2Err::validation(format!("characteristic '{name}' requires 'max'"))
+                })?,
+            )
+            .map_err(|e| ApiV2Err::validation(format!("invalid max for '{name}': {e}")))?;
+            let step = match obj.get("step") {
+                Some(v) if !v.is_null() => decimal_from_json(v)
+                    .map_err(|e| ApiV2Err::validation(format!("invalid step for '{name}': {e}")))?,
+                _ => Decimal::ZERO,
+            };
+            Characteristic::DecimalRange { min, max, step }
+        } else if matches!(kind_str.as_deref(), Some("int_range" | "int" | "integer"))
+            || (obj.contains_key("min") && obj.contains_key("max"))
+        {
+            let min_val = obj.get("min").ok_or_else(|| {
+                ApiV2Err::validation(format!("characteristic '{name}' requires 'min'"))
+            })?;
+            let max_val = obj.get("max").ok_or_else(|| {
+                ApiV2Err::validation(format!("characteristic '{name}' requires 'max'"))
+            })?;
+            let step_val = obj.get("step").filter(|v| !v.is_null());
+            if let (Ok(min_i), Ok(max_i)) = (
+                parse_i64_flex(min_val, "min"),
+                parse_i64_flex(max_val, "max"),
+            ) && step_val
+                .map(|s| parse_i64_flex(s, "step").is_ok())
+                .unwrap_or(true)
+            {
+                let step_i = match step_val {
+                    Some(s) => parse_i64_flex(s, "step")?,
+                    None => 1,
+                };
+                Characteristic::IntRange {
+                    min: min_i,
+                    max: max_i,
+                    step: step_i,
+                }
+            } else {
+                let min = decimal_from_json(min_val)
+                    .map_err(|e| ApiV2Err::validation(format!("invalid min for '{name}': {e}")))?;
+                let max = decimal_from_json(max_val)
+                    .map_err(|e| ApiV2Err::validation(format!("invalid max for '{name}': {e}")))?;
+                let step = match step_val {
+                    Some(s) => decimal_from_json(s).map_err(|e| {
+                        ApiV2Err::validation(format!("invalid step for '{name}': {e}"))
+                    })?,
+                    None => Decimal::ZERO,
+                };
+                Characteristic::DecimalRange { min, max, step }
+            }
+        } else {
+            return Err(ApiV2Err::validation(format!(
+                "characteristic '{name}' must define 'characteristic' or 'options'/'type'"
+            )));
+        }
+    };
+
+    let default = match obj.get("default") {
+        None | Some(Value::Null) => None,
+        Some(raw_def) => Some(parse_char_value_for_characteristic(
+            Some(&characteristic),
+            raw_def,
+            &name,
+        )?),
+    };
+
+    Ok(CharacteristicDef {
+        name,
+        label,
+        unit,
+        characteristic,
+        required,
+        default,
+    })
+}
+
+fn resolve_item_lead_time_days(
+    item: Option<&ItemRecord>,
+    plant_id: Option<&PlantId>,
+    bom_fallback_days: u32,
+) -> u32 {
+    let Some(it) = item else {
+        return bom_fallback_days;
+    };
+    let from_mrp = |m: &PlantMrpSettings| -> Option<u32> {
+        m.planned_delivery_days
+            .filter(|&d| d > 0)
+            .or_else(|| m.in_house_production_days.filter(|&d| d > 0))
+            .or_else(|| (m.lead_time_days > 0).then_some(m.lead_time_days))
+    };
+    if let Some(pid) = plant_id
+        && let Some(mrp) = it.plant_mrp.get(pid.as_str())
+        && let Some(d) = from_mrp(mrp)
+    {
+        return d;
+    }
+    for mrp in it.plant_mrp.values() {
+        if let Some(d) = from_mrp(mrp) {
+            return d;
+        }
+    }
+    bom_fallback_days
+}
+
+/// Parses BOTH native `DynamicProductFamily` JSON and clean declarative authoring payloads
+/// (`compatibility_rules`, simplified `super_bom`, simplified `super_routing`, `cad_file_id`,
+/// `variant_cad_files`) into a validated [`DynamicProductFamily`].
+fn parse_custom_family_payload(
+    db: &TenantDb,
+    company: &CompanyCode,
+    payload: Value,
+    forced_code: Option<&str>,
+) -> Result<DynamicProductFamily, ApiV2Err> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiV2Err::validation(
+            "custom family payload must be a JSON object",
+        ));
+    };
+
+    let has_authoring_shorthand = obj.contains_key("compatibility_rules")
+        || obj.contains_key("cad_file_id")
+        || obj.contains_key("variant_cad_files")
+        || obj.contains_key("base_price")
+        || obj.contains_key("plant_id");
+
+    // Fast path for 100% native `DynamicProductFamily` JSON without shorthand fields.
+    if !has_authoring_shorthand {
+        let mut native_val = payload.clone();
+        if let Some(m) = native_val.as_object_mut() {
+            m.insert(
+                "company".to_string(),
+                Value::String(company.as_str().to_string()),
+            );
+            if let Some(code) = forced_code {
+                if let Some(body_code) = m
+                    .get("family_code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !body_code.eq_ignore_ascii_case(code)
+                {
+                    return Err(ApiV2Err::validation(format!(
+                        "payload family_code '{body_code}' does not match path family code '{code}'"
+                    )));
+                }
+                m.insert("family_code".to_string(), Value::String(code.to_string()));
+            }
+        }
+        if let Ok(mut fam) = DynamicProductFamily::from_json_value(native_val) {
+            if let Some(fid) = fam
+                .metadata
+                .get("cad_file_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let verified = validate_tenant_cad_file(db, company, &fid, "cad_file_id")?;
+                fam.metadata.insert("cad_file_id".to_string(), verified);
+            }
+            if let Some(raw_map) = fam.metadata.get("variant_cad_files_json").cloned()
+                && !raw_map.trim().is_empty()
+            {
+                let parsed: BTreeMap<String, String> =
+                    serde_json::from_str(&raw_map).map_err(|e| {
+                        ApiV2Err::validation(format!("invalid variant_cad_files_json: {e}"))
+                    })?;
+                let mut verified_map = BTreeMap::new();
+                for (k, fid) in parsed {
+                    let verified = validate_tenant_cad_file(
+                        db,
+                        company,
+                        &fid,
+                        &format!("variant_cad_files['{k}']"),
+                    )?;
+                    verified_map.insert(k, verified);
+                }
+                fam.metadata.insert(
+                    "variant_cad_files_json".to_string(),
+                    serde_json::to_string(&verified_map)
+                        .map_err(|e| ApiV2Err::internal(format!("serializing variant CAD map: {e}")))?,
+                );
+            }
+            fam.validate()
+                .map_err(|e| ApiV2Err::validation(e.to_string()))?;
+            return Ok(fam);
+        }
+    }
+
+    let body_code = obj
+        .get("family_code")
+        .or_else(|| obj.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let family_code = match (forced_code, body_code) {
+        (Some(fc), Some(bc)) => {
+            if !bc.eq_ignore_ascii_case(fc) {
+                return Err(ApiV2Err::validation(format!(
+                    "payload family_code '{bc}' does not match path family code '{fc}'"
+                )));
+            }
+            fc.to_string()
+        }
+        (Some(fc), None) => fc.to_string(),
+        (None, Some(bc)) => bc,
+        (None, None) => {
+            return Err(ApiV2Err::validation(
+                "custom family requires a non-empty 'family_code'",
+            ));
+        }
+    };
+
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiV2Err::validation("custom family requires a non-empty 'name'"))?
+        .to_string();
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let plant = obj
+        .get("plant")
+        .or_else(|| obj.get("plant_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PlantId::new)
+        .or_else(|| plants.first().map(|p| p.plant_id.clone()))
+        .unwrap_or_else(|| PlantId::new("US-01"));
+
+    let revision = obj
+        .get("revision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Revision::new)
+        .unwrap_or_else(|| Revision::new("A"));
+
+    let active = obj.get("active").and_then(Value::as_bool).unwrap_or(true);
+
+    // 1. Characteristics
+    let raw_chars = obj
+        .get("characteristics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiV2Err::validation("custom family requires a 'characteristics' array")
+        })?;
+    let mut characteristics: Vec<CharacteristicDef> = Vec::with_capacity(raw_chars.len());
+    let mut char_defs: BTreeMap<String, Characteristic> = BTreeMap::new();
+    for ch_val in raw_chars {
+        let def = parse_characteristic_def_flex(ch_val)?;
+        char_defs.insert(def.name.clone(), def.characteristic.clone());
+        characteristics.push(def);
+    }
+
+    // 2. Pricing Schedule (native or top-level base_price/currency)
+    let default_ccy = default_company_currency(db, company);
+    let mut pricing: PricingSchedule = if let Some(p_val) = obj.get("pricing")
+        && !p_val.is_null()
+    {
+        if let Ok(native_p) = serde_json::from_value::<PricingSchedule>(p_val.clone()) {
+            native_p
+        } else {
+            let p_obj = p_val.as_object().ok_or_else(|| {
+                ApiV2Err::validation("'pricing' must be a JSON object")
+            })?;
+            let ccy = match p_obj
+                .get("currency")
+                .or_else(|| obj.get("currency"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => Currency::from_str(s).map_err(map_erp_err_v2)?,
+                None => default_ccy,
+            };
+            let base_price = match p_obj.get("base_price").or_else(|| obj.get("base_price")) {
+                Some(v) if !v.is_null() => decimal_from_json(v)
+                    .map_err(|e| ApiV2Err::validation(format!("invalid pricing.base_price: {e}")))?,
+                _ => Decimal::ZERO,
+            };
+            let rules = match p_obj.get("rules") {
+                Some(v) if !v.is_null() => serde_json::from_value::<Vec<PricingRule>>(v.clone())
+                    .map_err(|e| ApiV2Err::validation(format!("invalid pricing.rules: {e}")))?,
+                _ => Vec::new(),
+            };
+            PricingSchedule {
+                currency: ccy,
+                base_price,
+                rules,
+            }
+        }
+    } else {
+        let ccy = match obj
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => Currency::from_str(s).map_err(map_erp_err_v2)?,
+            None => default_ccy,
+        };
+        let base_price = match obj.get("base_price") {
+            Some(v) if !v.is_null() => decimal_from_json(v)
+                .map_err(|e| ApiV2Err::validation(format!("invalid base_price: {e}")))?,
+            _ => Decimal::ZERO,
+        };
+        PricingSchedule {
+            currency: ccy,
+            base_price,
+            rules: Vec::new(),
+        }
+    };
+
+    // 3. Native `rules` + declarative `compatibility_rules`
+    let mut rules: Vec<ConstraintRule> = match obj.get("rules") {
+        Some(v) if !v.is_null() => serde_json::from_value::<Vec<ConstraintRule>>(v.clone())
+            .map_err(|e| ApiV2Err::validation(format!("invalid rules: {e}")))?,
+        _ => Vec::new(),
+    };
+    let mut lead_time_rules: Vec<CustomLeadTimeRule> = Vec::new();
+    if let Some(compat_val) = obj.get("compatibility_rules")
+        && !compat_val.is_null()
+    {
+        let compat_list: Vec<AuthoringCompatibilityRule> =
+            serde_json::from_value(compat_val.clone()).map_err(|e| {
+                ApiV2Err::validation(format!("invalid compatibility_rules: {e}"))
+            })?;
+        for (idx, r) in compat_list.into_iter().enumerate() {
+            let rule_id = normalize_opt_text(r.id).unwrap_or_else(|| format!("CR-{:02}", idx + 1));
+            let kind = r.kind.trim().to_ascii_lowercase();
+            match kind.as_str() {
+                "forbid" | "exclude" | "excludes" => {
+                    let when_pred = build_predicate_from_when_value(&r.when, &char_defs)?;
+                    let excludes_pred = match r.then.as_ref() {
+                        Some(v) if !v.is_null() => build_predicate_from_when_value(v, &char_defs)?,
+                        _ => {
+                            return Err(ApiV2Err::validation(format!(
+                                "forbid rule '{rule_id}' requires a non-empty 'then' object"
+                            )));
+                        }
+                    };
+                    let explanation = normalize_opt_text(r.message).unwrap_or_else(|| {
+                        format!(
+                            "Rule {rule_id}: this combination of configuration options is not allowed."
+                        )
+                    });
+                    rules.push(ConstraintRule::Excludes {
+                        id: rule_id,
+                        when: when_pred,
+                        excludes: excludes_pred,
+                        explanation,
+                    });
+                }
+                "require" | "requires" => {
+                    let when_pred = build_predicate_from_when_value(&r.when, &char_defs)?;
+                    let then_obj = r
+                        .then
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .filter(|m| !m.is_empty())
+                        .ok_or_else(|| {
+                            ApiV2Err::validation(format!(
+                                "require rule '{rule_id}' requires a non-empty 'then' object"
+                            ))
+                        })?;
+                    let explanation = normalize_opt_text(r.message).unwrap_or_else(|| {
+                        format!(
+                            "Rule {rule_id}: selected options require a compatible dependent option."
+                        )
+                    });
+                    let multi = then_obj.len() > 1;
+                    for (k_idx, (target_char, target_raw)) in then_obj.iter().enumerate() {
+                        let def = char_defs.get(target_char);
+                        let allowed_values: Vec<CharacteristicValue> = match target_raw {
+                            Value::Array(arr) => {
+                                if arr.is_empty() {
+                                    return Err(ApiV2Err::validation(format!(
+                                        "require rule '{rule_id}' target '{target_char}' must not be empty"
+                                    )));
+                                }
+                                let mut vals = Vec::with_capacity(arr.len());
+                                for elem in arr {
+                                    vals.push(parse_char_value_for_characteristic(
+                                        def,
+                                        elem,
+                                        target_char,
+                                    )?);
+                                }
+                                vals
+                            }
+                            other => vec![parse_char_value_for_characteristic(
+                                def,
+                                other,
+                                target_char,
+                            )?],
+                        };
+                        let sub_id = if multi {
+                            format!("{rule_id}-{}", k_idx + 1)
+                        } else {
+                            rule_id.clone()
+                        };
+                        rules.push(ConstraintRule::Requires {
+                            id: sub_id,
+                            when: when_pred.clone(),
+                            characteristic: target_char.clone(),
+                            allowed_values,
+                            explanation: explanation.clone(),
+                        });
+                    }
+                }
+                "price_delta" | "price_adder" | "surcharge" => {
+                    let cond_pred = build_predicate_from_when_value(&r.when, &char_defs)?;
+                    let delta_amount = r.delta_amount.ok_or_else(|| {
+                        ApiV2Err::validation(format!(
+                            "price_delta rule '{rule_id}' requires 'delta_amount'"
+                        ))
+                    })?;
+                    let description = normalize_opt_text(r.message).unwrap_or_else(|| {
+                        format!("Option price adjustment ({rule_id})")
+                    });
+                    pricing.rules.push(PricingRule::OptionAdder {
+                        id: rule_id,
+                        description,
+                        condition: cond_pred,
+                        amount: delta_amount,
+                    });
+                }
+                "lead_time_delta_days" | "lead_time_delta" => {
+                    let cond_pred = build_predicate_from_when_value(&r.when, &char_defs)?;
+                    let delta_days = r.delta_days.ok_or_else(|| {
+                        ApiV2Err::validation(format!(
+                            "lead_time_delta_days rule '{rule_id}' requires 'delta_days'"
+                        ))
+                    })?;
+                    let message = normalize_opt_text(r.message).unwrap_or_else(|| {
+                        format!("Lead time adjustment ({delta_days:+} days)")
+                    });
+                    lead_time_rules.push(CustomLeadTimeRule {
+                        id: rule_id,
+                        condition: cond_pred,
+                        delta_days,
+                        message,
+                    });
+                }
+                other => {
+                    return Err(ApiV2Err::validation(format!(
+                        "unsupported compatibility_rule kind '{other}'; expected 'forbid', 'require', 'price_delta', or 'lead_time_delta_days'"
+                    )));
+                }
+            }
+        }
+    }
+
+    // 4. Super-BOM (supports native `SuperBomItem` AND simplified `{ part_id, description?, qty_per, unit?, when? }`)
+    let items = list_all_master::<ItemRecord>(db, company)?;
+    let items_by_id: BTreeMap<String, &ItemRecord> = items
+        .iter()
+        .map(|i| (i.id.as_str().to_string(), i))
+        .collect();
+    let items_by_sku: BTreeMap<String, &ItemRecord> = items
+        .iter()
+        .filter(|i| !i.sku.trim().is_empty())
+        .map(|i| (i.sku.to_ascii_uppercase(), i))
+        .collect();
+
+    let mut super_bom: Vec<SuperBomItem> = Vec::new();
+    if let Some(raw_bom) = obj.get("super_bom").and_then(Value::as_array) {
+        for (idx, entry) in raw_bom.iter().enumerate() {
+            if let Ok(native_item) = serde_json::from_value::<SuperBomItem>(entry.clone()) {
+                super_bom.push(native_item);
+                continue;
+            }
+            let b_obj = entry.as_object().ok_or_else(|| {
+                ApiV2Err::validation(format!("super_bom[{idx}] must be a JSON object"))
+            })?;
+            let part_str = b_obj
+                .get("part_id")
+                .or_else(|| b_obj.get("item_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiV2Err::validation(format!(
+                        "super_bom[{idx}] requires non-empty 'part_id'"
+                    ))
+                })?;
+            let item_opt = items_by_id
+                .get(part_str)
+                .or_else(|| items_by_sku.get(&part_str.to_ascii_uppercase()))
+                .copied();
+            let item_no = b_obj
+                .get("item_no")
+                .and_then(Value::as_u64)
+                .map(|n| n as u32)
+                .unwrap_or(((idx + 1) as u32) * 10);
+            let description = b_obj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| item_opt.map(|i| i.name.clone()))
+                .unwrap_or_else(|| part_str.to_string());
+            let category = b_obj
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Component")
+                .to_string();
+            let unit = match b_obj
+                .get("unit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(u) => Unit::from_str(u).map_err(map_erp_err_v2)?,
+                None => item_opt.map(|i| i.base_unit).unwrap_or(Unit::Ea),
+            };
+            let selection = if let Some(w) = b_obj.get("when") {
+                build_predicate_from_when_value(w, &char_defs)?
+            } else if let Some(s) = b_obj.get("selection") {
+                build_predicate_from_when_value(s, &char_defs)?
+            } else {
+                Predicate::Always
+            };
+            let quantity = parse_quantity_expr_flex(
+                b_obj
+                    .get("quantity")
+                    .or_else(|| b_obj.get("qty_per"))
+                    .or_else(|| b_obj.get("qty")),
+                Decimal::ONE,
+                &format!("super_bom[{idx}].qty_per"),
+            )?;
+            let unit_cost = match b_obj.get("unit_cost") {
+                Some(v) if !v.is_null() => {
+                    if let Ok(m) = serde_json::from_value::<Money>(v.clone()) {
+                        Money::new(m.amount, pricing.currency)
+                    } else {
+                        let d = decimal_from_json(v).map_err(|e| {
+                            ApiV2Err::validation(format!("invalid super_bom[{idx}].unit_cost: {e}"))
+                        })?;
+                        Money::new(d, pricing.currency)
+                    }
+                }
+                _ => Money::new(
+                    item_opt
+                        .map(|i| i.standard_unit_cost_6dp)
+                        .unwrap_or(Decimal::ZERO),
+                    pricing.currency,
+                ),
+            };
+            let lead_time_days = b_obj
+                .get("lead_time_days")
+                .and_then(Value::as_u64)
+                .map(|d| d as u32)
+                .unwrap_or_else(|| resolve_item_lead_time_days(item_opt, Some(&plant), 0));
+            let solid_name = b_obj
+                .get("solid_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            super_bom.push(SuperBomItem {
+                item_no,
+                part_id: PartId::new(part_str),
+                description,
+                category,
+                unit,
+                selection,
+                quantity,
+                unit_cost,
+                lead_time_days,
+                solid_name,
+            });
+        }
+    }
+
+    // 5. Super-Routing (supports native `SuperRoutingOp` AND simplified `{ op_seq, operation_name, work_center_id, setup_min, run_min_per_unit, when? }`)
+    let mut super_routing: Vec<SuperRoutingOp> = Vec::new();
+    if let Some(raw_rt) = obj.get("super_routing").and_then(Value::as_array) {
+        for (idx, entry) in raw_rt.iter().enumerate() {
+            if let Ok(native_op) = serde_json::from_value::<SuperRoutingOp>(entry.clone()) {
+                super_routing.push(native_op);
+                continue;
+            }
+            let r_obj = entry.as_object().ok_or_else(|| {
+                ApiV2Err::validation(format!("super_routing[{idx}] must be a JSON object"))
+            })?;
+            let seq = r_obj
+                .get("op_seq")
+                .or_else(|| r_obj.get("seq"))
+                .and_then(Value::as_u64)
+                .map(|n| n as u32)
+                .unwrap_or(((idx + 1) as u32) * 10);
+            let wc_str = r_obj
+                .get("work_center_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiV2Err::validation(format!(
+                        "super_routing[{idx}] requires non-empty 'work_center_id'"
+                    ))
+                })?;
+            let description = r_obj
+                .get("operation_name")
+                .or_else(|| r_obj.get("description"))
+                .or_else(|| r_obj.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Operation {seq}"));
+            let selection = if let Some(w) = r_obj.get("when") {
+                build_predicate_from_when_value(w, &char_defs)?
+            } else if let Some(s) = r_obj.get("selection") {
+                build_predicate_from_when_value(s, &char_defs)?
+            } else {
+                Predicate::Always
+            };
+            let setup_minutes = parse_quantity_expr_flex(
+                r_obj.get("setup_minutes").or_else(|| r_obj.get("setup_min")),
+                Decimal::ZERO,
+                &format!("super_routing[{idx}].setup_min"),
+            )?;
+            let run_minutes = parse_quantity_expr_flex(
+                r_obj
+                    .get("run_minutes")
+                    .or_else(|| r_obj.get("run_min_per_unit"))
+                    .or_else(|| r_obj.get("run_min")),
+                Decimal::ZERO,
+                &format!("super_routing[{idx}].run_min_per_unit"),
+            )?;
+            let queue_minutes = match r_obj
+                .get("queue_minutes")
+                .or_else(|| r_obj.get("queue_min"))
+            {
+                Some(v) if !v.is_null() => decimal_from_json(v).map_err(|e| {
+                    ApiV2Err::validation(format!("invalid super_routing[{idx}].queue_minutes: {e}"))
+                })?,
+                _ => Decimal::ZERO,
+            };
+            let linked_plate_or_guide = r_obj
+                .get("linked_plate_or_guide")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            super_routing.push(SuperRoutingOp {
+                seq,
+                work_center_id: WorkCenterId::new(wc_str),
+                description,
+                selection,
+                setup_minutes,
+                run_minutes,
+                queue_minutes,
+                linked_plate_or_guide,
+            });
+        }
+    }
+
+    // 6. Work centers (preserve explicit entries and auto-hydrate any referenced by `super_routing`)
+    let mut work_centers: BTreeMap<WorkCenterId, WorkCenter> = match obj.get("work_centers") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| ApiV2Err::validation(format!("invalid work_centers: {e}")))?,
+        _ => BTreeMap::new(),
+    };
+    if !super_routing.is_empty() {
+        let master_wcs = list_all_master::<WorkCenterRecord>(db, company)?;
+        let cal = BusinessCalendar::standard_mon_fri(format!("{}-STD", plant.as_str()));
+        for op in &super_routing {
+            if work_centers.contains_key(&op.work_center_id) {
+                continue;
+            }
+            let wc_id_str = op.work_center_id.as_str();
+            let master_match = master_wcs.iter().find(|wc| {
+                wc.id.eq_ignore_ascii_case(wc_id_str) || wc.code.eq_ignore_ascii_case(wc_id_str)
+            });
+            let wc = match master_match {
+                Some(rec) => WorkCenter::new(
+                    op.work_center_id.clone(),
+                    rec.plant_id.clone(),
+                    rec.name.clone(),
+                    infer_wc_kind(&rec.name),
+                    rec.daily_capacity_minutes.max(1),
+                    rec.labor_rate_per_hr,
+                    rec.machine_overhead_rate_per_hr,
+                    cal.clone(),
+                )
+                .with_currency(pricing.currency),
+                None => WorkCenter::new(
+                    op.work_center_id.clone(),
+                    plant.clone(),
+                    wc_id_str.to_string(),
+                    infer_wc_kind(wc_id_str),
+                    480,
+                    Decimal::from(85),
+                    Decimal::from(60),
+                    cal.clone(),
+                )
+                .with_currency(pricing.currency),
+            };
+            work_centers.insert(op.work_center_id.clone(), wc);
+        }
+    }
+
+    // 7. Optional 3D parametric geometry
+    let geometry: Option<DynamicGeometrySpec> = match obj.get("geometry") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| ApiV2Err::validation(format!("invalid geometry: {e}")))?,
+        ),
+    };
+
+    // 8. Metadata, lead-time rules, and validated CAD file links
+    let mut metadata: BTreeMap<String, String> = match obj.get("metadata") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| ApiV2Err::validation(format!("invalid metadata: {e}")))?,
+        _ => BTreeMap::new(),
+    };
+    if !lead_time_rules.is_empty() {
+        metadata.insert(
+            "lead_time_rules_json".to_string(),
+            serde_json::to_string(&lead_time_rules)
+                .map_err(|e| ApiV2Err::internal(format!("serializing lead time rules: {e}")))?,
+        );
+    }
+
+    if let Some(cad_val) = obj.get("cad_file_id") {
+        if cad_val.is_null() {
+            metadata.remove("cad_file_id");
+        } else if let Some(s) = cad_val.as_str() {
+            if s.trim().is_empty() {
+                metadata.remove("cad_file_id");
+            } else {
+                let verified = validate_tenant_cad_file(db, company, s, "cad_file_id")?;
+                metadata.insert("cad_file_id".to_string(), verified);
+            }
+        } else {
+            return Err(ApiV2Err::validation("cad_file_id must be a string"));
+        }
+    } else if let Some(existing_fid) = metadata
+        .get("cad_file_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let verified = validate_tenant_cad_file(db, company, &existing_fid, "cad_file_id")?;
+        metadata.insert("cad_file_id".to_string(), verified);
+    }
+
+    if let Some(var_val) = obj.get("variant_cad_files") {
+        if var_val.is_null() {
+            metadata.remove("variant_cad_files_json");
+        } else {
+            let raw_map: BTreeMap<String, String> =
+                serde_json::from_value(var_val.clone()).map_err(|e| {
+                    ApiV2Err::validation(format!(
+                        "variant_cad_files must be a string-to-file_id map: {e}"
+                    ))
+                })?;
+            let mut verified_map = BTreeMap::new();
+            for (k, fid) in raw_map {
+                let verified = validate_tenant_cad_file(
+                    db,
+                    company,
+                    &fid,
+                    &format!("variant_cad_files['{k}']"),
+                )?;
+                verified_map.insert(k, verified);
+            }
+            if verified_map.is_empty() {
+                metadata.remove("variant_cad_files_json");
+            } else {
+                metadata.insert(
+                    "variant_cad_files_json".to_string(),
+                    serde_json::to_string(&verified_map).map_err(|e| {
+                        ApiV2Err::internal(format!("serializing variant CAD map: {e}"))
+                    })?,
+                );
+            }
+        }
+    } else if let Some(raw_map) = metadata.get("variant_cad_files_json").cloned()
+        && !raw_map.trim().is_empty()
+    {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(&raw_map).map_err(|e| {
+            ApiV2Err::validation(format!("invalid metadata.variant_cad_files_json: {e}"))
+        })?;
+        let mut verified_map = BTreeMap::new();
+        for (k, fid) in parsed {
+            let verified = validate_tenant_cad_file(
+                db,
+                company,
+                &fid,
+                &format!("variant_cad_files['{k}']"),
+            )?;
+            verified_map.insert(k, verified);
+        }
+        metadata.insert(
+            "variant_cad_files_json".to_string(),
+            serde_json::to_string(&verified_map)
+                .map_err(|e| ApiV2Err::internal(format!("serializing variant CAD map: {e}")))?,
+        );
+    }
+
+    let family = DynamicProductFamily {
+        company: company.clone(),
+        family_code,
+        name,
+        description,
+        plant,
+        revision,
+        active,
+        characteristics,
+        rules,
+        super_bom,
+        super_routing,
+        work_centers,
+        pricing,
+        geometry,
+        metadata,
+    };
+
+    family
+        .validate()
+        .map_err(|e| ApiV2Err::validation(e.to_string()))?;
+    Ok(family)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_configurator_component_atp(
+    db: &TenantDb,
+    company: &CompanyCode,
+    bom_lines: &[ExplodedBomLine],
+    routing: &Routing,
+    qty: Decimal,
+    custom_family: Option<&DynamicProductFamily>,
+    solved: &SolvedConfiguration,
+    base_shop_lead_days: u32,
+) -> Result<ConfiguratorComponentAtp, ApiV2Err> {
+    let today = Utc::now().date_naive();
+    let ledger = StockLedger::project(db, company).map_err(map_erp_err_v2)?;
+    let plants = list_all_master::<PlantRecord>(db, company)?;
+    let items = list_all_master::<ItemRecord>(db, company)?;
+
+    let mut plant_names: BTreeMap<PlantId, String> = BTreeMap::new();
+    for p in &plants {
+        plant_names.insert(p.plant_id.clone(), p.name.clone());
+    }
+    for pos in ledger.positions() {
+        plant_names
+            .entry(pos.key.plant.clone())
+            .or_insert_with(|| pos.key.plant.as_str().to_string());
+    }
+    if plant_names.is_empty() {
+        let fallback_pid = custom_family
+            .map(|f| f.plant.clone())
+            .unwrap_or_else(|| PlantId::new("US-01"));
+        let label = fallback_pid.as_str().to_string();
+        plant_names.insert(fallback_pid, label);
+    }
+
+    let mut items_by_id: BTreeMap<String, &ItemRecord> = BTreeMap::new();
+    let mut items_by_sku: BTreeMap<String, &ItemRecord> = BTreeMap::new();
+    for it in &items {
+        items_by_id.insert(it.id.as_str().to_string(), it);
+        if !it.sku.trim().is_empty() {
+            items_by_sku.insert(it.sku.to_ascii_uppercase(), it);
+        }
+    }
+
+    // Routing hours -> shop lead days (8 hr/day capacity baseline, taking max with model shop lead).
+    let total_routing_minutes: Decimal = routing
+        .operations
+        .iter()
+        .map(|op| op.setup_minutes + (op.run_minutes_per_unit * qty) + op.queue_minutes)
+        .sum();
+    let routing_hours = (total_routing_minutes / Decimal::from(60)).round_dp(2);
+    let routing_days: u32 = if total_routing_minutes > Decimal::ZERO {
+        (total_routing_minutes / Decimal::from(480))
+            .ceil()
+            .normalize()
+            .to_string()
+            .parse::<u32>()
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        0
+    };
+    let shop_lead_time_days = base_shop_lead_days.max(routing_days);
+
+    // Custom lead_time_delta_days rules stored in `family.metadata["lead_time_rules_json"]`.
+    let mut custom_lead_time_delta_days: i64 = 0;
+    let mut applied_lead_time_rules: Vec<Value> = Vec::new();
+    if let Some(fam) = custom_family
+        && let Some(raw_rules) = fam.metadata.get("lead_time_rules_json")
+        && let Ok(lt_rules) = serde_json::from_str::<Vec<CustomLeadTimeRule>>(raw_rules)
+    {
+        for rule in lt_rules {
+            if rule.condition.eval_complete(&solved.values) {
+                custom_lead_time_delta_days += rule.delta_days;
+                applied_lead_time_rules.push(json!({
+                    "id": rule.id,
+                    "delta_days": rule.delta_days,
+                    "message": rule.message,
+                }));
+            }
+        }
+    }
+
+    // Per-component multi-plant stock + lead time lookup.
+    let mut per_component: Vec<ComponentAtpLine> = Vec::with_capacity(bom_lines.len());
+    // Track per-plant availability for each BOM line so per_plant_summary stays O(N*P) without duplicate queries.
+    let mut plant_avail_matrix: BTreeMap<PlantId, Vec<(Decimal, Decimal, u32)>> = BTreeMap::new();
+    for pid in plant_names.keys() {
+        plant_avail_matrix.insert(pid.clone(), Vec::with_capacity(bom_lines.len()));
+    }
+
+    for line in bom_lines {
+        let required_qty = (line.qty.value * qty).normalize();
+        let item_opt = items_by_id
+            .get(line.part_id.as_str())
+            .or_else(|| items_by_sku.get(&line.part_id.as_str().to_ascii_uppercase()))
+            .copied();
+
+        let mut stock_by_plant: Vec<ComponentPlantStock> = Vec::with_capacity(plant_names.len());
+        let mut total_available = Decimal::ZERO;
+        let mut best_plant: Option<(PlantId, Decimal, bool)> = None;
+
+        for pid in plant_names.keys() {
+            let sum = ledger.summary_filtered(&line.part_id, Some(pid), None);
+            let avail = sum.available.max(Decimal::ZERO);
+            let unres = sum.unrestricted.max(Decimal::ZERO);
+            total_available += avail;
+
+            let plant_item_lt = resolve_item_lead_time_days(item_opt, Some(pid), line.lead_time_days);
+            if let Some(vec) = plant_avail_matrix.get_mut(pid) {
+                vec.push((required_qty, avail, plant_item_lt));
+            }
+
+            let covers_full = avail >= required_qty;
+            let replace_best = match &best_plant {
+                None => avail > Decimal::ZERO,
+                Some((prev_pid, prev_avail, prev_covers)) => {
+                    (covers_full && !*prev_covers)
+                        || (covers_full == *prev_covers && avail > *prev_avail)
+                        || (covers_full == *prev_covers
+                            && avail == *prev_avail
+                            && pid.as_str() < prev_pid.as_str())
+                }
+            };
+            if replace_best {
+                best_plant = Some((pid.clone(), avail, covers_full));
+            }
+
+            stock_by_plant.push(ComponentPlantStock {
+                plant_id: pid.as_str().to_string(),
+                unrestricted: unres.normalize().to_string(),
+                available: avail.normalize().to_string(),
+            });
+        }
+
+        let best_plant_id = best_plant.as_ref().map(|(pid, _, _)| pid.as_str().to_string());
+        let item_lead_time_days = resolve_item_lead_time_days(
+            item_opt,
+            best_plant.as_ref().map(|(pid, _, _)| pid),
+            line.lead_time_days,
+        );
+        let shortage_qty = (required_qty - total_available)
+            .max(Decimal::ZERO)
+            .normalize();
+        let component_ready = shortage_qty <= Decimal::ZERO;
+
+        per_component.push(ComponentAtpLine {
+            part_id: line.part_id.as_str().to_string(),
+            description: line.description.clone(),
+            required_qty: required_qty.to_string(),
+            stock_by_plant,
+            best_plant_id,
+            total_available: total_available.normalize().to_string(),
+            shortage_qty: shortage_qty.to_string(),
+            item_lead_time_days,
+            component_ready,
+        });
+    }
+
+    // Per-plant summary
+    let mut per_plant_summary: Vec<PlantAtpSummary> = Vec::with_capacity(plant_names.len());
+    for (pid, pname) in &plant_names {
+        let entries = plant_avail_matrix
+            .get(pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut missing_components_count = 0usize;
+        let mut bottleneck_lead_time_days = 0u32;
+        for &(req_q, avail_q, lt_days) in entries {
+            if avail_q < req_q {
+                missing_components_count += 1;
+                if lt_days > bottleneck_lead_time_days {
+                    bottleneck_lead_time_days = lt_days;
+                }
+            }
+        }
+        let all_components_in_stock = missing_components_count == 0;
+        let plant_total_days = (i64::from(bottleneck_lead_time_days)
+            + i64::from(shop_lead_time_days)
+            + custom_lead_time_delta_days)
+            .max(0) as u32;
+        let estimated_ship_date = (today + Duration::days(i64::from(plant_total_days)))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        per_plant_summary.push(PlantAtpSummary {
+            plant_id: pid.as_str().to_string(),
+            plant_name: pname.clone(),
+            all_components_in_stock,
+            missing_components_count,
+            bottleneck_lead_time_days,
+            total_lead_time_days: plant_total_days,
+            estimated_ship_date,
+        });
+    }
+
+    // Recommend the plant with the fewest missing components, then shortest total lead time.
+    let recommended = per_plant_summary
+        .iter()
+        .min_by(|a, b| {
+            a.missing_components_count
+                .cmp(&b.missing_components_count)
+                .then_with(|| a.total_lead_time_days.cmp(&b.total_lead_time_days))
+                .then_with(|| a.plant_id.cmp(&b.plant_id))
+        })
+        .cloned();
+
+    let recommended_plant_id = recommended.as_ref().map(|r| r.plant_id.clone());
+    let all_components_available = per_component.iter().all(|c| c.component_ready);
+    let total_lead_time_days = match &recommended {
+        Some(r) => r.total_lead_time_days,
+        None => {
+            let max_lt = per_component
+                .iter()
+                .filter(|c| !c.component_ready)
+                .map(|c| c.item_lead_time_days)
+                .max()
+                .unwrap_or(0);
+            (i64::from(max_lt) + i64::from(shop_lead_time_days) + custom_lead_time_delta_days)
+                .max(0) as u32
+        }
+    };
+    let earliest_ship_date = (today + Duration::days(i64::from(total_lead_time_days)))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    Ok(ConfiguratorComponentAtp {
+        per_component,
+        per_plant_summary,
+        recommended_plant_id,
+        earliest_ship_date,
+        all_components_available,
+        total_lead_time_days,
+        shop_lead_time_days,
+        routing_hours: routing_hours.to_string(),
+        custom_lead_time_delta_days,
+        applied_lead_time_rules,
+    })
+}
+
+struct LiveConfigurationOutcome {
+    family_code: String,
+    status: &'static str,
+    configured_sku: String,
+    quote_id: String,
+    unit_price: Decimal,
+    extended_price: Decimal,
+    extended_cost: Decimal,
+    lead_days: u32,
+    shop_lead_days: u32,
+    file_id: Option<String>,
+    mesh_url: Option<String>,
+    cad_file_id: Option<String>,
+    cad_model_url: Option<String>,
+    solid_count: usize,
+    triangle_count: usize,
+    solved: SolvedConfiguration,
+    fit_results: Vec<FitCheckResult>,
+    bom: ExplodedBom,
+    routing: Routing,
+    pricing: QuotePricing,
+    violations_json: Vec<Value>,
+    geometry_violations: Vec<GeometryViolation>,
+    vk11_applied: Option<Vk11ConfiguratorPricing>,
+    component_atp: ConfiguratorComponentAtp,
+}
+
+impl LiveConfigurationOutcome {
+    fn to_response_json(
+        &self,
+        company: &CompanyCode,
+        qty: Decimal,
+        customer_id: &Option<String>,
+        customer_name: &Option<String>,
+    ) -> Value {
+        let mut resp = json!({
+            "company": company.as_str(),
+            "valid": self.status == "verified",
+            "status": self.status,
+            "family_id": &self.family_code,
+            "configured_sku": &self.configured_sku,
+            "quote_id": &self.quote_id,
+            "qty": qty.to_string(),
+            "customer_id": customer_id,
+            "customer_name": customer_name,
+            "currency": self.pricing.currency,
+            "unit_price": self.unit_price.to_string(),
+            "extended_price": self.extended_price.to_string(),
+            "unit_cost": &self.pricing.total_cost,
+            "selling_price": &self.pricing.list_price,
+            "extended_cost": self.extended_cost.to_string(),
+            "margin_pct": self.pricing.margin_percent.to_string(),
+            "lead_days": self.lead_days,
+            "shop_lead_days": self.shop_lead_days,
+            "file_id": &self.file_id,
+            "mesh_url": &self.mesh_url,
+            "cad_file_id": &self.cad_file_id,
+            "cad_model_url": &self.cad_model_url,
+            "solid_count": self.solid_count,
+            "triangle_count": self.triangle_count,
+            "configuration": &self.solved,
+            "fit_results": &self.fit_results,
+            "bom": &self.bom,
+            "bom_lines": &self.bom.lines,
+            "routing": &self.routing,
+            "pricing": &self.pricing,
+            "component_atp": &self.component_atp,
+            "violations": &self.violations_json,
+            "geometry_violations": &self.geometry_violations,
+            "constraint_violations": Vec::<Value>::new(),
+            "error": Value::Null,
+        });
+        attach_vk11_fields(&mut resp, self.vk11_applied.clone());
+        resp
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_live_configuration(
+    state: &V2State,
+    tenant: &str,
+    db: &TenantDb,
+    company: &CompanyCode,
+    principal: &AuthenticatedPrincipal,
+    catalog: &DynamicFamilyCatalog,
+    custom_map: &BTreeMap<String, DynamicProductFamily>,
+    canonical_code: &str,
+    model: &ProductModel,
+    merged_selections: &BTreeMap<String, Value>,
+    qty: Decimal,
+    customer_opt: Option<&CustomerRecord>,
+    customer_id: Option<&str>,
+) -> Result<Result<LiveConfigurationOutcome, ConfiguratorError>, ApiV2Err> {
+    let input =
+        parse_configuration_selections(model, merged_selections).map_err(map_erp_err_v2)?;
+    let custom_fam = custom_map.get(canonical_code);
+    let custom_without_3d = custom_fam.is_some_and(|fam| fam.geometry.is_none());
+
+    if custom_without_3d {
+        return match catalog.solve_and_explode(canonical_code, &input) {
+            Ok((solved, mut manufacturing)) => {
+                let configured_sku = build_configured_sku(canonical_code, &solved.values);
+                let quote_id = format!("CPQ-{}", Utc::now().timestamp_millis());
+                let vk11_applied = apply_vk11_pricing_to_configurator(
+                    db,
+                    company,
+                    customer_opt,
+                    customer_id,
+                    canonical_code,
+                    &configured_sku,
+                    qty,
+                    &mut manufacturing.pricing,
+                );
+                let component_atp = compute_configurator_component_atp(
+                    db,
+                    company,
+                    &manufacturing.bom.lines,
+                    &manufacturing.routing,
+                    qty,
+                    custom_fam,
+                    &solved,
+                    manufacturing.shop_lead_days,
+                )?;
+                let cad_file_id = resolve_family_cad_file(custom_fam, &solved, &configured_sku);
+                let cad_model_url = cad_file_id
+                    .as_ref()
+                    .map(|fid| format!("/api/v2/tenants/{tenant}/cad/models/{fid}"));
+                let unit_price = manufacturing.pricing.list_price.amount;
+                let unit_cost = manufacturing.pricing.total_cost.amount;
+                let extended_price = (unit_price * qty).round_dp(2);
+                let extended_cost = (unit_cost * qty).round_dp(2);
+
+                Ok(Ok(LiveConfigurationOutcome {
+                    family_code: canonical_code.to_string(),
+                    status: "verified",
+                    configured_sku,
+                    quote_id,
+                    unit_price,
+                    extended_price,
+                    extended_cost,
+                    lead_days: component_atp.total_lead_time_days,
+                    shop_lead_days: component_atp.shop_lead_time_days,
+                    file_id: cad_file_id.clone(),
+                    mesh_url: cad_model_url.clone(),
+                    cad_file_id,
+                    cad_model_url,
+                    solid_count: 0,
+                    triangle_count: 0,
+                    solved,
+                    fit_results: Vec::new(),
+                    bom: manufacturing.bom,
+                    routing: manufacturing.routing,
+                    pricing: manufacturing.pricing,
+                    violations_json: Vec::new(),
+                    geometry_violations: Vec::new(),
+                    vk11_applied,
+                    component_atp,
+                }))
+            }
+            Err(err) => Ok(Err(err)),
+        };
+    }
+
+    let engine = ConfiguredQuoteEngine::new();
+    match catalog.configure_and_verify(&engine, canonical_code, &input) {
+        Ok(mut quote) => {
+            let status = match quote.status {
+                ConfiguratorQuoteStatus::Verified => "verified",
+                ConfiguratorQuoteStatus::BlockedByGeometry => "blocked_by_geometry",
+            };
+            let quote_id = quote.quote_id.to_string();
+            let configured_sku =
+                build_configured_sku(&quote.family_code, &quote.configuration.values);
+
+            let (generated_file_id, generated_mesh_url) = if !principal.is_agent {
+                match quote.to_mesh_bytes() {
+                    Ok(bytes) => {
+                        let fid = persist_cpq_mesh_to_tenant_files(
+                            state,
+                            tenant,
+                            db,
+                            company,
+                            &principal.actor.id,
+                            &quote.family_code,
+                            &quote_id,
+                            &bytes,
+                        );
+                        let url = fid
+                            .as_ref()
+                            .map(|id| format!("/api/v2/tenants/{tenant}/cad/models/{id}"));
+                        (fid, url)
+                    }
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+
+            let attached_cad =
+                resolve_family_cad_file(custom_fam, &quote.configuration, &configured_sku);
+            let cad_file_id = attached_cad.or_else(|| generated_file_id.clone());
+            let cad_model_url = cad_file_id
+                .as_ref()
+                .map(|fid| format!("/api/v2/tenants/{tenant}/cad/models/{fid}"));
+            let file_id = generated_file_id.or_else(|| cad_file_id.clone());
+            let mesh_url = generated_mesh_url.or_else(|| cad_model_url.clone());
+
+            let vk11_applied = apply_vk11_pricing_to_configurator(
+                db,
+                company,
+                customer_opt,
+                customer_id,
+                &quote.family_code,
+                &configured_sku,
+                qty,
+                &mut quote.manufacturing.pricing,
+            );
+            let component_atp = compute_configurator_component_atp(
+                db,
+                company,
+                &quote.manufacturing.bom.lines,
+                &quote.manufacturing.routing,
+                qty,
+                custom_fam,
+                &quote.configuration,
+                quote.manufacturing.shop_lead_days,
+            )?;
+
+            let unit_price = quote.manufacturing.pricing.list_price.amount;
+            let unit_cost = quote.manufacturing.pricing.total_cost.amount;
+            let extended_price = (unit_price * qty).round_dp(2);
+            let extended_cost = (unit_cost * qty).round_dp(2);
+            let violations_json: Vec<Value> = quote
+                .violations
+                .iter()
+                .filter_map(|v| serde_json::to_value(v).ok())
+                .collect();
+
+            Ok(Ok(LiveConfigurationOutcome {
+                family_code: quote.family_code,
+                status,
+                configured_sku,
+                quote_id,
+                unit_price,
+                extended_price,
+                extended_cost,
+                lead_days: component_atp.total_lead_time_days,
+                shop_lead_days: component_atp.shop_lead_time_days,
+                file_id,
+                mesh_url,
+                cad_file_id,
+                cad_model_url,
+                solid_count: quote.scene.solids.len(),
+                triangle_count: quote.scene.triangle_count(),
+                solved: quote.configuration,
+                fit_results: quote.fit_results,
+                bom: quote.manufacturing.bom,
+                routing: quote.manufacturing.routing,
+                pricing: quote.manufacturing.pricing,
+                violations_json,
+                geometry_violations: quote.violations,
+                vk11_applied,
+                component_atp,
+            }))
+        }
+        Err(err) => Ok(Err(err)),
+    }
 }
 
 fn build_family_catalog_for_company(
@@ -945,10 +2892,12 @@ fn attach_vk11_fields(payload: &mut Value, vk11: Option<Vk11ConfiguratorPricing>
 }
 
 /// `POST /api/v2/tenants/{tenant}/configurator/configure`
+/// (aliased at `POST /api/v2/tenants/{tenant}/configurator/evaluate`)
 ///
 /// Runs the live `bomcad-configurator` constraint solver, Super-BOM / Super-Routing explosion,
-/// pricing & lead-time engine, and parametric 3D `bomcad-fit` clash/clearance check across both
-/// built-in and tenant-defined custom product families.
+/// pricing & lead-time engine, live multi-plant `StockLedger` component ATP, 3D CAD file
+/// resolution, and parametric 3D `bomcad-fit` clash/clearance check across both built-in and
+/// tenant-defined custom product families.
 pub async fn post_configurator_configure(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -984,173 +2933,23 @@ pub async fn post_configurator_configure(
 
     let (catalog, custom_map) = build_family_catalog_for_company(&db, &company)?;
     let (canonical_code, model) = resolve_model_from_catalog(&catalog, &req.family_id)?;
-    let input =
-        parse_configuration_selections(&model, &merged_selections).map_err(map_erp_err_v2)?;
-    let engine = ConfiguredQuoteEngine::new();
 
-    // Check if this is a custom family without 3D geometry.
-    let custom_without_3d = custom_map
-        .get(&canonical_code)
-        .is_some_and(|fam| fam.geometry.is_none());
-
-    if custom_without_3d {
-        return match catalog.solve_and_explode(&canonical_code, &input) {
-            Ok((solved, mut manufacturing)) => {
-                let configured_sku = build_configured_sku(&canonical_code, &solved.values);
-                let quote_id_str = format!("CPQ-{}", Utc::now().timestamp_millis());
-                let vk11_applied = apply_vk11_pricing_to_configurator(
-                    &db,
-                    &company,
-                    customer_opt.as_ref(),
-                    customer_id.as_deref(),
-                    &canonical_code,
-                    &configured_sku,
-                    qty,
-                    &mut manufacturing.pricing,
-                );
-                let unit_price = manufacturing.pricing.list_price.amount;
-                let unit_cost = manufacturing.pricing.total_cost.amount;
-                let extended_price = (unit_price * qty).round_dp(2);
-                let extended_cost = (unit_cost * qty).round_dp(2);
-
-                let mut resp = json!({
-                    "company": company.as_str(),
-                    "status": "verified",
-                    "family_id": &canonical_code,
-                    "configured_sku": &configured_sku,
-                    "quote_id": &quote_id_str,
-                    "qty": qty.to_string(),
-                    "customer_id": &customer_id,
-                    "customer_name": &customer_name,
-                    "currency": manufacturing.pricing.currency,
-                    "unit_price": unit_price.to_string(),
-                    "extended_price": extended_price.to_string(),
-                    "unit_cost": &manufacturing.pricing.total_cost,
-                    "selling_price": &manufacturing.pricing.list_price,
-                    "extended_cost": extended_cost.to_string(),
-                    "margin_pct": manufacturing.pricing.margin_percent.to_string(),
-                    "lead_days": manufacturing.total_lead_days,
-                    "shop_lead_days": manufacturing.shop_lead_days,
-                    "file_id": Value::Null,
-                    "mesh_url": Value::Null,
-                    "solid_count": 0,
-                    "triangle_count": 0,
-                    "configuration": &solved,
-                    "fit_results": Vec::<Value>::new(),
-                    "bom": &manufacturing.bom,
-                    "bom_lines": &manufacturing.bom.lines,
-                    "routing": &manufacturing.routing,
-                    "pricing": &manufacturing.pricing,
-                    "violations": Vec::<Value>::new(),
-                    "geometry_violations": Vec::<Value>::new(),
-                    "constraint_violations": Vec::<Value>::new(),
-                    "error": Value::Null,
-                });
-                attach_vk11_fields(&mut resp, vk11_applied);
-                ok_v2(resp)
-            }
-            Err(err) => map_configurator_error_response(
-                &company,
-                &model,
-                qty,
-                &customer_id,
-                &customer_name,
-                err,
-            ),
-        };
-    }
-
-    match catalog.configure_and_verify(&engine, &canonical_code, &input) {
-        Ok(mut quote) => {
-            let status = match quote.status {
-                ConfiguratorQuoteStatus::Verified => "verified",
-                ConfiguratorQuoteStatus::BlockedByGeometry => "blocked_by_geometry",
-            };
-            let quote_id_str = quote.quote_id.to_string();
-            let configured_sku =
-                build_configured_sku(&quote.family_code, &quote.configuration.values);
-
-            let (file_id, mesh_url) = if !principal.is_agent {
-                match quote.to_mesh_bytes() {
-                    Ok(bytes) => {
-                        let fid = persist_cpq_mesh_to_tenant_files(
-                            &state,
-                            &tenant,
-                            &db,
-                            &company,
-                            &principal.actor.id,
-                            &quote.family_code,
-                            &quote_id_str,
-                            &bytes,
-                        );
-                        let url = fid
-                            .as_ref()
-                            .map(|id| format!("/api/v2/tenants/{tenant}/cad/models/{id}"));
-                        (fid, url)
-                    }
-                    Err(_) => (None, None),
-                }
-            } else {
-                (None, None)
-            };
-
-            let vk11_applied = apply_vk11_pricing_to_configurator(
-                &db,
-                &company,
-                customer_opt.as_ref(),
-                customer_id.as_deref(),
-                &quote.family_code,
-                &configured_sku,
-                qty,
-                &mut quote.manufacturing.pricing,
-            );
-
-            let unit_price = quote.manufacturing.pricing.list_price.amount;
-            let unit_cost = quote.manufacturing.pricing.total_cost.amount;
-            let extended_price = (unit_price * qty).round_dp(2);
-            let extended_cost = (unit_cost * qty).round_dp(2);
-            let violations_json: Vec<Value> = quote
-                .violations
-                .iter()
-                .filter_map(|v| serde_json::to_value(v).ok())
-                .collect();
-
-            let mut resp = json!({
-                "company": company.as_str(),
-                "status": status,
-                "family_id": &quote.family_code,
-                "configured_sku": &configured_sku,
-                "quote_id": &quote_id_str,
-                "qty": qty.to_string(),
-                "customer_id": &customer_id,
-                "customer_name": &customer_name,
-                "currency": quote.manufacturing.pricing.currency,
-                "unit_price": unit_price.to_string(),
-                "extended_price": extended_price.to_string(),
-                "unit_cost": &quote.manufacturing.pricing.total_cost,
-                "selling_price": &quote.manufacturing.pricing.list_price,
-                "extended_cost": extended_cost.to_string(),
-                "margin_pct": quote.manufacturing.pricing.margin_percent.to_string(),
-                "lead_days": quote.manufacturing.total_lead_days,
-                "shop_lead_days": quote.manufacturing.shop_lead_days,
-                "file_id": &file_id,
-                "mesh_url": &mesh_url,
-                "solid_count": quote.scene.solids.len(),
-                "triangle_count": quote.scene.triangle_count(),
-                "configuration": &quote.configuration,
-                "fit_results": &quote.fit_results,
-                "bom": &quote.manufacturing.bom,
-                "bom_lines": &quote.manufacturing.bom.lines,
-                "routing": &quote.manufacturing.routing,
-                "pricing": &quote.manufacturing.pricing,
-                "violations": &violations_json,
-                "geometry_violations": &quote.violations,
-                "constraint_violations": Vec::<Value>::new(),
-                "error": Value::Null,
-            });
-            attach_vk11_fields(&mut resp, vk11_applied);
-            ok_v2(resp)
-        }
+    match execute_live_configuration(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        &principal,
+        &catalog,
+        &custom_map,
+        &canonical_code,
+        &model,
+        &merged_selections,
+        qty,
+        customer_opt.as_ref(),
+        customer_id.as_deref(),
+    )? {
+        Ok(outcome) => ok_v2(outcome.to_response_json(&company, qty, &customer_id, &customer_name)),
         Err(err) => map_configurator_error_response(
             &company,
             &model,
@@ -1176,8 +2975,19 @@ fn map_configurator_error_response(
                 .iter()
                 .filter_map(|c| serde_json::to_value(c).ok())
                 .collect();
+            let plain_summary = conflicts
+                .iter()
+                .map(|c| c.explanation.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let error_msg = if plain_summary.trim().is_empty() {
+                "Configuration rules do not allow this combination of options.".to_string()
+            } else {
+                plain_summary
+            };
             ok_v2(json!({
                 "company": company.as_str(),
+                "valid": false,
                 "status": "invalid_constraints",
                 "family_id": &model.family_code,
                 "configured_sku": Value::Null,
@@ -1196,6 +3006,8 @@ fn map_configurator_error_response(
                 "shop_lead_days": Value::Null,
                 "file_id": Value::Null,
                 "mesh_url": Value::Null,
+                "cad_file_id": Value::Null,
+                "cad_model_url": Value::Null,
                 "solid_count": Value::Null,
                 "triangle_count": Value::Null,
                 "configuration": Value::Null,
@@ -1204,10 +3016,11 @@ fn map_configurator_error_response(
                 "bom_lines": Vec::<Value>::new(),
                 "routing": Value::Null,
                 "pricing": Value::Null,
+                "component_atp": Value::Null,
                 "violations": &violations_json,
                 "geometry_violations": Vec::<Value>::new(),
                 "constraint_violations": &conflicts,
-                "error": "Configuration rules do not allow this combination of options.",
+                "error": error_msg,
             }))
         }
         other @ (ConfiguratorError::DomainViolation { .. }
@@ -1216,6 +3029,7 @@ fn map_configurator_error_response(
             let msg = other.to_string();
             ok_v2(json!({
                 "company": company.as_str(),
+                "valid": false,
                 "status": "invalid_constraints",
                 "family_id": &model.family_code,
                 "configured_sku": Value::Null,
@@ -1234,6 +3048,8 @@ fn map_configurator_error_response(
                 "shop_lead_days": Value::Null,
                 "file_id": Value::Null,
                 "mesh_url": Value::Null,
+                "cad_file_id": Value::Null,
+                "cad_model_url": Value::Null,
                 "solid_count": Value::Null,
                 "triangle_count": Value::Null,
                 "configuration": Value::Null,
@@ -1242,6 +3058,7 @@ fn map_configurator_error_response(
                 "bom_lines": Vec::<Value>::new(),
                 "routing": Value::Null,
                 "pricing": Value::Null,
+                "component_atp": Value::Null,
                 "violations": vec![json!({ "rule_id": "DOMAIN", "explanation": &msg })],
                 "geometry_violations": Vec::<Value>::new(),
                 "constraint_violations": Vec::<Value>::new(),
@@ -1369,6 +3186,9 @@ pub async fn get_configurator_custom_families(
 ///
 /// Validates and persists a tenant-defined custom `DynamicProductFamily` into `TenantDb` so shops
 /// can define custom configurable product families alongside built-in CPQ families.
+/// Supports both full `DynamicProductFamily` JSON and simplified declarative authoring payloads
+/// (`compatibility_rules`, simplified `super_bom`, simplified `super_routing`, `cad_file_id`,
+/// `variant_cad_files`).
 pub async fn post_configurator_custom_family(
     State(state): State<Arc<V2State>>,
     AxumPath(tenant): AxumPath<String>,
@@ -1376,8 +3196,12 @@ pub async fn post_configurator_custom_family(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    reject_agent_or_viewer_early(&principal)?;
-    let mut payload: Value = parse_json_body(&body)?;
+    require_human_any_permission_early(
+        &principal,
+        CUSTOM_FAMILY_WRITE_PERMS,
+        "create custom product families",
+    )?;
+    let payload: Value = parse_json_body(&body)?;
     let req_co = payload
         .get("company")
         .and_then(Value::as_str)
@@ -1386,17 +3210,9 @@ pub async fn post_configurator_custom_family(
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
     let company = resolve_company_code(&db, &principal, req_co.as_deref())?;
-    enforce_tenant_write(&principal, &company, None, Permission::ConfigureQuote)?;
+    enforce_tenant_write_any(&principal, &company, None, CUSTOM_FAMILY_WRITE_PERMS)?;
 
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("company".to_string(), Value::String(company.as_str().to_string()));
-    }
-
-    let family = DynamicProductFamily::from_json_value(payload)
-        .map_err(|e| ApiV2Err::validation(e.to_string()))?;
-    family
-        .validate()
-        .map_err(|e| ApiV2Err::validation(e.to_string()))?;
+    let family = parse_custom_family_payload(&db, &company, payload, None)?;
 
     let mut catalog = DynamicFamilyCatalog::empty();
     catalog
@@ -1429,10 +3245,201 @@ pub async fn post_configurator_custom_family(
         }),
     );
 
+    let (cad_file_id, cad_model_url, variant_cad_files) =
+        extract_family_cad_metadata(&family, &tenant);
+
     created_v2(json!({
         "company": company.as_str(),
         "family": &family,
         "summary": summary,
+        "cad_file_id": cad_file_id,
+        "cad_model_url": cad_model_url,
+        "variant_cad_files": variant_cad_files,
+    }))
+}
+
+/// `GET /api/v2/tenants/{tenant}/configurator/custom-families/{code}`
+///
+/// Fetches a single persisted tenant-defined custom `DynamicProductFamily` by `family_code`.
+pub async fn get_configurator_custom_family(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, code)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let trimmed = code.trim();
+    let custom_families = load_custom_families_for_company(&db, &company)?;
+    let family = custom_families
+        .into_iter()
+        .find(|f| f.family_code.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!("custom product family '{trimmed}' not found"))
+        })?;
+
+    let mut catalog = DynamicFamilyCatalog::empty();
+    let _ = catalog.register_dynamic(family.clone());
+    let summary = catalog.list_families().into_iter().next();
+    let (cad_file_id, cad_model_url, variant_cad_files) =
+        extract_family_cad_metadata(&family, &tenant);
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "family": &family,
+        "summary": summary,
+        "cad_file_id": cad_file_id,
+        "cad_model_url": cad_model_url,
+        "variant_cad_files": variant_cad_files,
+    }))
+}
+
+/// `PUT /api/v2/tenants/{tenant}/configurator/custom-families/{code}`
+///
+/// Updates an existing tenant-defined custom `DynamicProductFamily` in place, enforcing
+/// `family_code == code`, validating any attached CAD file links, and appending `cpq.family_upserted`.
+pub async fn put_configurator_custom_family(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, code)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        CUSTOM_FAMILY_WRITE_PERMS,
+        "update custom product families",
+    )?;
+    let payload: Value = parse_json_body(&body)?;
+    let req_co = payload
+        .get("company")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req_co.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, CUSTOM_FAMILY_WRITE_PERMS)?;
+
+    let trimmed = code.trim();
+    let existing = load_custom_families_for_company(&db, &company)?
+        .into_iter()
+        .find(|f| f.family_code.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!("custom product family '{trimmed}' not found"))
+        })?;
+
+    let family = parse_custom_family_payload(&db, &company, payload, Some(&existing.family_code))?;
+
+    let mut catalog = DynamicFamilyCatalog::empty();
+    catalog
+        .register_dynamic(family.clone())
+        .map_err(|e| ApiV2Err::validation(e.to_string()))?;
+    let summary = catalog.list_families().into_iter().next();
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(family.plant.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "cpq_family",
+        &family.family_code,
+        "cpq.family_upserted",
+        family
+            .to_json_value()
+            .map_err(|e| ApiV2Err::validation(e.to_string()))?,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "cpq.family_upserted",
+            "company": company.as_str(),
+            "family_code": &family.family_code,
+            "name": &family.name,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    let (cad_file_id, cad_model_url, variant_cad_files) =
+        extract_family_cad_metadata(&family, &tenant);
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "family": &family,
+        "summary": summary,
+        "cad_file_id": cad_file_id,
+        "cad_model_url": cad_model_url,
+        "variant_cad_files": variant_cad_files,
+    }))
+}
+
+/// `DELETE /api/v2/tenants/{tenant}/configurator/custom-families/{code}`
+///
+/// Deletes a tenant-defined custom product family by appending a `cpq.family_deleted` event so
+/// subsequent reads and configurator lookups cleanly exclude it.
+pub async fn delete_configurator_custom_family(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, code)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<CompanyQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        CUSTOM_FAMILY_WRITE_PERMS,
+        "delete custom product families",
+    )?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, CUSTOM_FAMILY_WRITE_PERMS)?;
+
+    let trimmed = code.trim();
+    let existing = load_custom_families_for_company(&db, &company)?
+        .into_iter()
+        .find(|f| f.family_code.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!("custom product family '{trimmed}' not found"))
+        })?;
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(existing.plant.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "cpq_family",
+        &existing.family_code,
+        "cpq.family_deleted",
+        json!({
+            "company": company.as_str(),
+            "family_code": &existing.family_code,
+            "deleted_by": &principal.actor.id,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "cpq.family_deleted",
+            "company": company.as_str(),
+            "family_code": &existing.family_code,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "family_code": &existing.family_code,
+        "deleted": true,
     }))
 }
 
@@ -1469,6 +3476,7 @@ pub struct SalesOrderLineAvailability {
     pub part_id: String,
     pub description: String,
     pub unit: String,
+    pub fulfillment_plant_id: String,
     pub qty_ordered: String,
     pub qty_shipped: String,
     pub qty_open: String,
@@ -1489,6 +3497,8 @@ pub struct SalesOrderBlocker {
     pub suggested_action: String,
     pub owner_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_contact: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_route: Option<String>,
@@ -1504,6 +3514,7 @@ pub struct SalesOrderDiagnosticsResult {
     pub line_availability: Vec<SalesOrderLineAvailability>,
     pub blockers: Vec<SalesOrderBlocker>,
     pub can_ship: bool,
+    pub can_release: bool,
     pub error_count: usize,
     pub warning_count: usize,
 }
@@ -1836,6 +3847,7 @@ fn evaluate_order_with_snapshot(
             detail,
             suggested_action,
             owner_name: owner_override.unwrap_or(default_owner),
+            owner_role: Some(default_owner_role(department)),
             owner_contact: contact,
             target_route: target_route.map(ToOwned::to_owned),
             target_id,
@@ -1851,6 +3863,33 @@ fn evaluate_order_with_snapshot(
             "Sales order is cancelled".to_string(),
             format!("Order {} has been cancelled and cannot be shipped.", order.id),
             "Create a new sales order if the customer still needs these items.".to_string(),
+            None,
+            Some("ops.sales"),
+            Some(order.id.clone()),
+        );
+    }
+
+    // Date sanity check: order-level requested delivery date must not precede order date.
+    if let Some(req_date) = order.requested_date
+        && req_date < order.order_date
+    {
+        push_blocker(
+            &mut blockers,
+            "INVALID_REQUESTED_DATE",
+            "error",
+            "Sales",
+            format!(
+                "Requested delivery date ({}) precedes order date ({})",
+                req_date, order.order_date
+            ),
+            format!(
+                "Requested delivery date ({}) precedes order date ({}) on order {}.",
+                req_date, order.order_date, order.id
+            ),
+            format!(
+                "Reschedule the requested delivery date on order {} to a valid date on or after {}.",
+                order.id, order.order_date
+            ),
             None,
             Some("ops.sales"),
             Some(order.id.clone()),
@@ -2420,7 +4459,47 @@ fn evaluate_order_with_snapshot(
             );
         }
 
-        // V.02 #9: Per-line StockLedger availability (exempting configured MTO, Service, NonInventory).
+        // Date sanity check (line level): backorder_requested_date (from configuration_json) or
+        // line.requested_date must not precede order.order_date.
+        let line_backorder_date = line
+            .configuration_json
+            .as_ref()
+            .and_then(|v| v.get("backorder_requested_date"))
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+        if let Some(bad_line_date) = line_backorder_date
+            .filter(|d| *d < order.order_date)
+            .or_else(|| line.requested_date.filter(|d| *d < order.order_date))
+        {
+            push_blocker(
+                &mut blockers,
+                "INVALID_REQUESTED_DATE",
+                "error",
+                "Sales",
+                format!(
+                    "Requested delivery date ({}) precedes order date ({}) on line {}",
+                    bad_line_date, order.order_date, line.line_no
+                ),
+                format!(
+                    "Requested delivery date ({}) precedes order date ({}) on line {} ({}).",
+                    bad_line_date,
+                    order.order_date,
+                    line.line_no,
+                    line.item_id.as_str()
+                ),
+                format!(
+                    "Reschedule line {} to a valid delivery date on or after {}.",
+                    line.line_no, order.order_date
+                ),
+                None,
+                Some("ops.sales"),
+                Some(order.id.clone()),
+            );
+        }
+
+        // V.02 #9: Per-line StockLedger availability (exempting configured MTO, Service, NonInventory),
+        // honoring per-line `configuration_json.fulfillment_plant_id` overrides.
+        let line_plant = effective_line_plant(order, line);
         let is_non_inventory = stored_item.is_some_and(|s| {
             matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory)
         });
@@ -2428,7 +4507,7 @@ fn evaluate_order_with_snapshot(
 
         let plant_summary =
             snap.ledger
-                .summary_filtered(&line.item_id, Some(&order.plant_id), None);
+                .summary_filtered(&line.item_id, Some(&line_plant), None);
         let on_hand = plant_summary.total_on_hand;
         let available = plant_summary.available;
         let shortfall = if exempt_from_stock || qty_open <= Decimal::ZERO {
@@ -2451,6 +4530,7 @@ fn evaluate_order_with_snapshot(
             part_id: line.item_id.as_str().to_string(),
             description: line.description.clone(),
             unit: line.unit.to_string(),
+            fulfillment_plant_id: line_plant.as_str().to_string(),
             qty_ordered: line.qty_ordered.to_string(),
             qty_shipped: line.qty_shipped.to_string(),
             qty_open: qty_open.to_string(),
@@ -2467,7 +4547,7 @@ fn evaluate_order_with_snapshot(
             let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
                 (
                     format!(
-                        "{other_plant_avail} {} available in another plant — run Multi-Plant ATP to stage a rescue stock transfer for {}.",
+                        "{other_plant_avail} {} available in another plant — run Multi-Plant ATP to stage a rescue stock transfer or switch this line's fulfillment plant for {}.",
                         line.unit,
                         line.item_id.as_str()
                     ),
@@ -2476,7 +4556,7 @@ fn evaluate_order_with_snapshot(
             } else if available > Decimal::ZERO {
                 (
                     format!(
-                        "Ship {available} {} now as a partial shipment, or expedite purchasing/production for the remaining {shortfall} {}.",
+                        "Split this line to ship {available} {} now and backorder {shortfall} {}, or expedite purchasing/production.",
                         line.unit, line.unit
                     ),
                     "ops.planning",
@@ -2484,7 +4564,7 @@ fn evaluate_order_with_snapshot(
             } else {
                 (
                     format!(
-                        "Check MRP supply, release a work order, or receive purchase orders for {} before shipping.",
+                        "Check MRP supply, swap to an approved substitute SKU, or receive purchase orders for {} before shipping.",
                         line.item_id.as_str()
                     ),
                     "ops.planning",
@@ -2516,7 +4596,7 @@ fn evaluate_order_with_snapshot(
                     line.item_id.as_str(),
                     qty_open,
                     line.unit,
-                    order.plant_id.as_str(),
+                    line_plant.as_str(),
                     available,
                     line.unit,
                     shortfall,
@@ -2534,7 +4614,7 @@ fn evaluate_order_with_snapshot(
             let plant_mmsta = item_env
                 .data
                 .plant_mrp
-                .get(order.plant_id.as_str())
+                .get(line_plant.as_str())
                 .and_then(|m| m.material_status.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -2564,7 +4644,7 @@ fn evaluate_order_with_snapshot(
                         line.item_id.as_str(),
                         item_env.data.name,
                         mmsta,
-                        order.plant_id.as_str()
+                        line_plant.as_str()
                     ),
                     "Have Engineering review the part lifecycle status and clear the material block before shipping."
                         .to_string(),
@@ -2601,7 +4681,7 @@ fn evaluate_order_with_snapshot(
                 );
             }
 
-            if let Some(plant_mrp) = item_env.data.plant_mrp.get(order.plant_id.as_str())
+            if let Some(plant_mrp) = item_env.data.plant_mrp.get(line_plant.as_str())
                 && let Some(disc_date) = plant_mrp.discontinuation_date
                 && disc_date <= today
                 && seen_item_blocks.insert(format!("disc:{}", line.item_id.as_str()))
@@ -2619,14 +4699,14 @@ fn evaluate_order_with_snapshot(
                     format!(
                         "Item {} is discontinued at plant {}",
                         line.item_id.as_str(),
-                        order.plant_id.as_str()
+                        line_plant.as_str()
                     ),
                     format!(
                         "Part {} on line {} was discontinued on {} at plant {}.",
                         line.item_id.as_str(),
                         line.line_no,
                         disc_date,
-                        order.plant_id.as_str()
+                        line_plant.as_str()
                     ),
                     format!("Confirm replacement part with Engineering.{followup}"),
                     None,
@@ -2726,6 +4806,7 @@ fn evaluate_order_with_snapshot(
         line_availability,
         blockers,
         can_ship,
+        can_release: can_ship,
         error_count,
         warning_count,
     }
@@ -2831,6 +4912,7 @@ pub async fn get_sales_orders_readiness_summary(
             order.id.clone(),
             json!({
                 "can_ship": diag.can_ship,
+                "can_release": diag.can_release,
                 "error_count": diag.error_count,
                 "warning_count": diag.warning_count,
                 "top_blocker_code": top_blocker.map(|b| b.code.as_str()),
@@ -3514,6 +5596,1168 @@ pub async fn post_sales_order_request_pricing_approval(
             "message": "Routed to Finance Approvals queue for commercial pricing sign-off",
         }),
     )
+}
+
+// ============================================================================
+// 3b. Executable Order-Rescue Workarounds & In-Place Variant Reconfigure
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct SplitSalesOrderLineRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub line_no: u32,
+    #[serde(alias = "quantity", alias = "qty", deserialize_with = "deserialize_decimal_flex")]
+    pub ship_now_qty: Decimal,
+    #[serde(default)]
+    pub backorder_requested_date: Option<String>,
+    #[serde(default)]
+    pub split_to_new_order: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/orders/{id}/split-line`
+///
+/// Splits a sales order line into a ship-now quantity and a backorder remainder — either as a new
+/// schedule line on the same sales order or as a linked child backorder `SalesOrderRecord`
+/// (`{id}-BO{n}`) — recalculates totals, records a `so.line_split` audit event, and returns
+/// freshly evaluated order diagnostics.
+pub async fn post_sales_order_split_line(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        ORDER_RESCUE_WRITE_PERMS,
+        "split sales order lines",
+    )?;
+    let req: SplitSalesOrderLineRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, ORDER_RESCUE_WRITE_PERMS)?;
+
+    let stored = load_sales_order_for_company(&db, &company, &so_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        ORDER_RESCUE_WRITE_PERMS,
+    )?;
+
+    if stored.data.status == SalesOrderStatus::Cancelled {
+        return Err(ApiV2Err::validation(
+            "cannot split a line on a cancelled sales order",
+        ));
+    }
+
+    let backorder_requested_date = parse_optional_date(
+        req.backorder_requested_date.as_deref(),
+        "backorder_requested_date",
+    )?;
+    let notes_clean = normalize_opt_text(req.notes);
+
+    let mut updated = stored.data;
+    let line_idx = updated
+        .lines
+        .iter()
+        .position(|l| l.line_no == req.line_no)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "line {} not found on sales order '{}'",
+                req.line_no, updated.id
+            ))
+        })?;
+
+    let orig_line = updated.lines[line_idx].clone();
+    if req.ship_now_qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "ship_now_qty must be greater than zero",
+        ));
+    }
+    if req.ship_now_qty >= orig_line.qty_ordered {
+        return Err(ApiV2Err::validation(format!(
+            "ship_now_qty ({}) must be strictly less than current line quantity ({})",
+            req.ship_now_qty.normalize(),
+            orig_line.qty_ordered.normalize()
+        )));
+    }
+    if req.ship_now_qty < orig_line.qty_shipped {
+        return Err(ApiV2Err::validation(format!(
+            "ship_now_qty ({}) cannot be less than already-shipped quantity ({})",
+            req.ship_now_qty.normalize(),
+            orig_line.qty_shipped.normalize()
+        )));
+    }
+
+    let ship_now_qty = req.ship_now_qty.normalize();
+    let backorder_qty = (orig_line.qty_ordered - ship_now_qty).normalize();
+    if backorder_qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "backorder remainder must be greater than zero",
+        ));
+    }
+
+    let ship_now_line_total = (ship_now_qty * orig_line.unit_price).round_dp(2);
+    let backorder_line_total = (backorder_qty * orig_line.unit_price).round_dp(2);
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    updated.lines[line_idx].qty_ordered = ship_now_qty;
+
+    let mut child_backorder_order: Option<SalesOrderRecord> = None;
+    let mut new_schedule_line_no: Option<u32> = None;
+
+    if req.split_to_new_order {
+        let child_id = db
+            .with_reader(|conn| {
+                for n in 1u32..=9999 {
+                    let candidate = format!("{}-BO{n}", updated.id);
+                    if MasterStore::get::<SalesOrderRecord>(conn, &candidate)?.is_none() {
+                        return Ok(candidate);
+                    }
+                }
+                Err(bomcad_erp_core::ErpError::Validation(format!(
+                    "exhausted backorder suffixes for sales order '{}'",
+                    updated.id
+                )))
+            })
+            .map_err(map_erp_err_v2)?;
+
+        let mut child_line = orig_line.clone();
+        child_line.line_no = 1;
+        child_line.qty_ordered = backorder_qty;
+        child_line.qty_shipped = Decimal::ZERO;
+        child_line.requested_date = backorder_requested_date.or(orig_line.requested_date);
+        {
+            let cfg_map = ensure_line_config_object(&mut child_line);
+            cfg_map.insert("parent_order_id".to_string(), json!(&updated.id));
+            cfg_map.insert("split_from_line_no".to_string(), json!(req.line_no));
+            cfg_map.insert("is_backorder_split".to_string(), json!(true));
+            if let Some(d) = backorder_requested_date {
+                cfg_map.insert("backorder_requested_date".to_string(), json!(d.to_string()));
+            }
+            if let Some(ref n) = notes_clean {
+                cfg_map.insert("split_notes".to_string(), json!(n));
+            }
+            cfg_map.insert("split_at".to_string(), json!(&now_rfc3339));
+            cfg_map.insert("split_by".to_string(), json!(&principal.actor.id));
+        }
+
+        let child_status = if updated.status == SalesOrderStatus::Draft {
+            SalesOrderStatus::Draft
+        } else {
+            SalesOrderStatus::Confirmed
+        };
+        let mut child_so = SalesOrderRecord {
+            id: child_id.clone(),
+            company: updated.company.clone(),
+            plant_id: updated.plant_id.clone(),
+            customer_id: updated.customer_id.clone(),
+            customer_po: updated.customer_po.clone(),
+            order_date: updated.order_date,
+            requested_date: backorder_requested_date.or(updated.requested_date),
+            currency: updated.currency,
+            payment_terms_days: updated.payment_terms_days,
+            bill_to: updated.bill_to.clone(),
+            ship_to: updated.ship_to.clone(),
+            status: child_status,
+            lines: vec![child_line],
+            delivery_block: None,
+            billing_block: None,
+            credit_status: updated.credit_status.clone(),
+            partners: updated.partners.clone(),
+            notes: Vec::new(),
+        };
+
+        let extra_note = notes_clean
+            .as_deref()
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default();
+        append_so_audit_note(
+            &db,
+            &company,
+            &mut child_so,
+            &principal,
+            "Sales",
+            format!(
+                "Backorder created from parent order {} line {} ({} {} of {}){}",
+                updated.id,
+                req.line_no,
+                backorder_qty,
+                orig_line.unit,
+                orig_line.item_id.as_str(),
+                extra_note
+            ),
+        )?;
+        append_so_audit_note(
+            &db,
+            &company,
+            &mut updated,
+            &principal,
+            "Sales",
+            format!(
+                "Split line {} ({}): ship {} {} now, moved {} {} to backorder {}{}",
+                req.line_no,
+                orig_line.item_id.as_str(),
+                ship_now_qty,
+                orig_line.unit,
+                backorder_qty,
+                orig_line.unit,
+                child_so.id,
+                extra_note
+            ),
+        )?;
+
+        db.with_writer_tx(|tx| {
+            MasterStore::update(tx, &updated, stored.version)?;
+            MasterStore::create(tx, &child_so)?;
+            Ok(())
+        })
+        .map_err(map_erp_err_v2)?;
+        child_backorder_order = Some(child_so);
+    } else {
+        let next_line_no = updated.lines.iter().map(|l| l.line_no).max().unwrap_or(0) + 1;
+        let mut backorder_line = orig_line.clone();
+        backorder_line.line_no = next_line_no;
+        backorder_line.qty_ordered = backorder_qty;
+        backorder_line.qty_shipped = Decimal::ZERO;
+        backorder_line.requested_date = backorder_requested_date.or(orig_line.requested_date);
+        {
+            let cfg_map = ensure_line_config_object(&mut backorder_line);
+            cfg_map.insert("split_from_line_no".to_string(), json!(req.line_no));
+            cfg_map.insert("is_backorder_split".to_string(), json!(true));
+            if let Some(d) = backorder_requested_date {
+                cfg_map.insert("backorder_requested_date".to_string(), json!(d.to_string()));
+            }
+            if let Some(ref n) = notes_clean {
+                cfg_map.insert("split_notes".to_string(), json!(n));
+            }
+            cfg_map.insert("split_at".to_string(), json!(&now_rfc3339));
+            cfg_map.insert("split_by".to_string(), json!(&principal.actor.id));
+        }
+        updated.lines.push(backorder_line);
+        new_schedule_line_no = Some(next_line_no);
+
+        let extra_note = notes_clean
+            .as_deref()
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default();
+        append_so_audit_note(
+            &db,
+            &company,
+            &mut updated,
+            &principal,
+            "Sales",
+            format!(
+                "Split line {} ({}): ship {} {} now, backordered {} {} on schedule line {}{}",
+                req.line_no,
+                orig_line.item_id.as_str(),
+                ship_now_qty,
+                orig_line.unit,
+                backorder_qty,
+                orig_line.unit,
+                next_line_no,
+                extra_note
+            ),
+        )?;
+
+        db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+            .map_err(map_erp_err_v2)?;
+    }
+
+    let order_subtotal = sales_order_total_value(&updated).round_dp(2);
+    let child_subtotal = child_backorder_order
+        .as_ref()
+        .map(|c| sales_order_total_value(c).round_dp(2));
+
+    let split_summary = json!({
+        "parent_order_id": &updated.id,
+        "source_line_no": req.line_no,
+        "backorder_line_no": new_schedule_line_no,
+        "child_backorder_order_id": child_backorder_order.as_ref().map(|c| c.id.as_str()),
+        "item_id": orig_line.item_id.as_str(),
+        "original_qty": orig_line.qty_ordered.normalize().to_string(),
+        "ship_now_qty": ship_now_qty.to_string(),
+        "backorder_qty": backorder_qty.to_string(),
+        "ship_now_line_total": ship_now_line_total.to_string(),
+        "backorder_line_total": backorder_line_total.to_string(),
+        "order_subtotal": order_subtotal.to_string(),
+        "order_total": order_subtotal.to_string(),
+        "child_order_total": child_subtotal.map(|d| d.to_string()),
+        "backorder_requested_date": backorder_requested_date.map(|d| d.to_string()),
+        "split_to_new_order": req.split_to_new_order,
+        "notes": &notes_clean,
+    });
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "so",
+        &updated.id,
+        "so.line_split",
+        split_summary.clone(),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.line_split",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "line_no": req.line_no,
+            "ship_now_qty": ship_now_qty.to_string(),
+            "backorder_qty": backorder_qty.to_string(),
+            "child_backorder_order_id": child_backorder_order.as_ref().map(|c| c.id.as_str()),
+            "backorder_line_no": new_schedule_line_no,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+
+    ok_v2(json!({
+        "sales_order": &updated,
+        "order": &updated,
+        "child_backorder_order": &child_backorder_order,
+        "split_summary": split_summary,
+        "diagnostics": &diagnostics,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwapSalesOrderLineSkuRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(alias = "item_id", alias = "part_id", alias = "new_item_id")]
+    pub substitute_item_id: String,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub unit_price: Option<Decimal>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/swap-sku`
+///
+/// Replaces a sales order line's part with a validated catalog substitute `ItemRecord`, clears any
+/// stale configured SKU metadata, records swap provenance, emits `so.line_sku_swapped`, and returns
+/// refreshed order diagnostics.
+pub async fn post_sales_order_line_swap_sku(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id, line_no)): AxumPath<(String, String, u32)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        ORDER_RESCUE_WRITE_PERMS,
+        "swap sales order line SKUs",
+    )?;
+    let req: SwapSalesOrderLineSkuRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, ORDER_RESCUE_WRITE_PERMS)?;
+
+    let stored = load_sales_order_for_company(&db, &company, &so_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        ORDER_RESCUE_WRITE_PERMS,
+    )?;
+
+    let sub_raw = req.substitute_item_id.trim();
+    if sub_raw.is_empty() {
+        return Err(ApiV2Err::validation(
+            "substitute_item_id must not be empty",
+        ));
+    }
+    if let Some(p) = req.unit_price
+        && p <= Decimal::ZERO
+    {
+        return Err(ApiV2Err::validation(
+            "unit_price must be greater than zero",
+        ));
+    }
+
+    let sub_item = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<ItemRecord>(conn, sub_raw)?
+                && s.data.company == company
+            {
+                return Ok(Some(s.data));
+            }
+            if let Some(s) =
+                MasterStore::get_by_code::<ItemRecord>(conn, company.as_str(), sub_raw)?
+            {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "substitute item '{sub_raw}' not found in item catalog for company '{}'",
+                company.as_str()
+            ))
+        })?;
+
+    let mut updated = stored.data;
+    let line_idx = updated
+        .lines
+        .iter()
+        .position(|l| l.line_no == line_no)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "line {line_no} not found on sales order '{}'",
+                updated.id
+            ))
+        })?;
+
+    let reason_clean = normalize_opt_text(req.reason);
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    let swapped_from = updated.lines[line_idx].item_id.as_str().to_string();
+    let swapped_to = sub_item.id.as_str().to_string();
+
+    {
+        let line = &mut updated.lines[line_idx];
+        let prev_sku = line.configured_sku.clone();
+        line.item_id = sub_item.id.clone();
+        line.unit = sub_item.base_unit;
+        line.description = normalize_opt_text(req.description)
+            .or_else(|| {
+                let n = sub_item.name.trim();
+                (!n.is_empty()).then(|| n.to_string())
+            })
+            .unwrap_or_else(|| swapped_to.clone());
+        line.unit_price = match req.unit_price {
+            Some(p) => p.round_dp(2),
+            None if sub_item.default_sell_price > Decimal::ZERO => {
+                sub_item.default_sell_price.round_dp(2)
+            }
+            None => line.unit_price,
+        };
+        line.configured_sku = None;
+        line.is_configured_mto = false;
+        line.configured_bom_json = None;
+        line.configured_routing_json = None;
+        line.configured_file_id = None;
+
+        let cfg_map = ensure_line_config_object(line);
+        for stale_key in [
+            "fit_status",
+            "status",
+            "clashes",
+            "clash_count",
+            "interference_count",
+            "violations",
+            "geometry_violations",
+            "constraint_violations",
+            "fit_results",
+        ] {
+            cfg_map.remove(stale_key);
+        }
+        cfg_map.insert("previous_item_id".to_string(), json!(&swapped_from));
+        if let Some(sku) = prev_sku {
+            cfg_map.insert("previous_configured_sku".to_string(), json!(sku));
+        }
+        if let Some(ref r) = reason_clean {
+            cfg_map.insert("reason".to_string(), json!(r));
+            cfg_map.insert("swap_reason".to_string(), json!(r));
+        }
+        cfg_map.insert("swapped_at".to_string(), json!(&now_rfc3339));
+        cfg_map.insert("swapped_by".to_string(), json!(&principal.actor.id));
+    }
+
+    let reason_suffix = reason_clean
+        .as_deref()
+        .map(|r| format!(" — {r}"))
+        .unwrap_or_default();
+    append_so_audit_note(
+        &db,
+        &company,
+        &mut updated,
+        &principal,
+        "Sales",
+        format!("Swapped line {line_no} SKU from {swapped_from} to {swapped_to}{reason_suffix}"),
+    )?;
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    let new_unit_price = updated.lines[line_idx].unit_price;
+    let new_line_total = (updated.lines[line_idx].qty_ordered * new_unit_price).round_dp(2);
+    let order_total = sales_order_total_value(&updated).round_dp(2);
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "so",
+        &updated.id,
+        "so.line_sku_swapped",
+        json!({
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "swapped_from": &swapped_from,
+            "swapped_to": &swapped_to,
+            "unit_price": new_unit_price.to_string(),
+            "line_total": new_line_total.to_string(),
+            "order_total": order_total.to_string(),
+            "reason": &reason_clean,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.line_sku_swapped",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "swapped_from": &swapped_from,
+            "swapped_to": &swapped_to,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+
+    ok_v2(json!({
+        "sales_order": &updated,
+        "order": &updated,
+        "line_no": line_no,
+        "swapped_from": swapped_from,
+        "swapped_to": swapped_to,
+        "line_total": new_line_total.to_string(),
+        "order_total": order_total.to_string(),
+        "diagnostics": &diagnostics,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OverrideSalesOrderLinePlantRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(alias = "plant_id", alias = "plant")]
+    pub fulfillment_plant_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `PATCH /api/v2/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/plant`
+///
+/// Overrides the fulfillment plant on a single sales order line (persisted inside
+/// `line.configuration_json.fulfillment_plant_id` and honored by `evaluate_sales_order_diagnostics`),
+/// evaluates live `StockLedger` ATP at the chosen plant, emits `so.line_plant_overridden`, and
+/// returns refreshed diagnostics.
+pub async fn patch_sales_order_line_plant(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id, line_no)): AxumPath<(String, String, u32)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        ORDER_RESCUE_WRITE_PERMS,
+        "override sales order line fulfillment plant",
+    )?;
+    let req: OverrideSalesOrderLinePlantRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, ORDER_RESCUE_WRITE_PERMS)?;
+
+    let stored = load_sales_order_for_company(&db, &company, &so_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        ORDER_RESCUE_WRITE_PERMS,
+    )?;
+
+    let target_plant_raw = req.fulfillment_plant_id.trim();
+    if target_plant_raw.is_empty() {
+        return Err(ApiV2Err::validation(
+            "fulfillment_plant_id must not be empty",
+        ));
+    }
+
+    let target_plant_rec = db
+        .with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<PlantRecord>(conn, target_plant_raw)?
+                && s.data.company == company
+            {
+                return Ok(Some(s.data));
+            }
+            if let Some(s) = MasterStore::get_by_code::<PlantRecord>(
+                conn,
+                company.as_str(),
+                target_plant_raw,
+            )? {
+                return Ok(Some(s.data));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?
+        .ok_or_else(|| {
+            ApiV2Err::validation(format!(
+                "fulfillment plant '{target_plant_raw}' does not exist in company '{}'",
+                company.as_str()
+            ))
+        })?;
+
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&target_plant_rec.plant_id),
+        ORDER_RESCUE_WRITE_PERMS,
+    )?;
+
+    let mut updated = stored.data;
+    let line_idx = updated
+        .lines
+        .iter()
+        .position(|l| l.line_no == line_no)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "line {line_no} not found on sales order '{}'",
+                updated.id
+            ))
+        })?;
+
+    let reason_clean = normalize_opt_text(req.reason);
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    let target_plant_id = target_plant_rec.plant_id.clone();
+    let line_item_id = updated.lines[line_idx].item_id.clone();
+    let line_qty_open = (updated.lines[line_idx].qty_ordered - updated.lines[line_idx].qty_shipped)
+        .max(Decimal::ZERO);
+
+    {
+        let line = &mut updated.lines[line_idx];
+        let cfg_map = ensure_line_config_object(line);
+        cfg_map.insert(
+            "fulfillment_plant_id".to_string(),
+            json!(target_plant_id.as_str()),
+        );
+        if let Some(ref r) = reason_clean {
+            cfg_map.insert("plant_override_reason".to_string(), json!(r));
+        }
+        cfg_map.insert("plant_overridden_at".to_string(), json!(&now_rfc3339));
+        cfg_map.insert("plant_overridden_by".to_string(), json!(&principal.actor.id));
+    }
+
+    let reason_suffix = reason_clean
+        .as_deref()
+        .map(|r| format!(" — {r}"))
+        .unwrap_or_default();
+    append_so_audit_note(
+        &db,
+        &company,
+        &mut updated,
+        &principal,
+        "Operations",
+        format!(
+            "Overrode fulfillment plant on line {line_no} ({}) to {}{}",
+            line_item_id.as_str(),
+            target_plant_id.as_str(),
+            reason_suffix
+        ),
+    )?;
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
+    let sum = ledger.summary_filtered(&line_item_id, Some(&target_plant_id), None);
+    let available_at_plant = sum.available.max(Decimal::ZERO).normalize();
+    let shortage_at_plant = (line_qty_open - available_at_plant)
+        .max(Decimal::ZERO)
+        .normalize();
+
+    let plant_atp = json!({
+        "plant_id": target_plant_id.as_str(),
+        "plant_name": &target_plant_rec.name,
+        "part_id": line_item_id.as_str(),
+        "qty_open": line_qty_open.normalize().to_string(),
+        "on_hand_at_plant": sum.total_on_hand.normalize().to_string(),
+        "unrestricted_at_plant": sum.unrestricted.normalize().to_string(),
+        "available_at_plant": available_at_plant.to_string(),
+        "shortage_at_plant": shortage_at_plant.to_string(),
+        "in_stock": shortage_at_plant <= Decimal::ZERO,
+    });
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(target_plant_id.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "so",
+        &updated.id,
+        "so.line_plant_overridden",
+        json!({
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "part_id": line_item_id.as_str(),
+            "fulfillment_plant_id": target_plant_id.as_str(),
+            "available_at_plant": available_at_plant.to_string(),
+            "shortage_at_plant": shortage_at_plant.to_string(),
+            "reason": &reason_clean,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.line_plant_overridden",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "fulfillment_plant_id": target_plant_id.as_str(),
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+
+    ok_v2(json!({
+        "sales_order": &updated,
+        "order": &updated,
+        "line_no": line_no,
+        "fulfillment_plant_id": target_plant_id.as_str(),
+        "plant_atp": plant_atp,
+        "diagnostics": &diagnostics,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReconfigureSalesOrderLineRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default, alias = "family_code")]
+    pub family_id: Option<String>,
+    #[serde(default)]
+    pub selections: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub options: Option<BTreeMap<String, Value>>,
+    #[serde(default, deserialize_with = "deserialize_opt_decimal_flex")]
+    pub qty: Option<Decimal>,
+    #[serde(default, alias = "fulfillment_plant_id")]
+    pub plant_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+fn infer_family_id_for_line(
+    requested: Option<String>,
+    line: &SalesOrderLineRecord,
+    catalog: &DynamicFamilyCatalog,
+) -> Option<String> {
+    if let Some(explicit) = normalize_opt_text(requested) {
+        return Some(explicit);
+    }
+    if let Some(cfg) = line.configuration_json.as_ref()
+        && let Some(fid) = cfg
+            .get("family_id")
+            .or_else(|| cfg.get("family_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(fid.to_string());
+    }
+
+    let mut family_codes: Vec<String> = catalog
+        .list_families()
+        .into_iter()
+        .map(|s| s.family_code)
+        .collect();
+    // Longest prefix first so more specific family codes match ahead of shorter ones.
+    family_codes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    for candidate in [line.configured_sku.as_deref(), Some(line.item_id.as_str())]
+        .into_iter()
+        .flatten()
+    {
+        let upper = candidate.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            continue;
+        }
+        for code in &family_codes {
+            let code_upper = code.to_ascii_uppercase();
+            if upper == code_upper
+                || upper.starts_with(&format!("{code_upper}-"))
+                || upper.starts_with(&format!("{code_upper}_"))
+            {
+                return Some(code.clone());
+            }
+        }
+    }
+    None
+}
+
+/// `POST /api/v2/tenants/{tenant}/sales/orders/{id}/lines/{line_no}/reconfigure`
+///
+/// Re-runs the live variant configurator solver, pricing engine, 3D `bomcad-fit` clearance/clash
+/// checker, and multi-plant component ATP directly on an existing sales order line so sales and
+/// engineering teams can resolve `CONFIGURED_VARIANT_CLASH` blockers in place.
+/// Rejects constraint-violating selections with `422` without mutating the sales order.
+pub async fn post_sales_order_line_reconfigure(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, so_id, line_no)): AxumPath<(String, String, u32)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    require_human_any_permission_early(
+        &principal,
+        RECONFIGURE_WRITE_PERMS,
+        "reconfigure sales order lines",
+    )?;
+    let req: ReconfigureSalesOrderLineRequest = parse_json_body(&body)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, RECONFIGURE_WRITE_PERMS)?;
+
+    let stored = load_sales_order_for_company(&db, &company, &so_id)?;
+    enforce_tenant_write_any(
+        &principal,
+        &company,
+        Some(&stored.data.plant_id),
+        RECONFIGURE_WRITE_PERMS,
+    )?;
+
+    let mut updated = stored.data;
+    let line_idx = updated
+        .lines
+        .iter()
+        .position(|l| l.line_no == line_no)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "line {line_no} not found on sales order '{}'",
+                updated.id
+            ))
+        })?;
+
+    if let Some(q) = req.qty {
+        if q <= Decimal::ZERO {
+            return Err(ApiV2Err::validation("qty must be greater than zero"));
+        }
+        if q < updated.lines[line_idx].qty_shipped {
+            return Err(ApiV2Err::validation(format!(
+                "qty ({}) cannot be less than already-shipped quantity ({})",
+                q.normalize(),
+                updated.lines[line_idx].qty_shipped.normalize()
+            )));
+        }
+    }
+
+    let requested_plant_override = match normalize_opt_text(req.plant_id) {
+        None => None,
+        Some(raw_p) => {
+            let plant_rec = db
+                .with_reader(|conn| {
+                    if let Some(s) = MasterStore::get::<PlantRecord>(conn, &raw_p)?
+                        && s.data.company == company
+                    {
+                        return Ok(Some(s.data));
+                    }
+                    if let Some(s) =
+                        MasterStore::get_by_code::<PlantRecord>(conn, company.as_str(), &raw_p)?
+                    {
+                        return Ok(Some(s.data));
+                    }
+                    Ok(None)
+                })
+                .map_err(map_erp_err_v2)?
+                .ok_or_else(|| {
+                    ApiV2Err::validation(format!(
+                        "fulfillment plant '{raw_p}' does not exist in company '{}'",
+                        company.as_str()
+                    ))
+                })?;
+            enforce_tenant_write_any(
+                &principal,
+                &company,
+                Some(&plant_rec.plant_id),
+                RECONFIGURE_WRITE_PERMS,
+            )?;
+            Some(plant_rec.plant_id.as_str().to_string())
+        }
+    };
+
+    let (catalog, custom_map) = build_family_catalog_for_company(&db, &company)?;
+    let resolved_family_id =
+        infer_family_id_for_line(req.family_id, &updated.lines[line_idx], &catalog).ok_or_else(
+            || {
+                ApiV2Err::validation(
+                    "could not determine product family for this line; specify family_id explicitly",
+                )
+            },
+        )?;
+    let (canonical_code, model) = resolve_model_from_catalog(&catalog, &resolved_family_id)?;
+
+    let mut merged_selections = req.options.unwrap_or_default();
+    merged_selections.extend(req.selections);
+
+    let effective_qty = req.qty.unwrap_or(updated.lines[line_idx].qty_ordered);
+    let customer_id_str = updated.customer_id.as_str().to_string();
+    let customer_opt = load_customer_for_order(&db, &company, &updated.customer_id)?;
+    let customer_name = customer_opt.as_ref().map(|c| c.name.clone());
+
+    let had_clash_before = updated.lines[line_idx]
+        .configuration_json
+        .as_ref()
+        .and_then(configured_variant_clash_reason)
+        .is_some();
+
+    let outcome = match execute_live_configuration(
+        &state,
+        &tenant,
+        &db,
+        &company,
+        &principal,
+        &catalog,
+        &custom_map,
+        &canonical_code,
+        &model,
+        &merged_selections,
+        effective_qty,
+        customer_opt.as_ref(),
+        Some(customer_id_str.as_str()),
+    )? {
+        Ok(res) => res,
+        Err(ConfiguratorError::ConstraintConflict(conflicts)) => {
+            let violations_json: Vec<Value> = conflicts
+                .iter()
+                .filter_map(|c| serde_json::to_value(c).ok())
+                .collect();
+            let message = conflicts
+                .iter()
+                .map(|c| c.explanation.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(ApiV2Err {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "VALIDATION_ERROR",
+                message: if message.trim().is_empty() {
+                    "Configuration rules do not allow this combination of options.".to_string()
+                } else {
+                    message
+                },
+                details: json!({
+                    "family_id": &canonical_code,
+                    "status": "invalid_constraints",
+                    "violations": violations_json,
+                    "constraint_violations": conflicts,
+                }),
+            });
+        }
+        Err(other) => {
+            let msg = other.to_string();
+            return Err(ApiV2Err {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "VALIDATION_ERROR",
+                message: msg.clone(),
+                details: json!({
+                    "family_id": &canonical_code,
+                    "status": "invalid_constraints",
+                    "violations": vec![json!({ "rule_id": "DOMAIN", "explanation": msg })],
+                }),
+            });
+        }
+    };
+
+    let has_clash_after = outcome.status != "verified" || !outcome.geometry_violations.is_empty();
+    let clash_resolved = had_clash_before && !has_clash_after;
+    let reason_clean = normalize_opt_text(req.reason);
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    // Preserve existing fulfillment plant & split-line metadata unless overridden.
+    let prior_cfg = updated.lines[line_idx].configuration_json.clone();
+    let plant_was_overridden = requested_plant_override.is_some();
+    let effective_plant_override = requested_plant_override.or_else(|| {
+        prior_cfg
+            .as_ref()
+            .and_then(|v| v.get("fulfillment_plant_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+
+    let mut cfg_obj = serde_json::Map::new();
+    cfg_obj.insert("family_id".to_string(), json!(&outcome.family_code));
+    cfg_obj.insert("configured_sku".to_string(), json!(&outcome.configured_sku));
+    cfg_obj.insert("status".to_string(), json!(outcome.status));
+    cfg_obj.insert("fit_status".to_string(), json!(outcome.status));
+    cfg_obj.insert(
+        "clashes".to_string(),
+        json!(outcome.geometry_violations.len()),
+    );
+    cfg_obj.insert("selections".to_string(), json!(&outcome.solved.values));
+    cfg_obj.insert("fit_results".to_string(), json!(&outcome.fit_results));
+    cfg_obj.insert("violations".to_string(), json!(&outcome.violations_json));
+    cfg_obj.insert(
+        "geometry_violations".to_string(),
+        json!(&outcome.geometry_violations),
+    );
+    cfg_obj.insert("reconfigured_at".to_string(), json!(&now_rfc3339));
+    cfg_obj.insert("reconfigured_by".to_string(), json!(&principal.actor.id));
+    if let Some(ref r) = reason_clean {
+        cfg_obj.insert("reconfigure_reason".to_string(), json!(r));
+    }
+    if let Some(ref pid) = effective_plant_override {
+        cfg_obj.insert("fulfillment_plant_id".to_string(), json!(pid));
+    }
+    if let Some(prev_obj) = prior_cfg.as_ref().and_then(Value::as_object) {
+        if !plant_was_overridden {
+            for plant_key in [
+                "plant_override_reason",
+                "plant_overridden_at",
+                "plant_overridden_by",
+            ] {
+                if let Some(val) = prev_obj.get(plant_key) {
+                    cfg_obj.insert(plant_key.to_string(), val.clone());
+                }
+            }
+        }
+        for preserve_key in [
+            "backorder_requested_date",
+            "split_from_line_no",
+            "parent_order_id",
+            "is_backorder_split",
+        ] {
+            if let Some(val) = prev_obj.get(preserve_key) {
+                cfg_obj.insert(preserve_key.to_string(), val.clone());
+            }
+        }
+    }
+
+    let effective_file_id = outcome
+        .cad_file_id
+        .clone()
+        .or_else(|| outcome.file_id.clone());
+
+    {
+        let line = &mut updated.lines[line_idx];
+        line.is_configured_mto = true;
+        line.configured_sku = Some(outcome.configured_sku.clone());
+        line.unit_price = outcome.unit_price.round_dp(2);
+        if let Some(new_qty) = req.qty {
+            line.qty_ordered = new_qty.normalize();
+        }
+        line.configuration_json = Some(Value::Object(cfg_obj));
+        line.configured_bom_json = serde_json::to_value(&outcome.bom).ok();
+        line.configured_routing_json = serde_json::to_value(&outcome.routing).ok();
+        if let Some(ref fid) = effective_file_id {
+            line.configured_file_id = Some(fid.clone());
+        }
+    }
+
+    let reason_suffix = reason_clean
+        .as_deref()
+        .map(|r| format!(" — {r}"))
+        .unwrap_or_default();
+    let status_phrase = if clash_resolved {
+        "3D geometry clash resolved"
+    } else if !has_clash_after {
+        "3D geometry verified"
+    } else {
+        "geometry interference still present"
+    };
+    append_so_audit_note(
+        &db,
+        &company,
+        &mut updated,
+        &principal,
+        "Engineering",
+        format!(
+            "Reconfigured line {line_no} ({}) to {} ({status_phrase}){reason_suffix}",
+            outcome.family_code, outcome.configured_sku
+        ),
+    )?;
+
+    db.with_writer_tx(|tx| MasterStore::update(tx, &updated, stored.version))
+        .map_err(map_erp_err_v2)?;
+
+    let order_total = sales_order_total_value(&updated).round_dp(2);
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(updated.plant_id.clone()),
+        &principal.actor.id,
+        SALES_WORKBENCH_WRITER_ID,
+        "so",
+        &updated.id,
+        "so.line_reconfigured",
+        json!({
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "family_id": &outcome.family_code,
+            "configured_sku": &outcome.configured_sku,
+            "status": outcome.status,
+            "clash_resolved": clash_resolved,
+            "unit_price": outcome.unit_price.to_string(),
+            "order_total": order_total.to_string(),
+            "configured_file_id": &effective_file_id,
+            "reason": &reason_clean,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "so.line_reconfigured",
+            "company": company.as_str(),
+            "sales_order_id": &updated.id,
+            "line_no": line_no,
+            "family_id": &outcome.family_code,
+            "configured_sku": &outcome.configured_sku,
+            "status": outcome.status,
+            "clash_resolved": clash_resolved,
+            "actor": &principal.actor.id,
+        }),
+    );
+
+    let diagnostics = evaluate_sales_order_diagnostics(&db, company.as_str(), &updated)?;
+    let config_resp = outcome.to_response_json(
+        &company,
+        effective_qty,
+        &Some(customer_id_str),
+        &customer_name,
+    );
+
+    ok_v2(json!({
+        "sales_order": &updated,
+        "order": &updated,
+        "line_no": line_no,
+        "order_total": order_total.to_string(),
+        "configuration": config_resp,
+        "component_atp": &outcome.component_atp,
+        "clash_resolved": clash_resolved,
+        "fit_verified": !has_clash_after,
+        "diagnostics": &diagnostics,
+    }))
 }
 
 // ============================================================================
@@ -6741,5 +9985,1366 @@ mod tests {
         assert_eq!(st_eng_clear, StatusCode::OK, "{eng_clear}");
         assert_eq!(eng_clear["data"]["staged_for_approval"], false);
         assert!(eng_clear["data"]["order"]["delivery_block"].is_null());
+    }
+
+    async fn send_raw_bytes(
+        app: &Router,
+        method: axum::http::Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        raw_body: &'static [u8],
+    ) -> (StatusCode, Value) {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        if !raw_body.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(raw_body)).expect("req"))
+            .await
+            .expect("oneshot");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON ({status}): {e}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn split_line_same_order_and_child_backorder_refreshes_diagnostics() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3481).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-split-line",
+                "legal_name": "Wave2 Split Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_rep, rep_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "rep-split",
+                "tenant_slug": "w2-split-line",
+                "is_agent": false,
+                "roles": ["sales_rep"]
+            })),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED, "{rep_res}");
+        let rep_auth = format!("Bearer {}", rep_res["data"]["token"].as_str().unwrap());
+
+        let db = state.open_tenant_for_master("w2-split-line").expect("open db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Austin Main",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-SPL",
+            "company": "US01",
+            "code": "CSPL",
+            "name": "Split Industrial",
+            "billing_address": { "street": "1 Main", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" },
+            "shipping_address": { "street": "1 Main", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" }
+        }))
+        .unwrap();
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-SPL-01",
+            "company": "US01",
+            "sku": "PRT-SPL-01",
+            "name": "Hydraulic Actuator",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "50.00",
+            "default_sell_price": "100.00"
+        }))
+        .unwrap();
+        let so1: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SPL-001",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-SPL",
+            "order_date": "2026-12-10",
+            "requested_date": "2026-12-15",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-SPL-01",
+                "description": "Hydraulic Actuator",
+                "qty_ordered": "10",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .unwrap();
+        let so2: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SPL-002",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-SPL",
+            "order_date": "2026-12-10",
+            "requested_date": "2026-12-15",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-SPL-01",
+                "description": "Hydraulic Actuator",
+                "qty_ordered": "10",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &so1)?;
+            MasterStore::create(tx, &so2)?;
+            Ok(())
+        })
+        .expect("seed split records");
+
+        // Receive 4 units at US-01 so orders of qty 10 show partial stock (4 available, 6 short).
+        let (st_mvt, mvt_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-split-line/ledger/movements",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "movement_type": "101",
+                "plant": "US-01",
+                "part_id": "PRT-SPL-01",
+                "qty": "4",
+                "unit": "ea",
+                "unit_cost": "50.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_mvt, StatusCode::CREATED, "{mvt_res}");
+
+        // 1. Same-order schedule line split (split_to_new_order = false)
+        let (st_s1, s1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-split-line/sales/orders/SO-SPL-001/split-line",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "ship_now_qty": "4",
+                "backorder_requested_date": "2026-12-22",
+                "split_to_new_order": false,
+                "notes": "Ship 4 available today"
+            })),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK, "{s1}");
+        assert!(s1["data"]["child_backorder_order"].is_null());
+        let lines1 = s1["data"]["sales_order"]["lines"].as_array().unwrap();
+        assert_eq!(lines1.len(), 2);
+        assert_eq!(lines1[0]["qty_ordered"], "4");
+        assert_eq!(lines1[1]["line_no"], 2);
+        assert_eq!(lines1[1]["qty_ordered"], "6");
+        assert_eq!(lines1[1]["configuration_json"]["split_from_line_no"], 1);
+        assert_eq!(
+            lines1[1]["configuration_json"]["backorder_requested_date"],
+            "2026-12-22"
+        );
+        assert_eq!(s1["data"]["split_summary"]["order_total"], "1000.00");
+        assert!(s1["data"]["diagnostics"].is_object());
+
+        // 2. Split into a new child backorder SO (SO-SPL-002-BO1) — parent clears stock shortage!
+        let (st_s2, s2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-split-line/sales/orders/SO-SPL-002/split-line",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "line_no": 1,
+                "ship_now_qty": 4,
+                "backorder_requested_date": "2026-12-28",
+                "split_to_new_order": true,
+                "notes": "Move remaining 6 to child backorder"
+            })),
+        )
+        .await;
+        assert_eq!(st_s2, StatusCode::OK, "{s2}");
+        assert_eq!(s2["data"]["sales_order"]["lines"][0]["qty_ordered"], "4");
+        assert_eq!(s2["data"]["child_backorder_order"]["id"], "SO-SPL-002-BO1");
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["requested_date"],
+            "2026-12-28"
+        );
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["lines"][0]["qty_ordered"],
+            "6"
+        );
+        assert_eq!(
+            s2["data"]["child_backorder_order"]["lines"][0]["configuration_json"]["parent_order_id"],
+            "SO-SPL-002"
+        );
+        assert_eq!(s2["data"]["split_summary"]["order_total"], "400.00");
+        assert_eq!(s2["data"]["split_summary"]["child_order_total"], "600.00");
+        assert_eq!(s2["data"]["diagnostics"]["can_ship"], true);
+        assert!(
+            !s2["data"]["diagnostics"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "STOCK_PARTIAL_SHORTAGE" || b["code"] == "STOCK_SHORTAGE"),
+            "parent order reduced to ship_now_qty=4 must have no stock shortage: {s2}"
+        );
+
+        let persisted_bo = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-SPL-002-BO1"))
+            .expect("read child backorder")
+            .expect("child backorder SO persisted");
+        assert_eq!(persisted_bo.data.lines[0].qty_ordered, Decimal::from(6));
+
+        let split_events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                event_type: Some("so.line_split".to_string()),
+                ..Default::default()
+            })
+            .expect("query split events");
+        assert_eq!(split_events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn swap_sku_and_line_plant_override_honored_in_diagnostics() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3482).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-swap-plant",
+                "legal_name": "Wave2 Swap & Plant Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_rep, rep_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "rep-swap",
+                "tenant_slug": "w2-swap-plant",
+                "is_agent": false,
+                "roles": ["sales_rep"]
+            })),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED, "{rep_res}");
+        let rep_auth = format!("Bearer {}", rep_res["data"]["token"].as_str().unwrap());
+
+        let db = state.open_tenant_for_master("w2-swap-plant").expect("open db");
+        let plant1: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Austin Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let plant2: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-02",
+            "company": "US01",
+            "name": "Reno Distribution Plant",
+            "country_iso2": "US",
+            "timezone": "America/Los_Angeles",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-SWP",
+            "company": "US01",
+            "code": "CSWP",
+            "name": "Swap Corp",
+            "billing_address": { "street": "2 Oak", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" },
+            "shipping_address": { "street": "2 Oak", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" }
+        }))
+        .unwrap();
+        let item_obs: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-OBS",
+            "company": "US01",
+            "sku": "PRT-OBS",
+            "name": "Obsolete Seal",
+            "kind": ItemKind::Purchased,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "70.00",
+            "default_sell_price": "150.00",
+            "material_status": "04"
+        }))
+        .unwrap();
+        let item_sub: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-SUB",
+            "company": "US01",
+            "sku": "PRT-SUB",
+            "name": "Upgraded Viton Seal",
+            "kind": ItemKind::Purchased,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "90.00",
+            "default_sell_price": "175.00"
+        }))
+        .unwrap();
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-SWP-001",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-SWP",
+            "order_date": "2026-12-10",
+            "requested_date": "2026-12-18",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-OBS",
+                "description": "Obsolete Seal",
+                "qty_ordered": "5",
+                "unit": Unit::Ea,
+                "unit_price": "150.00"
+            }]
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant1)?;
+            MasterStore::create(tx, &plant2)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item_obs)?;
+            MasterStore::create(tx, &item_sub)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed swap & plant records");
+
+        // Stock PRT-SUB ONLY at US-02 (20 units); US-01 has 0.
+        let (st_mvt, mvt_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-swap-plant/ledger/movements",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "movement_type": "101",
+                "plant": "US-02",
+                "part_id": "PRT-SUB",
+                "qty": "20",
+                "unit": "ea",
+                "unit_cost": "90.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_mvt, StatusCode::CREATED, "{mvt_res}");
+
+        // Unknown substitute rejected with 404
+        let (st_unk, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-swap-plant/sales/orders/SO-SWP-001/lines/1/swap-sku",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({ "substitute_item_id": "PRT-NONEXISTENT" })),
+        )
+        .await;
+        assert_eq!(st_unk, StatusCode::NOT_FOUND);
+
+        // Swap PRT-OBS -> PRT-SUB clears MATERIAL_STATUS_BLOCKED
+        let (st_swp, swp) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-swap-plant/sales/orders/SO-SWP-001/lines/1/swap-sku",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "substitute_item_id": "PRT-SUB",
+                "reason": "Customer approved Viton substitute"
+            })),
+        )
+        .await;
+        assert_eq!(st_swp, StatusCode::OK, "{swp}");
+        assert_eq!(swp["data"]["swapped_from"], "PRT-OBS");
+        assert_eq!(swp["data"]["swapped_to"], "PRT-SUB");
+        assert_eq!(swp["data"]["sales_order"]["lines"][0]["unit_price"], "175.00");
+        assert_eq!(
+            swp["data"]["sales_order"]["lines"][0]["configuration_json"]["previous_item_id"],
+            "PRT-OBS"
+        );
+        let swp_blockers = swp["data"]["diagnostics"]["blockers"].as_array().unwrap();
+        assert!(
+            !swp_blockers.iter().any(|b| b["code"] == "MATERIAL_STATUS_BLOCKED"),
+            "MATERIAL_STATUS_BLOCKED must clear after swap: {swp_blockers:?}"
+        );
+        assert!(
+            swp_blockers.iter().any(|b| b["code"] == "STOCK_SHORTAGE"),
+            "US-01 still has 0 stock before plant override: {swp_blockers:?}"
+        );
+
+        // Unknown plant rejected with 422
+        let (st_bad_p, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/w2-swap-plant/sales/orders/SO-SWP-001/lines/1/plant",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({ "fulfillment_plant_id": "ZZ-99" })),
+        )
+        .await;
+        assert_eq!(st_bad_p, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Override line 1 fulfillment plant to US-02 -> honored in diagnostics & clears STOCK_SHORTAGE!
+        let (st_pl, pl) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v2/tenants/w2-swap-plant/sales/orders/SO-SWP-001/lines/1/plant",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "fulfillment_plant_id": "US-02",
+                "reason": "Ship directly from Reno stock"
+            })),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::OK, "{pl}");
+        assert_eq!(pl["data"]["fulfillment_plant_id"], "US-02");
+        assert_eq!(pl["data"]["plant_atp"]["available_at_plant"], "20");
+        assert_eq!(pl["data"]["plant_atp"]["shortage_at_plant"], "0");
+        assert_eq!(pl["data"]["plant_atp"]["in_stock"], true);
+        assert_eq!(pl["data"]["diagnostics"]["can_ship"], true);
+        assert_eq!(pl["data"]["diagnostics"]["can_release"], true);
+        assert_eq!(
+            pl["data"]["diagnostics"]["line_availability"][0]["fulfillment_plant_id"],
+            "US-02"
+        );
+        assert_eq!(
+            pl["data"]["diagnostics"]["line_availability"][0]["available"],
+            "20"
+        );
+
+        // Re-querying GET /diagnostics confirms persisted line plant override is honored
+        let (st_diag, diag) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-swap-plant/sales/orders/SO-SWP-001/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_diag, StatusCode::OK, "{diag}");
+        assert_eq!(diag["data"]["can_ship"], true);
+        assert_eq!(
+            diag["data"]["line_availability"][0]["fulfillment_plant_id"],
+            "US-02"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_requested_date_diagnostics_and_readiness_summary() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3483).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-date-sanity",
+                "legal_name": "Wave2 Date Sanity Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let db = state.open_tenant_for_master("w2-date-sanity").expect("open db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Austin Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-DT",
+            "company": "US01",
+            "code": "CDT",
+            "name": "Date Check Corp",
+            "billing_address": { "street": "3 Pine", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" },
+            "shipping_address": { "street": "3 Pine", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" }
+        }))
+        .unwrap();
+        let item: ItemRecord = serde_json::from_value(json!({
+            "id": "PRT-DT-01",
+            "company": "US01",
+            "sku": "PRT-DT-01",
+            "name": "Precision Spacer",
+            "kind": ItemKind::Manufactured,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "10.00",
+            "default_sell_price": "25.00"
+        }))
+        .unwrap();
+        let so_header_bad: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-DATE-001",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-DT",
+            "order_date": "2026-12-15",
+            "requested_date": "2026-12-10",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-DT-01",
+                "description": "Precision Spacer",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "25.00"
+            }]
+        }))
+        .unwrap();
+        let so_line_bad: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-DATE-002",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-DT",
+            "order_date": "2026-12-15",
+            "requested_date": "2026-12-20",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PRT-DT-01",
+                "description": "Precision Spacer",
+                "qty_ordered": "2",
+                "unit": Unit::Ea,
+                "unit_price": "25.00",
+                "configuration_json": {
+                    "backorder_requested_date": "2026-12-12"
+                }
+            }]
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &item)?;
+            MasterStore::create(tx, &so_header_bad)?;
+            MasterStore::create(tx, &so_line_bad)?;
+            Ok(())
+        })
+        .expect("seed date orders");
+
+        let (st_mvt, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-date-sanity/ledger/movements",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "movement_type": "101",
+                "plant": "US-01",
+                "part_id": "PRT-DT-01",
+                "qty": "50",
+                "unit": "ea",
+                "unit_cost": "10.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_mvt, StatusCode::CREATED);
+
+        // Order-level requested_date < order_date
+        let (st_d1, d1) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-date-sanity/sales/orders/SO-DATE-001/diagnostics",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_d1, StatusCode::OK, "{d1}");
+        assert_eq!(d1["data"]["can_ship"], false);
+        assert_eq!(d1["data"]["can_release"], false);
+        let b1 = d1["data"]["blockers"].as_array().unwrap();
+        let date_blk = b1
+            .iter()
+            .find(|b| b["code"] == "INVALID_REQUESTED_DATE")
+            .expect("INVALID_REQUESTED_DATE blocker expected");
+        assert_eq!(date_blk["owner_role"], "sales_rep");
+        assert!(
+            date_blk["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Requested delivery date (2026-12-10) precedes order date (2026-12-15)"),
+            "{date_blk}"
+        );
+
+        // Line-level backorder_requested_date < order_date
+        let (st_d2, d2) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-date-sanity/sales/orders/SO-DATE-002/diagnostics",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_d2, StatusCode::OK, "{d2}");
+        assert_eq!(d2["data"]["can_ship"], false);
+        assert!(
+            d2["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "INVALID_REQUESTED_DATE"
+                    && b["owner_role"] == "sales_rep"
+                    && b["detail"].as_str().unwrap().contains("2026-12-12")),
+            "{d2}"
+        );
+
+        // Readiness summary reflects both as needs_attention, 0 ready_to_ship
+        let (st_rs, rs) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-date-sanity/sales/orders/readiness-summary",
+            &[("Authorization", &owner_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_rs, StatusCode::OK, "{rs}");
+        assert_eq!(rs["data"]["ready_to_ship"], 0);
+        assert_eq!(rs["data"]["needs_attention"], 2);
+        assert_eq!(
+            rs["data"]["by_order"]["SO-DATE-001"]["top_blocker_code"],
+            "INVALID_REQUESTED_DATE"
+        );
+        assert_eq!(
+            rs["data"]["by_order"]["SO-DATE-001"]["can_release"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_family_authoring_rules_cad_crud_and_multi_plant_component_atp() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3484).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-custom-cpq",
+                "legal_name": "Wave2 Custom CPQ Corp",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_eng, eng_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "eng-cpq",
+                "tenant_slug": "w2-custom-cpq",
+                "is_agent": false,
+                "roles": ["engineer"]
+            })),
+        )
+        .await;
+        assert_eq!(st_eng, StatusCode::CREATED, "{eng_res}");
+        let eng_auth = format!("Bearer {}", eng_res["data"]["token"].as_str().unwrap());
+
+        let db = state.open_tenant_for_master("w2-custom-cpq").expect("open db");
+        let plant_us: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Austin Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let plant_de: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "DE-01",
+            "company": "US01",
+            "name": "Munich Plant",
+            "country_iso2": "DE",
+            "timezone": "Europe/Berlin",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let item_body: ItemRecord = serde_json::from_value(json!({
+            "id": "PMP-BODY-01",
+            "company": "US01",
+            "sku": "PMP-BODY-01",
+            "name": "Cast Pump Casing",
+            "kind": ItemKind::Purchased,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "120.00",
+            "default_sell_price": "260.00",
+            "plant_mrp": {
+                "US-01": { "planned_delivery_days": 7 },
+                "DE-01": { "planned_delivery_days": 7 }
+            }
+        }))
+        .unwrap();
+        let item_ti: ItemRecord = serde_json::from_value(json!({
+            "id": "PMP-IMP-TI",
+            "company": "US01",
+            "sku": "PMP-IMP-TI",
+            "name": "Titanium Impeller",
+            "kind": ItemKind::Purchased,
+            "base_unit": Unit::Ea,
+            "standard_unit_cost_6dp": "210.00",
+            "default_sell_price": "450.00",
+            "plant_mrp": {
+                "US-01": { "planned_delivery_days": 14 },
+                "DE-01": { "planned_delivery_days": 10 }
+            }
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant_us)?;
+            MasterStore::create(tx, &plant_de)?;
+            MasterStore::create(tx, &item_body)?;
+            MasterStore::create(tx, &item_ti)?;
+            Ok(())
+        })
+        .expect("seed plants & items");
+
+        // Seed real CAD files into TenantDb
+        for (fid, fname) in [
+            ("FILE-PUMP-BASE", "pump-base.mesh"),
+            ("FILE-PUMP-MECH", "pump-mech.mesh"),
+        ] {
+            db.insert_tenant_file(&TenantFileRow {
+                file_id: fid.to_string(),
+                company: CompanyCode::new("US01"),
+                filename: fname.to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                sha256: format!("sha-{fid}"),
+                size_bytes: 128,
+                storage_rel_path: format!("files/{fid}"),
+                linked_entity_kind: Some("cpq_family".to_string()),
+                linked_entity_id: Some("PUMP-PRO".to_string()),
+                uploaded_by: "eng-cpq".to_string(),
+                created_at: Utc::now().to_rfc3339(),
+                doc_number: None,
+                revision: None,
+                pdm_state: "released".to_string(),
+                checked_out_by: None,
+                checked_out_at: None,
+                supersedes_file_id: None,
+                eco_id: None,
+            })
+            .expect("insert CAD file");
+        }
+
+        // Seed multi-plant stock: PMP-BODY-01 in both plants, PMP-IMP-TI ONLY in DE-01!
+        for (plant_id, part_id, qty, cost) in [
+            ("US-01", "PMP-BODY-01", "10", "120.00"),
+            ("DE-01", "PMP-BODY-01", "10", "120.00"),
+            ("DE-01", "PMP-IMP-TI", "5", "210.00"),
+        ] {
+            let (st_m, mr) = send_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/w2-custom-cpq/ledger/movements",
+                &[("Authorization", &owner_auth)],
+                Some(&json!({
+                    "movement_type": "101",
+                    "plant": plant_id,
+                    "part_id": part_id,
+                    "qty": qty,
+                    "unit": "ea",
+                    "unit_cost": cost
+                })),
+            )
+            .await;
+            assert_eq!(st_m, StatusCode::CREATED, "{mr}");
+        }
+
+        // Invalid cad_file_id rejected with 422
+        let (st_bad_cad, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({
+                "family_code": "BAD-CAD",
+                "name": "Bad CAD Pump",
+                "cad_file_id": "FILE-DOES-NOT-EXIST",
+                "characteristics": [{ "name": "size", "options": ["S", "L"] }]
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_cad, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Author custom family with declarative compatibility_rules, simplified super_bom, super_routing & CAD links
+        let family_payload = json!({
+            "family_code": "PUMP-PRO",
+            "name": "Pro Series Centrifugal Pump",
+            "description": "Modular custom industrial centrifugal pump",
+            "base_price": "1200.00",
+            "currency": "USD",
+            "cad_file_id": "FILE-PUMP-BASE",
+            "variant_cad_files": {
+                "seal_type=Mechanical": "FILE-PUMP-MECH"
+            },
+            "characteristics": [
+                {
+                    "name": "impeller_material",
+                    "label": "Impeller Material",
+                    "type": "enum",
+                    "options": ["Bronze", "Titanium"],
+                    "default": "Bronze"
+                },
+                {
+                    "name": "seal_type",
+                    "label": "Shaft Seal",
+                    "type": "enum",
+                    "options": ["Packing", "Mechanical"],
+                    "default": "Packing"
+                }
+            ],
+            "compatibility_rules": [
+                {
+                    "id": "R-TI-SEAL",
+                    "kind": "forbid",
+                    "when": { "impeller_material": "Titanium" },
+                    "then": { "seal_type": "Packing" },
+                    "message": "Titanium impellers cannot use Packing seals; select a Mechanical seal."
+                },
+                {
+                    "id": "R-TI-PRICE",
+                    "kind": "price_delta",
+                    "when": { "impeller_material": "Titanium" },
+                    "delta_amount": "450.00",
+                    "message": "Titanium impeller surcharge"
+                },
+                {
+                    "id": "R-TI-LEAD",
+                    "kind": "lead_time_delta_days",
+                    "when": { "impeller_material": "Titanium" },
+                    "delta_days": 5,
+                    "message": "Titanium casting & heat-treat lead time"
+                }
+            ],
+            "super_bom": [
+                { "part_id": "PMP-BODY-01", "qty_per": 1, "unit": "ea" },
+                { "part_id": "PMP-IMP-TI", "qty_per": "1", "when": { "impeller_material": "Titanium" } }
+            ],
+            "super_routing": [
+                { "op_seq": 10, "operation_name": "CNC Casing Bore", "work_center_id": "WC-CNC-01", "setup_min": 30, "run_min_per_unit": 45 },
+                { "op_seq": 20, "operation_name": "Hydrostatic Seal Test", "work_center_id": "WC-TEST-01", "setup_min": 15, "run_min_per_unit": 20, "when": { "seal_type": "Mechanical" } }
+            ]
+        });
+
+        let (st_create, created_fam) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families",
+            &[("Authorization", &eng_auth)],
+            Some(&family_payload),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::CREATED, "{created_fam}");
+        assert_eq!(created_fam["data"]["cad_file_id"], "FILE-PUMP-BASE");
+        assert_eq!(
+            created_fam["data"]["cad_model_url"],
+            "/api/v2/tenants/w2-custom-cpq/cad/models/FILE-PUMP-BASE"
+        );
+
+        // GET /custom-families/{code}
+        let (st_get, got_fam) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families/PUMP-PRO",
+            &[("Authorization", &eng_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK, "{got_fam}");
+        assert_eq!(got_fam["data"]["family"]["family_code"], "PUMP-PRO");
+
+        // POST /configurator/evaluate (alias) with forbidden Titanium + Packing
+        let (st_bad, bad_eval) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-custom-cpq/configurator/evaluate",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({
+                "family_id": "PUMP-PRO",
+                "selections": {
+                    "impeller_material": "Titanium",
+                    "seal_type": "Packing"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::OK, "{bad_eval}");
+        assert_eq!(bad_eval["data"]["valid"], false);
+        assert_eq!(bad_eval["data"]["status"], "invalid_constraints");
+        assert!(
+            bad_eval["data"]["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["rule_id"] == "R-TI-SEAL"),
+            "{bad_eval}"
+        );
+
+        // Valid Titanium + Mechanical configuration -> price_delta, lead_time_delta_days, variant CAD, multi-plant ATP!
+        let (st_ok, ok_eval) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-custom-cpq/configurator/configure",
+            &[("Authorization", &eng_auth)],
+            Some(&json!({
+                "family_id": "PUMP-PRO",
+                "selections": {
+                    "impeller_material": "Titanium",
+                    "seal_type": "Mechanical"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_eval}");
+        assert_eq!(ok_eval["data"]["valid"], true);
+        assert_eq!(ok_eval["data"]["status"], "verified");
+        assert_eq!(ok_eval["data"]["unit_price"], "1650.00");
+        assert_eq!(ok_eval["data"]["cad_file_id"], "FILE-PUMP-MECH");
+        assert_eq!(
+            ok_eval["data"]["cad_model_url"],
+            "/api/v2/tenants/w2-custom-cpq/cad/models/FILE-PUMP-MECH"
+        );
+        let atp = &ok_eval["data"]["component_atp"];
+        assert_eq!(atp["recommended_plant_id"], "DE-01");
+        assert_eq!(atp["all_components_available"], true);
+        assert_eq!(atp["custom_lead_time_delta_days"], 5);
+        assert_eq!(atp["total_lead_time_days"], 6);
+        let us_sum = atp["per_plant_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["plant_id"] == "US-01")
+            .unwrap();
+        assert_eq!(us_sum["missing_components_count"], 1);
+        assert_eq!(us_sum["bottleneck_lead_time_days"], 14);
+        assert_eq!(us_sum["total_lead_time_days"], 20);
+
+        // PUT /custom-families/PUMP-PRO updates in place
+        let mut updated_payload = family_payload.clone();
+        updated_payload["name"] = json!("Pro Series Pump Rev 2");
+        updated_payload["base_price"] = json!("1300.00");
+        let (st_put, put_res) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families/PUMP-PRO",
+            &[("Authorization", &eng_auth)],
+            Some(&updated_payload),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK, "{put_res}");
+        assert_eq!(put_res["data"]["family"]["name"], "Pro Series Pump Rev 2");
+
+        // DELETE /custom-families/PUMP-PRO excludes family from subsequent reads
+        let (st_del, del_res) = send_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families/PUMP-PRO",
+            &[("Authorization", &eng_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK, "{del_res}");
+        assert_eq!(del_res["data"]["deleted"], true);
+
+        let (st_after_get, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families/PUMP-PRO",
+            &[("Authorization", &eng_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_after_get, StatusCode::NOT_FOUND);
+
+        let (st_list, list_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-custom-cpq/configurator/custom-families",
+            &[("Authorization", &eng_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        assert_eq!(list_res["data"]["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_resolves_configured_variant_clash_and_rejects_invalid_constraints() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3485).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-reconfig",
+                "legal_name": "Wave2 Reconfigure Corp",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_rep, rep_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "rep-reconfig",
+                "tenant_slug": "w2-reconfig",
+                "is_agent": false,
+                "roles": ["sales_rep"]
+            })),
+        )
+        .await;
+        assert_eq!(st_rep, StatusCode::CREATED, "{rep_res}");
+        let rep_auth = format!("Bearer {}", rep_res["data"]["token"].as_str().unwrap());
+
+        let db = state.open_tenant_for_master("w2-reconfig").expect("open db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Austin Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .unwrap();
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-RCFG",
+            "company": "US01",
+            "code": "CRCFG",
+            "name": "Reconfig Customer",
+            "billing_address": { "street": "4 Elm", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" },
+            "shipping_address": { "street": "4 Elm", "city": "Austin", "state": "TX", "postal_code": "78701", "country_iso2": "US" }
+        }))
+        .unwrap();
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-RCFG-001",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-RCFG",
+            "order_date": "2026-12-10",
+            "requested_date": "2026-12-20",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "VT-MCR-CLASH",
+                "description": "VoltTrack Cable Reel",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "5000.00",
+                "is_configured_mto": true,
+                "configured_sku": "VT-MCR-CLASH",
+                "configuration_json": {
+                    "fit_status": "blocked",
+                    "clashes": 2
+                }
+            }]
+        }))
+        .unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed reconfig records");
+
+        // 1. Initial diagnostics blocks shipment on CONFIGURED_VARIANT_CLASH
+        let (st_d0, d0) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/w2-reconfig/sales/orders/SO-RCFG-001/diagnostics",
+            &[("Authorization", &rep_auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st_d0, StatusCode::OK, "{d0}");
+        assert_eq!(d0["data"]["can_ship"], false);
+        assert!(
+            d0["data"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "CONFIGURED_VARIANT_CLASH")
+        );
+
+        // 2. Constraint-violating selection (ATEX Zone1 + 230V) returns 422 WITHOUT mutating SO
+        let (st_bad, bad_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-reconfig/sales/orders/SO-RCFG-001/lines/1/reconfigure",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "selections": {
+                    "drum_diameter_mm": 600,
+                    "motor_frame": "IEC100",
+                    "bracket_profile": "Standard",
+                    "travel_length_m": 60,
+                    "voltage": "230V",
+                    "slip_ring_poles": 4,
+                    "atex_zone": "Zone1"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::UNPROCESSABLE_ENTITY, "{bad_res}");
+        let untouched = db
+            .with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-RCFG-001"))
+            .unwrap()
+            .unwrap()
+            .data;
+        assert_eq!(
+            untouched.lines[0].configured_sku.as_deref(),
+            Some("VT-MCR-CLASH")
+        );
+
+        // 3. Valid non-clashing selections resolve CONFIGURED_VARIANT_CLASH in place!
+        let (st_ok, ok_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/w2-reconfig/sales/orders/SO-RCFG-001/lines/1/reconfigure",
+            &[("Authorization", &rep_auth)],
+            Some(&json!({
+                "selections": {
+                    "drum_diameter_mm": 600,
+                    "motor_frame": "IEC132",
+                    "bracket_profile": "Standard",
+                    "travel_length_m": 100,
+                    "voltage": "400V",
+                    "slip_ring_poles": 8,
+                    "atex_zone": "None"
+                },
+                "reason": "Switched to Standard bracket and 600mm drum for motor clearance"
+            })),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "{ok_res}");
+        assert_eq!(ok_res["data"]["clash_resolved"], true);
+        assert_eq!(ok_res["data"]["fit_verified"], true);
+        assert_eq!(ok_res["data"]["diagnostics"]["can_ship"], true);
+        assert!(
+            !ok_res["data"]["diagnostics"]["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["code"] == "CONFIGURED_VARIANT_CLASH"),
+            "CONFIGURED_VARIANT_CLASH must clear after valid reconfigure: {ok_res}"
+        );
+        assert!(ok_res["data"]["component_atp"].is_object());
+        assert!(ok_res["data"]["sales_order"]["lines"][0]["configured_bom_json"].is_object());
+        assert!(ok_res["data"]["sales_order"]["lines"][0]["configured_routing_json"].is_object());
+        assert!(ok_res["data"]["sales_order"]["lines"][0]["configured_file_id"].is_string());
+
+        let reconf_events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("US01")),
+                event_type: Some("so.line_reconfigured".to_string()),
+                ..Default::default()
+            })
+            .expect("query reconfigured events");
+        assert_eq!(reconf_events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn order_rescue_and_custom_family_rbac_403_before_body_parse() {
+        use axum::http::Method;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3486).expect("open V2State"));
+        let owner_token = state.loopback_token().expect("loopback token").to_string();
+        let owner_auth = format!("Bearer {owner_token}");
+        let app = v2_router(state.clone());
+
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "slug": "w2-rbac-guard",
+                "legal_name": "Wave2 RBAC Guard Mfg",
+                "company_code": "US01",
+                "business_profile": "cnc_job_shop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+
+        let (st_ag, ag_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "agent-bot",
+                "tenant_slug": "w2-rbac-guard",
+                "is_agent": true,
+                "roles": ["agent"]
+            })),
+        )
+        .await;
+        assert_eq!(st_ag, StatusCode::CREATED, "{ag_res}");
+        let agent_auth = format!("Bearer {}", ag_res["data"]["token"].as_str().unwrap());
+
+        let (st_aud, aud_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            &[("Authorization", &owner_auth)],
+            Some(&json!({
+                "name": "external-auditor",
+                "tenant_slug": "w2-rbac-guard",
+                "is_agent": false,
+                "roles": ["auditor"]
+            })),
+        )
+        .await;
+        assert_eq!(st_aud, StatusCode::CREATED, "{aud_res}");
+        let auditor_auth = format!("Bearer {}", aud_res["data"]["token"].as_str().unwrap());
+
+        let cases: &[(Method, &str, &'static [u8])] = &[
+            (
+                Method::POST,
+                "/api/v2/tenants/w2-rbac-guard/sales/orders/SO-ANY/split-line",
+                b"{malformed-json",
+            ),
+            (
+                Method::POST,
+                "/api/v2/tenants/w2-rbac-guard/sales/orders/SO-ANY/lines/1/swap-sku",
+                b"{malformed-json",
+            ),
+            (
+                Method::PATCH,
+                "/api/v2/tenants/w2-rbac-guard/sales/orders/SO-ANY/lines/1/plant",
+                b"{malformed-json",
+            ),
+            (
+                Method::POST,
+                "/api/v2/tenants/w2-rbac-guard/sales/orders/SO-ANY/lines/1/reconfigure",
+                b"{malformed-json",
+            ),
+            (
+                Method::POST,
+                "/api/v2/tenants/w2-rbac-guard/configurator/custom-families",
+                b"{malformed-json",
+            ),
+            (
+                Method::PUT,
+                "/api/v2/tenants/w2-rbac-guard/configurator/custom-families/ANY",
+                b"{malformed-json",
+            ),
+            (
+                Method::DELETE,
+                "/api/v2/tenants/w2-rbac-guard/configurator/custom-families/ANY",
+                b"",
+            ),
+        ];
+
+        for (label, auth) in [("agent", &agent_auth), ("auditor", &auditor_auth)] {
+            for (method, uri, raw_body) in cases {
+                let (status, body) = send_raw_bytes(
+                    &app,
+                    method.clone(),
+                    uri,
+                    &[("Authorization", auth.as_str())],
+                    raw_body,
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{label} calling {method} {uri} with malformed body must return 403 BEFORE body parse, got {status}: {body}"
+                );
+            }
+        }
     }
 }

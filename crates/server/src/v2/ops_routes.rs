@@ -27,11 +27,11 @@ use bomcad_ledger::{
     StockLedger, UnifiedStockPositionView, ValuationMethod,
 };
 use bomcad_master::{
-    BomRecord, CompanyRecord, CustomerRecord, ItemKind, ItemRecord, ListQuery, MasterEntity,
-    MasterStore, PlantRecord, PoExpediteNoteRecord, PoLineRecord, PurchaseOrderRecord,
-    PurchaseOrderStatus, PurchaseRequisitionRecord, PurchaseRequisitionStatus,
-    QuoteEstimateRecord, QuoteLineRecord, QuoteMode, QuoteQtyBreakOption, QuoteStatus,
-    RoutingRecord, SalesOrderLineRecord, SalesOrderRecord,
+    BomRecord, CompanyRecord, CustomerRecord, Form1099Type, ItemKind, ItemRecord, ListQuery,
+    MasterEntity, MasterStore, PlantRecord, PoExpediteNoteRecord, PoLineRecord, PostalAddress,
+    PurchaseOrderRecord, PurchaseOrderStatus, PurchaseRequisitionRecord,
+    PurchaseRequisitionStatus, QuoteEstimateRecord, QuoteLineRecord, QuoteMode,
+    QuoteQtyBreakOption, QuoteStatus, RoutingRecord, SalesOrderLineRecord, SalesOrderRecord,
     SalesOrderStatus as MasterSalesOrderStatus, ServiceItemRecord, VendorRecord, WorkCenterRecord,
     WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus as MasterWorkOrderStatus,
 };
@@ -43,7 +43,7 @@ use bomcad_ops::{
     WorkCenterExtensions, WorkCenterId, WorkCenterKind, WorkOrder, WorkOrderId,
     WorkOrderStatus as OpsWorkOrderStatus, compute_job_costing_sheet_with_quote,
 };
-use bomcad_platform_db::TenantDb;
+use bomcad_platform_db::{StoRow, TenantDb};
 use bomcad_procure::{
     GoodsReceiptLineInput, GoodsReceiptRequest, LandedCostCharge, PoLine, PoLineUpdate, PoStatus,
     PurchaseOrder, PurchaseOrderUpdate, capitalize_landed_cost_to_receipt,
@@ -6068,6 +6068,8 @@ struct ReceivePoLineBody {
     lot_id: Option<String>,
     #[serde(default)]
     storage_location: Option<String>,
+    #[serde(default)]
+    force_direct_expense: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6082,6 +6084,8 @@ struct ReceivePoBody {
     storage_location: String,
     #[serde(default)]
     delivery_note: Option<String>,
+    #[serde(default)]
+    force_direct_expense: bool,
     lines: Vec<ReceivePoLineBody>,
 }
 
@@ -6097,10 +6101,13 @@ async fn post_procure_receive_po(
     body: Bytes,
 ) -> ApiV2Result {
     let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
-    let req: ReceivePoBody = parse_json_body(&body)?;
     let db = state
         .open_tenant_for_master(&tenant)
         .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write(&principal, &default_company, None, Permission::PostStock)?;
+
+    let req: ReceivePoBody = parse_json_body(&body)?;
     let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
 
     let (scope_company, scope_plant, pre_master) =
@@ -6195,12 +6202,20 @@ async fn post_procure_receive_po(
 
     // 2. Post matching `101` StockLedger receipt for stock lines, OR direct GL journal for
     //    non-stock/service lines (`DR 1310 WIP / CR 2110 GR/IR` + WO `actual_outside_cost` when
-    //    assigned to a Work Order via `work_order_id`, else `DR expense_account / CR 2110 GR/IR`).
+    //    assigned to a Work Order via `work_order_id` and not overridden to direct expense, else
+    //    `DR expense_account / CR 2110 GR/IR`).
     let policy = build_tenant_ledger_policy(&db, &po.company, "v2-procure")?;
     let mut stock_event_ids = Vec::new();
     let mut journal_entries = Vec::new();
+    let mut non_stock_gl_entries = Vec::new();
+    let mut non_stock_receipts = Vec::new();
     let mut non_stock_expensed = false;
     let mut wo_outside_cost_deltas: BTreeMap<String, Decimal> = BTreeMap::new();
+    let force_direct_by_line: BTreeMap<u32, bool> = req
+        .lines
+        .iter()
+        .map(|l| (l.po_line_no, req.force_direct_expense || l.force_direct_expense))
+        .collect();
     for gl in &receipt.lines {
         let master_line = master_opt.as_ref().and_then(|m| {
             m.lines
@@ -6213,6 +6228,10 @@ async fn post_procure_receive_po(
             .unwrap_or_default();
         if is_non_stock_po_line_category(&category_lower) {
             non_stock_expensed = true;
+            let force_direct = force_direct_by_line
+                .get(&gl.po_line_no)
+                .copied()
+                .unwrap_or(req.force_direct_expense);
             let linked_wo_id: Option<String> = master_line
                 .and_then(|ml| ml.work_order_id.as_deref())
                 .or_else(|| {
@@ -6224,23 +6243,26 @@ async fn post_procure_receive_po(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let debit_acct = if linked_wo_id.is_some() {
+            let configured_expense = master_line
+                .and_then(|ml| ml.expense_account.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let use_wip = linked_wo_id.is_some() && !force_direct;
+            let debit_acct = if use_wip {
                 accounts::INVENTORY_WIP
             } else {
-                master_line
-                    .and_then(|ml| ml.expense_account.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if category_lower == "service" || category_lower == "d" {
-                        accounts::OUTSIDE_SERVICES_EXPENSE
-                    } else {
-                        accounts::OFFICE_SHOP_SUPPLIES
-                    })
+                configured_expense.unwrap_or(if category_lower == "service" || category_lower == "d" {
+                    accounts::OUTSIDE_SERVICES_EXPENSE
+                } else {
+                    accounts::OFFICE_SHOP_SUPPLIES
+                })
             };
+            let linked_pr_id = resolve_pr_id_for_po_line(&db, &po.company, &po.id, gl.po_line_no)?;
             let tx_amount =
                 (gl.quantity_received * gl.unit_price).round_dp(po.currency.minor_units());
+            let mut posted_je_id: Option<String> = None;
             if tx_amount > Decimal::ZERO {
-                let dr_memo = if let Some(ref wo_id) = linked_wo_id {
+                let dr_memo = if use_wip && let Some(ref wo_id) = linked_wo_id {
                     format!(
                         "Direct WO {} non-stock/service WIP receipt PO {} line {} ({})",
                         wo_id,
@@ -6281,8 +6303,9 @@ async fn post_procure_receive_po(
                     ),
                 )
                 .with_functional(po.functional_currency, po.fx_rate_to_functional);
+                let je_id = format!("JE-GR-NS-{}-L{}", gr_id, gl.po_line_no);
                 let je = JournalEntry {
-                    id: format!("JE-GR-NS-{}-L{}", gr_id, gl.po_line_no),
+                    id: je_id.clone(),
                     company: po.company.clone(),
                     posting_date: receipt_date,
                     document_date: receipt_date,
@@ -6300,11 +6323,47 @@ async fn post_procure_receive_po(
                     Some(&po.plant),
                     std::slice::from_ref(&je),
                 )?;
+                posted_je_id = Some(je_id);
+                non_stock_gl_entries.push(je.clone());
                 journal_entries.push(je);
-                if let Some(wo_id) = linked_wo_id {
-                    *wo_outside_cost_deltas.entry(wo_id).or_insert(Decimal::ZERO) += tx_amount;
+                if use_wip && let Some(ref wo_id) = linked_wo_id {
+                    *wo_outside_cost_deltas
+                        .entry(wo_id.clone())
+                        .or_insert(Decimal::ZERO) += tx_amount;
                 }
             }
+            let ns_receipt_payload = json!({
+                "po_id": po.id,
+                "pr_id": linked_pr_id,
+                "gr_id": gr_id,
+                "line_no": gl.po_line_no,
+                "part_id": gl.part_id.as_str(),
+                "description": master_line.map(|ml| ml.description.as_str()).unwrap_or(""),
+                "work_order_id": linked_wo_id,
+                "expense_account": debit_acct,
+                "configured_expense_account": configured_expense,
+                "cost_center": master_line.and_then(|ml| ml.cost_center.as_deref()),
+                "qty_received": gl.quantity_received.normalize().to_string(),
+                "unit_price": gl.unit_price.normalize().to_string(),
+                "amount": tx_amount.normalize().to_string(),
+                "currency": po.currency.as_str(),
+                "journal_entry_id": posted_je_id,
+                "receipt_date": receipt_date.to_string(),
+                "received_by": principal.actor.id,
+            });
+            let ns_agg_id = linked_pr_id.as_deref().unwrap_or(&po.id);
+            let ns_ev = EventEnvelope::new(
+                po.company.clone(),
+                Some(po.plant.clone()),
+                &principal.actor.id,
+                "v2-procure",
+                "procure_non_stock_pr",
+                ns_agg_id,
+                "procure.non_stock_received",
+                ns_receipt_payload.clone(),
+            );
+            db.append(&[ns_ev]).map_err(map_erp_err_v2)?;
+            non_stock_receipts.push(ns_receipt_payload);
             continue;
         }
 
@@ -6431,6 +6490,8 @@ async fn post_procure_receive_po(
         "receipt": receipt,
         "stock_event_ids": stock_event_ids,
         "journal_entries": journal_entries,
+        "non_stock_gl_entries": non_stock_gl_entries,
+        "non_stock_receipts": non_stock_receipts,
         "gr_ir_preview_journal": po_je,
         "non_stock_expensed": non_stock_expensed,
         "work_order_wip_charged": wo_wip_charged,
@@ -7528,9 +7589,20 @@ async fn convert_requisitions_to_po_inner(
     let plant = req_records[0].data.plant_id.clone();
     enforce_tenant_write(&principal, &company, Some(&plant), Permission::ApprovePo)?;
 
-    // Enforce SAP MMSTA purchasing blocks (`01`/`04`) on stock requisitions before converting.
+    // Enforce SAP MMSTA purchasing blocks (`01`/`04`) on stock requisitions and block conversion
+    // if a linked one-time vendor request is still pending approval.
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+    let ns_meta_map = load_non_stock_pr_meta_map(&db, &company)?;
     for stored in &req_records {
         let pr = &stored.data;
+        if let Some(pending_otv) =
+            find_pending_otv_for_pr(&otv_map, &pr.id, ns_meta_map.get(&pr.id))
+        {
+            return Err(ApiV2Err::validation(format!(
+                "Requisition '{}' cannot be converted to a purchase order while one-time vendor request '{}' ({}) is still pending approval.",
+                pr.id, pending_otv.id, pending_otv.vendor_name
+            )));
+        }
         if !is_non_stock_po_line_category(&pr.item_category) {
             check_item_mmsta_block_db(&db, pr.item_id.as_str(), pr.plant_id.as_str(), "PO")?;
         }
@@ -7597,12 +7669,15 @@ async fn convert_requisitions_to_po_inner(
 
     let mut po_lines = Vec::with_capacity(req_records.len());
     let mut master_lines = Vec::with_capacity(req_records.len());
+    let mut pr_conversion_events = Vec::new();
     for (idx, stored) in req_records.iter().enumerate() {
         let pr = &stored.data;
+        let ns_meta = ns_meta_map.get(&pr.id);
         let item_opt = db
             .with_reader(|conn| Ok(MasterStore::get::<ItemRecord>(conn, pr.item_id.as_str())?.map(|s| s.data)))
             .map_err(map_erp_err_v2)?;
-        let is_non_stock = is_non_stock_po_line_category(&pr.item_category);
+        let is_non_stock =
+            is_non_stock_po_line_category(&pr.item_category) || ns_meta.is_some();
         let unit_cost = pr
             .estimated_unit_cost
             .filter(|c| *c >= Decimal::ZERO)
@@ -7627,13 +7702,28 @@ async fn convert_requisitions_to_po_inner(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
+            .or_else(|| ns_meta.map(|m| m.description.clone()))
             .or_else(|| item_opt.as_ref().map(|i| i.name.clone()))
             .unwrap_or_else(|| pr.item_id.as_str().to_string());
-        let item_category = if pr.item_category.trim().is_empty() {
+        let item_category = if is_non_stock && pr.item_category.trim().is_empty() {
+            "non_stock".to_string()
+        } else if pr.item_category.trim().is_empty() {
             "stock".to_string()
         } else {
             pr.item_category.trim().to_ascii_lowercase()
         };
+        let expense_account = pr
+            .expense_account
+            .clone()
+            .or_else(|| ns_meta.map(|m| m.expense_account.clone()));
+        let cost_center = pr
+            .cost_center
+            .clone()
+            .or_else(|| ns_meta.and_then(|m| m.cost_center.clone()));
+        let work_order_id = pr
+            .work_order_id
+            .clone()
+            .or_else(|| ns_meta.and_then(|m| m.work_order_id.clone()));
         let line_no = ((idx + 1) * 10) as u32;
         po_lines.push(PoLine {
             line_no,
@@ -7657,15 +7747,37 @@ async fn convert_requisitions_to_po_inner(
             qty_ordered: pr.qty,
             qty_received: Decimal::ZERO,
             require_mtr_cert,
-            item_category,
-            expense_account: pr.expense_account.clone(),
-            cost_center: pr.cost_center.clone(),
+            item_category: item_category.clone(),
+            expense_account: expense_account.clone(),
+            cost_center: cost_center.clone(),
             vendor_promise_date: Some(expected_date),
-            work_order_id: pr.work_order_id.clone(),
+            work_order_id: work_order_id.clone(),
             wbs_id: None,
             required_date: Some(pr.needed_date),
             vendor_confirmed_date: None,
         });
+        if is_non_stock {
+            pr_conversion_events.push(EventEnvelope::new(
+                company.clone(),
+                Some(pr.plant_id.clone()),
+                &principal.actor.id,
+                "v2-procure",
+                "procure_non_stock_pr",
+                &pr.id,
+                "procure.non_stock_pr_converted",
+                json!({
+                    "pr_id": pr.id,
+                    "po_id": po_id,
+                    "line_no": line_no,
+                    "vendor_id": vendor_id.as_str(),
+                    "item_category": item_category,
+                    "expense_account": expense_account,
+                    "cost_center": cost_center,
+                    "work_order_id": work_order_id,
+                    "converted_by": principal.actor.id,
+                }),
+            ));
+        }
     }
 
     let mut po = PurchaseOrder::draft(
@@ -7718,6 +7830,10 @@ async fn convert_requisitions_to_po_inner(
     })
     .map_err(map_erp_err_v2)?;
 
+    if !pr_conversion_events.is_empty() {
+        db.append(&pr_conversion_events).map_err(map_erp_err_v2)?;
+    }
+
     state.publish_tenant_event(
         &tenant,
         json!({
@@ -7743,6 +7859,13 @@ async fn post_procure_convert_requisitions_to_po(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write(&principal, &default_company, None, Permission::ApprovePo)?;
+
     let req: ConvertRequisitionsBody = parse_json_body(&body)?;
     convert_requisitions_to_po_inner(state, tenant, headers, req).await
 }
@@ -7754,6 +7877,13 @@ async fn post_procure_convert_single_requisition_to_po(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write(&principal, &default_company, None, Permission::ApprovePo)?;
+
     let mut req: ConvertRequisitionsBody = if body.is_empty() {
         ConvertRequisitionsBody::default()
     } else {
@@ -10687,6 +10817,2334 @@ async fn post_ops_convert_estimate_to_sales_order(
     }))
 }
 
+// ============================================================================
+// 9. Wave 2 Foundation 6: Non-Stock Procurement (ME51N), One-Time Vendor
+//    Request & Approval, Buyer Queue, Non-Stock Trace, Multi-Plant Stock,
+//    and Expedite Stock Transfers
+// ============================================================================
+
+const NON_STOCK_PR_PERMS: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::EditEngineeringMaster,
+    Permission::ManageProcurementMaster,
+    Permission::Admin,
+];
+
+const OTV_REQUEST_PERMS: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::EditEngineeringMaster,
+    Permission::ManageProcurementMaster,
+    Permission::ManageFinanceMaster,
+    Permission::Admin,
+];
+
+const OTV_DECISION_PERMS: &[Permission] = &[
+    Permission::ManageProcurementMaster,
+    Permission::ManageFinanceMaster,
+    Permission::Admin,
+];
+
+const EXPEDITE_TRANSFER_PERMS: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::PostStock,
+    Permission::ManageProcurementMaster,
+    Permission::Admin,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum FlexAddress {
+    Structured(PostalAddress),
+    Text(String),
+}
+
+impl FlexAddress {
+    fn to_postal_address(&self) -> PostalAddress {
+        match self {
+            Self::Structured(p) => p.clone(),
+            Self::Text(s) => PostalAddress {
+                street: s.trim().to_string(),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NonStockPrMeta {
+    pr_id: String,
+    company: String,
+    plant_id: String,
+    description: String,
+    quantity: String,
+    unit: String,
+    estimated_unit_cost: String,
+    estimated_total: String,
+    needed_by_date: String,
+    expense_account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_center: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_order_id: Option<String>,
+    urgency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    justification: Option<String>,
+    requested_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_time_vendor_request_id: Option<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OneTimeVendorRequestRecord {
+    id: String,
+    company: String,
+    vendor_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contact_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tax_id: Option<String>,
+    #[serde(default = "default_payment_terms_30")]
+    payment_terms_days: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<FlexAddress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    justification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_pr_id: Option<String>,
+    status: String,
+    requested_by: String,
+    requested_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_vendor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejection_reason: Option<String>,
+}
+
+fn default_payment_terms_30() -> u16 {
+    30
+}
+
+fn trim_non_empty(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn load_non_stock_pr_meta_map(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<BTreeMap<String, NonStockPrMeta>, ApiV2Err> {
+    let mut events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("procure_non_stock_pr".to_string()),
+            event_type: Some("procure.non_stock_pr_created".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    events.sort_by(|a, b| {
+        a.seq
+            .unwrap_or(u64::MAX)
+            .cmp(&b.seq.unwrap_or(u64::MAX))
+            .then(a.occurred_at.cmp(&b.occurred_at))
+            .then(a.id.cmp(&b.id))
+    });
+    let mut out = BTreeMap::new();
+    for ev in events {
+        if let Ok(meta) = serde_json::from_value::<NonStockPrMeta>(ev.payload) {
+            out.insert(meta.pr_id.clone(), meta);
+        }
+    }
+    Ok(out)
+}
+
+fn load_one_time_vendor_requests(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> Result<BTreeMap<String, OneTimeVendorRequestRecord>, ApiV2Err> {
+    let mut events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("one_time_vendor_request".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    events.sort_by(|a, b| {
+        a.seq
+            .unwrap_or(u64::MAX)
+            .cmp(&b.seq.unwrap_or(u64::MAX))
+            .then(a.occurred_at.cmp(&b.occurred_at))
+            .then(a.id.cmp(&b.id))
+    });
+    let mut out: BTreeMap<String, OneTimeVendorRequestRecord> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            "vendor.one_time_requested" => {
+                if let Ok(rec) = serde_json::from_value::<OneTimeVendorRequestRecord>(ev.payload) {
+                    out.insert(rec.id.clone(), rec);
+                }
+            }
+            "vendor.one_time_approved" => {
+                if let Some(rec) = out.get_mut(&ev.aggregate_id) {
+                    rec.status = "approved".to_string();
+                    rec.approved_by = ev
+                        .payload
+                        .get("approved_by")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(ev.actor_id.clone()));
+                    rec.approved_at = ev
+                        .payload
+                        .get("approved_at")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(ev.occurred_at.to_rfc3339()));
+                    rec.approved_vendor_id = ev
+                        .payload
+                        .get("approved_vendor_id")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                }
+            }
+            "vendor.one_time_rejected" => {
+                if let Some(rec) = out.get_mut(&ev.aggregate_id) {
+                    rec.status = "rejected".to_string();
+                    rec.rejected_by = ev
+                        .payload
+                        .get("rejected_by")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(ev.actor_id.clone()));
+                    rec.rejected_at = ev
+                        .payload
+                        .get("rejected_at")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(ev.occurred_at.to_rfc3339()));
+                    rec.rejection_reason = ev
+                        .payload
+                        .get("reason")
+                        .or_else(|| ev.payload.get("rejection_reason"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn find_otv_for_pr<'a>(
+    otv_map: &'a BTreeMap<String, OneTimeVendorRequestRecord>,
+    pr_id: &str,
+    meta: Option<&NonStockPrMeta>,
+) -> Option<&'a OneTimeVendorRequestRecord> {
+    if let Some(otv_id) = meta.and_then(|m| m.one_time_vendor_request_id.as_deref())
+        && let Some(rec) = otv_map.get(otv_id)
+    {
+        return Some(rec);
+    }
+    otv_map
+        .values()
+        .find(|r| r.linked_pr_id.as_deref() == Some(pr_id))
+}
+
+fn find_pending_otv_for_pr<'a>(
+    otv_map: &'a BTreeMap<String, OneTimeVendorRequestRecord>,
+    pr_id: &str,
+    meta: Option<&NonStockPrMeta>,
+) -> Option<&'a OneTimeVendorRequestRecord> {
+    if let Some(otv_id) = meta.and_then(|m| m.one_time_vendor_request_id.as_deref())
+        && let Some(rec) = otv_map.get(otv_id)
+        && rec.status == "pending"
+    {
+        return Some(rec);
+    }
+    otv_map
+        .values()
+        .find(|r| r.status == "pending" && r.linked_pr_id.as_deref() == Some(pr_id))
+}
+
+fn resolve_pr_id_for_po_line(
+    db: &TenantDb,
+    company: &CompanyCode,
+    po_id: &str,
+    line_no: u32,
+) -> Result<Option<String>, ApiV2Err> {
+    let conv_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("procure_non_stock_pr".to_string()),
+            event_type: Some("procure.non_stock_pr_converted".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    for ev in &conv_events {
+        let ev_po = ev.payload.get("po_id").and_then(|v| v.as_str());
+        let ev_line = ev.payload.get("line_no").and_then(|v| v.as_u64());
+        if ev_po == Some(po_id) && ev_line == Some(u64::from(line_no)) {
+            if let Some(pr_id) = ev.payload.get("pr_id").and_then(|v| v.as_str()) {
+                return Ok(Some(pr_id.to_string()));
+            }
+            return Ok(Some(ev.aggregate_id.clone()));
+        }
+    }
+    let prs = list_all_master::<PurchaseRequisitionRecord>(db, company)?;
+    let matching: Vec<&PurchaseRequisitionRecord> = prs
+        .iter()
+        .filter(|pr| pr.converted_po_id.as_deref() == Some(po_id))
+        .collect();
+    if matching.len() == 1 {
+        return Ok(Some(matching[0].id.clone()));
+    }
+    if line_no >= 10 && line_no % 10 == 0 {
+        let idx = ((line_no / 10) - 1) as usize;
+        if let Some(pr) = matching.get(idx) {
+            return Ok(Some(pr.id.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Deserialize)]
+struct InlineOneTimeVendorInput {
+    #[serde(alias = "vendor_name")]
+    name: String,
+    #[serde(default)]
+    contact_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    tax_id: Option<String>,
+    #[serde(default)]
+    payment_terms_days: Option<u16>,
+    #[serde(default)]
+    address: Option<FlexAddress>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateNonStockPrBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default, alias = "plant")]
+    plant_id: Option<String>,
+    description: String,
+    #[serde(alias = "qty")]
+    quantity: FlexDec,
+    #[serde(default)]
+    unit: Option<String>,
+    estimated_unit_cost: FlexDec,
+    #[serde(alias = "needed_date")]
+    needed_by_date: String,
+    expense_account: String,
+    #[serde(default)]
+    cost_center: Option<String>,
+    #[serde(default)]
+    work_order_id: Option<String>,
+    #[serde(default)]
+    urgency: Option<String>,
+    #[serde(default)]
+    justification: Option<String>,
+    #[serde(default)]
+    preferred_vendor_id: Option<String>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    one_time_vendor: Option<InlineOneTimeVendorInput>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/requisitions/non-stock`
+///
+/// End-to-end Non-Stock Purchase Requisition (`ME51N`): validates Chart-of-Accounts expense
+/// account and optional Work Order, creates a real `PurchaseRequisitionRecord`, records
+/// `procure.non_stock_pr_created` metadata, and optionally opens a linked pending
+/// One-Time Vendor Request.
+async fn post_procure_create_non_stock_pr(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write_any(&principal, &default_company, None, NON_STOCK_PR_PERMS)?;
+
+    let req: CreateNonStockPrBody = parse_json_body(&body)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    let plant_id = match trim_non_empty(req.plant_id.as_deref()) {
+        Some(p) => PlantId::new(p),
+        None => default_plant_for_company(&db, &company)?,
+    };
+    enforce_tenant_write_any(&principal, &company, Some(&plant_id), NON_STOCK_PR_PERMS)?;
+
+    let description = req.description.trim().to_string();
+    if description.is_empty() {
+        return Err(ApiV2Err::validation(
+            "A description is required for a non-stock purchase requisition.",
+        ));
+    }
+    let quantity = req.quantity.parse("quantity")?;
+    if quantity <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "Quantity must be greater than zero.",
+        ));
+    }
+    let estimated_unit_cost = req.estimated_unit_cost.parse("estimated_unit_cost")?;
+    if estimated_unit_cost <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "Estimated unit cost must be greater than zero.",
+        ));
+    }
+    let unit_raw = trim_non_empty(req.unit.as_deref()).unwrap_or_else(|| "EA".to_string());
+    let unit = Unit::parse(&unit_raw).map_err(|_| {
+        ApiV2Err::validation(format!(
+            "Unsupported unit '{unit_raw}'; use a standard unit such as EA, HR, SET, KG, or FT."
+        ))
+    })?;
+    let needed_by_date = NaiveDate::parse_from_str(req.needed_by_date.trim(), "%Y-%m-%d")
+        .map_err(|_| {
+            ApiV2Err::validation(format!(
+                "Invalid needed_by_date '{}'; expected YYYY-MM-DD.",
+                req.needed_by_date.trim()
+            ))
+        })?;
+
+    let expense_account = req.expense_account.trim().to_string();
+    if expense_account.is_empty() {
+        return Err(ApiV2Err::validation(
+            "An expense account is required for a non-stock purchase requisition.",
+        ));
+    }
+    let (coa_populated, acct_opt) = db
+        .with_reader(|conn| {
+            let all = MasterStore::list_accounts(conn, company.as_str(), true)?;
+            let found = MasterStore::get_account(conn, company.as_str(), &expense_account)?;
+            Ok((!all.is_empty(), found))
+        })
+        .map_err(map_erp_err_v2)?;
+    if coa_populated {
+        match acct_opt {
+            None => {
+                return Err(ApiV2Err::validation(format!(
+                    "Expense account '{expense_account}' was not found in the Chart of Accounts for company '{}'.",
+                    company.as_str()
+                )));
+            }
+            Some(acct) if !acct.is_active => {
+                return Err(ApiV2Err::validation(format!(
+                    "Expense account '{expense_account}' ({}) is deactivated and cannot be used on a requisition.",
+                    acct.name
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    let cost_center = trim_non_empty(req.cost_center.as_deref());
+    let work_order_id = trim_non_empty(req.work_order_id.as_deref());
+    if let Some(ref wo_id) = work_order_id {
+        let wo_in_master = db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id)?
+                    .is_some_and(|s| s.data.company == company))
+            })
+            .map_err(map_erp_err_v2)?;
+        let wo_in_events = if wo_in_master {
+            true
+        } else {
+            !db.query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("wo".to_string()),
+                aggregate_id: Some(wo_id.clone()),
+                ..Default::default()
+            })
+            .map_err(map_erp_err_v2)?
+            .is_empty()
+        };
+        if !wo_in_events {
+            return Err(ApiV2Err::validation(format!(
+                "Work order '{wo_id}' was not found in company '{}'.",
+                company.as_str()
+            )));
+        }
+    }
+
+    let urgency = trim_non_empty(req.urgency.as_deref())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "routine".to_string());
+    if !matches!(urgency.as_str(), "routine" | "urgent" | "line_down") {
+        return Err(ApiV2Err::validation(format!(
+            "Unsupported urgency '{urgency}'; expected 'routine', 'urgent', or 'line_down'."
+        )));
+    }
+    let justification = trim_non_empty(req.justification.as_deref());
+    let preferred_vendor_id = trim_non_empty(req.preferred_vendor_id.as_deref());
+
+    let vendor_currency = if let Some(ref vid) = preferred_vendor_id {
+        db.with_reader(|conn| {
+            if let Some(s) = MasterStore::get::<VendorRecord>(conn, vid)?
+                && s.data.company == company
+            {
+                return Ok(Some(s.data.currency));
+            }
+            Ok(None)
+        })
+        .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+    let currency = match trim_non_empty(req.currency.as_deref()) {
+        Some(code) => Currency::new(&code).map_err(map_erp_err_v2)?,
+        None => match vendor_currency {
+            Some(c) => c,
+            None => company_currency(&db, &company)?,
+        },
+    };
+
+    // Validate inline one-time vendor before allocating sequences or mutating state.
+    let inline_otv_valid = if preferred_vendor_id.is_none() {
+        if let Some(otv) = req.one_time_vendor {
+            let vname = otv.name.trim().to_string();
+            if vname.is_empty() {
+                return Err(ApiV2Err::validation(
+                    "One-time vendor name cannot be empty.",
+                ));
+            }
+            Some((vname, otv))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pr_seq = db
+        .next_sequence(&format!("PR-NS-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let pr_id = format!("PR-NS-{pr_seq:04}");
+    let now_iso = Utc::now().to_rfc3339();
+
+    let otv_record = if let Some((vname, otv)) = inline_otv_valid {
+        let otv_seq = db
+            .next_sequence(&format!("OTVR-{}", company.as_str()))
+            .map_err(map_erp_err_v2)?;
+        let otv_id = format!("OTVR-{otv_seq:04}");
+        Some(OneTimeVendorRequestRecord {
+            id: otv_id,
+            company: company.as_str().to_string(),
+            vendor_name: vname,
+            contact_name: trim_non_empty(otv.contact_name.as_deref()),
+            email: trim_non_empty(otv.email.as_deref()),
+            phone: trim_non_empty(otv.phone.as_deref()),
+            tax_id: trim_non_empty(otv.tax_id.as_deref()),
+            payment_terms_days: otv.payment_terms_days.unwrap_or(30),
+            address: otv.address,
+            justification: justification.clone(),
+            notes: trim_non_empty(otv.notes.as_deref()),
+            linked_pr_id: Some(pr_id.clone()),
+            status: "pending".to_string(),
+            requested_by: principal.actor.id.clone(),
+            requested_at: now_iso.clone(),
+            approved_by: None,
+            approved_at: None,
+            approved_vendor_id: None,
+            rejected_by: None,
+            rejected_at: None,
+            rejection_reason: None,
+        })
+    } else {
+        None
+    };
+
+    let pr_rec = PurchaseRequisitionRecord {
+        id: pr_id.clone(),
+        company: company.clone(),
+        plant_id: plant_id.clone(),
+        item_id: PartId::new("NON-STOCK"),
+        qty: quantity,
+        unit,
+        needed_date: needed_by_date,
+        source_planned_order_id: None,
+        preferred_vendor_id: preferred_vendor_id.as_deref().map(VendorId::new),
+        buyer: None,
+        status: PurchaseRequisitionStatus::Open,
+        converted_po_id: None,
+        item_category: "non_stock".to_string(),
+        description: Some(description.clone()),
+        expense_account: Some(expense_account.clone()),
+        cost_center: cost_center.clone(),
+        work_order_id: work_order_id.clone(),
+        estimated_unit_cost: Some(estimated_unit_cost),
+        currency: Some(currency.as_str().to_string()),
+    };
+
+    let estimated_total = (quantity * estimated_unit_cost).round_dp(currency.minor_units());
+    let non_stock_meta = NonStockPrMeta {
+        pr_id: pr_id.clone(),
+        company: company.as_str().to_string(),
+        plant_id: plant_id.as_str().to_string(),
+        description,
+        quantity: quantity.normalize().to_string(),
+        unit: unit.code().to_string(),
+        estimated_unit_cost: estimated_unit_cost.normalize().to_string(),
+        estimated_total: estimated_total.normalize().to_string(),
+        needed_by_date: needed_by_date.to_string(),
+        expense_account,
+        cost_center,
+        work_order_id,
+        urgency,
+        justification,
+        requested_by: principal.actor.id.clone(),
+        preferred_vendor_id,
+        one_time_vendor_request_id: otv_record.as_ref().map(|r| r.id.clone()),
+        created_at: now_iso,
+    };
+
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &pr_rec)?;
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    let mut events = Vec::new();
+    if let Some(ref otv) = otv_record {
+        events.push(EventEnvelope::new(
+            company.clone(),
+            Some(plant_id.clone()),
+            &principal.actor.id,
+            "v2-procure",
+            "one_time_vendor_request",
+            &otv.id,
+            "vendor.one_time_requested",
+            serde_json::to_value(otv)
+                .map_err(|e| ApiV2Err::internal(format!("serializing one-time vendor request: {e}")))?,
+        ));
+    }
+    events.push(EventEnvelope::new(
+        company.clone(),
+        Some(plant_id.clone()),
+        &principal.actor.id,
+        "v2-procure",
+        "procure_non_stock_pr",
+        &pr_id,
+        "procure.non_stock_pr_created",
+        serde_json::to_value(&non_stock_meta)
+            .map_err(|e| ApiV2Err::internal(format!("serializing non-stock PR metadata: {e}")))?,
+    ));
+    db.append(&events).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "procure.non_stock_pr_created",
+            "company": company.as_str(),
+            "pr_id": pr_id,
+            "one_time_vendor_request_id": otv_record.as_ref().map(|r| r.id.as_str()),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "requisition": pr_rec,
+        "non_stock_meta": non_stock_meta,
+        "one_time_vendor_request": otv_record,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OneTimeVendorListQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/procure/one-time-vendor-requests`
+async fn get_procure_one_time_vendor_requests(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<OneTimeVendorListQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let status_filter = trim_non_empty(query.status.as_deref()).map(|s| s.to_ascii_lowercase());
+    if let Some(ref st) = status_filter
+        && !matches!(st.as_str(), "pending" | "approved" | "rejected")
+    {
+        return Err(ApiV2Err::validation(format!(
+            "Unsupported status filter '{st}'; expected 'pending', 'approved', or 'rejected'."
+        )));
+    }
+
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+    let requests: Vec<OneTimeVendorRequestRecord> = otv_map
+        .into_values()
+        .filter(|r| {
+            status_filter
+                .as_deref()
+                .is_none_or(|st| r.status.eq_ignore_ascii_case(st))
+        })
+        .collect();
+    let total = requests.len();
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "requests": requests,
+        "total": total,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateOneTimeVendorRequestBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(alias = "name")]
+    vendor_name: String,
+    #[serde(default)]
+    contact_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    tax_id: Option<String>,
+    #[serde(default)]
+    payment_terms_days: Option<u16>,
+    #[serde(default)]
+    address: Option<FlexAddress>,
+    #[serde(default)]
+    justification: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    linked_pr_id: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/one-time-vendor-requests`
+async fn post_procure_create_one_time_vendor_request(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write_any(&principal, &default_company, None, OTV_REQUEST_PERMS)?;
+
+    let req: CreateOneTimeVendorRequestBody = parse_json_body(&body)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, OTV_REQUEST_PERMS)?;
+
+    let vendor_name = req.vendor_name.trim().to_string();
+    if vendor_name.is_empty() {
+        return Err(ApiV2Err::validation(
+            "Vendor name is required for a one-time vendor request.",
+        ));
+    }
+
+    let linked_pr_id = trim_non_empty(req.linked_pr_id.as_deref());
+    if let Some(ref pr_id) = linked_pr_id {
+        let exists = db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<PurchaseRequisitionRecord>(conn, pr_id)?
+                    .is_some_and(|s| s.data.company == company))
+            })
+            .map_err(map_erp_err_v2)?;
+        if !exists {
+            return Err(ApiV2Err::validation(format!(
+                "Linked purchase requisition '{pr_id}' was not found in company '{}'.",
+                company.as_str()
+            )));
+        }
+    }
+
+    let otv_seq = db
+        .next_sequence(&format!("OTVR-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let otv_id = format!("OTVR-{otv_seq:04}");
+    let record = OneTimeVendorRequestRecord {
+        id: otv_id.clone(),
+        company: company.as_str().to_string(),
+        vendor_name,
+        contact_name: trim_non_empty(req.contact_name.as_deref()),
+        email: trim_non_empty(req.email.as_deref()),
+        phone: trim_non_empty(req.phone.as_deref()),
+        tax_id: trim_non_empty(req.tax_id.as_deref()),
+        payment_terms_days: req.payment_terms_days.unwrap_or(30),
+        address: req.address,
+        justification: trim_non_empty(req.justification.as_deref()),
+        notes: trim_non_empty(req.notes.as_deref()),
+        linked_pr_id,
+        status: "pending".to_string(),
+        requested_by: principal.actor.id.clone(),
+        requested_at: Utc::now().to_rfc3339(),
+        approved_by: None,
+        approved_at: None,
+        approved_vendor_id: None,
+        rejected_by: None,
+        rejected_at: None,
+        rejection_reason: None,
+    };
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        "v2-procure",
+        "one_time_vendor_request",
+        &otv_id,
+        "vendor.one_time_requested",
+        serde_json::to_value(&record)
+            .map_err(|e| ApiV2Err::internal(format!("serializing one-time vendor request: {e}")))?,
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "vendor.one_time_requested",
+            "company": company.as_str(),
+            "request_id": otv_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    created_v2(json!({
+        "request": record,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApproveOneTimeVendorBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    vendor_id: Option<String>,
+    #[serde(default)]
+    vendor_code: Option<String>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    payment_terms_days: Option<u16>,
+    #[serde(default)]
+    default_expense_account: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/one-time-vendor-requests/{id}/approve`
+async fn post_procure_approve_one_time_vendor_request(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, req_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write_any(&principal, &default_company, None, OTV_DECISION_PERMS)?;
+
+    let req: ApproveOneTimeVendorBody = if body.is_empty() {
+        ApproveOneTimeVendorBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, OTV_DECISION_PERMS)?;
+
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+    let mut otv = otv_map
+        .get(req_id.trim())
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("One-time vendor request '{req_id}' was not found.")))?;
+    if otv.status != "pending" {
+        return Err(ApiV2Err::conflict(format!(
+            "One-time vendor request '{}' is already '{}' and cannot be approved.",
+            otv.id, otv.status
+        )));
+    }
+
+    let vendor_id_str = match trim_non_empty(req.vendor_id.as_deref()) {
+        Some(id) => id,
+        None => {
+            let seq = db
+                .next_sequence(&format!("OTV-{}", company.as_str()))
+                .map_err(map_erp_err_v2)?;
+            format!("OTV-{seq:04}")
+        }
+    };
+    let vendor_exists = db
+        .with_reader(|conn| Ok(MasterStore::get::<VendorRecord>(conn, &vendor_id_str)?.is_some()))
+        .map_err(map_erp_err_v2)?;
+    if vendor_exists {
+        return Err(ApiV2Err::conflict(format!(
+            "Vendor '{vendor_id_str}' already exists."
+        )));
+    }
+
+    let vendor_code = trim_non_empty(req.vendor_code.as_deref()).unwrap_or_else(|| vendor_id_str.clone());
+    let currency = match trim_non_empty(req.currency.as_deref()) {
+        Some(code) => Currency::new(&code).map_err(map_erp_err_v2)?,
+        None => company_currency(&db, &company)?,
+    };
+
+    let vendor = VendorRecord {
+        id: VendorId::new(&vendor_id_str),
+        company: company.clone(),
+        code: vendor_code,
+        name: otv.vendor_name.clone(),
+        email: otv.email.clone(),
+        phone: otv.phone.clone(),
+        address: otv.address.as_ref().map(FlexAddress::to_postal_address),
+        currency,
+        payment_terms_days: req.payment_terms_days.unwrap_or(otv.payment_terms_days),
+        tax_id_tin: otv.tax_id.clone(),
+        legal_entity_type: Some("one_time_vendor".to_string()),
+        track_1099: false,
+        form_1099_type: Form1099Type::None,
+        default_expense_account: trim_non_empty(req.default_expense_account.as_deref())
+            .map(AccountCode::new),
+        is_subcontractor: false,
+        intercompany_partner: None,
+    };
+
+    let mut updated_pr_id: Option<String> = None;
+    db.with_writer_tx(|tx| {
+        MasterStore::create(tx, &vendor)?;
+        if let Some(ref pr_id) = otv.linked_pr_id
+            && let Some(mut stored_pr) = MasterStore::get::<PurchaseRequisitionRecord>(tx, pr_id)?
+            && stored_pr.data.company == company
+        {
+            stored_pr.data.preferred_vendor_id = Some(vendor.id.clone());
+            MasterStore::update(tx, &stored_pr.data, stored_pr.version)?;
+            updated_pr_id = Some(pr_id.clone());
+        }
+        Ok(())
+    })
+    .map_err(map_erp_err_v2)?;
+
+    let approved_at = Utc::now().to_rfc3339();
+    otv.status = "approved".to_string();
+    otv.approved_by = Some(principal.actor.id.clone());
+    otv.approved_at = Some(approved_at.clone());
+    otv.approved_vendor_id = Some(vendor_id_str.clone());
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        "v2-procure",
+        "one_time_vendor_request",
+        &otv.id,
+        "vendor.one_time_approved",
+        json!({
+            "request_id": otv.id,
+            "approved_vendor_id": vendor_id_str,
+            "approved_by": principal.actor.id,
+            "approved_at": approved_at,
+            "updated_pr_id": updated_pr_id,
+            "notes": trim_non_empty(req.notes.as_deref()),
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "vendor.one_time_approved",
+            "company": company.as_str(),
+            "request_id": otv.id,
+            "vendor_id": vendor.id.as_str(),
+            "updated_pr_id": updated_pr_id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "request": otv,
+        "vendor": vendor,
+        "updated_pr_id": updated_pr_id,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RejectOneTimeVendorBody {
+    #[serde(default)]
+    company: Option<String>,
+    reason: String,
+}
+
+/// `POST /api/v2/tenants/{tenant}/procure/one-time-vendor-requests/{id}/reject`
+async fn post_procure_reject_one_time_vendor_request(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, req_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write_any(&principal, &default_company, None, OTV_DECISION_PERMS)?;
+
+    let req: RejectOneTimeVendorBody = parse_json_body(&body)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+    enforce_tenant_write_any(&principal, &company, None, OTV_DECISION_PERMS)?;
+
+    let reason = req.reason.trim().to_string();
+    if reason.is_empty() {
+        return Err(ApiV2Err::validation(
+            "A rejection reason is required when rejecting a one-time vendor request.",
+        ));
+    }
+
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+    let mut otv = otv_map
+        .get(req_id.trim())
+        .cloned()
+        .ok_or_else(|| ApiV2Err::not_found(format!("One-time vendor request '{req_id}' was not found.")))?;
+    if otv.status != "pending" {
+        return Err(ApiV2Err::conflict(format!(
+            "One-time vendor request '{}' is already '{}' and cannot be rejected.",
+            otv.id, otv.status
+        )));
+    }
+
+    let rejected_at = Utc::now().to_rfc3339();
+    otv.status = "rejected".to_string();
+    otv.rejected_by = Some(principal.actor.id.clone());
+    otv.rejected_at = Some(rejected_at.clone());
+    otv.rejection_reason = Some(reason.clone());
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &principal.actor.id,
+        "v2-procure",
+        "one_time_vendor_request",
+        &otv.id,
+        "vendor.one_time_rejected",
+        json!({
+            "request_id": otv.id,
+            "rejected_by": principal.actor.id,
+            "rejected_at": rejected_at,
+            "reason": reason,
+        }),
+    );
+    db.append(&[ev]).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "vendor.one_time_rejected",
+            "company": company.as_str(),
+            "request_id": otv.id,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "request": otv,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BuyerQueueQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    plant: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/procure/buyer-queue`
+///
+/// Unified Buyer Approval Queue aggregating open Purchase Requisitions (enriched with non-stock
+/// metadata and pending one-time vendor blocks), Draft Purchase Orders awaiting issue, and
+/// pending One-Time Vendor Requests.
+async fn get_procure_buyer_queue(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<BuyerQueueQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let plant_filter = trim_non_empty(query.plant.as_deref());
+    if let Some(ref pl) = plant_filter {
+        let pid = PlantId::new(pl);
+        if !principal.actor.can_access_scope(&company, Some(&pid)) {
+            return Err(ApiV2Err::forbidden(format!(
+                "plant '{pl}' is outside caller scope"
+            )));
+        }
+    }
+
+    let all_prs = list_all_master::<PurchaseRequisitionRecord>(&db, &company)?;
+    let all_pos = list_all_master::<PurchaseOrderRecord>(&db, &company)?;
+    let all_vendors = list_all_master::<VendorRecord>(&db, &company)?;
+    let all_items = list_all_master::<ItemRecord>(&db, &company)?;
+    let ns_meta_map = load_non_stock_pr_meta_map(&db, &company)?;
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+
+    let vendor_names: BTreeMap<String, String> = all_vendors
+        .iter()
+        .map(|v| (v.id.as_str().to_string(), v.name.clone()))
+        .collect();
+    let item_costs: BTreeMap<String, Decimal> = all_items
+        .iter()
+        .map(|i| (i.id.as_str().to_string(), i.standard_unit_cost_6dp))
+        .collect();
+
+    let mut prs_by_po: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pr in &all_prs {
+        if let Some(ref po_id) = pr.converted_po_id {
+            prs_by_po.entry(po_id.clone()).or_default().push(pr.id.clone());
+        }
+    }
+
+    let mut open_requisitions = Vec::new();
+    let mut non_stock_pr_count = 0usize;
+    let mut total_queue_value = Decimal::ZERO;
+
+    for pr in &all_prs {
+        if !matches!(
+            pr.status,
+            PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
+        ) || pr.converted_po_id.is_some()
+        {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&pr.plant_id))
+        {
+            continue;
+        }
+        if let Some(ref pl) = plant_filter
+            && pr.plant_id.as_str() != pl
+        {
+            continue;
+        }
+        let meta = ns_meta_map.get(&pr.id);
+        let is_non_stock =
+            is_non_stock_po_line_category(&pr.item_category) || meta.is_some();
+        if is_non_stock {
+            non_stock_pr_count += 1;
+        }
+        let unit_cost = pr
+            .estimated_unit_cost
+            .or_else(|| {
+                if !is_non_stock {
+                    item_costs.get(pr.item_id.as_str()).copied()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Decimal::ZERO);
+        let estimated_total = (unit_cost * pr.qty).round_dp(2);
+        total_queue_value += estimated_total;
+
+        let pending_otv = find_pending_otv_for_pr(&otv_map, &pr.id, meta);
+        let pending_otv_id = pending_otv.map(|r| r.id.clone());
+        let ready_to_convert = pending_otv.is_none();
+        let preferred_vendor_name = pr
+            .preferred_vendor_id
+            .as_ref()
+            .and_then(|vid| vendor_names.get(vid.as_str()).cloned());
+
+        open_requisitions.push(json!({
+            "id": pr.id,
+            "pr_id": pr.id,
+            "company": pr.company.as_str(),
+            "plant_id": pr.plant_id.as_str(),
+            "item_id": pr.item_id.as_str(),
+            "description": pr
+                .description
+                .as_deref()
+                .or_else(|| meta.map(|m| m.description.as_str())),
+            "qty": pr.qty.normalize().to_string(),
+            "unit": pr.unit.code(),
+            "needed_date": pr.needed_date.to_string(),
+            "status": pr.status.as_str(),
+            "item_category": pr.item_category,
+            "preferred_vendor_id": pr.preferred_vendor_id.as_ref().map(VendorId::as_str),
+            "preferred_vendor_name": preferred_vendor_name,
+            "is_non_stock": is_non_stock,
+            "expense_account": pr
+                .expense_account
+                .as_deref()
+                .or_else(|| meta.map(|m| m.expense_account.as_str())),
+            "cost_center": pr
+                .cost_center
+                .as_deref()
+                .or_else(|| meta.and_then(|m| m.cost_center.as_deref())),
+            "work_order_id": pr
+                .work_order_id
+                .as_deref()
+                .or_else(|| meta.and_then(|m| m.work_order_id.as_deref())),
+            "urgency": meta.map(|m| m.urgency.as_str()).unwrap_or("routine"),
+            "justification": meta.and_then(|m| m.justification.as_deref()),
+            "requested_by": meta.map(|m| m.requested_by.as_str()),
+            "estimated_unit_cost": unit_cost.normalize().to_string(),
+            "estimated_total": estimated_total.normalize().to_string(),
+            "pending_one_time_vendor_request_id": pending_otv_id,
+            "ready_to_convert": ready_to_convert,
+            "requisition": pr,
+        }));
+    }
+
+    let mut draft_purchase_orders = Vec::new();
+    for po in &all_pos {
+        if po.status != PurchaseOrderStatus::Draft {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&po.plant_id))
+        {
+            continue;
+        }
+        if let Some(ref pl) = plant_filter
+            && po.plant_id.as_str() != pl
+        {
+            continue;
+        }
+        let total_value = po
+            .lines
+            .iter()
+            .fold(Decimal::ZERO, |acc, l| acc + (l.qty_ordered * l.unit_cost))
+            .round_dp(po.currency.minor_units());
+        total_queue_value += total_value;
+        let is_non_stock = po
+            .lines
+            .iter()
+            .any(|l| is_non_stock_po_line_category(&l.item_category));
+        let mut linked_wos: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref wo) = po.parent_wo_id {
+            linked_wos.insert(wo.clone());
+        }
+        for l in &po.lines {
+            if let Some(ref wo) = l.work_order_id {
+                linked_wos.insert(wo.clone());
+            }
+        }
+        let linked_pr_ids = prs_by_po.get(&po.id).cloned().unwrap_or_default();
+        let vendor_name = vendor_names.get(po.vendor_id.as_str()).cloned();
+
+        draft_purchase_orders.push(json!({
+            "id": po.id,
+            "po_id": po.id,
+            "company": po.company.as_str(),
+            "plant_id": po.plant_id.as_str(),
+            "vendor_id": po.vendor_id.as_str(),
+            "vendor_name": vendor_name,
+            "order_date": po.order_date.to_string(),
+            "expected_date": po.expected_date.map(|d| d.to_string()),
+            "currency": po.currency.as_str(),
+            "status": po.status.as_str(),
+            "line_count": po.lines.len(),
+            "total_value": total_value.normalize().to_string(),
+            "is_non_stock": is_non_stock,
+            "linked_pr_ids": linked_pr_ids,
+            "linked_work_order_ids": linked_wos.into_iter().collect::<Vec<_>>(),
+            "purchase_order": po,
+        }));
+    }
+
+    let pending_one_time_vendors: Vec<OneTimeVendorRequestRecord> = otv_map
+        .into_values()
+        .filter(|r| r.status == "pending")
+        .collect();
+
+    let summary = json!({
+        "open_pr_count": open_requisitions.len(),
+        "non_stock_pr_count": non_stock_pr_count,
+        "draft_po_count": draft_purchase_orders.len(),
+        "pending_vendor_count": pending_one_time_vendors.len(),
+        "total_queue_value": total_queue_value.round_dp(2).normalize().to_string(),
+    });
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "open_requisitions": open_requisitions,
+        "draft_purchase_orders": draft_purchase_orders,
+        "pending_one_time_vendors": pending_one_time_vendors,
+        "summary": summary,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NonStockTraceQuery {
+    #[serde(default)]
+    company: Option<String>,
+}
+
+/// `GET /api/v2/tenants/{tenant}/procure/non-stock/{pr_id}/trace`
+///
+/// Full auditable chain for a Non-Stock Purchase Requisition:
+/// `PR -> One-Time Vendor -> Vendor -> Purchase Order -> Goods Receipts -> Balanced GL -> Work Order`.
+async fn get_procure_non_stock_trace(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, pr_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<NonStockTraceQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let pr_trim = pr_id.trim().to_string();
+    let requisition = db
+        .with_reader(|conn| {
+            Ok(MasterStore::get::<PurchaseRequisitionRecord>(conn, &pr_trim)?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?;
+    let ns_meta_map = load_non_stock_pr_meta_map(&db, &company)?;
+    let non_stock_meta = ns_meta_map.get(&pr_trim).cloned();
+
+    if requisition.is_none() && non_stock_meta.is_none() {
+        return Err(ApiV2Err::not_found(format!(
+            "Non-stock requisition '{pr_trim}' was not found in company '{}'.",
+            company.as_str()
+        )));
+    }
+
+    let otv_map = load_one_time_vendor_requests(&db, &company)?;
+    let one_time_vendor_request = find_otv_for_pr(&otv_map, &pr_trim, non_stock_meta.as_ref()).cloned();
+
+    // Resolve PO linkage from requisition or conversion event.
+    let conv_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("procure_non_stock_pr".to_string()),
+            aggregate_id: Some(pr_trim.clone()),
+            event_type: Some("procure.non_stock_pr_converted".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let converted_po_id = requisition
+        .as_ref()
+        .and_then(|r| r.converted_po_id.clone())
+        .or_else(|| {
+            conv_events
+                .last()
+                .and_then(|ev| ev.payload.get("po_id").and_then(|v| v.as_str()))
+                .map(ToOwned::to_owned)
+        });
+    let converted_line_no = conv_events
+        .last()
+        .and_then(|ev| ev.payload.get("line_no").and_then(|v| v.as_u64()))
+        .map(|n| n as u32);
+
+    let purchase_order = if let Some(ref po_id) = converted_po_id {
+        db.with_reader(|conn| {
+            Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id)?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+
+    let vendor_id = purchase_order
+        .as_ref()
+        .map(|po| po.vendor_id.as_str().to_string())
+        .or_else(|| {
+            requisition
+                .as_ref()
+                .and_then(|r| r.preferred_vendor_id.as_ref())
+                .map(|v| v.as_str().to_string())
+        })
+        .or_else(|| {
+            one_time_vendor_request
+                .as_ref()
+                .and_then(|o| o.approved_vendor_id.clone())
+        });
+    let vendor = if let Some(ref vid) = vendor_id {
+        db.with_reader(|conn| {
+            Ok(MasterStore::get::<VendorRecord>(conn, vid)?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+
+    let all_ns_receipt_events = db
+        .query(&EventFilter {
+            company: Some(company.clone()),
+            aggregate_type: Some("procure_non_stock_pr".to_string()),
+            event_type: Some("procure.non_stock_received".to_string()),
+            ..Default::default()
+        })
+        .map_err(map_erp_err_v2)?;
+    let mut receipts = Vec::new();
+    let mut target_je_ids: BTreeSet<String> = BTreeSet::new();
+    let mut qty_received_total = Decimal::ZERO;
+    for ev in &all_ns_receipt_events {
+        let ev_pr = ev.payload.get("pr_id").and_then(|v| v.as_str());
+        let ev_po = ev.payload.get("po_id").and_then(|v| v.as_str());
+        let ev_line = ev.payload.get("line_no").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let matches_pr = ev_pr == Some(pr_trim.as_str())
+            || ev.aggregate_id == pr_trim
+            || (converted_po_id.as_deref().is_some()
+                && ev_po == converted_po_id.as_deref()
+                && (converted_line_no.is_none() || ev_line == converted_line_no));
+        if matches_pr {
+            if let Some(je_id) = ev.payload.get("journal_entry_id").and_then(|v| v.as_str()) {
+                target_je_ids.insert(je_id.to_string());
+            }
+            if let Some(q) = ev
+                .payload
+                .get("qty_received")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Decimal>().ok())
+            {
+                qty_received_total += q;
+            }
+            receipts.push(ev.payload.clone());
+        }
+    }
+
+    let mut journal_entries: Vec<JournalEntry> = Vec::new();
+    if !target_je_ids.is_empty() {
+        let je_events = db
+            .query(&EventFilter {
+                company: Some(company.clone()),
+                aggregate_type: Some("journal".to_string()),
+                event_type: Some("journal.posted".to_string()),
+                ..Default::default()
+            })
+            .map_err(map_erp_err_v2)?;
+        for ev in je_events {
+            if let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload)
+                && target_je_ids.contains(&je.id)
+            {
+                journal_entries.push(je);
+            }
+        }
+    }
+
+    let wo_id = requisition
+        .as_ref()
+        .and_then(|r| r.work_order_id.clone())
+        .or_else(|| non_stock_meta.as_ref().and_then(|m| m.work_order_id.clone()))
+        .or_else(|| {
+            purchase_order.as_ref().and_then(|po| {
+                po.lines
+                    .iter()
+                    .find(|l| converted_line_no.is_none_or(|n| l.line_no == n))
+                    .and_then(|l| l.work_order_id.clone())
+            })
+        });
+    let work_order = if let Some(ref wid) = wo_id {
+        db.with_reader(|conn| {
+            Ok(MasterStore::get::<WorkOrderRecord>(conn, wid)?
+                .filter(|s| s.data.company == company)
+                .map(|s| s.data))
+        })
+        .map_err(map_erp_err_v2)?
+    } else {
+        None
+    };
+
+    let qty_ordered = requisition
+        .as_ref()
+        .map(|r| r.qty)
+        .or_else(|| {
+            non_stock_meta
+                .as_ref()
+                .and_then(|m| m.quantity.parse::<Decimal>().ok())
+        })
+        .unwrap_or(Decimal::ZERO);
+    let total_gl_posted: Decimal = journal_entries
+        .iter()
+        .flat_map(|je| je.lines.iter())
+        .map(|l| l.debit)
+        .sum();
+    let gl_balanced = journal_entries
+        .iter()
+        .all(|je| je.validate_balanced().is_ok());
+
+    let pr_status_str = requisition
+        .as_ref()
+        .map(|r| r.status.as_str())
+        .unwrap_or("open");
+    let stage = if pr_status_str == "cancelled" {
+        "cancelled"
+    } else if pr_status_str == "rejected" {
+        "rejected"
+    } else if one_time_vendor_request
+        .as_ref()
+        .is_some_and(|o| o.status == "pending")
+    {
+        "pending_vendor_approval"
+    } else if purchase_order.is_none() {
+        "open_requisition"
+    } else if qty_received_total >= qty_ordered && qty_ordered > Decimal::ZERO && !journal_entries.is_empty() {
+        "received_and_posted"
+    } else if qty_received_total > Decimal::ZERO {
+        "partially_received"
+    } else {
+        "ordered"
+    };
+
+    let status_summary = json!({
+        "stage": stage,
+        "pr_status": pr_status_str,
+        "one_time_vendor_status": one_time_vendor_request.as_ref().map(|o| o.status.as_str()),
+        "vendor_id": vendor.as_ref().map(|v| v.id.as_str()),
+        "po_id": purchase_order.as_ref().map(|po| po.id.as_str()),
+        "po_status": purchase_order.as_ref().map(|po| po.status.as_str()),
+        "qty_ordered": qty_ordered.normalize().to_string(),
+        "qty_received": qty_received_total.normalize().to_string(),
+        "receipt_count": receipts.len(),
+        "journal_entry_count": journal_entries.len(),
+        "total_gl_posted": total_gl_posted.normalize().to_string(),
+        "gl_balanced": gl_balanced,
+        "work_order_id": work_order.as_ref().map(|w| w.id.as_str()),
+        "work_order_actual_outside_cost": work_order.as_ref().map(|w| w.actual_outside_cost.normalize().to_string()),
+        "complete": stage == "received_and_posted",
+    });
+
+    ok_v2(json!({
+        "pr_id": pr_trim,
+        "requisition": requisition,
+        "non_stock_meta": non_stock_meta,
+        "one_time_vendor_request": one_time_vendor_request,
+        "vendor": vendor,
+        "purchase_order": purchase_order,
+        "receipts": receipts,
+        "journal_entries": journal_entries,
+        "work_order": work_order,
+        "status_summary": status_summary,
+    }))
+}
+
+// ----------------------------------------------------------------------------
+// 9.2 Unified Multi-Plant Stock & Expedite Inter-Plant Stock Transfers
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct MultiPlantStockQuery {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    shortages_only: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PlantPartMetrics {
+    unrestricted: Decimal,
+    quarantined: Decimal,
+    reserved: Decimal,
+    ledger_in_transit_in: Decimal,
+    sto_in_transit_in: Decimal,
+    sto_in_transit_out: Decimal,
+    open_po_qty: Decimal,
+    open_demand_qty: Decimal,
+}
+
+/// `GET /api/v2/tenants/{tenant}/ops/multi-plant-stock`
+///
+/// Unified live multi-plant stock matrix across all active plants, open Stock Transfer Orders,
+/// open Purchase Orders, and open Work Order / Sales Order demands, with deterministic transfer
+/// recommendations whenever one plant is short and a sibling plant holds surplus available stock.
+async fn get_ops_multi_plant_stock(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<MultiPlantStockQuery>,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let company = resolve_company_code(&db, &principal, query.company.as_deref())?;
+    enforce_tenant_read(&principal, &company)?;
+
+    let part_filter = trim_non_empty(query.part_id.as_deref());
+    let shortages_only = query.shortages_only.unwrap_or(false);
+
+    let plant_records = list_all_master::<PlantRecord>(&db, &company)?;
+    let mut plant_names: BTreeMap<String, String> = BTreeMap::new();
+    for pl in &plant_records {
+        if principal.actor.can_access_scope(&company, Some(&pl.plant_id)) {
+            plant_names.insert(pl.plant_id.as_str().to_string(), pl.name.clone());
+        }
+    }
+
+    let items = list_all_master::<ItemRecord>(&db, &company)?;
+    let mut item_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut part_ids: BTreeSet<String> = BTreeSet::new();
+    for item in &items {
+        let pid = item.id.as_str().to_string();
+        item_names.insert(pid.clone(), item.name.clone());
+        if part_filter.as_deref().is_none_or(|f| f == pid)
+            && !matches!(item.kind, ItemKind::Service | ItemKind::NonInventory)
+        {
+            part_ids.insert(pid);
+        }
+    }
+    if let Some(ref pf) = part_filter {
+        part_ids.insert(pf.clone());
+    }
+
+    let mut metrics: BTreeMap<(String, String), PlantPartMetrics> = BTreeMap::new();
+
+    // 1. Live StockLedger balances across all plants in actor scope.
+    let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
+    for pos in ledger.positions() {
+        if !principal
+            .actor
+            .can_access_scope(&pos.key.company, Some(&pos.key.plant))
+        {
+            continue;
+        }
+        let pid = pos.key.part_id.as_str().to_string();
+        if part_filter.as_deref().is_some_and(|f| f != pid) {
+            continue;
+        }
+        let pl_id = pos.key.plant.as_str().to_string();
+        plant_names
+            .entry(pl_id.clone())
+            .or_insert_with(|| pl_id.clone());
+        part_ids.insert(pid.clone());
+        let entry = metrics.entry((pid, pl_id)).or_default();
+        match &pos.key.bucket {
+            StockBucket::Unrestricted => {
+                entry.unrestricted += pos.on_hand;
+                entry.reserved += pos.reserved;
+            }
+            StockBucket::Quarantine => {
+                entry.quarantined += pos.on_hand;
+            }
+            StockBucket::InTransit => {
+                entry.ledger_in_transit_in += pos.on_hand;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Open Stock Transfer Orders (`proj_stos`).
+    let sto_rows = db.list_stos(&company, None, None).map_err(map_erp_err_v2)?;
+    let mut active_transfers = Vec::new();
+    for sto in &sto_rows {
+        let st_lower = sto.status.trim().to_ascii_lowercase();
+        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
+            continue;
+        }
+        if part_filter.as_deref().is_some_and(|f| f != sto.part_id) {
+            continue;
+        }
+        let sup_pid = PlantId::new(&sto.supplying_plant);
+        let rec_pid = PlantId::new(&sto.receiving_plant);
+        let sup_ok = principal.actor.can_access_scope(&company, Some(&sup_pid));
+        let rec_ok = principal.actor.can_access_scope(&company, Some(&rec_pid));
+        if !sup_ok && !rec_ok {
+            continue;
+        }
+        let qty_ordered = sto
+            .qty_ordered_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_in_transit = sto
+            .qty_in_transit_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_received = sto
+            .qty_received_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let open_qty = (qty_ordered - qty_received).max(Decimal::ZERO);
+        if open_qty <= Decimal::ZERO {
+            continue;
+        }
+        let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
+        part_ids.insert(sto.part_id.clone());
+        if rec_ok {
+            plant_names
+                .entry(sto.receiving_plant.clone())
+                .or_insert_with(|| sto.receiving_plant.clone());
+            let rec_entry = metrics
+                .entry((sto.part_id.clone(), sto.receiving_plant.clone()))
+                .or_default();
+            rec_entry.sto_in_transit_in += qty_in_transit;
+            rec_entry.open_po_qty += unshipped;
+        }
+        if sup_ok {
+            plant_names
+                .entry(sto.supplying_plant.clone())
+                .or_insert_with(|| sto.supplying_plant.clone());
+            let sup_entry = metrics
+                .entry((sto.part_id.clone(), sto.supplying_plant.clone()))
+                .or_default();
+            sup_entry.sto_in_transit_out += qty_in_transit;
+            sup_entry.open_demand_qty += unshipped;
+        }
+
+        let extra: Value = serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+        active_transfers.push(json!({
+            "sto_id": sto.sto_id,
+            "transfer_id": sto.sto_id,
+            "supplying_plant": sto.supplying_plant,
+            "from_plant_id": sto.supplying_plant,
+            "receiving_plant": sto.receiving_plant,
+            "to_plant_id": sto.receiving_plant,
+            "part_id": sto.part_id,
+            "qty_ordered": qty_ordered.normalize().to_string(),
+            "qty_in_transit": qty_in_transit.normalize().to_string(),
+            "qty_received": qty_received.normalize().to_string(),
+            "open_qty": open_qty.normalize().to_string(),
+            "due_date": sto.due_date,
+            "status": sto.status,
+            "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
+            "linked_work_order_id": extra.get("linked_work_order_id").and_then(|v| v.as_str()),
+            "linked_sales_order_id": extra.get("linked_sales_order_id").and_then(|v| v.as_str()),
+            "notes": extra.get("notes").and_then(|v| v.as_str()),
+            "updated_at": sto.updated_at,
+        }));
+    }
+
+    // 3. Open Purchase Orders (stock lines only).
+    let pos = list_all_master::<PurchaseOrderRecord>(&db, &company)?;
+    for po in &pos {
+        if !matches!(
+            po.status,
+            PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived
+        ) {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&po.plant_id))
+        {
+            continue;
+        }
+        let pl_id = po.plant_id.as_str().to_string();
+        for line in &po.lines {
+            if is_non_stock_po_line_category(&line.item_category) {
+                continue;
+            }
+            let pid = line.item_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_qty = (line.qty_ordered - line.qty_received).max(Decimal::ZERO);
+            if open_qty > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics.entry((pid, pl_id.clone())).or_default().open_po_qty += open_qty;
+            }
+        }
+    }
+
+    // 4. Open Work Order component demand (`MasterStore` components or replayed `OpsEngine` reservations).
+    let mut ops_replay = OpsEngine::new("v2-multi-plant-stock");
+    let _ = ops_replay.replay_orders_from_store(db.as_ref(), Some(&company));
+    let wos = list_all_master::<WorkOrderRecord>(&db, &company)?;
+    let mut seen_wos: BTreeSet<String> = BTreeSet::new();
+    for wo in &wos {
+        seen_wos.insert(wo.id.clone());
+        if !matches!(
+            wo.status,
+            MasterWorkOrderStatus::Planned
+                | MasterWorkOrderStatus::Released
+                | MasterWorkOrderStatus::InProgress
+                | MasterWorkOrderStatus::OnHold
+        ) {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&wo.plant_id))
+        {
+            continue;
+        }
+        let pl_id = wo.plant_id.as_str().to_string();
+        if !wo.components.is_empty() {
+            for comp in &wo.components {
+                let pid = comp.part_id.as_str().to_string();
+                if part_filter.as_deref().is_some_and(|f| f != pid) {
+                    continue;
+                }
+                let open_req = (comp.qty_required - comp.qty_issued).max(Decimal::ZERO);
+                if open_req > Decimal::ZERO {
+                    plant_names
+                        .entry(pl_id.clone())
+                        .or_insert_with(|| pl_id.clone());
+                    part_ids.insert(pid.clone());
+                    metrics
+                        .entry((pid, pl_id.clone()))
+                        .or_default()
+                        .open_demand_qty += open_req;
+                }
+            }
+        } else if let Some(ops_wo) = ops_replay.work_orders().get(&WorkOrderId::new(&wo.id)) {
+            for res in &ops_wo.reservations {
+                let pid = res.part_id.as_str().to_string();
+                if part_filter.as_deref().is_some_and(|f| f != pid) {
+                    continue;
+                }
+                let open_req = res.remaining_qty();
+                if open_req > Decimal::ZERO {
+                    plant_names
+                        .entry(pl_id.clone())
+                        .or_insert_with(|| pl_id.clone());
+                    part_ids.insert(pid.clone());
+                    metrics
+                        .entry((pid, pl_id.clone()))
+                        .or_default()
+                        .open_demand_qty += open_req;
+                }
+            }
+        }
+    }
+    for ops_wo in ops_replay.work_orders().values() {
+        if seen_wos.contains(ops_wo.id.as_str()) {
+            continue;
+        }
+        if matches!(
+            map_ops_wo_status_to_master(&ops_replay, ops_wo),
+            MasterWorkOrderStatus::Completed
+                | MasterWorkOrderStatus::Closed
+                | MasterWorkOrderStatus::Cancelled
+        ) {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&ops_wo.plant))
+        {
+            continue;
+        }
+        let pl_id = ops_wo.plant.as_str().to_string();
+        for res in &ops_wo.reservations {
+            let pid = res.part_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_req = res.remaining_qty();
+            if open_req > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics
+                    .entry((pid, pl_id.clone()))
+                    .or_default()
+                    .open_demand_qty += open_req;
+            }
+        }
+    }
+
+    // 5. Open Sales Order demand.
+    let sos = list_all_master::<SalesOrderRecord>(&db, &company)?;
+    for so in &sos {
+        if !matches!(
+            so.status,
+            MasterSalesOrderStatus::Confirmed
+                | MasterSalesOrderStatus::InProduction
+                | MasterSalesOrderStatus::PartiallyShipped
+        ) {
+            continue;
+        }
+        if !principal
+            .actor
+            .can_access_scope(&company, Some(&so.plant_id))
+        {
+            continue;
+        }
+        let pl_id = so.plant_id.as_str().to_string();
+        for line in &so.lines {
+            let pid = line.item_id.as_str().to_string();
+            if part_filter.as_deref().is_some_and(|f| f != pid) {
+                continue;
+            }
+            let open_qty = (line.qty_ordered - line.qty_shipped).max(Decimal::ZERO);
+            if open_qty > Decimal::ZERO {
+                plant_names
+                    .entry(pl_id.clone())
+                    .or_insert_with(|| pl_id.clone());
+                part_ids.insert(pid.clone());
+                metrics
+                    .entry((pid, pl_id.clone()))
+                    .or_default()
+                    .open_demand_qty += open_qty;
+            }
+        }
+    }
+
+    let plants_json: Vec<Value> = plant_names
+        .iter()
+        .map(|(plant_id, name)| json!({ "plant_id": plant_id, "name": name }))
+        .collect();
+
+    let mut parts_json = Vec::new();
+    for pid in &part_ids {
+        let mut total_unrestricted = Decimal::ZERO;
+        let mut total_quarantined = Decimal::ZERO;
+        let mut total_in_transit = Decimal::ZERO;
+        let mut by_plant = Vec::with_capacity(plant_names.len());
+        let mut deficits: Vec<(String, Decimal)> = Vec::new();
+        let mut surpluses: Vec<(String, Decimal)> = Vec::new();
+        let mut has_shortage = false;
+
+        for (pl_id, pl_name) in &plant_names {
+            let m = metrics
+                .get(&(pid.clone(), pl_id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let in_transit_in = m.ledger_in_transit_in.max(m.sto_in_transit_in);
+            let available = (m.unrestricted - m.reserved).max(Decimal::ZERO);
+            let net_atp = available + in_transit_in + m.open_po_qty - m.open_demand_qty;
+
+            total_unrestricted += m.unrestricted;
+            total_quarantined += m.quarantined;
+            total_in_transit += in_transit_in;
+
+            if net_atp < Decimal::ZERO {
+                has_shortage = true;
+                deficits.push((pl_id.clone(), -net_atp));
+            } else if available > Decimal::ZERO && net_atp > Decimal::ZERO {
+                let transferable = available.min(net_atp);
+                if transferable > Decimal::ZERO {
+                    surpluses.push((pl_id.clone(), transferable));
+                }
+            }
+
+            by_plant.push(json!({
+                "plant_id": pl_id,
+                "plant_name": pl_name,
+                "unrestricted": m.unrestricted.normalize().to_string(),
+                "quarantined": m.quarantined.normalize().to_string(),
+                "reserved": m.reserved.normalize().to_string(),
+                "in_transit_in": in_transit_in.normalize().to_string(),
+                "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
+                "open_po_qty": m.open_po_qty.normalize().to_string(),
+                "open_demand_qty": m.open_demand_qty.normalize().to_string(),
+                "available": available.normalize().to_string(),
+                "net_atp": net_atp.normalize().to_string(),
+            }));
+        }
+
+        if shortages_only && !has_shortage {
+            continue;
+        }
+
+        deficits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        surpluses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        let mut transfer_recommendations = Vec::new();
+        for (to_plant_id, shortage_qty) in &deficits {
+            let mut remaining = *shortage_qty;
+            for (from_plant_id, donor_avail) in &mut surpluses {
+                if remaining <= Decimal::ZERO {
+                    break;
+                }
+                if *donor_avail <= Decimal::ZERO || from_plant_id == to_plant_id {
+                    continue;
+                }
+                let transferable_snapshot = *donor_avail;
+                let suggested = remaining.min(*donor_avail);
+                *donor_avail -= suggested;
+                remaining -= suggested;
+                transfer_recommendations.push(json!({
+                    "from_plant_id": from_plant_id,
+                    "to_plant_id": to_plant_id,
+                    "transferable_qty": transferable_snapshot.normalize().to_string(),
+                    "shortage_qty": shortage_qty.normalize().to_string(),
+                    "suggested_transfer_qty": suggested.normalize().to_string(),
+                }));
+            }
+        }
+
+        let name = item_names
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| pid.clone());
+        parts_json.push(json!({
+            "part_id": pid,
+            "name": name,
+            "total_unrestricted": total_unrestricted.normalize().to_string(),
+            "total_quarantined": total_quarantined.normalize().to_string(),
+            "total_in_transit": total_in_transit.normalize().to_string(),
+            "by_plant": by_plant,
+            "transfer_recommendations": transfer_recommendations,
+        }));
+    }
+
+    ok_v2(json!({
+        "company": company.as_str(),
+        "plants": plants_json,
+        "parts": parts_json,
+        "active_transfers": active_transfers,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpediteTransferBody {
+    #[serde(default)]
+    company: Option<String>,
+    from_plant_id: String,
+    to_plant_id: String,
+    part_id: String,
+    qty: FlexDec,
+    #[serde(default)]
+    required_date: Option<String>,
+    #[serde(default)]
+    posting_date: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    linked_work_order_id: Option<String>,
+    #[serde(default)]
+    linked_sales_order_id: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    storage_location: Option<String>,
+    #[serde(default)]
+    dest_storage_location: Option<String>,
+    #[serde(default)]
+    dispatch_now: Option<bool>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/transfers/expedite`
+///
+/// Creates an inter-plant expedite Stock Transfer Order (`StoRow` + `ops.transfer_expedited`) and,
+/// when `dispatch_now` is active, immediately posts SAP `641` (`MovementType::StoShip`) from
+/// `from_plant_id` into `InTransit` at `to_plant_id` so Stock on Shelf and MD04 update live.
+async fn post_ops_expedite_transfer(
+    State(state): State<Arc<V2State>>,
+    AxumPath(tenant): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write_any(&principal, &default_company, None, EXPEDITE_TRANSFER_PERMS)?;
+
+    let req: ExpediteTransferBody = parse_json_body(&body)?;
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let from_plant_str = req.from_plant_id.trim().to_string();
+    let to_plant_str = req.to_plant_id.trim().to_string();
+    let part_id_str = req.part_id.trim().to_string();
+    if from_plant_str.is_empty() || to_plant_str.is_empty() {
+        return Err(ApiV2Err::validation(
+            "Both from_plant_id and to_plant_id are required.",
+        ));
+    }
+    if from_plant_str == to_plant_str {
+        return Err(ApiV2Err::validation(
+            "Source plant and destination plant must be different.",
+        ));
+    }
+    if part_id_str.is_empty() {
+        return Err(ApiV2Err::validation("part_id is required."));
+    }
+    let qty = req.qty.parse("qty")?;
+    if qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "Transfer quantity must be greater than zero.",
+        ));
+    }
+    let priority = trim_non_empty(req.priority.as_deref())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "expedite".to_string());
+    if !matches!(priority.as_str(), "normal" | "expedite" | "critical") {
+        return Err(ApiV2Err::validation(format!(
+            "Unsupported priority '{priority}'; expected 'normal', 'expedite', or 'critical'."
+        )));
+    }
+
+    let from_plant = PlantId::new(&from_plant_str);
+    let to_plant = PlantId::new(&to_plant_str);
+    let part_id = PartId::new(&part_id_str);
+    enforce_tenant_write_any(&principal, &company, Some(&from_plant), EXPEDITE_TRANSFER_PERMS)?;
+    enforce_tenant_write_any(&principal, &company, Some(&to_plant), EXPEDITE_TRANSFER_PERMS)?;
+
+    let plants = list_all_master::<PlantRecord>(&db, &company)?;
+    let plant_id_set: BTreeSet<&str> = plants.iter().map(|p| p.plant_id.as_str()).collect();
+    if !plant_id_set.contains(from_plant_str.as_str()) {
+        return Err(ApiV2Err::validation(format!(
+            "Source plant '{from_plant_str}' was not found in company '{}'.",
+            company.as_str()
+        )));
+    }
+    if !plant_id_set.contains(to_plant_str.as_str()) {
+        return Err(ApiV2Err::validation(format!(
+            "Destination plant '{to_plant_str}' was not found in company '{}'.",
+            company.as_str()
+        )));
+    }
+
+    let today = Utc::now().date_naive();
+    let required_date = parse_date_opt(req.required_date.as_deref(), "required_date")?.unwrap_or(today);
+    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+
+    // Inspect live StockLedger unrestricted positions at `from_plant` for `part_id`.
+    let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
+    let sloc_hint = trim_non_empty(req.storage_location.as_deref());
+    let mut source_positions: Vec<_> = ledger
+        .positions()
+        .filter(|pos| {
+            pos.key.plant == from_plant
+                && pos.key.part_id == part_id
+                && pos.key.bucket == StockBucket::Unrestricted
+                && pos.available() > Decimal::ZERO
+                && sloc_hint
+                    .as_deref()
+                    .is_none_or(|sl| pos.key.storage_location.as_str() == sl)
+        })
+        .cloned()
+        .collect();
+    source_positions.sort_by(|a, b| {
+        a.key
+            .storage_location
+            .cmp(&b.key.storage_location)
+            .then(a.key.lot_id.cmp(&b.key.lot_id))
+            .then(a.key.serial_no.cmp(&b.key.serial_no))
+    });
+    let available_at_from: Decimal = source_positions.iter().map(|p| p.available()).sum();
+
+    let should_dispatch = match req.dispatch_now {
+        Some(true) => {
+            if available_at_from < qty {
+                return Err(ApiV2Err::validation(format!(
+                    "Source plant '{from_plant_str}' has only {} unrestricted available units of '{part_id_str}'; cannot dispatch {}.",
+                    available_at_from.normalize(),
+                    qty.normalize()
+                )));
+            }
+            true
+        }
+        Some(false) => false,
+        None => available_at_from >= qty,
+    };
+
+    let seq = db
+        .next_sequence(&format!("STO-EXP-{}", company.as_str()))
+        .map_err(map_erp_err_v2)?;
+    let transfer_id = format!("STO-EXP-{seq:04}");
+
+    let mut movement_ids: Vec<String> = Vec::new();
+    if should_dispatch {
+        let policy = build_tenant_ledger_policy(&db, &company, "v2-ops-transfer")?;
+        let ledger_actor = if principal.actor.has_permission(Permission::PostStock) {
+            principal.actor.clone()
+        } else {
+            Actor::system_admin(&principal.actor.id)
+        };
+        let dest_sloc_override = trim_non_empty(req.dest_storage_location.as_deref())
+            .map(StorageLocation::new);
+        let mut remaining = qty;
+        for pos in &source_positions {
+            if remaining <= Decimal::ZERO {
+                break;
+            }
+            let take = remaining.min(pos.available());
+            if take <= Decimal::ZERO {
+                continue;
+            }
+            let mvt = MovementRequest {
+                movement_type: MovementType::StoShip,
+                company: company.clone(),
+                plant: from_plant.clone(),
+                storage_location: pos.key.storage_location.clone(),
+                part_id: part_id.clone(),
+                qty: Qty::new(take, pos.base_unit),
+                posting_date,
+                occurred_at: None,
+                bucket: StockBucket::Unrestricted,
+                dest_plant: Some(to_plant.clone()),
+                dest_storage_location: Some(
+                    dest_sloc_override
+                        .clone()
+                        .unwrap_or_else(|| pos.key.storage_location.clone()),
+                ),
+                dest_bucket: Some(StockBucket::InTransit),
+                unit_cost: None,
+                currency: None,
+                fx_rate: None,
+                lot_id: pos.key.lot_id.clone(),
+                serial_no: pos.key.serial_no.clone(),
+                reference: format!("STO:{transfer_id}"),
+                order_id: Some(transfer_id.clone()),
+                planned_qty: None,
+                wbs_id: None,
+                cost_center: None,
+                partner_company: None,
+                source_plant: None,
+                source_storage_location: None,
+                consume_reservation: false,
+                reason: Some(
+                    trim_non_empty(req.notes.as_deref())
+                        .unwrap_or_else(|| format!("Expedite transfer {transfer_id} ({priority})")),
+                ),
+                git_commit: None,
+                correlation_id: None,
+                reverses_event_id: None,
+                service_fee_total: None,
+                dest_inventory_class: None,
+                target_layer_id: None,
+            };
+            let res = LedgerService::post_movement(db.as_ref(), &ledger_actor, &policy, mvt)
+                .map_err(map_erp_err_v2)?;
+            movement_ids.push(res.stock_event_id.to_string());
+            remaining -= take;
+        }
+    }
+
+    let from_plant_remaining_stock = if should_dispatch {
+        (available_at_from - qty).max(Decimal::ZERO)
+    } else {
+        available_at_from
+    };
+    let status = if should_dispatch {
+        "in_transit"
+    } else {
+        "open"
+    };
+    let sto_payload = json!({
+        "sto_id": transfer_id,
+        "transfer_id": transfer_id,
+        "company": company.as_str(),
+        "supplying_plant": from_plant_str,
+        "receiving_plant": to_plant_str,
+        "part_id": part_id_str,
+        "qty_ordered": qty.normalize().to_string(),
+        "qty_in_transit": if should_dispatch { qty.normalize().to_string() } else { "0".to_string() },
+        "qty_received": "0",
+        "due_date": required_date.to_string(),
+        "status": status,
+        "priority": priority,
+        "dispatched": should_dispatch,
+        "linked_work_order_id": trim_non_empty(req.linked_work_order_id.as_deref()),
+        "linked_sales_order_id": trim_non_empty(req.linked_sales_order_id.as_deref()),
+        "notes": trim_non_empty(req.notes.as_deref()),
+        "movement_ids": movement_ids,
+        "created_by": principal.actor.id,
+    });
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(from_plant.clone()),
+        &principal.actor.id,
+        "v2-ops-transfer",
+        "ops_transfer_expedite",
+        &transfer_id,
+        "ops.transfer_expedited",
+        sto_payload.clone(),
+    );
+    let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
+    let seq_num = appended.first().and_then(|e| e.seq).unwrap_or(0);
+
+    let sto_row = StoRow {
+        sto_id: transfer_id.clone(),
+        company: company.clone(),
+        supplying_plant: from_plant_str,
+        receiving_plant: to_plant_str,
+        part_id: part_id_str,
+        qty_ordered_str: qty.normalize().to_string(),
+        qty_in_transit_str: if should_dispatch {
+            qty.normalize().to_string()
+        } else {
+            "0".to_string()
+        },
+        qty_received_str: "0".to_string(),
+        due_date: Some(required_date.to_string()),
+        status: status.to_string(),
+        segment: None,
+        payload_json: serde_json::to_string(&sto_payload).unwrap_or_else(|_| "{}".to_string()),
+        updated_seq: seq_num,
+        updated_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_sto(&sto_row).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "ops.transfer_expedited",
+            "company": company.as_str(),
+            "transfer_id": transfer_id,
+            "dispatched": should_dispatch,
+            "actor": principal.actor.id,
+        }),
+    );
+
+    let movement_id = movement_ids.first().cloned();
+    created_v2(json!({
+        "transfer_id": transfer_id,
+        "sto": sto_row,
+        "dispatched": should_dispatch,
+        "from_plant_available_stock": available_at_from.normalize().to_string(),
+        "from_plant_remaining_stock": from_plant_remaining_stock.normalize().to_string(),
+        "movement_id": movement_id,
+        "movement_ids": movement_ids,
+    }))
+}
+
 /// Extension router hook populated by Wave 2 (`BE-W2-C`) for additional `/ops/*`, `/procure/*`,
 /// `/sales/*`, `/mes/*`, `/maintenance/*`, and `/wms/*` routes.
 pub fn extra_router() -> axum::Router<Arc<V2State>> {
@@ -10777,12 +13235,45 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
             post(post_procure_cancel_po),
         )
         .route(
+            "/tenants/{tenant}/procure/requisitions/non-stock",
+            post(post_procure_create_non_stock_pr),
+        )
+        .route(
+            "/tenants/{tenant}/procure/one-time-vendor-requests",
+            get(get_procure_one_time_vendor_requests)
+                .post(post_procure_create_one_time_vendor_request),
+        )
+        .route(
+            "/tenants/{tenant}/procure/one-time-vendor-requests/{id}/approve",
+            post(post_procure_approve_one_time_vendor_request),
+        )
+        .route(
+            "/tenants/{tenant}/procure/one-time-vendor-requests/{id}/reject",
+            post(post_procure_reject_one_time_vendor_request),
+        )
+        .route(
+            "/tenants/{tenant}/procure/buyer-queue",
+            get(get_procure_buyer_queue),
+        )
+        .route(
+            "/tenants/{tenant}/procure/non-stock/{pr_id}/trace",
+            get(get_procure_non_stock_trace),
+        )
+        .route(
             "/tenants/{tenant}/procure/requisitions/convert-to-po",
             post(post_procure_convert_requisitions_to_po),
         )
         .route(
             "/tenants/{tenant}/procure/requisitions/{id}/convert-to-po",
             post(post_procure_convert_single_requisition_to_po),
+        )
+        .route(
+            "/tenants/{tenant}/ops/multi-plant-stock",
+            get(get_ops_multi_plant_stock),
+        )
+        .route(
+            "/tenants/{tenant}/ops/transfers/expedite",
+            post(post_ops_expedite_transfer),
         )
         .route(
             "/tenants/{tenant}/sales/orders/{id}/ship",
@@ -11709,5 +14200,811 @@ mod tests {
             })
             .expect("query books.estimate_converted");
         assert_eq!(est_events.len(), 1);
+    }
+
+    async fn mint_role_token(
+        app: &axum::Router,
+        owner_tok: &str,
+        tenant_slug: &str,
+        name: &str,
+        role: &str,
+        is_agent: bool,
+    ) -> String {
+        let (st, r) = call_json(
+            app,
+            Method::POST,
+            "/api/v2/auth/tokens",
+            owner_tok,
+            Some(&json!({
+                "name": name,
+                "tenant_slug": tenant_slug,
+                "is_agent": is_agent,
+                "roles": [role]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{r}");
+        r["data"]["token"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn non_stock_procurement_one_time_vendor_buyer_queue_gl_wo_tieout_and_trace() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "ns-procure-co",
+                "company_code": "NS01",
+                "legal_name": "Non-Stock Procurement Mfg",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        // Mint role-scoped tokens: Planner, Buyer, WarehouseOperator, SalesRep, and Agent.
+        let planner_tok =
+            mint_role_token(&app, &owner_tok, "ns-procure-co", "pat-planner", "planner", false).await;
+        let buyer_tok =
+            mint_role_token(&app, &owner_tok, "ns-procure-co", "ben-buyer", "buyer", false).await;
+        let wh_tok = mint_role_token(
+            &app,
+            &owner_tok,
+            "ns-procure-co",
+            "walt-warehouse",
+            "warehouse_operator",
+            false,
+        )
+        .await;
+        let sales_tok =
+            mint_role_token(&app, &owner_tok, "ns-procure-co", "sally-sales", "sales_rep", false).await;
+        let agent_tok =
+            mint_role_token(&app, &owner_tok, "ns-procure-co", "copilot-agent", "agent", true).await;
+
+        // Seed a real WorkOrderRecord + a Draft PO (for Buyer Queue counts/totals) + deactivate CoA 6430.
+        let db = state
+            .open_tenant_for_master("ns-procure-co")
+            .expect("open tenant db");
+        let wo_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let wo_due = NaiveDate::from_ymd_opt(2026, 6, 20).unwrap();
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-NS-100".to_string(),
+                    company: CompanyCode::new("NS01"),
+                    plant_id: PlantId::new("NS01-01"),
+                    item_id: PartId::new("VALVE-ASM"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(5),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: wo_date,
+                    due_date: wo_due,
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".to_string(),
+                    is_rush: false,
+                    components: Vec::new(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PurchaseOrderRecord {
+                    id: "PO-DRAFT-99".to_string(),
+                    company: CompanyCode::new("NS01"),
+                    plant_id: PlantId::new("NS01-01"),
+                    vendor_id: VendorId::new("V-STD-1"),
+                    order_date: wo_date,
+                    expected_date: Some(wo_due),
+                    currency: Currency::USD,
+                    is_subcontract: false,
+                    parent_wo_id: None,
+                    status: PurchaseOrderStatus::Draft,
+                    lines: vec![PoLineRecord {
+                        line_no: 10,
+                        item_id: PartId::new("BOLT-M8"),
+                        description: "M8 Socket Head Cap Screw".to_string(),
+                        unit_cost: Decimal::from(2),
+                        unit: Unit::Ea,
+                        qty_ordered: Decimal::from(100),
+                        qty_received: Decimal::ZERO,
+                        require_mtr_cert: false,
+                        item_category: "stock".to_string(),
+                        expense_account: None,
+                        cost_center: None,
+                        vendor_promise_date: Some(wo_due),
+                        work_order_id: None,
+                        wbs_id: None,
+                        required_date: Some(wo_due),
+                        vendor_confirmed_date: None,
+                    }],
+                    landed_cost_charges: Vec::new(),
+                    required_date: Some(wo_due),
+                    vendor_confirmed_date: None,
+                    vendor_ack_status: None,
+                    carrier: None,
+                    tracking_number: None,
+                    expedite_notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed WO + Draft PO");
+
+        let (st_deact, r_deact) = call_json(
+            &app,
+            Method::DELETE,
+            "/api/v2/tenants/ns-procure-co/master/accounts/6430?company=NS01",
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_deact, StatusCode::OK, "{r_deact}");
+
+        // 1. RBAC BEFORE body parse: SalesRep, WarehouseOperator, and Agent with empty/invalid JSON
+        //    MUST receive 403 FORBIDDEN (never 422)!
+        for bad_tok in [&sales_tok, &wh_tok, &agent_tok] {
+            let (st, r) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+                bad_tok,
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{r}");
+        }
+
+        // 2. CoA & WO validation: nonexistent account, deactivated account, and unknown WO -> 422.
+        let (st_bad_acct, r_bad_acct) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+            &planner_tok,
+            Some(&json!({
+                "description": "Custom Fixture Weld",
+                "quantity": "1",
+                "estimated_unit_cost": "350.00",
+                "needed_by_date": "2026-06-15",
+                "expense_account": "9999"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_acct, StatusCode::UNPROCESSABLE_ENTITY, "{r_bad_acct}");
+
+        let (st_inact, r_inact) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+            &planner_tok,
+            Some(&json!({
+                "description": "Custom Fixture Weld",
+                "quantity": "1",
+                "estimated_unit_cost": "350.00",
+                "needed_by_date": "2026-06-15",
+                "expense_account": "6430"
+            })),
+        )
+        .await;
+        assert_eq!(st_inact, StatusCode::UNPROCESSABLE_ENTITY, "{r_inact}");
+
+        let (st_bad_wo, r_bad_wo) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+            &planner_tok,
+            Some(&json!({
+                "description": "Custom Fixture Weld",
+                "quantity": "1",
+                "estimated_unit_cost": "350.00",
+                "needed_by_date": "2026-06-15",
+                "expense_account": "6300",
+                "work_order_id": "WO-DOES-NOT-EXIST"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_wo, StatusCode::UNPROCESSABLE_ENTITY, "{r_bad_wo}");
+
+        // 3. Planner (non-Admin!) creates Non-Stock PR with inline One-Time Vendor Request + linked WO.
+        let (st_ns, r_ns) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+            &planner_tok,
+            Some(&json!({
+                "company": "NS01",
+                "plant_id": "NS01-01",
+                "description": "Emergency Cryo Valve Pressure Test",
+                "quantity": "2",
+                "unit": "EA",
+                "estimated_unit_cost": "400.00",
+                "needed_by_date": "2026-06-15",
+                "expense_account": "6300",
+                "cost_center": "CC-MFG",
+                "work_order_id": "WO-NS-100",
+                "urgency": "line_down",
+                "justification": "Line 2 pressure bench down; local certified lab needed",
+                "one_time_vendor": {
+                    "name": "Lone Star Cryo Testing LLC",
+                    "email": "dispatch@lonestarcryo.example",
+                    "phone": "512-555-0199",
+                    "tax_id": "74-1234567",
+                    "payment_terms_days": 15,
+                    "address": "420 Industrial Pkwy, Austin, TX 78744",
+                    "notes": "Same-day turnaround"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_ns, StatusCode::CREATED, "{r_ns}");
+        let pr_id = r_ns["data"]["requisition"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let otv_id = r_ns["data"]["one_time_vendor_request"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(r_ns["data"]["requisition"]["item_category"], "non_stock");
+        assert_eq!(r_ns["data"]["one_time_vendor_request"]["status"], "pending");
+        assert_eq!(r_ns["data"]["non_stock_meta"]["urgency"], "line_down");
+
+        // 4. Buyer Queue shows open PR (not ready_to_convert), draft PO, pending OTV, and totals.
+        let (st_q, r_q) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ns-procure-co/procure/buyer-queue?company=NS01",
+            &buyer_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::OK, "{r_q}");
+        assert_eq!(r_q["data"]["summary"]["open_pr_count"], 1);
+        assert_eq!(r_q["data"]["summary"]["non_stock_pr_count"], 1);
+        assert_eq!(r_q["data"]["summary"]["draft_po_count"], 1);
+        assert_eq!(r_q["data"]["summary"]["pending_vendor_count"], 1);
+        // 2 * 400 (PR) + 100 * 2 (Draft PO) = 1000
+        assert_eq!(r_q["data"]["summary"]["total_queue_value"], "1000");
+        assert_eq!(r_q["data"]["open_requisitions"][0]["ready_to_convert"], false);
+        assert_eq!(
+            r_q["data"]["open_requisitions"][0]["pending_one_time_vendor_request_id"],
+            otv_id
+        );
+
+        // 5. Conversion MUST be blocked (422) while linked One-Time Vendor Request is pending!
+        let (st_blk, r_blk) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/requisitions/{pr_id}/convert-to-po"),
+            &buyer_tok,
+            Some(&json!({ "company": "NS01" })),
+        )
+        .await;
+        assert_eq!(st_blk, StatusCode::UNPROCESSABLE_ENTITY, "{r_blk}");
+
+        // 6. Planner & Agent CANNOT approve or reject One-Time Vendor Requests (403 BEFORE body parse).
+        for bad_tok in [&planner_tok, &sales_tok, &agent_tok] {
+            let (st_ap, r_ap) = call_json(
+                &app,
+                Method::POST,
+                &format!(
+                    "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests/{otv_id}/approve"
+                ),
+                bad_tok,
+                Some(&json!({ "invalid_ignored": true })),
+            )
+            .await;
+            assert_eq!(st_ap, StatusCode::FORBIDDEN, "{r_ap}");
+            let (st_rj, r_rj) = call_json(
+                &app,
+                Method::POST,
+                &format!(
+                    "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests/{otv_id}/reject"
+                ),
+                bad_tok,
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(st_rj, StatusCode::FORBIDDEN, "{r_rj}");
+        }
+
+        // Also test standalone OTV request + reject + status filter.
+        let (st_otv2, r_otv2) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests",
+            &planner_tok,
+            Some(&json!({
+                "company": "NS01",
+                "vendor_name": "Unverified Pop-Up Shop",
+                "justification": "Test rejection path"
+            })),
+        )
+        .await;
+        assert_eq!(st_otv2, StatusCode::CREATED, "{r_otv2}");
+        let otv2_id = r_otv2["data"]["request"]["id"].as_str().unwrap().to_string();
+        let (st_rej, r_rej) = call_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests/{otv2_id}/reject"
+            ),
+            &buyer_tok,
+            Some(&json!({ "reason": "Missing W-9 and insurance certificate" })),
+        )
+        .await;
+        assert_eq!(st_rej, StatusCode::OK, "{r_rej}");
+        assert_eq!(r_rej["data"]["request"]["status"], "rejected");
+
+        // 7. Buyer approves the linked One-Time Vendor -> real VendorRecord created + PR updated!
+        let (st_app, r_app) = call_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests/{otv_id}/approve"
+            ),
+            &buyer_tok,
+            Some(&json!({ "company": "NS01" })),
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::OK, "{r_app}");
+        let created_vendor_id = r_app["data"]["vendor"]["id"].as_str().unwrap().to_string();
+        assert!(created_vendor_id.starts_with("OTV-"), "{created_vendor_id}");
+        assert_eq!(r_app["data"]["updated_pr_id"], pr_id);
+        assert_eq!(r_app["data"]["request"]["status"], "approved");
+
+        let stored_vendor = db
+            .with_reader(|conn| MasterStore::get::<VendorRecord>(conn, &created_vendor_id))
+            .expect("read vendor")
+            .expect("real VendorRecord exists")
+            .data;
+        assert_eq!(stored_vendor.name, "Lone Star Cryo Testing LLC");
+        assert_eq!(stored_vendor.payment_terms_days, 15);
+
+        // Verify GET /procure/one-time-vendor-requests?status=approved returns our approved request.
+        let (st_list, r_list) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ns-procure-co/procure/one-time-vendor-requests?company=NS01&status=approved",
+            &buyer_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{r_list}");
+        assert_eq!(r_list["data"]["total"], 1);
+
+        // 8. Planner cannot convert PR -> PO (403 BEFORE body parse); Buyer converts -> 201!
+        let (st_pl_cv, r_pl_cv) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/requisitions/{pr_id}/convert-to-po"),
+            &planner_tok,
+            Some(&json!({ "bad": 123 })),
+        )
+        .await;
+        assert_eq!(st_pl_cv, StatusCode::FORBIDDEN, "{r_pl_cv}");
+
+        let (st_cv, r_cv) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/requisitions/{pr_id}/convert-to-po"),
+            &buyer_tok,
+            Some(&json!({ "company": "NS01" })),
+        )
+        .await;
+        assert_eq!(st_cv, StatusCode::CREATED, "{r_cv}");
+        let po_id = r_cv["data"]["record"]["id"].as_str().unwrap().to_string();
+        assert_eq!(r_cv["data"]["record"]["vendor_id"], created_vendor_id);
+        assert_eq!(r_cv["data"]["record"]["lines"][0]["item_category"], "non_stock");
+        assert_eq!(r_cv["data"]["record"]["lines"][0]["expense_account"], "6300");
+        assert_eq!(r_cv["data"]["record"]["lines"][0]["cost_center"], "CC-MFG");
+        assert_eq!(r_cv["data"]["record"]["lines"][0]["work_order_id"], "WO-NS-100");
+
+        // 9. WarehouseOperator receives the non-stock PO:
+        //    - ZERO unrestricted stock pollution
+        //    - Real balanced GL JE (DR 1310 WIP / CR 2110 GR/IR for 800.00) in non_stock_gl_entries
+        //    - WO-NS-100 actual_outside_cost incremented by 800.00!
+        let (st_rc, r_rc) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/purchase-orders/{po_id}/receive"),
+            &wh_tok,
+            Some(&json!({
+                "company": "NS01",
+                "posting_date": "2026-06-12",
+                "lines": [{ "po_line_no": 10, "quantity_received": "2" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rc, StatusCode::CREATED, "{r_rc}");
+        assert_eq!(r_rc["data"]["non_stock_expensed"], true);
+        assert_eq!(r_rc["data"]["stock_event_ids"].as_array().unwrap().len(), 0);
+        let ns_gl = r_rc["data"]["non_stock_gl_entries"].as_array().unwrap();
+        assert_eq!(ns_gl.len(), 1);
+        assert_eq!(ns_gl[0]["lines"][0]["account"], "1310");
+        assert_eq!(
+            ns_gl[0]["lines"][0]["debit"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(800)
+        );
+        assert_eq!(ns_gl[0]["lines"][1]["account"], "2110");
+        assert_eq!(
+            ns_gl[0]["lines"][1]["credit"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(800)
+        );
+
+        let (st_stk, r_stk) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ns-procure-co/ledger/stock?company=NS01",
+            &wh_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_stk, StatusCode::OK, "{r_stk}");
+        assert_eq!(
+            r_stk["data"]["positions"].as_array().unwrap().len(),
+            0,
+            "non-stock receipt must NEVER pollute StockLedger unrestricted inventory"
+        );
+
+        // 10. Full end-to-end trace: GET /procure/non-stock/{pr_id}/trace
+        let (st_tr, r_tr) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/ns-procure-co/procure/non-stock/{pr_id}/trace?company=NS01"),
+            &buyer_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_tr, StatusCode::OK, "{r_tr}");
+        assert_eq!(r_tr["data"]["pr_id"], pr_id);
+        assert_eq!(r_tr["data"]["one_time_vendor_request"]["status"], "approved");
+        assert_eq!(r_tr["data"]["vendor"]["id"], created_vendor_id);
+        assert_eq!(r_tr["data"]["purchase_order"]["id"], po_id);
+        assert_eq!(r_tr["data"]["receipts"].as_array().unwrap().len(), 1);
+        assert_eq!(r_tr["data"]["journal_entries"].as_array().unwrap().len(), 1);
+        assert_eq!(r_tr["data"]["work_order"]["id"], "WO-NS-100");
+        assert_eq!(
+            r_tr["data"]["work_order"]["actual_outside_cost"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(800)
+        );
+        assert_eq!(r_tr["data"]["status_summary"]["stage"], "received_and_posted");
+        assert_eq!(r_tr["data"]["status_summary"]["gl_balanced"], true);
+        assert_eq!(r_tr["data"]["status_summary"]["complete"], true);
+
+        // 11. Also verify direct-expense (non-WO) non-stock PR posts DR 6300 / CR 2110 GR/IR.
+        let (st_ns2, r_ns2) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ns-procure-co/procure/requisitions/non-stock",
+            &planner_tok,
+            Some(&json!({
+                "company": "NS01",
+                "plant_id": "NS01-01",
+                "description": "Shop Floor Safety Signage",
+                "quantity": "3",
+                "estimated_unit_cost": "50.00",
+                "needed_by_date": "2026-06-18",
+                "expense_account": "6300",
+                "cost_center": "CC-EHS",
+                "preferred_vendor_id": created_vendor_id
+            })),
+        )
+        .await;
+        assert_eq!(st_ns2, StatusCode::CREATED, "{r_ns2}");
+        let pr2_id = r_ns2["data"]["requisition"]["id"].as_str().unwrap().to_string();
+        let (st_cv2, r_cv2) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/requisitions/{pr2_id}/convert-to-po"),
+            &buyer_tok,
+            Some(&json!({ "company": "NS01" })),
+        )
+        .await;
+        assert_eq!(st_cv2, StatusCode::CREATED, "{r_cv2}");
+        let po2_id = r_cv2["data"]["record"]["id"].as_str().unwrap().to_string();
+        let (st_rc2, r_rc2) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ns-procure-co/procure/purchase-orders/{po2_id}/receive"),
+            &wh_tok,
+            Some(&json!({
+                "company": "NS01",
+                "posting_date": "2026-06-14",
+                "lines": [{ "po_line_no": 10, "quantity_received": "3" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_rc2, StatusCode::CREATED, "{r_rc2}");
+        let ns_gl2 = r_rc2["data"]["non_stock_gl_entries"].as_array().unwrap();
+        assert_eq!(ns_gl2.len(), 1);
+        assert_eq!(ns_gl2[0]["lines"][0]["account"], "6300");
+        assert_eq!(
+            ns_gl2[0]["lines"][0]["debit"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(150)
+        );
+        assert_eq!(ns_gl2[0]["lines"][1]["account"], "2110");
+        assert_eq!(
+            ns_gl2[0]["lines"][1]["credit"]
+                .as_str()
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::from(150)
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_plant_stock_visibility_and_expedite_transfer_updates_live_stock() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "mp-stock-co",
+                "company_code": "MP01",
+                "legal_name": "Multi-Plant Precision Corp",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let planner_tok =
+            mint_role_token(&app, &owner_tok, "mp-stock-co", "planner-mp", "planner", false).await;
+        let sales_tok =
+            mint_role_token(&app, &owner_tok, "mp-stock-co", "sales-mp", "sales_rep", false).await;
+        let agent_tok =
+            mint_role_token(&app, &owner_tok, "mp-stock-co", "agent-mp", "agent", true).await;
+
+        // Seed two plants (P100 Main, P200 Auxiliary), part BEARING-6205, and a confirmed SO at P100.
+        let db = state
+            .open_tenant_for_master("mp-stock-co")
+            .expect("open db");
+        let so_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let so_req = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        db.with_writer_tx(|tx| {
+            for (pid, pname) in [("P100", "Austin Main Plant"), ("P200", "Dallas Overflow Plant")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: PlantId::new(pid),
+                        company: CompanyCode::new("MP01"),
+                        name: pname.to_string(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".to_string(),
+                        timezone: "America/Chicago".to_string(),
+                        calendar_code: "STD".to_string(),
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &SalesOrderRecord {
+                    id: "SO-MP-100".to_string(),
+                    company: CompanyCode::new("MP01"),
+                    plant_id: PlantId::new("P100"),
+                    customer_id: CustomerId::new("CUST-1"),
+                    customer_po: Some("PO-CUST-9".to_string()),
+                    order_date: so_date,
+                    requested_date: Some(so_req),
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    bill_to: None,
+                    ship_to: None,
+                    status: MasterSalesOrderStatus::Confirmed,
+                    lines: vec![SalesOrderLineRecord {
+                        line_no: 10,
+                        item_id: PartId::new("BEARING-6205"),
+                        description: "6205 Sealed Ball Bearing".to_string(),
+                        qty_ordered: Decimal::from(20),
+                        qty_shipped: Decimal::ZERO,
+                        unit: Unit::Ea,
+                        unit_price: Decimal::from(25),
+                        requested_date: Some(so_req),
+                        wbs_id: None,
+                        configuration_json: None,
+                        configured_sku: None,
+                        configured_file_id: None,
+                        is_configured_mto: false,
+                        configured_bom_json: None,
+                        configured_routing_json: None,
+                    }],
+                    delivery_block: None,
+                    billing_block: None,
+                    credit_status: None,
+                    partners: None,
+                    notes: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed plants and SO");
+
+        let (st_it, r_it) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mp-stock-co/master/items",
+            &owner_tok,
+            Some(&json!({
+                "id": "BEARING-6205",
+                "company": "MP01",
+                "sku": "BEARING-6205",
+                "name": "6205 Sealed Ball Bearing",
+                "kind": "purchased",
+                "base_unit": "ea",
+                "standard_unit_cost_6dp": "12.500000",
+                "default_sell_price": "25.00"
+            })),
+        )
+        .await;
+        assert_eq!(st_it, StatusCode::CREATED, "{r_it}");
+
+        // Receive 50 unrestricted units at P200.
+        let (st_mv, r_mv) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mp-stock-co/ledger/movements",
+            &owner_tok,
+            Some(&json!({
+                "movement_type": "101",
+                "company": "MP01",
+                "plant": "P200",
+                "storage_location": "RAW",
+                "part_id": "BEARING-6205",
+                "qty": "50",
+                "unit": "ea",
+                "unit_cost": "12.50",
+                "posting_date": "2026-06-01",
+                "reference": "INIT-P200"
+            })),
+        )
+        .await;
+        assert_eq!(st_mv, StatusCode::CREATED, "{r_mv}");
+
+        // 1. Multi-plant stock matrix shows shortage at P100, surplus at P200, and transfer recommendation.
+        let (st_mp, r_mp) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mp-stock-co/ops/multi-plant-stock?company=MP01&part_id=BEARING-6205&shortages_only=true",
+            &planner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_mp, StatusCode::OK, "{r_mp}");
+        let parts = r_mp["data"]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["total_unrestricted"], "50");
+        let recs = parts[0]["transfer_recommendations"].as_array().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["from_plant_id"], "P200");
+        assert_eq!(recs[0]["to_plant_id"], "P100");
+        assert_eq!(recs[0]["transferable_qty"], "50");
+        assert_eq!(recs[0]["shortage_qty"], "20");
+        assert_eq!(recs[0]["suggested_transfer_qty"], "20");
+
+        // 2. RBAC BEFORE body parse: SalesRep and Agent get 403 FORBIDDEN on invalid body {}.
+        for bad_tok in [&sales_tok, &agent_tok] {
+            let (st_f, r_f) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/mp-stock-co/ops/transfers/expedite",
+                bad_tok,
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(st_f, StatusCode::FORBIDDEN, "{r_f}");
+        }
+
+        // 3. Over-dispatch with dispatch_now: true -> 422 reporting exact available qty.
+        let (st_insuff, r_insuff) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mp-stock-co/ops/transfers/expedite",
+            &planner_tok,
+            Some(&json!({
+                "company": "MP01",
+                "from_plant_id": "P200",
+                "to_plant_id": "P100",
+                "part_id": "BEARING-6205",
+                "qty": "999",
+                "dispatch_now": true
+            })),
+        )
+        .await;
+        assert_eq!(st_insuff, StatusCode::UNPROCESSABLE_ENTITY, "{r_insuff}");
+
+        // 4. Planner dispatches 20 units from P200 -> P100 (dispatch_now: true -> SAP 641 StoShip).
+        let (st_exp, r_exp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/mp-stock-co/ops/transfers/expedite",
+            &planner_tok,
+            Some(&json!({
+                "company": "MP01",
+                "from_plant_id": "P200",
+                "to_plant_id": "P100",
+                "part_id": "BEARING-6205",
+                "qty": "20",
+                "required_date": "2026-06-05",
+                "posting_date": "2026-06-02",
+                "priority": "critical",
+                "linked_sales_order_id": "SO-MP-100",
+                "notes": "Hot-shot van from Dallas to Austin",
+                "dispatch_now": true
+            })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::CREATED, "{r_exp}");
+        assert_eq!(r_exp["data"]["dispatched"], true);
+        assert_eq!(r_exp["data"]["from_plant_remaining_stock"], "30");
+        assert!(r_exp["data"]["movement_id"].as_str().is_some());
+        assert_eq!(r_exp["data"]["sto"]["status"], "in_transit");
+
+        // 5. Re-query multi-plant stock: P200 drops to 30 unrestricted (+20 in_transit_out),
+        //    P100 rises to 20 in_transit_in (net_atp == 0), active_transfers == 1!
+        let (st_mp2, r_mp2) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mp-stock-co/ops/multi-plant-stock?company=MP01&part_id=BEARING-6205",
+            &planner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_mp2, StatusCode::OK, "{r_mp2}");
+        let part_row = &r_mp2["data"]["parts"][0];
+        assert_eq!(part_row["total_unrestricted"], "30");
+        assert_eq!(part_row["total_in_transit"], "20");
+        assert_eq!(
+            part_row["transfer_recommendations"].as_array().unwrap().len(),
+            0
+        );
+        let by_plant = part_row["by_plant"].as_array().unwrap();
+        let p100 = by_plant.iter().find(|p| p["plant_id"] == "P100").unwrap();
+        let p200 = by_plant.iter().find(|p| p["plant_id"] == "P200").unwrap();
+        assert_eq!(p100["in_transit_in"], "20");
+        assert_eq!(p100["net_atp"], "0");
+        assert_eq!(p200["unrestricted"], "30");
+        assert_eq!(p200["in_transit_out"], "20");
+        assert_eq!(r_mp2["data"]["active_transfers"].as_array().unwrap().len(), 1);
     }
 }

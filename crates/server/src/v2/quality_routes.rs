@@ -3210,6 +3210,36 @@ async fn patch_quality_capa_8d(
         .map_err(map_quality_err)?
         .clone();
 
+    if let Some(eco_id) = req
+        .linked_eco_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing_meta = load_capa_meta(&db, &company)?;
+        let action_types = existing_meta
+            .get(capa_id.as_str())
+            .map(|m| m.action_types.clone())
+            .unwrap_or_default();
+        let meta = CapaMetaRecord {
+            capa_id: capa_id.as_str().to_string(),
+            linked_eco_id: Some(eco_id.to_string()),
+            action_types,
+        };
+        let meta_env = EventEnvelope::new(
+            company.clone(),
+            Some(existing.plant.clone()),
+            &principal.actor.id,
+            QUALITY_WRITER_ID,
+            "capa",
+            capa_id.as_str(),
+            EVENT_CAPA_META,
+            serde_json::to_value(&meta)
+                .map_err(|e| ApiV2Err::internal(format!("serializing CAPA meta: {e}")))?,
+        );
+        db.append(&[meta_env]).map_err(map_erp_err_v2)?;
+    }
+
     let capa_meta = load_capa_meta(&db, &company)?;
     state.publish_tenant_event(
         &tenant,
