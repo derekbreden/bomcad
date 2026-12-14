@@ -118,24 +118,43 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 }
             }
 
-            if let Some(req_schema) = &entry.contract.request_body {
+            if let Some(req_body) = &entry.contract.request_body {
                 op.insert(
                     "requestBody".into(),
                     json!({
-                        "required": true,
+                        "required": req_body.required,
                         "content": {
-                            "application/json": {
-                                "schema": req_schema
+                            req_body.media_type: {
+                                "schema": req_body.schema
                             }
                         }
                     }),
                 );
             }
 
+            let envelope_schema = |data_schema: &JsonValue| {
+                json!({
+                    "allOf": [
+                        { "$ref": "#/components/schemas/ApiSuccessEnvelope" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "data": data_schema
+                            }
+                        }
+                    ]
+                })
+            };
+
             let ok_content = match &entry.contract.response {
                 ResponseContract::Binary => json!({
                     "*/*": {
                         "schema": { "type": "string", "format": "binary" }
+                    }
+                }),
+                ResponseContract::EventStream => json!({
+                    "text/event-stream": {
+                        "schema": { "type": "string" }
                     }
                 }),
                 ResponseContract::RawJson { schema, .. } => json!({
@@ -146,24 +165,26 @@ pub fn openapi_json(table: &RouteTable) -> JsonValue {
                 ResponseContract::Envelope { data_schema, .. }
                 | ResponseContract::EnvelopeStatuses { data_schema, .. } => json!({
                     "application/json": {
-                        "schema": {
-                            "allOf": [
-                                { "$ref": "#/components/schemas/ApiSuccessEnvelope" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "data": data_schema
-                                    }
-                                }
-                            ]
-                        }
+                        "schema": envelope_schema(data_schema)
+                    }
+                }),
+                ResponseContract::EnvelopeOrBinary { data_schema } => json!({
+                    "application/json": {
+                        "schema": envelope_schema(data_schema)
+                    },
+                    "*/*": {
+                        "schema": { "type": "string", "format": "binary" }
                     }
                 }),
             };
 
             let mut responses = Map::new();
             for &status in entry.contract.response.statuses() {
-                let desc = if status == 202 { "Accepted" } else { "Success" };
+                let desc = match status {
+                    201 => "Created",
+                    202 => "Accepted",
+                    _ => "Success",
+                };
                 responses.insert(
                     status.to_string(),
                     json!({

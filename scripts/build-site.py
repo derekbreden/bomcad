@@ -47,7 +47,7 @@ ERP_PAGES = [
     ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "ERP Architecture", "Progressive formality (Tier 0–4), database-per-tenant SQLite WAL architecture, dual-SAP federation, 7-country compliance, and verified benchmarks."),
     ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP T-Code Crosswalk", "114 crosswalk entries mapping 150+ SAP S/4HANA T-codes & tables and SAP Business One tables 1:1 to BOMCAD."),
     ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "ERP Data & GL Contracts", "Database-per-tenant SQLite WAL persistence, append-only EventStore, canonical GL accounts (1100–6110), ProposalBus approvals, and compliance boundaries."),
-    ("server-api", "docs/architecture/SERVER-API-CONTRACT.md", "ERP Server & OData API", "Database-per-tenant open-file layout, v2 REST/SSE/OData v4 endpoints, session & draft-only agent token auth, ProposalBus approvals, and unified Studio contract."),
+    ("server-api", "contracts/README.md", "ERP Server & OData API", "Database-per-tenant open-file layout, /api/* REST/SSE/OData v4 endpoints, session & draft-only agent token auth, ProposalBus approvals, and OpenAPI contract."),
 ]
 
 PAGES = CAD_PAGES + ERP_PAGES

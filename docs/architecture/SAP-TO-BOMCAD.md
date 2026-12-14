@@ -4,7 +4,7 @@ BOMCAD couples 3D CAD geometry (`bomcad-scene`, `bomcad-fit`, `bomcad-compare`, 
 
 See also:
 - [Shared ERP Crate Contracts](ERP-CONTRACTS.md) — persistence model, canonical GL accounts (`1100`–`6110`), event naming, and compliance boundaries.
-- [Workspace Layout & `bomcad serve` API Contract](SERVER-API-CONTRACT.md) — database-per-tenant open-file storage (`auth.sqlite` + `v2/tenants/<slug>/workspace.sqlite`), v2 HTTP/SSE/OData v4 endpoints, session/Bearer/agent-token auth, `ProposalBus` approvals, and unified Studio (`web/app/`) contract.
+- [Platform & API Contracts](../../contracts/README.md) — database-per-tenant open-file storage (`auth.sqlite` + `.bomcad/tenants/<slug>/workspace.sqlite`), `/api/*` HTTP/SSE/OData v4 endpoints, session/Bearer/agent-token auth, and `ProposalBus` approvals.
 
 ---
 
@@ -73,7 +73,7 @@ BOMCAD ships zero in-app AI chat drawers and zero in-app LLM API key fields. Ins
 - **Mandatory Human Sign-Off**: Only authenticated human users with the required workspace role may call `/approve`, `/reject`, `/execute`, or `/batch-approve`. Draft-only `bca_...` agent tokens are rejected immediately with `HTTP 403 FORBIDDEN`. Execution is idempotent (`HTTP 409 CONFLICT` on repeat) and commits real domain events into `workspace.sqlite`.
 - **Automatic Cross-Process Sync**: When an external MCP process commits a `proposal.created` event directly into `workspace.sqlite`, `bomcad serve` detects the change via SQLite `PRAGMA data_version` and broadcasts an update over `/api/v2/tenants/{tenant}/stream` so every connected Studio updates immediately.
 
-See [Workspace Layout & `bomcad serve` API Contract](SERVER-API-CONTRACT.md) for full route, authentication, and `ProposalBus` specifications.
+See [Platform & API Contracts](../../contracts/README.md) and [`contracts/openapi.yaml`](../../contracts/openapi.yaml) for full route, authentication, and `ProposalBus` specifications.
 
 ---
 

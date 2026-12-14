@@ -10,7 +10,7 @@ use bomcad_sales::orders_service::quotes::{
     AwardSalesQuoteRequest, CreateSalesQuoteRequest, ListSalesQuotesQuery, QuotePdfQuery,
     award_quote, create_quote, evaluate_quote_matrix, list_quotes, render_quote_pdf_bytes,
 };
-use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError, SalesOrdersOutcome};
+use bomcad_sales::orders_service::{SalesOrdersCaller, SalesOrdersError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -20,7 +20,7 @@ use crate::envelope::{
     OptionalJsonBody, PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -60,21 +60,6 @@ fn map_sales_err(err: SalesOrdersError) -> ApiError {
         } => ApiError::custom(StatusCode::UNPROCESSABLE_ENTITY, code, message, Some(details)),
         SalesOrdersError::Internal(msg) => ApiError::internal(msg),
         SalesOrdersError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: SalesOrdersOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
     }
 }
 
@@ -189,7 +174,7 @@ pub async fn post_ship_sales_order(
     JsonBody(body): JsonBody<ShipSalesOrderRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = ship_order(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -200,7 +185,7 @@ pub async fn post_reschedule_sales_order(
 ) -> ApiResult<JsonValue> {
     let outcome =
         reschedule_order(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -211,7 +196,7 @@ pub async fn post_cancel_sales_order(
 ) -> ApiResult<JsonValue> {
     let outcome =
         cancel_order(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -237,7 +222,7 @@ pub async fn post_sales_quote(
     JsonBody(body): JsonBody<CreateSalesQuoteRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = create_quote(&ctx.db, sales_caller(&ctx), body).map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -248,7 +233,7 @@ pub async fn post_award_sales_quote(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         award_quote(&ctx.db, sales_caller(&ctx), &path.id, body).map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -269,6 +254,6 @@ pub async fn post_convert_estimate_to_sales_order(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = convert_estimate_to_sales_order(&ctx.db, sales_caller(&ctx), &path.estimate_id, body)
         .map_err(map_sales_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

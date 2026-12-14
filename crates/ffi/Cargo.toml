@@ -33,7 +33,6 @@ bomcad-tools.workspace = true
 bomcad-print.workspace = true
 bomcad-remote.workspace = true
 bomcad-erp-core.workspace = true
-bomcad-books.workspace = true
 bomcad-ledger.workspace = true
 bomcad-finance.workspace = true
 bomcad-procure.workspace = true

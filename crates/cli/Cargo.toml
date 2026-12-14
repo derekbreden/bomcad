@@ -31,7 +31,6 @@ bomcad-server.workspace = true
 bomcad-erp-core.workspace = true
 bomcad-platform-db.workspace = true
 bomcad-master.workspace = true
-bomcad-books.workspace = true
 bomcad-integrations.workspace = true
 bomcad-sap-bridge = { workspace = true, features = ["postgres"] }
 bomcad-procure.workspace = true

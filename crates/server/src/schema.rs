@@ -1,17 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_auth::{ApiTokenRecord, AuthMethod, TenantMembership};
+use bomcad_auth::{
+    ApiTokenRecord, AuthMethod, GrantMemberInput, GrantMemberOutcome, TenantMemberView,
+    UpdateMemberInput,
+};
 use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
-use bomcad_platform_db::TenantDescriptor;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value as JsonValue, json};
 
 use crate::caller::SessionCookie;
 use crate::envelope::{
-    ApiAcceptedResult, ApiCreatedResult, ApiError, ApiOkOrAcceptedResult, ApiResult, BinaryReply,
-    JsonBody, OptionalJsonBody, PathParams, QueryParams, RawBody, RawJson, RawQuery, RawReply,
-    SseReply, VersionSpec,
+    ApiAcceptedResult, ApiCreatedResult, ApiError, ApiOkOrAcceptedResult, ApiOkOrBinaryResult,
+    ApiOkOrCreatedResult, ApiResult, BinaryReply, JsonBody, OptionalJsonBody, PathParams,
+    QueryParams, RawBody, RawJson, RawQuery, RawReply, SseReply, VersionSpec,
 };
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
@@ -20,8 +22,7 @@ use crate::handlers::auth::{
 };
 use crate::handlers::system::{HealthStatus, OpenApiDocument};
 use crate::handlers::tenants::{
-    CreateTenantRequest, GrantMemberRequest, MemberCreatedReply, MemberUpdatedReply,
-    MembersListReply, TenantMemberEntry, TenantSummaryView, TenantsListReply,
+    CreateTenantRequest, MemberUpdatedReply, MembersListReply, TenantSummaryView, TenantsListReply,
 };
 
 /// Registry of named OpenAPI 3.1 component schemas populated directly from Rust handler types.
@@ -63,6 +64,14 @@ pub struct QueryParamSpec {
     pub schema: JsonValue,
 }
 
+/// Request body media type, required flag, and JSON Schema extracted from a handler argument.
+#[derive(Debug, Clone)]
+pub struct RequestBodyContract {
+    pub media_type: &'static str,
+    pub required: bool,
+    pub schema: JsonValue,
+}
+
 /// Wire response format derived directly from a handler's Rust return type.
 #[derive(Debug, Clone)]
 pub enum ResponseContract {
@@ -74,11 +83,15 @@ pub enum ResponseContract {
         statuses: &'static [u16],
         data_schema: JsonValue,
     },
+    EnvelopeOrBinary {
+        data_schema: JsonValue,
+    },
     RawJson {
         status: u16,
         schema: JsonValue,
     },
     Binary,
+    EventStream,
 }
 
 impl ResponseContract {
@@ -88,7 +101,7 @@ impl ResponseContract {
                 std::slice::from_ref(status)
             }
             Self::EnvelopeStatuses { statuses, .. } => statuses,
-            Self::Binary => &[200],
+            Self::EnvelopeOrBinary { .. } | Self::Binary | Self::EventStream => &[200],
         }
     }
 }
@@ -96,7 +109,7 @@ impl ResponseContract {
 /// Complete request/query/response contract extracted at compile time from one handler signature.
 #[derive(Debug, Clone)]
 pub struct HandlerContract {
-    pub request_body: Option<JsonValue>,
+    pub request_body: Option<RequestBodyContract>,
     pub query_params: Vec<QueryParamSpec>,
     pub response: ResponseContract,
 }
@@ -114,7 +127,7 @@ pub trait QuerySchema {
 /// Typed request-body or query-parameter schema contributed by one handler extractor.
 #[derive(Debug, Clone)]
 pub enum InputContract {
-    Body(JsonValue),
+    Body(RequestBodyContract),
     Query(Vec<QueryParamSpec>),
 }
 
@@ -127,13 +140,21 @@ pub trait ContractInput {
 
 impl<T: ApiSchema> ContractInput for JsonBody<T> {
     fn describe_input(reg: &mut SchemaRegistry) -> Option<InputContract> {
-        Some(InputContract::Body(T::schema(reg)))
+        Some(InputContract::Body(RequestBodyContract {
+            media_type: "application/json",
+            required: true,
+            schema: T::schema(reg),
+        }))
     }
 }
 
 impl<T: ApiSchema> ContractInput for OptionalJsonBody<T> {
     fn describe_input(reg: &mut SchemaRegistry) -> Option<InputContract> {
-        Some(InputContract::Body(T::schema(reg)))
+        Some(InputContract::Body(RequestBodyContract {
+            media_type: "application/json",
+            required: false,
+            schema: T::schema(reg),
+        }))
     }
 }
 
@@ -158,7 +179,11 @@ impl ContractInput for VersionSpec {
 
 impl ContractInput for RawBody {
     fn describe_input(_reg: &mut SchemaRegistry) -> Option<InputContract> {
-        Some(InputContract::Body(json!({})))
+        Some(InputContract::Body(RequestBodyContract {
+            media_type: "application/octet-stream",
+            required: true,
+            schema: json!({ "type": "string", "format": "binary" }),
+        }))
     }
 }
 
@@ -205,6 +230,23 @@ impl<T: ApiSchema> ContractReply for ApiOkOrAcceptedResult<T> {
     }
 }
 
+impl<T: ApiSchema> ContractReply for ApiOkOrCreatedResult<T> {
+    fn describe_reply(reg: &mut SchemaRegistry) -> ResponseContract {
+        ResponseContract::EnvelopeStatuses {
+            statuses: &[200, 201],
+            data_schema: T::schema(reg),
+        }
+    }
+}
+
+impl<T: ApiSchema> ContractReply for ApiOkOrBinaryResult<T> {
+    fn describe_reply(reg: &mut SchemaRegistry) -> ResponseContract {
+        ResponseContract::EnvelopeOrBinary {
+            data_schema: T::schema(reg),
+        }
+    }
+}
+
 impl ContractReply for Result<BinaryReply, ApiError> {
     fn describe_reply(_reg: &mut SchemaRegistry) -> ResponseContract {
         ResponseContract::Binary
@@ -219,7 +261,7 @@ impl ContractReply for Result<RawReply, ApiError> {
 
 impl ContractReply for Result<SseReply, ApiError> {
     fn describe_reply(_reg: &mut SchemaRegistry) -> ResponseContract {
-        ResponseContract::Binary
+        ResponseContract::EventStream
     }
 }
 
@@ -262,6 +304,38 @@ pub(crate) fn qparam(name: &'static str, schema: JsonValue) -> QueryParamSpec {
         required: false,
         schema,
     }
+}
+
+pub(crate) fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, String::schema(reg))
+}
+
+pub(crate) fn qp_str_req(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    QueryParamSpec {
+        name,
+        required: true,
+        schema: String::schema(reg),
+    }
+}
+
+pub(crate) fn qp_bool(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, bool::schema(reg))
+}
+
+pub(crate) fn qp_usize(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, usize::schema(reg))
+}
+
+pub(crate) fn qp_i32(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, i32::schema(reg))
+}
+
+pub(crate) fn qp_u32(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, u32::schema(reg))
+}
+
+pub(crate) fn qp_f64(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
+    qparam(name, f64::schema(reg))
 }
 
 macro_rules! impl_enum_schema {
@@ -444,21 +518,6 @@ impl ApiSchema for CapabilityMap {
     }
 }
 
-impl_object_schema!(TenantDescriptor, "TenantDescriptor", {
-    "slug": String,
-    "db_path": String,
-    "cached": bool,
-    "size_bytes": u64,
-});
-
-impl_object_schema!(TenantMembership, "TenantMembership", {
-    "user_id": String,
-    "tenant_slug": String,
-    "roles": Vec<Role>,
-    "allowed_companies": Vec<CompanyCode>,
-    "allowed_plants": Vec<PlantId>,
-});
-
 impl_object_schema!(ApiTokenRecord, "ApiTokenRecord", {
     "token_id": String,
     "user_id": String,
@@ -490,6 +549,11 @@ impl ApiSchema for OpenApiDocument {
                 ("info", json!({ "type": "object" }), true),
                 ("components", json!({ "type": "object" }), true),
                 ("paths", json!({ "type": "object" }), true),
+                (
+                    "x-wildcard-mounts",
+                    json!({ "type": "array", "items": { "type": "object" } }),
+                    false,
+                ),
             ])
         })
     }
@@ -613,7 +677,7 @@ impl_object_schema!(TenantsListReply, "TenantsListReply", {
     "tenants": Vec<TenantSummaryView>,
 });
 
-impl_object_schema!(GrantMemberRequest, "GrantMemberRequest", {
+impl_object_schema!(GrantMemberInput, "GrantMemberRequest", {
     "user_id": Option<String> => opt,
     "email": Option<String> => opt,
     "display_name": Option<String> => opt,
@@ -624,7 +688,15 @@ impl_object_schema!(GrantMemberRequest, "GrantMemberRequest", {
     "allowed_plants": Vec<PlantId> => opt,
 });
 
-impl_object_schema!(TenantMemberEntry, "TenantMemberEntry", {
+impl_object_schema!(UpdateMemberInput, "UpdateMemberRequest", {
+    "role": Option<String> => opt,
+    "roles": Vec<String> => opt,
+    "allowed_companies": Option<Vec<CompanyCode>> => opt,
+    "allowed_plants": Option<Vec<PlantId>> => opt,
+    "is_active": Option<bool> => opt,
+});
+
+impl_object_schema!(TenantMemberView, "TenantMemberEntry", {
     "user_id": String,
     "email": String,
     "display_name": String,
@@ -640,17 +712,17 @@ impl_object_schema!(TenantMemberEntry, "TenantMemberEntry", {
 
 impl_object_schema!(MembersListReply, "MembersListReply", {
     "tenant": String,
-    "members": Vec<TenantMemberEntry>,
+    "members": Vec<TenantMemberView>,
     "can_manage": bool,
     "available_roles": Vec<String>,
 });
 
-impl_object_schema!(MemberCreatedReply, "MemberCreatedReply", {
-    "member": TenantMemberEntry,
+impl_object_schema!(GrantMemberOutcome, "MemberCreatedReply", {
+    "member": TenantMemberView,
     "created_user": bool,
     "temporary_password_generated": bool,
 });
 
 impl_object_schema!(MemberUpdatedReply, "MemberUpdatedReply", {
-    "member": TenantMemberEntry,
+    "member": TenantMemberView,
 });

@@ -156,7 +156,7 @@ impl DocumentMeta {
             title: title.into(),
             subject: "Business Document".into(),
             author: String::new(),
-            creator: "bomcad-docs-pdf 0.1.0".into(),
+            creator: concat!("bomcad-docs-pdf ", env!("CARGO_PKG_VERSION")).into(),
             footer_left: footer_left.into(),
             created_at: Utc::now(),
             header_eyebrow: None,

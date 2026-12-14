@@ -1104,3 +1104,138 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_matches_openapi(&spec, "/api/auth/me", Method::GET, st, &unauth);
 }
+
+#[tokio::test]
+async fn member_deactivation_via_http_persists_and_blocks_login_and_api_access() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let booted = boot_local_workspace(&ServerConfig::local(tmp.path(), 3476)).expect("boot");
+    let owner_auth = format!("Bearer {}", booted.loopback_token);
+    let router = build_router(booted.app);
+
+    let (st, _, _) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "slug": "team-co", "business_profile": "smb_general" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, invited) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/team-co/members",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "email": "dana@team-co.test",
+                "display_name": "Dana Buyer",
+                "password": "DanaPassword123!",
+                "role": "buyer"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{invited}");
+    let dana_id = invited["data"]["member"]["user_id"]
+        .as_str()
+        .expect("dana user_id")
+        .to_string();
+
+    let (st, hdrs, _) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            None,
+            Some(json!({ "email": "dana@team-co.test", "password": "DanaPassword123!" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dana_cookie = hdrs
+        .get(SET_COOKIE)
+        .expect("Set-Cookie")
+        .to_str()
+        .expect("utf8")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string();
+
+    let (st, _, ok_before) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/team-co",
+            None,
+            Some(&dana_cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_before}");
+
+    // Deactivate Dana via PUT /members/{user_id}.
+    let (st, _, patched) = send_json(
+        &router,
+        json_req(
+            Method::PUT,
+            &format!("/api/tenants/team-co/members/{dana_id}"),
+            Some(&owner_auth),
+            None,
+            Some(json!({ "is_active": false })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["data"]["member"]["is_active"], false);
+
+    // Reloading member shows persisted is_active == false.
+    let (st, _, reloaded) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            &format!("/api/tenants/team-co/members/{dana_id}"),
+            Some(&owner_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reloaded}");
+    assert_eq!(reloaded["data"]["is_active"], false);
+
+    // Existing session cookie and fresh password login both fail closed with 401.
+    let (st, _, denied_api) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/team-co",
+            None,
+            Some(&dana_cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{denied_api}");
+
+    let (st, _, denied_login) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            None,
+            Some(json!({ "email": "dana@team-co.test", "password": "DanaPassword123!" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{denied_login}");
+}

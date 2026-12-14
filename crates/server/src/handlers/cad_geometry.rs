@@ -16,20 +16,12 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody, PathParams,
     QueryParams,
 };
-use crate::handlers::cad_pdm::{FileIdPath, emit_cad_outcome, into_binary_reply, with_cad_caller};
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::handlers::cad_pdm::{FileIdPath, into_binary_reply, with_cad_caller};
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str};
 
 #[derive(Debug, Deserialize)]
 pub struct FitRuleIdPath {
     pub rule_id: String,
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
 }
 
 impl QuerySchema for ListFitRulesQuery {
@@ -190,7 +182,7 @@ pub async fn post_cad_sync(
     JsonBody(body): JsonBody<CadSyncRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| sync_project(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_cnc_analyze(
@@ -198,7 +190,7 @@ pub async fn post_cnc_analyze(
     JsonBody(body): JsonBody<CncAnalyzeRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| cnc_analyze(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_nc_analyze(
@@ -206,7 +198,7 @@ pub async fn post_nc_analyze(
     JsonBody(body): JsonBody<NcAnalyzeRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| nc_analyze(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_cad_model_mesh(
@@ -225,7 +217,7 @@ pub async fn post_cad_fit(
     JsonBody(body): JsonBody<CadFitRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| check_fit(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_cad_clash_scan(
@@ -233,7 +225,7 @@ pub async fn post_cad_clash_scan(
     JsonBody(body): JsonBody<CadClashScanRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| clash_scan(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_cad_fit_rules(
@@ -241,7 +233,7 @@ pub async fn get_cad_fit_rules(
     QueryParams(query): QueryParams<ListFitRulesQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| list_fit_rules(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_cad_fit_rule(
@@ -249,7 +241,7 @@ pub async fn post_cad_fit_rule(
     JsonBody(body): JsonBody<UpsertFitRuleRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| upsert_fit_rule(&ctx.db, caller, body))?;
-    Ok(ApiCreated::new(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn delete_cad_fit_rule(
@@ -260,7 +252,7 @@ pub async fn delete_cad_fit_rule(
     let outcome = with_cad_caller(&ctx, |caller| {
         delete_fit_rule(&ctx.db, caller, &path.rule_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_cad_fit_rules_run(
@@ -268,7 +260,7 @@ pub async fn post_cad_fit_rules_run(
     JsonBody(body): JsonBody<RunFitRulesRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| run_fit_rules(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_cad_fit_runs(
@@ -276,7 +268,7 @@ pub async fn get_cad_fit_runs(
     QueryParams(query): QueryParams<ListFitRunsQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| list_fit_runs(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_cad_print(
@@ -284,7 +276,7 @@ pub async fn post_cad_print(
     JsonBody(body): JsonBody<CadPrintRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| estimate_print(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_cad_materials_stock_overlay(
@@ -293,5 +285,5 @@ pub async fn get_cad_materials_stock_overlay(
 ) -> ApiResult<JsonValue> {
     let outcome =
         with_cad_caller(&ctx, |caller| get_materials_stock_overlay(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }

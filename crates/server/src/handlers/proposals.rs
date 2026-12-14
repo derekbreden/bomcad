@@ -173,6 +173,35 @@ pub async fn batch_approve(
     Ok(ApiOk::ok(body).with_tenant(ctx.tenant()))
 }
 
+fn publish_batch_execution_events(
+    ctx: &TenantContext,
+    out: &bomcad_copilots::BatchApproveExecuteOutput,
+) {
+    for prop in out
+        .proposals
+        .iter()
+        .filter(|p| out.executed_ids.iter().any(|id| id == &p.id))
+    {
+        ctx.publish_event(json!({
+            "kind": "proposal.executed",
+            "proposal_id": prop.id,
+            "company": prop.company.as_str(),
+            "status": prop.status.as_str(),
+            "execution_result": prop.execution_result,
+            "actor": ctx.actor().id,
+        }));
+    }
+    ctx.publish_event(json!({
+        "kind": "proposal.batch_approved_and_executed",
+        "approved_count": out.approved_count,
+        "executed_count": out.executed_count,
+        "failed_count": out.failed_count,
+        "approved_ids": out.approved_ids,
+        "executed_ids": out.executed_ids,
+        "actor": ctx.actor().id,
+    }));
+}
+
 pub async fn batch_approve_and_execute(
     ctx: TenantContext,
     JsonBody(req): JsonBody<BatchDecisionInput>,
@@ -186,29 +215,7 @@ pub async fn batch_approve_and_execute(
         &tenant_dir,
         req,
     )?;
-
-    for prop in &out.proposals {
-        if out.executed_ids.iter().any(|id| id == &prop.id) {
-            ctx.publish_event(json!({
-                "kind": "proposal.executed",
-                "proposal_id": prop.id,
-                "company": prop.company.as_str(),
-                "status": prop.status.as_str(),
-                "execution_result": prop.execution_result,
-                "actor": ctx.actor().id,
-            }));
-        }
-    }
-    ctx.publish_event(json!({
-        "kind": "proposal.batch_approved_and_executed",
-        "approved_count": out.approved_count,
-        "executed_count": out.executed_count,
-        "failed_count": out.failed_count,
-        "approved_ids": out.approved_ids,
-        "executed_ids": out.executed_ids,
-        "actor": ctx.actor().id,
-    }));
-
+    publish_batch_execution_events(&ctx, &out);
     let body = serde_json::to_value(out).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(ApiOk::ok(body).with_tenant(ctx.tenant()))
 }

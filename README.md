@@ -26,7 +26,7 @@ bomcad serve --workspace ./my-workspace
 - Load any of 5 live **sample companies** in one click: **Hardware D2C**, **Orchard/Farm**, **CNC Job Shop**, **Field Service**, or **Multi-Plant Mfg**.
 - Or create your own company vault immediately and import **QuickBooks** (`.IIF` / CSV / QBO JSON), a local **CAD project folder**, or a read-only **SAP HANA** sandbox snapshot.
 
-Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/v2/tenants/<slug>/workspace.sqlite`, with optional Postgres scale-out). Zero financial or PII data is ever written into tracked CAD Git repositories.
+Every company tenant lives in its own isolated open-file SQLite WAL database (`<workspace>/.bomcad/tenants/<slug>/workspace.sqlite`). Zero financial or PII data is ever written into tracked CAD Git repositories.
 
 ### Try the 3D CAD sample
 
@@ -165,7 +165,7 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 | `crates/ecm` `configurator` `eto` `sales` `field` `sap-bridge` | 3D ECO blast radius, `bomcad-fit` 3D Variant CPQ & qty-break matrices, ETO WBS/Q-stock/EVM, multi-plant ATP/CTP, serialized field twins, and read-only SAP HANA SQL sandbox + S/4HANA & B1 shadow audits. |
 | `crates/wms` `mes` `maintenance` `wire` `copilots` | Warehouse Management, 3D Shop-Floor MES, Plant Maintenance bridged to APS, EDI X12 / SAP IDoc / S/4 OData v4 wire adapters, deterministic `ProposalBus` approval inbox, and isolated read-only analyzers. |
 | `crates/volttrack-sim` `crates/server` | 3-plant US/DE/MX FY2026 digital twin generator and `bomcad serve` Axum `/api/*` HTTP + SSE + OData v4 server. |
-| `contracts/` | OpenAPI 3.1.0 (`openapi.yaml`), canonical event catalog (`events_v2.json`), and error envelope (`error_envelope.json`). |
+| `contracts/` | Generated OpenAPI 3.1.0 specification (`openapi.yaml`) and canonical event catalog (`events_v2.json`). |
 | `web/app` `web/viewer` `web/remote` `web/mcp-app` | Unified offline-first web workbench (`web/app/`), embeddable `<bomcad-viewer>`, E2EE paired remote PWA, and embedded MCP App 3D viewer. |
 | `app/` | Native macOS app (`Bomcad.app`) uniting Engineering (Metal 3D), Operations, and Books. |
 | `desktop/tauri/` | Cross-platform Tauri v2 desktop app for Windows, Linux, and macOS. |
@@ -184,10 +184,10 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 [Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md) · [Agent plugin](plugin/README.md)
 
 Platform & Architecture Contracts:
-[v2 Platform Contracts](contracts/README.md) ·
+[Platform Contracts](contracts/README.md) ·
+[OpenAPI 3.1.0 Spec](contracts/openapi.yaml) ·
 [SAP to BOMCAD](docs/architecture/SAP-TO-BOMCAD.md) ·
-[ERP Crate Contracts](docs/architecture/ERP-CONTRACTS.md) ·
-[Server & Workspace API Contract](docs/architecture/SERVER-API-CONTRACT.md)
+[ERP Crate Contracts](docs/architecture/ERP-CONTRACTS.md)
 
 Rendered reference pages: [bomcad.com/reference](https://bomcad.com/reference/).
 

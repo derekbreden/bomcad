@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use bomcad_eto::service::{
-    CreateEtoProjectRequest, EtoCaller, EtoOutcome, EtoPhaseTransitionRequest, EtoServiceError,
+    CreateEtoProjectRequest, EtoCaller, EtoPhaseTransitionRequest, EtoServiceError,
     ListEtoProjectsQuery, create_project, list_projects, update_project_phase,
 };
 use serde::Deserialize;
@@ -10,7 +10,7 @@ use crate::caller::TenantContext;
 use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, PathParams, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str};
 
 #[derive(Debug, Deserialize)]
 pub struct EtoProjectIdPath {
@@ -37,20 +37,9 @@ fn map_eto_err(err: EtoServiceError) -> ApiError {
     }
 }
 
-fn emit_outcome(ctx: &TenantContext, outcome: EtoOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
 impl QuerySchema for ListEtoProjectsQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![QueryParamSpec {
-            name: "company",
-            required: false,
-            schema: String::schema(reg),
-        }]
+        vec![qp_str(reg, "company")]
     }
 }
 
@@ -100,7 +89,7 @@ pub async fn get_eto_projects(
     QueryParams(query): QueryParams<ListEtoProjectsQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = list_projects(&ctx.db, eto_caller(&ctx), query).map_err(map_eto_err)?;
-    Ok(ApiOk::ok(emit_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_eto_project(
@@ -108,7 +97,7 @@ pub async fn post_eto_project(
     JsonBody(body): JsonBody<CreateEtoProjectRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = create_project(&ctx.db, eto_caller(&ctx), body).map_err(map_eto_err)?;
-    Ok(ApiCreated::new(emit_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_eto_project_phase(
@@ -118,5 +107,5 @@ pub async fn post_eto_project_phase(
 ) -> ApiResult<JsonValue> {
     let outcome =
         update_project_phase(&ctx.db, eto_caller(&ctx), &path.id, body).map_err(map_eto_err)?;
-    Ok(ApiOk::ok(emit_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }

@@ -3,6 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
+use bomcad_erp_core::Role;
 use bomcad_server::build_router;
 use bomcad_server::{ServerConfig, boot_local_workspace, openapi_json, route_table};
 use bomcad_integrations::adapters::commerce_shipping_comms::sign_shopify_webhook;
@@ -17,7 +18,8 @@ async fn end_to_end_proposals_lifecycle_and_analyzers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let booted = boot_local_workspace(&ServerConfig::local(dir.path(), 3480)).expect("boot");
     let owner_auth = format!("Bearer {}", booted.loopback_token);
-    let router = build_router(booted.app);
+    let app = booted.app;
+    let router = build_router(app.clone());
     let spec = openapi_json(&route_table());
 
     // Seed a sample manufacturing tenant with items, BOMs, vendors, POs, and open sales orders.
@@ -368,7 +370,8 @@ async fn end_to_end_integrations_vault_nacha_nexus_1099_and_signed_webhooks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let booted = boot_local_workspace(&ServerConfig::local(dir.path(), 3480)).expect("boot");
     let owner_auth = format!("Bearer {}", booted.loopback_token);
-    let router = build_router(booted.app);
+    let app = booted.app;
+    let router = build_router(app.clone());
     let spec = openapi_json(&route_table());
 
     // Seed a D2C hardware sample tenant for realistic Books + Nexus + 1099 state.
@@ -690,8 +693,9 @@ async fn end_to_end_integrations_vault_nacha_nexus_1099_and_signed_webhooks() {
     .await;
     assert_eq!(st, StatusCode::OK, "{nexus_eval}");
 
-    // 8. 1099 IRIS live Books export (CSV JSON + XML download).
-    let (st, _, iris_csv) = send_json(
+    // 8. 1099 IRIS live Books export via canonical /finance/1099-iris (CSV JSON + XML download)
+    // and RBAC enforcement (read-only user + agent token both receive 403; removed duplicate path returns 404).
+    let (st, _, removed_iris) = send_json(
         &router,
         json_req(
             Method::POST,
@@ -702,6 +706,76 @@ async fn end_to_end_integrations_vault_nacha_nexus_1099_and_signed_webhooks() {
         ),
     )
     .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{removed_iris}");
+
+    let operator = app
+        .auth()
+        .register_user("operator@d2c.test", "Shop Operator", "OpPass123!")
+        .expect("register operator");
+    app.auth()
+        .grant_membership(
+            &operator.user_id,
+            "d2c-shop",
+            vec![Role::ShopFloorOperator],
+            vec![],
+            vec![],
+        )
+        .expect("grant shop floor operator");
+    let op_tok = app
+        .auth()
+        .mint_api_token(
+            &operator.user_id,
+            "d2c-shop",
+            "op-tok",
+            vec![Role::ShopFloorOperator],
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("operator token");
+    let op_auth = format!("Bearer {}", op_tok.raw_token);
+    let (st, _, op_denied) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/d2c-shop/finance/1099-iris?format=csv",
+            Some(&op_auth),
+            None,
+            Some(json!({ "tax_year": 2026, "preview": true })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{op_denied}");
+
+    let agent_tok = app
+        .auth()
+        .mint_agent_token("local-owner", "d2c-shop", "iris-bot", vec![], vec![], None)
+        .expect("agent token");
+    let agent_auth = format!("Bearer {}", agent_tok.raw_token);
+    let (st, _, agent_denied) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/d2c-shop/finance/1099-iris?format=csv",
+            Some(&agent_auth),
+            None,
+            Some(json!({ "tax_year": 2026, "preview": true })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_denied}");
+
+    let (st, _, iris_csv) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/d2c-shop/finance/1099-iris?format=csv",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "tax_year": 2026, "preview": true })),
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{iris_csv}");
     assert_eq!(iris_csv["data"]["format"], "csv");
 
@@ -709,10 +783,10 @@ async fn end_to_end_integrations_vault_nacha_nexus_1099_and_signed_webhooks() {
         &router,
         json_req(
             Method::POST,
-            "/api/tenants/d2c-shop/integrations/1099/iris?format=xml&download=true",
+            "/api/tenants/d2c-shop/finance/1099-iris?format=xml&download=true",
             Some(&owner_auth),
             None,
-            Some(json!({ "tax_year": 2026 })),
+            Some(json!({ "tax_year": 2026, "preview": true })),
         ),
     )
     .await;

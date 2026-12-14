@@ -1538,7 +1538,7 @@ fn load_latest_checkpoint(
 // 3. SqliteWalServerStore (Tier 2–4 ACID Multi-User Server EventStore)
 // ============================================================================
 
-/// Multi-user ACID SQLite WAL store backing `bomcad serve`.
+/// Standalone ACID SQLite WAL [`EventStore`] implementation.
 /// Supports one-way solo -> server graduation via [`SqliteWalServerStore::graduate_from_jsonl`].
 pub struct SqliteWalServerStore {
     conn: Mutex<Connection>,

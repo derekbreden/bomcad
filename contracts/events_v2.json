@@ -1,14 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://bomcad.com/contracts/v2/events_v2.json",
-  "title": "Bomcad EventEnvelope v2 Canonical Catalog",
-  "description": "Frozen Wave 1 -> Wave 2/3 catalog of EventEnvelope v2 structure, every canonical aggregate_type and event_type across Master, Finance/Books, Banking, Ledger (including 541/543 outside processing and bar remnants), MRP, Procure, Ops, MES, Quality, Maintenance, ECM/ETO/Field/CAD, Sales/Quotes, Proposals, and Integrations/Migrations.",
-  "contract_version": "2.0.0",
+  "$id": "https://bomcad.com/contracts/events_v2.json",
+  "title": "Bomcad EventEnvelope Canonical Catalog",
+  "description": "Canonical catalog of EventEnvelope structure, aggregate_type, and event_type across Master, Finance/Books, Banking, Ledger (including 541/543 outside processing and bar remnants), MRP, Procure, Ops, MES, Quality, Maintenance, ECM/ETO/Field/CAD, Sales/Quotes, Proposals, and Integrations/Migrations.",
+  "contract_version": "2.0.1",
   "schema_version": 2,
   "storage_architecture": {
     "primary": "database_per_tenant_sqlite_wal",
-    "tenant_db_path_pattern": "<data_dir>/tenants/<tenant>/workspace.sqlite",
-    "scale_out_optional": "postgres_storage_backend_trait",
+    "tenant_db_path_pattern": "<workspace>/.bomcad/tenants/<tenant>/workspace.sqlite",
     "cqrs_projection_mode": "atomic_in_transaction_materialized_tables",
     "git_financial_isolation": "Zero financial, tax, PII, or event rows are ever written into tracked CAD Git repositories."
   },

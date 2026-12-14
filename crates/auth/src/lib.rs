@@ -5,11 +5,16 @@
 
 pub mod cors;
 pub mod jwt;
+pub mod members;
 pub mod service;
 pub mod store;
 
 pub use cors::CorsPolicy;
 pub use jwt::{JwtAudience, JwtClaims, JwtVerifier, base64url_decode, base64url_encode};
+pub use members::{
+    AVAILABLE_MEMBER_ROLES, GrantMemberInput, GrantMemberOutcome, MemberError, TenantMemberView,
+    UpdateMemberInput, format_friendly_role, parse_member_role, parse_member_roles,
+};
 pub use service::{
     AuthMethod, AuthMode, AuthService, AuthenticatedPrincipal, AuthenticatedSession,
     DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
@@ -727,5 +732,113 @@ mod tests {
         assert!(is_unauthorized(
             &svc.verify_bearer_token(&tok_b.raw_token, "tenant-b")
         ));
+    }
+
+    #[test]
+    fn member_deactivation_persists_and_blocks_login_sessions_and_tokens() {
+        let store = AuthStore::open_in_memory().expect("in-memory auth store");
+        let svc = AuthService::multi_user(store);
+
+        let admin = svc
+            .register_user("admin@acme.test", "Admin User", "AdminPass123!")
+            .expect("register admin");
+        svc.grant_membership(&admin.user_id, "acme", vec![Role::Admin], vec![], vec![])
+            .expect("grant admin");
+
+        let invited = svc
+            .invite_or_grant_member(
+                "acme",
+                GrantMemberInput {
+                    email: Some("alex@acme.test".into()),
+                    display_name: Some("Alex Engineer".into()),
+                    password: Some("AlexPass123!".into()),
+                    role: Some("engineer".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("invite engineer");
+        assert!(invited.created_user);
+        assert!(invited.member.is_active);
+        let alex_id = invited.member.user_id.clone();
+
+        let alex_sess = svc
+            .authenticate_password("alex@acme.test", "AlexPass123!")
+            .expect("alex login before deactivation");
+        let alex_tok = svc
+            .mint_api_token(
+                &alex_id,
+                "acme",
+                "alex-cli",
+                vec![Role::Engineer],
+                vec![],
+                vec![],
+                None,
+            )
+            .expect("alex token");
+
+        // Deactivate Alex -> must persist in AuthStore and immediately reject login, session, and token.
+        let updated = svc
+            .update_tenant_member(
+                "acme",
+                &alex_id,
+                UpdateMemberInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .expect("deactivate alex");
+        assert!(!updated.is_active);
+        assert!(
+            !svc.store()
+                .get_user_by_id(&alex_id)
+                .expect("reload alex")
+                .expect("alex exists")
+                .is_active
+        );
+        assert!(
+            !svc.get_tenant_member_view("acme", &alex_id)
+                .expect("reload member view")
+                .is_active
+        );
+        assert!(is_unauthorized(
+            &svc.authenticate_password("alex@acme.test", "AlexPass123!")
+        ));
+        assert!(is_unauthorized(
+            &svc.verify_session_token(&alex_sess.raw_token, "acme")
+        ));
+        assert!(is_unauthorized(
+            &svc.verify_bearer_token(&alex_tok.raw_token, "acme")
+        ));
+
+        // Cannot deactivate or demote the last active workspace admin.
+        assert!(matches!(
+            svc.update_tenant_member(
+                "acme",
+                &admin.user_id,
+                UpdateMemberInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            ),
+            Err(MemberError::Conflict(_))
+        ));
+
+        // Reactivating Alex restores login and bearer access.
+        let reactivated = svc
+            .update_tenant_member(
+                "acme",
+                &alex_id,
+                UpdateMemberInput {
+                    is_active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("reactivate alex");
+        assert!(reactivated.is_active);
+        assert!(
+            svc.authenticate_password("alex@acme.test", "AlexPass123!")
+                .is_ok()
+        );
+        assert!(svc.verify_bearer_token(&alex_tok.raw_token, "acme").is_ok());
     }
 }

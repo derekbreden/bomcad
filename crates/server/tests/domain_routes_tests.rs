@@ -850,6 +850,26 @@ async fn end_to_end_sample_workspaces_overview_sse_and_odata_bridge() {
     assert_eq!(seeded["data"]["slug"], "sunpulse-test");
     assert_eq!(seeded["data"]["company_code"], "SP01");
 
+    // Reusing an existing sample tenant returns 200 OK instead of 201 Created.
+    let (st, _, reused) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/seed-sample",
+            None,
+            Some(&cookie),
+            Some(json!({
+                "sample": "hardware_d2c",
+                "slug": "sunpulse-test",
+                "reuse_existing": true
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reused}");
+    assert_matches_openapi(&spec, "/api/tenants/seed-sample", Method::POST, st, &reused);
+    assert_eq!(reused["data"]["reused"], true);
+
     // Cross-domain overview reflects live Books balances and pending proposal count.
     let (st, _, overview) = send_json(
         &router,

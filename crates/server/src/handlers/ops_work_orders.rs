@@ -15,7 +15,7 @@ use bomcad_ops::service::work_orders::{
     get_work_order_availability, get_work_order_costing, list_work_orders, release_work_order,
     update_work_order_components,
 };
-use bomcad_ops::service::{OpsCaller, OpsOutcome, OpsServiceError};
+use bomcad_ops::service::{OpsCaller, OpsServiceError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -25,7 +25,7 @@ use crate::envelope::{
     PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -60,21 +60,6 @@ fn map_ops_err(err: OpsServiceError) -> ApiError {
             details,
         } => ApiError::custom(StatusCode::UNPROCESSABLE_ENTITY, code, message, details),
         OpsServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: OpsOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
     }
 }
 
@@ -343,7 +328,7 @@ pub async fn post_create_work_order(
     JsonBody(body): JsonBody<CreateWorkOrderBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = create_work_order(&ctx.db, ops_caller(&ctx), body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -354,7 +339,7 @@ pub async fn put_work_order_components(
 ) -> ApiResult<JsonValue> {
     let outcome = update_work_order_components(&ctx.db, ops_caller(&ctx), &path.id, body)
         .map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -375,7 +360,7 @@ pub async fn post_release_work_order(
 ) -> ApiResult<JsonValue> {
     let outcome =
         release_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -395,7 +380,7 @@ pub async fn post_kit_work_order(
     JsonBody(body): JsonBody<KitWorkOrderBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = kit_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -405,7 +390,7 @@ pub async fn post_remnant_return(
     JsonBody(body): JsonBody<WorkOrderRemnantReturnBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = remnant_return(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -416,7 +401,7 @@ pub async fn post_outside_process_send(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         outside_process_send(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -427,7 +412,7 @@ pub async fn post_outside_process_receive(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         outside_process_receive(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -438,7 +423,7 @@ pub async fn post_confirm_work_order(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         confirm_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -449,7 +434,7 @@ pub async fn post_complete_work_order(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         complete_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -460,7 +445,7 @@ pub async fn post_reschedule_work_order(
 ) -> ApiResult<JsonValue> {
     let outcome =
         reschedule_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -471,7 +456,7 @@ pub async fn post_cancel_work_order(
 ) -> ApiResult<JsonValue> {
     let outcome =
         cancel_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -482,7 +467,7 @@ pub async fn post_split_work_order(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         split_work_order(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -491,7 +476,7 @@ pub async fn post_scrap_remake(
     JsonBody(body): JsonBody<ScrapRemakeBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = scrap_remake(&ctx.db, ops_caller(&ctx), body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -502,6 +487,6 @@ pub async fn post_release_mto_wo(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = release_mto_work_order(&ctx.db, ops_caller(&ctx), &path.id, path.line_no, body)
         .map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

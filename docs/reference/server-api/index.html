@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BOMCAD Workspace Layout &amp; bomcad serve API Contract · bomcad reference</title>
-<meta name="description" content="Database-per-tenant open-file layout, v2 REST/SSE/OData v4 endpoints, session &amp; draft-only agent token auth, ProposalBus approvals, and unified Studio contract.">
+<title>BOMCAD Workspace Layout &amp; bomcad serve API · bomcad reference</title>
+<meta name="description" content="Database-per-tenant open-file layout, /api/* REST/SSE/OData v4 endpoints, session &amp; draft-only agent token auth, ProposalBus approvals, and generated OpenAPI contract.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -19,156 +19,59 @@
 </header>
 <main id="content" class="reference">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#1-database-per-tenant--workspace-directory-layout">1. Database-Per-Tenant &amp; Workspace Directory Layout</a></li><li><a href="#2-unified-studio-hierarchy--client-surfaces">2. Unified Studio Hierarchy &amp; Client Surfaces</a></li><li><a href="#3-authentication-cold-start-local-owner-mode--cors">3. Authentication, Cold-Start Local Owner Mode &amp; CORS</a></li><li><a href="#4-bomcad-serve-v2-http-sse--odata-v4-endpoints">4. <code>bomcad serve</code> v2 HTTP, SSE &amp; OData v4 Endpoints</a></li><li><a href="#5-human-gated-proposals--62-tool-mcp-contract">5. Human-Gated Proposals &amp; 62-Tool MCP Contract</a></li><li><a href="#6-canonical-stateerp_statejson-schema--single-workspace-compatibility-routes">6. Canonical <code>state/erp_state.json</code> Schema &amp; Single-Workspace Compatibility Routes</a></li></ol></nav>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#1-database-per-tenant--workspace-directory-layout">1. Database-Per-Tenant &amp; Workspace Directory Layout</a></li><li><a href="#2-unified-studio-hierarchy--client-surfaces">2. Unified Studio Hierarchy &amp; Client Surfaces</a></li><li><a href="#3-authentication-local-owner-mode--cors">3. Authentication, Local Owner Mode &amp; CORS</a></li><li><a href="#4-bomcad-serve-http-sse--odata-v4-endpoints">4. <code>bomcad serve</code> HTTP, SSE &amp; OData v4 Endpoints</a></li><li><a href="#5-human-gated-proposals--62-tool-mcp-contract">5. Human-Gated Proposals &amp; 62-Tool MCP Contract</a></li></ol></nav>
 <article>
-<h1 id="bomcad-workspace-layout--bomcad-serve-api-contract">BOMCAD Workspace Layout &amp; <code>bomcad serve</code> API Contract</h1>
-<p>This contract binds <code>crates/server</code>, <code>crates/platform-db</code>, <code>crates/auth</code>, <code>crates/master</code>, <code>crates/copilots</code>, <code>crates/remote</code>, <code>crates/ffi</code>, <code>crates/volttrack-sim</code>, <code>web/app/</code>, <code>web/remote/</code>, <code>crates/cli</code>, <code>crates/tools</code>, <code>app/</code>, and <code>mobile/ios/</code> so every client surface renders 100% live reconciled engine state with zero mock data.</p>
+<h1 id="bomcad-workspace-layout--bomcad-serve-api">BOMCAD Workspace Layout &amp; <code>bomcad serve</code> API</h1>
+<p>The authoritative machine-readable HTTP specification is generated directly from <code>crates/server/src/routes.rs</code> into <a href="https://github.com/derekbreden/bomcad/blob/main/contracts/openapi.yaml"><code>contracts/openapi.yaml</code></a> and served live at <code>GET /api/openapi.json</code>.</p>
 <h2 id="1-database-per-tenant--workspace-directory-layout"><a class="anchor" href="#1-database-per-tenant--workspace-directory-layout">1. Database-Per-Tenant &amp; Workspace Directory Layout</a></h2>
-<p>Any workspace served by <code>bomcad serve --workspace &lt;dir&gt; --port 3480</code> (default <code>http://127.0.0.1:3480</code>) stores multi-tenant operational state in portable, open-file SQLite WAL databases alongside optional engineering CAD files and compliance/SAP artifacts:</p>
+<p>Any workspace served by <code>bomcad serve --workspace &lt;dir&gt; --port 3480</code> (default <code>http://127.0.0.1:3480</code>) stores multi-tenant operational state in portable, open-file SQLite WAL databases alongside optional engineering CAD files:</p>
 <pre><code class="language-text">&lt;workspace&gt;/
   bomcad.toml                       # Standard BOMCAD project manifest (optional for pure ERP/Books tenants)
   parts.json                        # Engineering catalog (Git-pinned master)
   cad/
     &lt;scene&gt;.mesh                    # Watertight BOMCAD 3D scenes (assemblies, CNC parts, ECO before/after)
-  .bomcad/                          # Durable v2 data root (or custom $BOMCAD_DATA_DIR; 0o700 dir, fail-closed on symlinks)
+  .bomcad/                          # Durable data root (or custom $BOMCAD_DATA_DIR; 0o700 dir, fail-closed on symlinks)
     auth.sqlite                     # Control-plane SQLite WAL DB (0o600): Argon2id users, sessions, scoped API/agent tokens, tenant roles
-    v2/
-      tenants/
-        &lt;slug&gt;/
-          workspace.sqlite          # Portable open-file SQLite WAL vault per company: append-only events + CQRS proj_* tables
-  server.sqlite                     # Optional legacy single-workspace SqliteWalServerStore (or Tier 1 ledger/events/YYYY-MM/*.jsonl)
-  compliance/
-    mx-cfdi-*.xml                   # Signed + timbrado CFDI 4.0 XML artifacts
-    de-xrechnung-*.xml              # EN 16931 / XRechnung 3.0 UBL 2.1 XML artifacts
-    de-peppol-*.xml                 # EU reverse-charge Peppol BIS 3.0 XML artifacts
-    de-gobd/index.xml               # GoBD/GDPdU audit package + CSVs
-    us-sales-tax-return.json        # US nexus sales tax return
-  sap/
-    s4/*.csv                        # SAP R/3 &amp; S/4HANA extracts (MARA/MARC/MARD/STKO/STPO/EKKO/EKPO/AFKO/VBAK/VBAP/MB51/ACDOCA)
-    b1/*.csv                        # SAP Business One extracts (OITM/OITT/ITT1/OCRD/ORDR/RDR1/OPOR/POR1/OJDT/JDT1/OITW/OIGN/OIGE)
-  state/
-    erp_state.json                  # Optional serialized snapshot for single-workspace VoltTrack hydration</code></pre>
+    tenants/
+      &lt;slug&gt;/
+        workspace.sqlite            # Portable open-file SQLite WAL vault per company: append-only events + CQRS proj_* tables</code></pre>
 <p>Notes:</p>
-<ul><li><strong>Zero vendor lock-in</strong>: Every company lives in its own open SQLite WAL file (<code>v2/tenants/&lt;slug&gt;/workspace.sqlite</code>) with strict slug validation (<code>[a-z0-9_-]{1,64}</code>) and SHA-256-verified <code>VACUUM INTO</code> <code>.tar.gz</code> backups (<code>GET /api/v2/tenants/{tenant}/backup</code>).</li>
-<li><strong>Read-only bare CAD Git checkouts</strong>: When <code>bomcad serve</code> opens a bare CAD repository without an existing ERP database, Bomcad writes zero files inside the CAD checkout and isolates v2 state under <code>$HOME/.local/share/bomcad/v2-workspaces/&lt;hash&gt;/</code>.</li>
-<li><strong>Event truth</strong>: Operational history lives in each tenant's append-only <code>events</code> table (<code>workspace.sqlite</code>, <code>PostgresTenantDb</code>, or Tier 1 <code>ledger/events/**/*.jsonl</code>) with atomic in-transaction CQRS projections (<code>proj_*</code>).</li></ul>
+<ul><li><strong>Zero vendor lock-in</strong>: Every company lives in its own open SQLite WAL file (<code>.bomcad/tenants/&lt;slug&gt;/workspace.sqlite</code>) with strict slug validation (<code>[a-z0-9_-]{1,64}</code>) and SHA-256-verified <code>VACUUM INTO</code> <code>.tar.gz</code> backups (<code>GET /api/tenants/{tenant}/backup</code>).</li>
+<li><strong>Event truth</strong>: Operational history lives in each tenant's append-only <code>events</code> table in <code>workspace.sqlite</code> with atomic in-transaction CQRS projections (<code>proj_*</code>).</li></ul>
 <h2 id="2-unified-studio-hierarchy--client-surfaces"><a class="anchor" href="#2-unified-studio-hierarchy--client-surfaces">2. Unified Studio Hierarchy &amp; Client Surfaces</a></h2>
-<p>Every BOMCAD client — the unified React/TypeScript/Vite Studio (<code>web/app/</code>), E2EE Paired Remote PWA (<code>web/remote/</code>), Native Mac (<code>Bomcad.app</code>), and Native iOS/iPadOS (<code>mobile/ios/</code>) — enforces one consistent <strong>Company/Workspace FIRST → Area (<code>Engineering | Operations | Books</code>) SECOND → Destinations THIRD</strong> hierarchy, paired with an always-on right-side <strong>Properties Inspector</strong>, first-class <strong>Light | Dark</strong> themes, and <strong>Comfortable | Dense</strong> density modes:</p>
-<div class="table"><table>
-<thead><tr><th scope="col">Area</th><th scope="col">Scope</th><th scope="col">Destinations &amp; Routes (<code>web/app/</code>)</th></tr></thead>
-<tbody>
-<tr><td><strong>Engineering</strong></td><td><code>Project</code></td><td><strong>5 destinations</strong>: <code>Parts &amp; 3D</code> (<code>/engineering/parts</code>), <code>CNC &amp; G-Code</code> (<code>/engineering/cnc</code>), <code>Materials &amp; BOM</code> (<code>/engineering/materials</code>), <code>Fit &amp; Checks</code> (<code>/engineering/fit</code>), <code>Changes &amp; ECO</code> (<code>/engineering/eco</code>).</td></tr>
-<tr><td><strong>Operations</strong></td><td><code>Workspace</code></td><td><strong>9 destinations</strong>: <code>Overview</code> (<code>/operations/overview</code>), <code>Pending Review</code> / Approvals (<code>/operations/review</code>), <code>Planning (MD04 / MD07 / APS)</code> (<code>/operations/planning</code>), <code>Inventory &amp; Remnants</code> (<code>/operations/inventory</code>), <code>Shop Floor (MES)</code> (<code>/operations/mes</code>), <code>Quality &amp; Certs</code> (<code>/operations/quality</code>), <code>Sales &amp; CPQ</code> (<code>/operations/sales</code>), <code>Master Data (21)</code> (<code>/operations/master</code>), <code>Integrations &amp; Import</code> (<code>/operations/integrations</code>).</td></tr>
-<tr><td><strong>Books</strong></td><td><code>Company</code></td><td><strong>6 destinations</strong>: <code>Overview</code> (<code>/books/overview</code>), <code>Money In</code> (<code>/books/money-in</code>), <code>Money Out</code> (<code>/books/money-out</code>), <code>Banking &amp; Recon</code> (<code>/books/banking</code>), <code>Reports &amp; CPA</code> (<code>/books/reports</code>), <code>Assets, Loans &amp; Tax</code> (<code>/books/assets-tax</code>).</td></tr>
-</tbody>
-</table></div>
+<p>Every BOMCAD client — the unified React/TypeScript/Vite Studio (<code>web/app/</code>), E2EE Paired Remote PWA (<code>web/remote/</code>), Native Mac (<code>Bomcad.app</code>), Tauri desktop (<code>desktop/tauri/</code>), Native iOS/iPadOS (<code>mobile/ios/</code>), and Android (<code>mobile/android/</code>) — connects to the single <code>/api/*</code> HTTP server:</p>
 <ul><li><strong>Native Embed Mode (<code>data-embed="native"</code>)</strong>: macOS <code>Bomcad.app</code> and iOS <code>BomcadMobile</code> load the unified Studio with <code>data-embed="native"</code> to suppress web topbar/sidebar chrome while keeping the active workspace stage and right-side Properties Inspector intact.</li>
-<li><strong>E2EE Paired Remote PWA (<code>web/remote/</code>)</strong>: Connects to a paired Mac host over an end-to-end encrypted tunnel (<code>crates/remote</code>) and forwards Operations and Books <code>/api/v2/*</code> calls over the <code>"api.v2.request"</code> RPC method, enforcing the host's granted access scope.</li></ul>
-<h2 id="3-authentication-cold-start-local-owner-mode--cors"><a class="anchor" href="#3-authentication-cold-start-local-owner-mode--cors">3. Authentication, Cold-Start Local Owner Mode &amp; CORS</a></h2>
-<ul><li><strong>Cold-Start Local Owner Mode</strong>: <code>bomcad serve</code> boots in <code>LocalSingleOwner</code> mode by default, minting a per-launch 256-bit loopback token (or honoring <code>BOMCAD_LOOPBACK_TOKEN</code>) and printing an automatic local sign-in link: <code>http://127.0.0.1:3480/?loopback_token=...</code>. The Studio exchanges that token via <code>POST /api/v2/auth/loopback-exchange</code> into an <code>HttpOnly; SameSite=Lax</code> <code>bomcad_session</code> cookie.</li>
-<li><strong>First-Run Detection &amp; Registration</strong>: <code>GET /api/v2/health</code> (public, O(1), emitting zero host paths, tenant names, or emails) returns <code>needs_setup: bool</code> (<code>true</code> until at least one human account exists). <code>POST /api/v2/auth/register</code> creates the Argon2id-hashed user in <code>auth.sqlite</code> and atomically sets the <code>HttpOnly; SameSite=Lax</code> <code>bomcad_session</code> cookie on <code>201 Created</code>.</li>
-<li><strong>Fail-Closed Credential Extraction</strong>: All authenticated <code>/api/v2/*</code> routes accept ONLY <code>Cookie: bomcad_session=...</code> or <code>Authorization: Bearer &lt;token&gt;</code> (<code>bct_...</code> scoped API tokens, <code>bcl_...</code> per-launch loopback token, or strictly draft-only <code>bca_...</code> agent tokens) checked against workspace roles and company/plant memberships stored in <code>auth.sqlite</code>. Unauthenticated requests fail closed with <code>HTTP 401 UNAUTHORIZED</code>; cross-tenant or insufficient-role calls fail closed with <code>HTTP 403 FORBIDDEN</code>.</li>
-<li><strong>Optimistic Concurrency &amp; Exact-Match CORS</strong>: All v2 <code>PUT</code> updates support <code>ETag</code> / <code>If-Match</code> optimistic concurrency (<code>HTTP 409 CONFLICT</code> on stale writes). CORS uses strict exact-origin allowlisting (<code>BOMCAD_CORS_ORIGINS</code>, never <code>*</code>) with <code>Access-Control-Allow-Credentials: true</code>, <code>Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS</code>, and <code>Access-Control-Allow-Headers: Authorization, Content-Type, If-Match, X-Request-Id, Idempotency-Key</code>.</li></ul>
-<h2 id="4-bomcad-serve-v2-http-sse--odata-v4-endpoints"><a class="anchor" href="#4-bomcad-serve-v2-http-sse--odata-v4-endpoints">4. <code>bomcad serve</code> v2 HTTP, SSE &amp; OData v4 Endpoints</a></h2>
+<li><strong>E2EE Paired Remote PWA (<code>web/remote/</code>)</strong>: Connects to a paired Mac host over an end-to-end encrypted tunnel (<code>crates/remote</code>) and forwards Operations and Books <code>/api/*</code> calls over the <code>"api.request"</code> RPC method, enforcing the host's granted access scope.</li></ul>
+<h2 id="3-authentication-local-owner-mode--cors"><a class="anchor" href="#3-authentication-local-owner-mode--cors">3. Authentication, Local Owner Mode &amp; CORS</a></h2>
+<ul><li><strong>Cold-Start Local Owner Mode</strong>: <code>bomcad serve</code> boots in <code>LocalSingleOwner</code> mode by default, minting a per-launch 256-bit loopback token (or honoring <code>BOMCAD_LOOPBACK_TOKEN</code>) and printing an automatic local sign-in link: <code>http://127.0.0.1:3480/?loopback_token=...</code>. The Studio exchanges that token via <code>POST /api/auth/loopback-exchange</code> into an <code>HttpOnly; SameSite=Lax</code> <code>bomcad_session</code> cookie.</li>
+<li><strong>First-Run Detection &amp; Registration</strong>: <code>GET /api/status</code> (public, O(1), emitting zero host paths, tenant names, or emails) returns <code>needs_setup: bool</code> (<code>true</code> until at least one human account exists). <code>POST /api/auth/register</code> creates the Argon2id-hashed user in <code>auth.sqlite</code> and sets the <code>HttpOnly; SameSite=Lax</code> <code>bomcad_session</code> cookie on <code>201 Created</code>.</li>
+<li><strong>Fail-Closed Credential Extraction</strong>: All authenticated <code>/api/*</code> routes accept only <code>Cookie: bomcad_session=...</code> or <code>Authorization: Bearer &lt;token&gt;</code> (<code>bct_...</code> scoped API tokens, <code>bcl_...</code> per-launch loopback token, or strictly draft-only <code>bca_...</code> agent tokens) checked against workspace roles and company/plant memberships stored in <code>auth.sqlite</code>. Unauthenticated requests fail closed with <code>HTTP 401 UNAUTHORIZED</code>; cross-tenant or insufficient-role calls fail closed with <code>HTTP 403 FORBIDDEN</code>.</li>
+<li><strong>Optimistic Concurrency &amp; Exact-Match CORS</strong>: Master <code>PUT</code> updates support <code>expected_version</code> / <code>If-Match</code> optimistic concurrency (<code>HTTP 409 CONFLICT</code> on stale writes). CORS uses strict exact-origin allowlisting (<code>BOMCAD_CORS_ORIGINS</code>).</li></ul>
+<h2 id="4-bomcad-serve-http-sse--odata-v4-endpoints"><a class="anchor" href="#4-bomcad-serve-http-sse--odata-v4-endpoints">4. <code>bomcad serve</code> HTTP, SSE &amp; OData v4 Endpoints</a></h2>
 <p>Default listen address: <code>127.0.0.1:3480</code> (<code>bomcad serve --workspace &lt;dir&gt; --port 3480</code>).</p>
-<p>Static assets:</p>
-<ul><li><code>GET /</code> and <code>/assets/*</code> -&gt; <code>web/app/</code> unified React + TypeScript + Vite Studio (<code>Engineering | Operations | Books</code>)</li>
-<li><code>GET /viewer/*</code> -&gt; <code>web/viewer/</code> (<code>&lt;bomcad-viewer&gt;</code> WebGL component)</li>
-<li><code>GET /cad/:file</code> -&gt; <code>.mesh</code> scenes from <code>&lt;workspace&gt;/cad/</code> and dynamically configured CPQ <code>.mesh</code> scenes</li></ul>
-<p>Canonical v2 JSON envelope:</p>
-<ul><li>Success: <code>{ "ok": true, "data": ... }</code></li>
-<li>Error: <code>{ "ok": false, "error": { "code": "UNAUTHORIZED|FORBIDDEN|NOT_FOUND|CONFLICT|VALIDATION_ERROR|...", "message": "...", "details": ... } }</code></li></ul>
-<h3 id="health-auth--scoped-tokens-apiv2"><a class="anchor" href="#health-auth--scoped-tokens-apiv2">Health, Auth &amp; Scoped Tokens (<code>/api/v2/*</code>)</a></h3>
-<ul><li><code>GET  /api/v2/health</code> -&gt; <code>{ status, api_version, version, auth_mode, storage_backend, loopback_enabled, needs_setup }</code> (public, O(1), zero PII/paths)</li>
-<li><code>POST /api/v2/auth/register</code> -&gt; Registers Argon2id-hashed user and sets <code>HttpOnly; SameSite=Lax</code> <code>bomcad_session</code> cookie on <code>201 Created</code></li>
-<li><code>POST /api/v2/auth/login</code> &amp; <code>POST /api/v2/auth/loopback-exchange</code> -&gt; Verifies password or per-launch loopback token and sets <code>bomcad_session</code> cookie</li>
-<li><code>POST /api/v2/auth/logout</code> &amp; <code>GET /api/v2/auth/me</code> -&gt; Clears session or returns authenticated user and authorized tenant slugs</li>
-<li><code>GET/POST /api/v2/auth/tokens</code> &amp; <code>DELETE /api/v2/auth/tokens/{token_id}</code> -&gt; Lists, mints (<code>bct_...</code> API or draft-only <code>bca_...</code> agent tokens), and revokes scoped bearer tokens</li></ul>
+<p>Canonical JSON envelope:</p>
+<ul><li>Success: <code>{ "ok": true, "data": ..., "meta": { "request_id": "...", "server_time": "..." } }</code></li>
+<li>Error: <code>{ "ok": false, "error": { "code": "UNAUTHENTICATED|INSUFFICIENT_PERMISSION|NOT_FOUND|CONFLICT|VALIDATION_ERROR|...", "message": "...", "request_id": "...", "retryable": false } }</code></li></ul>
+<h3 id="status-auth--scoped-tokens"><a class="anchor" href="#status-auth--scoped-tokens">Status, Auth &amp; Scoped Tokens (<code>/api/*</code>)</a></h3>
+<ul><li><code>GET  /api/status</code> -&gt; <code>{ status, version, auth_mode, storage_backend, loopback_enabled, needs_setup }</code> (public, O(1), zero PII/paths)</li>
+<li><code>GET  /api/openapi.json</code> -&gt; Generated OpenAPI 3.1.0 specification matching <code>contracts/openapi.yaml</code></li>
+<li><code>POST /api/auth/register</code>, <code>POST /api/auth/login</code>, <code>POST /api/auth/loopback-exchange</code>, <code>POST /api/auth/logout</code>, <code>GET /api/auth/me</code></li>
+<li><code>GET/POST /api/tenants/{tenant}/tokens</code> &amp; <code>DELETE /api/tenants/{tenant}/tokens/{token_id}</code> -&gt; Tenant-scoped API (<code>bct_...</code>) and draft-only agent (<code>bca_...</code>) tokens</li></ul>
 <h3 id="multi-tenant-lifecycle-sample-seeder-backups--event-stream"><a class="anchor" href="#multi-tenant-lifecycle-sample-seeder-backups--event-stream">Multi-Tenant Lifecycle, Sample Seeder, Backups &amp; Event Stream</a></h3>
-<ul><li><code>GET/POST /api/v2/tenants</code> -&gt; Lists authorized tenants or creates a new isolated <code>v2/tenants/&lt;slug&gt;/workspace.sqlite</code> vault</li>
-<li><code>POST /api/v2/tenants/seed-sample</code> -&gt; 1-click seeder provisioning complete, balanced, real-mesh sample workspaces for 5 profiles (<code>hardware_d2c</code>, <code>ag_farm</code>, <code>cnc_job_shop</code>, <code>local_service</code>, <code>enterprise_mfg</code>)</li>
-<li><code>GET  /api/v2/tenants/{tenant}</code> &amp; <code>GET /api/v2/tenants/{tenant}/overview</code> -&gt; O(1) tenant metadata, event counts, and executive KPIs</li>
-<li><code>GET  /api/v2/tenants/{tenant}/backup</code> -&gt; Downloads a portable, SHA-256-verified <code>VACUUM INTO</code> <code>.tar.gz</code> snapshot of <code>workspace.sqlite</code></li>
-<li><code>GET  /api/v2/tenants/{tenant}/stream</code> -&gt; Per-tenant Server-Sent Events (<code>text/event-stream</code>) broadcasting domain commits plus out-of-process MCP writes detected via SQLite <code>PRAGMA data_version</code></li></ul>
-<h3 id="transactional-master-data-21-entities--chart-of-accounts"><a class="anchor" href="#transactional-master-data-21-entities--chart-of-accounts">Transactional Master Data (21 Entities) &amp; Chart of Accounts</a></h3>
-<ul><li><code>GET/POST /api/v2/tenants/{tenant}/master/accounts</code>, <code>POST .../master/accounts/apply-template</code>, <code>GET/PUT/DELETE .../master/accounts/{code}</code> -&gt; Chart of Accounts management and profile template seeding (<code>ETag</code>/<code>If-Match</code> on <code>PUT</code>)</li>
-<li><code>POST /api/v2/tenants/{tenant}/master/sequences/next</code> -&gt; Monotonic document numbering sequences</li>
-<li><code>GET/POST /api/v2/tenants/{tenant}/master/{kind}</code>, <code>GET/PUT/DELETE .../master/{kind}/{id}</code>, <code>POST .../master/{kind}/{id}/restore</code> -&gt; Full transactional CRUD with <code>ETag</code>/<code>If-Match</code> optimistic concurrency across all 21 master entity kinds (<code>company</code>, <code>plant</code>, <code>warehouse_bin</code>, <code>customer</code>, <code>vendor</code>, <code>item</code>, <code>service_item</code>, <code>bom</code>, <code>routing</code>, <code>work_center</code>, <code>sales_order</code>, <code>quote_estimate</code>, <code>work_order</code>, <code>purchase_order</code>, <code>purchase_requisition</code>, <code>planned_order</code>, <code>fixed_asset</code>, <code>loan</code>, <code>tax_profile</code>, <code>recurring_schedule</code>, <code>bank_connection</code>)</li></ul>
-<h3 id="finance-books--cpa-exports"><a class="anchor" href="#finance-books--cpa-exports">Finance, Books &amp; CPA Exports</a></h3>
-<ul><li><code>GET  /api/v2/tenants/{tenant}/finance/trial-balance</code>, <code>GET .../finance/statements</code>, <code>GET .../finance/dimension-pnl</code>, <code>POST .../finance/consolidation</code> -&gt; Dual-basis Cash/Accrual financial statements, analytical dimension P&amp;L, Trial Balance, and multi-entity consolidation</li>
-<li><code>POST /api/v2/tenants/{tenant}/finance/journal</code>, <code>POST .../finance/journal/{id}/reverse</code>, <code>POST .../finance/periods/{period}/close|reopen</code>, <code>GET .../finance/1099-summary</code> -&gt; Balanced Universal Journal posting, append-only reversals, fiscal period controls, and IRS 1099 summaries</li>
-<li><code>POST /api/v2/tenants/{tenant}/books/op/{op}</code> -&gt; Operational Books actions (invoicing, bills, payments, banking reconciliation, payee rules, batch billing) synced atomically to <code>workspace.sqlite</code></li>
-<li><code>GET  /api/v2/tenants/{tenant}/exports/accountant/download</code> &amp; <code>POST .../exports/accountant/adjustments</code> -&gt; CPA year-end <code>.zip</code> audit export and Period-13 adjusting journal import</li></ul>
-<h3 id="multi-plant-mrp-ii-inventory-remnants-mes-quality-maintenance--sales"><a class="anchor" href="#multi-plant-mrp-ii-inventory-remnants-mes-quality-maintenance--sales">Multi-Plant MRP II, Inventory, Remnants, MES, Quality, Maintenance &amp; Sales</a></h3>
-<ul><li><code>GET  /api/v2/tenants/{tenant}/mrp/md04</code>, <code>GET .../mrp/md07</code>, <code>POST .../mrp/run</code>, <code>GET .../mrp/pegging/{doc_id}</code>, <code>GET .../mrp/cm25</code>, <code>POST .../mrp/what-if</code>, <code>POST .../mrp/planned-orders/{id}/convert</code> -&gt; Time-phased <code>MD04</code>, <code>MD07</code> exception cockpit, upward pegging, <code>CM25</code> finite-capacity APS, branchable What-If diffs, and planned order conversion</li>
-<li><code>GET  /api/v2/tenants/{tenant}/ledger/stock</code>, <code>POST .../ledger/movements</code>, <code>GET .../ledger/remnants</code>, <code>POST .../ledger/remnants/receive|cut</code>, <code>POST .../procure/landed-cost</code> -&gt; FIFO/Moving-Average/Standard inventory positions, 6-dp heat-tracked bar remnants, and landed-cost allocation</li>
-<li><code>POST /api/v2/tenants/{tenant}/mes/clock</code>, <code>GET .../mes/executions</code>, <code>POST .../ops/scrap-remake</code>, <code>GET .../ops/work-orders/{id}/costing</code>, <code>POST .../sales/quote-matrix</code> -&gt; Shop-floor labor clocking, scrap/remake accounting, quoted-vs-actual job costing, and mutually exclusive CNC quantity-break quoting</li>
-<li><code>GET/POST /api/v2/tenants/{tenant}/maintenance/breakdowns</code>, <code>POST .../maintenance/breakdowns/{id}/resolve</code>, <code>GET .../wms/bins</code>, <code>POST .../wms/waves/pick</code> -&gt; Persistent machine breakdown outages coupled into APS and WMS bin/wave picking</li>
-<li><code>/api/v2/tenants/{tenant}/quality/*</code> -&gt; Fail-closed CoC readiness validation, calibrated gauges, inspection lots, and NCR/CAPA tracking</li></ul>
-<h3 id="cad-bridge-cncnc-analysis--printable-compliance-pdfs"><a class="anchor" href="#cad-bridge-cncnc-analysis--printable-compliance-pdfs">CAD Bridge, CNC/NC Analysis &amp; Printable Compliance PDFs</a></h3>
-<ul><li><code>POST /api/v2/tenants/{tenant}/cad/sync</code>, <code>POST .../cad/cnc-analyze</code>, <code>POST .../cad/nc-analyze</code>, <code>POST .../cad/compare-eco</code>, <code>POST .../cad/fit</code>, <code>POST .../cad/print</code> -&gt; CAD-to-BOM sync, 3D CNC billet/DFM/cycle-time analysis, Haas/Fanuc/Mazak/Siemens G-code analysis with CAD SHA-256 staleness verification, subtractive ECO blast radius, clearance fit, and print inspection</li>
-<li><code>POST /api/v2/tenants/{tenant}/docs/quote|invoice|traveler|check|fai|coc|cert-packet</code> -&gt; Pure-Rust white-label PDF and compliance packet generators (Quotes, Invoices, QR Travelers, Laser Voucher Checks, AS9102 FAI, CoCs, and merged Certification Packets)</li></ul>
-<h3 id="integrations-migrations-sap-hana-sandbox--live-odata-v4"><a class="anchor" href="#integrations-migrations-sap-hana-sandbox--live-odata-v4">Integrations, Migrations, SAP HANA Sandbox &amp; Live OData v4</a></h3>
-<ul><li><code>/api/v2/tenants/{tenant}/integrations/*</code> &amp; <code>POST /api/v2/webhooks/{provider}</code> -&gt; Encrypted tenant credential vault connectors and idempotent inbound webhooks</li>
-<li><code>/api/v2/tenants/{tenant}/migrations/*</code> -&gt; QuickBooks <code>.zip</code>/CSV migration and SAP LTMC import</li>
-<li><code>/api/v2/tenants/{tenant}/hana/*</code> -&gt; SAP HANA Read-Only Sandbox (<code>import</code>, <code>coverage</code>, <code>lineage</code>, <code>extensions</code>, <code>compare</code>, <code>mrp/plan</code>)</li>
-<li><code>/api/v2/tenants/{tenant}/odata/$metadata</code> &amp; <code>/api/v2/tenants/{tenant}/odata/*</code> -&gt; Authenticated CQRS SAP S/4HANA OData v4 router (<code>API_PRODUCT_SRV</code>, <code>API_BILL_OF_MATERIAL_SRV</code>, <code>API_SALES_ORDER_SRV</code>, <code>API_PURCHASEORDER_PROCESS_SRV</code>, <code>API_MATERIAL_DOCUMENT_SRV</code>)</li></ul>
+<ul><li><code>GET/POST /api/tenants</code> -&gt; Lists authorized tenants or creates a new isolated <code>.bomcad/tenants/&lt;slug&gt;/workspace.sqlite</code> vault</li>
+<li><code>POST /api/tenants/seed-sample</code> -&gt; 1-click seeder provisioning sample workspaces (<code>hardware_d2c</code>, <code>ag_farm</code>, <code>cnc_job_shop</code>, <code>local_service</code>, <code>enterprise_mfg</code>)</li>
+<li><code>GET  /api/tenants/{tenant}</code> &amp; <code>GET /api/tenants/{tenant}/overview</code> -&gt; Tenant metadata, event counts, and executive KPIs</li>
+<li><code>GET  /api/tenants/{tenant}/backup</code> &amp; <code>POST /api/tenants/{tenant}/backups/restore</code> -&gt; SHA-256-verified <code>VACUUM INTO</code> <code>.tar.gz</code> backup and restore</li>
+<li><code>GET  /api/tenants/{tenant}/events</code> -&gt; Per-tenant Server-Sent Events (<code>text/event-stream</code>)</li></ul>
+<h3 id="domain-routes"><a class="anchor" href="#domain-routes">Domain Routes</a></h3>
+<ul><li><strong>Master Data &amp; Chart of Accounts</strong>: <code>/api/tenants/{tenant}/master/accounts*</code>, <code>/api/tenants/{tenant}/master/sequences/next</code>, <code>/api/tenants/{tenant}/master/{kind}*</code></li>
+<li><strong>Finance, Books &amp; CPA Exports</strong>: <code>/api/tenants/{tenant}/finance/{trial-balance,statements,schedule-f,dimension-pnl,consolidation,journal,periods,1099-summary,payroll-filing-summary,1099-iris}</code>, <code>/api/tenants/{tenant}/books/op/{op}</code>, <code>/api/tenants/{tenant}/exports/accountant/*</code></li>
+<li><strong>MRP II, Inventory, MES, Quality, Maintenance, Sales, CPQ, PDM, CAD, Docs &amp; Issues</strong>: <code>/api/tenants/{tenant}/{mrp,ledger,ops,procure,mes,wms,maintenance,quality,sales,configurator,files,cad,ecm,eto,docs,issues,crm,escalations}/*</code></li>
+<li><strong>Integrations, Migrations, HANA Sandbox &amp; Live OData v4</strong>: <code>/api/tenants/{tenant}/{integrations,migrations,hana,odata}/*</code> and signed <code>POST /api/tenants/{tenant}/webhooks/{provider}</code> / <code>POST /api/webhooks/{provider}</code></li></ul>
 <h2 id="5-human-gated-proposals--62-tool-mcp-contract"><a class="anchor" href="#5-human-gated-proposals--62-tool-mcp-contract">5. Human-Gated Proposals &amp; 62-Tool MCP Contract</a></h2>
-<p>BOMCAD enforces a strict boundary between external AI agent harnesses (Claude Code, Codex, Antigravity, OpenCode) and human posting authority. There are zero in-app AI chat drawers and zero in-app LLM API keys.</p>
-<h3 id="proposalbus-http-endpoints-apiv2tenantstenantproposals"><a class="anchor" href="#proposalbus-http-endpoints-apiv2tenantstenantproposals"><code>ProposalBus</code> HTTP Endpoints (<code>/api/v2/tenants/{tenant}/proposals/*</code>)</a></h3>
-<ul><li><code>GET  /api/v2/tenants/{tenant}/proposals</code> -&gt; Lists pending, verified, approved, rejected, and executed proposals (<code>PROP-0001</code>, <code>PROP-0002</code>, ...) from <code>proj_proposals</code> inside <code>workspace.sqlite</code>.</li>
-<li><code>POST /api/v2/tenants/{tenant}/proposals</code> -&gt; Permits both human sessions and draft-only <code>bca_...</code> agent bearer tokens to stage a proposal across Engineering, Operations, or Books; runs structured domain pre-flight verification checks (balanced journals, active accounts, open periods, live 3D <code>bomcad-fit</code> clearance / <code>bomcad-compare</code> diffs, live stock coverage) and returns <code>201 Created</code> with the <code>PROP-xxxx</code> record, verification checks, and deep links.</li>
-<li><code>POST /api/v2/tenants/{tenant}/proposals/{id}/approve</code>, <code>/reject</code>, <code>/execute</code>, <code>/batch-approve</code>, <code>/batch-approve-and-execute</code> -&gt; <strong>Strictly human-only</strong>. Draft-only <code>bca_...</code> agent tokens are rejected immediately with <code>HTTP 403 FORBIDDEN</code>. Execution is idempotent (<code>HTTP 409 CONFLICT</code> on repeat), commits real domain events into <code>workspace.sqlite</code>, and emits a per-tenant SSE notification.</li></ul>
-<h3 id="external-agent-harnesses--62-mcp-tools"><a class="anchor" href="#external-agent-harnesses--62-mcp-tools">External Agent Harnesses &amp; 62 MCP Tools</a></h3>
-<ul><li>External harnesses connect over <code>bomcad mcp</code> (JSON-RPC over stdio) or <code>Bomcad.app</code>'s loopback HTTP MCP endpoint, exposing <strong>62 MCP tools</strong>: <strong>51 strictly read-only tools</strong> plus <strong>11 human-gated <code>propose_*</code> write-staging tools</strong> documented in <a href="../agent-tools/"><code>crates/tools/TOOLS.md</code></a>.</li>
-<li>Every <code>propose_*</code> MCP tool runs domain pre-flight checks, aborts with zero events on failure, appends only a <code>proposal.created</code> event into <code>proj_proposals</code>, and returns clickable Studio and <code>bomcad://</code> deep links for human sign-off.</li>
-<li><code>bomcad serve</code> automatically detects out-of-process MCP writes to <code>workspace.sqlite</code> via SQLite <code>PRAGMA data_version</code> and broadcasts updates over <code>/api/v2/tenants/{tenant}/stream</code>.</li></ul>
-<h2 id="6-canonical-stateerp_statejson-schema--single-workspace-compatibility-routes"><a class="anchor" href="#6-canonical-stateerp_statejson-schema--single-workspace-compatibility-routes">6. Canonical <code>state/erp_state.json</code> Schema &amp; Single-Workspace Compatibility Routes</a></h2>
-<p>When hydrating a VoltTrack FY2026 digital twin or legacy single-workspace bundle (<code>bomcad-volttrack-sim</code>), <code>state/erp_state.json</code> uses this top-level schema (with every nested value serialized from canonical Rust domain crate types):</p>
-<pre><code class="language-json">{
-  "schema_version": 1,
-  "workspace_name": "VoltTrack Motion Systems",
-  "fiscal_year": 2026,
-  "companies": [ /* Vec&lt;bomcad_erp_core::CompanyProfile&gt; */ ],
-  "plants": [ /* Vec&lt;bomcad_erp_core::PlantProfile&gt; */ ],
-  "fx_table": { /* bomcad_erp_core::FxTable */ },
-  "valuation_policies": { /* BTreeMap&lt;String, bomcad_ledger::LedgerPolicy&gt; */ },
-  "work_centers": [ /* Vec&lt;bomcad_ops::WorkCenter&gt; */ ],
-  "routings": [ /* Vec&lt;bomcad_ops::Routing&gt; */ ],
-  "work_orders": [ /* Vec&lt;bomcad_ops::WorkOrder&gt; */ ],
-  "vendors": [ /* Vec&lt;bomcad_procure::Vendor&gt; */ ],
-  "purchase_orders": [ /* Vec&lt;bomcad_procure::PurchaseOrder&gt; */ ],
-  "mrp_input": { /* bomcad_mrp::MrpInput */ },
-  "eto_projects": [ /* Vec&lt;bomcad_eto::EtoProject&gt; */ ],
-  "sales_orders": [ /* Vec&lt;bomcad_sales::SalesOrder&gt; */ ],
-  "transfer_lanes": [ /* Vec&lt;bomcad_sales::TransferLane&gt; */ ],
-  "ecos": [ /* Vec&lt;bomcad_ecm::Eco&gt; */ ],
-  "eco_blast_reports": [ /* Vec&lt;bomcad_ecm::EcoBlastRadiusReport&gt; */ ],
-  "eco_meshes": { /* BTreeMap&lt;String, { before_mesh: String, after_mesh: String }&gt; */ },
-  "field_assets": [ /* Vec&lt;bomcad_field::InstalledAsset&gt; */ ],
-  "supersessions": { /* bomcad_field::SupersessionMap */ },
-  "spare_prices": { /* BTreeMap&lt;String, bomcad_erp_core::Money&gt; */ },
-  "sap_audit": { /* bomcad_sap_bridge::ShadowMigrationReport */ },
-  "compliance_records": [ /* Vec&lt;{ id, jurisdiction, format, filename, invoice_id, company, fiscal_uuid, valid, validator, errors, warnings, summary }&gt; */ ],
-  "fiscal_year_summary": {
-    "months_closed": 12,
-    "total_events": 0,
-    "consolidation_currency": "USD",
-    "consolidation_balanced": true,
-    "intercompany_eliminations_count": 0,
-    "compliance_passed": 0,
-    "compliance_total": 0,
-    "sap_anomalies_detected": 0,
-    "cpq_verified_quotes": 0,
-    "cpq_blocked_clashes": 0
-  }
-}</code></pre>
-<p>Single-workspace compatibility &amp; enterprise protocol endpoints exposed alongside <code>/api/v2/*</code>:</p>
-<ul><li><strong>3D CPQ, ECO, ETO, Multi-Plant ATP &amp; Field Digital Twin</strong>: <code>GET /api/configurator/families</code>, <code>POST /api/configurator/configure</code>, <code>GET /api/ecm/ecos</code>, <code>GET /api/eto/projects</code>, <code>GET /api/sales/orders</code>, <code>POST /api/sales/atp</code>, <code>POST /api/sales/sto-rescue</code>, <code>GET /api/field/assets</code>, <code>POST /api/field/pick-spare</code>, <code>GET /api/sap/audit</code>, <code>POST /api/migrate/graduate</code></li>
-<li><strong>7-Country Statutory Compliance &amp; Pure-Rust PDFs</strong>: <code>GET /api/compliance/artifacts</code>, <code>GET /api/compliance/artifact/{id}/xml</code>, <code>POST /api/compliance/validate</code>, <code>GET /api/docs/catalog</code>, <code>GET /api/docs/pdf/{kind}</code> (<code>po</code>, <code>packing-slip</code>, <code>commercial-invoice</code>, <code>coc</code>, <code>hybrid-facturx</code>, <code>traveler</code>)</li>
-<li><strong>WMS, 3D MES Kiosk &amp; Plant Maintenance</strong>: <code>GET /api/wms/overview</code>, <code>POST /api/wms/putaway</code>, <code>POST /api/wms/scan</code>, <code>GET /api/mes/stations</code>, <code>POST /api/mes/operation</code>, <code>POST /api/mes/genealogy</code>, <code>POST /api/mes/qa</code>, <code>GET /api/maintenance/overview</code>, <code>POST /api/maintenance/meter</code>, <code>POST /api/maintenance/breakdown</code></li>
-<li><strong>Enterprise Wire Protocols &amp; S/4HANA OData v4</strong>: <code>GET /api/wire/samples</code>, <code>POST /api/wire/parse</code> (<code>x12</code> / <code>idoc</code>), <code>GET /sap/opu/odata4/bomcad/$metadata</code> plus mounted entity sets (<code>API_PRODUCT_SRV/A_Product</code>, <code>API_BILL_OF_MATERIAL_SRV/MaterialBOM</code>, <code>API_SALES_ORDER_SRV/A_SalesOrder</code>, <code>API_PURCHASEORDER_PROCESS_SRV/PurchaseOrder</code>, <code>API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader</code>)</li></ul>
-<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/docs/architecture/SERVER-API-CONTRACT.md"><code>docs/architecture/SERVER-API-CONTRACT.md</code></a>, rendered.</p>
+<ul><li><code>GET/POST /api/tenants/{tenant}/proposals</code> &amp; <code>POST /api/tenants/{tenant}/proposals/{id}/{approve,reject,execute}</code> enforce draft-only agent staging and human-only posting authority.</li>
+<li>External harnesses connect over <code>bomcad mcp</code> or <code>Bomcad.app</code>'s loopback HTTP MCP endpoint (<a href="../agent-tools/"><code>crates/tools/TOOLS.md</code></a>).</li></ul>
+<p class="source">See <a href="https://github.com/derekbreden/bomcad/blob/main/contracts/README.md"><code>contracts/README.md</code></a> and <a href="https://github.com/derekbreden/bomcad/blob/main/contracts/openapi.yaml"><code>contracts/openapi.yaml</code></a>.</p>
 </article>
 </main>
 <footer class="site">

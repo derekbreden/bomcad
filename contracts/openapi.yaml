@@ -2664,20 +2664,6 @@ components:
         vendor_id:
           type: string
       type: object
-    Iris1099ExportInput:
-      properties:
-        company:
-          type: string
-        format:
-          type: string
-        is_correction:
-          type: boolean
-        payer: {}
-        recipients: {}
-        tax_year:
-          format: int32
-          type: integer
-      type: object
     Issue:
       properties:
         assignee_id:
@@ -3492,6 +3478,10 @@ components:
           type: string
         paths:
           type: object
+        x-wildcard-mounts:
+          items:
+            type: object
+          type: array
       required:
         - openapi
         - info
@@ -6058,7 +6048,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/RegisterReply"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -6169,7 +6159,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -6196,7 +6186,7 @@ paths:
               $ref: "#/components/schemas/SeedSampleRequest"
         required: true
       responses:
-        "201":
+        "200":
           content:
             "application/json":
               schema:
@@ -6206,6 +6196,16 @@ paths:
                       data: {}
                     type: object
           description: Success
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
         default:
           content:
             "application/json":
@@ -6316,7 +6316,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/SapAuditAnalyzerInput"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -6359,7 +6359,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ShortageAnalyzerInput"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -6435,8 +6435,10 @@ paths:
             type: string
       requestBody:
         content:
-          "application/json":
-            schema: {}
+          "application/octet-stream":
+            schema:
+              format: binary
+              type: string
         required: true
       responses:
         "200":
@@ -6565,7 +6567,7 @@ paths:
         content:
           "application/json":
             schema: {}
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -6775,151 +6777,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/cad/files/{file_id}/force-unlock:
-    post:
-      operationId: force_unlock_cad_file
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: file_id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/FileForceUnlockRequest"
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Administrator override to forcibly break a PDM checkout lock via the CAD alias
-      tags:
-        - pdm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - admin
-  /api/tenants/{tenant}/cad/files/{file_id}/references:
-    get:
-      operationId: get_cad_file_references
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: file_id
-          required: true
-          schema:
-            type: string
-        - in: query
-          name: company
-          required: false
-          schema:
-            type: string
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: List PDM contains and where-used references via the CAD alias
-      tags:
-        - pdm
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/cad/files/{file_id}/undo-checkout:
-    post:
-      operationId: undo_checkout_cad_file
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: file_id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/FileCheckoutRequest"
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Release a PDM checkout lock held by the caller via the CAD alias
-      tags:
-        - pdm
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - edit_engineering_master
-          - manage_quality
-          - admin
   /api/tenants/{tenant}/cad/fit:
     post:
       operationId: check_cad_fit
@@ -7034,7 +6891,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -7522,7 +7379,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -7728,49 +7585,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/configurator/evaluate:
-    post:
-      operationId: evaluate_variant
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/ConfigureVariantRequest"
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: "Evaluate a variant configuration with Super-BOM, routing, VK11 pricing, ATP, and 3D fit check"
-      tags:
-        - configurator
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - configure_quote
   /api/tenants/{tenant}/configurator/families:
     get:
       operationId: list_configurator_families
@@ -7933,7 +7747,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8029,7 +7843,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8124,7 +7938,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8315,7 +8129,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8633,7 +8447,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8766,7 +8580,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/QuoteActionRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -8815,7 +8629,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/QuoteActionRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -8864,7 +8678,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReviseQuoteRequest"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -8875,7 +8689,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -8961,7 +8775,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/QuoteActionRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -9057,7 +8871,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -9143,7 +8957,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/IssueRmaCreditMemoRequest"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -9154,7 +8968,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -9735,7 +9549,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -9820,7 +9634,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ApproveEcoRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -9978,7 +9792,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -10070,7 +9884,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ImplementEcoRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -10511,7 +10325,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/SubmitEcoRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -10611,7 +10425,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -10888,7 +10702,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/EscalationView"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11033,7 +10847,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/EscalationAddAttachmentResponse"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11082,7 +10896,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/EscalationAddCommentResponse"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11215,7 +11029,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11293,9 +11107,8 @@ paths:
       responses:
         "200":
           content:
-            "*/*":
+            "text/event-stream":
               schema:
-                format: binary
                 type: string
           description: Success
         default:
@@ -11326,8 +11139,10 @@ paths:
             type: string
       requestBody:
         content:
-          "application/json":
-            schema: {}
+          "application/octet-stream":
+            schema:
+              format: binary
+              type: string
         required: true
       responses:
         "201":
@@ -11339,7 +11154,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11508,7 +11323,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11648,7 +11463,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -11737,7 +11552,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FileCheckinRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -11787,7 +11602,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FileCheckoutRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -11837,7 +11652,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FileForceUnlockRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -12016,7 +11831,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -12215,7 +12030,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FileReviseRequest"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -12226,7 +12041,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -12315,7 +12130,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FileCheckoutRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -12355,15 +12170,29 @@ paths:
           required: true
           schema:
             type: string
+        - in: query
+          name: format
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: download
+          required: false
+          schema:
+            type: boolean
       requestBody:
         content:
           "application/json":
             schema:
               $ref: "#/components/schemas/Finance1099IrisRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
+            "*/*":
+              schema:
+                format: binary
+                type: string
             "application/json":
               schema:
                 allOf:
@@ -12457,7 +12286,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FinanceConsolidationRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -12502,6 +12331,16 @@ paths:
             type: string
         - in: query
           name: dimension
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: dimension_key
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: dimension_type
           required: false
           schema:
             type: string
@@ -12661,7 +12500,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -12698,7 +12537,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReverseJournalBody"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -12709,7 +12548,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -12800,7 +12639,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ClosePeriodBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -12848,7 +12687,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReopenPeriodBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -13100,7 +12939,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/HanaCompareSourceRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -13605,7 +13444,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/HanaImportRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -13956,7 +13795,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/SimulateReleaseRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -14028,66 +13867,6 @@ paths:
       summary: "Search ZZ_* extension fields and Z* custom tables across the snapshot"
       tags:
         - hana
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/integrations/1099/iris:
-    post:
-      operationId: export_1099_iris
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: query
-          name: company
-          required: false
-          schema:
-            type: string
-        - in: query
-          name: format
-          required: false
-          schema:
-            type: string
-        - in: query
-          name: download
-          required: false
-          schema:
-            type: boolean
-        - in: query
-          name: account_label
-          required: false
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/Iris1099ExportInput"
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Export IRS 1099 IRIS CSV or XML submission
-      tags:
-        - integrations
       x-bomcad-access:
         allow_agent: true
         kind: tenant
@@ -14337,8 +14116,10 @@ paths:
             type: string
       requestBody:
         content:
-          "application/json":
-            schema: {}
+          "application/octet-stream":
+            schema:
+              format: binary
+              type: string
         required: true
       responses:
         "200":
@@ -14347,6 +14128,13 @@ paths:
               schema:
                 format: binary
                 type: string
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
           description: Success
         default:
           content:
@@ -14481,7 +14269,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -14575,7 +14363,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/IntegrationSyncInput"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -14604,49 +14392,6 @@ paths:
         kind: tenant
         permissions:
           - post_journal
-  /api/tenants/{tenant}/integrations/webhooks/{provider}:
-    post:
-      operationId: receive_tenant_integration_webhook
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: provider
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - webhookSignature: []
-      summary: Receive a cryptographically signed tenant integration webhook
-      tags:
-        - webhooks
-      x-bomcad-access:
-        kind: signed_webhook
   /api/tenants/{tenant}/issues:
     get:
       operationId: list_issues
@@ -14812,7 +14557,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/IssueDetail"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -14900,7 +14645,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/IssueProject"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15175,7 +14920,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/Sprint"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15417,7 +15162,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/IssueAttachmentMeta"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15557,7 +15302,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/IssueComment"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15606,7 +15351,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/IssueLink"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15803,7 +15548,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15944,7 +15689,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -15986,7 +15731,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -16132,7 +15877,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -16169,7 +15914,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ResolveBreakdownRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -16270,7 +16015,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/MasterAccount"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -16696,7 +16441,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -16756,7 +16501,7 @@ paths:
         content:
           "application/json":
             schema: {}
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -16943,7 +16688,7 @@ paths:
         content:
           "application/json":
             schema: {}
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -17047,7 +16792,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/MemberCreatedReply"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -17223,7 +16968,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -17954,7 +17699,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -17991,7 +17736,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ConvertPlannedOrderRequest"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -18002,7 +17747,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18039,7 +17784,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FirmPlannedOrderRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18098,7 +17843,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18135,7 +17880,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/FirmPlannedOrderRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18178,7 +17923,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/RunMrpRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18280,7 +18025,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18376,7 +18121,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReleaseMtoWoBody"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -18387,7 +18132,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18431,7 +18176,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18474,7 +18219,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18514,7 +18259,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReceiveTransferBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18562,7 +18307,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ShipTransferBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18667,7 +18412,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -18752,7 +18497,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/CancelWorkOrderBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -18974,7 +18719,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19070,7 +18815,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19256,7 +19001,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19304,7 +19049,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19352,7 +19097,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19470,7 +19215,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ReleaseWorkOrderBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -19530,7 +19275,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19627,7 +19372,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19775,7 +19520,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19911,7 +19656,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -19952,7 +19697,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ApproveOneTimeVendorRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -20058,7 +19803,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20097,7 +19842,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/CancelPoRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -20195,7 +19940,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/IssuePoRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -20309,7 +20054,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20402,7 +20147,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20445,7 +20190,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20485,7 +20230,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ConvertRequisitionsRequest"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -20496,7 +20241,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20590,7 +20335,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20713,7 +20458,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/DecisionNoteBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -20903,7 +20648,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -20962,53 +20707,6 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Merge updates into 8D problem-solving fields on a CAPA
-      tags:
-        - quality
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant
-        permissions:
-          - manage_quality
-    put:
-      operationId: put_quality_capa_8d
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/UpdateCapa8dBody"
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Update 8D problem-solving fields on a CAPA
       tags:
         - quality
       x-bomcad-access:
@@ -21121,7 +20819,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/CompleteCapaActionBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -21150,55 +20848,6 @@ paths:
         kind: tenant
         permissions:
           - manage_quality
-  /api/tenants/{tenant}/quality/capas/{id}/close:
-    post:
-      operationId: close_quality_capa
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/VerifyCloseCapaBody"
-        required: true
-      responses:
-        "200":
-          content:
-            "application/json":
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
-                  - properties:
-                      data: {}
-                    type: object
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Verify effectiveness and close a CAPA via the close alias
-      tags:
-        - quality
-      x-bomcad-access:
-        allow_agent: false
-        kind: tenant_roles
-        roles:
-          - quality_inspector
-          - admin
   /api/tenants/{tenant}/quality/capas/{id}/spawn-eco:
     post:
       operationId: spawn_eco_from_capa
@@ -21218,7 +20867,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/SpawnQualityEcoBody"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -21229,7 +20878,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21266,7 +20915,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/VerifyCloseCapaBody"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -21362,7 +21011,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21499,7 +21148,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21588,7 +21237,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21754,7 +21403,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/SpawnQualityEcoBody"
-        required: true
+        required: false
       responses:
         "201":
           content:
@@ -21765,7 +21414,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21854,7 +21503,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -21940,7 +21589,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -22267,7 +21916,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/CancelSalesOrderRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -22540,7 +22189,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -22635,7 +22284,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/ResolveSalesOrderNoteRequest"
-        required: true
+        required: false
       responses:
         "200":
           content:
@@ -22683,7 +22332,7 @@ paths:
           "application/json":
             schema:
               $ref: "#/components/schemas/RequestPricingApprovalRequest"
-        required: true
+        required: false
       responses:
         "202":
           content:
@@ -22793,7 +22442,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -22927,7 +22576,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -23103,7 +22752,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -23154,7 +22803,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -23281,7 +22930,7 @@ paths:
                       data:
                         $ref: "#/components/schemas/MintedTokenReply"
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -23358,8 +23007,10 @@ paths:
             type: string
       requestBody:
         content:
-          "application/json":
-            schema: {}
+          "application/octet-stream":
+            schema:
+              format: binary
+              type: string
         required: true
       responses:
         "200":
@@ -23457,7 +23108,7 @@ paths:
                   - properties:
                       data: {}
                     type: object
-          description: Success
+          description: Created
         default:
           content:
             "application/json":
@@ -23486,8 +23137,10 @@ paths:
             type: string
       requestBody:
         content:
-          "application/json":
-            schema: {}
+          "application/octet-stream":
+            schema:
+              format: binary
+              type: string
         required: true
       responses:
         "200":

@@ -1,5 +1,5 @@
 use bomcad_wms::service::{
-    WavePickBody, WmsBinsQuery, WmsCaller, WmsOutcome, WmsServiceError, list_bins, pick_wave,
+    WavePickBody, WmsBinsQuery, WmsCaller, WmsServiceError, list_bins, pick_wave,
 };
 use serde_json::Value as JsonValue;
 
@@ -7,7 +7,7 @@ use crate::caller::TenantContext;
 use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str};
 
 fn wms_caller(ctx: &TenantContext) -> WmsCaller<'_> {
     WmsCaller {
@@ -23,21 +23,6 @@ fn map_wms_err(err: WmsServiceError) -> ApiError {
         WmsServiceError::Forbidden(msg) => ApiError::forbidden("INSUFFICIENT_PERMISSION", msg),
         WmsServiceError::Internal(msg) => ApiError::internal(msg),
         WmsServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: WmsOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
     }
 }
 
@@ -76,6 +61,6 @@ pub async fn post_wms_wave_pick(
     JsonBody(body): JsonBody<WavePickBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = pick_wave(&ctx.db, wms_caller(&ctx), body).map_err(map_wms_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

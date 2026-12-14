@@ -14,7 +14,7 @@ use bomcad_procure::service::requisitions::{
     create_one_time_vendor_request, get_buyer_queue, get_non_stock_trace,
     list_one_time_vendor_requests, reject_one_time_vendor_request,
 };
-use bomcad_procure::service::{ProcureCaller, ProcureOutcome, ProcureServiceError};
+use bomcad_procure::service::{ProcureCaller, ProcureServiceError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -24,7 +24,7 @@ use crate::envelope::{
     PathParams, QueryParams,
 };
 use crate::schema::{
-    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema,
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str,
 };
 
 #[derive(Debug, Deserialize)]
@@ -74,21 +74,6 @@ fn map_procure_err(err: ProcureServiceError) -> ApiError {
         }
         ProcureServiceError::Internal(msg) => ApiError::internal(msg),
         ProcureServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: ProcureOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
     }
 }
 
@@ -326,7 +311,7 @@ pub async fn post_create_po(
     JsonBody(body): JsonBody<CreatePoRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = create_po(&ctx.db, procure_caller(&ctx), body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -337,7 +322,7 @@ pub async fn patch_po_line_handler(
 ) -> ApiResult<JsonValue> {
     let outcome = patch_po_line(&ctx.db, procure_caller(&ctx), &path.id, path.line_no, body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -348,7 +333,7 @@ pub async fn post_issue_po(
 ) -> ApiResult<JsonValue> {
     let outcome =
         issue_po(&ctx.db, procure_caller(&ctx), &path.id, body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -359,7 +344,7 @@ pub async fn post_expedite_po(
 ) -> ApiResult<JsonValue> {
     let outcome =
         expedite_po(&ctx.db, procure_caller(&ctx), &path.id, body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -370,7 +355,7 @@ pub async fn post_receive_po(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         receive_po(&ctx.db, procure_caller(&ctx), &path.id, body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -381,7 +366,7 @@ pub async fn post_reschedule_po(
 ) -> ApiResult<JsonValue> {
     let outcome =
         reschedule_po(&ctx.db, procure_caller(&ctx), &path.id, body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -392,7 +377,7 @@ pub async fn post_cancel_po(
 ) -> ApiResult<JsonValue> {
     let outcome =
         cancel_po(&ctx.db, procure_caller(&ctx), &path.id, body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -402,7 +387,7 @@ pub async fn post_landed_cost(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         capitalize_landed_cost(&ctx.db, procure_caller(&ctx), body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -412,7 +397,7 @@ pub async fn post_convert_requisitions_to_po(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = convert_requisitions_to_po(&ctx.db, procure_caller(&ctx), body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -423,7 +408,7 @@ pub async fn post_convert_single_requisition_to_po(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = convert_single_requisition_to_po(&ctx.db, procure_caller(&ctx), &path.id, body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -433,7 +418,7 @@ pub async fn post_create_non_stock_pr(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         create_non_stock_pr(&ctx.db, procure_caller(&ctx), body).map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -452,7 +437,7 @@ pub async fn post_create_one_time_vendor_request(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = create_one_time_vendor_request(&ctx.db, procure_caller(&ctx), body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -463,7 +448,7 @@ pub async fn post_approve_one_time_vendor_request(
 ) -> ApiResult<JsonValue> {
     let outcome = approve_one_time_vendor_request(&ctx.db, procure_caller(&ctx), &path.id, body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -474,7 +459,7 @@ pub async fn post_reject_one_time_vendor_request(
 ) -> ApiResult<JsonValue> {
     let outcome = reject_one_time_vendor_request(&ctx.db, procure_caller(&ctx), &path.id, body)
         .map_err(map_procure_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 

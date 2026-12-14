@@ -26,8 +26,8 @@ pub use sync::{
     CreatePaymentLinkInput, IntegrationSyncInput, create_payment_link, sync_provider,
 };
 pub use tax_iris::{
-    Iris1099ExportInput, Iris1099ExportOutput, NachaBatchOutput, NexusEvaluateInput,
-    compute_nexus_summary, evaluate_nexus, export_1099_iris, generate_nacha_batch,
+    NachaBatchOutput, NexusEvaluateInput, compute_nexus_summary, evaluate_nexus,
+    generate_nacha_batch,
 };
 pub use webhooks::{
     WebhookHeaders, WebhookOutcome, WebhookTenantLookup, process_global_webhook,

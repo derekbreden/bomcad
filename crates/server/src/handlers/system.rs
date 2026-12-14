@@ -49,15 +49,10 @@ fn check_needs_setup(app: &App) -> bool {
 
 pub async fn health(ctx: PublicContext) -> ApiResult<HealthStatus> {
     let loopback_enabled = ctx.app.auth().mode().is_local_single_owner();
-    let auth_mode = if loopback_enabled {
-        "local_single_owner"
-    } else {
-        "multi_user"
-    };
     Ok(ApiOk::ok(HealthStatus {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        auth_mode,
+        auth_mode: ctx.app.auth_mode_label(),
         storage_backend: "sqlite_wal",
         loopback_enabled,
         needs_setup: check_needs_setup(&ctx.app),

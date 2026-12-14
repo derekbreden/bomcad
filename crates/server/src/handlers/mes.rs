@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use bomcad_mes::service::{
-    ListMesExecutionsQuery, MesCaller, MesClockRequest, MesOutcome, MesServiceError,
-    list_executions, record_clock,
+    ListMesExecutionsQuery, MesCaller, MesClockRequest, MesServiceError, list_executions,
+    record_clock,
 };
 use serde_json::Value as JsonValue;
 
@@ -9,7 +9,7 @@ use crate::caller::TenantContext;
 use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str};
 
 fn mes_caller(ctx: &TenantContext) -> MesCaller<'_> {
     MesCaller {
@@ -27,21 +27,6 @@ fn map_mes_err(err: MesServiceError) -> ApiError {
             ApiError::custom(StatusCode::CONFLICT, "CONFLICT", msg, None)
         }
         MesServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: MesOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
     }
 }
 
@@ -80,6 +65,6 @@ pub async fn post_mes_clock(
     JsonBody(body): JsonBody<MesClockRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = record_clock(&ctx.db, mes_caller(&ctx), body).map_err(map_mes_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

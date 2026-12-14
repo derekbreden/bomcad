@@ -1,19 +1,37 @@
 use axum::http::{HeaderName, StatusCode};
 use bomcad_books::finance_service::{
     self, AccountantDownloadQuery, ClosePeriodBody, DimensionPnlQuery, Finance1099IrisRequest,
-    FinanceCaller, FinanceConsolidationRequest, FinanceError, FinanceJournalQuery, FinanceOutcome,
+    FinanceCaller, FinanceConsolidationRequest, FinanceError, FinanceJournalQuery,
     PayrollFilingSummaryQuery, ReopenPeriodBody, ReverseJournalBody, StatementsQuery,
     Summary1099Query, TrialBalanceQuery,
 };
+use bomcad_integrations::adapters::sha256_hex;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
 use crate::caller::TenantContext;
 use crate::envelope::{
-    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody,
-    OptionalJsonBody, PathParams, QueryParams, RawBody,
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiOkOrBinary, ApiOkOrBinaryResult, ApiResult,
+    BinaryReply, JsonBody, OptionalJsonBody, PathParams, QueryParams, RawBody,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_i32,
+    qp_str, qp_usize,
+};
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Iris1099Query {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub download: Option<bool>,
+}
+
+impl QuerySchema for Iris1099Query {
+    fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
+        vec![qp_str(reg, "format"), qp_bool(reg, "download")]
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct JournalIdPath {
@@ -54,45 +72,6 @@ fn map_finance_err(err: FinanceError) -> ApiError {
     }
 }
 
-fn emit_outcome(ctx: &TenantContext, outcome: FinanceOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
-}
-
-fn qp_i32(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: i32::schema(reg),
-    }
-}
-
-fn qp_bool(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: bool::schema(reg),
-    }
-}
-
-fn qp_usize(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: usize::schema(reg),
-    }
-}
-
 impl QuerySchema for TrialBalanceQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![qp_str(reg, "company"), qp_str(reg, "as_of")]
@@ -116,6 +95,8 @@ impl QuerySchema for DimensionPnlQuery {
         vec![
             qp_str(reg, "company"),
             qp_str(reg, "dimension"),
+            qp_str(reg, "dimension_key"),
+            qp_str(reg, "dimension_type"),
             qp_str(reg, "basis"),
             qp_str(reg, "from"),
             qp_str(reg, "to"),
@@ -280,15 +261,14 @@ pub async fn get_dimension_pnl(
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
-pub async fn post_consolidation(
-    ctx: TenantContext,
-    OptionalJsonBody(req): OptionalJsonBody<FinanceConsolidationRequest>,
-) -> ApiResult<JsonValue> {
+fn run_consolidation(
+    ctx: &TenantContext,
+    req: &FinanceConsolidationRequest,
+) -> Result<JsonValue, ApiError> {
     let as_of = finance_service::parse_optional_date(req.as_of.as_deref(), "as_of")
         .map_err(map_finance_err)?
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
     let ordered_slugs = finance_service::resolve_consolidation_slugs(ctx.tenant(), &req.tenant_slugs);
-
     let mut authorized_principals = Vec::with_capacity(ordered_slugs.len());
     let mut authorized_dbs = Vec::with_capacity(ordered_slugs.len());
     for slug in &ordered_slugs {
@@ -296,7 +276,6 @@ pub async fn post_consolidation(
         authorized_principals.push(principal);
         authorized_dbs.push((slug.clone(), db));
     }
-
     let callers_and_dbs: Vec<_> = authorized_principals
         .iter()
         .zip(authorized_dbs.iter())
@@ -312,7 +291,6 @@ pub async fn post_consolidation(
             )
         })
         .collect();
-
     let (targets, primary_currency) = finance_service::resolve_consolidation_targets(
         ctx.tenant(),
         &ordered_slugs,
@@ -321,17 +299,23 @@ pub async fn post_consolidation(
         &callers_and_dbs,
     )
     .map_err(map_finance_err)?;
-
     let reporting_currency = req.reporting_currency.unwrap_or(primary_currency);
     let fx = finance_service::parse_fx_table(&req.fx_rates, as_of).map_err(map_finance_err)?;
-
-    let data = ctx.run_verified_consolidation(
+    ctx.run_verified_consolidation(
         &authorized_principals,
         &targets,
         as_of,
         reporting_currency,
         &fx,
-    )?;
+    )
+    .map_err(ApiError::from)
+}
+
+pub async fn post_consolidation(
+    ctx: TenantContext,
+    OptionalJsonBody(req): OptionalJsonBody<FinanceConsolidationRequest>,
+) -> ApiResult<JsonValue> {
+    let data = run_consolidation(&ctx, &req)?;
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -353,7 +337,7 @@ pub async fn post_journal(
     let tenant_dir = ctx.tenant_dir()?;
     let outcome = finance_service::post_journal(&ctx.db, &tenant_dir, finance_caller(&ctx), payload)
         .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -371,7 +355,7 @@ pub async fn post_reverse_journal(
         body,
     )
     .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -389,7 +373,7 @@ pub async fn post_close_period(
         body,
     )
     .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -407,7 +391,7 @@ pub async fn post_reopen_period(
         body,
     )
     .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -436,14 +420,36 @@ pub async fn get_payroll_filing_summary(
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
+fn iris_download_reply(data: &JsonValue) -> BinaryReply {
+    let fmt = data["format"].as_str().unwrap_or("csv");
+    let tax_year = data["tax_year"].as_i64().unwrap_or(0);
+    let content = data["content"].as_str().unwrap_or("");
+    let (content_type, ext) = if fmt == "xml" {
+        ("application/xml; charset=utf-8", "xml")
+    } else {
+        ("text/csv; charset=utf-8", "csv")
+    };
+    let bytes = content.as_bytes().to_vec();
+    let digest = sha256_hex(&bytes);
+    BinaryReply::new(content_type, format!("iris-1099-{tax_year}.{ext}"), bytes)
+        .with_header(HeaderName::from_static("x-bomcad-sha256"), &digest)
+}
+
 pub async fn post_1099_iris(
     ctx: TenantContext,
-    OptionalJsonBody(req): OptionalJsonBody<Finance1099IrisRequest>,
-) -> ApiResult<JsonValue> {
+    QueryParams(query): QueryParams<Iris1099Query>,
+    OptionalJsonBody(mut req): OptionalJsonBody<Finance1099IrisRequest>,
+) -> ApiOkOrBinaryResult<JsonValue> {
+    if let Some(fmt) = query.format {
+        req.format = Some(fmt);
+    }
     let tenant_dir = ctx.tenant_dir()?;
     let data = finance_service::post_1099_iris(&ctx.db, &tenant_dir, finance_caller(&ctx), req)
         .map_err(map_finance_err)?;
-    Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
+    if query.download == Some(true) {
+        return Ok(ApiOkOrBinary::Binary(iris_download_reply(&data)));
+    }
+    Ok(ApiOkOrBinary::Json(ApiOk::ok(data).with_tenant(ctx.tenant())))
 }
 
 pub async fn post_books_op(
@@ -461,7 +467,7 @@ pub async fn post_books_op(
         params,
     )
     .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -496,6 +502,6 @@ pub async fn post_cpa_adjustments(
         &raw.bytes,
     )
     .map_err(map_finance_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }

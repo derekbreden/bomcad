@@ -89,14 +89,11 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
         "/api/tenants/{tenant}/files/{file_id}/checkout",
         "/api/tenants/{tenant}/files/{file_id}/checkin",
         "/api/tenants/{tenant}/files/{file_id}/undo-checkout",
-        "/api/tenants/{tenant}/cad/files/{file_id}/undo-checkout",
         "/api/tenants/{tenant}/files/{file_id}/force-unlock",
-        "/api/tenants/{tenant}/cad/files/{file_id}/force-unlock",
         "/api/tenants/{tenant}/files/{file_id}/revise",
         "/api/tenants/{tenant}/files/{file_id}/transition",
         "/api/tenants/{tenant}/files/{file_id}/history",
         "/api/tenants/{tenant}/files/{file_id}/references",
-        "/api/tenants/{tenant}/cad/files/{file_id}/references",
         "/api/tenants/{tenant}/files/{file_id}/balloons",
         "/api/tenants/{tenant}/files/{file_id}/balloons/{balloon_id}",
         "/api/tenants/{tenant}/files/{file_id}/redlines",
@@ -403,7 +400,7 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
         &router,
         json_req(
             Method::POST,
-            &format!("/api/tenants/cad-pdm-co/cad/files/{file_id}/undo-checkout"),
+            &format!("/api/tenants/cad-pdm-co/files/{file_id}/undo-checkout"),
             None,
             Some(&eng_cookie),
             Some(json!({})),
@@ -412,7 +409,7 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
     .await;
     assert_eq!(st, StatusCode::OK, "undo={undo_body}");
 
-    // Re-checkout, verify engineer cannot force-unlock, admin can via alias.
+    // Re-checkout, verify engineer cannot force-unlock, admin can.
     let (st, _, _) = send_json(
         &router,
         json_req(
@@ -443,7 +440,7 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
         &router,
         json_req(
             Method::POST,
-            &format!("/api/tenants/cad-pdm-co/cad/files/{file_id}/force-unlock"),
+            &format!("/api/tenants/cad-pdm-co/files/{file_id}/force-unlock"),
             Some(&owner_auth),
             None,
             Some(json!({ "reason": "Engineer out of office" })),
@@ -554,7 +551,7 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
         &router,
         json_req(
             Method::GET,
-            &format!("/api/tenants/cad-pdm-co/cad/files/{rev_b_id}/references"),
+            &format!("/api/tenants/cad-pdm-co/files/{rev_b_id}/references"),
             None,
             Some(&auditor_cookie),
             None,

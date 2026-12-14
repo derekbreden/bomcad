@@ -11,7 +11,7 @@ use bomcad_cad_bridge::service::vault::{
     revise_file, transition_file, undo_checkout, upload_file,
 };
 use bomcad_cad_bridge::service::{
-    CadBinaryReply, CadCaller, CadOutcome, CadServiceError, CompanyOnlyQuery,
+    CadBinaryReply, CadCaller, CadServiceError, CompanyOnlyQuery,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -21,7 +21,10 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody,
     OptionalJsonBody, PathParams, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str, qp_str_req,
+    qp_u32,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct FileIdPath {
@@ -63,13 +66,6 @@ pub(crate) fn map_cad_err(err: CadServiceError) -> ApiError {
     }
 }
 
-pub(crate) fn emit_cad_outcome(ctx: &TenantContext, outcome: CadOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
 pub(crate) fn with_cad_caller<T, F>(ctx: &TenantContext, f: F) -> Result<T, ApiError>
 where
     F: FnOnce(&CadCaller<'_>) -> Result<T, CadServiceError>,
@@ -101,28 +97,20 @@ pub(crate) fn into_binary_reply(reply: CadBinaryReply, fallback_name: String) ->
     out
 }
 
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str, required: bool) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required,
-        schema: String::schema(reg),
-    }
-}
-
 impl QuerySchema for CompanyOnlyQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![qp_str(reg, "company", false)]
+        vec![qp_str(reg, "company")]
     }
 }
 
 impl QuerySchema for ListTenantFilesQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![
-            qp_str(reg, "company", false),
-            qp_str(reg, "linked_entity_kind", false),
-            qp_str(reg, "linked_entity_id", false),
-            qp_str(reg, "pdm_state", false),
-            qp_str(reg, "doc_number", false),
+            qp_str(reg, "company"),
+            qp_str(reg, "linked_entity_kind"),
+            qp_str(reg, "linked_entity_id"),
+            qp_str(reg, "pdm_state"),
+            qp_str(reg, "doc_number"),
         ]
     }
 }
@@ -130,15 +118,11 @@ impl QuerySchema for ListTenantFilesQuery {
 impl QuerySchema for DrawingRedlinesQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![
-            qp_str(reg, "company", false),
-            QueryParamSpec {
-                name: "page",
-                required: false,
-                schema: u32::schema(reg),
-            },
-            qp_str(reg, "status", false),
-            qp_str(reg, "kind", false),
-            qp_str(reg, "eco_id", false),
+            qp_str(reg, "company"),
+            qp_u32(reg, "page"),
+            qp_str(reg, "status"),
+            qp_str(reg, "kind"),
+            qp_str(reg, "eco_id"),
         ]
     }
 }
@@ -146,9 +130,9 @@ impl QuerySchema for DrawingRedlinesQuery {
 impl QuerySchema for CompareDrawingsQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![
-            qp_str(reg, "company", false),
-            qp_str(reg, "before_file_id", true),
-            qp_str(reg, "after_file_id", true),
+            qp_str(reg, "company"),
+            qp_str_req(reg, "before_file_id"),
+            qp_str_req(reg, "after_file_id"),
         ]
     }
 }
@@ -310,7 +294,7 @@ pub async fn post_upload_file(
     JsonBody(body): JsonBody<UploadTenantFileRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| upload_file(&ctx.db, caller, body))?;
-    Ok(ApiCreated::new(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_list_files(
@@ -318,7 +302,7 @@ pub async fn get_list_files(
     QueryParams(query): QueryParams<ListTenantFilesQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| list_files(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_download_file(
@@ -340,7 +324,7 @@ pub async fn post_checkout_file(
     let outcome = with_cad_caller(&ctx, |caller| {
         checkout_file(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_checkin_file(
@@ -351,7 +335,7 @@ pub async fn post_checkin_file(
     let outcome = with_cad_caller(&ctx, |caller| {
         checkin_file(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_undo_checkout(
@@ -362,7 +346,7 @@ pub async fn post_undo_checkout(
     let outcome = with_cad_caller(&ctx, |caller| {
         undo_checkout(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_force_unlock(
@@ -373,7 +357,7 @@ pub async fn post_force_unlock(
     let outcome = with_cad_caller(&ctx, |caller| {
         force_unlock(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_revise_file(
@@ -384,7 +368,7 @@ pub async fn post_revise_file(
     let outcome = with_cad_caller(&ctx, |caller| {
         revise_file(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiCreated::new(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_transition_file(
@@ -395,7 +379,7 @@ pub async fn post_transition_file(
     let outcome = with_cad_caller(&ctx, |caller| {
         transition_file(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_file_history_view(
@@ -406,7 +390,7 @@ pub async fn get_file_history_view(
     let outcome = with_cad_caller(&ctx, |caller| {
         get_file_history(&ctx.db, caller, &path.file_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_file_references_view(
@@ -417,7 +401,7 @@ pub async fn get_file_references_view(
     let outcome = with_cad_caller(&ctx, |caller| {
         get_file_references(&ctx.db, caller, &path.file_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_file_balloons(
@@ -428,7 +412,7 @@ pub async fn get_file_balloons(
     let outcome = with_cad_caller(&ctx, |caller| {
         list_balloons(&ctx.db, caller, &path.file_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_file_balloon(
@@ -439,7 +423,7 @@ pub async fn post_file_balloon(
     let outcome = with_cad_caller(&ctx, |caller| {
         upsert_balloon(&ctx.db, caller, &path.file_id, body)
     })?;
-    Ok(ApiCreated::new(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn delete_file_balloon(
@@ -450,7 +434,7 @@ pub async fn delete_file_balloon(
     let outcome = with_cad_caller(&ctx, |caller| {
         delete_balloon(&ctx.db, caller, &path.file_id, &path.balloon_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_file_redlines(
@@ -461,7 +445,7 @@ pub async fn get_file_redlines(
     let outcome = with_cad_caller(&ctx, |caller| {
         list_redlines(&ctx.db, caller, &path.file_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_file_redline(
@@ -473,7 +457,7 @@ pub async fn post_file_redline(
     let outcome = with_cad_caller(&ctx, |caller| {
         create_redline(&ctx.db, caller, &path.file_id, &query, body)
     })?;
-    Ok(ApiCreated::new(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn patch_file_redline(
@@ -485,7 +469,7 @@ pub async fn patch_file_redline(
     let outcome = with_cad_caller(&ctx, |caller| {
         patch_redline(&ctx.db, caller, &path.file_id, &path.redline_id, &query, body)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn delete_file_redline(
@@ -496,7 +480,7 @@ pub async fn delete_file_redline(
     let outcome = with_cad_caller(&ctx, |caller| {
         delete_redline(&ctx.db, caller, &path.file_id, &path.redline_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_compare_drawings(
@@ -504,5 +488,5 @@ pub async fn get_compare_drawings(
     QueryParams(query): QueryParams<CompareDrawingsQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_cad_caller(&ctx, |caller| compare_drawings(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_cad_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_event)).with_tenant(ctx.tenant()))
 }

@@ -749,10 +749,10 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         &r_8d_patch,
     );
 
-    let (st, _, r_8d_put) = send_json(
+    let (st, _, r_8d_merge) = send_json(
         &router,
         json_req(
-            Method::PUT,
+            Method::PATCH,
             &format!("/api/tenants/qm-fresh/quality/capas/{capa_id}/8d"),
             None,
             Some(&eng_cookie),
@@ -763,17 +763,17 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         ),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{r_8d_put}");
+    assert_eq!(st, StatusCode::OK, "{r_8d_merge}");
     assert_eq!(
-        r_8d_put["data"]["capa"]["disciplines_8d"]["d7_preventive_measures"],
+        r_8d_merge["data"]["capa"]["disciplines_8d"]["d7_preventive_measures"],
         "SPC control chart on bore"
     );
     assert_matches_openapi(
         &spec,
         "/api/tenants/{tenant}/quality/capas/{id}/8d",
-        Method::PUT,
+        Method::PATCH,
         st,
-        &r_8d_put,
+        &r_8d_merge,
     );
 
     let (st, _, r_capa_eco) = send_json(
@@ -878,7 +878,7 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         &r_vc_ok,
     );
 
-    // Exercise GET /quality/capas and POST /close alias validation error (400).
+    // Exercise GET /quality/capas and POST /verify-close validation error (400).
     let (st, _, r_capas) = send_json(
         &router,
         json_req(
@@ -904,7 +904,7 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
         &router,
         json_req(
             Method::POST,
-            &format!("/api/tenants/qm-fresh/quality/capas/{capa_id}/close"),
+            &format!("/api/tenants/qm-fresh/quality/capas/{capa_id}/verify-close"),
             None,
             Some(&qa_cookie),
             Some(json!({ "company": "QM01" })),

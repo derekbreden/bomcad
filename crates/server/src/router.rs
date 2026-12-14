@@ -13,7 +13,8 @@ use axum::routing::MethodRouter;
 use crate::caller::{Access, RouteGate};
 use crate::envelope::ApiError;
 use crate::schema::{
-    ContractInput, ContractReply, HandlerContract, InputContract, QueryParamSpec, SchemaRegistry,
+    ContractInput, ContractReply, HandlerContract, InputContract, QueryParamSpec,
+    RequestBodyContract, SchemaRegistry,
 };
 use crate::state::App;
 
@@ -96,11 +97,11 @@ pub struct ViaBody;
 
 fn apply_input(
     input: Option<InputContract>,
-    request_body: &mut Option<serde_json::Value>,
+    request_body: &mut Option<RequestBodyContract>,
     query_params: &mut Vec<QueryParamSpec>,
 ) {
     match input {
-        Some(InputContract::Body(schema)) => *request_body = Some(schema),
+        Some(InputContract::Body(body)) => *request_body = Some(body),
         Some(InputContract::Query(params)) => query_params.extend(params),
         None => {}
     }

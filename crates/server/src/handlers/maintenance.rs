@@ -1,8 +1,7 @@
 use axum::http::StatusCode;
 use bomcad_maintenance::service::{
-    ListBreakdownsQuery, MaintenanceCaller, MaintenanceOutcome, MaintenanceServiceError,
-    ReportBreakdownRequest, ResolveBreakdownRequest, list_breakdowns, report_breakdown,
-    resolve_breakdown,
+    ListBreakdownsQuery, MaintenanceCaller, MaintenanceServiceError, ReportBreakdownRequest,
+    ResolveBreakdownRequest, list_breakdowns, report_breakdown, resolve_breakdown,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -12,7 +11,9 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, OptionalJsonBody,
     PathParams, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_str,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct BreakdownIdPath {
@@ -37,29 +38,6 @@ fn map_maint_err(err: MaintenanceServiceError) -> ApiError {
             ApiError::custom(StatusCode::CONFLICT, "CONFLICT", msg, None)
         }
         MaintenanceServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: MaintenanceOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
-}
-
-fn qp_bool(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: bool::schema(reg),
     }
 }
 
@@ -122,7 +100,7 @@ pub async fn post_report_breakdown(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         report_breakdown(&ctx.db, maintenance_caller(&ctx), body).map_err(map_maint_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -133,6 +111,6 @@ pub async fn post_resolve_breakdown(
 ) -> ApiResult<JsonValue> {
     let outcome = resolve_breakdown(&ctx.db, maintenance_caller(&ctx), &path.id, body)
         .map_err(map_maint_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }

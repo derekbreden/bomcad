@@ -18,7 +18,7 @@ use bomcad_ecm::service::workflows::{
     ListWorkflowsQuery, UpsertEcoWorkflowRequest, WorkflowAuditQuery, create_workflow,
     delete_workflow, get_workflows_audit, list_workflows, update_workflow,
 };
-use bomcad_ecm::service::{EcmCaller, EcmOutcome, EcmServiceError};
+use bomcad_ecm::service::{EcmCaller, EcmServiceError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -27,7 +27,7 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, OptionalJsonBody,
     PathParams, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_str};
 
 #[derive(Debug, Deserialize)]
 pub struct WorkflowIdPath {
@@ -63,13 +63,6 @@ fn map_ecm_err(err: EcmServiceError) -> ApiError {
     }
 }
 
-fn emit_ecm_outcome(ctx: &TenantContext, outcome: EcmOutcome) -> JsonValue {
-    for ev in outcome.notify_events {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
 fn with_ecm_caller<T, F>(ctx: &TenantContext, f: F) -> Result<T, ApiError>
 where
     F: FnOnce(&EcmCaller<'_>) -> Result<T, EcmServiceError>,
@@ -92,14 +85,6 @@ where
         member_names: &member_names,
     };
     f(&caller).map_err(map_ecm_err)
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
 }
 
 impl QuerySchema for ListWorkflowsQuery {
@@ -375,7 +360,7 @@ pub async fn post_cad_compare_eco(
     JsonBody(body): JsonBody<CompareEcoRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| compare_eco(&ctx.db, caller, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_workflows(
@@ -383,7 +368,7 @@ pub async fn get_ecm_workflows(
     QueryParams(query): QueryParams<ListWorkflowsQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| list_workflows(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_workflow(
@@ -391,7 +376,7 @@ pub async fn post_ecm_workflow(
     JsonBody(body): JsonBody<UpsertEcoWorkflowRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| create_workflow(&ctx.db, caller, body))?;
-    Ok(ApiCreated::new(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_workflows_audit(
@@ -399,7 +384,7 @@ pub async fn get_ecm_workflows_audit(
     QueryParams(query): QueryParams<WorkflowAuditQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| get_workflows_audit(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn put_ecm_workflow(
@@ -410,7 +395,7 @@ pub async fn put_ecm_workflow(
     let outcome = with_ecm_caller(&ctx, |caller| {
         update_workflow(&ctx.db, caller, &path.workflow_id, body)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn delete_ecm_workflow(
@@ -421,7 +406,7 @@ pub async fn delete_ecm_workflow(
     let outcome = with_ecm_caller(&ctx, |caller| {
         delete_workflow(&ctx.db, caller, &path.workflow_id, &query)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_ecos(
@@ -429,7 +414,7 @@ pub async fn get_ecm_ecos(
     QueryParams(query): QueryParams<ListEcosQuery>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| list_ecos(&ctx.db, caller, &query))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco(
@@ -437,7 +422,7 @@ pub async fn post_ecm_eco(
     JsonBody(body): JsonBody<CreateEcoRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| create_eco(&ctx.db, caller, body))?;
-    Ok(ApiCreated::new(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn patch_ecm_eco(
@@ -446,7 +431,7 @@ pub async fn patch_ecm_eco(
     JsonBody(body): JsonBody<PatchEcoRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| patch_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_eco_detail(
@@ -456,7 +441,7 @@ pub async fn get_ecm_eco_detail(
 ) -> ApiResult<JsonValue> {
     let outcome =
         with_ecm_caller(&ctx, |caller| get_eco_detail(&ctx.db, caller, &path.id, &query))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_submit(
@@ -465,7 +450,7 @@ pub async fn post_ecm_eco_submit(
     OptionalJsonBody(body): OptionalJsonBody<SubmitEcoRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| submit_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_approve(
@@ -474,7 +459,7 @@ pub async fn post_ecm_eco_approve(
     OptionalJsonBody(body): OptionalJsonBody<ApproveEcoRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| approve_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_reject(
@@ -483,7 +468,7 @@ pub async fn post_ecm_eco_reject(
     JsonBody(body): JsonBody<RejectEcoRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| reject_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_request_changes(
@@ -494,7 +479,7 @@ pub async fn post_ecm_eco_request_changes(
     let outcome = with_ecm_caller(&ctx, |caller| {
         request_changes_eco(&ctx.db, caller, &path.id, body)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_implement(
@@ -504,7 +489,7 @@ pub async fn post_ecm_eco_implement(
 ) -> ApiResult<JsonValue> {
     let outcome =
         with_ecm_caller(&ctx, |caller| implement_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_signoff(
@@ -513,7 +498,7 @@ pub async fn post_ecm_eco_signoff(
     JsonBody(body): JsonBody<EcoSignoffRequest>,
 ) -> ApiResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| signoff_eco(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn patch_ecm_eco_checklist_item(
@@ -524,7 +509,7 @@ pub async fn patch_ecm_eco_checklist_item(
     let outcome = with_ecm_caller(&ctx, |caller| {
         patch_checklist_item(&ctx.db, caller, &path.id, &path.item_id, body)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_eco_comments(
@@ -534,7 +519,7 @@ pub async fn get_ecm_eco_comments(
 ) -> ApiResult<JsonValue> {
     let outcome =
         with_ecm_caller(&ctx, |caller| list_comments(&ctx.db, caller, &path.id, &query))?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_comment(
@@ -544,7 +529,7 @@ pub async fn post_ecm_eco_comment(
 ) -> ApiCreatedResult<JsonValue> {
     let outcome =
         with_ecm_caller(&ctx, |caller| create_comment(&ctx.db, caller, &path.id, body))?;
-    Ok(ApiCreated::new(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_push_work_orders(
@@ -555,7 +540,7 @@ pub async fn post_ecm_eco_push_work_orders(
     let outcome = with_ecm_caller(&ctx, |caller| {
         push_work_orders(&ctx.db, caller, &path.id, body)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn post_ecm_eco_link_sales_order(
@@ -567,7 +552,7 @@ pub async fn post_ecm_eco_link_sales_order(
     let outcome = with_ecm_caller(&ctx, |caller| {
         link_sales_order(&ctx.db, caller, &path.id, &query, body)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 
 pub async fn get_ecm_eco_special_order_impact(
@@ -578,5 +563,5 @@ pub async fn get_ecm_eco_special_order_impact(
     let outcome = with_ecm_caller(&ctx, |caller| {
         get_special_order_impact(&ctx.db, caller, &path.id, &query)
     })?;
-    Ok(ApiOk::ok(emit_ecm_outcome(&ctx, outcome)).with_tenant(ctx.tenant()))
+    Ok(ApiOk::ok(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }

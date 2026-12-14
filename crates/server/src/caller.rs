@@ -14,8 +14,8 @@ use bomcad_auth::{
 };
 use bomcad_cad_bridge::service::CadHostRoots;
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, ErpError, ErpResult, FxTable, Permission, PlantId, Role,
-    capabilities_for_actor,
+    Actor, CapabilityMap, CompanyCode, Currency, ErpError, ErpResult, FxTable, Permission, PlantId,
+    Role, capabilities_for_actor,
 };
 use bomcad_integrations::service::{
     IntegrationResult, WebhookHeaders, WebhookOutcome, process_global_webhook,
@@ -275,6 +275,35 @@ impl Session {
         Ok(views)
     }
 
+    pub fn default_capabilities(&self, memberships: &[MembershipView]) -> CapabilityMap {
+        if self.app.auth().mode().is_local_single_owner() && self.is_local_owner && !self.is_agent {
+            let mut admin_actor = Actor::system_admin(&self.user.user_id);
+            admin_actor.display_name = self.user.display_name.clone();
+            return capabilities_for_actor(&admin_actor, false);
+        }
+        if self.is_agent {
+            let agent_actor = Actor {
+                id: self.user.user_id.clone(),
+                display_name: self.user.display_name.clone(),
+                roles: vec![Role::Agent],
+                allowed_companies: Vec::new(),
+                allowed_plants: Vec::new(),
+            };
+            return capabilities_for_actor(&agent_actor, true);
+        }
+        if let Some(first) = memberships.first() {
+            return first.capabilities.clone();
+        }
+        let empty_actor = Actor {
+            id: self.user.user_id.clone(),
+            display_name: self.user.display_name.clone(),
+            roles: Vec::new(),
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        capabilities_for_actor(&empty_actor, false)
+    }
+
     pub fn seed_sample(&self, req: &SeedSampleRequest) -> SampleResult<(bool, JsonValue)> {
         self.app.seed_sample_for_user(
             &self.user.user_id,
@@ -386,6 +415,15 @@ impl TenantContext {
         {
             map.insert(self.principal.user_id.clone(), label);
         }
+        if let AuthMode::LocalSingleOwner {
+            owner_user_id,
+            owner_display_name,
+            ..
+        } = self.app.auth().mode()
+            && let Some(label) = pick_human_label(owner_display_name, "")
+        {
+            map.entry(owner_user_id.clone()).or_insert(label);
+        }
         map
     }
 
@@ -413,6 +451,17 @@ impl TenantContext {
 
     pub fn publish_event(&self, payload: JsonValue) {
         self.app.publish_tenant_event(self.tenant(), payload);
+    }
+
+    pub fn emit_events(
+        &self,
+        data: JsonValue,
+        events: impl IntoIterator<Item = JsonValue>,
+    ) -> JsonValue {
+        for ev in events {
+            self.publish_event(ev);
+        }
+        data
     }
 
     /// Verifies that the current caller also holds `Permission::ReadAll` on `slug` and opens
@@ -630,10 +679,10 @@ impl RouteGate for TenantGate {
     }
 
     fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, TenantContext> {
-        let perms = self.permissions;
+        let req = TenantRequirement::Permissions(self.permissions);
         let allow_agent = self.allow_agent;
         let extract = self.extract;
-        Box::pin(verify_tenant_request(app, parts, perms, allow_agent, extract))
+        Box::pin(verify_tenant_request(app, parts, req, allow_agent, extract))
     }
 }
 
@@ -656,16 +705,10 @@ impl RouteGate for TenantRolesGate {
     }
 
     fn authorize<'a>(&'a self, app: &'a App, parts: &'a mut Parts) -> GateFuture<'a, TenantContext> {
-        let roles = self.roles;
+        let req = TenantRequirement::Roles(self.roles);
         let allow_agent = self.allow_agent;
         let extract = self.extract;
-        Box::pin(verify_tenant_roles_request(
-            app,
-            parts,
-            roles,
-            allow_agent,
-            extract,
-        ))
+        Box::pin(verify_tenant_request(app, parts, req, allow_agent, extract))
     }
 }
 
@@ -743,10 +786,16 @@ fn verify_session_request(
     })
 }
 
+#[derive(Clone, Copy)]
+enum TenantRequirement {
+    Permissions(&'static [Permission]),
+    Roles(&'static [Role]),
+}
+
 async fn verify_tenant_request(
     app: &App,
     parts: &mut Parts,
-    required_permissions: &'static [Permission],
+    requirement: TenantRequirement,
     allow_agent: bool,
     extract: CredentialsExtractor,
 ) -> Result<TenantContext, ApiError> {
@@ -790,90 +839,23 @@ async fn verify_tenant_request(
         ));
     }
 
-    let has_perm = required_permissions
-        .iter()
-        .any(|p| principal.actor.has_permission(*p));
-    if !has_perm {
+    let authorized = match requirement {
+        TenantRequirement::Permissions(perms) => {
+            perms.iter().any(|p| principal.actor.has_permission(*p))
+        }
+        TenantRequirement::Roles(roles) => {
+            principal.actor.roles.iter().any(|r| roles.contains(r))
+        }
+    };
+    if !authorized {
+        let kind = match requirement {
+            TenantRequirement::Permissions(_) => "permission",
+            TenantRequirement::Roles(_) => "role",
+        };
         return Err(ApiError::forbidden(
             "INSUFFICIENT_PERMISSION",
             format!(
-                "actor '{}' lacks required permission on tenant '{tenant}'",
-                principal.actor.id
-            ),
-        ));
-    }
-
-    let db = match app.open_verified_tenant(&principal) {
-        Ok(db) => db,
-        Err(ErpError::NotFound(msg)) => return Err(ApiError::not_found("TENANT_NOT_FOUND", msg)),
-        Err(other) => return Err(other.into()),
-    };
-
-    Ok(TenantContext {
-        app: app.clone(),
-        principal,
-        db,
-        _sealed: Sealed,
-    })
-}
-
-async fn verify_tenant_roles_request(
-    app: &App,
-    parts: &mut Parts,
-    required_roles: &'static [Role],
-    allow_agent: bool,
-    extract: CredentialsExtractor,
-) -> Result<TenantContext, ApiError> {
-    let raw_params = RawPathParams::from_request_parts(parts, app)
-        .await
-        .map_err(|e| ApiError::validation(e.to_string()))?;
-    let tenant = raw_params
-        .iter()
-        .find(|(k, _)| *k == "tenant")
-        .map(|(_, v)| v.to_string())
-        .ok_or_else(|| ApiError::validation("missing required 'tenant' path parameter"))?;
-
-    let (cookie, bearer) = extract(&parts.headers);
-    if cookie.is_none() && bearer.is_none() {
-        return Err(ApiError::unauthenticated("authentication required"));
-    }
-
-    let principal = match app.auth().verify_credentials(cookie, bearer, &tenant) {
-        Ok(p) => p,
-        Err(ErpError::Unauthorized { permission, .. })
-            if matches!(
-                permission.as_str(),
-                "tenant_access" | "company_scope" | "plant_scope"
-            ) =>
-        {
-            return Err(ApiError::forbidden(
-                "TENANT_ACCESS_DENIED",
-                format!("caller does not have access to tenant '{tenant}'"),
-            ));
-        }
-        Err(ErpError::Unauthorized { .. }) => {
-            return Err(ApiError::unauthenticated("invalid or expired credentials"));
-        }
-        Err(other) => return Err(other.into()),
-    };
-
-    if principal.is_agent && !allow_agent {
-        return Err(ApiError::forbidden(
-            "INSUFFICIENT_PERMISSION",
-            "agent tokens are not permitted on this human-only endpoint",
-        ));
-    }
-
-    let has_role = principal
-        .actor
-        .roles
-        .iter()
-        .any(|r| required_roles.contains(r));
-    if !has_role {
-        return Err(ApiError::forbidden(
-            "INSUFFICIENT_PERMISSION",
-            format!(
-                "actor '{}' lacks required role on tenant '{tenant}'",
+                "actor '{}' lacks required {kind} on tenant '{tenant}'",
                 principal.actor.id
             ),
         ));

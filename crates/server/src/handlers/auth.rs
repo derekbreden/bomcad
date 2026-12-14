@@ -4,7 +4,7 @@ use bomcad_auth::{
     ApiTokenRecord, AuthMethod, AuthMode, MintedSession, format_clear_session_cookie,
     format_session_set_cookie,
 };
-use bomcad_erp_core::{Actor, CapabilityMap, CompanyCode, PlantId, Role, capabilities_for_actor};
+use bomcad_erp_core::{CapabilityMap, CompanyCode, PlantId, Role};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -123,20 +123,23 @@ pub struct TokenPath {
     pub token_id: String,
 }
 
-fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionReply> {
+fn format_session_cookie_header(app: &App, raw_token: &str) -> Result<HeaderValue, ApiError> {
     let cookie = format_session_set_cookie(
-        &session.raw_token,
+        raw_token,
         app.auth().session_ttl_secs(),
         app.secure_cookies(),
     );
-    let header_val = HeaderValue::from_str(&cookie)
-        .map_err(|_| ApiError::internal("failed to format session cookie"))?;
+    HeaderValue::from_str(&cookie)
+        .map_err(|_| ApiError::internal("failed to format session cookie"))
+}
+
+fn build_session_payload(app: &App, session: MintedSession) -> Result<(SessionReply, HeaderValue), ApiError> {
+    let header_val = format_session_cookie_header(app, &session.raw_token)?;
     let is_local_owner = matches!(
         app.auth().mode(),
         AuthMode::LocalSingleOwner { owner_user_id, .. } if owner_user_id == &session.user_id
     );
-    let user_rec = app.auth().store().get_user_by_id(&session.user_id)?;
-    let (email, display_name) = match user_rec {
+    let (email, display_name) = match app.auth().store().get_user_by_id(&session.user_id)? {
         Some(u) => (u.email, u.display_name),
         None => (
             format!("{}@local.bomcad", session.user_id),
@@ -152,7 +155,7 @@ fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionR
         .into_iter()
         .map(|t| t.slug)
         .collect();
-    Ok(ApiOk::ok(SessionReply {
+    let reply = SessionReply {
         user: RegisteredUserView {
             user_id: session.user_id.clone(),
             email,
@@ -161,15 +164,40 @@ fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionR
         user_id: session.user_id,
         tenants,
         expires_at: session.expires_at,
-    })
-    .with_header(SET_COOKIE, header_val))
+    };
+    Ok((reply, header_val))
+}
+
+fn session_cookie_reply(app: &App, session: MintedSession) -> ApiResult<SessionReply> {
+    let (reply, header_val) = build_session_payload(app, session)?;
+    Ok(ApiOk::ok(reply).with_header(SET_COOKIE, header_val))
+}
+
+fn resolve_token_expiry(
+    expires_at: Option<DateTime<Utc>>,
+    expires_in_days: Option<i64>,
+) -> Result<Option<DateTime<Utc>>, ApiError> {
+    match (expires_at, expires_in_days) {
+        (Some(dt), _) => Ok(Some(dt)),
+        (None, Some(days)) => {
+            if !(1..=365).contains(&days) {
+                return Err(ApiError::validation(
+                    "expires_in_days must be between 1 and 365",
+                ));
+            }
+            let delta = Duration::try_days(days)
+                .ok_or_else(|| ApiError::validation("expires_in_days out of range"))?;
+            Ok(Some(Utc::now() + delta))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 pub async fn register(
     ctx: PublicContext,
     JsonBody(req): JsonBody<RegisterRequest>,
 ) -> ApiCreatedResult<RegisterReply> {
-    let user = ctx
+    let _user = ctx
         .app
         .auth()
         .register_user(&req.email, &req.display_name, &req.password)?;
@@ -177,21 +205,11 @@ pub async fn register(
         .app
         .auth()
         .authenticate_password(&req.email, &req.password)?;
-    let cookie = format_session_set_cookie(
-        &session.raw_token,
-        ctx.app.auth().session_ttl_secs(),
-        ctx.app.secure_cookies(),
-    );
-    let header_val = HeaderValue::from_str(&cookie)
-        .map_err(|_| ApiError::internal("failed to format session cookie"))?;
+    let (reply, header_val) = build_session_payload(&ctx.app, session)?;
     Ok(ApiCreated::new(RegisterReply {
-        user: RegisteredUserView {
-            user_id: user.user_id,
-            email: user.email,
-            display_name: user.display_name,
-        },
-        tenants: Vec::new(),
-        expires_at: session.expires_at,
+        user: reply.user,
+        tenants: reply.tenants,
+        expires_at: reply.expires_at,
     })
     .with_header(SET_COOKIE, header_val))
 }
@@ -233,45 +251,13 @@ pub async fn logout(ctx: PublicContext, SessionCookie(raw): SessionCookie) -> Ap
 
 pub async fn me(session: Session) -> ApiResult<MeReply> {
     let memberships = session.memberships()?;
-    let tenants: Vec<String> = session
+    let tenants = session
         .list_tenants()?
         .into_iter()
         .map(|t| t.slug)
         .collect();
-    let is_local_single_owner = session.app.auth().mode().is_local_single_owner();
-    let auth_mode = if is_local_single_owner {
-        "local_single_owner"
-    } else {
-        "multi_user"
-    };
-    let default_capabilities = if is_local_single_owner
-        && session.is_local_owner
-        && !session.is_agent
-    {
-        let mut admin_actor = Actor::system_admin(&session.user.user_id);
-        admin_actor.display_name = session.user.display_name.clone();
-        capabilities_for_actor(&admin_actor, false)
-    } else if session.is_agent {
-        let agent_actor = Actor {
-            id: session.user.user_id.clone(),
-            display_name: session.user.display_name.clone(),
-            roles: vec![Role::Agent],
-            allowed_companies: Vec::new(),
-            allowed_plants: Vec::new(),
-        };
-        capabilities_for_actor(&agent_actor, true)
-    } else if let Some(first) = memberships.first() {
-        first.capabilities.clone()
-    } else {
-        let empty_actor = Actor {
-            id: session.user.user_id.clone(),
-            display_name: session.user.display_name.clone(),
-            roles: Vec::new(),
-            allowed_companies: Vec::new(),
-            allowed_plants: Vec::new(),
-        };
-        capabilities_for_actor(&empty_actor, false)
-    };
+    let default_capabilities = session.default_capabilities(&memberships);
+    let auth_mode = session.app.auth_mode_label();
     Ok(ApiOk::ok(MeReply {
         user: RegisteredUserView {
             user_id: session.user.user_id.clone(),
@@ -303,20 +289,7 @@ pub async fn mint_token(
     ctx: TenantContext,
     JsonBody(req): JsonBody<MintTokenRequest>,
 ) -> ApiCreatedResult<MintedTokenReply> {
-    let expires_at = match (req.expires_at, req.expires_in_days) {
-        (Some(dt), _) => Some(dt),
-        (None, Some(days)) => {
-            if !(1..=365).contains(&days) {
-                return Err(ApiError::validation(
-                    "expires_in_days must be between 1 and 365",
-                ));
-            }
-            let delta = Duration::try_days(days)
-                .ok_or_else(|| ApiError::validation("expires_in_days out of range"))?;
-            Some(Utc::now() + delta)
-        }
-        (None, None) => None,
-    };
+    let expires_at = resolve_token_expiry(req.expires_at, req.expires_in_days)?;
     let minted = if req.is_agent {
         ctx.app.auth().mint_agent_token(
             &ctx.principal.user_id,

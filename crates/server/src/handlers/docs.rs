@@ -21,7 +21,9 @@ use serde_json::Value as JsonValue;
 
 use crate::caller::TenantContext;
 use crate::envelope::{ApiError, BinaryReply, JsonBody, PathParams, QueryParams};
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_f64, qp_str,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct DocumentIdPath {
@@ -61,30 +63,6 @@ where
     };
     let artifact = f(caller).map_err(map_docs_err)?;
     Ok(pdf_reply(artifact))
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
-}
-
-fn qp_bool(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: bool::schema(reg),
-    }
-}
-
-fn qp_f64(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: f64::schema(reg),
-    }
 }
 
 impl QuerySchema for HydratedPdfQuery {

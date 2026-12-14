@@ -1,12 +1,11 @@
 use axum::http::{HeaderName, StatusCode};
-use axum::response::IntoResponse;
 use bomcad_copilots::actor_sign_off;
 use bomcad_erp_core::{Authorizer, Permission};
 use bomcad_integrations::adapters::payments::NachaFileRequest;
 use bomcad_integrations::service::{
-    CreatePaymentLinkInput, IntegrationError, IntegrationSyncInput, Iris1099ExportInput,
-    JiraExportEcoInput, NexusEvaluateInput, UpsertCredentialInput, compute_nexus_summary,
-    create_payment_link, delete_credential, evaluate_nexus, export_1099_iris, export_eco_to_jira,
+    CreatePaymentLinkInput, IntegrationError, IntegrationSyncInput, JiraExportEcoInput,
+    NachaBatchOutput, NexusEvaluateInput, UpsertCredentialInput, compute_nexus_summary,
+    create_payment_link, delete_credential, evaluate_nexus, export_eco_to_jira,
     generate_nacha_batch, list_credentials, resolve_company_code, status_catalog, sync_provider,
     upsert_credential,
 };
@@ -16,17 +15,18 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::caller::{SignedWebhookContext, TenantContext};
 use crate::envelope::{
-    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, BinaryReply, JsonBody,
-    OptionalJsonBody, PathParams, QueryParams, RawBody, RawReply,
+    ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiOkOrBinary, ApiOkOrBinaryResult, ApiResult,
+    BinaryReply, JsonBody, OptionalJsonBody, PathParams, QueryParams, RawBody,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_i32, qp_str,
+};
 
 pub const PERMS_CREDENTIALS_WRITE: &[Permission] = &[
     Permission::ManageFinanceMaster,
     Permission::ManageProcurementMaster,
     Permission::ManageMasterData,
 ];
-pub const PERMS_POST_JOURNAL: &[Permission] = &[Permission::PostJournal];
 pub const PERMS_POST_INVOICE: &[Permission] = &[Permission::PostInvoice];
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,44 +63,17 @@ pub struct TenantWebhookPath {
 impl QuerySchema for IntegrationQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
         vec![
-            QueryParamSpec {
-                name: "company",
-                required: false,
-                schema: String::schema(reg),
-            },
-            QueryParamSpec {
-                name: "format",
-                required: false,
-                schema: String::schema(reg),
-            },
-            QueryParamSpec {
-                name: "download",
-                required: false,
-                schema: bool::schema(reg),
-            },
-            QueryParamSpec {
-                name: "account_label",
-                required: false,
-                schema: String::schema(reg),
-            },
+            qp_str(reg, "company"),
+            qp_str(reg, "format"),
+            qp_bool(reg, "download"),
+            qp_str(reg, "account_label"),
         ]
     }
 }
 
 impl QuerySchema for NexusSummaryQuery {
     fn query_params(reg: &mut SchemaRegistry) -> Vec<QueryParamSpec> {
-        vec![
-            QueryParamSpec {
-                name: "company",
-                required: false,
-                schema: String::schema(reg),
-            },
-            QueryParamSpec {
-                name: "year",
-                required: false,
-                schema: i32::schema(reg),
-            },
-        ]
+        vec![qp_str(reg, "company"), qp_i32(reg, "year")]
     }
 }
 
@@ -147,21 +120,6 @@ impl ApiSchema for NexusEvaluateInput {
                 ("as_of", String::schema(r), false),
                 ("window", JsonValue::schema(r), false),
                 ("sales", JsonValue::schema(r), true),
-            ])
-        })
-    }
-}
-
-impl ApiSchema for Iris1099ExportInput {
-    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
-        reg.register("Iris1099ExportInput", |r| {
-            object_schema(vec![
-                ("company", String::schema(r), false),
-                ("format", String::schema(r), false),
-                ("tax_year", i32::schema(r), false),
-                ("payer", JsonValue::schema(r), false),
-                ("recipients", JsonValue::schema(r), false),
-                ("is_correction", bool::schema(r), false),
             ])
         })
     }
@@ -340,37 +298,8 @@ pub async fn trigger_sync(
     Ok(ApiOk::ok(result).with_tenant(ctx.tenant()))
 }
 
-pub async fn post_nacha(
-    ctx: TenantContext,
-    QueryParams(query): QueryParams<IntegrationQuery>,
-    body: RawBody,
-) -> Result<RawReply, ApiError> {
-    let company = resolve_company_code(&ctx.db, ctx.actor(), query.company.as_deref())
-        .map_err(map_integration_err)?;
-    Authorizer::check(ctx.actor(), Permission::PostJournal, &company, None)?;
-
-    let req: NachaFileRequest = serde_json::from_slice(&body.bytes)
-        .map_err(|e| ApiError::validation(format!("invalid NACHA request JSON: {e}")))?;
-    let batch = generate_nacha_batch(&req).map_err(map_integration_err)?;
-
-    let accept = body.accept();
-    let wants_json = query
-        .format
-        .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case("json"))
-        || (query.download != Some(true)
-            && accept.contains("application/json")
-            && !accept.contains("text/plain"));
-
-    if wants_json {
-        return Ok(RawReply(
-            ApiOk::ok(batch.output)
-                .with_tenant(ctx.tenant())
-                .into_response(),
-        ));
-    }
-
-    let reply = BinaryReply::new(
+fn nacha_binary_reply(batch: NachaBatchOutput) -> BinaryReply {
+    BinaryReply::new(
         "text/plain; charset=utf-8",
         batch.filename,
         batch.output.content.into_bytes(),
@@ -394,8 +323,33 @@ pub async fn post_nacha(
     .with_header(
         HeaderName::from_static("x-bomcad-entry-hash"),
         &batch.output.entry_hash.to_string(),
-    );
-    Ok(RawReply(reply.into_response()))
+    )
+}
+
+pub async fn post_nacha(
+    ctx: TenantContext,
+    QueryParams(query): QueryParams<IntegrationQuery>,
+    body: RawBody,
+) -> ApiOkOrBinaryResult<JsonValue> {
+    let company = resolve_company_code(&ctx.db, ctx.actor(), query.company.as_deref())
+        .map_err(map_integration_err)?;
+    Authorizer::check(ctx.actor(), Permission::PostJournal, &company, None)?;
+    let req: NachaFileRequest = serde_json::from_slice(&body.bytes)
+        .map_err(|e| ApiError::validation(format!("invalid NACHA request JSON: {e}")))?;
+    let batch = generate_nacha_batch(&req).map_err(map_integration_err)?;
+    let wants_json = query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("json"))
+        || (query.download != Some(true)
+            && body.accept().contains("application/json")
+            && !body.accept().contains("text/plain"));
+    if wants_json {
+        let data = serde_json::to_value(batch.output)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(ApiOkOrBinary::Json(ApiOk::ok(data).with_tenant(ctx.tenant())));
+    }
+    Ok(ApiOkOrBinary::Binary(nacha_binary_reply(batch)))
 }
 
 pub async fn get_nexus_summary(
@@ -421,39 +375,6 @@ pub async fn post_evaluate_nexus(
     let report = evaluate_nexus(&req).map_err(map_integration_err)?;
     let body = serde_json::to_value(report).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(ApiOk::ok(body).with_tenant(ctx.tenant()))
-}
-
-pub async fn post_1099_iris(
-    ctx: TenantContext,
-    QueryParams(query): QueryParams<IntegrationQuery>,
-    OptionalJsonBody(req): OptionalJsonBody<Iris1099ExportInput>,
-) -> Result<RawReply, ApiError> {
-    let company = resolve_company_code(&ctx.db, ctx.actor(), req.company.as_deref())
-        .map_err(map_integration_err)?;
-    Authorizer::check(ctx.actor(), Permission::ReadAll, &company, None)?;
-    let tenant_dir = ctx.tenant_dir()?;
-    let out = export_1099_iris(
-        &ctx.db,
-        &tenant_dir,
-        &company,
-        query.format.as_deref(),
-        req,
-    )
-    .map_err(map_integration_err)?;
-
-    if query.download == Some(true) {
-        let reply = BinaryReply::new(out.content_type, out.filename, out.bytes).with_header(
-            HeaderName::from_static("x-bomcad-sha256"),
-            &out.sha256_hex,
-        );
-        return Ok(RawReply(reply.into_response()));
-    }
-
-    Ok(RawReply(
-        ApiOk::ok(out.json_body)
-            .with_tenant(ctx.tenant())
-            .into_response(),
-    ))
 }
 
 pub async fn post_payment_link(

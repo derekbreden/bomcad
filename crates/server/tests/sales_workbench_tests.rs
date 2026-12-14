@@ -1,6 +1,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
+use bomcad_erp_core::Role;
 use bomcad_server::build_router;
 use bomcad_server::{ServerConfig, boot_local_workspace, openapi_json, route_table};
 use serde_json::json;
@@ -402,19 +403,20 @@ async fn end_to_end_configurator_and_sales_workbench_routes() {
         "qty": "2",
         "selections": vt_selections
     });
-    for path in [
-        "/api/tenants/volttrack-sales/configurator/configure",
-        "/api/tenants/volttrack-sales/configurator/evaluate",
-    ] {
-        let (st, _, cfg) = send_json(
-            &router,
-            json_req(Method::POST, path, Some(&sales_auth), None, Some(cfg_body.clone())),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{cfg}");
-        assert_eq!(cfg["data"]["valid"], true, "{cfg}");
-        assert!(cfg["data"]["configured_sku"].as_str().is_some());
-    }
+    let (st, _, cfg) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/volttrack-sales/configurator/configure",
+            Some(&sales_auth),
+            None,
+            Some(cfg_body),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["data"]["valid"], true, "{cfg}");
+    assert!(cfg["data"]["configured_sku"].as_str().is_some());
 
     let (st, _, cf_del) = send_json(
         &router,
@@ -922,4 +924,204 @@ async fn end_to_end_configurator_and_sales_workbench_routes() {
         &sto,
     );
     assert!(sto["data"]["proposal_id"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn customer_360_handler_resolves_tenant_member_actor_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let booted = boot_local_workspace(&ServerConfig::local(dir.path(), 3495)).expect("boot");
+    let owner_auth = format!("Bearer {}", booted.loopback_token);
+    let app = booted.app;
+    let router = build_router(app.clone());
+    let auth = app.auth();
+
+    let (st, _, created) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "slug": "c360-names", "business_profile": "manufacturing" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let diane = auth
+        .register_user("diane@c360.test", "Diane Accountant", "acct-pass-123")
+        .expect("register accountant");
+    auth.grant_membership(&diane.user_id, "c360-names", vec![Role::Accountant], vec![], vec![])
+        .expect("grant accountant");
+    let diane_tok = auth
+        .mint_api_token(
+            &diane.user_id,
+            "c360-names",
+            "diane-token",
+            vec![Role::Accountant],
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("diane token");
+    let diane_auth = format!("Bearer {}", diane_tok.raw_token);
+
+    let shari = auth
+        .register_user("shari@c360.test", "Shari Sales", "sales-pass-123")
+        .expect("register sales rep");
+    auth.grant_membership(&shari.user_id, "c360-names", vec![Role::SalesRep], vec![], vec![])
+        .expect("grant sales rep");
+    let shari_tok = auth
+        .mint_api_token(
+            &shari.user_id,
+            "c360-names",
+            "shari-token",
+            vec![Role::SalesRep],
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("shari token");
+    let shari_auth = format!("Bearer {}", shari_tok.raw_token);
+
+    let (st, _, r) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/c360-names/master/companies",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "company_code": "US01",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "business_profile": "enterprise_mfg",
+                "country_iso2": "US",
+                "base_currency": "USD"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+
+    let (st, _, r) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/c360-names/master/plants",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "plant_id": "P100",
+                "company": "US01",
+                "name": "Milwaukee Plant",
+                "country_iso2": "US",
+                "timezone": "America/Chicago",
+                "calendar_code": "US"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+
+    let (st, _, r) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/c360-names/master/customers",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "id": "CUST-HTTP-360",
+                "company": "US01",
+                "code": "C360",
+                "name": "Northstar Heavy Equipment",
+                "billing_address": {
+                    "street": "500 Commerce Dr",
+                    "city": "Green Bay",
+                    "state": "WI",
+                    "postal_code": "54301",
+                    "country_iso2": "US"
+                },
+                "shipping_address": {
+                    "street": "880 Assembly Way",
+                    "city": "Appleton",
+                    "state": "WI",
+                    "postal_code": "54911",
+                    "country_iso2": "US"
+                }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+
+    let (st, _, r) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/c360-names/master/sales-orders",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "id": "SO-HTTP-360",
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-HTTP-360",
+                "order_date": "2026-06-10",
+                "requested_date": "2026-06-25",
+                "currency": "USD",
+                "status": "confirmed",
+                "credit_status": "blocked",
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "VALVE-100",
+                    "description": "Hydraulic Valve",
+                    "qty_ordered": "2",
+                    "unit": "ea",
+                    "unit_price": "400.00"
+                }]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+
+    let (st, _, released) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/c360-names/sales/orders/SO-HTTP-360/blocks",
+            Some(&diane_auth),
+            None,
+            Some(json!({
+                "company": "US01",
+                "credit_status": "released",
+                "reason": "Wire transfer confirmed"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{released}");
+
+    let (st, _, c360) = send_json(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/c360-names/sales/customers/CUST-HTTP-360/360?company=US01",
+            Some(&shari_auth),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c360}");
+
+    let history = c360["data"]["credit_history"]
+        .as_array()
+        .expect("credit_history array");
+    let diane_ev = history
+        .iter()
+        .find(|ev| ev["actor_id"] == diane.user_id)
+        .expect("diane audit event");
+    assert_eq!(diane_ev["actor_name"], "Diane Accountant");
 }

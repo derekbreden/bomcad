@@ -179,6 +179,52 @@ impl<T: Serialize> IntoResponse for ApiOkOrAccepted<T> {
     }
 }
 
+/// HTTP 200 OK or 201 Created JSON response wrapped in [`ApiSuccessEnvelope`].
+pub struct ApiOkOrCreated<T> {
+    status: StatusCode,
+    data: T,
+    tenant_id: Option<String>,
+}
+
+impl<T: Serialize> ApiOkOrCreated<T> {
+    pub fn ok(data: T) -> Self {
+        Self {
+            status: StatusCode::OK,
+            data,
+            tenant_id: None,
+        }
+    }
+
+    pub fn created(data: T) -> Self {
+        Self {
+            status: StatusCode::CREATED,
+            data,
+            tenant_id: None,
+        }
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiOkOrCreated<T> {
+    fn into_response(self) -> Response {
+        render_envelope(self.status, self.data, self.tenant_id, Vec::new())
+    }
+}
+
+/// HTTP 200 response that returns either a JSON envelope or a binary file attachment.
+pub enum ApiOkOrBinary<T> {
+    Json(ApiOk<T>),
+    Binary(BinaryReply),
+}
+
+impl<T: Serialize> IntoResponse for ApiOkOrBinary<T> {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Json(ok) => ok.into_response(),
+            Self::Binary(bin) => bin.into_response(),
+        }
+    }
+}
+
 fn render_envelope<T: Serialize>(
     status: StatusCode,
     data: T,
@@ -483,6 +529,8 @@ pub type ApiResult<T> = Result<ApiOk<T>, ApiError>;
 pub type ApiCreatedResult<T> = Result<ApiCreated<T>, ApiError>;
 pub type ApiAcceptedResult<T> = Result<ApiAccepted<T>, ApiError>;
 pub type ApiOkOrAcceptedResult<T> = Result<ApiOkOrAccepted<T>, ApiError>;
+pub type ApiOkOrCreatedResult<T> = Result<ApiOkOrCreated<T>, ApiError>;
+pub type ApiOkOrBinaryResult<T> = Result<ApiOkOrBinary<T>, ApiError>;
 
 /// JSON body extractor returning canonical `422 VALIDATION_ERROR` envelopes on parse failure.
 pub struct JsonBody<T>(pub T);

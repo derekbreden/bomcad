@@ -3,7 +3,7 @@ use bomcad_ops::service::transfers::{
     ExpediteTransferBody, MultiPlantStockQuery, ReceiveTransferBody, ShipTransferBody,
     expedite_transfer, get_multi_plant_stock, receive_transfer, ship_transfer,
 };
-use bomcad_ops::service::{OpsCaller, OpsOutcome, OpsServiceError};
+use bomcad_ops::service::{OpsCaller, OpsServiceError};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -12,7 +12,9 @@ use crate::envelope::{
     ApiCreated, ApiCreatedResult, ApiError, ApiOk, ApiResult, JsonBody, OptionalJsonBody,
     PathParams, QueryParams,
 };
-use crate::schema::{ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema};
+use crate::schema::{
+    ApiSchema, QueryParamSpec, QuerySchema, SchemaRegistry, object_schema, qp_bool, qp_str,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct TransferIdPath {
@@ -40,29 +42,6 @@ fn map_ops_err(err: OpsServiceError) -> ApiError {
             details,
         } => ApiError::custom(StatusCode::UNPROCESSABLE_ENTITY, code, message, details),
         OpsServiceError::Erp(e) => e.into(),
-    }
-}
-
-fn emit_outcome(ctx: &TenantContext, outcome: OpsOutcome) -> JsonValue {
-    if let Some(ev) = outcome.notify_event {
-        ctx.publish_event(ev);
-    }
-    outcome.data
-}
-
-fn qp_str(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: String::schema(reg),
-    }
-}
-
-fn qp_bool(reg: &mut SchemaRegistry, name: &'static str) -> QueryParamSpec {
-    QueryParamSpec {
-        name,
-        required: false,
-        schema: bool::schema(reg),
     }
 }
 
@@ -139,7 +118,7 @@ pub async fn post_expedite_transfer(
     JsonBody(body): JsonBody<ExpediteTransferBody>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = expedite_transfer(&ctx.db, ops_caller(&ctx), body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiCreated::new(data).with_tenant(ctx.tenant()))
 }
 
@@ -149,7 +128,7 @@ pub async fn post_ship_transfer(
     OptionalJsonBody(body): OptionalJsonBody<ShipTransferBody>,
 ) -> ApiResult<JsonValue> {
     let outcome = ship_transfer(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }
 
@@ -160,6 +139,6 @@ pub async fn post_receive_transfer(
 ) -> ApiResult<JsonValue> {
     let outcome =
         receive_transfer(&ctx.db, ops_caller(&ctx), &path.id, body).map_err(map_ops_err)?;
-    let data = emit_outcome(&ctx, outcome);
+    let data = ctx.emit_events(outcome.data, outcome.notify_event);
     Ok(ApiOk::ok(data).with_tenant(ctx.tenant()))
 }

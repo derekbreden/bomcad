@@ -409,7 +409,6 @@ name = "bomcad"
 version = "2.0.1"
 dependencies = [
  "anyhow",
- "bomcad-books",
  "bomcad-compliance",
  "bomcad-configurator",
  "bomcad-erp-core",
@@ -754,7 +753,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "bomcad-books",
  "bomcad-compliance",
  "bomcad-compliance-global",
  "bomcad-configurator",

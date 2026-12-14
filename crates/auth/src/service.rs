@@ -3,8 +3,8 @@
 //! Supports two explicit operational modes:
 //! - [`AuthMode::LocalSingleOwner`]: desktop / local `bomcad serve` bound to `127.0.0.1` with a
 //!   per-launch 256-bit cryptographic loopback token exchanged via
-//!   `POST /api/v2/auth/loopback-exchange` into an `HttpOnly; SameSite=Lax` session cookie.
-//!   Unauthenticated requests STILL fail closed with `Unauthorized`.
+//!   `POST /api/auth/loopback-exchange` into an `HttpOnly; SameSite=Lax` session cookie.
+//!   Unauthenticated requests fail closed with `Unauthorized`.
 //! - [`AuthMode::MultiUser`]: email/Argon2id password login, `HttpOnly` session cookies,
 //!   explicit per-tenant RBAC memberships, scoped API/agent tokens, and optional HS256 JWT/OIDC
 //!   bearer verification.
@@ -348,7 +348,7 @@ impl AuthService {
         self.mint_session_for_user(&user.user_id)
     }
 
-    /// Exchanges the per-launch loopback token (`POST /api/v2/auth/loopback-exchange`) for a
+    /// Exchanges the per-launch loopback token (`POST /api/auth/loopback-exchange`) for a
     /// real persisted session token intended for an `HttpOnly; SameSite=Lax` cookie.
     ///
     /// Fails closed in [`AuthMode::MultiUser`] or on any invalid/empty loopback token.

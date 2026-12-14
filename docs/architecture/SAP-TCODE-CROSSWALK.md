@@ -7,7 +7,7 @@ Every capability listed below executes live Rust domain logic over an append-onl
 See also:
 - [ERP Architecture](SAP-TO-BOMCAD.md) — progressive formality (Tier 0–4), database-per-tenant SQLite WAL architecture, dual-SAP federation, 7-country statutory packs, and verified benchmarks.
 - [ERP Data & GL Contracts](ERP-CONTRACTS.md) — database-per-tenant persistence, append-only `EventEnvelope` storage, canonical GL accounts (`1100`–`6110`), human-gated `ProposalBus` approvals, and compliance boundaries.
-- [ERP Server & OData API](SERVER-API-CONTRACT.md) — database-per-tenant open-file layout, v2 REST/SSE/OData v4 routes, authenticated session & draft-only agent tokens, and `ProposalBus` approvals.
+- [Platform & API Contracts](../../contracts/README.md) — database-per-tenant open-file layout, `/api/*` REST/SSE/OData v4 routes, authenticated session & draft-only agent tokens, and `ProposalBus` approvals.
 - [Agent tools](../../crates/tools/TOOLS.md) — all **62 MCP tools** (`51` strictly read-only + `11` human-gated `propose_*` write-staging tools across Engineering, Operations, and Books).
 - [Commands](../../crates/cli/COMMANDS.md) — `bomcad serve` and `bomcad erp` command-line reference.
 
