@@ -62,12 +62,26 @@ interface RichFixedAsset extends DemoFixedAsset {
   cullHistory: AssetDisposalSummary[];
 }
 
-function formatAssetMacrsLabel(
+export function formatAssetMacrsLabel(
   rawClass: string | null | undefined,
   decliningBalancePct?: number,
 ): string {
   if (!rawClass) return "—";
   const key = rawClass.trim().toLowerCase();
+  if (key === "straight_line" || key === "straightline") return "Straight-line";
+  if (key === "macrs27_5midmonth" || key === "macrs_27_5_mid_month") {
+    return "27.5-yr Residential (Mid-Month)";
+  }
+  if (key === "macrs39midmonth" || key === "macrs_39_mid_month") {
+    return "39-yr Nonresidential (Mid-Month)";
+  }
+
+  const dbMatch = /^macrs_?(\d+(?:[._]\d+)?)(?:yr)?_?(150|200)(?:db)?$/i.exec(key);
+  if (dbMatch) {
+    const yrs = dbMatch[1].replace("_", ".");
+    return `MACRS ${yrs}-Yr (${dbMatch[2]}% DB)`;
+  }
+
   const aliasMap: Record<string, string> = {
     macrs_3yr: "macrs3",
     macrs_5yr: "macrs5",
@@ -79,16 +93,14 @@ function formatAssetMacrsLabel(
     macrs_39yr: "macrs39",
     section179: "section_179",
   };
-  if (key === "macrs_7yr_150db") return "7-yr MACRS (150% DB)";
-  if (key === "macrs_10yr_150db") return "10-yr MACRS (150% DB)";
-  if (key === "macrs_5yr_150db") return "5-yr MACRS (150% DB)";
-  if (key === "macrs_3yr_150db") return "3-yr MACRS (150% DB)";
-  if (key === "straight_line") return "Straight-line";
 
   const canonical = aliasMap[key] ?? key;
   const baseLabel = formatMacrsClass(canonical);
   if (decliningBalancePct === 150 && !baseLabel.includes("150% DB")) {
     return `${baseLabel} (150% DB)`;
+  }
+  if (decliningBalancePct === 200 && !baseLabel.includes("200% DB")) {
+    return `${baseLabel} (200% DB)`;
   }
   return baseLabel;
 }
@@ -966,7 +978,7 @@ export function AssetsLoansTaxView() {
         <div className="card-header">
           <h2 className="card-title">
             <Landmark size={14} />
-            <span>Equipment Loans & Revolving Line of Credit (2310 / 2500 / 2510)</span>
+            <span>Equipment Loans &amp; Revolving Line of Credit (2310 / 2500 / 2510 / 2520)</span>
           </h2>
           {caps.can_post_journal && (
             <button

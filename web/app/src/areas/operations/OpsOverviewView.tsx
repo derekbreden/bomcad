@@ -33,6 +33,18 @@ function asDestinationId(raw: string | undefined): DestinationId | null {
 
 const NON_MFG_PROFILES = new Set(["ag_farm", "local_service", "smb_general"]);
 
+function stripSapTcodes(text: string): string {
+  return text
+    .replace(/\s*\((?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO)(?:\s*\/\s*(?:MD04|MD07|CM25|COHV|CO01|CO02|CO27|ME51N|ME21N|VA01|MM01|MM02|CS02|CA02|MIGO))*\)/gi, "")
+    .replace(/\b(?:MD07|MD04)\b/g, "Planning")
+    .replace(/\bCM25\b/g, "Capacity Schedule")
+    .replace(/\bCOHV\b/g, "Work Orders")
+    .replace(/\bME51N\b/g, "Purchase Requisition")
+    .replace(/\bVA01\b/g, "Sales Order")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 interface AttentionRow {
   id: string;
   severity: "err" | "warn" | "ok";
@@ -62,6 +74,22 @@ export function OpsOverviewView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const companiesQuery = useQuery({
+    queryKey: ["master", activeTenant, "companies"],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "companies", { include_archived: false }),
+    enabled: liveAuthenticated && !activeTenantObj?.legal_name?.trim(),
+    retry: false,
+  });
+
+  const liveCompanyLegalName = (() => {
+    const first = companiesQuery.data?.items?.find((c) => !c.archived)?.data as
+      | Record<string, unknown>
+      | undefined;
+    const legal = String(first?.legal_name ?? first?.name ?? "").trim();
+    return legal;
+  })();
+  const workspaceName = activeTenantObj?.legal_name?.trim() || liveCompanyLegalName || "this workspace";
 
   useQueryErrorToast("Operations overview", overviewQuery.error, liveAuthenticated);
 
@@ -112,8 +140,8 @@ export function OpsOverviewView() {
           area: alert.destination
             ? formatEnumLabel(alert.destination.replace(/^ops\./, ""))
             : "Operations",
-          title: alert.title,
-          detail: alert.detail ?? "",
+          title: stripSapTcodes(alert.title),
+          detail: alert.detail ? stripSapTcodes(alert.detail) : "",
           destination: asDestinationId(alert.destination),
           actionLabel: "Open",
         });
@@ -136,11 +164,11 @@ export function OpsOverviewView() {
           id: "pm-outages",
           severity: "warn",
           severityLabel: "Outage",
-          area: "Capacity (CM25)",
+          area: "Capacity",
           title: `${pmOutages} active maintenance breakdown${pmOutages === 1 ? "" : "s"}`,
           detail: "Review impacted work centers and finite-capacity schedule.",
           destination: "ops.planning",
-          actionLabel: "Open CM25",
+          actionLabel: "View Schedule",
         });
       }
       if (shortages > 0) {
@@ -148,7 +176,7 @@ export function OpsOverviewView() {
           id: "md07-shortages",
           severity: "warn",
           severityLabel: "Shortage",
-          area: "Planning (MD07)",
+          area: "Planning",
           title: `${shortages} open planning exception${shortages === 1 ? "" : "s"}`,
           detail: "Review material shortages and reschedule recommendations.",
           destination: "ops.planning",
@@ -186,11 +214,11 @@ export function OpsOverviewView() {
         id: "preview-pm",
         severity: "warn",
         severityLabel: "Outage",
-        area: "Capacity (CM25)",
+        area: "Capacity",
         title: "WC-HAAS-VF4 · Maintenance breakdown (PM-BD-404)",
-        detail: "Spindle drawbar down 5.5 hrs; WO-8829 auto-shifted on CM25.",
+        detail: "Spindle drawbar down 5.5 hrs; WO-8829 auto-shifted on the capacity schedule.",
         destination: "ops.planning",
-        actionLabel: "Open CM25",
+        actionLabel: "View Schedule",
       },
       {
         id: "preview-approvals",
@@ -256,14 +284,14 @@ export function OpsOverviewView() {
         {
           id: "ops.sales",
           label: "Sales & Orders",
-          metric: "Orders & CPQ",
-          detail: "Customer orders, readiness blockers, quotes, and ATP",
+          metric: "Orders & Quotes",
+          detail: "Customer orders, readiness blockers, quotes, and availability",
           icon: ShoppingCart,
           visible: true,
         },
         {
           id: "ops.planning",
-          label: "Planning (MD07 / CM25)",
+          label: "Planning & Capacity",
           metric: `${shortages} exceptions · ${pmOutages} outages`,
           detail: "Pegged supply/demand, exceptions, and finite capacity",
           icon: Activity,
@@ -272,7 +300,7 @@ export function OpsOverviewView() {
         {
           id: "ops.mes",
           label: "Work Orders & Shop",
-          metric: "COHV",
+          metric: "Production Queue",
           detail: "Production control, work center clocking, and job costing",
           icon: Wrench,
           visible: true,
@@ -369,7 +397,7 @@ export function OpsOverviewView() {
           </div>
         ) : isLiveServerConnected && overviewQuery.isLoading ? (
           <div className="card-body cell-muted">
-            Loading live operations status for {activeTenant}…
+            Loading live operations status for {workspaceName}…
           </div>
         ) : overviewErr ? (
           <div className="card-body">
@@ -398,8 +426,8 @@ export function OpsOverviewView() {
             <CheckCircle2 size={15} style={{ color: "var(--ok-dot)", flexShrink: 0 }} />
             <span>
               {isNonMfg
-                ? `All clear — no active operational alerts in ${activeTenant}.`
-                : `No active CoC holds, planning exceptions, or work-center outages in ${activeTenant}.`}
+                ? `All clear — no active operational alerts in ${workspaceName}.`
+                : `No active CoC holds, planning exceptions, or work-center outages in ${workspaceName}.`}
             </span>
           </div>
         ) : (

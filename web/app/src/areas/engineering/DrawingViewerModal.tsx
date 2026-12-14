@@ -5,9 +5,11 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Crosshair,
   Download,
   GitCompare,
+  Layers,
   MessageSquarePlus,
   MousePointerClick,
   Plus,
@@ -151,9 +153,20 @@ function formatRevDisplay(rev?: string | null): string {
 export interface DrawingViewerModalProps {
   file: TenantFileMeta | null;
   onClose: () => void;
+  initialTab?: "balloons" | "redlines" | "compare";
+  initialCompareBeforeId?: string;
+  initialCompareAfterId?: string;
+  initialCompareLayout?: "overlay" | "side_by_side";
 }
 
-export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
+export function DrawingViewerModal({
+  file,
+  onClose,
+  initialTab,
+  initialCompareBeforeId,
+  initialCompareAfterId,
+  initialCompareLayout,
+}: DrawingViewerModalProps) {
   const queryClient = useQueryClient();
   const { activeTenant, activeTenantObj, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
@@ -168,7 +181,13 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
   const [page, setPage] = useState(1);
   const [zoomPct, setZoomPct] = useState(100);
   const [interactionMode, setInteractionMode] = useState<"balloon" | "redline" | "scroll">("balloon");
-  const [sideTab, setSideTab] = useState<"balloons" | "redlines" | "compare">("balloons");
+  const [sideTab, setSideTab] = useState<"balloons" | "redlines" | "compare">(initialTab ?? "balloons");
+  const [compareLayout, setCompareLayout] = useState<"overlay" | "side_by_side">(
+    initialCompareLayout ?? "overlay",
+  );
+  const [compareBeforeBlobUrl, setCompareBeforeBlobUrl] = useState<string | null>(null);
+  const [compareAfterBlobUrl, setCompareAfterBlobUrl] = useState<string | null>(null);
+  const [loadingComparePdfs, setLoadingComparePdfs] = useState(false);
 
   // Pending balloon placement and editor state
   const [selectedBalloonId, setSelectedBalloonId] = useState<string | null>(null);
@@ -300,25 +319,88 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
 
   const compareData = (compareQuery.data ?? null) as DrawingCompareResult | null;
   const selectedPlan = plans.find((p) => p.plan_id === draftPlanId) ?? null;
+  const compareBeforeFile = drawingFiles.find((f) => f.file_id === compareBeforeId) ?? null;
+  const compareAfterFile = drawingFiles.find((f) => f.file_id === compareAfterId) ?? null;
+  const isSideBySideCompare = sideTab === "compare" && compareLayout === "side_by_side";
+
+  useEffect(() => {
+    if (!file) return;
+    setSideTab(initialTab ?? "balloons");
+    setCompareLayout(initialCompareLayout ?? "overlay");
+  }, [file?.file_id, initialTab, initialCompareLayout]);
 
   // Initialize revision compare dropdowns when opening a file or loading sibling files
   useEffect(() => {
     if (!file) return;
-    setCompareAfterId(file.file_id);
+    const preferredAfter =
+      initialCompareAfterId && drawingFiles.some((f) => f.file_id === initialCompareAfterId)
+        ? initialCompareAfterId
+        : file.file_id;
+    setCompareAfterId(preferredAfter);
+    if (
+      initialCompareBeforeId &&
+      initialCompareBeforeId !== preferredAfter &&
+      drawingFiles.some((f) => f.file_id === initialCompareBeforeId)
+    ) {
+      setCompareBeforeId(initialCompareBeforeId);
+      return;
+    }
     const sibling = drawingFiles.find(
       (f) =>
-        f.file_id !== file.file_id &&
+        f.file_id !== preferredAfter &&
         ((file.linked_entity_id && f.linked_entity_id === file.linked_entity_id) ||
           f.filename === file.filename),
     );
-    const fallback = drawingFiles.find((f) => f.file_id !== file.file_id);
+    const fallback = drawingFiles.find((f) => f.file_id !== preferredAfter);
     setCompareBeforeId((prev) => {
-      if (prev && prev !== file.file_id && drawingFiles.some((f) => f.file_id === prev)) {
+      if (prev && prev !== preferredAfter && drawingFiles.some((f) => f.file_id === prev)) {
         return prev;
       }
       return sibling?.file_id ?? fallback?.file_id ?? "";
     });
-  }, [file, drawingFiles]);
+  }, [file, drawingFiles, initialCompareBeforeId, initialCompareAfterId]);
+
+  // Fetch authenticated PDF binaries for side-by-side revision compare
+  useEffect(() => {
+    if (!file || !liveAuthenticated || !isSideBySideCompare) {
+      setCompareBeforeBlobUrl(null);
+      setCompareAfterBlobUrl(null);
+      setLoadingComparePdfs(false);
+      return;
+    }
+    let cancelled = false;
+    const createdUrls: string[] = [];
+
+    const loadSlot = async (targetId: string): Promise<string | null> => {
+      if (!targetId) return null;
+      if (targetId === file.file_id) return pdfBlobUrl;
+      const buf = await bomcadApi.fetchBinary(bomcadApi.getTenantFileUrl(activeTenant, targetId));
+      const url = URL.createObjectURL(new Blob([buf], { type: "application/pdf" }));
+      createdUrls.push(url);
+      return url;
+    };
+
+    setLoadingComparePdfs(true);
+    void (async () => {
+      try {
+        const [beforeUrl, afterUrl] = await Promise.all([
+          loadSlot(compareBeforeId).catch(() => null),
+          loadSlot(compareAfterId).catch(() => null),
+        ]);
+        if (!cancelled) {
+          setCompareBeforeBlobUrl(beforeUrl);
+          setCompareAfterBlobUrl(afterUrl);
+        }
+      } finally {
+        if (!cancelled) setLoadingComparePdfs(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const u of createdUrls) URL.revokeObjectURL(u);
+    };
+  }, [activeTenant, compareAfterId, compareBeforeId, file, isSideBySideCompare, liveAuthenticated, pdfBlobUrl]);
 
   // Fetch authenticated PDF binary into a scoped Blob URL
   useEffect(() => {
@@ -671,52 +753,209 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
             </button>
           </div>
 
-          <div className="segmented" role="group" aria-label="Drawing interaction mode">
-            <button
-              type="button"
-              className={interactionMode === "balloon" ? "active" : ""}
-              onClick={() => {
-                setInteractionMode("balloon");
-                setSideTab("balloons");
-              }}
-              data-testid="drawing-place-balloon-mode-btn"
-            >
-              <Crosshair size={12} />
-              <span>Place Balloons</span>
-            </button>
-            <button
-              type="button"
-              className={interactionMode === "redline" ? "active" : ""}
-              onClick={() => {
-                setInteractionMode("redline");
-                setSideTab("redlines");
-              }}
-              data-testid="drawing-add-redline-mode-btn"
-            >
-              <MessageSquarePlus size={12} />
-              <span>Add Redline</span>
-            </button>
-            <button
-              type="button"
-              className={interactionMode === "scroll" ? "active" : ""}
-              onClick={() => setInteractionMode("scroll")}
-            >
-              <MousePointerClick size={12} />
-              <span>Scroll PDF</span>
-            </button>
-          </div>
+          {sideTab === "compare" ? (
+            <div className="segmented" role="group" aria-label="Revision compare layout">
+              <button
+                type="button"
+                className={compareLayout === "overlay" ? "active" : ""}
+                onClick={() => setCompareLayout("overlay")}
+                data-testid="drawing-compare-layout-overlay"
+              >
+                <Layers size={12} />
+                <span>Overlay / Diff</span>
+              </button>
+              <button
+                type="button"
+                className={compareLayout === "side_by_side" ? "active" : ""}
+                onClick={() => setCompareLayout("side_by_side")}
+                data-testid="drawing-compare-layout-side-by-side"
+              >
+                <Columns2 size={12} />
+                <span>Side-by-side</span>
+              </button>
+            </div>
+          ) : (
+            <div className="segmented" role="group" aria-label="Drawing interaction mode">
+              <button
+                type="button"
+                className={interactionMode === "balloon" ? "active" : ""}
+                onClick={() => {
+                  setInteractionMode("balloon");
+                  setSideTab("balloons");
+                }}
+                data-testid="drawing-place-balloon-mode-btn"
+              >
+                <Crosshair size={12} />
+                <span>Place Balloons</span>
+              </button>
+              <button
+                type="button"
+                className={interactionMode === "redline" ? "active" : ""}
+                onClick={() => {
+                  setInteractionMode("redline");
+                  setSideTab("redlines");
+                }}
+                data-testid="drawing-add-redline-mode-btn"
+              >
+                <MessageSquarePlus size={12} />
+                <span>Add Redline</span>
+              </button>
+              <button
+                type="button"
+                className={interactionMode === "scroll" ? "active" : ""}
+                onClick={() => setInteractionMode("scroll")}
+              >
+                <MousePointerClick size={12} />
+                <span>Scroll PDF</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Split Layout: PDF + Overlays on Left, Tabbed Sidebar on Right */}
+        {/* Split Layout: PDF + Overlays (or Side-by-Side Compare) on Left, Tabbed Sidebar on Right */}
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "minmax(340px, 1.4fr) minmax(270px, 1fr)",
+            gridTemplateColumns: isSideBySideCompare
+              ? "minmax(460px, 2fr) minmax(260px, 1fr)"
+              : "minmax(340px, 1.4fr) minmax(270px, 1fr)",
             gap: 14,
             alignItems: "start",
           }}
         >
-          {/* Left: PDF Canvas + Interactive Click-to-Place Overlay */}
+          {/* Left: Side-by-Side Revision PDF Compare OR Interactive Single-Sheet Canvas */}
+          {isSideBySideCompare ? (
+            <div
+              data-testid="drawing-compare-side-by-side"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: 8,
+                height: 490,
+              }}
+            >
+              {[
+                {
+                  key: "before",
+                  roleLabel: "Baseline Rev",
+                  meta: compareBeforeFile,
+                  url: compareBeforeId === file?.file_id ? pdfBlobUrl : compareBeforeBlobUrl,
+                  accent: "var(--text-primary)",
+                },
+                {
+                  key: "after",
+                  roleLabel: "Proposed Rev",
+                  meta: compareAfterFile,
+                  url: compareAfterId === file?.file_id ? pdfBlobUrl : compareAfterBlobUrl,
+                  accent: "var(--accent)",
+                },
+              ].map((pane) => (
+                <div
+                  key={pane.key}
+                  data-testid={`drawing-compare-pane-${pane.key}`}
+                  style={{
+                    border: "1px solid var(--border-strong)",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-elevated)",
+                    display: "flex",
+                    flexDirection: "column",
+                    overflow: "hidden",
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "6px 8px",
+                      borderBottom: "1px solid var(--border-hairline)",
+                      background: "var(--bg-panel)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: "var(--text-xs)",
+                    }}
+                  >
+                    <strong style={{ color: pane.accent, whiteSpace: "nowrap" }}>{pane.roleLabel}</strong>
+                    <span
+                      className="mono"
+                      style={{
+                        color: "var(--text-secondary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={pane.meta ? `${pane.meta.filename} (${formatRevDisplay(pane.meta.revision)})` : undefined}
+                    >
+                      {pane.meta
+                        ? `${pane.meta.filename} · ${formatRevDisplay(pane.meta.revision)}`
+                        : "Select revision"}
+                    </span>
+                  </div>
+                  <div style={{ flex: 1, overflow: "auto", position: "relative" }}>
+                    {!pane.meta ? (
+                      <div
+                        style={{
+                          height: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: 14,
+                          textAlign: "center",
+                          fontSize: "var(--text-xs)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        Choose a {pane.roleLabel.toLowerCase()} PDF in the Compare panel to inspect side-by-side.
+                      </div>
+                    ) : loadingComparePdfs && !pane.url ? (
+                      <div
+                        style={{
+                          height: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: "var(--text-xs)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        Loading {pane.meta.filename}…
+                      </div>
+                    ) : pane.url ? (
+                      <div
+                        style={{
+                          width: `${zoomPct}%`,
+                          minWidth: "100%",
+                          height: Math.round(452 * (zoomPct / 100)),
+                        }}
+                      >
+                        <iframe
+                          key={`${pane.key}-${pane.url}#page=${page}`}
+                          src={`${pane.url}#page=${page}&toolbar=0&navpanes=0`}
+                          title={`${pane.roleLabel} ${pane.meta.filename}`}
+                          style={{ width: "100%", height: "100%", border: "none", display: "block" }}
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          height: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: 14,
+                          textAlign: "center",
+                          fontSize: "var(--text-xs)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        PDF preview unavailable for {pane.meta.filename}.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
           <div
             style={{
               border: "1px solid var(--border-strong)",
@@ -985,6 +1224,7 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
               </div>
             )}
           </div>
+          )}
 
           {/* Right: Tabbed Sidebar for Balloons, Redlines, and Revision Comparison */}
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1484,23 +1724,37 @@ export function DrawingViewerModal({ file, onClose }: DrawingViewerModalProps) {
                     gap: 8,
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <strong style={{ fontSize: "var(--text-xs)" }}>Compare Drawing Revisions</strong>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
-                      disabled={!compareBeforeId || !compareAfterId}
-                      onClick={() => {
-                        const prevBefore = compareBeforeId;
-                        setCompareBeforeId(compareAfterId);
-                        setCompareAfterId(prevBefore);
-                      }}
-                      title="Swap before and after revisions"
-                    >
-                      <ArrowLeftRight size={11} />
-                      <span>Swap</span>
-                    </button>
+                    <div style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className={`btn ${compareLayout === "side_by_side" ? "btn-primary" : ""}`}
+                        style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
+                        onClick={() =>
+                          setCompareLayout((prev) => (prev === "side_by_side" ? "overlay" : "side_by_side"))
+                        }
+                        data-testid="drawing-compare-toggle-side-by-side"
+                      >
+                        <Columns2 size={11} />
+                        <span>{compareLayout === "side_by_side" ? "Overlay" : "Side-by-side"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
+                        disabled={!compareBeforeId || !compareAfterId}
+                        onClick={() => {
+                          const prevBefore = compareBeforeId;
+                          setCompareBeforeId(compareAfterId);
+                          setCompareAfterId(prevBefore);
+                        }}
+                        title="Swap before and after revisions"
+                      >
+                        <ArrowLeftRight size={11} />
+                        <span>Swap</span>
+                      </button>
+                    </div>
                   </div>
 
                   <label className="form-field">

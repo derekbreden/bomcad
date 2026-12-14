@@ -532,7 +532,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setFocusedProposalId(null);
       setInspected(null);
       setInspectorOpen(false);
-      setToasts((prev) => prev.filter((t) => t.tone !== "error"));
+      setToasts([]);
     }
     setActiveTenantState(slug);
     try {
@@ -580,7 +580,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       setInspected(null);
       setInspectorOpen(false);
     }
-    setToasts((prev) => prev.filter((t) => t.tone !== "error"));
+    setToasts([]);
     const meta = DESTINATIONS.find((d) => d.id === nextDest);
     if (meta) {
       setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));

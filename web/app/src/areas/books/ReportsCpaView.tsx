@@ -11,7 +11,7 @@
  *    and Sensitive Master-Data Change Audit (CDHDR/CDPOS with PII masking badges).
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -1031,7 +1031,11 @@ export function ReportsCpaView() {
     }
   });
 
+  const prevTenantRef = useRef(activeTenant);
+
   useEffect(() => {
+    if (prevTenantRef.current === activeTenant) return;
+    prevTenantRef.current = activeTenant;
     const requestedTab = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
     setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl"));
     setGlAccountFilter("");
@@ -3127,19 +3131,23 @@ export function ReportsCpaView() {
                         <tr
                           key={`sf-inc-${line.line}-${line.label}`}
                           style={
-                            isSubtotalLine
+                            isSubtotalLine && !isZero
                               ? {
                                   background: "var(--bg-subtle)",
                                   fontWeight: 550,
                                   borderTop: "1px solid var(--line-default)",
                                 }
-                              : undefined
+                              : isSubtotalLine
+                                ? {
+                                    borderTop: "1px solid var(--line-subtle)",
+                                  }
+                                : undefined
                           }
                         >
                           <td className="num" style={{ color: "var(--ink-muted)" }}>
                             {line.line}
                           </td>
-                          <td style={isSubtotalLine ? { fontWeight: 550 } : undefined}>
+                          <td style={isSubtotalLine && !isZero ? { fontWeight: 550 } : isSubtotalLine ? { color: "var(--ink-secondary)" } : undefined}>
                             {line.label}
                           </td>
                           <td
@@ -3562,7 +3570,7 @@ export function ReportsCpaView() {
                     </tr>
                   ))}
                   <tr className="stmt-section-row" data-testid="bs-long-term-liabilities-section">
-                    <td colSpan={3}>Liabilities — Long-Term Debt (Equipment &amp; Term Loans 2500 / 2600)</td>
+                    <td colSpan={3}>Liabilities — Long-Term Debt (Equipment &amp; Term Loans 2500 / 2520 / 2600)</td>
                   </tr>
                   {model.longTermLiabilities.map((l) => (
                     <tr key={l.code} data-testid={`bs-long-term-liab-${l.code}`} onClick={() => inspectGlLine(l, "Long-Term Liability")}>

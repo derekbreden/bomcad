@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Box, GitBranch, Layers, Plus, Save, ShieldAlert, Sliders, Trash2 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { apiRequest, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { parseDecimal } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
-import type { PlantRecord } from "../../types/domain";
+import type { CustomConfiguratorFamilyDto, PlantRecord } from "../../types/domain";
 
 export interface SalesCustomFamilyDrawerProps {
   open: boolean;
@@ -25,7 +25,7 @@ interface DraftCharRow {
   name: string;
   label: string;
   unit: string;
-  kind: "enum" | "int_range" | "bool";
+  kind: "enum" | "int_range" | "decimal_range" | "bool";
   enumList: string;
   min: string;
   max: string;
@@ -81,7 +81,65 @@ function coerceTypedCharValue(raw: string, kind: DraftCharRow["kind"] | undefine
     const n = Number.parseInt(trimmed, 10);
     return Number.isFinite(n) ? n : 0;
   }
+  if (kind === "decimal_range") {
+    const n = parseDecimal(trimmed);
+    return String(n);
+  }
   return trimmed;
+}
+
+function unwrapCharScalar(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") {
+    return String(raw);
+  }
+  if (typeof raw === "object" && "value" in (raw as Record<string, unknown>)) {
+    return unwrapCharScalar((raw as Record<string, unknown>).value);
+  }
+  return "";
+}
+
+function extractPredicatePair(pred: unknown): { char: string; val: string } {
+  if (!pred || typeof pred !== "object") return { char: "", val: "" };
+  const p = pred as Record<string, unknown>;
+  if (typeof p.characteristic === "string") {
+    if ("value" in p) {
+      return { char: p.characteristic, val: unwrapCharScalar(p.value) };
+    }
+    if (Array.isArray(p.values)) {
+      return {
+        char: p.characteristic,
+        val: p.values.map(unwrapCharScalar).filter(Boolean).join(", "),
+      };
+    }
+  }
+  if (p.equals && typeof p.equals === "object") {
+    return extractPredicatePair(p.equals);
+  }
+  if (p.in && typeof p.in === "object") {
+    return extractPredicatePair(p.in);
+  }
+  if (Array.isArray(p.all) && p.all.length > 0) {
+    return extractPredicatePair(p.all[0]);
+  }
+  const entries = Object.entries(p).filter(([k]) => !["kind", "type", "op"].includes(k));
+  if (entries.length === 1 && typeof entries[0][1] !== "object") {
+    return { char: entries[0][0], val: String(entries[0][1]) };
+  }
+  return { char: "", val: "" };
+}
+
+function extractQuantityFixed(expr: unknown, fallback: string): string {
+  if (expr === null || expr === undefined) return fallback;
+  if (typeof expr === "string" || typeof expr === "number") return String(expr);
+  if (typeof expr === "object") {
+    const o = expr as Record<string, unknown>;
+    if (o.spec !== undefined && (typeof o.spec === "string" || typeof o.spec === "number")) {
+      return String(o.spec);
+    }
+    if (o.fixed !== undefined) return String(o.fixed);
+  }
+  return fallback;
 }
 
 export function SalesCustomFamilyDrawer({
@@ -207,7 +265,267 @@ export function SalesCustomFamilyDrawer({
 
   const [superBom, setSuperBom] = useState<DraftSuperBomRow[]>([]);
   const [superRouting, setSuperRouting] = useState<DraftSuperRoutingRow[]>([]);
+  const [editingCode, setEditingCode] = useState<string | null>(null);
+  const [deletingCode, setDeletingCode] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const resetToNewFamily = () => {
+    setEditingCode(null);
+    setFamilyCode("CUST-ASSY-01");
+    setName("Custom Configurable Bracket Assembly");
+    setDescription("Shop-defined configurable family with option rules, BOM, and routing.");
+    setPlant(defaultPlant);
+    setRevision("A");
+    setCurrency("USD");
+    setBasePrice("250.00");
+    setCadFileId("");
+    setChars([
+      {
+        key: "c-1",
+        name: "material",
+        label: "Alloy / Material",
+        unit: "",
+        kind: "enum",
+        enumList: "6061-T6, 304SS, 316L",
+        min: "1",
+        max: "10",
+        step: "1",
+        defaultVal: "6061-T6",
+      },
+      {
+        key: "c-2",
+        name: "length_mm",
+        label: "Length",
+        unit: "mm",
+        kind: "int_range",
+        enumList: "",
+        min: "100",
+        max: "400",
+        step: "50",
+        defaultVal: "200",
+      },
+      {
+        key: "c-3",
+        name: "anodized_finish",
+        label: "Hard Anodize Finish",
+        unit: "",
+        kind: "bool",
+        enumList: "",
+        min: "0",
+        max: "1",
+        step: "1",
+        defaultVal: "false",
+      },
+    ]);
+    setCompatRules([]);
+    setSuperBom([]);
+    setSuperRouting([]);
+  };
+
+  const loadFamilyForEdit = (f: CustomConfiguratorFamilyDto) => {
+    setEditingCode(f.family_code);
+    setFamilyCode(f.family_code);
+    setName(f.name || "");
+    setDescription(f.description || "");
+    setPlant(f.plant || defaultPlant);
+    setRevision(f.revision || "A");
+
+    const pricingObj =
+      f.pricing && typeof f.pricing === "object" ? (f.pricing as Record<string, unknown>) : null;
+    setCurrency(String(pricingObj?.currency ?? f.currency ?? "USD"));
+    setBasePrice(String(pricingObj?.base_price ?? f.base_price ?? "0.00"));
+
+    const metaObj =
+      f.metadata && typeof f.metadata === "object" ? (f.metadata as Record<string, unknown>) : null;
+    const rawCad =
+      typeof f.cad_file_id === "string"
+        ? f.cad_file_id
+        : typeof metaObj?.cad_file_id === "string"
+          ? metaObj.cad_file_id
+          : "";
+    setCadFileId(rawCad);
+
+    const parsedChars: DraftCharRow[] = (f.characteristics ?? []).map((raw, idx) => {
+      const c = raw as Record<string, unknown>;
+      const inner =
+        c.characteristic && typeof c.characteristic === "object"
+          ? (c.characteristic as Record<string, unknown>)
+          : c;
+      const typeRaw = String(inner.type ?? c.type ?? "enum").toLowerCase();
+      const domain = inner.domain;
+      let kind: DraftCharRow["kind"] = "enum";
+      let enumList = "";
+      let min = "0";
+      let max = "100";
+      let step = "1";
+
+      if (typeRaw === "bool" || typeRaw === "boolean") {
+        kind = "bool";
+      } else if (typeRaw === "decimal_range" || typeRaw === "decimal") {
+        kind = "decimal_range";
+        const domObj = (domain && typeof domain === "object" ? domain : inner) as Record<
+          string,
+          unknown
+        >;
+        min = String(domObj.min ?? "0");
+        max = String(domObj.max ?? "10");
+        step = String(domObj.step ?? "0.5");
+      } else if (typeRaw === "int_range" || typeRaw === "int") {
+        kind = "int_range";
+        const domObj = (domain && typeof domain === "object" ? domain : inner) as Record<
+          string,
+          unknown
+        >;
+        min = String(domObj.min ?? "0");
+        max = String(domObj.max ?? "100");
+        step = String(domObj.step ?? "1");
+      } else {
+        kind = "enum";
+        const arr = Array.isArray(domain)
+          ? domain
+          : Array.isArray(c.options)
+            ? c.options
+            : [];
+        enumList = arr.map((v) => String(v)).join(", ");
+      }
+
+      return {
+        key: `edit-c-${idx}-${String(c.name ?? idx)}`,
+        name: String(c.name ?? `opt_${idx + 1}`),
+        label: String(c.label ?? c.name ?? `Option ${idx + 1}`),
+        unit: typeof c.unit === "string" ? c.unit : "",
+        kind,
+        enumList,
+        min,
+        max,
+        step,
+        defaultVal: unwrapCharScalar(c.default),
+      };
+    });
+    if (parsedChars.length > 0) setChars(parsedChars);
+
+    const parsedRules: DraftCompatRuleRow[] = [];
+    for (let i = 0; i < (f.rules ?? []).length; i++) {
+      const r = f.rules![i] as Record<string, unknown>;
+      const ruleKind = String(r.kind ?? "").toLowerCase();
+      const whenPair = extractPredicatePair(r.when);
+      if (ruleKind === "excludes" || ruleKind === "forbid") {
+        const thenPair = extractPredicatePair(r.excludes ?? r.then);
+        if (whenPair.char && thenPair.char) {
+          parsedRules.push({
+            key: `edit-r-${i}`,
+            kind: "forbid",
+            whenChar: whenPair.char,
+            whenVal: whenPair.val,
+            thenChar: thenPair.char,
+            thenVal: thenPair.val,
+            deltaAmount: "",
+            deltaDays: "",
+            message: String(r.explanation ?? r.message ?? ""),
+          });
+        }
+      } else if (ruleKind === "requires" || ruleKind === "require") {
+        const targetChar = typeof r.characteristic === "string" ? r.characteristic : "";
+        const allowed = Array.isArray(r.allowed)
+          ? r.allowed.map(unwrapCharScalar).filter(Boolean).join(", ")
+          : "";
+        if (whenPair.char && targetChar) {
+          parsedRules.push({
+            key: `edit-r-${i}`,
+            kind: "require",
+            whenChar: whenPair.char,
+            whenVal: whenPair.val,
+            thenChar: targetChar,
+            thenVal: allowed,
+            deltaAmount: "",
+            deltaDays: "",
+            message: String(r.explanation ?? r.message ?? ""),
+          });
+        }
+      }
+    }
+    const rawPricingRules = Array.isArray(pricingObj?.rules)
+      ? (pricingObj!.rules as Array<Record<string, unknown>>)
+      : [];
+    for (let i = 0; i < rawPricingRules.length; i++) {
+      const pr = rawPricingRules[i];
+      if (String(pr.kind ?? "").toLowerCase() === "option_adder") {
+        const whenPair = extractPredicatePair(pr.condition);
+        if (whenPair.char) {
+          parsedRules.push({
+            key: `edit-pr-${i}`,
+            kind: "price_delta",
+            whenChar: whenPair.char,
+            whenVal: whenPair.val,
+            thenChar: "",
+            thenVal: "",
+            deltaAmount: String(pr.amount ?? "0.00"),
+            deltaDays: "",
+            message: String(pr.description ?? ""),
+          });
+        }
+      }
+    }
+    setCompatRules(parsedRules);
+
+    const parsedBom: DraftSuperBomRow[] = (f.super_bom ?? []).map((raw, idx) => {
+      const b = raw as Record<string, unknown>;
+      const whenPair = extractPredicatePair(b.selection ?? b.when);
+      return {
+        key: `edit-bom-${idx}`,
+        partId: String(b.part_id ?? ""),
+        description: String(b.description ?? ""),
+        qtyPer: extractQuantityFixed(b.quantity ?? b.qty_per, "1"),
+        unit: String(b.unit ?? "ea"),
+        whenChar: whenPair.char,
+        whenVal: whenPair.val,
+      };
+    });
+    setSuperBom(parsedBom);
+
+    const parsedRouting: DraftSuperRoutingRow[] = (f.super_routing ?? []).map((raw, idx) => {
+      const rt = raw as Record<string, unknown>;
+      const whenPair = extractPredicatePair(rt.selection ?? rt.when);
+      return {
+        key: `edit-rt-${idx}`,
+        opSeq: String(rt.seq ?? rt.op_seq ?? (idx + 1) * 10),
+        operationName: String(rt.description ?? rt.operation_name ?? `Operation ${(idx + 1) * 10}`),
+        workCenterId: String(rt.work_center_id ?? ""),
+        setupMin: extractQuantityFixed(rt.setup_minutes ?? rt.setup_min, "0"),
+        runMinPerUnit: extractQuantityFixed(rt.run_minutes ?? rt.run_min_per_unit, "0"),
+        whenChar: whenPair.char,
+        whenVal: whenPair.val,
+      };
+    });
+    setSuperRouting(parsedRouting);
+  };
+
+  const handleDeleteFamily = async (code: string) => {
+    if (!isLiveServerConnected || !canAuthorFamily) return;
+    setDeletingCode(code);
+    try {
+      await apiRequest<Record<string, unknown>>(
+        `/tenants/${encodeURIComponent(tenant)}/configurator/custom-families/${encodeURIComponent(code)}`,
+        { method: "DELETE", query: { company } },
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["configurator-families", tenant] }),
+        queryClient.invalidateQueries({ queryKey: ["configurator-custom-families", tenant] }),
+      ]);
+      if (editingCode === code) {
+        resetToNewFamily();
+      }
+      onToast({
+        tone: "ok",
+        title: `Deleted Custom Product Family ${code}`,
+        detail: "Removed from the workspace configurator catalog.",
+      });
+    } catch (err) {
+      onError(`Delete custom product family ${code}`, err);
+    } finally {
+      setDeletingCode(null);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -260,6 +578,23 @@ export function SalesCustomFamilyDrawer({
           required: true,
           characteristic: { type: "int_range", domain: { min, max, step } },
           default: { kind: "int", value: alignedDef },
+        });
+      } else if (c.kind === "decimal_range") {
+        const min = parseDecimal(c.min);
+        const max = Math.max(min, parseDecimal(c.max));
+        const step = Math.max(0, parseDecimal(c.step));
+        const rawDef = c.defaultVal.trim() !== "" ? parseDecimal(c.defaultVal) : min;
+        const clampedDef = rawDef >= min && rawDef <= max ? rawDef : min;
+        builtChars.push({
+          name: cname,
+          label: c.label.trim() || cname,
+          unit: c.unit.trim() || undefined,
+          required: true,
+          characteristic: {
+            type: "decimal_range",
+            domain: { min: String(min), max: String(max), step: String(step) },
+          },
+          default: { kind: "decimal", value: String(clampedDef) },
         });
       } else {
         const defBool = c.defaultVal.trim().toLowerCase() === "true";
@@ -398,20 +733,31 @@ export function SalesCustomFamilyDrawer({
 
     setSaving(true);
     try {
-      await bomcadApi.upsertCustomConfiguratorFamily(tenant, payload);
+      if (editingCode) {
+        await apiRequest<Record<string, unknown>>(
+          `/tenants/${encodeURIComponent(tenant)}/configurator/custom-families/${encodeURIComponent(editingCode)}`,
+          { method: "PUT", body: { ...payload, family_code: editingCode } },
+        );
+      } else {
+        await bomcadApi.upsertCustomConfiguratorFamily(tenant, payload);
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["configurator-families", tenant] }),
         queryClient.invalidateQueries({ queryKey: ["configurator-custom-families", tenant] }),
       ]);
+      const savedCode = editingCode ?? code;
       onToast({
         tone: "ok",
-        title: `Saved Custom Product Family ${code}`,
+        title: editingCode
+          ? `Updated Custom Product Family ${savedCode}`
+          : `Saved Custom Product Family ${savedCode}`,
         detail: `${builtChars.length} option(s), ${builtCompatRules.length} rule(s), ${builtSuperBom.length} BOM line(s), ${builtSuperRouting.length} routing op(s).`,
       });
-      onSavedFamily(code);
+      setEditingCode(null);
+      onSavedFamily(savedCode);
       onClose();
     } catch (err) {
-      onError(`Save custom product family ${code}`, err);
+      onError(`Save custom product family ${editingCode ?? code}`, err);
     } finally {
       setSaving(false);
     }
@@ -440,7 +786,9 @@ export function SalesCustomFamilyDrawer({
             title={!canAuthorFamily ? "Your role does not have configurator authoring permission" : undefined}
           >
             <Save size={13} />
-            <span>{saving ? "Saving…" : "Save Custom Family"}</span>
+            <span>
+              {saving ? "Saving…" : editingCode ? "Update Custom Family" : "Save Custom Family"}
+            </span>
           </button>
         </div>
       }
@@ -484,6 +832,28 @@ export function SalesCustomFamilyDrawer({
                               onClose();
                             },
                           }}
+                          secondary={
+                            canAuthorFamily
+                              ? {
+                                  label: "Edit",
+                                  testId: `custom-family-edit-${f.family_code}`,
+                                  onClick: () => loadFamilyForEdit(f),
+                                }
+                              : undefined
+                          }
+                          overflow={
+                            canAuthorFamily
+                              ? [
+                                  {
+                                    label: deletingCode === f.family_code ? "Deleting…" : "Delete",
+                                    tone: "danger" as const,
+                                    testId: `custom-family-delete-${f.family_code}`,
+                                    disabled: deletingCode === f.family_code,
+                                    onClick: () => void handleDeleteFamily(f.family_code),
+                                  },
+                                ]
+                              : []
+                          }
                           menuLabel={`Actions for ${f.family_code}`}
                         />
                       </td>
@@ -500,6 +870,34 @@ export function SalesCustomFamilyDrawer({
           onSubmit={(e) => void handleSave(e)}
           style={{ display: "flex", flexDirection: "column", gap: 14 }}
         >
+          {editingCode && (
+            <div
+              data-testid="custom-family-editing-banner"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "8px 10px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                fontSize: "var(--text-xs)",
+              }}
+            >
+              <span>
+                Editing custom family <strong className="mono">{editingCode}</strong>
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: "var(--text-xs)", padding: "2px 8px" }}
+                onClick={resetToNewFamily}
+              >
+                New Family
+              </button>
+            </div>
+          )}
           <div className="form-grid">
             <div className="field">
               <label htmlFor="cf-code">Family Code</label>
@@ -508,6 +906,7 @@ export function SalesCustomFamilyDrawer({
                 data-testid="custom-family-code-input"
                 className="input mono"
                 value={familyCode}
+                disabled={Boolean(editingCode)}
                 onChange={(e) => setFamilyCode(e.target.value)}
                 required
               />
@@ -709,6 +1108,7 @@ export function SalesCustomFamilyDrawer({
                     >
                       <option value="enum">Choice List</option>
                       <option value="int_range">Integer Range</option>
+                      <option value="decimal_range">Decimal Range</option>
                       <option value="bool">Yes / No</option>
                     </select>
                     <input
@@ -762,10 +1162,11 @@ export function SalesCustomFamilyDrawer({
                     </div>
                   )}
 
-                  {c.kind === "int_range" && (
+                  {(c.kind === "int_range" || c.kind === "decimal_range") && (
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
                       <input
                         type="number"
+                        step={c.kind === "decimal_range" ? "any" : "1"}
                         className="input mono num"
                         value={c.min}
                         onChange={(e) =>
@@ -777,6 +1178,7 @@ export function SalesCustomFamilyDrawer({
                       />
                       <input
                         type="number"
+                        step={c.kind === "decimal_range" ? "any" : "1"}
                         className="input mono num"
                         value={c.max}
                         onChange={(e) =>
@@ -788,6 +1190,8 @@ export function SalesCustomFamilyDrawer({
                       />
                       <input
                         type="number"
+                        step={c.kind === "decimal_range" ? "any" : "1"}
+                        min={0}
                         className="input mono num"
                         value={c.step}
                         onChange={(e) =>
@@ -795,10 +1199,11 @@ export function SalesCustomFamilyDrawer({
                             prev.map((row) => (row.key === c.key ? { ...row, step: e.target.value } : row)),
                           )
                         }
-                        placeholder="Step"
+                        placeholder={c.kind === "decimal_range" ? "Step (0 = any)" : "Step"}
                       />
                       <input
                         type="number"
+                        step={c.kind === "decimal_range" ? "any" : "1"}
                         className="input mono num"
                         value={c.defaultVal}
                         onChange={(e) =>

@@ -25,6 +25,8 @@ export interface RowActionMenuProps {
   overflow?: RowActionItem[];
   /** Optional ARIA label for the overflow trigger button. */
   menuLabel?: string;
+  /** Reserve the overflow button width when empty so inline action buttons stay aligned across rows. */
+  reserveOverflowSlot?: boolean;
 }
 
 export function RowActionMenu({
@@ -32,6 +34,7 @@ export function RowActionMenu({
   secondary,
   overflow = [],
   menuLabel = "Row actions",
+  reserveOverflowSlot = false,
 }: RowActionMenuProps) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -115,7 +118,7 @@ export function RowActionMenu({
           {secondary.label}
         </button>
       )}
-      {visibleOverflow.length > 0 && (
+      {visibleOverflow.length > 0 ? (
         <button
           ref={triggerRef}
           type="button"
@@ -127,7 +130,9 @@ export function RowActionMenu({
         >
           <MoreHorizontal size={14} />
         </button>
-      )}
+      ) : reserveOverflowSlot ? (
+        <span aria-hidden="true" style={{ display: "inline-block", width: 26, flexShrink: 0 }} />
+      ) : null}
       {open && visibleOverflow.length > 0 && (
         <div
           ref={menuRef}

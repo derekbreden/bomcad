@@ -99,11 +99,13 @@ export function MaterialsBomView() {
     liveAuthenticated,
     selectedPartId: ctxSelectedPartId,
     setSelectedPartId,
+    hanaMeta,
     inspect,
     navigate,
     pushToast,
     reportApiError,
   } = useAppState();
+  const showSapCodes = hanaMeta.active;
 
   const canEditBom = !isLiveServerConnected || caps.can_edit_engineering_master;
   const canCreatePo =
@@ -955,7 +957,7 @@ export function MaterialsBomView() {
         {
           title: "Requirement & Cost",
           items: [
-            { label: "Effective Date (DATUV)", value: datuv, mono: true },
+            { label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: datuv, mono: true },
             { label: "BOM Level", value: `Level ${line.level}`, mono: true },
             { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
             ...(line.scrapPct > 0
@@ -1004,14 +1006,14 @@ export function MaterialsBomView() {
           {isLiveServerConnected && liveBoms.length > 0 && (
             <select
               className="select mono"
-              style={{ width: 210 }}
+              style={{ minWidth: 280, maxWidth: 380, width: "auto" }}
               value={selectedBomId}
               onChange={(e) => setSelectedBomId(e.target.value)}
               aria-label="Select assembly BOM"
             >
               {liveBoms.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.parent_item_id} · Rev {b.revision || "A"} ({b.lines.length} lines)
+                  {b.parent_item_id} · Rev {b.revision || "A"} ({b.lines.length} {b.lines.length === 1 ? "line" : "lines"})
                 </option>
               ))}
             </select>
@@ -1048,12 +1050,12 @@ export function MaterialsBomView() {
           </label>
 
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
-            <span>Effective (DATUV):</span>
+            <span>{showSapCodes ? "Effective (DATUV):" : "Effective Date:"}</span>
             <input
               type="date"
               className="input mono"
               data-testid="bom-datuv-picker"
-              aria-label="Effective Date (DATUV)"
+              aria-label={showSapCodes ? "Effective Date (DATUV)" : "Effective Date"}
               style={{ width: 132 }}
               value={datuv}
               onChange={(e) => setDatuv(e.target.value || todayIsoDate())}
@@ -1102,7 +1104,7 @@ export function MaterialsBomView() {
             onClick={() => openWhereUsedForPart()}
           >
             <GitBranch size={13} />
-            <span>Where Used (CS15)</span>
+            <span>{showSapCodes ? "Where Used (CS15)" : "Where Used"}</span>
           </button>
 
           {canEditBom && (
@@ -1207,12 +1209,18 @@ export function MaterialsBomView() {
             <span>Exploded BOM · Build {buildQty} Units</span>
           </h2>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span className="badge badge-neutral mono date-cell">DATUV {datuv}</span>
+            <span className="badge badge-neutral mono date-cell">
+              {showSapCodes ? `DATUV ${datuv}` : `Effective ${datuv}`}
+            </span>
             {inactiveDatuvCount > 0 && (
               <span
                 className="badge badge-amber mono"
                 data-testid="bom-datuv-filtered-badge"
-                title="BOM lines whose effective_from/effective_to window excludes the selected DATUV date are hidden"
+                title={
+                  showSapCodes
+                    ? "BOM lines whose effective_from/effective_to window excludes the selected DATUV date are hidden"
+                    : "BOM lines outside the selected effective date window are hidden"
+                }
               >
                 {inactiveDatuvCount} expired/future hidden
               </span>
@@ -1221,7 +1229,7 @@ export function MaterialsBomView() {
               <span className="badge badge-teal mono">
                 {bomsQuery.isLoading || itemsQuery.isLoading
                   ? "Loading live BOM…"
-                  : `${lines.length} component lines`}
+                  : `${lines.length} component ${lines.length === 1 ? "line" : "lines"}`}
               </span>
             )}
           </div>
@@ -1317,12 +1325,12 @@ export function MaterialsBomView() {
                     </td>
                     <td className="align-right nowrap">
                       {line.shortageQty > 0 ? (
-                        <span className="status-signal status-signal--err mono num">
+                        <span className="status-signal err mono num">
                           <span className="dot" />
                           <span>-{line.shortageQty}</span>
                         </span>
                       ) : (
-                        <span className="status-signal status-signal--ok">
+                        <span className="status-signal ok">
                           <span className="dot" />
                           <span>Covered</span>
                         </span>
@@ -1336,7 +1344,9 @@ export function MaterialsBomView() {
                         primary={{
                           label: "Where-Used",
                           testId: `bom-row-where-used-${line.id}`,
-                          title: `Show multi-level Where Used (CS15) for ${line.id}`,
+                          title: showSapCodes
+                            ? `Show multi-level Where Used (CS15) for ${line.id}`
+                            : `Show multi-level Where Used for ${line.id}`,
                           onClick: () => openWhereUsedForPart(line.id),
                         }}
                         overflow={[
@@ -1716,7 +1726,7 @@ export function MaterialsBomView() {
       <DrawerModal
         open={whereUsedOpen}
         onClose={() => setWhereUsedOpen(false)}
-        title={`Where Used (CS15)${whereUsedPartId ? ` · ${whereUsedPartId}` : ""}`}
+        title={`${showSapCodes ? "Where Used (CS15)" : "Where Used"}${whereUsedPartId ? ` · ${whereUsedPartId}` : ""}`}
         subtitle="Multi-level reverse BOM explosion showing every parent assembly, quantity per, revision, open Work Orders, and open Sales Orders."
         variant="drawer"
         width="lg"

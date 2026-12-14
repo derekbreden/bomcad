@@ -7,6 +7,7 @@ import {
   ArrowRightLeft,
   ArrowUp,
   Ban,
+  Calendar,
   CheckCircle2,
   Database,
   Flame,
@@ -252,6 +253,117 @@ function formatSupplyDays(d1: string | null, d2: string | null): string {
 function formatPlannedOrders(count: number, totalQty: number): string {
   if (count <= 0 && totalQty <= 0) return "—";
   return `${count} ${count === 1 ? "order" : "orders"} · ${totalQty} ea`;
+}
+
+const PLANNER_GROUP_NAMES: Record<string, string> = {
+  M01: "Machining 1",
+  M02: "Machining 2",
+  B01: "Buying 1",
+  B02: "Buying 2",
+  E01: "Electronics",
+  D01: "Drives 1",
+  D02: "Drives 2",
+  S01: "Subcontract",
+  X01: "Export 1",
+  X02: "Export 2",
+};
+
+function formatPlannerGroup(code: string | null | undefined): string {
+  const trimmed = (code ?? "").trim();
+  if (!trimmed || trimmed === "—") return "—";
+  return PLANNER_GROUP_NAMES[trimmed.toUpperCase()] ?? trimmed;
+}
+
+function formatPlanningDocumentLabel(refId: string, fallbackDate?: string): {
+  label: string;
+  isCode: boolean;
+} {
+  const trimmed = refId.trim();
+  const bucketMatch = /^BUCKET-(\d{4}-\d{2}-\d{2})/i.exec(trimmed);
+  if (bucketMatch) {
+    return { label: `Projected stock · ${formatShortDate(bucketMatch[1])}`, isCode: false };
+  }
+  if (/^PLO-/i.test(trimmed)) {
+    const dateMatch = /(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    const d = dateMatch?.[1] || fallbackDate;
+    return { label: d ? `Planned order · ${formatShortDate(d)}` : "Planned order", isCode: false };
+  }
+  return { label: trimmed || "—", isCode: true };
+}
+
+function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
+  const raw = exc.message.trim();
+  const safetyMatch =
+    /^Projected stock\s*\((-?\d+(?:\.\d+)?)\)\s*breaches safety stock\s*\((\d+(?:\.\d+)?)\)\s*on\s*(\d{4}-\d{2}-\d{2})/i.exec(
+      raw,
+    );
+  if (safetyMatch) {
+    const proj = Number(safetyMatch[1]);
+    const safety = Number(safetyMatch[2]);
+    const dateStr = formatShortDate(safetyMatch[3]);
+    const shortfall = Math.max(0, Math.round((safety - proj) * 100) / 100);
+    const projFmt = proj < 0 ? `−${Math.abs(proj)}` : String(proj);
+    return `Stock falls to ${projFmt} on ${dateStr} (${shortfall} below safety stock)`;
+  }
+  const deferMatch =
+    /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
+  if (deferMatch) {
+    const doc = formatPlanningDocumentLabel(deferMatch[1], deferMatch[2]).label;
+    return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])} — not needed earlier`;
+  }
+  const cancelMatch = /^Cancel\s+['"]?([^'"]+)['"]?(.*)$/i.exec(raw);
+  if (cancelMatch) {
+    const doc = formatPlanningDocumentLabel(cancelMatch[1], exc.date).label;
+    return `Cancel ${doc} — no remaining demand`;
+  }
+  return raw
+    .replace(/['"]PLO-[A-Za-z0-9_-]+['"]/g, "planned order")
+    .replace(/\bPLO-[A-Za-z0-9_-]+\b/g, "planned order")
+    .replace(/['"]BUCKET-(\d{4}-\d{2}-\d{2})['"]/g, (_, d: string) => formatShortDate(d))
+    .replace(/\bBUCKET-(\d{4}-\d{2}-\d{2})\b/g, (_, d: string) => formatShortDate(d))
+    .replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (_, d: string) => formatShortDate(d))
+    .replace(/^\s*planned order/i, "Planned order");
+}
+
+function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
+  badgeClass: string;
+  primaryLabel: string;
+  primaryVerb: "expedite" | "defer" | "cancel";
+} {
+  const k = exc.kind.toLowerCase();
+  if (k.includes("defer") || k.includes("reschedule_out") || k.includes("push")) {
+    return {
+      badgeClass: "badge-neutral",
+      primaryLabel: exc.recommendedDate ? `Push to ${formatShortDate(exc.recommendedDate)}` : "Push out",
+      primaryVerb: "defer",
+    };
+  }
+  if (k.includes("cancel") || k.includes("excess")) {
+    return {
+      badgeClass: "badge-neutral",
+      primaryLabel: "Cancel order",
+      primaryVerb: "cancel",
+    };
+  }
+  if (k.includes("safety")) {
+    return {
+      badgeClass: "badge-amber",
+      primaryLabel: "Create order",
+      primaryVerb: "expedite",
+    };
+  }
+  if (k.includes("past_due")) {
+    return {
+      badgeClass: "badge-red",
+      primaryLabel: "Reschedule",
+      primaryVerb: "expedite",
+    };
+  }
+  return {
+    badgeClass: "badge-red",
+    primaryLabel: "Expedite",
+    primaryVerb: "expedite",
+  };
 }
 
 function addDaysIso(isoDate: string, days: number): string {
@@ -1080,8 +1192,10 @@ export function PlanningApsView() {
   const caps = useCapabilities();
   const canPlan = !isLiveServerConnected || caps.can_edit_planning_params;
   const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
+  const canApprovePo = !isLiveServerConnected || caps.can_approve_po;
+  const canCreatePo = !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
   const canCreateDraftPo =
-    !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
+    !isLiveServerConnected || caps.can_create_draft_po || caps.can_approve_po || caps.can_manage_procurement;
   const canCreateReq =
     !isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params;
   const canExpediteTransfer =
@@ -1215,6 +1329,13 @@ export function PlanningApsView() {
     retry: false,
   });
 
+  const itemsQuery = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated && subtab !== "hana-mrp",
+    retry: false,
+  });
+
   const md04Query = useQuery({
     queryKey: ["mrp-md04", activeTenant, plantFilter, planningDate],
     queryFn: () =>
@@ -1329,6 +1450,17 @@ export function PlanningApsView() {
     return Array.from(set).sort();
   }, [plantsQuery.data, md07Query.data]);
 
+  const availablePlanners = useMemo<string[]>(() => {
+    const set = new Set<string>();
+    const md07 = extractLiveMd07Cockpit(md07Query.data);
+    if (md07) {
+      for (const r of md07.rows) {
+        if (r.mrpController && r.mrpController !== "—") set.add(r.mrpController);
+      }
+    }
+    return Array.from(set).sort();
+  }, [md07Query.data]);
+
   const md04Extracted = useMemo(() => extractLiveMd04Rows(md04Query.data), [md04Query.data]);
 
   const allMd04Rows = useMemo<PlanningMd04Row[]>(() => {
@@ -1346,6 +1478,47 @@ export function PlanningApsView() {
         r.plant.toLowerCase().includes(needle),
     );
   }, [allMd04Rows, partFilter]);
+
+  const partNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    const items = itemsQuery.data?.items ?? [];
+    for (const entry of items) {
+      const data = (entry.data ?? {}) as Record<string, unknown>;
+      const id = String(data.id ?? entry.id ?? "").trim();
+      const name = String(data.name ?? "").trim();
+      if (id && name && name !== id) map.set(id, name);
+    }
+    return map;
+  }, [itemsQuery.data]);
+
+  const md04ContextByPartPlant = useMemo(() => {
+    const map = new Map<string, { needDate?: string; peggedTo?: string }>();
+    for (const r of allMd04Rows) {
+      const key = `${r.plant}::${r.partId}`;
+      const existing = map.get(key) ?? {};
+      const isDemandOrPlan = r.deltaQty < 0 || r.mrpElement === "PlannedOrder";
+      if (isDemandOrPlan && r.date && (!existing.needDate || r.date < existing.needDate)) {
+        existing.needDate = r.date;
+      }
+      const peg = (r.peggedTo ?? "").trim();
+      if (!existing.peggedTo && peg && peg !== "—" && peg !== "MRP Net Req") {
+        existing.peggedTo = peg;
+      }
+      map.set(key, existing);
+    }
+    return map;
+  }, [allMd04Rows]);
+
+  const peggedByDocRef = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of allMd04Rows) {
+      const peg = (r.peggedTo ?? "").trim();
+      if (r.docRef && peg && peg !== "—" && peg !== "MRP Net Req" && !map.has(r.docRef)) {
+        map.set(r.docRef, peg);
+      }
+    }
+    return map;
+  }, [allMd04Rows]);
 
   const md04OtherPlants = useMemo<Md04OtherPlantRow[]>(() => {
     const raw = md04Query.data?.other_plants_availability;
@@ -1762,11 +1935,15 @@ export function PlanningApsView() {
   };
 
   // Actions
-  const handleRunMrp = async () => {
+  const handleRunMrp = async (modeOverride?: "regenerative" | "netch") => {
+    const runMode = modeOverride ?? mrpRunMode;
+    if (modeOverride && modeOverride !== mrpRunMode) {
+      setMrpRunMode(modeOverride);
+    }
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Preview MRP (${mrpRunMode}) refreshed`,
+        title: `Preview MRP (${runMode}) refreshed`,
         detail: "Connect live server to execute full persistent MRP II run.",
       });
       return;
@@ -1774,7 +1951,7 @@ export function PlanningApsView() {
     setRunningMrp(true);
     try {
       const res = await bomcadApi.runMrp(activeTenant, {
-        mode: mrpRunMode,
+        mode: runMode,
         company: activeCompany,
         plant: plantFilter || undefined,
         planning_date: planningDate || undefined,
@@ -1794,7 +1971,7 @@ export function PlanningApsView() {
       );
       pushToast({
         tone: "ok",
-        title: `MRP II (${mrpRunMode.toUpperCase()}) completed`,
+        title: `MRP II (${runMode.toUpperCase()}) completed`,
         detail: `${plannedCount} planned order(s) · ${excCount} exception(s) evaluated.`,
       });
     } catch (err) {
@@ -1850,6 +2027,7 @@ export function PlanningApsView() {
           plant: row.plant || plantFilter || undefined,
           planning_date: planningDate || undefined,
           target: resolved.target,
+          ...(resolved.target === "po" && !canApprovePo ? { status: "draft" } : {}),
           is_subcontract: resolved.isSubcontract || undefined,
           vendor_id: row.vendorId || undefined,
           part_id: row.partId,
@@ -1976,6 +2154,7 @@ export function PlanningApsView() {
       return {
         planned_order_id: r.docRef,
         target: resolved.target,
+        ...(resolved.target === "po" && !canApprovePo ? { status: "draft" } : {}),
         ...(resolved.isSubcontract ? { is_subcontract: true } : {}),
       };
     });
@@ -2437,17 +2616,17 @@ export function PlanningApsView() {
             onClick: () => void handleConvertPlannedOrder(r, "pr"),
           };
         }
-        if (canCreateDraftPo) {
+        if (canCreateDraftPo || canCreatePo || canPlan) {
           const poItem: RowActionItem = {
-            label: "Convert → Draft PO",
+            label: canApprovePo ? "Convert → PO" : "Convert → Draft PO",
             onClick: () => void handleConvertPlannedOrder(r, "po"),
           };
           if (!primary) primary = poItem;
           else overflow.push(poItem);
         }
-      } else if (kind === "subcontract" && (canCreateDraftPo || canPlan)) {
+      } else if (kind === "subcontract" && (canCreateDraftPo || canCreatePo || canPlan)) {
         primary = {
-          label: "Convert → Subcon PO",
+          label: canApprovePo ? "Convert → Subcon PO" : "Convert → Draft Subcon PO",
           onClick: () => void handleConvertPlannedOrder(r, "po"),
         };
       } else if (kind === "transfer" && canPlan) {
@@ -2785,7 +2964,22 @@ export function PlanningApsView() {
                 <>
                   <span aria-hidden="true">·</span>
                   <span>
-                    {liveMd07Cockpit.totalConvertibleWo} WO / {liveMd07Cockpit.totalConvertiblePr} PR convertible
+                    {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr} suggested{" "}
+                    {liveMd07Cockpit.totalConvertibleWo + liveMd07Cockpit.totalConvertiblePr === 1
+                      ? "order"
+                      : "orders"}{" "}
+                    ready (
+                    {[
+                      liveMd07Cockpit.totalConvertibleWo > 0
+                        ? `${liveMd07Cockpit.totalConvertibleWo} to build`
+                        : "",
+                      liveMd07Cockpit.totalConvertiblePr > 0
+                        ? `${liveMd07Cockpit.totalConvertiblePr} to buy`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                    )
                   </span>
                 </>
               )}
@@ -2794,30 +2988,6 @@ export function PlanningApsView() {
         </div>
         {subtab !== "hana-mrp" && (
           <div className="page-actions" style={{ flexWrap: "wrap" }}>
-            {isLiveServerConnected && canPlan && (
-              <>
-                <select
-                  className="select inline-select"
-                  aria-label="MRP mode"
-                  value={mrpRunMode}
-                  onChange={(e) => setMrpRunMode(e.target.value as "regenerative" | "netch")}
-                  style={{ height: 30, minWidth: 132 }}
-                >
-                  <option value="regenerative">Regenerative</option>
-                  <option value="netch">Net change</option>
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="run-mrp-btn"
-                  disabled={runningMrp}
-                  onClick={() => void handleRunMrp()}
-                >
-                  <RefreshCw size={13} />
-                  <span>{runningMrp ? "Running MRP…" : "Run MRP"}</span>
-                </button>
-              </>
-            )}
             <button
               type="button"
               className="btn"
@@ -2835,8 +3005,37 @@ export function PlanningApsView() {
                 onClick={() => setBreakdownDrawerOpen(true)}
               >
                 <Plus size={13} />
-                <span>Log PM Breakdown</span>
+                <span>Log PM breakdown</span>
               </button>
+            )}
+            {isLiveServerConnected && canPlan && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="run-mrp-btn"
+                  disabled={runningMrp}
+                  onClick={() => void handleRunMrp()}
+                >
+                  <RefreshCw size={13} />
+                  <span>{runningMrp ? "Running MRP…" : "Run MRP"}</span>
+                </button>
+                <RowActionMenu
+                  menuLabel="MRP run options"
+                  overflow={[
+                    {
+                      label: `Run full regenerative MRP${mrpRunMode === "regenerative" ? " (active)" : ""}`,
+                      disabled: runningMrp,
+                      onClick: () => void handleRunMrp("regenerative"),
+                    },
+                    {
+                      label: `Run net-change MRP${mrpRunMode === "netch" ? " (active)" : ""}`,
+                      disabled: runningMrp,
+                      onClick: () => void handleRunMrp("netch"),
+                    },
+                  ]}
+                />
+              </>
             )}
           </div>
         )}
@@ -2915,22 +3114,28 @@ export function PlanningApsView() {
             className="select inline-select"
             value={plantFilter}
             onChange={(e) => setPlantFilter(e.target.value)}
-            style={{ height: 30, padding: "0 10px" }}
+            style={{ height: 30, minWidth: 112 }}
           >
             <option value="">All plants</option>
             {availablePlants.map((p) => (
               <option key={p} value={p}>{p}</option>
             ))}
           </select>
-          <input
+          <select
             id="mrp-controller-filter"
             aria-label="Planner"
-            className="input"
-            placeholder="Planner"
+            className="select inline-select"
             value={controllerFilter}
             onChange={(e) => setControllerFilter(e.target.value)}
-            style={{ width: 132, height: 30, padding: "0 10px" }}
-          />
+            style={{ height: 30, minWidth: 132 }}
+          >
+            <option value="">All planners</option>
+            {availablePlanners.map((c) => (
+              <option key={c} value={c}>
+                {formatPlannerGroup(c)}
+              </option>
+            ))}
+          </select>
           <label className="table-search" style={{ height: 30, width: 220 }}>
             <Search size={13} style={{ flexShrink: 0 }} />
             <input
@@ -2942,15 +3147,38 @@ export function PlanningApsView() {
               onChange={(e) => setPartFilter(e.target.value)}
             />
           </label>
-          <input
-            id="mrp-planning-date"
-            type="date"
-            aria-label="Planning date"
-            className="input num"
-            value={planningDate}
-            onChange={(e) => setPlanningDate(e.target.value)}
-            style={{ width: 146, height: 30, padding: "0 10px" }}
-          />
+          <label
+            className="btn"
+            style={{
+              position: "relative",
+              height: 30,
+              minHeight: 30,
+              padding: "0 10px",
+              gap: 6,
+              cursor: "pointer",
+              fontWeight: 450,
+              color: "var(--ink-secondary)",
+            }}
+            title={`Planning horizon date (${planningDate})`}
+          >
+            <Calendar size={13} style={{ color: "var(--ink-muted)" }} />
+            <span className="num">As of {formatShortDate(planningDate)}</span>
+            <input
+              id="mrp-planning-date"
+              type="date"
+              aria-label="Planning date"
+              value={planningDate}
+              onChange={(e) => setPlanningDate(e.target.value)}
+              style={{
+                position: "absolute",
+                inset: 0,
+                opacity: 0,
+                width: "100%",
+                height: "100%",
+                cursor: "pointer",
+              }}
+            />
+          </label>
           {(plantFilter || controllerFilter || partFilter) && (
             <button
               type="button"
@@ -3570,14 +3798,14 @@ export function PlanningApsView() {
                 <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col style={{ width: 84 }} />
-                    <col style={{ width: 54 }} />
+                    <col style={{ width: 64 }} />
+                    <col style={{ width: 168 }} />
+                    <col style={{ width: 96 }} />
+                    <col style={{ width: 82 }} />
+                    <col style={{ width: 80 }} />
                     <col style={{ width: 128 }} />
-                    <col style={{ width: 56 }} />
-                    <col style={{ width: 86 }} />
-                    <col style={{ width: 88 }} />
-                    <col style={{ width: 112 }} />
                     <col />
-                    <col style={{ width: 108 }} />
+                    <col style={{ width: 106 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3655,6 +3883,15 @@ export function PlanningApsView() {
                     ) : (
                       filteredSortedMd07Rows.map((row) => {
                         const excEntries = Object.entries(row.exceptionGroupCounts);
+                        const partName = partNameById.get(row.partId);
+                        const md04Ctx = md04ContextByPartPlant.get(`${row.plantId}::${row.partId}`);
+                        const needDateLabel = md04Ctx?.needDate ? `Need ${formatShortDate(md04Ctx.needDate)}` : "";
+                        const needPegSummary = [
+                          needDateLabel,
+                          md04Ctx?.peggedTo ?? "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
                         const overflow: RowActionItem[] = [];
                         if (row.convertibleWoOrderIds.length > 0 && (canReleaseProd || canPlan)) {
                           overflow.push({
@@ -3707,13 +3944,20 @@ export function PlanningApsView() {
                                   {
                                     title: "Coverage & exceptions",
                                     items: [
-                                      { label: "Planner", value: row.mrpController },
+                                      ...(partName ? [{ label: "Description", value: partName }] : []),
+                                      { label: "Planner", value: formatPlannerGroup(row.mrpController) },
                                       { label: "On hand / Safety", value: `${row.onHand} / ${row.safetyStock}` },
                                       { label: "Total demand", value: String(row.totalDemand) },
                                       {
                                         label: "Planned",
                                         value: formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty),
                                       },
+                                      ...(md04Ctx?.needDate
+                                        ? [{ label: "Earliest need", value: formatShortDate(md04Ctx.needDate, true) }]
+                                        : []),
+                                      ...(md04Ctx?.peggedTo
+                                        ? [{ label: "Pegged demand", value: md04Ctx.peggedTo }]
+                                        : []),
                                       {
                                         label: "Days of supply",
                                         value: formatSupplyDays(row.daysOfSupply, row.receiptDaysOfSupply),
@@ -3745,27 +3989,58 @@ export function PlanningApsView() {
                               </span>
                             </td>
                             <td className="nowrap">{row.plantId}</td>
-                            <td
-                              className="mono"
-                              style={{
-                                fontWeight: 600,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={row.partId}
-                            >
-                              {row.partId}
+                            <td style={{ minWidth: 0 }} title={partName ? `${row.partId} — ${partName}` : row.partId}>
+                              <div
+                                className="mono"
+                                style={{
+                                  fontWeight: 500,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {row.partId}
+                              </div>
+                              {partName && (
+                                <div
+                                  className="cell-muted"
+                                  style={{
+                                    fontSize: 11,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {partName}
+                                </div>
+                              )}
                             </td>
-                            <td className="nowrap cell-secondary">{row.mrpController}</td>
+                            <td className="nowrap cell-secondary" title={row.mrpController}>
+                              {formatPlannerGroup(row.mrpController)}
+                            </td>
                             <td className="align-right num nowrap">
                               {row.onHand} / {row.safetyStock}
                             </td>
                             <td className="align-right num nowrap">
                               {formatSupplyDays(row.daysOfSupply, row.receiptDaysOfSupply)}
                             </td>
-                            <td className="align-right num nowrap">
-                              {formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty)}
+                            <td className="align-right num" style={{ minWidth: 0 }} title={needPegSummary || undefined}>
+                              <div className="nowrap">
+                                {formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty)}
+                              </div>
+                              {needDateLabel && (
+                                <div
+                                  className="cell-muted"
+                                  style={{
+                                    fontSize: 11,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {needDateLabel}
+                                </div>
+                              )}
                             </td>
                             <td>
                               {excEntries.length === 0 ? (
@@ -3782,6 +4057,7 @@ export function PlanningApsView() {
                                   {excEntries.map(([g, cnt]) => {
                                     const gNum = Number(g);
                                     const isSevere = gNum === 2 || gNum === 3 || gNum === 7;
+                                    const isWarn = gNum === 8;
                                     return (
                                       <span
                                         key={g}
@@ -3794,11 +4070,20 @@ export function PlanningApsView() {
                                           fontSize: 11,
                                           fontWeight: 500,
                                           whiteSpace: "nowrap",
-                                          background: isSevere ? "var(--status-red-bg)" : "var(--bg-subtle)",
-                                          color: isSevere ? "var(--err-ink)" : "var(--ink-secondary)",
-                                          border: isSevere
-                                            ? "1px solid transparent"
-                                            : "1px solid var(--line-default)",
+                                          background: isSevere
+                                            ? "var(--status-red-bg)"
+                                            : isWarn
+                                              ? "var(--status-amber-bg)"
+                                              : "var(--bg-subtle)",
+                                          color: isSevere
+                                            ? "var(--err-ink)"
+                                            : isWarn
+                                              ? "var(--warn-ink)"
+                                              : "var(--ink-secondary)",
+                                          border:
+                                            isSevere || isWarn
+                                              ? "1px solid transparent"
+                                              : "1px solid var(--line-default)",
                                         }}
                                       >
                                         {EXCEPTION_GROUP_LABELS[gNum] ?? `Group ${g}`} · {cnt}
@@ -3820,6 +4105,7 @@ export function PlanningApsView() {
                                   },
                                 }}
                                 overflow={overflow}
+                                reserveOverflowSlot
                                 menuLabel={`Actions for ${row.partId}`}
                               />
                             </td>
@@ -3840,13 +4126,13 @@ export function PlanningApsView() {
                   <div className="table-wrap">
                     <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                       <colgroup>
-                        <col style={{ width: 138 }} />
-                        <col style={{ width: 156 }} />
+                        <col style={{ width: 146 }} />
+                        <col style={{ width: 194 }} />
                         <col />
+                        <col style={{ width: 124 }} />
+                        <col style={{ width: 52 }} />
                         <col style={{ width: 112 }} />
-                        <col style={{ width: 56 }} />
-                        <col style={{ width: 120 }} />
-                        <col style={{ width: 108 }} />
+                        <col style={{ width: 144 }} />
                       </colgroup>
                       <thead>
                         <tr>
@@ -3863,39 +4149,117 @@ export function PlanningApsView() {
                         {liveExceptions.map((exc) => {
                           const triageStatus = triageByKey.get(exc.key) ?? "open";
                           const omduState = omduStatusByRef[exc.referenceId];
+                          const docDisplay = formatPlanningDocumentLabel(exc.referenceId, exc.date);
+                          const triageMeta = resolveExceptionTriageMeta(exc);
+                          const humanMessage = formatPlanningExceptionMessage(exc);
+                          const partName = partNameById.get(exc.partId);
+                          const docPeg = peggedByDocRef.get(exc.referenceId);
+                          const isPoRef = /^PO-/i.test(exc.referenceId.trim());
+                          const canRescheduleExc = isPoRef
+                            ? canPlan || canApprovePo || canCreatePo
+                            : canPlan || canReleaseProd;
+                          const canCancelExc = isPoRef
+                            ? canApprovePo || canCreatePo
+                            : canPlan || canReleaseProd;
+                          const canPrimaryVerb =
+                            triageMeta.primaryVerb === "cancel" ? canCancelExc : canRescheduleExc;
+                          const fallbackTracePrimary = !canPrimaryVerb && isPoRef && triageMeta.primaryVerb === "cancel";
+                          const overflowActions: RowActionItem[] = [
+                            ...(canRescheduleExc && triageMeta.primaryVerb !== "expedite"
+                              ? [
+                                  {
+                                    label: "Expedite",
+                                    onClick: () => void handleExecuteOmdu(exc, "expedite"),
+                                  },
+                                ]
+                              : []),
+                            ...(canRescheduleExc && triageMeta.primaryVerb !== "defer"
+                              ? [
+                                  {
+                                    label: "Defer",
+                                    onClick: () => void handleExecuteOmdu(exc, "defer"),
+                                  },
+                                ]
+                              : []),
+                            ...(!fallbackTracePrimary
+                              ? [
+                                  {
+                                    label: "Trace pegging",
+                                    onClick: () => setPeggingDocId(exc.referenceId),
+                                  },
+                                ]
+                              : []),
+                            ...(canCancelExc && triageMeta.primaryVerb !== "cancel"
+                              ? [
+                                  {
+                                    label: "Cancel order",
+                                    tone: "danger" as const,
+                                    dividerBefore: true,
+                                    testId: `omdu-cancel-${exc.referenceId}`,
+                                    onClick: () => void handleExecuteOmdu(exc, "cancel"),
+                                  },
+                                ]
+                              : []),
+                          ];
+                          const plantSubtitle = [exc.plant, partName ?? ""].filter(Boolean).join(" · ");
                           return (
                             <tr key={exc.key}>
-                              <td style={{ minWidth: 0 }}>
+                              <td
+                                style={{ minWidth: 0 }}
+                                title={partName ? `${exc.partId} — ${partName}` : exc.partId}
+                              >
                                 <div
                                   className="mono"
                                   style={{
-                                    fontWeight: 600,
+                                    fontWeight: 500,
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
                                     whiteSpace: "nowrap",
                                   }}
-                                  title={exc.partId}
                                 >
                                   {exc.partId}
                                 </div>
-                                {exc.plant && (
-                                  <div className="cell-muted" style={{ fontSize: 11 }}>
-                                    {exc.plant}
+                                {plantSubtitle && (
+                                  <div
+                                    className="cell-muted"
+                                    style={{
+                                      fontSize: 11,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {plantSubtitle}
                                   </div>
                                 )}
                               </td>
                               <td style={{ minWidth: 0 }}>
                                 <div
-                                  className="mono"
+                                  className={docDisplay.isCode ? "mono" : "num"}
                                   style={{
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
                                     whiteSpace: "nowrap",
+                                    color: "var(--ink-primary)",
                                   }}
                                   title={exc.referenceId}
                                 >
-                                  {exc.referenceId}
+                                  {docDisplay.label}
                                 </div>
+                                {docPeg && (
+                                  <div
+                                    className="cell-muted"
+                                    style={{
+                                      fontSize: 11,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    title={`Pegged to ${docPeg}`}
+                                  >
+                                    Pegged · {docPeg}
+                                  </div>
+                                )}
                                 {omduState && (
                                   <span
                                     className={`badge ${omduState === "expedite_requested" ? "badge-amber" : "badge-green"}`}
@@ -3907,9 +4271,11 @@ export function PlanningApsView() {
                                 )}
                               </td>
                               <td>
-                                <span className="badge badge-red">{formatEnumLabel(exc.kind)}</span>
+                                <span className={`badge ${triageMeta.badgeClass}`}>
+                                  {formatEnumLabel(exc.kind)}
+                                </span>
                                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                                  {exc.message}
+                                  {humanMessage}
                                 </div>
                               </td>
                               <td className="num date-cell">
@@ -3940,38 +4306,22 @@ export function PlanningApsView() {
                               <td className="align-right">
                                 <RowActionMenu
                                   primary={
-                                    canPlan
+                                    canPrimaryVerb
                                       ? {
-                                          label: "Expedite",
+                                          label: triageMeta.primaryLabel,
                                           testId: `omdu-expedite-${exc.referenceId}`,
-                                          onClick: () => void handleExecuteOmdu(exc, "expedite"),
+                                          onClick: () =>
+                                            void handleExecuteOmdu(exc, triageMeta.primaryVerb),
                                         }
-                                      : undefined
+                                      : fallbackTracePrimary
+                                        ? {
+                                            label: "Trace pegging",
+                                            onClick: () => setPeggingDocId(exc.referenceId),
+                                          }
+                                        : undefined
                                   }
-                                  overflow={[
-                                    ...(canPlan
-                                      ? [
-                                          {
-                                            label: "Defer",
-                                            onClick: () => void handleExecuteOmdu(exc, "defer"),
-                                          },
-                                        ]
-                                      : []),
-                                    {
-                                      label: "Trace pegging",
-                                      onClick: () => setPeggingDocId(exc.referenceId),
-                                    },
-                                    ...(canPlan
-                                      ? [
-                                          {
-                                            label: "Cancel order",
-                                            tone: "danger" as const,
-                                            dividerBefore: true,
-                                            onClick: () => void handleExecuteOmdu(exc, "cancel"),
-                                          },
-                                        ]
-                                      : []),
-                                  ]}
+                                  overflow={overflowActions}
+                                  reserveOverflowSlot
                                   menuLabel={`Actions for ${exc.referenceId}`}
                                 />
                               </td>

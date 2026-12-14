@@ -21,13 +21,21 @@ interface TopbarProps {
   isColdStartGate?: boolean;
 }
 
-function getUserInitials(name?: string | null, email?: string | null): string {
-  const src = (name || email || "U").trim();
-  const parts = src.split(/\s+/).filter(Boolean);
+export function getUserInitials(name?: string | null, email?: string | null): string {
+  const raw = (name || email || "").trim();
+  const base = name ? raw.replace(/\([^)]*\)/g, " ") : (raw.split("@")[0] ?? "");
+  const parts = base
+    .split(/[\s._-]+/)
+    .map((part) => part.replace(/[^a-zA-Z]/g, ""))
+    .filter(Boolean);
   if (parts.length >= 2) {
-    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
   }
-  return src.slice(0, 2).toUpperCase();
+  if (parts.length === 1) {
+    return parts[0][0].toUpperCase();
+  }
+  const fallback = raw.replace(/[^a-zA-Z]/g, "");
+  return fallback ? fallback[0].toUpperCase() : "U";
 }
 
 export function Topbar({ isColdStartGate = false }: TopbarProps) {

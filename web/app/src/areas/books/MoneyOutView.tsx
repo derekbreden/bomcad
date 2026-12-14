@@ -26,6 +26,7 @@ import {
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -153,7 +154,10 @@ function mapVendor1099List(
   }));
 }
 
-function extractLive1099Summary(raw: unknown): {
+function extractLive1099Summary(
+  raw: unknown,
+  thresholdLabel = "$600",
+): {
   reportable: Vendor1099Row[];
   belowThreshold: Vendor1099Row[];
   excludedCorporate: Vendor1099Row[];
@@ -165,7 +169,7 @@ function extractLive1099Summary(raw: unknown): {
       ...mapVendor1099List(rec.nec_vendors, "1099-NEC Required"),
       ...mapVendor1099List(rec.misc_rent_vendors, "1099-MISC Rent"),
     ],
-    belowThreshold: mapVendor1099List(rec.below_threshold_vendors, "Below $600 Threshold"),
+    belowThreshold: mapVendor1099List(rec.below_threshold_vendors, `Below ${thresholdLabel} Threshold`),
     excludedCorporate: mapVendor1099List(rec.excluded_corporate_vendors, "Corporate Exempt"),
   };
 }
@@ -282,6 +286,13 @@ export function MoneyOutView() {
     }
   }, [showLandedCostTab, subtab]);
 
+  useNavHintListener(() => {
+    const requested = consumeNavHint("bomcad.books.moneyOutTab");
+    if (requested === "bills" || requested === "checks" || requested === "vendors" || requested === "1099") {
+      setSubtab(requested);
+    }
+  });
+
   // Transactional drawers
   const [newBillOpen, setNewBillOpen] = useState(false);
   const [payBillTarget, setPayBillTarget] = useState<{
@@ -295,10 +306,18 @@ export function MoneyOutView() {
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
   const [writeCheckModalOpen, setWriteCheckModalOpen] = useState(false);
 
-  // Check Writer State (C6 unified WriteCheckV2 + PDF + Check Stock)
   const [checkBankAccount, setCheckBankAccount] = useState("1100");
-  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("blank");
+  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("preprinted");
+  const [checkOffsetX, setCheckOffsetX] = useState<string>(() => {
+    try { return localStorage.getItem("bomcad.checkOffsetX") || "0"; } catch { return "0"; }
+  });
+  const [checkOffsetY, setCheckOffsetY] = useState<string>(() => {
+    try { return localStorage.getItem("bomcad.checkOffsetY") || "0"; } catch { return "0"; }
+  });
+  const [printingAlignmentTest, setPrintingAlignmentTest] = useState(false);
   const [batchPrintingChecks, setBatchPrintingChecks] = useState(false);
+  const parsedOffsetX = Number.isFinite(Number(checkOffsetX)) ? Number(checkOffsetX) : 0;
+  const parsedOffsetY = Number.isFinite(Number(checkOffsetY)) ? Number(checkOffsetY) : 0;
   const [checkPayee, setCheckPayee] = useState(() =>
     isLiveServerConnected ? "" : "Midwest Anodize & Plating LLC",
   );
@@ -327,31 +346,22 @@ export function MoneyOutView() {
 
   const billsQuery = useQuery({
     queryKey: ["books-bills", activeTenant],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", {
-        as_of: todayIsoDate(),
-      }),
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.bills.list", { as_of: todayIsoDate() }),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const summary1099Query = useQuery({
     queryKey: ["books-1099", activeTenant, taxYear1099],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.1099.summary", {
-        year: taxYear1099,
-      }),
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.1099.summary", { year: taxYear1099 }),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const brandingQuery = useQuery({
     queryKey: ["company-branding", activeTenant, activeTenantObj?.companies?.[0]],
     queryFn: () => bomcadApi.getCompanyBranding(activeTenant, activeTenantObj?.companies?.[0]),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const irisPreviewQuery = useQuery({
     queryKey: ["finance-1099-iris-preview", activeTenant, taxYear1099],
     queryFn: () =>
@@ -365,16 +375,8 @@ export function MoneyOutView() {
     retry: false,
   });
 
-  const resolvedPayerTin = (
-    brandingQuery.data?.tax_id ||
-    irisPreviewQuery.data?.payer_tin ||
-    ""
-  ).trim();
-
-  const payerEinMissing =
-    liveAuthenticated &&
-    !brandingQuery.isLoading &&
-    resolvedPayerTin.length === 0;
+  const resolvedPayerTin = (brandingQuery.data?.tax_id || irisPreviewQuery.data?.payer_tin || "").trim();
+  const payerEinMissing = liveAuthenticated && !brandingQuery.isLoading && resolvedPayerTin.length === 0;
 
   const checksQuery = useQuery({
     queryKey: ["books-checks", activeTenant],
@@ -382,7 +384,6 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const nextCheckNumQuery = useQuery({
     queryKey: ["books-checks-next-number", activeTenant, checkBankAccount],
     queryFn: () =>
@@ -392,21 +393,18 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const accountsQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const posQuery = useQuery({
     queryKey: ["books-pos", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const grsQuery = useQuery({
     queryKey: ["books-po-receipts", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts_po.list", {}),
@@ -456,10 +454,20 @@ export function MoneyOutView() {
     }
   }, [liveAuthenticated, livePos, liveGrs, landedPo, landedGrId]);
 
+  const threshold1099Label = taxYear1099 >= 2026 ? "$2,000" : "$600";
   const parsed1099Summary = useMemo(
-    () => extractLive1099Summary(summary1099Query.data),
-    [summary1099Query.data],
+    () => extractLive1099Summary(summary1099Query.data, threshold1099Label),
+    [summary1099Query.data, threshold1099Label],
   );
+  const coaNameByCode = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of coaOptions) map.set(a.code, a.name);
+    return map;
+  }, [coaOptions]);
+  const formatGlLabel = (code: string): string => {
+    const name = coaNameByCode.get(code);
+    return name ? `${code} — ${name}` : code;
+  };
 
   const vendors1099 = useMemo<Vendor1099Row[]>(() => {
     if (parsed1099Summary) return parsed1099Summary.reportable;
@@ -504,19 +512,16 @@ export function MoneyOutView() {
     );
     return filtered.length > 0
       ? filtered
-      : [
-          {
-            code: "1100",
-            name: "Operating Checking",
-            role: "bank",
-            accountType: "Asset",
-            balance: "0.00",
-            active: true,
-          },
-        ];
+      : [{ code: "1100", name: "Operating Checking", role: "bank", accountType: "Asset", balance: "0.00", active: true }];
   }, [checkbookCoaOptions]);
 
-  // Proper binary receipt upload using ArrayBuffer -> base64 (supports single or multi-file batch!)
+  useEffect(() => {
+    if (bankAccountOptions.length > 0 && !bankAccountOptions.some((a) => a.code === checkBankAccount)) {
+      setCheckBankAccount(bankAccountOptions[0].code);
+    }
+  }, [bankAccountOptions, checkBankAccount]);
+
+  // Binary receipt upload using ArrayBuffer -> base64 for single or batch files.
   const handleReceiptFilesUpload = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
@@ -524,40 +529,30 @@ export function MoneyOutView() {
 
     for (const file of files) {
       const contentBase64 = await fileToBase64(file);
+      const mimeType = file.type || "application/pdf";
       if (isLiveServerConnected) {
         try {
           await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
             filename: file.name,
-            mime_type: file.type || "application/pdf",
+            mime_type: mimeType,
             content_base64: contentBase64,
           });
-          uploadedCount += 1;
-          setStagedReceipts((prev) => [
-            {
-              id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
-              filename: file.name,
-              mimeType: file.type || "application/pdf",
-              sizeBytes: file.size,
-              base64Prefix: contentBase64.slice(0, 24),
-            },
-            ...prev,
-          ]);
         } catch (err) {
           reportApiError(`Upload receipt ${file.name}`, err);
+          continue;
         }
-      } else {
-        uploadedCount += 1;
-        setStagedReceipts((prev) => [
-          {
-            id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
-            filename: file.name,
-            mimeType: file.type || "application/pdf",
-            sizeBytes: file.size,
-            base64Prefix: contentBase64.slice(0, 24),
-          },
-          ...prev,
-        ]);
       }
+      uploadedCount += 1;
+      setStagedReceipts((prev) => [
+        {
+          id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
+          filename: file.name,
+          mimeType,
+          sizeBytes: file.size,
+          base64Prefix: contentBase64.slice(0, 24),
+        },
+        ...prev,
+      ]);
     }
 
     if (uploadedCount > 0) {
@@ -610,27 +605,26 @@ export function MoneyOutView() {
     }>;
   }) => {
     const chosenStock = args.stock ?? checkStock;
+    const hasOffset = parsedOffsetX !== 0 || parsedOffsetY !== 0;
     if (args.checkId) {
       try {
-        const pdfRes = await bomcadApi.downloadCheckPdfWithStock(
-          activeTenant,
-          args.checkId,
-          chosenStock,
-        );
-        triggerBlobDownload(
-          pdfRes.blob,
-          pdfRes.filename || `check-${args.checkNumber || args.checkId}-${chosenStock}.pdf`,
-        );
+        const pdfRes = hasOffset
+          ? await bomcadApi.downloadCheckPdf(activeTenant, {
+              company: activeTenantObj?.companies?.[0],
+              check_id: args.checkId,
+              preprinted_stock: chosenStock === "preprinted",
+              draw_form_guides: chosenStock === "blank",
+              offset_x_mm: parsedOffsetX,
+              offset_y_mm: parsedOffsetY,
+            })
+          : await bomcadApi.downloadCheckPdfWithStock(activeTenant, args.checkId, chosenStock);
+        triggerBlobDownload(pdfRes.blob, pdfRes.filename || `check-${args.checkNumber || args.checkId}-${chosenStock}.pdf`);
         return;
       } catch (err) {
-        const is404 =
-          err instanceof Error &&
-          "status" in err &&
-          (err as { status?: number }).status === 404;
+        const is404 = err instanceof Error && "status" in err && (err as { status?: number }).status === 404;
         if (!is404) throw err;
       }
     }
-    // C6: POST /docs/check with canonical `payee_name` + `stub_lines`
     const res = await bomcadApi.downloadCheckPdf(activeTenant, {
       company: activeTenantObj?.companies?.[0],
       check_number: args.checkNumber,
@@ -640,10 +634,55 @@ export function MoneyOutView() {
       memo: args.memo,
       preprinted_stock: chosenStock === "preprinted",
       draw_form_guides: chosenStock === "blank",
+      offset_x_mm: parsedOffsetX,
+      offset_y_mm: parsedOffsetY,
       stub_lines: args.stubLines,
     });
     triggerBlobDownload(res.blob, res.filename);
   };
+
+  const handleAlignmentTestPrint = async () => {
+    if (!isLiveServerConnected) {
+      pushToast({ tone: "info", title: `Preview alignment test (X ${parsedOffsetX}mm, Y ${parsedOffsetY}mm)` });
+      return;
+    }
+    setPrintingAlignmentTest(true);
+    try {
+      const today = todayIsoDate();
+      const res = await bomcadApi.downloadCheckPdf(activeTenant, {
+        company: activeTenantObj?.companies?.[0],
+        check_number: "0000",
+        date: today,
+        payee_name: "ALIGNMENT TEST — VOID",
+        amount: "1234.56",
+        memo: `Printer calibration test (X ${parsedOffsetX}mm, Y ${parsedOffsetY}mm)`,
+        preprinted_stock: checkStock === "preprinted",
+        draw_form_guides: checkStock === "blank",
+        is_void: true,
+        offset_x_mm: parsedOffsetX,
+        offset_y_mm: parsedOffsetY,
+        stub_lines: [{ reference: "ALIGN-TEST", date: today, description: "Hold over check stock to verify alignment", amount: "1234.56" }],
+      });
+      triggerBlobDownload(res.blob, res.filename || `check-alignment-test-${checkStock}.pdf`);
+      pushToast({ tone: "ok", title: "Downloaded alignment test PDF", detail: `Offsets: X ${parsedOffsetX} mm, Y ${parsedOffsetY} mm.` });
+    } catch (err) {
+      reportApiError("Print alignment test check", err);
+    } finally {
+      setPrintingAlignmentTest(false);
+    }
+  };
+
+  const reprintCheckRow = (c: LiveCheckRow, stock: "preprinted" | "blank") =>
+    void streamCheckPdfWithFallback({
+      checkId: c.check_id,
+      checkNumber: c.check_number,
+      date: c.date,
+      payeeName: c.payee_name,
+      amount: c.total_amount,
+      memo: c.memo,
+      stock,
+      stubLines: [{ reference: c.check_id, date: c.date, description: c.memo || c.payee_name, amount: c.total_amount }],
+    }).catch((err) => reportApiError(`Reprint check #${c.check_number}`, err));
 
   const handleBatchPrintUnprintedChecks = async () => {
     const ids = liveChecks
@@ -660,6 +699,8 @@ export function MoneyOutView() {
         check_ids: ids,
         preprinted_stock: checkStock === "preprinted",
         draw_form_guides: checkStock === "blank",
+        offset_x_mm: parsedOffsetX,
+        offset_y_mm: parsedOffsetY,
       });
       triggerBlobDownload(
         pdfRes.blob,
@@ -961,7 +1002,17 @@ export function MoneyOutView() {
       {
         accessorKey: "category",
         header: "GL Account",
-        cell: ({ row }) => <span className="mono">{row.original.category}</span>,
+        cell: ({ row }) => {
+          const code = row.original.category;
+          const name = coaNameByCode.get(code);
+          return name ? (
+            <span>
+              <span className="mono">{code}</span> — {name}
+            </span>
+          ) : (
+            <span className="mono">{code}</span>
+          );
+        },
       },
       {
         accessorKey: "dueDate",
@@ -1019,7 +1070,7 @@ export function MoneyOutView() {
         },
       },
     ],
-    [caps.can_post_journal],
+    [caps.can_post_journal, coaNameByCode],
   );
 
   return (
@@ -1116,9 +1167,10 @@ export function MoneyOutView() {
           type="button"
           className={`subtab${subtab === "1099" ? " active" : ""}`}
           onClick={() => setSubtab("1099")}
+          data-testid="tab-1099-summary"
         >
           <Download size={13} />
-          <span>1099-NEC Summary ({vendors1099.length})</span>
+          <span>1099-NEC / 1099-MISC ({vendors1099.length})</span>
         </button>
       </div>
 
@@ -1159,7 +1211,7 @@ export function MoneyOutView() {
                         { label: "AP Liability", value: "2100 Accounts Payable", mono: true },
                         { label: "Amount", value: formatMoney(bill.amount), mono: true },
                         { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
-                        { label: "GL Expense / Asset", value: bill.category, mono: true },
+                        { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
                         { label: "PO Reference", value: bill.poRef, mono: true },
                         { label: "1099-NEC Reportable", value: bill.is1099 ? "Yes" : "No" },
                         { label: "Due Date", value: bill.dueDate, mono: true },
@@ -1206,9 +1258,13 @@ export function MoneyOutView() {
                     className="select mono"
                     value={checkBankAccount}
                     onChange={(e) => setCheckBankAccount(e.target.value)}
+                    data-testid="money-out-check-bank-select"
                   >
-                    <option value="1100">1100 — Operating Checking</option>
-                    <option value="1105">1105 — Secondary Checking</option>
+                    {bankAccountOptions.map((acct) => (
+                      <option key={acct.code} value={acct.code}>
+                        {acct.code} — {acct.name}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div className="field">
@@ -1217,14 +1273,46 @@ export function MoneyOutView() {
                     id="chk-stock"
                     className="select"
                     value={checkStock}
-                    onChange={(e) =>
-                      setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")
-                    }
+                    onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
                     data-testid="money-out-check-stock-select"
                   >
-                    <option value="blank">Blank Check Stock (with guides)</option>
                     <option value="preprinted">Pre-Printed Check Stock (data only)</option>
+                    <option value="blank">Blank Check Stock (with guides)</option>
                   </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-offset-x">Offset X (mm)</label>
+                  <input
+                    id="chk-offset-x"
+                    type="number"
+                    step="0.5"
+                    min="-25"
+                    max="25"
+                    className="input mono num"
+                    value={checkOffsetX}
+                    onChange={(e) => {
+                      setCheckOffsetX(e.target.value);
+                      try { localStorage.setItem("bomcad.checkOffsetX", e.target.value); } catch { /* ignore */ }
+                    }}
+                    data-testid="money-out-offset-x-input"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="chk-offset-y">Offset Y (mm)</label>
+                  <input
+                    id="chk-offset-y"
+                    type="number"
+                    step="0.5"
+                    min="-25"
+                    max="25"
+                    className="input mono num"
+                    value={checkOffsetY}
+                    onChange={(e) => {
+                      setCheckOffsetY(e.target.value);
+                      try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ }
+                    }}
+                    data-testid="money-out-offset-y-input"
+                  />
                 </div>
                 <div className="field">
                   <label htmlFor="chk-num">Check #</label>
@@ -1350,7 +1438,7 @@ export function MoneyOutView() {
                 </div>
               )}
 
-              <div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <button
                   type="submit"
                   className="btn btn-primary"
@@ -1358,11 +1446,17 @@ export function MoneyOutView() {
                   data-testid="write-print-check-btn"
                 >
                   <Printer size={13} />
-                  <span>
-                    {writingCheck
-                      ? "Posting & Streaming PDF…"
-                      : "Write Check & Download Laser PDF"}
-                  </span>
+                  <span>{writingCheck ? "Posting & Streaming PDF…" : "Write Check & Download Laser PDF"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={printingAlignmentTest}
+                  onClick={() => void handleAlignmentTestPrint()}
+                  data-testid="money-out-check-alignment-test-btn"
+                >
+                  <Printer size={12} />
+                  <span>{printingAlignmentTest ? "Building…" : "Alignment Test Print"}</span>
                 </button>
               </div>
             </div>
@@ -1414,104 +1508,22 @@ export function MoneyOutView() {
                           </td>
                           <td className="mono date-cell">{c.date}</td>
                           <td>{c.payee_name}</td>
-                          <td className="mono">{c.bank_account_code}</td>
+                          <td>{formatGlLabel(c.bank_account_code)}</td>
                           <td className="align-right money">{formatMoney(c.total_amount)}</td>
                           <td>
-                            <span
-                              className={`badge ${
-                                c.status === "voided"
-                                  ? "badge-red"
-                                  : c.status === "cleared"
-                                    ? "badge-green"
-                                    : "badge-teal"
-                              }`}
-                            >
+                            <span className={`badge ${c.status === "voided" ? "badge-red" : c.status === "cleared" ? "badge-green" : "badge-teal"}`}>
                               {formatStatusLabel(c.status)}
                             </span>
                           </td>
                           <td className="align-right">
                             <RowActionMenu
                               menuLabel={`Actions for check #${c.check_number}`}
-                              primary={{
-                                label: "Print PDF",
-                                onClick: () =>
-                                  void streamCheckPdfWithFallback({
-                                    checkId: c.check_id,
-                                    checkNumber: c.check_number,
-                                    date: c.date,
-                                    payeeName: c.payee_name,
-                                    amount: c.total_amount,
-                                    memo: c.memo,
-                                    stock: checkStock,
-                                    stubLines: [
-                                      {
-                                        reference: c.check_id,
-                                        date: c.date,
-                                        description: c.memo || c.payee_name,
-                                        amount: c.total_amount,
-                                      },
-                                    ],
-                                  }).catch((err) =>
-                                    reportApiError(`Reprint check #${c.check_number}`, err),
-                                  ),
-                              }}
+                              primary={{ label: "Print PDF", onClick: () => reprintCheckRow(c, checkStock) }}
                               overflow={[
-                                {
-                                  label: "Print Check (Pre-Printed)",
-                                  onClick: () =>
-                                    void streamCheckPdfWithFallback({
-                                      checkId: c.check_id,
-                                      checkNumber: c.check_number,
-                                      date: c.date,
-                                      payeeName: c.payee_name,
-                                      amount: c.total_amount,
-                                      memo: c.memo,
-                                      stock: "preprinted",
-                                      stubLines: [
-                                        {
-                                          reference: c.check_id,
-                                          date: c.date,
-                                          description: c.memo || c.payee_name,
-                                          amount: c.total_amount,
-                                        },
-                                      ],
-                                    }).catch((err) =>
-                                      reportApiError(`Reprint check #${c.check_number}`, err),
-                                    ),
-                                },
-                                {
-                                  label: "Print Check (Blank Stock)",
-                                  onClick: () =>
-                                    void streamCheckPdfWithFallback({
-                                      checkId: c.check_id,
-                                      checkNumber: c.check_number,
-                                      date: c.date,
-                                      payeeName: c.payee_name,
-                                      amount: c.total_amount,
-                                      memo: c.memo,
-                                      stock: "blank",
-                                      stubLines: [
-                                        {
-                                          reference: c.check_id,
-                                          date: c.date,
-                                          description: c.memo || c.payee_name,
-                                          amount: c.total_amount,
-                                        },
-                                      ],
-                                    }).catch((err) =>
-                                      reportApiError(`Reprint check #${c.check_number}`, err),
-                                    ),
-                                },
+                                { label: "Print Check (Pre-Printed)", onClick: () => reprintCheckRow(c, "preprinted") },
+                                { label: "Print Check (Blank Stock)", onClick: () => reprintCheckRow(c, "blank") },
                                 ...(c.status !== "voided"
-                                  ? [
-                                      {
-                                        label: "Void Check",
-                                        tone: "danger" as const,
-                                        dividerBefore: true,
-                                        disabled: !caps.can_post_journal,
-                                        onClick: () => void handleVoidCheck(c),
-                                      },
-                                    ]
+                                  ? [{ label: "Void Check", tone: "danger" as const, dividerBefore: true, disabled: !caps.can_post_journal, onClick: () => void handleVoidCheck(c) }]
                                   : []),
                               ]}
                             />
@@ -1742,8 +1754,8 @@ export function MoneyOutView() {
 
           <div className="card">
             <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-              <h2 className="card-title">
-                IRS 1099-NEC / 1099-MISC Contractors ({taxYear1099} · ≥ $600 Threshold)
+              <h2 className="card-title" data-testid="1099-summary-heading">
+                IRS 1099-NEC / 1099-MISC Contractors ({taxYear1099} · ≥ {threshold1099Label} Threshold)
               </h2>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                 <TaxYearSelect
@@ -1866,8 +1878,8 @@ export function MoneyOutView() {
           {belowThreshold1099.length > 0 && (
             <div className="card" data-testid="1099-below-threshold-table">
               <div className="card-header">
-                <h2 className="card-title">
-                  Below $600 Reporting Threshold ({belowThreshold1099.length})
+                <h2 className="card-title" data-testid="1099-below-threshold-heading">
+                  Below {threshold1099Label} Reporting Threshold ({belowThreshold1099.length})
                 </h2>
                 <span className="badge badge-neutral">Tracked · No Filing Required</span>
               </div>
@@ -1940,44 +1952,19 @@ export function MoneyOutView() {
       )}
 
       {/* Transactional Drawers */}
-      <NewVendorBillModal
-        open={newBillOpen}
-        onClose={() => setNewBillOpen(false)}
-        coaAccounts={coaOptions}
-        defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder}
-      />
-
-      <PayBillModal
-        open={Boolean(payBillTarget)}
-        onClose={() => setPayBillTarget(null)}
-        bill={payBillTarget}
-      />
-
-      <PurchaseOrderModal
-        open={Boolean(poModalMode)}
-        onClose={() => setPoModalMode(null)}
-        mode={poModalMode ?? "create"}
-        defaultPoId={landedPo}
-      />
-
-      <VendorTaxProfileModal
-        open={w9ModalOpen}
-        onClose={() => setW9ModalOpen(false)}
-      />
-
+      <NewVendorBillModal open={newBillOpen} onClose={() => setNewBillOpen(false)} coaAccounts={coaOptions} defaultPayeePlaceholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} />
+      <PayBillModal open={Boolean(payBillTarget)} onClose={() => setPayBillTarget(null)} bill={payBillTarget} />
+      <PurchaseOrderModal open={Boolean(poModalMode)} onClose={() => setPoModalMode(null)} mode={poModalMode ?? "create"} defaultPoId={landedPo} />
+      <VendorTaxProfileModal open={w9ModalOpen} onClose={() => setW9ModalOpen(false)} />
       <NachaAchModal open={nachaModalOpen} onClose={() => setNachaModalOpen(false)} />
-
       <CompanyTaxInfoModal
         open={companyTaxModalOpen}
         onClose={() => {
           setCompanyTaxModalOpen(false);
-          void queryClient.invalidateQueries({
-            queryKey: ["finance-1099-iris-preview", activeTenant],
-          });
+          void queryClient.invalidateQueries({ queryKey: ["finance-1099-iris-preview", activeTenant] });
         }}
         isFarm={isAgFarm}
       />
-
       <CheckbookWriteCheckModal
         open={writeCheckModalOpen}
         onClose={() => setWriteCheckModalOpen(false)}

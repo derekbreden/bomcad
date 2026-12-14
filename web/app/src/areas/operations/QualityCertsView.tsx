@@ -251,6 +251,16 @@ export function QualityCertsView() {
   const [downloadingNcrPdfId, setDownloadingNcrPdfId] = useState<string | null>(null);
   const [downloadingCapaPdfId, setDownloadingCapaPdfId] = useState<string | null>(null);
 
+  // NCR queue filter, sort, and detail drawer state
+  const [ncrSearch, setNcrSearch] = useState("");
+  const [ncrSeverityFilter, setNcrSeverityFilter] = useState<string>("all");
+  const [ncrStatusFilter, setNcrStatusFilter] = useState<string>("all");
+  const [ncrPartFilter, setNcrPartFilter] = useState<string>("all");
+  const [ncrLotFilter, setNcrLotFilter] = useState<string>("all");
+  const [ncrSortCol, setNcrSortCol] = useState<"ncr_id" | "qty" | "severity" | "created_at">("ncr_id");
+  const [ncrSortDir, setNcrSortDir] = useState<"asc" | "desc">("desc");
+  const [detailNcrId, setDetailNcrId] = useState<string | null>(null);
+
   // Drawer 5: MRB Disposition (`POST /quality/ncrs/{id}/disposition`)
   const [mrbNcr, setMrbNcr] = useState<QualityNcrDto | null>(null);
   const [mrbDisposition, setMrbDisposition] = useState<MrbDispositionKind>("rework");
@@ -420,6 +430,125 @@ export function QualityCertsView() {
   const liveInspections: QualityInspectionDto[] = inspectionsQuery.data?.inspections ?? [];
   const liveNcrs: QualityNcrDto[] = ncrsQuery.data?.ncrs ?? [];
   const liveCapas: QualityCapaDto[] = capasQuery.data?.capas ?? [];
+
+  const ncrPartOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of liveNcrs) {
+      if (n.part_id && n.part_id.trim()) set.add(n.part_id.trim());
+    }
+    return Array.from(set).sort();
+  }, [liveNcrs]);
+
+  const ncrLotOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const n of liveNcrs) {
+      if (n.lot_id && n.lot_id.trim()) set.add(n.lot_id.trim());
+    }
+    return Array.from(set).sort();
+  }, [liveNcrs]);
+
+  const filteredSortedNcrs = useMemo(() => {
+    const q = ncrSearch.trim().toLowerCase();
+    const severityRank = (sev?: string) => {
+      const s = (sev ?? "").toLowerCase();
+      if (s === "critical") return 3;
+      if (s === "major") return 2;
+      if (s === "minor") return 1;
+      return 0;
+    };
+    const numericQty = (raw: unknown): number => {
+      if (raw === null || raw === undefined) return 0;
+      if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+      if (typeof raw === "object") {
+        const obj = raw as Record<string, unknown>;
+        return parseDecimal(String(obj.value ?? obj.qty ?? obj.amount ?? "0"));
+      }
+      return parseDecimal(String(raw));
+    };
+
+    const list = liveNcrs.filter((ncr) => {
+      const ncrId = ncr.ncr_id || ncr.id || "";
+      const isOpen =
+        !ncr.disposition && String(ncr.status ?? "open").toLowerCase() !== "closed";
+      if (ncrSeverityFilter !== "all" && (ncr.severity ?? "").toLowerCase() !== ncrSeverityFilter) {
+        return false;
+      }
+      if (ncrStatusFilter === "open" && !isOpen) return false;
+      if (ncrStatusFilter === "closed" && isOpen) return false;
+      if (ncrStatusFilter === "quarantined" && !ncr.quarantined_in_stock_ledger) return false;
+      if (ncrPartFilter !== "all" && (ncr.part_id ?? "").trim() !== ncrPartFilter) return false;
+      if (ncrLotFilter !== "all" && (ncr.lot_id ?? "").trim() !== ncrLotFilter) return false;
+      if (q) {
+        const haystack = [
+          ncrId,
+          ncr.part_id,
+          ncr.work_order_id,
+          ncr.lot_id,
+          ncr.serial_no,
+          ncr.description,
+          ncr.disposition?.disposition,
+          ncr.disposition?.rationale,
+          ...(Array.isArray(ncr.defect_codes) ? ncr.defect_codes : []),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const dir = ncrSortDir === "asc" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (ncrSortCol === "severity") {
+        return (severityRank(a.severity) - severityRank(b.severity)) * dir;
+      }
+      if (ncrSortCol === "qty") {
+        return (numericQty(a.affected_qty) - numericQty(b.affected_qty)) * dir;
+      }
+      if (ncrSortCol === "created_at") {
+        const ta = String(a.opened_at ?? a.created_at ?? "");
+        const tb = String(b.opened_at ?? b.created_at ?? "");
+        return ta.localeCompare(tb) * dir;
+      }
+      const idA = a.ncr_id || a.id || "";
+      const idB = b.ncr_id || b.id || "";
+      return idA.localeCompare(idB, undefined, { numeric: true }) * dir;
+    });
+  }, [
+    liveNcrs,
+    ncrLotFilter,
+    ncrPartFilter,
+    ncrSearch,
+    ncrSeverityFilter,
+    ncrSortCol,
+    ncrSortDir,
+    ncrStatusFilter,
+  ]);
+
+  const toggleNcrSort = (col: "ncr_id" | "qty" | "severity" | "created_at") => {
+    if (ncrSortCol === col) {
+      setNcrSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setNcrSortCol(col);
+      setNcrSortDir(col === "severity" || col === "qty" ? "desc" : "asc");
+    }
+  };
+
+  const hasActiveNcrFilters =
+    ncrSearch.trim().length > 0 ||
+    ncrSeverityFilter !== "all" ||
+    ncrStatusFilter !== "all" ||
+    ncrPartFilter !== "all" ||
+    ncrLotFilter !== "all";
+
+  const detailNcr = useMemo(
+    () =>
+      detailNcrId
+        ? liveNcrs.find((n) => (n.ncr_id || n.id || "") === detailNcrId) ?? null
+        : null,
+    [detailNcrId, liveNcrs],
+  );
   const liveTenantFiles: TenantFileMeta[] = filesQuery.data?.files ?? [];
   const pdfDrawingFiles = useMemo<TenantFileMeta[]>(
     () =>
@@ -1673,9 +1802,9 @@ export function QualityCertsView() {
   return (
     <>
       <div className="page-header">
-        <h1 className="page-title">Quality, NCRs &amp; Certs</h1>
+        <h1 className="page-title">Quality &amp; Certs</h1>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
-          {canManageQuality && subtab === "ncrs" && (
+          {canManageQuality && subtab === "ncrs" && (!isLiveServerConnected || liveNcrs.length > 0) && (
             <button
               type="button"
               className="btn btn-primary"
@@ -1688,7 +1817,7 @@ export function QualityCertsView() {
                 setNcrDrawerOpen(true);
               }}
             >
-              <AlertOctagon size={13} />
+              <Plus size={13} />
               <span>Log NCR</span>
             </button>
           )}
@@ -1857,7 +1986,7 @@ export function QualityCertsView() {
               }}
             >
               <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
-                No open non-conformances.
+                No open non-conformances
               </div>
               <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
                 Connect to a live workspace to log non-conformances, quarantine affected stock, and record MRB dispositions.
@@ -1875,7 +2004,7 @@ export function QualityCertsView() {
               }}
             >
               <div style={{ fontSize: "var(--text-md)", fontWeight: 550, color: "var(--ink-primary)" }}>
-                No open non-conformances.
+                No open non-conformances
               </div>
               <div style={{ fontSize: "var(--text-sm)", color: "var(--ink-muted)", maxWidth: 420 }}>
                 Log an NCR when parts fail inspection to quarantine stock, hold the work order, and route to MRB review.
@@ -1883,7 +2012,8 @@ export function QualityCertsView() {
               {canManageQuality && (
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-primary"
+                  data-testid="create-ncr-btn"
                   style={{ marginTop: 6 }}
                   onClick={() => {
                     if (!ncrWoId && liveWorkOrders[0]) {
@@ -1893,25 +2023,179 @@ export function QualityCertsView() {
                     setNcrDrawerOpen(true);
                   }}
                 >
-                  <AlertOctagon size={13} />
+                  <Plus size={13} />
                   <span>Log NCR</span>
                 </button>
               )}
             </div>
           ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {/* NCR Search & Faceted Filters */}
+              <div
+                data-testid="ncr-filter-bar"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <input
+                  type="search"
+                  className="input"
+                  style={{ flex: "1 1 200px", minWidth: 180, maxWidth: 280 }}
+                  placeholder="Search NCR, part, WO, lot, defect…"
+                  aria-label="Search NCRs"
+                  data-testid="ncr-search-input"
+                  value={ncrSearch}
+                  onChange={(e) => setNcrSearch(e.target.value)}
+                />
+                <select
+                  className="select"
+                  style={{ width: "auto", minWidth: 128 }}
+                  aria-label="Filter NCRs by severity"
+                  data-testid="ncr-filter-severity"
+                  value={ncrSeverityFilter}
+                  onChange={(e) => setNcrSeverityFilter(e.target.value)}
+                >
+                  <option value="all">All Severities</option>
+                  <option value="critical">Critical</option>
+                  <option value="major">Major</option>
+                  <option value="minor">Minor</option>
+                </select>
+                <select
+                  className="select"
+                  style={{ width: "auto", minWidth: 128 }}
+                  aria-label="Filter NCRs by status"
+                  data-testid="ncr-filter-status"
+                  value={ncrStatusFilter}
+                  onChange={(e) => setNcrStatusFilter(e.target.value)}
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="open">Open / Pending MRB</option>
+                  <option value="closed">Dispositioned / Closed</option>
+                  <option value="quarantined">Quarantined</option>
+                </select>
+                <select
+                  className="select mono"
+                  style={{ width: "auto", minWidth: 136 }}
+                  aria-label="Filter NCRs by part"
+                  data-testid="ncr-filter-part"
+                  value={ncrPartFilter}
+                  onChange={(e) => setNcrPartFilter(e.target.value)}
+                >
+                  <option value="all">All Parts</option>
+                  {ncrPartOptions.map((part) => (
+                    <option key={part} value={part}>
+                      {part}
+                    </option>
+                  ))}
+                </select>
+                {ncrLotOptions.length > 0 && (
+                  <select
+                    className="select mono"
+                    style={{ width: "auto", minWidth: 132 }}
+                    aria-label="Filter NCRs by lot"
+                    data-testid="ncr-filter-lot"
+                    value={ncrLotFilter}
+                    onChange={(e) => setNcrLotFilter(e.target.value)}
+                  >
+                    <option value="all">All Lots</option>
+                    {ncrLotOptions.map((lot) => (
+                      <option key={lot} value={lot}>
+                        Lot {lot}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <span className="badge badge-neutral mono" style={{ marginLeft: "auto" }}>
+                  {filteredSortedNcrs.length} / {liveNcrs.length}
+                </span>
+                {hasActiveNcrFilters && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                    onClick={() => {
+                      setNcrSearch("");
+                      setNcrSeverityFilter("all");
+                      setNcrStatusFilter("all");
+                      setNcrPartFilter("all");
+                      setNcrLotFilter("all");
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {filteredSortedNcrs.length === 0 ? (
+                <div
+                  style={{
+                    padding: "24px 16px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px dashed var(--border-hairline)",
+                    textAlign: "center",
+                    fontSize: "var(--text-sm)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  No non-conformances match the active filters.
+                </div>
+              ) : (
             <div className="table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>NCR / Part</th>
-                    <th>Lot / Qty / Hold</th>
-                    <th>Severity &amp; MRB</th>
-                    <th>Description &amp; Defects</th>
+                    <th>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 0, font: "inherit", fontWeight: "inherit", color: "inherit", cursor: "pointer", background: "none", border: "none", whiteSpace: "nowrap" }}
+                        onClick={() => toggleNcrSort("ncr_id")}
+                        data-testid="ncr-sort-id"
+                      >
+                        NCR / Part {ncrSortCol === "ncr_id" ? (ncrSortDir === "asc" ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 0, font: "inherit", fontWeight: "inherit", color: "inherit", cursor: "pointer", background: "none", border: "none", whiteSpace: "nowrap" }}
+                        onClick={() => toggleNcrSort("qty")}
+                        data-testid="ncr-sort-qty"
+                      >
+                        Lot / Qty / Hold {ncrSortCol === "qty" ? (ncrSortDir === "asc" ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 0, font: "inherit", fontWeight: "inherit", color: "inherit", cursor: "pointer", background: "none", border: "none", whiteSpace: "nowrap" }}
+                        onClick={() => toggleNcrSort("severity")}
+                        data-testid="ncr-sort-severity"
+                      >
+                        Severity &amp; MRB {ncrSortCol === "severity" ? (ncrSortDir === "asc" ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 0, font: "inherit", fontWeight: "inherit", color: "inherit", cursor: "pointer", background: "none", border: "none", whiteSpace: "nowrap" }}
+                        onClick={() => toggleNcrSort("created_at")}
+                        data-testid="ncr-sort-date"
+                      >
+                        Description &amp; Defects {ncrSortCol === "created_at" ? (ncrSortDir === "asc" ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
                     <th className="align-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {liveNcrs.map((ncr) => {
+                  {filteredSortedNcrs.map((ncr) => {
                     const ncrId = ncr.ncr_id || ncr.id || "";
                     const isOpen =
                       !ncr.disposition &&
@@ -1991,10 +2275,17 @@ export function QualityCertsView() {
                     ];
 
                     return (
-                      <tr key={ncrId} data-testid={`ncr-row-${ncrId}`}>
-                        <td>
-                          <div className="mono" style={{ fontWeight: 700 }}>{ncrId}</div>
-                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      <tr
+                        key={ncrId}
+                        data-testid={`ncr-row-${ncrId}`}
+                        style={{ cursor: "pointer" }}
+                        onClick={() => setDetailNcrId(ncrId)}
+                      >
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          <div className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                            {ncrId}
+                          </div>
+                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                             {ncr.part_id} {ncr.work_order_id ? `(${ncr.work_order_id})` : ""}
                           </div>
                           {linkedEco && (
@@ -2072,7 +2363,7 @@ export function QualityCertsView() {
                             </div>
                           )}
                         </td>
-                        <td className="align-right">
+                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
                           <RowActionMenu
                             primary={primary}
                             overflow={overflow}
@@ -2084,6 +2375,8 @@ export function QualityCertsView() {
                   })}
                 </tbody>
               </table>
+            </div>
+              )}
             </div>
           )}
         </div>
@@ -3871,6 +4164,242 @@ export function QualityCertsView() {
             />
           </div>
         </form>
+      </DrawerModal>
+
+      {/* NCR Detail Drawer */}
+      <DrawerModal
+        open={Boolean(detailNcr)}
+        onClose={() => setDetailNcrId(null)}
+        title={detailNcr ? `${detailNcr.ncr_id || detailNcr.id} · Non-Conformance Report` : "NCR Detail"}
+        subtitle={
+          detailNcr
+            ? `${detailNcr.part_id}${detailNcr.work_order_id ? ` · WO ${detailNcr.work_order_id}` : ""}${detailNcr.lot_id ? ` · Lot ${detailNcr.lot_id}` : ""}`
+            : undefined
+        }
+        variant="drawer"
+        width="md"
+        testId="ncr-detail-drawer"
+        footer={
+          detailNcr ? (
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={downloadingNcrPdfId === (detailNcr.ncr_id || detailNcr.id || "")}
+                onClick={() => void handleDownloadNcrReportPdf(detailNcr)}
+              >
+                <FileCheck2 size={13} />
+                <span>Download NCR PDF</span>
+              </button>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {canManageQuality && !detailNcr.disposition && String(detailNcr.status ?? "open").toLowerCase() !== "closed" && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      const target = detailNcr;
+                      setDetailNcrId(null);
+                      openMrbDrawer(target);
+                    }}
+                  >
+                    <span>MRB Disposition</span>
+                  </button>
+                )}
+                <button type="button" className="btn" onClick={() => setDetailNcrId(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
+        {detailNcr && (() => {
+          const ncrId = detailNcr.ncr_id || detailNcr.id || "";
+          const linkedEco =
+            ncrSpawnedEcos[ncrId] ||
+            (typeof detailNcr.linked_eco_id === "string" ? detailNcr.linked_eco_id.trim() : "");
+          const linkedCapas = liveCapas.filter(
+            (c) => c.ncr_id === ncrId || (Array.isArray(c.ncr_ids) && c.ncr_ids.includes(ncrId)),
+          );
+          const defectCodes = Array.isArray(detailNcr.defect_codes) ? detailNcr.defect_codes : [];
+          const quarantined = Boolean(detailNcr.quarantined_in_stock_ledger);
+          const quarantinedVal =
+            detailNcr.quarantined_value !== undefined && detailNcr.quarantined_value !== null
+              ? parseDecimal(String(detailNcr.quarantined_value))
+              : 0;
+          const woStatus = detailNcr.work_order_id ? woStatusById.get(detailNcr.work_order_id) : undefined;
+          const woOnHold =
+            Boolean(detailNcr.work_order_quality_hold_placed) ||
+            (woStatus ?? "").toLowerCase() === "on_hold";
+
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                <span
+                  className={`badge ${
+                    detailNcr.severity === "critical"
+                      ? "badge-red"
+                      : detailNcr.severity === "major"
+                        ? "badge-orange"
+                        : "badge-amber"
+                  }`}
+                >
+                  {formatEnumLabel(detailNcr.severity)}
+                </span>
+                <span className="badge badge-neutral">
+                  {detailNcr.disposition
+                    ? `MRB: ${formatMrbDispositionLabel(detailNcr.disposition.disposition)}`
+                    : formatStatusLabel(detailNcr.status || "open")}
+                </span>
+                {quarantined && (
+                  <span className="badge badge-red mono">
+                    Quarantined · GL 1340{quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, detailNcr.currency)})` : ""}
+                  </span>
+                )}
+                {woOnHold && <span className="badge badge-amber">WO On Hold</span>}
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                  gap: 10,
+                  padding: 10,
+                  borderRadius: "var(--radius-sm)",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-panel)",
+                  fontSize: "var(--text-xs)",
+                }}
+              >
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Part ID</div>
+                  <div className="mono" style={{ fontWeight: 650 }}>{detailNcr.part_id}</div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Work Order</div>
+                  <div className="mono">{detailNcr.work_order_id || "—"}</div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Affected Qty</div>
+                  <div className="mono">{formatAffectedQty(detailNcr.affected_qty)}</div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Lot / Serial</div>
+                  <div className="mono">
+                    {detailNcr.lot_id || "—"}
+                    {detailNcr.serial_no ? ` · SN ${detailNcr.serial_no}` : ""}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Opened</div>
+                  <div className="mono">
+                    {String(detailNcr.opened_at ?? detailNcr.created_at ?? "—").slice(0, 16).replace("T", " ")}
+                  </div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-muted)" }}>Opened By</div>
+                  <div>{detailNcr.opened_by || "—"}</div>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <strong style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  DESCRIPTION &amp; DEFECT CODES
+                </strong>
+                <div style={{ fontSize: "var(--text-sm)" }}>{detailNcr.description}</div>
+                {defectCodes.length > 0 && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {defectCodes.map((code) => (
+                      <span key={code} className="badge badge-neutral mono">
+                        {code}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {detailNcr.disposition && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-panel)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    fontSize: "var(--text-xs)",
+                  }}
+                >
+                  <strong>MRB Disposition · {formatMrbDispositionLabel(detailNcr.disposition.disposition)}</strong>
+                  {detailNcr.disposition.rationale && (
+                    <div style={{ color: "var(--text-secondary)" }}>{detailNcr.disposition.rationale}</div>
+                  )}
+                </div>
+              )}
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <strong style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  ENGINEERING &amp; CAPA LINKS
+                </strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {linkedEco ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setDetailNcrId(null);
+                        emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
+                        navigate("eng.eco");
+                      }}
+                    >
+                      <span className="mono">Open {linkedEco} ↗</span>
+                    </button>
+                  ) : canManageQuality ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busyNcrId === ncrId}
+                      onClick={() => void handleSpawnEcoFromNcr(detailNcr)}
+                    >
+                      <span>{busyNcrId === ncrId ? "Spawning ECO…" : "Spawn Engineering ECO"}</span>
+                    </button>
+                  ) : null}
+                  {linkedCapas.map((c) => {
+                    const cid = c.capa_id || c.id || "";
+                    return (
+                      <button
+                        key={cid}
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setDetailNcrId(null);
+                          setSubtab("capas");
+                        }}
+                      >
+                        <span className="mono">{cid}</span>
+                      </button>
+                    );
+                  })}
+                  {canManageQuality && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setDetailNcrId(null);
+                        setCapaNcrId(ncrId);
+                        setCapaDrawerOpen(true);
+                      }}
+                    >
+                      <Plus size={12} />
+                      <span>Open CAPA</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </DrawerModal>
     </>
   );

@@ -7,15 +7,22 @@ import {
   buildHanaMetaFromCoverage,
   useAppState,
 } from "../../state/AppStateContext";
+import type { AuthMeResponse } from "../../api/client";
 import { ToastStack } from "../../components/ToastStack";
 import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { CncGcodeView } from "./CncGcodeView";
 import { ChangesEcoView } from "./ChangesEcoView";
+import { EcoDetailDrawer } from "./EcoDetailDrawer";
 import { FitChecksView } from "./FitChecksView";
 import { MaterialsBomView } from "./MaterialsBomView";
 import { PartsStageView } from "./PartsStageView";
 import { PdmVaultPanel } from "./PdmVaultPanel";
-import type { BusinessProfile, InspectedRecord, TenantSummary } from "../../types/domain";
+import {
+  READ_ONLY_CAPABILITIES,
+  type BusinessProfile,
+  type InspectedRecord,
+  type TenantSummary,
+} from "../../types/domain";
 
 interface CapturedRequest {
   method: string;
@@ -50,12 +57,14 @@ function LiveEngBoot({
   tenants,
   hanaCoverage,
   initialInspected,
+  authSession,
   children,
 }: {
   tenant: string;
   tenants: TenantSummary[];
   hanaCoverage?: Record<string, unknown>;
   initialInspected?: InspectedRecord;
+  authSession?: AuthMeResponse;
   children: React.ReactNode;
 }) {
   const {
@@ -63,6 +72,7 @@ function LiveEngBoot({
     setActiveTenant,
     setIsLiveServerConnected,
     setAuthUser,
+    hydrateAuthSession,
     setLiveHanaMetaForTenant,
     setInspectorOpen,
     inspect,
@@ -73,7 +83,11 @@ function LiveEngBoot({
     setTenants(tenants);
     setActiveTenant(tenant);
     setIsLiveServerConnected(true);
-    setAuthUser({ email: "eng@bomcad.test", display_name: "Lead Engineer" });
+    if (authSession) {
+      hydrateAuthSession(authSession);
+    } else {
+      setAuthUser({ email: "eng@bomcad.test", display_name: "Lead Engineer" });
+    }
     setInspectorOpen(true);
     if (hanaCoverage) {
       setLiveHanaMetaForTenant(
@@ -92,10 +106,12 @@ function LiveEngBoot({
     tenants,
     hanaCoverage,
     initialInspected,
+    authSession,
     setTenants,
     setActiveTenant,
     setIsLiveServerConnected,
     setAuthUser,
+    hydrateAuthSession,
     setLiveHanaMetaForTenant,
     setInspectorOpen,
     inspect,
@@ -118,6 +134,7 @@ function renderLiveEng(
     companies?: string[];
     hanaCoverage?: Record<string, unknown>;
     initialInspected?: InspectedRecord;
+    authSession?: AuthMeResponse;
   },
 ) {
   const qc = new QueryClient({
@@ -132,6 +149,7 @@ function renderLiveEng(
           tenants={tenants}
           hanaCoverage={opts?.hanaCoverage}
           initialInspected={opts?.initialInspected}
+          authSession={opts?.authSession}
         >
           {node}
         </LiveEngBoot>
@@ -1046,5 +1064,388 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(drawer.textContent).toContain("Line #");
     expect(drawer.textContent).toContain("Add component");
     expect(drawer.textContent).not.toContain("+ + Add Component");
+  });
+
+  it("EcoDetailDrawer lets QualityInspector and Planner approve matching CCB stages and toggle checklist when can_approve_eco is false, while keeping Auditor read-only", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/ecm/ecos/ECO-CCB-1/detail")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            eco: {
+              eco_id: "ECO-CCB-1",
+              part_id: "MHC-VALVE-ASSY",
+              from_rev: "A",
+              to_rev: "B",
+              title: "Update solenoid coil seal groove",
+              status: "in_review",
+              lane: "standard_ccb",
+            },
+            workflow: {
+              workflow_id: "wf-std",
+              name: "Standard CCB",
+              lane: "standard_ccb",
+              stages: [
+                {
+                  stage_id: "eng",
+                  name: "Engineering Review",
+                  order: 1,
+                  mode: "parallel",
+                  roles: ["engineer"],
+                  min_approvals: 1,
+                },
+                {
+                  stage_id: "qa",
+                  name: "Quality Assurance",
+                  order: 1,
+                  mode: "parallel",
+                  roles: ["quality_inspector"],
+                  min_approvals: 1,
+                },
+                {
+                  stage_id: "mfg",
+                  name: "Manufacturing Readiness",
+                  order: 2,
+                  mode: "sequential",
+                  roles: ["planner"],
+                  min_approvals: 1,
+                },
+              ],
+            },
+            signoffs: [],
+            checklist: [
+              {
+                id: "CHK-1",
+                eco_id: "ECO-CCB-1",
+                label: "Verify seal groove inspection plan",
+                required: true,
+                completed: false,
+              },
+            ],
+            comments: [],
+            audit_events: [],
+            current_bom_lines: [],
+            open_work_orders: [],
+            approval_progress: {
+              ready_to_approve: false,
+              remaining_stages: ["eng", "qa", "mfg"],
+              incomplete_required_checklist_count: 1,
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ecm/ecos/ECO-CCB-1/signoff")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            signoff: { id: "SGN-1", stage_id: "qa", decision: "approved" },
+            auto_approved: false,
+            remaining_stages: ["eng", "mfg"],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ecm/ecos/ECO-CCB-1/checklist/CHK-1")) {
+        return jsonResp({ ok: true, data: { auto_approved: false } });
+      }
+      if (url.pathname.endsWith("/ecm/ecos/ECO-CCB-1/comments")) {
+        return jsonResp({ ok: true, data: { comments: [] } });
+      }
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({ ok: true, data: { files: [] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const qaRender = renderLiveEng(
+      "mhc-tenant",
+      "enterprise_mfg",
+      <EcoDetailDrawer
+        ecoId="ECO-CCB-1"
+        onClose={vi.fn()}
+        onOpenImplement={vi.fn()}
+        workflows={[]}
+        members={[]}
+        liveItems={[]}
+      />,
+      {
+        authSession: {
+          email: "qa@mhc.test",
+          display_name: "Quinn (Quality)",
+          memberships: [
+            {
+              tenant_slug: "mhc-tenant",
+              roles: ["QualityInspector"],
+              capabilities: {
+                ...READ_ONLY_CAPABILITIES,
+                can_manage_quality: true,
+                can_review_eco: true,
+                can_write_draft: true,
+                can_approve_eco: false,
+                can_edit_engineering_master: false,
+              },
+            },
+          ],
+        },
+      },
+    );
+
+    const qaApproveBtn = await screen.findByTestId("eco-signoff-approve-qa");
+    expect(qaApproveBtn).not.toBeDisabled();
+    expect(screen.queryByTestId("eco-signoff-approve-eng")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-approve-mfg")).toBeNull();
+
+    const qaChecklist = screen.getByTestId("eco-checklist-item-CHK-1") as HTMLInputElement;
+    expect(qaChecklist).not.toBeDisabled();
+
+    fireEvent.click(qaApproveBtn);
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.method === "POST" &&
+            r.path.endsWith("/ecm/ecos/ECO-CCB-1/signoff") &&
+            (r.body as Record<string, unknown>)?.stage_id === "qa" &&
+            (r.body as Record<string, unknown>)?.decision === "approved",
+        ),
+      ).toBe(true);
+    });
+    qaRender.unmount();
+
+    const plannerRender = renderLiveEng(
+      "mhc-tenant",
+      "enterprise_mfg",
+      <EcoDetailDrawer
+        ecoId="ECO-CCB-1"
+        onClose={vi.fn()}
+        onOpenImplement={vi.fn()}
+        workflows={[]}
+        members={[]}
+        liveItems={[]}
+      />,
+      {
+        authSession: {
+          email: "austin@mhc.test",
+          display_name: "Austin (Planner)",
+          memberships: [
+            {
+              tenant_slug: "mhc-tenant",
+              roles: ["Planner"],
+              capabilities: {
+                ...READ_ONLY_CAPABILITIES,
+                can_edit_planning_params: true,
+                can_review_eco: true,
+                can_write_draft: true,
+                can_approve_eco: false,
+                can_edit_engineering_master: false,
+              },
+            },
+          ],
+        },
+      },
+    );
+
+    const mfgApproveBtn = await screen.findByTestId("eco-signoff-approve-mfg");
+    expect(mfgApproveBtn).not.toBeDisabled();
+    expect(screen.queryByTestId("eco-signoff-approve-qa")).toBeNull();
+    expect(screen.getByTestId("eco-checklist-item-CHK-1")).not.toBeDisabled();
+    plannerRender.unmount();
+
+    renderLiveEng(
+      "mhc-tenant",
+      "enterprise_mfg",
+      <EcoDetailDrawer
+        ecoId="ECO-CCB-1"
+        onClose={vi.fn()}
+        onOpenImplement={vi.fn()}
+        workflows={[]}
+        members={[]}
+        liveItems={[]}
+      />,
+      {
+        authSession: {
+          email: "auditor@mhc.test",
+          display_name: "Alex (Auditor)",
+          memberships: [
+            {
+              tenant_slug: "mhc-tenant",
+              roles: ["Auditor"],
+              capabilities: { ...READ_ONLY_CAPABILITIES },
+            },
+          ],
+        },
+      },
+    );
+
+    const auditorChecklist = await screen.findByTestId("eco-checklist-item-CHK-1");
+    expect(auditorChecklist).toBeDisabled();
+    expect(screen.queryByTestId("eco-signoff-approve-eng")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-approve-qa")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-approve-mfg")).toBeNull();
+  });
+
+  it("PartsStageView does not bind mhc-valve-assy.mesh to unrelated component MHC-COMP-020 even when cad_digest matches", async () => {
+    const sharedSha = "deadbeefcafebabe1234567890abcdef12345678";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "MHC-VALVE-ASSY",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "MHC-VALVE-ASSY",
+                  sku: "MHC-VALVE-ASSY",
+                  name: "Proportional Hydraulic Control Valve",
+                  kind: "manufactured",
+                  cad_file: "mhc-valve-assy.mesh",
+                  cad_digest: sharedSha,
+                },
+              },
+              {
+                id: "MHC-COMP-020",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "MHC-COMP-020",
+                  sku: "MHC-COMP-020",
+                  name: "Retaining Clip",
+                  kind: "purchased",
+                  cad_file: "mhc-valve-assy.mesh",
+                  cad_digest: sharedSha,
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            files: [
+              {
+                file_id: "FILE-VALVE-ASSY",
+                filename: "mhc-valve-assy.mesh",
+                mime_type: "application/octet-stream",
+                size_bytes: 16384,
+                sha256: sharedSha,
+                linked_entity_kind: "item",
+                linked_entity_id: "MHC-VALVE-ASSY",
+                pdm_state: "released",
+                revision: "A",
+                created_at: "2026-04-02T12:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ledger/stock")) {
+        return jsonResp({ ok: true, data: { positions: [] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveEng("mhc-tenant", "enterprise_mfg", <PartsStageView />);
+
+    await screen.findByTestId("webgl-3d-stage-card");
+    expect(screen.getByTestId("studio-tab-vault").textContent).toContain("1");
+
+    fireEvent.click(screen.getByTestId("rail-part-MHC-COMP-020"));
+    const emptyStage = await screen.findByTestId("cad-stage-empty-dropzone");
+    expect(emptyStage.textContent).toContain(
+      "No 3D model attached to this part yet — upload a STEP or mesh file",
+    );
+    expect(screen.queryByTestId("webgl-3d-stage-card")).toBeNull();
+    expect(screen.getByTestId("studio-tab-vault").textContent).not.toContain("1");
+  });
+
+  it("FitChecksView verifies cad_digest against actual tenant vault SHA-256 instead of claiming Digest verified on arbitrary strings", async () => {
+    const verifiedSha = "abcdef1234567890abcdef1234567890abcdef12";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PRT-VERIFIED",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-VERIFIED",
+                  name: "Verified Valve Body",
+                  cad_digest: verifiedSha,
+                },
+              },
+              {
+                id: "PRT-UNVERIFIED",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-UNVERIFIED",
+                  name: "Arbitrary Digest Component",
+                  cad_digest: "not-in-vault-digest-123456",
+                },
+              },
+              {
+                id: "PRT-NONE",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-NONE",
+                  name: "Plain Fastener",
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            files: [
+              {
+                file_id: "FILE-REAL-1",
+                filename: "prt-verified.step",
+                mime_type: "model/step",
+                size_bytes: 8192,
+                sha256: verifiedSha,
+                linked_entity_kind: "item",
+                linked_entity_id: "PRT-VERIFIED",
+                pdm_state: "released",
+                created_at: "2026-04-03T10:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveEng("mhc-tenant", "enterprise_mfg", <FitChecksView />);
+
+    const registry = await screen.findByTestId("cad-digest-registry");
+    await waitFor(() => {
+      expect(registry.textContent).toContain("1 / 3 Verified");
+    });
+    expect(screen.getByTestId("cad-digest-row-PRT-VERIFIED").textContent).toContain("Digest verified");
+    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).toContain("Unverified");
+    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).not.toContain(
+      "Digest verified",
+    );
+    expect(screen.getByTestId("cad-digest-row-PRT-NONE").textContent).toContain("No CAD digest");
   });
 });

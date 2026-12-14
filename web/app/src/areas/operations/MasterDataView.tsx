@@ -27,6 +27,29 @@ import {
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 
 type MasterViewTab = MasterEntitySlug | "accounts";
+type MasterWriteAction = "create" | "update" | "archive" | "restore";
+
+const MASTER_DATA_SLUGS = new Set<MasterViewTab>([
+  "items",
+  "service-items",
+  "boms",
+  "routings",
+  "work-centers",
+  "customers",
+  "vendors",
+  "companies",
+  "plants",
+  "bins",
+]);
+
+const TRANSACTIONAL_DOC_SLUGS = new Set<MasterViewTab>([
+  "sales-orders",
+  "quotes",
+  "work-orders",
+  "purchase-orders",
+  "requisitions",
+  "planned-orders",
+]);
 
 const AG_FARM_TABS: Array<{ slug: MasterViewTab; label: string }> = [
   { slug: "items", label: "Items / Parts" },
@@ -34,15 +57,38 @@ const AG_FARM_TABS: Array<{ slug: MasterViewTab; label: string }> = [
   { slug: "vendors", label: "Vendors" },
 ];
 
-const OPS_MASTER_TABS: Array<{ slug: MasterViewTab; label: string }> = (() => {
-  const nonFinance = MASTER_ENTITY_KINDS.filter((k) => k.group !== "Finance");
-  const itemsEntry = nonFinance.find((k) => k.slug === "items");
-  const rest = nonFinance.filter((k) => k.slug !== "items");
-  return [...(itemsEntry ? [itemsEntry] : []), ...rest].map((k) => ({
-    slug: k.slug as MasterViewTab,
-    label: k.label,
-  }));
-})();
+const OPS_MASTER_DATA_TABS: Array<{ slug: MasterViewTab; label: string }> = [
+  "items",
+  "service-items",
+  "boms",
+  "routings",
+  "work-centers",
+  "customers",
+  "vendors",
+  "companies",
+  "plants",
+  "bins",
+]
+  .map((slug) => MASTER_ENTITY_KINDS.find((k) => k.slug === slug))
+  .filter((k): k is (typeof MASTER_ENTITY_KINDS)[number] => Boolean(k))
+  .map((k) => ({ slug: k.slug as MasterViewTab, label: k.label }));
+
+const OPS_TRANSACTIONAL_TABS: Array<{ slug: MasterViewTab; label: string }> = [
+  "sales-orders",
+  "quotes",
+  "work-orders",
+  "purchase-orders",
+  "requisitions",
+  "planned-orders",
+]
+  .map((slug) => MASTER_ENTITY_KINDS.find((k) => k.slug === slug))
+  .filter((k): k is (typeof MASTER_ENTITY_KINDS)[number] => Boolean(k))
+  .map((k) => ({ slug: k.slug as MasterViewTab, label: k.label }));
+
+const OPS_MASTER_TABS: Array<{ slug: MasterViewTab; label: string }> = [
+  ...OPS_MASTER_DATA_TABS,
+  ...OPS_TRANSACTIONAL_TABS,
+];
 
 const ACCOUNT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "asset", label: "Asset" },
@@ -1797,38 +1843,65 @@ export function MasterDataView() {
   const caps = useCapabilities();
   const queryClient = useQueryClient();
 
-  const canMutateTab = (tab: MasterViewTab): boolean => {
+  const canIssuePurchaseOrder =
+    !isLiveServerConnected || caps.is_admin || caps.can_approve_po || caps.can_manage_procurement;
+
+  const canTabAction = (tab: MasterViewTab, action: MasterWriteAction): boolean => {
     if (!isLiveServerConnected || caps.is_admin) return true;
     switch (tab) {
       case "items":
-      case "service-items":
+        return action === "update"
+          ? caps.can_edit_engineering_master || caps.can_edit_planning_params
+          : caps.can_edit_engineering_master;
       case "boms":
       case "routings":
+        return caps.can_edit_engineering_master;
       case "work-centers":
-      case "plants":
-      case "bins":
-        return caps.can_edit_engineering_master || caps.can_edit_planning_params;
-      case "vendors":
-      case "purchase-orders":
+        return caps.can_edit_planning_params || caps.can_edit_engineering_master;
       case "requisitions":
-        return caps.can_manage_procurement || caps.can_approve_po;
+        return (
+          caps.can_create_requisition ||
+          caps.can_edit_planning_params ||
+          caps.can_manage_procurement ||
+          caps.can_edit_engineering_master
+        );
+      case "work-orders":
+        return caps.can_edit_planning_params || caps.can_release_production;
+      case "planned-orders":
+        return caps.can_edit_planning_params;
+      case "bins":
+        return caps.can_post_stock || caps.can_edit_planning_params;
+      case "vendors":
+        return caps.can_manage_procurement || caps.can_manage_finance_master;
+      case "purchase-orders":
+        return action === "archive" || action === "restore"
+          ? caps.can_manage_procurement || caps.can_approve_po
+          : caps.can_manage_procurement ||
+              caps.can_approve_po ||
+              caps.can_edit_planning_params ||
+              caps.can_create_draft_po;
       case "customers":
       case "sales-orders":
       case "quotes":
-        return caps.can_write_draft || caps.can_manage_credit_and_blocks;
-      case "work-orders":
-      case "planned-orders":
-        return caps.can_release_production || caps.can_edit_planning_params;
+        return caps.can_write_sales || caps.can_manage_finance_master;
+      case "service-items":
+        return (
+          caps.can_edit_engineering_master ||
+          caps.can_write_sales ||
+          caps.can_manage_procurement ||
+          caps.can_manage_finance_master
+        );
       case "accounts":
       case "companies":
+      case "plants":
       case "fixed-assets":
       case "loans":
       case "tax-profiles":
       case "recurring-schedules":
       case "bank-connections":
-        return caps.can_manage_finance_master;
+        return caps.can_manage_finance_master || caps.can_post_journal;
       default:
-        return caps.can_edit_engineering_master;
+        return false;
     }
   };
 
@@ -1922,7 +1995,17 @@ export function MasterDataView() {
 
   const isAccountsTab = activeTab === "accounts";
   const kind: MasterEntitySlug = isAccountsTab ? "customers" : activeTab;
-  const canEditCurrentTab = canMutateTab(activeTab);
+  const canCreateCurrentTab = canTabAction(activeTab, "create");
+  const canUpdateCurrentTab = canTabAction(activeTab, "update");
+  const canArchiveCurrentTab = canTabAction(activeTab, "archive");
+  const canRestoreCurrentTab = canTabAction(activeTab, "restore");
+  const canUpdateRow = (row: MasterRow): boolean => {
+    if (!canUpdateCurrentTab) return false;
+    if (kind === "purchase-orders" && !canIssuePurchaseOrder) {
+      return row.status.toLowerCase() === "draft";
+    }
+    return true;
+  };
   const isOrderKind = !isAccountsTab && (kind === "sales-orders" || kind === "purchase-orders");
   const isBomKind = !isAccountsTab && kind === "boms";
   const isRoutingKind = !isAccountsTab && kind === "routings";
@@ -2173,7 +2256,11 @@ export function MasterDataView() {
     });
     let payload: Record<string, unknown> = basePayload;
     if (kind === "sales-orders" || kind === "purchase-orders") {
-      payload = { ...basePayload, lines: buildOrderLinesPayload(createOrderLines, kind) };
+      payload = {
+        ...basePayload,
+        ...(kind === "purchase-orders" && !canIssuePurchaseOrder ? { status: "draft" } : {}),
+        lines: buildOrderLinesPayload(createOrderLines, kind),
+      };
     } else if (kind === "boms") {
       payload = { ...basePayload, lines: buildBomLinesPayload(createBomLines) };
     } else if (kind === "routings") {
@@ -2205,9 +2292,9 @@ export function MasterDataView() {
       id: code,
       code,
       name: newName.trim(),
-      status: "active",
+      status: kind === "purchase-orders" && !canIssuePurchaseOrder ? "draft" : "active",
       version: 1,
-      meta: `Company ${activeCompany} · v1`,
+      meta: `Company ${activeCompany}`,
       rawData: payload,
     };
     setPreviewRowsByKind((prev) => ({ ...prev, [kind]: [created, ...(prev[kind] ?? [])] }));
@@ -2239,7 +2326,7 @@ export function MasterDataView() {
           );
           pushToast({
             tone: "ok",
-            title: `Updated material ${mm02Modal.row.id} (v${mm02Modal.row.version} → v${mm02Modal.row.version + 1})`,
+            title: `Updated material ${mm02Modal.row.id}`,
           });
         }
         await Promise.all([
@@ -2274,7 +2361,6 @@ export function MasterDataView() {
       pushToast({ tone: "ok", title: `Created material ${partId}` });
     } else if (mm02Modal.row) {
       const targetId = mm02Modal.row.id;
-      const prevVersion = mm02Modal.row.version;
       setPreviewRowsByKind((prev) => ({
         ...prev,
         items: (prev.items ?? []).map((r) =>
@@ -2283,7 +2369,7 @@ export function MasterDataView() {
             : r,
         ),
       }));
-      pushToast({ tone: "ok", title: `Updated material ${targetId} (v${prevVersion} → v${prevVersion + 1})` });
+      pushToast({ tone: "ok", title: `Updated material ${targetId}` });
     }
     setMm02Modal({ open: false, mode: "create", row: null });
   };
@@ -2435,7 +2521,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "ok",
-          title: `Updated ${editingRow.id} (v${editingRow.version} → v${editingRow.version + 1})`,
+          title: `Updated ${editingRow.id}`,
         });
         setEditingRow(null);
       } catch (err) {
@@ -2454,7 +2540,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "ok",
-      title: `Updated ${editingRow.id} (v${editingRow.version} → v${editingRow.version + 1})`,
+      title: `Updated ${editingRow.id}`,
     });
     setEditingRow(null);
   };
@@ -2466,7 +2552,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "info",
-          title: `Archived ${row.id} (v${row.version} → v${row.version + 1})`,
+          title: `Archived ${row.id}`,
         });
       } catch (err) {
         reportApiError(`Archive ${row.id}`, err);
@@ -2482,7 +2568,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "info",
-      title: `Archived ${row.id} (v${row.version} → v${row.version + 1})`,
+      title: `Archived ${row.id}`,
     });
   };
 
@@ -2500,7 +2586,7 @@ export function MasterDataView() {
         await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, kind] });
         pushToast({
           tone: "ok",
-          title: `Restored ${row.id} (v${row.version} → v${row.version + 1})`,
+          title: `Restored ${row.id}`,
         });
       } catch (err) {
         reportApiError(`Restore ${row.id}`, err);
@@ -2516,7 +2602,7 @@ export function MasterDataView() {
     }));
     pushToast({
       tone: "ok",
-      title: `Restored ${row.id} (v${row.version} → v${row.version + 1})`,
+      title: `Restored ${row.id}`,
     });
   };
 
@@ -2545,12 +2631,6 @@ export function MasterDataView() {
         ),
       },
       {
-        accessorKey: "version",
-        header: "Version",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="mono">v{row.original.version}</span>,
-      },
-      {
         accessorKey: "status",
         header: "Status",
         cell: ({ row }) => (
@@ -2570,20 +2650,26 @@ export function MasterDataView() {
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
                 primary={
-                  canEditCurrentTab
+                  canUpdateRow(row.original)
                     ? {
-                        label: kind === "items" ? "Edit MM02" : "Edit",
+                        label:
+                          kind === "items"
+                            ? caps.can_edit_engineering_master || !isLiveServerConnected
+                              ? "Edit"
+                              : "Edit MRP"
+                            : "Edit",
                         testId: `md-edit-btn-${row.original.id}`,
                         onClick: () => openEditDrawer(row.original),
                       }
                     : undefined
                 }
                 overflow={
-                  canEditCurrentTab
+                  canArchiveCurrentTab
                     ? [
                         {
                           label: "Archive record",
                           tone: "danger",
+                          testId: `md-archive-btn-${row.original.id}`,
                           onClick: () => void handleArchive(row.original),
                         },
                       ]
@@ -2596,9 +2682,10 @@ export function MasterDataView() {
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
                 primary={
-                  canEditCurrentTab
+                  canRestoreCurrentTab
                     ? {
                         label: "Restore",
+                        testId: `md-restore-btn-${row.original.id}`,
                         onClick: () => void handleRestore(row.original),
                       }
                     : undefined
@@ -2609,7 +2696,17 @@ export function MasterDataView() {
           ),
       },
     ],
-    [kind, isLiveServerConnected, activeTenant, activeCompany, canEditCurrentTab],
+    [
+      kind,
+      isLiveServerConnected,
+      activeTenant,
+      activeCompany,
+      canUpdateCurrentTab,
+      canArchiveCurrentTab,
+      canRestoreCurrentTab,
+      canIssuePurchaseOrder,
+      caps.can_edit_engineering_master,
+    ],
   );
 
   const accountColumns = useMemo<ColumnDef<AccountMasterRow, unknown>[]>(
@@ -2662,7 +2759,7 @@ export function MasterDataView() {
           <div onClick={(e) => e.stopPropagation()}>
             <RowActionMenu
               primary={
-                canEditCurrentTab
+                canUpdateCurrentTab
                   ? {
                       label: "Edit",
                       testId: `md-edit-account-${row.original.code}`,
@@ -2682,7 +2779,7 @@ export function MasterDataView() {
         ),
       },
     ],
-    [canEditCurrentTab],
+    [canUpdateCurrentTab],
   );
 
   const renderSchemaField = (
@@ -3707,7 +3804,7 @@ export function MasterDataView() {
               Show All Workspaces
             </button>
           )}
-          {canEditCurrentTab && isItemsKind && (
+          {canCreateCurrentTab && isItemsKind && (
             <button
               type="button"
               className="btn btn-primary"
@@ -3715,10 +3812,10 @@ export function MasterDataView() {
               onClick={() => setMm02Modal({ open: true, mode: "create", row: null })}
             >
               <Plus size={14} />
-              <span>New Material (MM01)</span>
+              <span>New Material</span>
             </button>
           )}
-          {canEditCurrentTab && !isItemsKind && (
+          {canCreateCurrentTab && !isItemsKind && (
             <button
               type="button"
               className="btn btn-primary"
@@ -3726,50 +3823,108 @@ export function MasterDataView() {
               onClick={() => setCreateDrawerOpen(true)}
             >
               <Plus size={14} />
-              <span>New {currentTabMeta.label}</span>
+              <span>
+                {kind === "purchase-orders" && !canIssuePurchaseOrder
+                  ? "New Draft PO"
+                  : `New ${currentTabMeta.label}`}
+              </span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Hairline Entity Subtabs (Ops & Engineering Master Data — Finance lives in Books) */}
-      <div className="subtabs" role="tablist" aria-label="Master data entities" data-testid="md-tab-bar" style={{ flexWrap: "wrap" }}>
-        {visibleTabs.map((item) => {
-          const isActive = activeTab === item.slug;
-          const count =
-            item.slug === "accounts"
-              ? isActive
-                ? accountRows.length
-                : isLiveServerConnected
-                  ? null
-                  : previewAccounts.length
-              : isLiveServerConnected && isActive
-                ? rows.length
-                : isLiveServerConnected
-                  ? null
-                  : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
-          return (
-            <button
-              key={item.slug}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              data-testid={`md-tab-${item.slug}`}
-              className={`subtab${isActive ? " active" : ""}`}
-              onClick={() => {
-                setActiveTab(item.slug);
-                setSelectedId(null);
-                setEditingRow(null);
-                setEditingAccount(null);
-                setCreateDrawerOpen(false);
-              }}
-            >
-              <span>{item.label}</span>
-              {count !== null && <span className="subtab-count">{count}</span>}
-            </button>
-          );
-        })}
-      </div>
+      {/* Entity subtabs separated between master data and transactional records */}
+      {isAgFarmFocused ? (
+        <div className="subtabs" role="tablist" aria-label="Master data entities" data-testid="md-tab-bar" style={{ flexWrap: "wrap" }}>
+          {visibleTabs.map((item) => {
+            const isActive = activeTab === item.slug;
+            const count =
+              item.slug === "accounts"
+                ? isActive
+                  ? accountRows.length
+                  : isLiveServerConnected
+                    ? null
+                    : previewAccounts.length
+                : isLiveServerConnected && isActive
+                  ? rows.length
+                  : isLiveServerConnected
+                    ? null
+                    : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
+            return (
+              <button
+                key={item.slug}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                data-testid={`md-tab-${item.slug}`}
+                className={`subtab${isActive ? " active" : ""}`}
+                onClick={() => {
+                  setActiveTab(item.slug);
+                  setSelectedId(null);
+                  setEditingRow(null);
+                  setEditingAccount(null);
+                  setCreateDrawerOpen(false);
+                }}
+              >
+                <span>{item.label}</span>
+                {count !== null && <span className="subtab-count">{count}</span>}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="subtab-groups" data-testid="md-tab-bar">
+          {(
+            [
+              {
+                id: "master",
+                label: "Master Data",
+                tabs: visibleTabs.filter((t) => MASTER_DATA_SLUGS.has(t.slug)),
+              },
+              {
+                id: "transactions",
+                label: "Transactions",
+                tabs: visibleTabs.filter((t) => TRANSACTIONAL_DOC_SLUGS.has(t.slug)),
+              },
+            ] as const
+          ).map((group) => (
+            <div key={group.id} className="subtab-group-row" data-testid={`md-tab-group-${group.id}`}>
+              <span className="subtab-group-label">{group.label}</span>
+              <div className="subtabs" role="tablist" aria-label={group.label} style={{ flexWrap: "wrap" }}>
+                {group.tabs.map((item) => {
+                  const isActive = activeTab === item.slug;
+                  const count =
+                    isLiveServerConnected && isActive
+                      ? rows.length
+                      : isLiveServerConnected
+                        ? null
+                        : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
+                  return (
+                    <button
+                      key={item.slug}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      data-testid={`md-tab-${item.slug}`}
+                      className={`subtab${isActive ? " active" : ""}`}
+                      onClick={() => {
+                        setActiveTab(item.slug);
+                        setSelectedId(null);
+                        setEditingRow(null);
+                        setEditingAccount(null);
+                        setCreateDrawerOpen(false);
+                      }}
+                    >
+                      <span>{item.label}</span>
+                      {count !== null && <span className="subtab-count">{count}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Modal: Create Record (for non-Item entities, keeping the catalog table clean above the fold) */}
       <DrawerModal
@@ -4012,7 +4167,7 @@ export function MasterDataView() {
         title={editingRow ? `Edit ${currentTabMeta.label} · ${editingRow.id}` : "Edit Record"}
         subtitle={
           editingRow
-            ? `Version ${editingRow.version} · Company ${activeCompany}`
+            ? `Record lock #${editingRow.version} · Company ${activeCompany}`
             : undefined
         }
         width={editDrawerWidth}
@@ -4030,7 +4185,9 @@ export function MasterDataView() {
         {editingRow && (
           <form id="md-edit-form" onSubmit={handleSaveEdit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="badge badge-neutral mono">v{editingRow.version}</span>
+              <span className="badge badge-neutral mono" title="Optimistic concurrency record lock">
+                Lock #{editingRow.version}
+              </span>
               <div className="segmented" role="group" aria-label="Edit mode">
                 <button
                   type="button"
@@ -4179,7 +4336,7 @@ export function MasterDataView() {
                     items: [
                       { label: "Entity Kind", value: kind, mono: true },
                       { label: "Code", value: row.code, mono: true },
-                      { label: "Version", value: `v${row.version}`, mono: true },
+                      { label: "Record lock", value: `#${row.version}`, mono: true },
                       { label: "Details", value: row.meta },
                     ],
                   },

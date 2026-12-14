@@ -59,6 +59,7 @@ interface MesJob {
   workOrderId: string;
   partId: string;
   revision: string;
+  salesOrderId?: string;
   plantId: string;
   startDate: string;
   dueDate: string;
@@ -100,11 +101,18 @@ function addDaysIso(isoDate: string, days: number): string {
   return base.toISOString().slice(0, 10);
 }
 
+function resolveItemRevision(item: ItemRecord | undefined | null): string {
+  const rec = item as (ItemRecord & { current_revision?: string; revision?: string }) | undefined | null;
+  const rev = (rec?.current_revision ?? rec?.revision ?? "").trim();
+  return rev || "A";
+}
+
 const INITIAL_JOBS: MesJob[] = [
   {
     workOrderId: "WO-8821",
     partId: "PRT-MNT-401",
     revision: "C",
+    salesOrderId: "SO-2026-041",
     plantId: "US01-01",
     startDate: "2026-05-12",
     dueDate: "2026-05-18",
@@ -136,6 +144,7 @@ const INITIAL_JOBS: MesJob[] = [
     workOrderId: "WO-8824",
     partId: "PRT-SHF-405",
     revision: "D",
+    salesOrderId: "SO-2026-044",
     plantId: "US01-01",
     startDate: "2026-05-11",
     dueDate: "2026-05-16",
@@ -253,10 +262,17 @@ function mapLiveWorkOrdersToJobs(
       );
       const { priority, isRush } = normalizePriority(d.priority, d.is_rush);
 
+      const rawSalesOrderId = d.sales_order_id ?? d.so_id ?? d.pegged_sales_order_id;
+      const salesOrderId =
+        typeof rawSalesOrderId === "string" && rawSalesOrderId.trim().length > 0
+          ? rawSalesOrderId.trim()
+          : undefined;
+
       return {
         workOrderId: woId,
         partId: String(d.item_id ?? d.part_id ?? "PART"),
         revision: String(d.revision ?? "A"),
+        salesOrderId,
         plantId,
         startDate: String(d.start_date ?? d.planned_start ?? ""),
         dueDate: String(d.due_date ?? d.planned_due ?? ""),
@@ -328,6 +344,9 @@ export function ShopFloorMesView() {
   const [cohvSort, setCohvSort] = useState<WoSortMode>("due_asc");
   const [selectedCohvIds, setSelectedCohvIds] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkReschedOpen, setBulkReschedOpen] = useState(false);
+  const [bulkReschedDueDate, setBulkReschedDueDate] = useState(() => addDaysIso(todayIsoDate(), 7));
+  const [bulkReschedReason, setBulkReschedReason] = useState("Bulk schedule adjustment");
 
   // Release & Missing-Parts Check modal (`GET /availability` + `POST /release`)
   const [releasingJob, setReleasingJob] = useState<MesJob | null>(null);
@@ -444,6 +463,30 @@ export function ShopFloorMesView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const ecosQuery = useQuery({
+    queryKey: ["ecm-ecos", activeTenant],
+    queryFn: () => bomcadApi.listEcos(activeTenant),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const ecoByPartId = useMemo(() => {
+    const map = new Map<string, { ecoId: string; toRev: string; status: string }>();
+    const raw = (ecosQuery.data ?? {}) as Record<string, unknown>;
+    const list = Array.isArray(raw.ecos) ? (raw.ecos as Array<Record<string, unknown>>) : [];
+    for (const eco of list) {
+      const status = String(eco.status ?? "").toLowerCase();
+      if (status === "rejected" || status === "cancelled") continue;
+      const partId = String(eco.part_id ?? "").trim();
+      const ecoId = String(eco.eco_id ?? eco.id ?? "").trim();
+      const toRev = String(eco.to_rev ?? "").trim();
+      if (partId && ecoId && !map.has(partId)) {
+        map.set(partId, { ecoId, toRev, status });
+      }
+    }
+    return map;
+  }, [ecosQuery.data]);
 
   useQueryErrorToast("Work orders", workOrdersQuery.error, liveAuthenticated);
   useQueryErrorToast("Ops work orders", opsWorkOrdersQuery.error, liveAuthenticated, {
@@ -647,7 +690,7 @@ export function ShopFloorMesView() {
     const q = cohvSearch.trim().toLowerCase();
     const filtered = jobs.filter((j) => {
       if (q) {
-        const hay = `${j.workOrderId} ${j.partId} ${j.station} ${j.operator} ${j.opSeq}`.toLowerCase();
+        const hay = `${j.workOrderId} ${j.partId} ${j.revision} ${j.salesOrderId ?? ""} ${j.priority} ${j.station} ${j.operator} ${j.opSeq}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       switch (cohvFilter) {
@@ -822,6 +865,108 @@ export function ShopFloorMesView() {
           title: `Downloaded ${downloaded} QR Traveler PDF(s)`,
         });
       }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkRushSelected = async () => {
+    const openSelected = filteredSortedCohvJobs.filter(
+      (j) => selectedCohvIds.has(j.workOrderId) && !isJobClosedOrCancelled(j),
+    );
+    if (openSelected.length === 0) {
+      pushToast({ tone: "info", title: "Select at least one open work order to mark Rush" });
+      return;
+    }
+    setBulkBusy(true);
+    let updated = 0;
+    try {
+      for (const job of openSelected) {
+        if (isLiveServerConnected) {
+          try {
+            await bomcadApi.updateWorkOrderComponents(activeTenant, job.workOrderId, {
+              company: activeCompany,
+              priority: "rush",
+              is_rush: true,
+            });
+            updated += 1;
+          } catch (err) {
+            reportApiError(`Mark Rush (${job.workOrderId})`, err);
+          }
+        } else {
+          setPreviewJobs((prev) =>
+            prev.map((j) =>
+              j.workOrderId === job.workOrderId ? { ...j, isRush: true, priority: "rush" } : j,
+            ),
+          );
+          updated += 1;
+        }
+      }
+      if (updated > 0 && isLiveServerConnected) {
+        await invalidateLiveMes();
+      }
+      if (updated > 0) {
+        pushToast({
+          tone: "ok",
+          title: `Marked ${updated} work order${updated === 1 ? "" : "s"} as Rush`,
+          detail: "Pinned selected orders to the top of the dispatch queue.",
+        });
+      }
+      setSelectedCohvIds(new Set());
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkRescheduleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const due = bulkReschedDueDate.trim();
+    if (!due) {
+      pushToast({ tone: "error", title: "Choose a target due date" });
+      return;
+    }
+    const openSelected = filteredSortedCohvJobs.filter(
+      (j) => selectedCohvIds.has(j.workOrderId) && !isJobClosedOrCancelled(j),
+    );
+    if (openSelected.length === 0) {
+      setBulkReschedOpen(false);
+      return;
+    }
+    setBulkBusy(true);
+    let updated = 0;
+    try {
+      for (const job of openSelected) {
+        if (isLiveServerConnected) {
+          try {
+            await bomcadApi.rescheduleWorkOrder(activeTenant, job.workOrderId, {
+              company: activeCompany,
+              start_date: job.startDate || undefined,
+              due_date: due,
+              reason: bulkReschedReason.trim() || "Bulk schedule adjustment",
+            });
+            updated += 1;
+          } catch (err) {
+            reportApiError(`Reschedule ${job.workOrderId}`, err);
+          }
+        } else {
+          setPreviewJobs((prev) =>
+            prev.map((j) => (j.workOrderId === job.workOrderId ? { ...j, dueDate: due } : j)),
+          );
+          updated += 1;
+        }
+      }
+      if (updated > 0 && isLiveServerConnected) {
+        await invalidateLiveMes();
+      }
+      if (updated > 0) {
+        pushToast({
+          tone: "ok",
+          title: `Rescheduled ${updated} work order${updated === 1 ? "" : "s"}`,
+          detail: `Updated due date to ${due}.`,
+        });
+      }
+      setBulkReschedOpen(false);
+      setSelectedCohvIds(new Set());
     } finally {
       setBulkBusy(false);
     }
@@ -1006,8 +1151,9 @@ export function ShopFloorMesView() {
   // =========================================================================
 
   const openNewWoModal = () => {
-    setNewWoPartId(itemsList[0]?.id ?? "");
-    setNewWoRevision("A");
+    const firstItem = itemsList[0];
+    setNewWoPartId(firstItem?.id ?? "");
+    setNewWoRevision(resolveItemRevision(firstItem));
     setNewWoQty("10");
     setNewWoPlantId(defaultPlantId);
     const today = todayIsoDate();
@@ -1026,6 +1172,8 @@ export function ShopFloorMesView() {
       pushToast({ tone: "error", title: "Part ID and a positive quantity are required" });
       return;
     }
+    const matchedItem = itemsList.find((it) => it.id === itemId || it.sku === itemId);
+    const resolvedRevision = newWoRevision.trim() || resolveItemRevision(matchedItem);
     const effectiveRush = newWoIsRush || newWoPriority === "rush";
     const effectivePriority: WoPriority = effectiveRush ? "rush" : newWoPriority;
 
@@ -1036,7 +1184,7 @@ export function ShopFloorMesView() {
           company: activeCompany,
           plant_id: newWoPlantId.trim() || defaultPlantId,
           item_id: itemId,
-          revision: newWoRevision.trim() || "A",
+          revision: resolvedRevision,
           qty_ordered: String(qtyNum),
           start_date: newWoStartDate || todayIsoDate(),
           due_date: newWoDueDate || addDaysIso(newWoStartDate || todayIsoDate(), 7),
@@ -1060,7 +1208,7 @@ export function ShopFloorMesView() {
         const created: MesJob = {
           workOrderId: woId,
           partId: itemId,
-          revision: newWoRevision.trim() || "A",
+          revision: resolvedRevision,
           plantId: newWoPlantId.trim() || defaultPlantId,
           startDate: newWoStartDate,
           dueDate: newWoDueDate,
@@ -1712,10 +1860,12 @@ export function ShopFloorMesView() {
           title: "Schedule & Priority",
           items: [
             {
-              label: "Rush",
+              label: "Priority",
               value: job.isRush ? "Rush" : job.priority === "high" ? "High" : "Standard",
               tone: job.isRush ? "red" : undefined,
             },
+            { label: "ECO Revision", value: `Rev ${job.revision}`, mono: true },
+            ...(job.salesOrderId ? [{ label: "Sales Order", value: job.salesOrderId, mono: true }] : []),
             { label: "Due Date", value: job.dueDate || "—", mono: true },
             { label: "Start Date", value: job.startDate || "—", mono: true },
             { label: "Components", value: `${job.components.length} line(s)`, mono: true },
@@ -1789,6 +1939,8 @@ export function ShopFloorMesView() {
 
     let primary: RowActionItem | undefined;
     let secondary: RowActionItem | undefined;
+    let promotedRush = false;
+    let promotedReschedule = false;
 
     if (planned && canReleaseProduction) {
       primary = {
@@ -1796,6 +1948,15 @@ export function ShopFloorMesView() {
         testId: `wo-release-btn-${job.workOrderId}`,
         onClick: () => setReleasingJob(job),
       };
+      if (!canPostStock && canEditPlanning) {
+        secondary = {
+          label: isTogglingRush ? "Updating…" : job.isRush ? "Clear Rush" : "Rush",
+          disabled: isTogglingRush,
+          testId: `wo-rush-toggle-${job.workOrderId}`,
+          onClick: () => void handleToggleWoRush(job),
+        };
+        promotedRush = true;
+      }
     } else if (canPostStock) {
       primary =
         job.status === "Running"
@@ -1823,6 +1984,20 @@ export function ShopFloorMesView() {
           onClick: () => openConfirmWoModal(job),
         };
       }
+    } else if (canEditPlanning) {
+      primary = {
+        label: "Reschedule",
+        testId: `wo-reschedule-btn-${job.workOrderId}`,
+        onClick: () => openRescheduleModal(job),
+      };
+      secondary = {
+        label: isTogglingRush ? "Updating…" : job.isRush ? "Clear Rush" : "Rush",
+        disabled: isTogglingRush,
+        testId: `wo-rush-toggle-${job.workOrderId}`,
+        onClick: () => void handleToggleWoRush(job),
+      };
+      promotedReschedule = true;
+      promotedRush = true;
     }
 
     const overflow: RowActionItem[] = [];
@@ -1864,7 +2039,7 @@ export function ShopFloorMesView() {
     }
 
     const plannerItems: RowActionItem[] = [];
-    if (canEditPlanning) {
+    if (canEditPlanning && !promotedRush) {
       plannerItems.push({
         label: isTogglingRush ? "Updating Rush…" : job.isRush ? "Clear Rush" : "Toggle Rush",
         disabled: isTogglingRush,
@@ -1886,7 +2061,7 @@ export function ShopFloorMesView() {
         });
       }
     }
-    if (canEditPlanning) {
+    if (canEditPlanning && !promotedReschedule) {
       plannerItems.push({
         label: "Reschedule",
         testId: `wo-reschedule-btn-${job.workOrderId}`,
@@ -2006,7 +2181,7 @@ export function ShopFloorMesView() {
             style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
           >
             <div>
-              <strong>No active Work Orders in {activeTenant}</strong>
+              <strong>No active Work Orders in {activeTenantObj?.legal_name?.trim() || "this workspace"}</strong>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
                 Create a Work Order or convert a Planned Order from Planning to start shop floor execution.
               </div>
@@ -2103,6 +2278,34 @@ export function ShopFloorMesView() {
                       <span>Bulk Release ({selectedCohvIds.size})</span>
                     </button>
                   )}
+                  {canEditPlanning && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="wo-bulk-rush-btn"
+                        disabled={bulkBusy}
+                        onClick={() => void handleBulkRushSelected()}
+                      >
+                        <Flame size={12} />
+                        <span>Rush ({selectedCohvIds.size})</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="wo-bulk-reschedule-btn"
+                        disabled={bulkBusy}
+                        onClick={() => {
+                          setBulkReschedDueDate(addDaysIso(todayIsoDate(), 7));
+                          setBulkReschedReason("Bulk schedule adjustment");
+                          setBulkReschedOpen(true);
+                        }}
+                      >
+                        <CalendarClock size={12} />
+                        <span>Reschedule ({selectedCohvIds.size})</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     className="btn"
@@ -2124,10 +2327,24 @@ export function ShopFloorMesView() {
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table data-table--compact" style={{ width: "100%", tableLayout: "fixed" }}>
+                <colgroup>
+                  <col style={{ width: 28 }} />
+                  <col style={{ width: 108 }} />
+                  <col />
+                  <col style={{ width: 58 }} />
+                  <col style={{ width: 102 }} />
+                  <col style={{ width: 60 }} />
+                  <col style={{ width: 46 }} />
+                  <col style={{ width: 62 }} />
+                  <col style={{ width: 84 }} />
+                  <col style={{ width: 72 }} />
+                  <col style={{ width: 110 }} />
+                  <col style={{ width: 142 }} />
+                </colgroup>
                 <thead>
                   <tr>
-                    <th style={{ width: 32 }}>
+                    <th>
                       <input
                         type="checkbox"
                         aria-label="Select all visible work orders"
@@ -2146,6 +2363,9 @@ export function ShopFloorMesView() {
                     </th>
                     <th>Work Order</th>
                     <th>Part</th>
+                    <th>ECO Rev</th>
+                    <th>Sales Order</th>
+                    <th>Priority</th>
                     <th className="align-right">Qty</th>
                     <th>Due</th>
                     <th>Status</th>
@@ -2161,6 +2381,7 @@ export function ShopFloorMesView() {
                     const readiness = getComponentReadinessBadge(job);
                     const checked = selectedCohvIds.has(job.workOrderId);
                     const rowMenu = buildRowActions(job);
+                    const activeEco = ecoByPartId.get(job.partId);
                     return (
                       <tr
                         key={job.workOrderId}
@@ -2184,39 +2405,84 @@ export function ShopFloorMesView() {
                             }}
                           />
                         </td>
-                        <td className="mono nowrap" style={{ fontWeight: 600 }}>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <span>{job.workOrderId}</span>
-                            {job.isRush && (
-                              <span className="rush-mark" data-testid={`wo-rush-pill-${job.workOrderId}`}>
-                                <Flame size={10} />
-                                <span>Rush</span>
-                              </span>
-                            )}
-                          </div>
+                        <td
+                          className="mono"
+                          style={{
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={job.workOrderId}
+                        >
+                          {job.workOrderId}
                         </td>
-                        <td>
-                          <div className="mono nowrap" style={{ fontWeight: 600 }}>
-                            {job.partId}
-                          </div>
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                            Rev {job.revision}
-                          </div>
+                        <td
+                          className="mono"
+                          style={{
+                            fontWeight: 500,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={job.partId}
+                        >
+                          {job.partId}
+                        </td>
+                        <td
+                          className="mono nowrap"
+                          title={
+                            activeEco
+                              ? `Rev ${job.revision} · ${activeEco.ecoId}${activeEco.toRev ? ` → Rev ${activeEco.toRev}` : ""}`
+                              : `Rev ${job.revision}`
+                          }
+                        >
+                          <span>Rev {job.revision}</span>
+                          {activeEco && (
+                            <span
+                              className="badge badge-amber"
+                              style={{ marginLeft: 4, fontSize: 9.5, padding: "0 4px" }}
+                            >
+                              ECO
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          className="mono"
+                          style={{
+                            color: job.salesOrderId ? "var(--ink-secondary)" : "var(--ink-muted)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={job.salesOrderId || undefined}
+                        >
+                          {job.salesOrderId || "—"}
+                        </td>
+                        <td className="nowrap">
+                          {job.isRush ? (
+                            <span className="rush-mark" data-testid={`wo-rush-pill-${job.workOrderId}`}>
+                              <Flame size={10} />
+                              <span>Rush</span>
+                            </span>
+                          ) : job.priority === "high" ? (
+                            <span className="badge badge-amber">High</span>
+                          ) : (
+                            <span className="cell-muted">Normal</span>
+                          )}
                         </td>
                         <td className="align-right num nowrap">
                           {job.goodQty}/{job.targetQty}
                         </td>
-                        <td className="num date-cell nowrap" title={job.dueDate || undefined}>
+                        <td
+                          className="num date-cell nowrap"
+                          title={overdue ? `${job.dueDate} (Overdue)` : job.dueDate || undefined}
+                        >
                           <span
-                            style={{ color: overdue ? "var(--status-red)" : undefined, fontWeight: overdue ? 600 : 450 }}
+                            style={{ color: overdue ? "var(--err-ink)" : undefined, fontWeight: overdue ? 600 : 450 }}
                           >
                             {formatShortDate(job.dueDate)}
                           </span>
-                          {overdue && (
-                            <span className="badge badge-red" style={{ marginLeft: 6, fontSize: 10 }}>
-                              Overdue
-                            </span>
-                          )}
                         </td>
                         <td className="nowrap">
                           <span className={`status-signal ${statusBadge.signalTone}`}>
@@ -2227,7 +2493,15 @@ export function ShopFloorMesView() {
                         <td className="nowrap">
                           <span className={`badge ${readiness.badgeClass} num`}>{readiness.label}</span>
                         </td>
-                        <td className="mono nowrap">
+                        <td
+                          className="mono"
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={job.station}
+                        >
                           {job.station}
                         </td>
                         <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -2235,6 +2509,7 @@ export function ShopFloorMesView() {
                             primary={rowMenu.primary}
                             secondary={rowMenu.secondary}
                             overflow={rowMenu.overflow}
+                            reserveOverflowSlot
                             menuLabel={`Actions for ${job.workOrderId}`}
                           />
                         </td>
@@ -2555,10 +2830,18 @@ export function ShopFloorMesView() {
               id="new-wo-part"
               list="mes-part-options"
               className="input mono"
+              data-testid="new-wo-part-input"
               required
               placeholder="Choose or enter part ID"
               value={newWoPartId}
-              onChange={(e) => setNewWoPartId(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setNewWoPartId(val);
+                const matched = itemsList.find((it) => it.id === val || it.sku === val);
+                if (matched) {
+                  setNewWoRevision(resolveItemRevision(matched));
+                }
+              }}
             />
           </div>
           <div className="field">
@@ -2576,6 +2859,7 @@ export function ShopFloorMesView() {
             <input
               id="new-wo-rev"
               className="input mono"
+              data-testid="new-wo-revision-input"
               value={newWoRevision}
               onChange={(e) => setNewWoRevision(e.target.value)}
             />
@@ -3318,6 +3602,63 @@ export function ShopFloorMesView() {
         pushToast={pushToast}
         reportApiError={reportApiError}
       />
+
+      {/* Bulk Reschedule Modal */}
+      <DrawerModal
+        open={bulkReschedOpen}
+        onClose={() => setBulkReschedOpen(false)}
+        title={`Bulk Reschedule (${selectedCohvIds.size})`}
+        subtitle="Update the due date for all selected open work orders."
+        variant="modal"
+        width="sm"
+        testId="wo-bulk-reschedule-modal"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setBulkReschedOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="wo-bulk-reschedule-form"
+              className="btn btn-primary"
+              data-testid="wo-bulk-reschedule-submit-btn"
+              disabled={bulkBusy}
+            >
+              <CalendarClock size={13} />
+              <span>{bulkBusy ? "Updating…" : "Apply Due Date"}</span>
+            </button>
+          </>
+        }
+      >
+        <form
+          id="wo-bulk-reschedule-form"
+          onSubmit={(e) => void handleBulkRescheduleSubmit(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div className="field">
+            <label htmlFor="wo-bulk-resched-due">New Due Date</label>
+            <input
+              id="wo-bulk-resched-due"
+              type="date"
+              className="input mono"
+              data-testid="wo-bulk-resched-due-input"
+              required
+              value={bulkReschedDueDate}
+              onChange={(e) => setBulkReschedDueDate(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="wo-bulk-resched-reason">Reason</label>
+            <input
+              id="wo-bulk-resched-reason"
+              className="input"
+              value={bulkReschedReason}
+              onChange={(e) => setBulkReschedReason(e.target.value)}
+              placeholder="Reason for schedule change"
+            />
+          </div>
+        </form>
+      </DrawerModal>
 
       {/* Complete Operation Drawer (MES Clocking) */}
       <DrawerModal

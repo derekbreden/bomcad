@@ -86,6 +86,29 @@ import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 type SalesSubtab = "orders" | "escalations" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
 type OrdersFilter = "all" | "blocked" | "needs_review" | "ready" | "open" | "closed";
+type OrderSortColumn = "default" | "order" | "customer" | "po" | "plant" | "ship_date" | "status" | "total";
+
+interface OrderHubEscalation {
+  id: string;
+  department: string;
+  title: string;
+  summary: string;
+  status: string;
+  priority: string;
+  entity_kind?: string;
+  entity_id?: string | null;
+  customer_id?: string | null;
+  assignee_user_id?: string | null;
+  assignee_user_name?: string | null;
+  assignee_role?: string | null;
+  created_by_name?: string;
+  created_at?: string;
+  sla_hours?: number;
+  is_overdue?: boolean;
+  hours_remaining?: number;
+  comment_count?: number;
+  attachment_count?: number;
+}
 
 interface ExtendedSalesOrderBlocker extends SalesOrderBlocker {
   owner_name?: string;
@@ -355,6 +378,47 @@ interface OrderRescueModalState {
 // ============================================================================
 // Pure Formatting & Mapping Helpers
 // ============================================================================
+
+function mapDepartmentToHub(raw?: string | null): "finance" | "engineering" | "operations" | "quality" | "sales" {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower.includes("fin") || lower.includes("pric") || lower.includes("acct") || lower.includes("credit")) {
+    return "finance";
+  }
+  if (lower.includes("eng") || lower.includes("cad") || lower.includes("eco")) {
+    return "engineering";
+  }
+  if (lower.includes("qual") || lower.includes("ncr") || lower.includes("capa")) {
+    return "quality";
+  }
+  if (lower.includes("sale") || lower.includes("crm")) {
+    return "sales";
+  }
+  return "operations";
+}
+
+function splitQuoteBaseAndRevision(quoteId: string): { baseId: string; revNum: number } {
+  const match = /^(.*)-R(\d+)$/i.exec(quoteId.trim());
+  if (!match) return { baseId: quoteId.trim(), revNum: 1 };
+  const parsed = Number.parseInt(match[2], 10);
+  return { baseId: match[1], revNum: Number.isFinite(parsed) && parsed > 0 ? parsed : 1 };
+}
+
+function formatHubDepartmentLabel(dept?: string | null): string {
+  switch ((dept ?? "").toLowerCase()) {
+    case "finance":
+      return "Finance";
+    case "engineering":
+      return "Engineering";
+    case "operations":
+      return "Operations";
+    case "quality":
+      return "Quality";
+    case "sales":
+      return "Sales";
+    default:
+      return formatEnumLabel(dept ?? "operations");
+  }
+}
 
 function addDaysIso(isoDate: string, days: number): string {
   const d = /^\d{4}-\d{2}-\d{2}$/.test(isoDate) ? new Date(`${isoDate}T00:00:00Z`) : new Date();
@@ -1367,6 +1431,22 @@ export function SalesCpqView() {
     simulateHanaOrderReleasePreview,
   } = useAppState();
   const caps = useCapabilities();
+  const canRequestRelease =
+    !caps.is_agent &&
+    (caps.can_write_sales || caps.can_write_draft || caps.can_manage_credit_and_blocks || caps.is_admin);
+  const canLogEscalation =
+    !caps.is_agent &&
+    (caps.can_write_sales ||
+      caps.can_write_draft ||
+      caps.can_manage_credit_and_blocks ||
+      caps.can_edit_engineering_master ||
+      caps.can_manage_quality ||
+      caps.is_admin);
+  const canRequestMarginApproval =
+    !caps.is_agent && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
+  const canRequestEtoException =
+    !caps.is_agent &&
+    (caps.can_write_sales || caps.can_write_draft || caps.can_configure_quote || caps.is_admin);
   const queryClient = useQueryClient();
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -1411,6 +1491,11 @@ export function SalesCpqView() {
   const [ordersSearch, setOrdersSearch] = useState("");
   const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>("all");
   const [ordersPlantFilter, setOrdersPlantFilter] = useState<string>("all");
+  const [ordersDeptFilter, setOrdersDeptFilter] = useState<string>("all");
+  const [ordersSort, setOrdersSort] = useState<{ col: OrderSortColumn; dir: "asc" | "desc" }>({
+    col: "default",
+    dir: "asc",
+  });
   const [downloadingAckId, setDownloadingAckId] = useState<string | null>(null);
 
   // Create / Edit Sales Order Modal
@@ -1450,17 +1535,17 @@ export function SalesCpqView() {
   const [cancelReason, setCancelReason] = useState("");
   const [submittingCancel, setSubmittingCancel] = useState(false);
 
-  // Add Order Note / Escalation / Workaround inline form
-  const [noteKind, setNoteKind] = useState<"note" | "escalation" | "workaround">("note");
-  const [noteDept, setNoteDept] = useState("Sales");
-  const [notePriority, setNotePriority] = useState<"low" | "normal" | "high" | "critical">("normal");
-  const [noteAssignee, setNoteAssignee] = useState("");
-  const [noteLinkedBlocker, setNoteLinkedBlocker] = useState("");
-  const [noteWorkaround, setNoteWorkaround] = useState("");
-  const [noteBody, setNoteBody] = useState("");
-  const [submittingNote, setSubmittingNote] = useState(false);
-  const [togglingNoteId, setTogglingNoteId] = useState<string | null>(null);
-  const noteFormRef = useRef<HTMLFormElement | null>(null);
+  // Order Drawer Escalations Hub composer state
+  const [escDept, setEscDept] = useState<"finance" | "engineering" | "operations" | "quality" | "sales">("operations");
+  const [escPriority, setEscPriority] = useState<"low" | "normal" | "high" | "urgent">("normal");
+  const [escSlaHours, setEscSlaHours] = useState("");
+  const [escAssigneeUserId, setEscAssigneeUserId] = useState("");
+  const [escTitle, setEscTitle] = useState("");
+  const [escSummary, setEscSummary] = useState("");
+  const [submittingEscalation, setSubmittingEscalation] = useState(false);
+  const [patchingEscId, setPatchingEscId] = useState<string | null>(null);
+  const [focusEscalationId, setFocusEscalationId] = useState<string | null>(null);
+  const escFormRef = useRef<HTMLFormElement | null>(null);
 
   // Staged Approval Banner (VKM3 / PricingApproval 202 Accepted), MTO WO Banner & Request Engineering ECO Drawer
   const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
@@ -1520,9 +1605,16 @@ export function SalesCpqView() {
   const [rescueReconfigQty, setRescueReconfigQty] = useState("");
   const [submittingRescue, setSubmittingRescue] = useState(false);
 
-  // Quote revision lifecycle state
+  // Quote revision lifecycle and revision editor modal state
   const [quoteLifecycleBusyId, setQuoteLifecycleBusyId] = useState<string | null>(null);
   const [quoteRevisionsModalId, setQuoteRevisionsModalId] = useState<string | null>(null);
+  const [reviseQuoteTarget, setReviseQuoteTarget] = useState<UnifiedQuoteRow | null>(null);
+  const [revTitle, setRevTitle] = useState("");
+  const [revValidUntil, setRevValidUntil] = useState("");
+  const [revNotes, setRevNotes] = useState("");
+  const [revReason, setRevReason] = useState("");
+  const [revLines, setRevLines] = useState<StandardQuoteDraftLine[]>([]);
+  const [submittingRevision, setSubmittingRevision] = useState(false);
 
   // --------------------------------------------------------------------------
   // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
@@ -1596,9 +1688,9 @@ export function SalesCpqView() {
     options: Array<{ qty: string; unitPrice: string; totalPrice: string }>;
   } | null>(null);
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
-  const [awardCustomerPo, setAwardCustomerPo] = useState("PO-CUST-2026-01");
+  const [awardCustomerPo, setAwardCustomerPo] = useState("");
   const [awardCreateWo, setAwardCreateWo] = useState(true);
-  const [awardDepositPct, setAwardDepositPct] = useState("50");
+  const [awardDepositPct, setAwardDepositPct] = useState("0");
   const [submittingAward, setSubmittingAward] = useState(false);
 
   // --------------------------------------------------------------------------
@@ -1681,6 +1773,8 @@ export function SalesCpqView() {
     setSelectedSoId(null);
     setOrderDrawerOpen(false);
     setOrdersPlantFilter("all");
+    setOrdersDeptFilter("all");
+    setOrdersSort({ col: "default", dir: "asc" });
     setFocusedQuoteId(null);
     setStdLinePriceLookups({});
     autoConfiguredFamilyRef.current = null;
@@ -1715,7 +1809,8 @@ export function SalesCpqView() {
         !ecoRequestTarget &&
         !awardQuoteTarget &&
         !rescueModal &&
-        !quoteRevisionsModalId
+        !quoteRevisionsModalId &&
+        !reviseQuoteTarget
       ) {
         setOrderDrawerOpen(false);
       }
@@ -1736,6 +1831,7 @@ export function SalesCpqView() {
     awardQuoteTarget,
     rescueModal,
     quoteRevisionsModalId,
+    reviseQuoteTarget,
   ]);
 
   // --------------------------------------------------------------------------
@@ -1765,15 +1861,35 @@ export function SalesCpqView() {
       const res = await bomcadApi.listHubEscalations(activeTenant, {
         company: activeCompany,
       });
-      const list = Array.isArray(res.escalations)
-        ? (res.escalations as Array<Record<string, unknown>>)
-        : [];
-      const openCount = list.filter(
-        (t) => t.status !== "resolved" && t.status !== "closed",
-      ).length;
-      return { open_count: openCount };
+      return res;
     },
     enabled: liveAuthenticated,
+    retry: false,
+  });
+
+  const orderHubEscalationsQuery = useQuery({
+    queryKey: ["hub-escalations-order", activeTenant, activeCompany, selectedSoId],
+    queryFn: async () => {
+      const res = await bomcadApi.listHubEscalations(activeTenant, {
+        company: activeCompany,
+        entity_id: selectedSoId!,
+      });
+      return res;
+    },
+    enabled: liveAuthenticated && orderDrawerOpen && Boolean(selectedSoId),
+    retry: false,
+  });
+
+  const tenantMembersQuery = useQuery({
+    queryKey: ["tenant-members-sales", activeTenant],
+    queryFn: async () => {
+      try {
+        return await bomcadApi.listTenantMembers(activeTenant);
+      } catch {
+        return { tenant: activeTenant, members: [] };
+      }
+    },
+    enabled: liveAuthenticated && orderDrawerOpen,
     retry: false,
   });
 
@@ -1967,9 +2083,47 @@ export function SalesCpqView() {
     return selectedSoEntry.data;
   }, [selectedSoEntry, activeDiagnostics]);
 
-  // Order KPIs (backed directly by batch `/sales/orders/readiness-summary` when live — zero jumping!)
+  // Order KPIs backed directly by readiness-summary when live
   const readinessByOrder = readinessSummaryQuery.data?.by_order ?? {};
-  const openEscalationsCount = openEscalationsBadgeQuery.data?.open_count ?? 0;
+  const allHubEscalations = useMemo<OrderHubEscalation[]>(() => {
+    const raw = openEscalationsBadgeQuery.data;
+    const list = raw && Array.isArray((raw as Record<string, unknown>).escalations)
+      ? ((raw as Record<string, unknown>).escalations as OrderHubEscalation[])
+      : [];
+    return list;
+  }, [openEscalationsBadgeQuery.data]);
+  const openEscalationsCount = useMemo(
+    () => allHubEscalations.filter((t) => t.status !== "resolved" && t.status !== "closed").length,
+    [allHubEscalations],
+  );
+  const openHubEscCountByOrder = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of allHubEscalations) {
+      if (t.status === "resolved" || t.status === "closed") continue;
+      if (t.entity_id) {
+        counts.set(t.entity_id, (counts.get(t.entity_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [allHubEscalations]);
+  const activeOrderHubEscalations = useMemo<OrderHubEscalation[]>(() => {
+    if (!activeSelectedOrder) return [];
+    const byId = new Map<string, OrderHubEscalation>();
+    const rawOrderRes = orderHubEscalationsQuery.data;
+    const orderList =
+      rawOrderRes && Array.isArray((rawOrderRes as Record<string, unknown>).escalations)
+        ? ((rawOrderRes as Record<string, unknown>).escalations as OrderHubEscalation[])
+        : [];
+    for (const t of orderList) {
+      if (t.entity_id === activeSelectedOrder.id) byId.set(t.id, t);
+    }
+    for (const t of allHubEscalations) {
+      if (t.entity_id === activeSelectedOrder.id && !byId.has(t.id)) {
+        byId.set(t.id, t);
+      }
+    }
+    return Array.from(byId.values());
+  }, [activeSelectedOrder, orderHubEscalationsQuery.data, allHubEscalations]);
 
   const orderKpis = useMemo(() => {
     const primaryCurrency = salesOrderEntries[0]?.data?.currency || "USD";
@@ -2016,10 +2170,23 @@ export function SalesCpqView() {
     const warningCount = rowReadiness?.warning_count ?? 0;
     const blocked = !closed && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
     const statusLower = (ord.status ?? "confirmed").toLowerCase();
-    const hasOpenEscalation = (ord.notes ?? []).some(
-      (n) => !n.resolved && (n.kind === "escalation" || n.kind === "workaround"),
-    );
+    const hasOpenEscalation =
+      (openHubEscCountByOrder.get(ord.id) ?? 0) > 0 ||
+      (ord.notes ?? []).some(
+        (n) => !n.resolved && (n.kind === "escalation" || n.kind === "workaround"),
+      );
     const dateInvalid = Boolean(ord.order_date && ord.requested_date && ord.requested_date < ord.order_date);
+    const topBlockerDept =
+      rowReadiness?.top_blocker_department?.trim() ||
+      (ord.credit_status?.toLowerCase() === "blocked" || cust?.credit_hold || ord.billing_block?.trim() || cust?.billing_block?.trim()
+        ? "Finance"
+        : ord.delivery_block?.toLowerCase().includes("eng")
+          ? "Engineering"
+          : ord.delivery_block?.trim() || cust?.delivery_block?.trim()
+            ? "Operations"
+            : dateInvalid
+              ? "Sales"
+              : null);
     const needsReview =
       !closed &&
       !blocked &&
@@ -2040,39 +2207,73 @@ export function SalesCpqView() {
       ready,
       statusLower,
       dateInvalid,
+      topBlockerDept,
       sortBucket,
     };
   };
 
-  // Exact counts for calm filter chips (scoped to active plant filter)
+  // Exact counts for calm filter chips (scoped to active plant and department filters)
   const orderFilterCounts = useMemo(() => {
     let all = 0;
     let blocked = 0;
     let needsReview = 0;
     let ready = 0;
     let closed = 0;
+    const deptNeedle = ordersDeptFilter.toLowerCase();
     for (const entry of salesOrderEntries) {
       if (ordersPlantFilter !== "all" && entry.data.plant_id !== ordersPlantFilter) continue;
-      all += 1;
       const cls = classifyOrderRow(entry);
+      if (ordersDeptFilter !== "all") {
+        const matchesTop = (cls.topBlockerDept ?? "").toLowerCase() === deptNeedle;
+        const matchesHub = allHubEscalations.some(
+          (t) =>
+            t.entity_id === entry.data.id &&
+            t.status !== "resolved" &&
+            t.status !== "closed" &&
+            t.department.toLowerCase() === deptNeedle,
+        );
+        if (!matchesTop && !matchesHub) continue;
+      }
+      all += 1;
       if (cls.closed) closed += 1;
       else if (cls.blocked) blocked += 1;
       else if (cls.needsReview) needsReview += 1;
       else if (cls.ready) ready += 1;
     }
     return { all, blocked, needsReview, ready, closed };
-  }, [salesOrderEntries, ordersPlantFilter, customerMap, readinessByOrder]);
+  }, [salesOrderEntries, ordersPlantFilter, ordersDeptFilter, customerMap, readinessByOrder, openHubEscCountByOrder, allHubEscalations]);
 
-  // Filtered & Deterministically Sorted Sales Orders:
-  // Exceptions/blockers first -> Needs review -> Ready to ship -> Confirmed -> Shipped,
-  // then earliest Requested Ship Date ascending.
+  const toggleOrdersSort = (col: OrderSortColumn) => {
+    setOrdersSort((prev) => {
+      if (prev.col !== col) {
+        return { col, dir: col === "total" ? "desc" : "asc" };
+      }
+      if (prev.dir === "asc") return { col, dir: "desc" };
+      return { col: "default", dir: "asc" };
+    });
+  };
+
+  // Filtered and deterministically sorted sales orders
   const filteredOrderEntries = useMemo(() => {
     const q = ordersSearch.trim().toLowerCase();
+    const deptNeedle = ordersDeptFilter.toLowerCase();
     const matched = salesOrderEntries.filter((entry) => {
       const ord = entry.data;
       if (ordersPlantFilter !== "all" && ord.plant_id !== ordersPlantFilter) return false;
       const custName = resolveCustomerName(ord.customer_id, ord).toLowerCase();
       const cls = classifyOrderRow(entry);
+
+      if (ordersDeptFilter !== "all") {
+        const matchesTop = (cls.topBlockerDept ?? "").toLowerCase() === deptNeedle;
+        const matchesHub = allHubEscalations.some(
+          (t) =>
+            t.entity_id === ord.id &&
+            t.status !== "resolved" &&
+            t.status !== "closed" &&
+            t.department.toLowerCase() === deptNeedle,
+        );
+        if (!matchesTop && !matchesHub) return false;
+      }
 
       if (ordersFilter === "open" && cls.closed) return false;
       if (ordersFilter === "blocked" && !cls.blocked) return false;
@@ -2087,6 +2288,8 @@ export function SalesCpqView() {
         custName.includes(q) ||
         (ord.customer_po ?? "").toLowerCase().includes(q) ||
         (ord.plant_id ?? "").toLowerCase().includes(q) ||
+        (cls.topBlockerDept ?? "").toLowerCase().includes(q) ||
+        (cls.rowReadiness?.top_blocker_title ?? "").toLowerCase().includes(q) ||
         (ord.lines ?? []).some(
           (l) =>
             l.item_id.toLowerCase().includes(q) ||
@@ -2095,7 +2298,40 @@ export function SalesCpqView() {
       );
     });
 
+    const mult = ordersSort.dir === "asc" ? 1 : -1;
     return [...matched].sort((a, b) => {
+      if (ordersSort.col === "order") {
+        return mult * a.data.id.localeCompare(b.data.id, undefined, { numeric: true });
+      }
+      if (ordersSort.col === "customer") {
+        const ca = resolveCustomerName(a.data.customer_id, a.data);
+        const cb = resolveCustomerName(b.data.customer_id, b.data);
+        return mult * ca.localeCompare(cb) || a.data.id.localeCompare(b.data.id);
+      }
+      if (ordersSort.col === "po") {
+        return mult * (a.data.customer_po ?? "").localeCompare(b.data.customer_po ?? "") || a.data.id.localeCompare(b.data.id);
+      }
+      if (ordersSort.col === "plant") {
+        return mult * (a.data.plant_id ?? "").localeCompare(b.data.plant_id ?? "") || a.data.id.localeCompare(b.data.id);
+      }
+      if (ordersSort.col === "ship_date") {
+        const da = a.data.requested_date || "9999-99-99";
+        const db = b.data.requested_date || "9999-99-99";
+        return mult * da.localeCompare(db) || a.data.id.localeCompare(b.data.id);
+      }
+      if (ordersSort.col === "total") {
+        const diff = computeOrderTotal(a.data) - computeOrderTotal(b.data);
+        if (diff !== 0) return mult * diff;
+        return a.data.id.localeCompare(b.data.id);
+      }
+      if (ordersSort.col === "status") {
+        const ca = classifyOrderRow(a);
+        const cb = classifyOrderRow(b);
+        if (ca.sortBucket !== cb.sortBucket) return mult * (ca.sortBucket - cb.sortBucket);
+        if (ca.errorCount !== cb.errorCount) return mult * (cb.errorCount - ca.errorCount);
+        return a.data.id.localeCompare(b.data.id);
+      }
+
       const ca = classifyOrderRow(a);
       const cb = classifyOrderRow(b);
       if (ca.sortBucket !== cb.sortBucket) return ca.sortBucket - cb.sortBucket;
@@ -2104,7 +2340,18 @@ export function SalesCpqView() {
       if (da !== db) return da.localeCompare(db);
       return a.data.id.localeCompare(b.data.id);
     });
-  }, [salesOrderEntries, ordersSearch, ordersFilter, ordersPlantFilter, customerMap, readinessByOrder]);
+  }, [
+    salesOrderEntries,
+    ordersSearch,
+    ordersFilter,
+    ordersPlantFilter,
+    ordersDeptFilter,
+    ordersSort,
+    customerMap,
+    readinessByOrder,
+    openHubEscCountByOrder,
+    allHubEscalations,
+  ]);
 
   // Open slide-over Order & Blocker Drawer
   const openOrderDrawer = (order: ExtendedSalesOrderRecord) => {
@@ -2435,11 +2682,57 @@ export function SalesCpqView() {
   const submitBlocksUpdate = async (requestApproval: boolean) => {
     if (!blocksTarget) return;
 
+    const currentCreditLower = (blocksTarget.credit_status ?? "").trim().toLowerCase();
+    const isCreditAlreadyReleased = currentCreditLower === "released";
+    const hasLiveDeliveryBlock = Boolean(blocksTarget.delivery_block?.trim());
+    const hasLiveBillingBlock = Boolean(blocksTarget.billing_block?.trim());
+    const cust = customerMap.get(blocksTarget.customer_id);
+    const matchingDiag =
+      activeDiagnostics?.order?.id === blocksTarget.id ? activeDiagnostics : null;
+    const hasActiveCreditIssue =
+      currentCreditLower === "blocked" ||
+      Boolean(cust?.credit_hold && !isCreditAlreadyReleased) ||
+      (matchingDiag?.blockers ?? []).some((b) =>
+        ["CREDIT_BLOCKED", "CUSTOMER_CREDIT_HOLD", "CREDIT_LIMIT_EXCEEDED"].includes(
+          b.code.toUpperCase(),
+        ),
+      );
+
+    let nextDeliveryBlock: string | null = blockDeliveryInput.trim()
+      ? blockDeliveryInput.trim()
+      : null;
+    let nextBillingBlock: string | null = blockBillingInput.trim()
+      ? blockBillingInput.trim()
+      : null;
+    let nextCreditStatus: "ok" | "blocked" | "released" | null = blockCreditStatus
+      ? blockCreditStatus
+      : null;
+
+    if (requestApproval) {
+      const wantsClearDelivery = hasLiveDeliveryBlock && nextDeliveryBlock === null;
+      const wantsClearBilling = hasLiveBillingBlock && nextBillingBlock === null;
+      const wantsGrantCreditRelease =
+        nextCreditStatus === "released" && !isCreditAlreadyReleased;
+      const wantsClearBlockedCredit =
+        currentCreditLower === "blocked" &&
+        (nextCreditStatus === "ok" || nextCreditStatus === "released" || nextCreditStatus === null);
+      const alreadyClearingSomething =
+        wantsClearDelivery || wantsClearBilling || wantsGrantCreditRelease || wantsClearBlockedCredit;
+
+      if (!caps.can_manage_credit_and_blocks || !alreadyClearingSomething) {
+        nextDeliveryBlock = null;
+        nextBillingBlock = null;
+        if (!isCreditAlreadyReleased && (hasActiveCreditIssue || (!hasLiveDeliveryBlock && !hasLiveBillingBlock))) {
+          nextCreditStatus = "released";
+        }
+      }
+    }
+
     const payload = {
       company: activeCompany,
-      delivery_block: blockDeliveryInput.trim() ? blockDeliveryInput.trim() : null,
-      billing_block: blockBillingInput.trim() ? blockBillingInput.trim() : null,
-      credit_status: blockCreditStatus ? blockCreditStatus : null,
+      delivery_block: nextDeliveryBlock,
+      billing_block: nextBillingBlock,
+      credit_status: nextCreditStatus,
       department: blockDepartment,
       reason: blockReason.trim() || undefined,
       request_approval: requestApproval,
@@ -2497,17 +2790,22 @@ export function SalesCpqView() {
         }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalations-summary", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
       ]);
       const resObj = (res ?? {}) as unknown as Record<string, unknown>;
       const isStaged = Boolean(resObj.staged_for_approval ?? resObj.approval_required);
+      const proposalIds = Array.isArray(resObj.proposal_ids)
+        ? (resObj.proposal_ids as unknown[]).map((v) => String(v ?? "")).filter(Boolean)
+        : [];
       const proposalId = String(
         resObj.proposal_id ??
           resObj.staged_proposal_id ??
+          proposalIds[0] ??
           (resObj.proposal as Record<string, unknown> | undefined)?.id ??
           "",
       );
-      if (isStaged) {
+      if (isStaged && proposalId) {
         const msg = String(
           resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
         );
@@ -2518,10 +2816,31 @@ export function SalesCpqView() {
         });
         pushToast({
           tone: "info",
-          title: proposalId
-            ? `Approval Request ${proposalId} Staged`
-            : `Approval Requested for ${blocksTarget.id}`,
+          title: `Approval Request ${proposalId} Staged`,
           detail: `${msg} Open Pending Review to approve and execute.`,
+        });
+        setBlocksTarget(null);
+      } else if (isStaged) {
+        const msg = String(
+          resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
+        );
+        setStagedApprovalBanner({
+          orderId: blocksTarget.id,
+          proposalId: "",
+          message: msg,
+        });
+        pushToast({
+          tone: "info",
+          title: `Approval Requested for ${blocksTarget.id}`,
+          detail: msg,
+        });
+        setBlocksTarget(null);
+      } else if (requestApproval) {
+        pushToast({
+          tone: "warn",
+          title: `No approval request staged for ${blocksTarget.id}`,
+          detail:
+            "Order holds are already released or cleared. Escalate to Finance in Escalations Hub for customer-level credit limit adjustments.",
         });
       } else {
         setStagedApprovalBanner(null);
@@ -2530,8 +2849,8 @@ export function SalesCpqView() {
           title: `Updated holds on ${blocksTarget.id}`,
           detail: "Shipment readiness checks have been refreshed.",
         });
+        setBlocksTarget(null);
       }
-      setBlocksTarget(null);
     } catch (err) {
       reportApiError(`Update holds on ${blocksTarget.id}`, err);
     } finally {
@@ -2640,179 +2959,99 @@ export function SalesCpqView() {
     }
   };
 
-  const handleAddOrderNote = async (e: React.FormEvent) => {
+  const handleCreateOrderEscalation = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeSelectedOrder || !noteBody.trim()) return;
+    if (!activeSelectedOrder || !escTitle.trim()) return;
 
     if (!isLiveServerConnected) {
-      const newNote: SalesOrderNoteRecord = {
-        id: `NOTE-${Date.now()}`,
-        created_at: new Date().toISOString(),
-        author: "Sales Manager",
-        department: noteDept,
-        kind: noteKind,
-        body: noteBody.trim(),
-        resolved: false,
-        status: "open",
-        priority: notePriority,
-        assignee: noteAssignee.trim() || undefined,
-        linked_blocker_code: noteLinkedBlocker.trim() || undefined,
-        workaround_summary: noteWorkaround.trim() || undefined,
-      };
-      setPreviewOrders((prev) =>
-        prev.map((o) =>
-          o.id === activeSelectedOrder.id
-            ? { ...o, notes: [...(o.notes ?? []), newNote] }
-            : o,
-        ),
-      );
-      setNoteBody("");
-      setNoteWorkaround("");
-      setNoteLinkedBlocker("");
-      pushToast({ tone: "ok", title: "Note added to order" });
+      pushToast({
+        tone: "info",
+        title: "Connect to your live workspace to log escalations",
+      });
       return;
     }
 
-    setSubmittingNote(true);
+    setSubmittingEscalation(true);
     try {
-      await bomcadApi.addSalesOrderNote(activeTenant, activeSelectedOrder.id, {
+      const parsedSla = escSlaHours.trim() ? Number.parseInt(escSlaHours.trim(), 10) : undefined;
+      const res = await bomcadApi.createHubEscalation(activeTenant, {
         company: activeCompany,
-        department: noteDept,
-        kind: noteKind,
-        body: noteBody.trim(),
-        status: "open",
-        priority: notePriority,
-        assignee: noteAssignee.trim() || undefined,
-        linked_blocker_code: noteLinkedBlocker.trim() || undefined,
-        workaround_summary: noteWorkaround.trim() || undefined,
+        department: escDept,
+        title: escTitle.trim(),
+        summary: escSummary.trim(),
+        priority: escPriority,
+        sla_hours: parsedSla && parsedSla > 0 ? parsedSla : undefined,
+        pre_order: false,
+        entity_kind: "sales_order",
+        entity_id: activeSelectedOrder.id,
+        customer_id: activeSelectedOrder.customer_id,
+        customer_name: resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder),
+        assignee_user_id: escAssigneeUserId || undefined,
       });
+      const createdId = String(
+        res.id ?? (res.escalation as Record<string, unknown> | undefined)?.id ?? "",
+      );
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalations-summary", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalations", activeTenant] }),
         queryClient.invalidateQueries({
-          queryKey: ["sales-order-diagnostics", activeTenant, activeSelectedOrder.id],
+          queryKey: ["hub-escalations-order", activeTenant, activeCompany, activeSelectedOrder.id],
         }),
-        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
       ]);
-      setNoteBody("");
-      setNoteWorkaround("");
-      setNoteLinkedBlocker("");
-      pushToast({ tone: "ok", title: `Added ${noteKind} to ${activeSelectedOrder.id}` });
+      setEscTitle("");
+      setEscSummary("");
+      setEscSlaHours("");
+      setEscAssigneeUserId("");
+      pushToast({
+        tone: "ok",
+        title: createdId
+          ? `Created Escalation ${createdId}`
+          : `Escalation created for ${activeSelectedOrder.id}`,
+        detail: `Routed to ${formatHubDepartmentLabel(escDept)} in the Escalations Hub.`,
+      });
     } catch (err) {
-      reportApiError(`Add note to ${activeSelectedOrder.id}`, err);
+      reportApiError(`Log escalation for ${activeSelectedOrder.id}`, err);
     } finally {
-      setSubmittingNote(false);
+      setSubmittingEscalation(false);
     }
   };
 
-  const handlePatchOrderNoteStatus = async (
-    orderIdVal: string,
-    note: SalesOrderNoteRecord,
-    nextStatus: string,
-  ) => {
-    const isResolved = nextStatus === "resolved";
-    if (!isLiveServerConnected) {
-      setPreviewOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderIdVal
-            ? {
-                ...o,
-                notes: (o.notes ?? []).map((n) =>
-                  n.id === note.id ? { ...n, status: nextStatus, resolved: isResolved } : n,
-                ),
-              }
-            : o,
-        ),
-      );
-      return;
-    }
-    setTogglingNoteId(note.id);
+  const handlePatchOrderEscalationStatus = async (ticketId: string, nextStatus: string) => {
+    if (!isLiveServerConnected || !activeSelectedOrder) return;
+    setPatchingEscId(ticketId);
     try {
-      await bomcadApi.patchSalesOrderNote(activeTenant, orderIdVal, note.id, {
+      await bomcadApi.patchHubEscalation(activeTenant, ticketId, {
         company: activeCompany,
         status: nextStatus,
-        resolved: isResolved,
       });
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalations-summary", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalations", activeTenant] }),
         queryClient.invalidateQueries({
-          queryKey: ["sales-order-diagnostics", activeTenant, orderIdVal],
+          queryKey: ["hub-escalations-order", activeTenant, activeCompany, activeSelectedOrder.id],
         }),
-        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["hub-escalation-detail", activeTenant, ticketId] }),
       ]);
       pushToast({
         tone: "ok",
-        title: `Updated note status to ${nextStatus.replace(/_/g, " ")}`,
+        title: `Updated ${ticketId} to ${formatStatusLabel(nextStatus)}`,
       });
     } catch (err) {
-      reportApiError("Update note status", err);
+      reportApiError(`Update escalation ${ticketId}`, err);
     } finally {
-      setTogglingNoteId(null);
-    }
-  };
-
-  const handleToggleResolveNote = async (orderIdVal: string, note: SalesOrderNoteRecord) => {
-    if (!isLiveServerConnected) {
-      setPreviewOrders((prev) =>
-        prev.map((o) =>
-          o.id === orderIdVal
-            ? {
-                ...o,
-                notes: (o.notes ?? []).map((n) =>
-                  n.id === note.id
-                    ? { ...n, resolved: !n.resolved, status: !n.resolved ? "resolved" : "open" }
-                    : n,
-                ),
-              }
-            : o,
-        ),
-      );
-      return;
-    }
-
-    setTogglingNoteId(note.id);
-    try {
-      await bomcadApi.resolveSalesOrderNote(activeTenant, orderIdVal, note.id, {
-        company: activeCompany,
-        resolved: !note.resolved,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
-        queryClient.invalidateQueries({
-          queryKey: ["sales-order-diagnostics", activeTenant, orderIdVal],
-        }),
-        queryClient.invalidateQueries({ queryKey: ["sales-escalations", activeTenant] }),
-      ]);
-      pushToast({
-        tone: "ok",
-        title: !note.resolved ? "Note marked resolved" : "Note reopened",
-      });
-    } catch (err) {
-      reportApiError("Update note status", err);
-    } finally {
-      setTogglingNoteId(null);
+      setPatchingEscId(null);
     }
   };
 
   const handlePrefillEscalationFromBlocker = (blocker: ExtendedSalesOrderBlocker) => {
-    setNoteKind("escalation");
-    const mappedDept = [
-      "Finance",
-      "Operations",
-      "Engineering",
-      "Sales",
-      "Master Data",
-      "Pricing",
-    ].includes(blocker.department)
-      ? blocker.department
-      : "Operations";
-    setNoteDept(mappedDept);
-    setNotePriority(blocker.severity === "error" ? "high" : "normal");
-    setNoteLinkedBlocker(blocker.code);
-    setNoteAssignee(blocker.owner_name ?? "");
-    setNoteBody(`${blocker.title}: ${blocker.detail}`);
-    setNoteWorkaround(blocker.suggested_action || "");
+    setEscDept(mapDepartmentToHub(blocker.department));
+    setEscPriority(blocker.severity === "error" ? "high" : "normal");
+    setEscTitle(blocker.title);
+    setEscSummary(
+      [blocker.detail, blocker.suggested_action].map((s) => (s ?? "").trim()).filter(Boolean).join(" "),
+    );
     window.setTimeout(() => {
-      noteFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      escFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 40);
   };
 
@@ -3013,8 +3252,17 @@ export function SalesCpqView() {
           split_to_new_order: rescueSplitNewOrder,
           notes: rescueReason.trim() || undefined,
         });
-        const childObj = (res.backorder_sales_order ?? res.child_order ?? null) as Record<string, unknown> | null;
-        const childId = typeof childObj?.id === "string" ? childObj.id : "";
+        const childObj = (res.child_backorder_order ??
+          res.backorder_sales_order ??
+          res.child_order ??
+          null) as Record<string, unknown> | null;
+        const splitSummary = (res.split_summary ?? null) as Record<string, unknown> | null;
+        const childId =
+          typeof childObj?.id === "string"
+            ? childObj.id
+            : typeof splitSummary?.child_backorder_order_id === "string"
+              ? splitSummary.child_backorder_order_id
+              : "";
         pushToast({
           tone: "ok",
           title: childId ? `Split line ${line.line_no} into backorder ${childId}` : `Split line ${line.line_no} on ${order.id}`,
@@ -3046,7 +3294,8 @@ export function SalesCpqView() {
           reason: rescueReason.trim() || undefined,
         });
         const atp = (res.plant_atp ?? null) as Record<string, unknown> | null;
-        const availStr = atp?.available != null ? ` (${String(atp.available)} avail)` : "";
+        const availVal = atp?.available_at_plant ?? atp?.available;
+        const availStr = availVal != null ? ` (${String(availVal)} avail)` : "";
         pushToast({
           tone: "ok",
           title: `Line ${line.line_no} routed to plant ${rescuePlantId.trim()}${availStr}`,
@@ -3077,6 +3326,91 @@ export function SalesCpqView() {
       reportApiError(`Order rescue (${mode}) on ${order.id} line ${line.line_no}`, err);
     } finally {
       setSubmittingRescue(false);
+    }
+  };
+
+  const openQuoteReviseModal = (q: UnifiedQuoteRow) => {
+    setReviseQuoteTarget(q);
+    setRevTitle(q.title);
+    setRevValidUntil(q.validUntil || addDaysIso(todayIsoDate(), 30));
+    setRevNotes(q.notes ?? "");
+    setRevReason("");
+    setRevLines(
+      q.lines.length > 0
+        ? q.lines.map((l, idx) => ({
+            key: `rev-${idx}-${l.line_no}`,
+            line_no: l.line_no || (idx + 1) * 10,
+            item_id: l.item_id ?? "",
+            description: l.description,
+            qty: l.qty,
+            unit: l.unit,
+            unit_price: parseDecimal(l.unit_price).toFixed(2),
+          }))
+        : [
+            {
+              key: "rev-0",
+              line_no: 10,
+              item_id: "",
+              description: q.title,
+              qty: "1",
+              unit: "ea",
+              unit_price: "0.00",
+            },
+          ],
+    );
+  };
+
+  const handleSubmitQuoteRevision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviseQuoteTarget || !isLiveServerConnected) return;
+    const validLines = revLines
+      .filter((l) => l.description.trim() || l.item_id.trim())
+      .map((l) => ({
+        item_id: l.item_id.trim() || undefined,
+        description: l.description.trim() || l.item_id.trim(),
+        qty: Math.max(0.01, parseDecimal(l.qty)).toString(),
+        unit: normalizeOrderUnit(l.unit),
+        unit_price: Math.max(0, parseDecimal(l.unit_price)).toFixed(2),
+        taxable: true,
+      }));
+    if (reviseQuoteTarget.mode === "standard_lines" && validLines.length === 0) {
+      pushToast({ tone: "error", title: "Include at least one line item in the quote revision." });
+      return;
+    }
+
+    setSubmittingRevision(true);
+    try {
+      const payload: Record<string, unknown> = {
+        company: activeCompany,
+        title: revTitle.trim() || undefined,
+        valid_until: revValidUntil || undefined,
+        notes: revNotes.trim() || undefined,
+        reason: revReason.trim() || undefined,
+        ...(validLines.length > 0 ? { lines: validLines } : {}),
+      };
+      const res = await bomcadApi.reviseQuote(activeTenant, reviseQuoteTarget.id, payload);
+      const revObj = (res.quote ?? res.revised_quote ?? {}) as Record<string, unknown>;
+      const revId =
+        typeof revObj.id === "string"
+          ? revObj.id
+          : typeof res.quote_id === "string"
+            ? res.quote_id
+            : "";
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["quote-revisions", activeTenant] }),
+      ]);
+      pushToast({
+        tone: "ok",
+        title: revId ? `Created revision ${revId}` : `Revised quote ${reviseQuoteTarget.id}`,
+        detail: `${reviseQuoteTarget.id} marked Superseded.`,
+      });
+      setReviseQuoteTarget(null);
+      if (revId) setFocusedQuoteId(revId);
+    } catch (err) {
+      reportApiError(`Revise quote ${reviseQuoteTarget.id}`, err);
+    } finally {
+      setSubmittingRevision(false);
     }
   };
 
@@ -3608,12 +3942,25 @@ export function SalesCpqView() {
     const byId = new Map<string, UnifiedQuoteRow>();
     const rawSalesQuotes = quotesQuery.data?.quotes ?? [];
 
+    const maxRevByBase = new Map<string, number>();
+    for (let i = 0; i < rawSalesQuotes.length; i++) {
+      const qId = String(rawSalesQuotes[i].id ?? `QTE-${i + 1}`);
+      const { baseId, revNum } = splitQuoteBaseAndRevision(qId);
+      const prev = maxRevByBase.get(baseId) ?? 0;
+      if (revNum > prev) maxRevByBase.set(baseId, revNum);
+    }
+
     for (let i = 0; i < rawSalesQuotes.length; i++) {
       const q = rawSalesQuotes[i];
       const qId = String(q.id ?? `QTE-${i + 1}`);
       const qCustId = String(q.customer_id ?? "");
       const qTitle = String(q.title ?? qId);
-      const qStatus = String(q.status ?? "draft");
+      const { baseId, revNum } = splitQuoteBaseAndRevision(qId);
+      const rawStatus = String(q.lifecycle_status ?? q.status ?? "draft");
+      const isSupersededRevision =
+        rawStatus.toLowerCase() === "superseded" ||
+        (rawStatus.toLowerCase() === "declined" && (maxRevByBase.get(baseId) ?? 1) > revNum);
+      const qStatus = isSupersededRevision ? "superseded" : rawStatus;
       const rawOpts = Array.isArray(q.qty_options)
         ? (q.qty_options as Array<Record<string, unknown>>)
         : [];
@@ -4620,115 +4967,126 @@ export function SalesCpqView() {
         </div>
       </div>
 
-      {/* Clean Hairline Subtabs */}
-      <div className="subtabs" role="tablist" aria-label="Sales sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "orders"}
-          className={`subtab${subtab === "orders" ? " active" : ""}`}
-          data-testid="sales-tab-orders"
-          onClick={() => setSubtab("orders")}
+      {/* Hairline Subtabs + Secondary Modal Actions */}
+      <div
+        className="subtabs"
+        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
+      >
+        <div
+          role="tablist"
+          aria-label="Sales sections"
+          style={{ display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}
         >
-          <span>Orders</span>
-          <span className="tab-count">{salesOrderEntries.length}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "quotes"}
-          className={`subtab${subtab === "quotes" ? " active" : ""}`}
-          data-testid="sales-tab-quotes"
-          onClick={() => setSubtab("quotes")}
-        >
-          <span>Quotes</span>
-          {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "escalations"}
-          className={`subtab${subtab === "escalations" ? " active" : ""}`}
-          data-testid="sales-tab-escalations"
-          onClick={() => setSubtab("escalations")}
-        >
-          <span>Escalations</span>
-          {openEscalationsCount > 0 && <span className="tab-count">{openEscalationsCount}</span>}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "configurator"}
-          className={`subtab${subtab === "configurator" ? " active" : ""}`}
-          data-testid="sales-tab-configurator"
-          onClick={() => setSubtab("configurator")}
-        >
-          <span>Configurator</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={atpModalOpen}
-          className="subtab"
-          data-testid="sales-tab-atp"
-          onClick={() => {
-            setAtpInitial(
-              activeSelectedOrder?.lines?.[0]
-                ? {
-                    partId: activeSelectedOrder.lines[0].item_id,
-                    description: activeSelectedOrder.lines[0].description,
-                    requestedPlant: activeSelectedOrder.plant_id,
-                    qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
-                    requestedDate: activeSelectedOrder.requested_date,
-                    salesOrderId: activeSelectedOrder.id,
-                  }
-                : null,
-            );
-            setAtpModalOpen(true);
-          }}
-        >
-          <span>ATP</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "customers"}
-          className={`subtab${subtab === "customers" ? " active" : ""}`}
-          data-testid="sales-tab-customers"
-          onClick={() => setSubtab("customers")}
-        >
-          <span>Customer 360</span>
-          {liveCustomers.length > 0 && <span className="tab-count">{liveCustomers.length}</span>}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={priceListsOpen}
-          className="subtab"
-          data-testid="sales-tab-price-lists"
-          onClick={() => setPriceListsOpen(true)}
-        >
-          <span>Price Lists</span>
-        </button>
-
-        {profileConfig.showHanaTabs && (
           <button
             type="button"
             role="tab"
-            aria-selected={subtab === "hana-sd"}
-            className={`subtab${subtab === "hana-sd" ? " active" : ""}`}
-            data-testid="sales-tab-hana"
-            onClick={() => setSubtab("hana-sd")}
+            aria-selected={subtab === "orders"}
+            className={`subtab${subtab === "orders" ? " active" : ""}`}
+            data-testid="sales-tab-orders"
+            onClick={() => setSubtab("orders")}
           >
-            <span>SAP SD Sandbox</span>
+            <span>Orders</span>
+            <span className="tab-count">{salesOrderEntries.length}</span>
           </button>
-        )}
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "quotes"}
+            className={`subtab${subtab === "quotes" ? " active" : ""}`}
+            data-testid="sales-tab-quotes"
+            onClick={() => setSubtab("quotes")}
+          >
+            <span>Quotes</span>
+            {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "escalations"}
+            className={`subtab${subtab === "escalations" ? " active" : ""}`}
+            data-testid="sales-tab-escalations"
+            onClick={() => setSubtab("escalations")}
+          >
+            <span>Escalations</span>
+            {openEscalationsCount > 0 && <span className="tab-count">{openEscalationsCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "configurator"}
+            className={`subtab${subtab === "configurator" ? " active" : ""}`}
+            data-testid="sales-tab-configurator"
+            onClick={() => setSubtab("configurator")}
+          >
+            <span>Configurator</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subtab === "customers"}
+            className={`subtab${subtab === "customers" ? " active" : ""}`}
+            data-testid="sales-tab-customers"
+            onClick={() => setSubtab("customers")}
+          >
+            <span>Customer 360</span>
+            {liveCustomers.length > 0 && <span className="tab-count">{liveCustomers.length}</span>}
+          </button>
+
+          {profileConfig.showHanaTabs && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subtab === "hana-sd"}
+              className={`subtab${subtab === "hana-sd" ? " active" : ""}`}
+              data-testid="sales-tab-hana"
+              onClick={() => setSubtab("hana-sd")}
+            >
+              <span>SAP SD Sandbox</span>
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6, paddingBottom: 6 }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+            data-testid="sales-tab-atp"
+            onClick={() => {
+              setAtpInitial(
+                activeSelectedOrder?.lines?.[0]
+                  ? {
+                      partId: activeSelectedOrder.lines[0].item_id,
+                      description: activeSelectedOrder.lines[0].description,
+                      requestedPlant: activeSelectedOrder.plant_id,
+                      qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
+                      requestedDate: activeSelectedOrder.requested_date,
+                      salesOrderId: activeSelectedOrder.id,
+                    }
+                  : null,
+              );
+              setAtpModalOpen(true);
+            }}
+          >
+            <Calendar size={12} />
+            <span>Check ATP</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+            data-testid="sales-tab-price-lists"
+            onClick={() => setPriceListsOpen(true)}
+          >
+            <Tag size={12} />
+            <span>Price Lists</span>
+          </button>
+        </div>
       </div>
 
       {/* =====================================================================
@@ -4777,6 +5135,20 @@ export function SalesCpqView() {
                   aria-label="Search sales orders"
                 />
               </label>
+
+              <select
+                className="select inline-select"
+                aria-label="Filter by department"
+                data-testid="orders-dept-filter"
+                value={ordersDeptFilter}
+                onChange={(e) => setOrdersDeptFilter(e.target.value)}
+              >
+                <option value="all">Dept: All</option>
+                <option value="Sales">Dept: Sales</option>
+                <option value="Finance">Dept: Finance</option>
+                <option value="Operations">Dept: Operations</option>
+                <option value="Engineering">Dept: Engineering</option>
+              </select>
 
               {livePlants.length > 1 && (
                 <select
@@ -4853,24 +5225,59 @@ export function SalesCpqView() {
                   style={{ width: "100%", tableLayout: "fixed" }}
                 >
                   <colgroup>
-                    <col style={{ width: 108 }} />
+                    <col style={{ width: 102 }} />
                     <col />
-                    <col style={{ width: 132 }} />
-                    <col style={{ width: 60 }} />
-                    <col style={{ width: 80 }} />
-                    <col style={{ width: 148 }} />
-                    <col style={{ width: 112 }} />
-                    <col style={{ width: 106 }} />
+                    <col style={{ width: 136 }} />
+                    <col style={{ width: 54 }} />
+                    <col style={{ width: 96 }} />
+                    <col style={{ width: 178 }} />
+                    <col style={{ width: 100 }} />
+                    <col style={{ width: 94 }} />
                   </colgroup>
                   <thead>
                     <tr>
-                      <th>Order</th>
-                      <th>Customer</th>
-                      <th>Customer PO</th>
-                      <th>Plant</th>
-                      <th>Req. Ship</th>
-                      <th>Status</th>
-                      <th className="r">Total</th>
+                      {(
+                        [
+                          ["order", "Order", ""],
+                          ["customer", "Customer", ""],
+                          ["po", "Customer PO", ""],
+                          ["plant", "Plant", ""],
+                          ["ship_date", "Req. Ship", ""],
+                          ["status", "Status", ""],
+                          ["total", "Total", "r"],
+                        ] as const
+                      ).map(([colKey, label, clsName]) => {
+                        const activeSort = ordersSort.col === colKey;
+                        return (
+                          <th key={colKey} className={clsName || undefined}>
+                            <button
+                              type="button"
+                              data-testid={`orders-sort-${colKey}`}
+                              onClick={() => toggleOrdersSort(colKey)}
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 0,
+                                margin: 0,
+                                font: "inherit",
+                                color: activeSort ? "var(--ink-primary)" : "inherit",
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              <span>{label}</span>
+                              {activeSort && (
+                                <span aria-hidden="true" style={{ fontSize: "10px" }}>
+                                  {ordersSort.dir === "asc" ? "↑" : "↓"}
+                                </span>
+                              )}
+                            </button>
+                          </th>
+                        );
+                      })}
                       <th className="r" />
                     </tr>
                   </thead>
@@ -4948,47 +5355,85 @@ export function SalesCpqView() {
                             {ord.plant_id}
                           </td>
                           <td
-                            className="date-cell cell-secondary"
+                            className="date-cell cell-secondary nowrap"
                             title={
                               cls.dateInvalid
-                                ? `Requested ship (${formatShortDate(ord.requested_date)}) precedes order date (${formatShortDate(ord.order_date)})`
+                                ? `Requested ship (${formatShortDate(ord.requested_date, true)}) precedes order date (${formatShortDate(ord.order_date, true)})`
                                 : ord.requested_date || undefined
                             }
                             style={cls.dateInvalid ? { color: "var(--warn-ink)", fontWeight: 550 } : undefined}
                           >
-                            {formatShortDate(ord.requested_date)}
+                            {formatShortDate(ord.requested_date, true)}
                           </td>
                           <td
                             style={{
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
-                              paddingRight: 12,
+                              paddingRight: 10,
                             }}
                           >
                             {cls.blocked ? (
-                              <span
-                                className="status-signal err"
-                                data-testid={`so-row-blocker-badge-${ord.id}`}
-                                title={rowBlockerTip}
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
-                              >
-                                <span className="dot" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  Blocked
+                              <div style={{ minWidth: 0, overflow: "hidden" }}>
+                                <span
+                                  className="status-signal err"
+                                  data-testid={`so-row-blocker-badge-${ord.id}`}
+                                  title={rowBlockerTip}
+                                  style={{ maxWidth: "100%", overflow: "hidden" }}
+                                >
+                                  <span className="dot" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    Blocked ({cls.errorCount})
+                                    {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
+                                  </span>
                                 </span>
-                              </span>
+                                {topBlocker && (
+                                  <div
+                                    className="cell-muted"
+                                    title={topBlocker}
+                                    style={{
+                                      fontSize: "11px",
+                                      lineHeight: 1.25,
+                                      marginTop: 1,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {topBlocker}
+                                  </div>
+                                )}
+                              </div>
                             ) : cls.needsReview ? (
-                              <span
-                                className="status-signal warn"
-                                title={rowReviewTip}
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
-                              >
-                                <span className="dot" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  Needs review
+                              <div style={{ minWidth: 0, overflow: "hidden" }}>
+                                <span
+                                  className="status-signal warn"
+                                  title={rowReviewTip}
+                                  style={{ maxWidth: "100%", overflow: "hidden" }}
+                                >
+                                  <span className="dot" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    Needs review
+                                    {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
+                                  </span>
                                 </span>
-                              </span>
+                                {(topBlocker || cls.dateInvalid) && (
+                                  <div
+                                    className="cell-muted"
+                                    title={topBlocker || rowReviewTip}
+                                    style={{
+                                      fontSize: "11px",
+                                      lineHeight: 1.25,
+                                      marginTop: 1,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {topBlocker || "Requested ship precedes order date"}
+                                  </div>
+                                )}
+                              </div>
                             ) : cls.ready ? (
                               <span
                                 className="status-signal ok"
@@ -5192,11 +5637,51 @@ export function SalesCpqView() {
                 activeSelectedOrder.requested_date &&
                 activeSelectedOrder.requested_date < activeSelectedOrder.order_date,
             );
-            const canMutateNotes =
-              caps.can_write_sales ||
-              caps.can_write_draft ||
-              caps.can_manage_credit_and_blocks ||
-              caps.is_admin;
+            const hasBackendDateBlocker = blockers.some(
+              (b) => b.code.toUpperCase() === "INVALID_REQUESTED_DATE",
+            );
+            const displayBlockers = (() => {
+              const dateBlockers = blockers.filter(
+                (b) => b.code.toUpperCase() === "INVALID_REQUESTED_DATE",
+              );
+              if (dateBlockers.length <= 1) return blockers;
+              const lineNums: string[] = [];
+              let includesHeader = false;
+              for (const db of dateBlockers) {
+                const m = /line\s+(\d+)/i.exec(`${db.title} ${db.detail}`);
+                if (m) lineNums.push(m[1]);
+                else includesHeader = true;
+              }
+              const uniqueLines = Array.from(new Set(lineNums));
+              const scopeParts: string[] = [];
+              if (includesHeader) scopeParts.push("order header");
+              if (uniqueLines.length > 0) {
+                scopeParts.push(
+                  uniqueLines.length === 1
+                    ? `line ${uniqueLines[0]}`
+                    : `lines ${uniqueLines.join(", ")}`,
+                );
+              }
+              const mergedDateBlocker: ExtendedSalesOrderBlocker = {
+                ...dateBlockers[0],
+                title: `Requested ship date precedes order date`,
+                detail: `Requested delivery date (${formatShortDate(activeSelectedOrder.requested_date, true)}) precedes order date (${formatShortDate(activeSelectedOrder.order_date, true)}) on ${scopeParts.join(" and ") || activeSelectedOrder.id}.`,
+                suggested_action: `Reschedule to a date on or after ${formatShortDate(activeSelectedOrder.order_date, true)}.`,
+              };
+              const out: ExtendedSalesOrderBlocker[] = [];
+              let inserted = false;
+              for (const b of blockers) {
+                if (b.code.toUpperCase() === "INVALID_REQUESTED_DATE") {
+                  if (!inserted) {
+                    out.push(mergedDateBlocker);
+                    inserted = true;
+                  }
+                } else {
+                  out.push(b);
+                }
+              }
+              return out;
+            })();
             const canReleaseMto =
               caps.can_release_production || caps.can_edit_planning_params || caps.is_admin;
 
@@ -5288,6 +5773,7 @@ export function SalesCpqView() {
                 ].includes(primaryBlockerCode) ||
                 (!primaryBlockerCode && hasHoldOrCreditIssue)
               ) {
+                if (!canRequestRelease) return null;
                 return {
                   kind: "blocks",
                   label: caps.can_manage_credit_and_blocks
@@ -5530,7 +6016,8 @@ export function SalesCpqView() {
                         </span>
                       )}
 
-                      {!caps.can_manage_credit_and_blocks &&
+                      {canRequestRelease &&
+                        !caps.can_manage_credit_and_blocks &&
                         !shipClosed &&
                         hasHoldOrCreditIssue &&
                         primaryNextStep?.kind !== "blocks" && (
@@ -5590,7 +6077,8 @@ export function SalesCpqView() {
 
                       <RowActionMenu
                         overflow={[
-                          ...(!caps.can_manage_credit_and_blocks &&
+                          ...(canRequestRelease &&
+                          !caps.can_manage_credit_and_blocks &&
                           !shipClosed &&
                           !hasHoldOrCreditIssue
                             ? [
@@ -5601,7 +6089,7 @@ export function SalesCpqView() {
                                 },
                               ]
                             : []),
-                          ...(!shipClosed && (caps.can_write_sales || caps.can_write_draft)
+                          ...(!shipClosed && canRequestEtoException
                             ? [
                                 {
                                   label: "Request Engineering ECO",
@@ -5728,16 +6216,18 @@ export function SalesCpqView() {
                         </div>
                       )}
 
-                    {/* Order Date vs Requested Ship Date Sanity Warning */}
-                    {dateMismatch && (
+                    {/* Order Date vs Requested Ship Date Sanity Warning (only when diagnostics lacks INVALID_REQUESTED_DATE) */}
+                    {dateMismatch && !hasBackendDateBlocker && (
                       <div className="issue-row warn" data-testid="so-drawer-date-sanity-warning">
                         <div className="issue-head">
                           <span>Requested ship date precedes order date</span>
-                          <span className="issue-tag">Schedule Check</span>
+                          <span className="issue-tag" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+                            Schedule Check
+                          </span>
                         </div>
                         <div className="issue-desc">
-                          Requested ship ({formatShortDate(activeSelectedOrder.requested_date)}) is
-                          earlier than order date ({formatShortDate(activeSelectedOrder.order_date)}
+                          Requested ship ({formatShortDate(activeSelectedOrder.requested_date, true)}) is
+                          earlier than order date ({formatShortDate(activeSelectedOrder.order_date, true)}
                           ). Confirm delivery date with the customer.
                         </div>
                         {caps.can_write_sales && !shipClosed && (
@@ -5794,13 +6284,13 @@ export function SalesCpqView() {
                             </div>
                           )}
 
-                          {blockers.length > 0 && (
+                          {displayBlockers.length > 0 && (
                             <div>
                               <h3 className="drawer-section-title">
-                                Open Issues ({blockers.length})
+                                Open Issues ({displayBlockers.length})
                               </h3>
-                              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                                {blockers.map((blocker, idx) => {
+                              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                                {displayBlockers.map((blocker, idx) => {
                                   const isErr = blocker.severity === "error";
                                   const code = blocker.code.toUpperCase();
 
@@ -5895,6 +6385,7 @@ export function SalesCpqView() {
                                       code === "CUSTOMER_CREDIT_HOLD" ||
                                       code === "CREDIT_LIMIT_EXCEEDED"
                                     ) {
+                                      if (!canRequestRelease) return null;
                                       return {
                                         label: caps.can_manage_credit_and_blocks
                                           ? "Release Credit →"
@@ -5906,6 +6397,7 @@ export function SalesCpqView() {
                                       code === "ORDER_DELIVERY_BLOCK" ||
                                       code === "ORDER_BILLING_BLOCK"
                                     ) {
+                                      if (!canRequestRelease) return null;
                                       return {
                                         label: caps.can_manage_credit_and_blocks
                                           ? "Manage Holds →"
@@ -5918,17 +6410,16 @@ export function SalesCpqView() {
                                       code === "CUSTOMER_DELIVERY_BLOCK" ||
                                       code === "CUSTOMER_BILLING_BLOCK"
                                     ) {
+                                      const offerRelease =
+                                        canRequestRelease &&
+                                        !caps.can_manage_credit_and_blocks &&
+                                        code !== "MISSING_TAX_EXEMPTION_CERT";
                                       return {
-                                        label:
-                                          !caps.can_manage_credit_and_blocks &&
-                                          code !== "MISSING_TAX_EXEMPTION_CERT"
-                                            ? "Request Finance Release →"
-                                            : "Open Customer 360 →",
+                                        label: offerRelease
+                                          ? "Request Finance Release →"
+                                          : "Open Customer 360 →",
                                         run: () => {
-                                          if (
-                                            !caps.can_manage_credit_and_blocks &&
-                                            code !== "MISSING_TAX_EXEMPTION_CERT"
-                                          ) {
+                                          if (offerRelease) {
                                             openBlocksDrawerFor(activeSelectedOrder);
                                           } else {
                                             setFocusCustomerId(
@@ -6006,7 +6497,10 @@ export function SalesCpqView() {
                                     >
                                       <div className="issue-head">
                                         <span>{blocker.title}</span>
-                                        <span className="issue-tag">
+                                        <span
+                                          className="issue-tag"
+                                          style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                        >
                                           {isErr ? "Blocker" : "Warning"} · {blocker.department}
                                         </span>
                                       </div>
@@ -6020,7 +6514,7 @@ export function SalesCpqView() {
                                           : ""}
                                       </div>
                                       <div className="issue-acts">
-                                        {code === "BELOW_MARGIN_FLOOR" && (
+                                        {code === "BELOW_MARGIN_FLOOR" && canRequestMarginApproval && (
                                           <button
                                             type="button"
                                             className="btn-link"
@@ -6048,7 +6542,7 @@ export function SalesCpqView() {
                                             {primaryAction.label}
                                           </button>
                                         )}
-                                        {canMutateNotes && (
+                                        {canLogEscalation && (
                                           <button
                                             type="button"
                                             className="btn-link"
@@ -6278,7 +6772,7 @@ export function SalesCpqView() {
                           className="kv-v num"
                           title={activeSelectedOrder.order_date || undefined}
                         >
-                          {formatShortDate(activeSelectedOrder.order_date)}
+                          {formatShortDate(activeSelectedOrder.order_date, true)}
                         </span>
                         <span className="kv-k">Requested Ship</span>
                         <span
@@ -6287,7 +6781,7 @@ export function SalesCpqView() {
                           style={dateMismatch ? { color: "var(--warn-ink)" } : undefined}
                         >
                           {activeSelectedOrder.requested_date
-                            ? formatShortDate(activeSelectedOrder.requested_date)
+                            ? formatShortDate(activeSelectedOrder.requested_date, true)
                             : "Not set"}
                         </span>
                         <span className="kv-k">Plant</span>
@@ -6373,14 +6867,40 @@ export function SalesCpqView() {
 
                     <hr className="drawer-divider" />
 
-                    {/* Order Notes & Escalations Log inside Drawer */}
-                    <div data-testid="so-notes-section">
-                      <h3 className="drawer-section-title">
-                        Notes &amp; Escalations ({(activeSelectedOrder.notes ?? []).length})
-                      </h3>
-                      {(activeSelectedOrder.notes ?? []).length === 0 ? (
+                    {/* Unified Escalations Hub Tickets & Composer inside Order Drawer */}
+                    <div data-testid="so-escalations-section">
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          marginBottom: 8,
+                        }}
+                      >
+                        <h3 className="drawer-section-title" style={{ margin: 0 }}>
+                          Escalations ({activeOrderHubEscalations.length})
+                        </h3>
+                        <button
+                          type="button"
+                          className="btn-link"
+                          style={{ fontSize: "11.5px" }}
+                          onClick={() => {
+                            setOrderDrawerOpen(false);
+                            setSubtab("escalations");
+                          }}
+                        >
+                          Open Escalations Hub →
+                        </button>
+                      </div>
+
+                      {orderHubEscalationsQuery.isLoading && activeOrderHubEscalations.length === 0 ? (
                         <div className="cell-muted" style={{ marginBottom: 10 }}>
-                          No notes or escalations logged for this order yet.
+                          Loading linked Escalations Hub tickets…
+                        </div>
+                      ) : activeOrderHubEscalations.length === 0 ? (
+                        <div className="cell-muted" style={{ marginBottom: 10 }}>
+                          No Escalations Hub tickets linked to this order yet.
                         </div>
                       ) : (
                         <div
@@ -6391,30 +6911,274 @@ export function SalesCpqView() {
                             marginBottom: 12,
                           }}
                         >
-                          {[...(activeSelectedOrder.notes ?? [])].reverse().map((note) => {
-                            const kindInfo = noteKindMeta(note.kind);
-                            const effStatus = note.resolved ? "resolved" : note.status || "open";
+                          {activeOrderHubEscalations.map((ticket) => {
+                            const isClosedTicket =
+                              ticket.status === "resolved" || ticket.status === "closed";
+                            const slaText = isClosedTicket
+                              ? "Completed"
+                              : ticket.is_overdue
+                                ? `Overdue ${Math.abs(ticket.hours_remaining ?? 0).toFixed(1)}h`
+                                : ticket.hours_remaining != null
+                                  ? `${ticket.hours_remaining.toFixed(1)}h left`
+                                  : "";
                             return (
                               <div
-                                key={note.id}
-                                data-testid={`so-note-item-${note.id}`}
-                                className={`issue-row${note.resolved ? " warn" : ""}`}
+                                key={ticket.id}
+                                data-testid={`so-hub-escalation-${ticket.id}`}
+                                className={`issue-row${isClosedTicket ? " warn" : ""}`}
                                 style={{
-                                  borderLeftColor: note.resolved
+                                  borderLeftColor: isClosedTicket
                                     ? "var(--ok-dot)"
-                                    : note.kind === "escalation"
+                                    : ticket.priority === "urgent" || ticket.is_overdue
                                       ? "var(--err-dot)"
-                                      : "var(--line-strong)",
-                                  opacity: note.resolved ? 0.72 : 1,
+                                      : "var(--warn-dot)",
+                                  opacity: isClosedTicket ? 0.78 : 1,
                                 }}
                               >
                                 <div className="issue-head">
                                   <span>
-                                    {kindInfo.label}
-                                    {note.department ? ` · ${note.department}` : ""}
-                                    {note.assignee ? ` · ${note.assignee}` : ""}
+                                    <span className="mono">{ticket.id}</span> · {ticket.title}
                                   </span>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                                    <span
+                                      className="issue-tag"
+                                      style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                    >
+                                      {formatHubDepartmentLabel(ticket.department)} ·{" "}
+                                      {formatStatusLabel(ticket.priority)}
+                                    </span>
+                                    {canLogEscalation && !isClosedTicket && (
+                                      <select
+                                        className="select inline-select"
+                                        aria-label={`Status for ${ticket.id}`}
+                                        data-testid={`so-esc-status-${ticket.id}`}
+                                        disabled={patchingEscId === ticket.id}
+                                        value={ticket.status}
+                                        style={{ fontSize: "11.5px", padding: "2px 6px" }}
+                                        onChange={(e) =>
+                                          void handlePatchOrderEscalationStatus(
+                                            ticket.id,
+                                            e.target.value,
+                                          )
+                                        }
+                                      >
+                                        <option value="open">Open</option>
+                                        <option value="in_progress">In Progress</option>
+                                        <option value="waiting_on_requester">Waiting Requester</option>
+                                      </select>
+                                    )}
+                                  </div>
+                                </div>
+                                {ticket.summary && (
+                                  <div className="issue-desc">{ticket.summary}</div>
+                                )}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    alignItems: "center",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                    fontSize: "11.5px",
+                                    color: "var(--ink-muted)",
+                                  }}
+                                >
+                                  <span>
+                                    {ticket.assignee_user_name || ticket.assignee_role || "Unassigned"}
+                                    {slaText ? ` · ${slaText}` : ""}
+                                    {(ticket.comment_count ?? 0) > 0
+                                      ? ` · ${ticket.comment_count} comment${ticket.comment_count === 1 ? "" : "s"}`
+                                      : ""}
+                                    {(ticket.attachment_count ?? 0) > 0
+                                      ? ` · ${ticket.attachment_count} file${ticket.attachment_count === 1 ? "" : "s"}`
+                                      : ""}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    style={{ fontSize: "11.5px" }}
+                                    data-testid={`so-esc-open-hub-${ticket.id}`}
+                                    onClick={() => {
+                                      setFocusEscalationId(ticket.id);
+                                      setOrderDrawerOpen(false);
+                                      setSubtab("escalations");
+                                    }}
+                                  >
+                                    Open thread →
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {canLogEscalation && (
+                        <form
+                          ref={escFormRef}
+                          data-testid="so-log-escalation-form"
+                          onSubmit={(e) => void handleCreateOrderEscalation(e)}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--line-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 88px", gap: 6 }}>
+                            <select
+                              className="select"
+                              aria-label="Target department"
+                              data-testid="so-esc-dept-select"
+                              value={escDept}
+                              onChange={(e) =>
+                                setEscDept(
+                                  e.target.value as
+                                    | "finance"
+                                    | "engineering"
+                                    | "operations"
+                                    | "quality"
+                                    | "sales",
+                                )
+                              }
+                            >
+                              <option value="finance">Finance</option>
+                              <option value="engineering">Engineering</option>
+                              <option value="operations">Operations</option>
+                              <option value="quality">Quality</option>
+                              <option value="sales">Sales</option>
+                            </select>
+                            <select
+                              className="select"
+                              aria-label="Priority"
+                              data-testid="so-esc-priority-select"
+                              value={escPriority}
+                              onChange={(e) =>
+                                setEscPriority(
+                                  e.target.value as "low" | "normal" | "high" | "urgent",
+                                )
+                              }
+                            >
+                              <option value="low">Low Priority</option>
+                              <option value="normal">Normal Priority</option>
+                              <option value="high">High Priority</option>
+                              <option value="urgent">Urgent Priority</option>
+                            </select>
+                            <input
+                              type="number"
+                              min={1}
+                              max={720}
+                              className="input mono num"
+                              data-testid="so-esc-sla-input"
+                              value={escSlaHours}
+                              onChange={(e) => setEscSlaHours(e.target.value)}
+                              placeholder="SLA (h)"
+                              aria-label="SLA hours"
+                              title="Leave blank to use default SLA by priority"
+                            />
+                          </div>
+                          <select
+                            className="select"
+                            aria-label="Assign team member"
+                            data-testid="so-esc-assignee-select"
+                            value={escAssigneeUserId}
+                            onChange={(e) => setEscAssigneeUserId(e.target.value)}
+                          >
+                            <option value="">Auto-route to department role</option>
+                            {(tenantMembersQuery.data?.members ?? [])
+                              .filter((m) => m.is_active !== false)
+                              .map((m) => (
+                                <option key={m.user_id} value={m.user_id}>
+                                  {m.display_name || m.email}
+                                  {m.roles?.length ? ` (${m.roles.join(", ")})` : ""}
+                                </option>
+                              ))}
+                          </select>
+                          <input
+                            className="input"
+                            data-testid="so-esc-title-input"
+                            value={escTitle}
+                            onChange={(e) => setEscTitle(e.target.value)}
+                            placeholder="Escalation subject (e.g. Expedite credit limit review)"
+                            aria-label="Escalation subject"
+                            required
+                          />
+                          <textarea
+                            className="textarea"
+                            rows={2}
+                            data-testid="so-esc-summary-input"
+                            value={escSummary}
+                            onChange={(e) => setEscSummary(e.target.value)}
+                            placeholder="Context, blocker details, or requested recovery action…"
+                            aria-label="Escalation details"
+                          />
+                          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                            <button
+                              type="submit"
+                              className="btn btn-primary"
+                              data-testid="so-log-escalation-submit"
+                              disabled={submittingEscalation || !escTitle.trim()}
+                            >
+                              <Send size={12} />
+                              <span>
+                                {submittingEscalation ? "Creating…" : "Create Escalation Ticket"}
+                              </span>
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {(activeSelectedOrder.notes ?? []).length > 0 && (
+                        <details
+                          style={{
+                            marginTop: 12,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--line-subtle)",
+                          }}
+                        >
+                          <summary
+                            style={{
+                              cursor: "pointer",
+                              fontSize: "11.5px",
+                              color: "var(--ink-muted)",
+                              fontWeight: 550,
+                            }}
+                          >
+                            Order Audit Trail ({(activeSelectedOrder.notes ?? []).length})
+                          </summary>
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                              marginTop: 8,
+                            }}
+                          >
+                            {[...(activeSelectedOrder.notes ?? [])].reverse().map((note) => {
+                              const kindInfo = noteKindMeta(note.kind);
+                              return (
+                                <div
+                                  key={note.id}
+                                  style={{
+                                    padding: "6px 8px",
+                                    borderRadius: "var(--radius-sm)",
+                                    border: "1px solid var(--line-subtle)",
+                                    background: "var(--bg-subtle)",
+                                    fontSize: "12px",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      gap: 6,
+                                    }}
+                                  >
+                                    <strong>
+                                      {kindInfo.label}
+                                      {note.department ? ` · ${note.department}` : ""}
+                                    </strong>
                                     {note.proposal_id && (
                                       <button
                                         type="button"
@@ -6428,198 +7192,24 @@ export function SalesCpqView() {
                                         {note.proposal_id} →
                                       </button>
                                     )}
-                                    {canMutateNotes && (
-                                      <select
-                                        className="select inline-select"
-                                        aria-label={`Ticket status for ${note.id}`}
-                                        data-testid={`so-note-status-${note.id}`}
-                                        disabled={togglingNoteId === note.id}
-                                        value={effStatus}
-                                        style={{ fontSize: "11.5px", padding: "2px 6px" }}
-                                        onChange={(e) =>
-                                          void handlePatchOrderNoteStatus(
-                                            activeSelectedOrder.id,
-                                            note,
-                                            e.target.value,
-                                          )
-                                        }
-                                      >
-                                        <option value="open">Open</option>
-                                        <option value="in_progress">In Progress</option>
-                                        <option value="waiting_on_customer">Waiting Customer</option>
-                                        <option value="resolved">Resolved</option>
-                                      </select>
-                                    )}
                                   </div>
-                                </div>
-                                <div
-                                  className="issue-desc"
-                                  style={{
-                                    textDecoration: note.resolved ? "line-through" : "none",
-                                  }}
-                                >
-                                  {note.body}
-                                </div>
-                                {note.workaround_summary && (
-                                  <div className="issue-desc">
-                                    <strong>Workaround:</strong> {note.workaround_summary}
+                                  <div style={{ marginTop: 2, color: "var(--ink-secondary)" }}>
+                                    {note.body}
                                   </div>
-                                )}
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    justifyContent: "space-between",
-                                    alignItems: "center",
-                                    fontSize: "11.5px",
-                                    color: "var(--ink-muted)",
-                                  }}
-                                >
-                                  <span>
+                                  <div
+                                    style={{
+                                      marginTop: 2,
+                                      fontSize: "11px",
+                                      color: "var(--ink-muted)",
+                                    }}
+                                  >
                                     {note.author} · {formatNoteTimestamp(note.created_at)}
-                                    {note.linked_blocker_code
-                                      ? ` · ${formatEnumLabel(note.linked_blocker_code)}`
-                                      : ""}
-                                  </span>
-                                  {canMutateNotes && (
-                                    <button
-                                      type="button"
-                                      className="btn-link"
-                                      style={{ fontSize: "11.5px" }}
-                                      data-testid={`so-note-resolve-${note.id}`}
-                                      disabled={togglingNoteId === note.id}
-                                      onClick={() =>
-                                        void handleToggleResolveNote(activeSelectedOrder.id, note)
-                                      }
-                                    >
-                                      {note.resolved ? "Reopen" : "Resolve"}
-                                    </button>
-                                  )}
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {canMutateNotes && (
-                        <form
-                          ref={noteFormRef}
-                          data-testid="so-add-note-form"
-                          onSubmit={(e) => void handleAddOrderNote(e)}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 8,
-                            paddingTop: 8,
-                            borderTop: "1px solid var(--line-subtle)",
-                          }}
-                        >
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                            <select
-                              className="select inline-select"
-                              aria-label="Note type"
-                              data-testid="so-note-kind-select"
-                              value={noteKind}
-                              onChange={(e) =>
-                                setNoteKind(
-                                  e.target.value as "note" | "escalation" | "workaround",
-                                )
-                              }
-                            >
-                              <option value="note">Note</option>
-                              <option value="escalation">Escalation</option>
-                              <option value="workaround">Workaround</option>
-                            </select>
-                            <select
-                              className="select inline-select"
-                              aria-label="Department"
-                              data-testid="so-note-dept-select"
-                              value={noteDept}
-                              onChange={(e) => setNoteDept(e.target.value)}
-                            >
-                              <option value="Sales">Sales</option>
-                              <option value="Operations">Operations</option>
-                              <option value="Finance">Finance</option>
-                              <option value="Engineering">Engineering</option>
-                              <option value="Master Data">Master Data</option>
-                              <option value="Pricing">Pricing</option>
-                            </select>
-                            <select
-                              className="select inline-select"
-                              aria-label="Priority"
-                              data-testid="so-note-priority-select"
-                              value={notePriority}
-                              onChange={(e) =>
-                                setNotePriority(
-                                  e.target.value as "low" | "normal" | "high" | "critical",
-                                )
-                              }
-                            >
-                              <option value="low">Low</option>
-                              <option value="normal">Normal</option>
-                              <option value="high">High</option>
-                              <option value="critical">Critical</option>
-                            </select>
-                            <input
-                              className="input"
-                              style={{ flex: "1 1 120px", minWidth: 100 }}
-                              data-testid="so-note-assignee-input"
-                              value={noteAssignee}
-                              onChange={(e) => setNoteAssignee(e.target.value)}
-                              placeholder="Owner / Assignee"
-                              aria-label="Escalation owner"
-                            />
-                            {noteLinkedBlocker && (
-                              <span className="badge badge-orange">
-                                {formatEnumLabel(noteLinkedBlocker)}
-                                <button
-                                  type="button"
-                                  style={{
-                                    marginLeft: 4,
-                                    background: "none",
-                                    border: "none",
-                                    cursor: "pointer",
-                                    color: "inherit",
-                                  }}
-                                  onClick={() => setNoteLinkedBlocker("")}
-                                  aria-label="Clear linked blocker"
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            )}
+                              );
+                            })}
                           </div>
-                          {(noteKind === "escalation" ||
-                            noteKind === "workaround" ||
-                            noteWorkaround) && (
-                            <input
-                              className="input"
-                              data-testid="so-note-workaround-input"
-                              value={noteWorkaround}
-                              onChange={(e) => setNoteWorkaround(e.target.value)}
-                              placeholder="Workaround or recovery plan…"
-                              aria-label="Workaround summary"
-                            />
-                          )}
-                          <div style={{ display: "flex", gap: 6 }}>
-                            <input
-                              className="input"
-                              data-testid="so-note-body-input"
-                              value={noteBody}
-                              onChange={(e) => setNoteBody(e.target.value)}
-                              placeholder="Add a note, department escalation, or workaround…"
-                              aria-label="Order note message"
-                            />
-                            <button
-                              type="submit"
-                              className="btn btn-primary"
-                              data-testid="so-add-note-submit"
-                              disabled={submittingNote || !noteBody.trim()}
-                            >
-                              {submittingNote ? "Posting…" : "Post"}
-                            </button>
-                          </div>
-                        </form>
+                        </details>
                       )}
                     </div>
                   </div>
@@ -6638,6 +7228,8 @@ export function SalesCpqView() {
           tenant={activeTenant}
           company={activeCompany}
           isLiveServerConnected={isLiveServerConnected}
+          focusEscalationId={focusEscalationId}
+          onFocusConsumed={() => setFocusEscalationId(null)}
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
             setOrderDrawerOpen(true);
@@ -6689,12 +7281,48 @@ export function SalesCpqView() {
               setSubtab("orders");
               setOrderDrawerOpen(true);
               openBlocksDrawerFor(heldOrder.data);
-            } else {
+            } else if (!isLiveServerConnected) {
               pushToast({
                 tone: "info",
-                title: `Finance release requested for ${custName}`,
-                detail: "No open orders on hold; notify Finance in Escalations to adjust account credit limit or hold.",
+                title: "Connect to your live workspace to submit a Finance release escalation",
               });
+            } else {
+              void (async () => {
+                try {
+                  const res = await bomcadApi.createHubEscalation(activeTenant, {
+                    company: activeCompany,
+                    department: "finance",
+                    title: `Finance release requested for ${custName}`,
+                    summary: `Customer account ${custName} (${custId}) has no open orders on hold; requesting Finance review of account credit hold, credit limit, or customer-level blocks.`,
+                    priority: "high",
+                    pre_order: true,
+                    entity_kind: "customer",
+                    entity_id: custId,
+                    customer_id: custId,
+                    customer_name: custName,
+                  });
+                  const ticketId = String(
+                    res.id ?? (res.escalation as Record<string, unknown> | undefined)?.id ?? "",
+                  );
+                  await Promise.all([
+                    queryClient.invalidateQueries({ queryKey: ["hub-escalations-summary", activeTenant] }),
+                    queryClient.invalidateQueries({ queryKey: ["hub-escalations", activeTenant] }),
+                  ]);
+                  pushToast({
+                    tone: "ok",
+                    title: ticketId
+                      ? `Created Finance Escalation ${ticketId}`
+                      : `Created Finance escalation for ${custName}`,
+                    detail: "Persisted in Escalations Hub for Finance account review.",
+                  });
+                  if (ticketId) {
+                    setFocusEscalationId(ticketId);
+                    setSubtab("escalations");
+                  }
+                } catch (err) {
+                  reportApiError(`Request Finance release for ${custName}`, err);
+                }
+              })();
             }
           }}
           onInspect={inspect}
@@ -7126,19 +7754,21 @@ export function SalesCpqView() {
                               {formatMoney(ext)}
                             </td>
                             <td className="align-right">
-                              <button
-                                type="button"
-                                className="btn btn-icon btn-ghost"
-                                disabled={stdLines.length <= 1}
-                                onClick={() =>
-                                  setStdLines((prev) =>
-                                    prev.length > 1 ? prev.filter((row) => row.key !== l.key) : prev,
-                                  )
-                                }
-                                aria-label="Remove quote line"
-                              >
-                                <Trash2 size={13} />
-                              </button>
+                              {caps.can_write_sales && (
+                                <button
+                                  type="button"
+                                  className="btn btn-icon btn-ghost"
+                                  disabled={stdLines.length <= 1}
+                                  onClick={() =>
+                                    setStdLines((prev) =>
+                                      prev.length > 1 ? prev.filter((row) => row.key !== l.key) : prev,
+                                    )
+                                  }
+                                  aria-label="Remove quote line"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
                             </td>
                           </tr>
                         );
@@ -7147,27 +7777,29 @@ export function SalesCpqView() {
                     <tfoot>
                       <tr>
                         <td colSpan={2}>
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              setStdLines((prev) => [
-                                ...prev,
-                                {
-                                  key: `sq-${Date.now()}`,
-                                  line_no: (prev.length + 1) * 10,
-                                  item_id: "",
-                                  description: "",
-                                  qty: "1",
-                                  unit: "ea",
-                                  unit_price: "0.00",
-                                },
-                              ])
-                            }
-                          >
-                            <Plus size={12} />
-                            <span>Add Line</span>
-                          </button>
+                          {caps.can_write_sales && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() =>
+                                setStdLines((prev) => [
+                                  ...prev,
+                                  {
+                                    key: `sq-${Date.now()}`,
+                                    line_no: (prev.length + 1) * 10,
+                                    item_id: "",
+                                    description: "",
+                                    qty: "1",
+                                    unit: "ea",
+                                    unit_price: "0.00",
+                                  },
+                                ])
+                              }
+                            >
+                              <Plus size={12} />
+                              <span>Add Line</span>
+                            </button>
+                          )}
                         </td>
                         <td colSpan={3} style={{ textAlign: "right", color: "var(--text-secondary)" }}>
                           Quote Total
@@ -7559,8 +8191,11 @@ export function SalesCpqView() {
                   </thead>
                   <tbody>
                     {unifiedQuotes.map((q) => {
+                      const statusLower = q.status.toLowerCase();
                       const alreadyConverted =
-                        q.status === "converted" || Boolean(q.convertedSoId);
+                        statusLower === "converted" || Boolean(q.convertedSoId);
+                      const isSuperseded = statusLower === "superseded";
+                      const isAccepted = statusLower === "accepted" || statusLower === "approved";
                       return (
                         <tr
                           key={q.id}
@@ -7636,15 +8271,20 @@ export function SalesCpqView() {
                           <td>
                             <span
                               className={`status-signal ${
-                                alreadyConverted || q.status === "approved" ? "ok" : "neutral"
+                                alreadyConverted || isAccepted
+                                  ? "ok"
+                                  : statusLower === "expired"
+                                    ? "warn"
+                                    : "neutral"
                               }`}
+                              data-testid={`quote-status-${q.id}`}
                             >
                               <span
                                 className={`dot${
-                                  alreadyConverted || q.status === "approved" ? "" : " hollow"
+                                  alreadyConverted || isAccepted ? "" : " hollow"
                                 }`}
                               />
-                              <span>{formatStatusLabel(q.status)}</span>
+                              <span>{isSuperseded ? "Superseded" : formatStatusLabel(q.status)}</span>
                             </span>
                           </td>
                           <td className="r" onClick={(e) => e.stopPropagation()}>
@@ -7653,7 +8293,7 @@ export function SalesCpqView() {
                                 caps.can_write_sales
                                   ? {
                                       label: "Award",
-                                      disabled: alreadyConverted || !isLiveServerConnected,
+                                      disabled: alreadyConverted || isSuperseded || !isLiveServerConnected,
                                       onClick: () => {
                                         setAwardQuoteTarget({
                                           id: q.id,
@@ -7664,6 +8304,8 @@ export function SalesCpqView() {
                                           lines: q.lines,
                                           options: q.qtyOptions,
                                         });
+                                        setAwardCustomerPo("");
+                                        setAwardDepositPct("0");
                                         if (q.qtyOptions[0]) setAwardSelectedQty(q.qtyOptions[0].qty);
                                         else setAwardSelectedQty(q.lines[0]?.qty ?? "1");
                                         setAwardCreateWo(q.mode === "mutually_exclusive_qty_breaks");
@@ -7745,10 +8387,13 @@ export function SalesCpqView() {
                                         ? [
                                             {
                                               label: "Revise",
-                                              disabled: quoteLifecycleBusyId === q.id,
+                                              disabled:
+                                                quoteLifecycleBusyId === q.id ||
+                                                alreadyConverted ||
+                                                isSuperseded ||
+                                                isAccepted,
                                               testId: `quote-revise-${q.id}`,
-                                              onClick: () =>
-                                                void handleQuoteLifecycleAction(q.id, "revise"),
+                                              onClick: () => openQuoteReviseModal(q),
                                             },
                                           ]
                                         : []),
@@ -8232,17 +8877,19 @@ export function SalesCpqView() {
                                   </div>
                                 ))}
                               </div>
-                              <div className="blocker-banner-actions">
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  data-testid="configurator-request-eto-btn"
-                                  onClick={handleRequestConfigEtoEco}
-                                >
-                                  <Wrench size={13} />
-                                  <span>Request ETO / Engineering Exception</span>
-                                </button>
-                              </div>
+                              {canRequestEtoException && (
+                                <div className="blocker-banner-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    data-testid="configurator-request-eto-btn"
+                                    onClick={handleRequestConfigEtoEco}
+                                  >
+                                    <Wrench size={13} />
+                                    <span>Request ETO / Engineering Exception</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           ))}
 
@@ -9824,22 +10471,24 @@ export function SalesCpqView() {
             <button type="button" className="btn" onClick={() => setBlocksTarget(null)}>
               Cancel
             </button>
-            <button
-              type="button"
-              className={caps.can_manage_credit_and_blocks ? "btn" : "btn btn-primary"}
-              data-testid="so-blocks-request-approval-btn"
-              disabled={submittingBlocks}
-              onClick={() => void submitBlocksUpdate(true)}
-            >
-              <Send size={13} />
-              <span>
-                {submittingBlocks
-                  ? "Submitting…"
-                  : caps.can_manage_credit_and_blocks
-                    ? "Request Approval (Finance / Engineering)"
-                    : "Request Finance Release"}
-              </span>
-            </button>
+            {canRequestRelease && (
+              <button
+                type="button"
+                className={caps.can_manage_credit_and_blocks ? "btn" : "btn btn-primary"}
+                data-testid="so-blocks-request-approval-btn"
+                disabled={submittingBlocks}
+                onClick={() => void submitBlocksUpdate(true)}
+              >
+                <Send size={13} />
+                <span>
+                  {submittingBlocks
+                    ? "Submitting…"
+                    : caps.can_manage_credit_and_blocks
+                      ? "Request Approval (Finance / Engineering)"
+                      : "Request Finance Release"}
+                </span>
+              </button>
+            )}
             {caps.can_manage_credit_and_blocks && (
               <button
                 type="submit"
@@ -10173,6 +10822,7 @@ export function SalesCpqView() {
               className="input mono"
               value={awardCustomerPo}
               onChange={(e) => setAwardCustomerPo(e.target.value)}
+              placeholder="Optional customer PO #"
             />
           </div>
 
@@ -10387,7 +11037,7 @@ export function SalesCpqView() {
               form="sales-request-eco-form"
               className="btn btn-primary"
               data-testid="sales-request-eco-submit-btn"
-              disabled={submittingEco || !ecoPartId.trim() || !ecoTitle.trim()}
+              disabled={submittingEco || !canRequestEtoException || !ecoPartId.trim() || !ecoTitle.trim()}
             >
               <Wrench size={13} />
               <span>{submittingEco ? "Creating ECO…" : "Submit Engineering ECO"}</span>
@@ -10773,6 +11423,219 @@ export function SalesCpqView() {
             </div>
           </form>
         )}
+      </DrawerModal>
+
+      {/* Quote Revision Editor Modal */}
+      <DrawerModal
+        open={Boolean(reviseQuoteTarget)}
+        onClose={() => setReviseQuoteTarget(null)}
+        variant="modal"
+        width="lg"
+        testId="quote-revise-modal"
+        title={`Create Quote Revision — ${reviseQuoteTarget?.id ?? ""}`}
+        subtitle="Edit pricing, quantities, lines, or validity. The prior revision is marked Superseded automatically."
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setReviseQuoteTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="quote-revise-form"
+              className="btn btn-primary"
+              data-testid="quote-revise-submit-btn"
+              disabled={submittingRevision}
+            >
+              <GitBranch size={13} />
+              <span>{submittingRevision ? "Creating Revision…" : "Save New Revision"}</span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="quote-revise-form"
+          onSubmit={(e) => void handleSubmitQuoteRevision(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="rev-title">Quote Title</label>
+              <input
+                id="rev-title"
+                className="input"
+                value={revTitle}
+                onChange={(e) => setRevTitle(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="rev-valid-until">Valid Until</label>
+              <input
+                id="rev-valid-until"
+                type="date"
+                className="input mono"
+                value={revValidUntil}
+                onChange={(e) => setRevValidUntil(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="rev-reason">Revision Reason</label>
+              <input
+                id="rev-reason"
+                data-testid="quote-revise-reason-input"
+                className="input"
+                value={revReason}
+                onChange={(e) => setRevReason(e.target.value)}
+                placeholder="e.g. Updated volume pricing per buyer request"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="rev-notes">Customer Scope Notes</label>
+              <input
+                id="rev-notes"
+                className="input"
+                value={revNotes}
+                onChange={(e) => setRevNotes(e.target.value)}
+                placeholder="Optional notes"
+              />
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-header">
+              <span className="card-title" style={{ fontSize: "var(--text-sm)" }}>
+                Revision Line Items ({revLines.length})
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ fontSize: "var(--text-xs)", padding: "2px 8px" }}
+                onClick={() =>
+                  setRevLines((prev) => [
+                    ...prev,
+                    {
+                      key: `rev-${Date.now()}-${prev.length}`,
+                      line_no: (prev.length + 1) * 10,
+                      item_id: "",
+                      description: "",
+                      qty: "1",
+                      unit: "ea",
+                      unit_price: "0.00",
+                    },
+                  ])
+                }
+              >
+                <Plus size={11} />
+                <span>Add Line</span>
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 140 }}>Part / SKU</th>
+                    <th>Description</th>
+                    <th className="align-right" style={{ width: 78 }}>Qty</th>
+                    <th style={{ width: 68 }}>Unit</th>
+                    <th className="align-right" style={{ width: 106 }}>Unit Price</th>
+                    <th style={{ width: 36 }} aria-label="Remove line" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {revLines.map((line, idx) => (
+                    <tr key={line.key} style={{ cursor: "default" }}>
+                      <td>
+                        <input
+                          className="input mono"
+                          value={line.item_id}
+                          onChange={(e) =>
+                            setRevLines((prev) =>
+                              prev.map((r) => (r.key === line.key ? { ...r, item_id: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="SKU"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="input"
+                          value={line.description}
+                          onChange={(e) =>
+                            setRevLines((prev) =>
+                              prev.map((r) =>
+                                r.key === line.key ? { ...r, description: e.target.value } : r,
+                              ),
+                            )
+                          }
+                          placeholder="Description"
+                          required
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          min={0.01}
+                          step="any"
+                          className="input mono num"
+                          data-testid={`quote-rev-qty-${idx}`}
+                          value={line.qty}
+                          onChange={(e) =>
+                            setRevLines((prev) =>
+                              prev.map((r) => (r.key === line.key ? { ...r, qty: e.target.value } : r)),
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="input mono"
+                          value={line.unit}
+                          onChange={(e) =>
+                            setRevLines((prev) =>
+                              prev.map((r) => (r.key === line.key ? { ...r, unit: e.target.value } : r)),
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          className="input mono num"
+                          data-testid={`quote-rev-price-${idx}`}
+                          value={line.unit_price}
+                          onChange={(e) =>
+                            setRevLines((prev) =>
+                              prev.map((r) =>
+                                r.key === line.key ? { ...r, unit_price: e.target.value } : r,
+                              ),
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="r">
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          disabled={revLines.length <= 1}
+                          onClick={() =>
+                            setRevLines((prev) =>
+                              prev.length > 1 ? prev.filter((r) => r.key !== line.key) : prev,
+                            )
+                          }
+                          aria-label={`Remove revision line ${idx + 1}`}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </form>
       </DrawerModal>
 
       {/* Quote Revision History Modal */}

@@ -164,12 +164,46 @@ function isCadModelFilename(filename: string): boolean {
   return isLocalDirectCadFormat(filename) || requiresServerCadConversion(filename);
 }
 
-/**
- * Strictly excludes CPQ Configurator meshes (`linked_entity_kind === "configurator_quote"`)
- * so Sales configurator previews do not leak into Engineering CAD views or PDM Vault lists.
- */
-function isConfiguratorQuoteMesh(file: TenantFileMeta): boolean {
-  return (file.linked_entity_kind ?? "").trim().toLowerCase() === "configurator_quote";
+const NON_ENGINEERING_ENTITY_KINDS = new Set([
+  "configurator_quote",
+  "escalation",
+  "receipt",
+  "bank_statement",
+  "invoice",
+  "sales_order",
+  "purchase_order",
+  "customer",
+  "vendor",
+  "remnant",
+  "check",
+  "visit_proof",
+]);
+
+function isEngineeringVaultFile(file: TenantFileMeta): boolean {
+  const kind = (file.linked_entity_kind ?? "").trim().toLowerCase();
+  return !NON_ENGINEERING_ENTITY_KINDS.has(kind);
+}
+
+function cadFilenameStem(filename: string): string {
+  const base = filename.trim().split("/").pop()?.split("\\").pop() ?? "";
+  const dotIdx = base.lastIndexOf(".");
+  return dotIdx > 0 ? base.slice(0, dotIdx) : base;
+}
+
+function fileMatchesPartStrictly(file: TenantFileMeta, partIdLower: string): boolean {
+  const linked = (file.linked_entity_id ?? "").trim().toLowerCase();
+  if (linked) {
+    return linked === partIdLower;
+  }
+  const cadPartId = (
+    (file as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  if (cadPartId) {
+    return cadPartId === partIdLower;
+  }
+  return cadFilenameStem(file.filename).toLowerCase() === partIdLower;
 }
 
 function formatRevDisplay(rev?: string | null): string {
@@ -212,7 +246,7 @@ function extractAlloyLabel(raw: Record<string, unknown>): string {
 }
 
 /**
- * Resolves the CAD file strictly owned by `part` (never falls back to `cadFiles[0]`!).
+ * Resolves the CAD file strictly owned by `part`.
  */
 function findCadFileForPart(
   part: StagePart | null,
@@ -220,33 +254,37 @@ function findCadFileForPart(
 ): TenantFileMeta | null {
   if (!part || cadFiles.length === 0) return null;
   const partLower = part.id.trim().toLowerCase();
+  if (!partLower) return null;
 
-  // 1. Direct linked_entity_id match (prefer released, then most recent)
+  const preferReleased = (list: TenantFileMeta[]): TenantFileMeta =>
+    list.find((f) => (f.pdm_state ?? "").trim().toLowerCase() === "released") ?? list[0];
+
+  // 1. Direct linked_entity_id match
   const linkedMatches = cadFiles.filter(
     (f) => (f.linked_entity_id ?? "").trim().toLowerCase() === partLower,
   );
-  if (linkedMatches.length > 0) {
-    const released = linkedMatches.find(
-      (f) => (f.pdm_state ?? "").trim().toLowerCase() === "released",
-    );
-    return released ?? linkedMatches[0];
-  }
+  if (linkedMatches.length > 0) return preferReleased(linkedMatches);
 
-  // 2. Exact SHA-256 digest match from item master
-  if (part.cadSha256 && part.cadSha256.trim().length >= 12) {
-    const shaLower = part.cadSha256.trim().toLowerCase();
-    const bySha = cadFiles.find((f) => f.sha256.trim().toLowerCase() === shaLower);
-    if (bySha) return bySha;
-  }
+  // 2. Direct cad_part_id match on file metadata when not owned by another part
+  const cadPartMatches = cadFiles.filter((f) => {
+    const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+    if (linked && linked !== partLower) return false;
+    const cadPartId = (
+      (f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    return cadPartId === partLower;
+  });
+  if (cadPartMatches.length > 0) return preferReleased(cadPartMatches);
 
-  // 3. Explicit item.cad_file filename match
-  if (part.cadFileName && part.cadFileName.trim().length > 0) {
-    const base = part.cadFileName.trim().split("/").pop()?.toLowerCase() ?? "";
-    if (base) {
-      const byName = cadFiles.find((f) => f.filename.trim().toLowerCase() === base);
-      if (byName) return byName;
-    }
-  }
+  // 3. Exact filename stem match only when linked_entity_id is absent
+  const stemMatches = cadFiles.filter(
+    (f) =>
+      !(f.linked_entity_id ?? "").trim() &&
+      cadFilenameStem(f.filename).toLowerCase() === partLower,
+  );
+  if (stemMatches.length > 0) return preferReleased(stemMatches);
 
   return null;
 }
@@ -804,13 +842,13 @@ export function PartsStageView() {
     Record<string, [number, number, number]>
   >({});
 
-  // Engineering files excluding CPQ configurator_quote meshes.
+  // Engineering vault files scoped to authenticated tenant session.
   const engineeringFiles = useMemo<TenantFileMeta[]>(
     () =>
-      isLiveServerConnected
-        ? (filesQuery.data?.files ?? []).filter((f) => !isConfiguratorQuoteMesh(f))
+      isLiveServerConnected && liveAuthenticated
+        ? (filesQuery.data?.files ?? []).filter(isEngineeringVaultFile)
         : [],
-    [filesQuery.data, isLiveServerConnected],
+    [filesQuery.data, isLiveServerConnected, liveAuthenticated],
   );
   const cadFiles = useMemo(
     () => engineeringFiles.filter((f) => isCadModelFilename(f.filename)),
@@ -1110,11 +1148,11 @@ export function PartsStageView() {
 
   const selectedPartFiles = useMemo(() => {
     if (!selectedPart) return [];
-    const lower = selectedPart.id.toLowerCase();
-    return engineeringFiles.filter(
-      (f) => (f.linked_entity_id ?? "").trim().toLowerCase() === lower,
-    );
+    const lower = selectedPart.id.trim().toLowerCase();
+    return engineeringFiles.filter((f) => fileMatchesPartStrictly(f, lower));
   }, [engineeringFiles, selectedPart]);
+
+  const vaultTabCount = selectedPart ? selectedPartFiles.length : engineeringFiles.length;
 
   const selectedPartFitRuns = useMemo(() => {
     if (!selectedPart) return [];
@@ -2548,8 +2586,8 @@ export function PartsStageView() {
               onClick={() => setStudioSubView("vault")}
             >
               <span>Drawings &amp; Vault</span>
-              {engineeringFiles.length > 0 && (
-                <span className="tab-count">{engineeringFiles.length}</span>
+              {vaultTabCount > 0 && (
+                <span className="tab-count">{vaultTabCount}</span>
               )}
             </button>
             <button
@@ -2882,11 +2920,18 @@ export function PartsStageView() {
                       {filesQuery.isLoading
                         ? "Checking CAD vault…"
                         : selectedPart
-                          ? `No 3D model attached to ${selectedPart.id}`
+                          ? "No 3D model attached to this part yet — upload a STEP or mesh file"
                           : "Drop a 3D CAD file here"}
                     </div>
                     <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 4, maxWidth: 380 }}>
-                      Supports <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
+                      {selectedPart ? (
+                        <>
+                          Part <span className="mono">{selectedPart.id}</span> · supports{" "}
+                        </>
+                      ) : (
+                        "Supports "
+                      )}
+                      <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
                       <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
                       <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
                     </div>

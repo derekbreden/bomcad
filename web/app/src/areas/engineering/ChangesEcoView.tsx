@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  Box,
   Clock,
   Database,
   FolderKanban,
@@ -20,7 +19,6 @@ import {
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
-  BomcadViewer3D,
   isLocalDirectCadFormat,
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
@@ -363,10 +361,10 @@ function formatEcoStatus(raw?: string): string {
 
 function ecoStatusSignalClass(raw?: string): string {
   const key = (raw ?? "draft").trim().toLowerCase();
-  if (key === "implemented" || key === "approved") return "status-signal--ok";
-  if (key === "rejected") return "status-signal--err";
-  if (key === "in_review" || key === "changes_requested") return "status-signal--warn";
-  return "status-signal--neutral";
+  if (key === "implemented" || key === "approved") return "ok";
+  if (key === "rejected") return "err";
+  if (key === "in_review" || key === "changes_requested") return "warn";
+  return "neutral";
 }
 
 function formatWipCutoverWarning(w: Record<string, unknown>): string {
@@ -625,8 +623,6 @@ export function ChangesEcoView() {
     liveAuthenticated,
     selectedPartId: ctxSelectedPartId,
     selectedCadFileId: ctxSelectedCadFileId,
-    setSelectedCadFileId: setCtxSelectedCadFileId,
-    theme,
     hanaMeta,
     inspect,
     navigate,
@@ -635,6 +631,11 @@ export function ChangesEcoView() {
   } = useAppState();
   const canEditEng = !isLiveServerConnected || caps.can_edit_engineering_master;
   const canApproveEco = !isLiveServerConnected || caps.can_approve_eco;
+  const canViewGovernance =
+    !isLiveServerConnected ||
+    caps.can_approve_eco ||
+    caps.can_edit_engineering_master ||
+    caps.is_admin;
   const canPushWo = !isLiveServerConnected || caps.can_approve_eco || caps.can_release_production;
   const canLinkSalesOrder =
     !isLiveServerConnected ||
@@ -650,7 +651,6 @@ export function ChangesEcoView() {
   const [subtab, setSubtab] = useState<"cnc-eco" | "eto" | "hana-ecm">(
     showHanaEcm ? "hana-ecm" : "cnc-eco",
   );
-  const [compareViewMode, setCompareViewMode] = useState<"3d" | "schematic">("3d");
   const [wipePct, setWipePct] = useState(52);
   const [hanaWipePct, setHanaWipePct] = useState(50);
   const [running, setRunning] = useState(false);
@@ -669,20 +669,18 @@ export function ChangesEcoView() {
   const [linkSoNotified, setLinkSoNotified] = useState(false);
   const [linkingSo, setLinkingSo] = useState(false);
 
-  // Live Compare-ECO parameters (never leak demo ECO-2026-09 / PRT-SHF-405 on live tenants)
+  // New ECO and blast-radius parameters
   const [ecoId, setEcoId] = useState(() => (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09"));
   const [partId, setPartId] = useState(() => (isLiveServerConnected ? (ctxSelectedPartId || "") : "PRT-SHF-405"));
   const [fromRev, setFromRev] = useState(() => (isLiveServerConnected ? "A" : "D"));
   const [toRev, setToRev] = useState(() => (isLiveServerConnected ? "B" : "E"));
   const [processKind, setProcessKind] = useState<"subtractive_cnc" | "additive_fff">("subtractive_cnc");
-  const [bomOnlyEco, setBomOnlyEco] = useState(false);
-  const [affectedOpSeq, setAffectedOpSeq] = useState("20");
-  const [reprogramFee, setReprogramFee] = useState("250.00");
-  const [markupPct, setMarkupPct] = useState("15");
+  const [affectedOpSeq] = useState("20");
+  const [reprogramFee] = useState("250.00");
+  const [markupPct] = useState("15");
   const [beforeFileId, setBeforeFileId] = useState("");
   const [afterFileId, setAfterFileId] = useState("");
   const [compareResult, setCompareResult] = useState<LiveCompareEcoResult | null>(null);
-  const [compareBomOnlyNote, setCompareBomOnlyNote] = useState(false);
 
   // Persisted ECO lifecycle state
   const [createOpen, setCreateOpen] = useState(false);
@@ -735,7 +733,6 @@ export function ChangesEcoView() {
     prevResetKeyRef.current = resetKey;
     setSubtab(showHanaEcm ? "hana-ecm" : "cnc-eco");
     setCompareResult(null);
-    setCompareBomOnlyNote(false);
     setImplementResult(null);
     setDetailEcoId(null);
     setSelectedHanaIdx(0);
@@ -1096,7 +1093,6 @@ export function ChangesEcoView() {
     if (partChanged && partMatched.length > 0) {
       setBeforeFileId(partMatched[0].file_id);
       setAfterFileId(partMatched[1]?.file_id ?? liveCadFiles.find((f) => f.file_id !== partMatched[0].file_id)?.file_id ?? "");
-      setCompareViewMode("3d");
       return;
     }
 
@@ -1106,7 +1102,6 @@ export function ChangesEcoView() {
         pool[0];
       if (preferred) {
         setBeforeFileId(preferred.file_id);
-        setCompareViewMode("3d");
       }
     }
     if ((!afterFileId || !liveCadFiles.some((f) => f.file_id === afterFileId)) && liveCadFiles.length >= 2) {
@@ -1250,74 +1245,17 @@ export function ChangesEcoView() {
       return;
     }
 
-    // Explicit BOM / Routing-Only ECO mode: honest N/A geometry delta without any fake boxes!
-    if (bomOnlyEco) {
-      setRunning(true);
-      try {
-        const affectedWos = liveWorkOrders
-          .filter((wo) => {
-            const st = String(wo.status ?? "planned").toLowerCase();
-            if (st === "completed" || st === "closed" || st === "cancelled") return false;
-            return (
-              wo.item_id === activePartName ||
-              (wo.components ?? []).some((c) => c.part_id === activePartName)
-            );
-          })
-          .map((wo) => ({
-            workOrderId: wo.id,
-            plant: wo.plant_id || "—",
-            status: String(wo.status ?? "open"),
-            disposition: "hold_for_review",
-            scrapWriteoff: formatMoney("0"),
-            reworkCost: formatMoney("0"),
-            rationale: "BOM / Routing-Only ECO — review open work order components & routing ops.",
-          }));
-        setCompareBomOnlyNote(true);
-        setCompareResult({
-          ecoId: activeEco,
-          partId: activePartName,
-          fromRev: fromRev.trim() || "A",
-          toRev: toRev.trim() || "B",
-          processKind,
-          currency: "USD",
-          addedMm3: 0,
-          removedMm3: 0,
-          movedMm: 0,
-          compareSummaryWords: "Geometry Delta: N/A (BOM/Routing change only)",
-          compareMs: 0,
-          scrapWriteoff: formatMoney("0"),
-          reworkCost: formatMoney("0"),
-          poExposure: formatMoney("0"),
-          totalTransitionCost: formatMoney("0"),
-          totalFinancialExposure: formatMoney("0"),
-          affectedWorkOrders: affectedWos,
-          affectedPoCount: 0,
-          affectedStockCount: 0,
-        });
-        pushToast({
-          tone: "ok",
-          title: `BOM / Routing impact evaluated (${activeEco})`,
-          detail: `Geometry Delta: N/A (BOM/Routing change only) · ${affectedWos.length} open work order(s) referencing ${activePartName}.`,
-        });
-      } finally {
-        setRunning(false);
-      }
-      return;
-    }
-
-    // Require two real CAD files when CAD vault has files (NEVER fabricate fake boxes!)
+    // Require two real CAD files when CAD vault has files
     if (liveCadFiles.length > 0 && (!beforeFileId || !afterFileId)) {
       pushToast({
         tone: "warn",
         title: "Two 3D CAD files required for 3D Compare",
-        detail:
-          "Select both a Baseline and Proposed 3D CAD file, or enable 'BOM / Routing-Only ECO (No 3D Compare)'.",
+        detail: "Upload two CAD revisions for the part to compute a 3D blast-radius diff.",
       });
       return;
     }
 
     setRunning(true);
-    setCompareBomOnlyNote(false);
     const basePayload: Record<string, unknown> = {
       company: activeCompany,
       eco_id: activeEco,
@@ -1438,8 +1376,8 @@ export function ChangesEcoView() {
         title,
         reason: newEcoReason.trim() || undefined,
         process_kind: processKind,
-        before_file_id: !bomOnlyEco && beforeFileId ? beforeFileId : undefined,
-        after_file_id: !bomOnlyEco && afterFileId ? afterFileId : undefined,
+        before_file_id: beforeFileId || undefined,
+        after_file_id: afterFileId || undefined,
         affected_op_seq: Number(affectedOpSeq) || undefined,
         lane: newEcoLane || undefined,
         workflow_id: newEcoWorkflowId || undefined,
@@ -2017,10 +1955,6 @@ export function ChangesEcoView() {
     : isLiveServerConnected
       ? 0
       : offlineBlastRadius.materialRemovedMm3;
-
-  const beforeCadFile = liveCadFiles.find((f) => f.file_id === beforeFileId) ?? null;
-  const afterCadFile = liveCadFiles.find((f) => f.file_id === afterFileId) ?? null;
-  const hasBoth3dCompareFiles = isLiveServerConnected && Boolean(beforeCadFile && afterCadFile);
   const displayPartLabel =
     compareResult?.partId || (isLiveServerConnected ? partId || liveItems[0]?.id || "Selected Part" : offlineBlastRadius.partId);
   const displayFromRev = compareResult ? compareResult.fromRev : isLiveServerConnected ? fromRev : offlineBlastRadius.fromRev;
@@ -2091,24 +2025,28 @@ export function ChangesEcoView() {
             <>
               {isLiveServerConnected && (
                 <>
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="eco-workflow-builder-btn"
-                    onClick={() => setWorkflowModalOpen(true)}
-                  >
-                    <Settings2 size={13} />
-                    <span>ECO Process &amp; CCB Rules</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="team-members-btn"
-                    onClick={() => setTeamModalOpen(true)}
-                  >
-                    <Users size={13} />
-                    <span>Team &amp; CCB Roles</span>
-                  </button>
+                  {canViewGovernance && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="eco-workflow-builder-btn"
+                        onClick={() => setWorkflowModalOpen(true)}
+                      >
+                        <Settings2 size={13} />
+                        <span>ECO Process &amp; CCB Rules</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="team-members-btn"
+                        onClick={() => setTeamModalOpen(true)}
+                      >
+                        <Users size={13} />
+                        <span>Team &amp; CCB Roles</span>
+                      </button>
+                    </>
+                  )}
                   {canEditEng && (
                     <button
                       type="button"
@@ -2122,15 +2060,17 @@ export function ChangesEcoView() {
                   )}
                 </>
               )}
-              <button
-                type="button"
-                className={isLiveServerConnected ? "btn" : "btn btn-primary"}
-                onClick={() => void handleComputeEco()}
-                disabled={running}
-              >
-                <Play size={13} />
-                <span>{running ? "Computing…" : "Compute ECO Blast-Radius"}</span>
-              </button>
+              {canViewGovernance && (
+                <button
+                  type="button"
+                  className={isLiveServerConnected ? "btn" : "btn btn-primary"}
+                  onClick={() => void handleComputeEco()}
+                  disabled={running}
+                >
+                  <Play size={13} />
+                  <span>{running ? "Computing…" : "Compute ECO Blast-Radius"}</span>
+                </button>
+              )}
             </>
           ) : subtab === "hana-ecm" && activeEcm && activeEcm.affectedOrders.length > 0 ? (
             <button
@@ -2345,7 +2285,15 @@ export function ChangesEcoView() {
                           const isBusy = busyEcoId === eco.eco_id;
                           const sla = getEcoSlaStatus(eco);
                           const overdue = sla.overdue;
-                          const isWorkflowGoverned = Boolean(eco.workflow_id) || statusLower === "in_review";
+                          const isWorkflowGoverned =
+                            Boolean(eco.workflow_id) ||
+                            Boolean(eco.lane && eco.lane.trim().length > 0) ||
+                            liveWorkflows.some(
+                              (w) =>
+                                normalizeLaneKey(w.lane) === normalizeLaneKey(eco.lane) ||
+                                w.is_default,
+                            ) ||
+                            statusLower === "in_review";
                           return (
                             <tr
                               key={eco.eco_id}
@@ -2602,24 +2550,17 @@ export function ChangesEcoView() {
                                         testId: `eco-open-detail-btn-${eco.eco_id}`,
                                         onClick: () => setDetailEcoId(eco.eco_id),
                                       }}
-                                      secondary={
-                                        canImplement
-                                          ? {
-                                              label: isBusy ? "Running…" : "Implement ECO",
-                                              disabled: isBusy,
-                                              testId: `eco-implement-btn-${eco.eco_id}`,
-                                              onClick: () => openImplementModal(eco),
-                                            }
-                                          : canDirectApprove
-                                            ? {
-                                                label: "Approve",
-                                                disabled: isBusy,
-                                                testId: `eco-approve-btn-${eco.eco_id}`,
-                                                onClick: () => void handleApproveEco(eco.eco_id),
-                                              }
-                                            : undefined
-                                      }
                                       overflow={[
+                                        ...(canImplement
+                                          ? [
+                                              {
+                                                label: isBusy ? "Running…" : "Implement ECO",
+                                                disabled: isBusy,
+                                                testId: `eco-implement-btn-${eco.eco_id}`,
+                                                onClick: () => openImplementModal(eco),
+                                              },
+                                            ]
+                                          : []),
                                         {
                                           label: "Download ECO Packet PDF",
                                           disabled: isBusy,
@@ -2641,30 +2582,13 @@ export function ChangesEcoView() {
                                               },
                                             ]
                                           : []),
-                                        ...(canApproveEco &&
-                                        !canDirectApprove &&
-                                        (statusLower === "draft" ||
-                                          statusLower === "in_review" ||
-                                          statusLower === "changes_requested")
+                                        ...(canDirectApprove
                                           ? [
                                               {
                                                 label: "Approve ECO",
                                                 disabled: isBusy,
                                                 testId: `eco-approve-btn-${eco.eco_id}`,
                                                 onClick: () => void handleApproveEco(eco.eco_id),
-                                              },
-                                            ]
-                                          : []),
-                                        ...(canApproveEco &&
-                                        !canImplement &&
-                                        statusLower !== "implemented" &&
-                                        statusLower !== "rejected"
-                                          ? [
-                                              {
-                                                label: "Implement ECO (approve first)",
-                                                disabled: true,
-                                                testId: `eco-implement-btn-${eco.eco_id}`,
-                                                onClick: () => openImplementModal(eco),
                                               },
                                             ]
                                           : []),
@@ -2847,292 +2771,24 @@ export function ChangesEcoView() {
             </div>
           )}
 
-          {/* Live Compare-ECO Controls (Honest: Requires Two Real CAD Files OR Explicit BOM/Routing-Only Toggle!) */}
-          {isLiveServerConnected && (
-            <div className="card" data-testid="live-compare-eco-controls">
-              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          {/* Offline Preview Revision Compare (live ECOs compare CAD & 2D drawings inside EcoDetailDrawer) */}
+          {!isLiveServerConnected && (
+            <div className="card">
+              <div className="card-header">
                 <h2 className="card-title">
                   <GitCompare size={14} />
-                  <span>3D Revision Compare &amp; Blast-Radius Inputs</span>
+                  <span>
+                    3D Revision Compare · {displayPartLabel} Rev {displayFromRev} vs Rev {displayToRev}
+                  </span>
                 </h2>
-                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                  <label
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      fontSize: "var(--text-xs)",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={bomOnlyEco}
-                      onChange={(e) => setBomOnlyEco(e.target.checked)}
-                      data-testid="eco-bom-only-toggle"
-                    />
-                    <span>BOM / Routing-Only ECO (No 3D Compare)</span>
-                  </label>
-                  <span className="badge badge-teal">{formatProcessKind(processKind)}</span>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
+                  <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
                 </div>
               </div>
-              <div
-                className="card-body"
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
-                  gap: 10,
-                }}
-              >
-                <label className="form-field">
-                  <span>ECO ID</span>
-                  <input
-                    className="input mono"
-                    value={ecoId}
-                    onChange={(e) => setEcoId(e.target.value)}
-                    aria-label="ECO identifier"
-                  />
-                </label>
-                <label className="form-field">
-                  <span>Part ID</span>
-                  <input
-                    className="input mono"
-                    list="eco-part-options"
-                    value={partId}
-                    onChange={(e) => setPartId(e.target.value)}
-                    placeholder="Select or enter part ID"
-                    aria-label="ECO part ID"
-                  />
-                </label>
-                <label className="form-field">
-                  <span>From Rev → To Rev</span>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="input mono"
-                      style={{ width: "50%" }}
-                      value={fromRev}
-                      onChange={(e) => setFromRev(e.target.value)}
-                      aria-label="From revision"
-                    />
-                    <input
-                      className="input mono"
-                      style={{ width: "50%" }}
-                      value={toRev}
-                      onChange={(e) => setToRev(e.target.value)}
-                      aria-label="To revision"
-                    />
-                  </div>
-                </label>
-                <label className="form-field">
-                  <span>Manufacturing Process</span>
-                  <select
-                    className="select"
-                    value={processKind}
-                    onChange={(e) =>
-                      setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
-                    }
-                    aria-label="Manufacturing process kind"
-                  >
-                    <option value="subtractive_cnc">CNC Machining</option>
-                    <option value="additive_fff">3D Printing</option>
-                  </select>
-                </label>
-                <label className="form-field">
-                  <span>Affected Op Seq</span>
-                  <input
-                    type="number"
-                    className="input mono num"
-                    value={affectedOpSeq}
-                    onChange={(e) => setAffectedOpSeq(e.target.value)}
-                    aria-label="Affected routing operation sequence"
-                  />
-                </label>
-                <label className="form-field">
-                  <span>Reprogram / Setup Fee</span>
-                  <input
-                    className="input mono num"
-                    value={reprogramFee}
-                    onChange={(e) => setReprogramFee(e.target.value)}
-                    aria-label="Reprogramming fee"
-                  />
-                </label>
-                <label className="form-field">
-                  <span>Change Order Markup %</span>
-                  <input
-                    className="input mono num"
-                    value={markupPct}
-                    onChange={(e) => setMarkupPct(e.target.value)}
-                    aria-label="Markup percent"
-                  />
-                </label>
-                {!bomOnlyEco && (
-                  <>
-                    <label className="form-field" style={{ minWidth: 0 }}>
-                      <span>Baseline 3D CAD File</span>
-                      <select
-                        className="select mono"
-                        style={{ width: "100%", maxWidth: "100%", textOverflow: "ellipsis" }}
-                        value={beforeFileId}
-                        onChange={(e) => {
-                          setBeforeFileId(e.target.value);
-                          if (e.target.value) {
-                            setCtxSelectedCadFileId(e.target.value);
-                            setCompareViewMode("3d");
-                          }
-                        }}
-                        aria-label="Baseline 3D CAD file"
-                      >
-                        <option value="">
-                          {liveCadFiles.length === 0 ? "Upload Baseline CAD file…" : "Select Baseline CAD file…"}
-                        </option>
-                        {liveCadFiles.map((f) => (
-                          <option key={f.file_id} value={f.file_id}>
-                            {f.filename}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="form-field" style={{ minWidth: 0 }}>
-                      <span>Proposed 3D CAD File</span>
-                      <select
-                        className="select mono"
-                        style={{ width: "100%", maxWidth: "100%", textOverflow: "ellipsis" }}
-                        value={afterFileId}
-                        onChange={(e) => {
-                          setAfterFileId(e.target.value);
-                          if (e.target.value) setCompareViewMode("3d");
-                        }}
-                        aria-label="Proposed 3D CAD file"
-                      >
-                        <option value="">
-                          {liveCadFiles.length === 0 ? "Upload Proposed CAD file…" : "Select Proposed CAD file…"}
-                        </option>
-                        {liveCadFiles.map((f) => (
-                          <option key={f.file_id} value={f.file_id}>
-                            {f.filename}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </>
-                )}
-              </div>
-              <datalist id="eco-part-options">
-                {liveItems.map((it) => (
-                  <option key={it.id} value={it.id}>
-                    {it.name}
-                  </option>
-                ))}
-              </datalist>
+              <div className="card-body">{schematicCompareStage}</div>
             </div>
           )}
-
-          {/* Visual 3D Revision Inspection OR Honest N/A State (ZERO silent fake box diff!) */}
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <GitCompare size={14} />
-                <span>
-                  3D Revision Compare · {displayPartLabel} Rev {displayFromRev} vs Rev {displayToRev}
-                </span>
-              </h2>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                {bomOnlyEco || compareBomOnlyNote ? (
-                  <span className="badge badge-neutral" data-testid="eco-geometry-delta-na">
-                    Geometry Delta: N/A (BOM/Routing change only)
-                  </span>
-                ) : (
-                  <>
-                    <span className="badge badge-blue">Added: {displayedAddedMm3.toFixed(1)} mm³</span>
-                    <span className="badge badge-orange">Removed: {displayedRemovedMm3.toFixed(1)} mm³</span>
-                  </>
-                )}
-                {!bomOnlyEco && hasBoth3dCompareFiles && (
-                  <div className="segmented" role="group" aria-label="Revision compare display mode">
-                    <button
-                      type="button"
-                      className={compareViewMode === "3d" ? "active" : ""}
-                      onClick={() => setCompareViewMode("3d")}
-                    >
-                      <Box size={11} />
-                      <span>3D Viewer</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={compareViewMode === "schematic" ? "active" : ""}
-                      onClick={() => setCompareViewMode("schematic")}
-                    >
-                      <span>Schematic Wipe</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="card-body">
-              {bomOnlyEco ? (
-                <div className="banner banner-info" data-testid="eco-bom-only-banner">
-                  <span>
-                    <strong>Geometry Delta: N/A (BOM/Routing change only).</strong> 3D model comparison is skipped — BOM redlines, routing operations, and open work order impacts are tracked directly on the ECO.
-                  </span>
-                </div>
-              ) : isLiveServerConnected && !hasBoth3dCompareFiles ? (
-                <div className="banner banner-info" data-testid="eco-require-two-cad-banner">
-                  <span>
-                    Pick both Baseline and Proposed CAD files to launch 3D comparison, or check BOM / Routing-Only ECO above.
-                  </span>
-                </div>
-              ) : hasBoth3dCompareFiles && compareViewMode === "3d" && beforeCadFile && afterCadFile ? (
-                beforeCadFile.file_id !== afterCadFile.file_id ? (
-                  <div className="grid-2" data-testid="eco-3d-side-by-side">
-                    <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
-                      <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
-                        <strong className="mono">Rev {displayFromRev} (Baseline)</strong> · <span className="mono">{beforeCadFile.filename}</span>
-                      </div>
-                      <BomcadViewer3D
-                        src={bomcadApi.getCadModelUrl(activeTenant, beforeCadFile.file_id)}
-                        fileName={beforeCadFile.filename}
-                        theme={theme}
-                        hideBuiltinToolbar
-                        height={300}
-                        fallback={schematicCompareStage}
-                      />
-                    </div>
-                    <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
-                      <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
-                        <strong className="mono" style={{ color: "var(--accent)" }}>Rev {displayToRev} (Proposed)</strong> · <span className="mono">{afterCadFile.filename}</span>
-                      </div>
-                      <BomcadViewer3D
-                        src={bomcadApi.getCadModelUrl(activeTenant, afterCadFile.file_id)}
-                        fileName={afterCadFile.filename}
-                        theme={theme}
-                        hideBuiltinToolbar
-                        height={300}
-                        fallback={schematicCompareStage}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div data-testid="eco-3d-viewer-stage" style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", overflow: "hidden" }}>
-                    <div style={{ padding: "6px 10px", fontSize: "var(--text-xs)", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-elevated)" }}>
-                      <strong className="mono">Rev {displayToRev} (Proposed)</strong> ·{" "}
-                      <span className="mono">{afterCadFile.filename}</span>
-                    </div>
-                    <BomcadViewer3D
-                      src={bomcadApi.getCadModelUrl(activeTenant, afterCadFile.file_id)}
-                      fileName={afterCadFile.filename}
-                      theme={theme}
-                      hideBuiltinToolbar
-                      height={320}
-                      fallback={schematicCompareStage}
-                    />
-                  </div>
-                )
-              ) : (
-                schematicCompareStage
-              )}
-            </div>
-          </div>
 
           {/* Live Rendered Compare-ECO Blast Radius Result */}
           {isLiveServerConnected && compareResult ? (
@@ -3263,13 +2919,7 @@ export function ChangesEcoView() {
 
               <div className="banner banner-ok">{offlineBlastRadius.disposition}</div>
             </>
-          ) : (
-            <div className="banner banner-info">
-              <span>
-                Click <strong>Compute ECO Blast-Radius</strong> above to compare two 3D revisions (or run a BOM/Routing-only evaluation) across open work orders and stock.
-              </span>
-            </div>
-          )}
+          ) : null}
         </>
       )}
 
@@ -3613,6 +3263,13 @@ export function ChangesEcoView() {
               value={partId}
               onChange={(e) => setPartId(e.target.value)}
             />
+            <datalist id="eco-part-options">
+              {liveItems.map((it) => (
+                <option key={it.id} value={it.id}>
+                  {it.name}
+                </option>
+              ))}
+            </datalist>
           </label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <label className="form-field">

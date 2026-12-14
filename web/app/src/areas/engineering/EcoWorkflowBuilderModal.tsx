@@ -6,6 +6,7 @@ import {
   Check,
   CheckSquare,
   Clock,
+  History,
   Lock,
   Plus,
   Settings2,
@@ -13,7 +14,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { BomcadApiError, apiRequest, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -202,6 +203,44 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
 
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
+  const [activeTab, setActiveTab] = useState<"rules" | "audit">("rules");
+  const [auditFilterWorkflowId, setAuditFilterWorkflowId] = useState<string>("all");
+
+  const auditQuery = useQuery({
+    queryKey: ["ecm-workflows-audit", activeTenant, activeCompany],
+    queryFn: async () => {
+      try {
+        const res = await apiRequest<Record<string, unknown>>(
+          `/tenants/${encodeURIComponent(activeTenant)}/ecm/workflows/audit`,
+          { query: { company: activeCompany } },
+        );
+        const list =
+          (Array.isArray(res?.events) ? res.events : null) ??
+          (Array.isArray(res?.audit) ? res.audit : null) ??
+          (Array.isArray(res?.entries) ? res.entries : null) ??
+          (Array.isArray(res?.history) ? res.history : null) ??
+          (Array.isArray(res) ? res : []);
+        return { unavailable: false, entries: list as Array<Record<string, unknown>> };
+      } catch (err) {
+        if (err instanceof BomcadApiError && (err.status === 404 || err.status === 501)) {
+          return { unavailable: true, entries: [] as Array<Record<string, unknown>> };
+        }
+        throw err;
+      }
+    },
+    enabled: open && liveAuthenticated && activeTab === "audit",
+    retry: false,
+  });
+
+  const auditEntries = useMemo(() => {
+    const raw = auditQuery.data?.entries ?? [];
+    if (auditFilterWorkflowId === "all") return raw;
+    return raw.filter((ev) => {
+      const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
+      const wfId = String(ev.workflow_id ?? payload.workflow_id ?? ev.aggregate_id ?? "").trim();
+      return wfId === auditFilterWorkflowId;
+    });
+  }, [auditFilterWorkflowId, auditQuery.data]);
 
   // Form fields
   const [name, setName] = useState("");
@@ -438,7 +477,10 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         saved = res.workflow as ExtendedEcoWorkflow;
         pushToast({ tone: "ok", title: `Saved workflow "${saved.name}"` });
       }
-      await queryClient.invalidateQueries({ queryKey: ["ecm-workflows", activeTenant] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecm-workflows", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-workflows-audit", activeTenant] }),
+      ]);
       loadWorkflowIntoForm(saved);
     } catch (err) {
       reportApiError("Save ECO workflow", err);
@@ -452,7 +494,10 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     setDeletingId(wf.workflow_id);
     try {
       await bomcadApi.deleteEcoWorkflow(activeTenant, wf.workflow_id, activeCompany);
-      await queryClient.invalidateQueries({ queryKey: ["ecm-workflows", activeTenant] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["ecm-workflows", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ecm-workflows-audit", activeTenant] }),
+      ]);
       if (selectedWorkflowId === wf.workflow_id) {
         setSelectedWorkflowId(null);
       }
@@ -504,7 +549,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", gap: 8 }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {canManageWorkflows && (
+            {activeTab === "rules" && canManageWorkflows && (
               <>
                 <button
                   type="button"
@@ -531,7 +576,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             <button type="button" className="btn" onClick={onClose}>
               Close
             </button>
-            {canManageWorkflows && (
+            {activeTab === "rules" && canManageWorkflows && (
               <button
                 type="submit"
                 form="eco-workflow-form"
@@ -547,6 +592,133 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
         </div>
       }
     >
+      <div
+        className="subtabs"
+        role="tablist"
+        aria-label="Workflow configuration sections"
+        style={{ marginBottom: 12 }}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "rules"}
+          className={`subtab${activeTab === "rules" ? " active" : ""}`}
+          onClick={() => setActiveTab("rules")}
+          data-testid="wf-tab-rules"
+        >
+          <Settings2 size={13} />
+          <span>Workflow Rules</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "audit"}
+          className={`subtab${activeTab === "audit" ? " active" : ""}`}
+          onClick={() => setActiveTab("audit")}
+          data-testid="wf-tab-audit"
+        >
+          <History size={13} />
+          <span>Audit History</span>
+        </button>
+      </div>
+
+      {activeTab === "audit" ? (
+        <div data-testid="wf-audit-history-panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Immutable version and configuration history for workspace CCB workflows.
+            </span>
+            <select
+              className="select"
+              style={{ width: 220, fontSize: "var(--text-xs)" }}
+              aria-label="Filter workflow audit history"
+              value={auditFilterWorkflowId}
+              onChange={(e) => setAuditFilterWorkflowId(e.target.value)}
+            >
+              <option value="all">All workflows</option>
+              {workflows.map((wf) => (
+                <option key={wf.workflow_id} value={wf.workflow_id}>
+                  {wf.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          {auditQuery.isLoading ? (
+            <div style={{ padding: 16, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Loading workflow audit history…
+            </div>
+          ) : auditQuery.isError ? (
+            <div className="banner banner-warn">
+              <span>Could not load workflow audit history right now.</span>
+            </div>
+          ) : auditEntries.length === 0 ? (
+            <div
+              style={{
+                padding: "24px 16px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px dashed var(--border-hairline)",
+                textAlign: "center",
+                fontSize: "var(--text-xs)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {auditQuery.data?.unavailable
+                ? "Workflow audit history is not yet available on this server."
+                : "No workflow configuration changes recorded yet."}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Recorded</th>
+                    <th>Action</th>
+                    <th>Workflow</th>
+                    <th>Actor</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditEntries.map((ev, idx) => {
+                    const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : {}) as Record<string, unknown>;
+                    const ts = String(ev.occurred_at ?? ev.recorded_at ?? ev.created_at ?? ev.timestamp ?? "")
+                      .slice(0, 19)
+                      .replace("T", " ");
+                    const actionRaw = String(ev.event_type ?? ev.action ?? "updated");
+                    const wfName = String(ev.workflow_name ?? payload.name ?? ev.workflow_id ?? payload.workflow_id ?? ev.aggregate_id ?? "—");
+                    const ver = ev.version ?? payload.version;
+                    const actor = String(ev.actor_name ?? ev.actor ?? ev.actor_id ?? "System");
+                    const summary = String(ev.summary ?? payload.summary ?? payload.lane ?? "").trim();
+                    return (
+                      <tr key={String(ev.id ?? ev.seq ?? idx)}>
+                        <td className="mono nowrap" style={{ fontSize: "var(--text-xs)" }}>
+                          {ts || "—"}
+                        </td>
+                        <td>
+                          <span className="badge badge-teal">{formatEnumLabel(actionRaw)}</span>
+                        </td>
+                        <td>
+                          <span style={{ fontWeight: 600 }}>{wfName}</span>
+                          {ver !== undefined && ver !== null && String(ver).trim() !== "" && (
+                            <span className="badge badge-neutral mono" style={{ marginLeft: 6, fontSize: 10 }}>
+                              v{String(ver)}
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ fontSize: "var(--text-xs)" }}>{actor}</td>
+                        <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {summary || "Configuration snapshot saved"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+      <>
       {!canManageWorkflows && (
         <div className="banner banner-info" style={{ marginBottom: 12 }} data-testid="wf-readonly-banner">
           <Lock size={14} style={{ flexShrink: 0 }} />
@@ -1113,6 +1285,8 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           </fieldset>
         </form>
       </div>
+      </>
+      )}
     </DrawerModal>
   );
 }

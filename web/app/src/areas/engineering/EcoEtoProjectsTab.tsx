@@ -362,12 +362,12 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           <span
                             className={`status-signal ${
                               stLower === "implemented" || stLower === "approved"
-                                ? "status-signal--ok"
+                                ? "ok"
                                 : stLower === "rejected"
-                                  ? "status-signal--err"
+                                  ? "err"
                                   : stLower === "in_review"
-                                    ? "status-signal--warn"
-                                    : "status-signal--neutral"
+                                    ? "warn"
+                                    : "neutral"
                             }`}
                           >
                             <span className="dot" />
@@ -598,10 +598,10 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           <span
                             className={`status-signal ${
                               wbsStatus === "completed" || wbsStatus === "closed"
-                                ? "status-signal--ok"
+                                ? "ok"
                                 : wbsStatus === "in_progress" || wbsStatus === "released"
-                                  ? "status-signal--warn"
-                                  : "status-signal--neutral"
+                                  ? "warn"
+                                  : "neutral"
                             }`}
                           >
                             <span className="dot" />
@@ -702,10 +702,10 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                             <span
                               className={`status-signal ${
                                 maturity.includes("frozen")
-                                  ? "status-signal--ok"
+                                  ? "ok"
                                   : maturity.includes("long_lead")
-                                    ? "status-signal--warn"
-                                    : "status-signal--neutral"
+                                    ? "warn"
+                                    : "neutral"
                               }`}
                             >
                               <span className="dot" />

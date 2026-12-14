@@ -14,7 +14,7 @@ import { DrawerModal } from "../../../components/DrawerModal";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import { bomcadApi } from "../../../api/client";
 import { formatStatusLabel } from "../../../lib/enumLabels";
-import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { fileToBase64, formatMoney, normalizeZero, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 
@@ -181,6 +181,19 @@ export function ReceiptInboxPanel({
     return [...CORE_PAID_FROM_OPTIONS, ...extras];
   }, [coaAccounts]);
 
+  const coaNameByCode = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of coaAccounts) {
+      map.set(a.code, a.name);
+    }
+    return map;
+  }, [coaAccounts]);
+
+  const formatGlLabel = (code: string): string => {
+    const name = coaNameByCode.get(code);
+    return name ? `${code} — ${name}` : code;
+  };
+
   const defaultExpenseAccount = useMemo(() => {
     const preferred = isAgFarm
       ? ["6280", "6170", "6300", "6100"]
@@ -210,7 +223,7 @@ export function ReceiptInboxPanel({
   const [reviewReceipt, setReviewReceipt] = useState<LiveReceiptRecord | null>(null);
   const [approveVendor, setApproveVendor] = useState("");
   const [approveDate, setApproveDate] = useState(todayIsoDate);
-  const [paidFromAccount, setPaidFromAccount] = useState("2050");
+  const [paidFromAccount, setPaidFromAccount] = useState("2100");
   const [attachOnlyJournalId, setAttachOnlyJournalId] = useState("");
   const [linkStatementLineId, setLinkStatementLineId] = useState("");
   const [splits, setSplits] = useState<ReceiptSplitDraft[]>([]);
@@ -316,7 +329,7 @@ export function ReceiptInboxPanel({
     setReviewReceipt(rec);
     setApproveVendor(rec.extracted.vendor ?? rec.filename.replace(/\.[^.]+$/, ""));
     setApproveDate(rec.extracted.date ?? todayIsoDate());
-    setPaidFromAccount("2050");
+    setPaidFromAccount("2100");
     setAttachOnlyJournalId("");
     setLinkStatementLineId(rec.extracted.candidate_statement_line_ids?.[0] ?? "");
     const amt = rec.extracted.total ? parseDecimal(rec.extracted.total).toFixed(2) : "0.00";
@@ -364,19 +377,26 @@ export function ReceiptInboxPanel({
     if (!reviewReceipt) return;
 
     const cleanedSplits = splits
-      .filter((s) => s.category_account.trim() && parseDecimal(s.amount) > 0)
+      .filter((s) => s.category_account.trim() && normalizeZero(parseDecimal(s.amount)) !== 0)
       .map((s) => ({
         category_account: s.category_account.trim(),
         amount: parseDecimal(s.amount).toFixed(2),
         ...(s.job_or_wbs.trim() ? { job_or_wbs: s.job_or_wbs.trim() } : {}),
         memo: s.memo.trim(),
       }));
+    const netSplitTotal = cleanedSplits.reduce((sum, s) => sum + parseDecimal(s.amount), 0);
 
-    if (!attachOnlyJournalId.trim() && cleanedSplits.length === 0) {
+    if (!attachOnlyJournalId.trim() && (cleanedSplits.length === 0 || normalizeZero(netSplitTotal) <= 0)) {
       pushToast({
         tone: "warn",
-        title: "Enter at least one positive expense split line",
-        detail: "Or specify an existing Journal Entry ID to attach as evidence only.",
+        title:
+          cleanedSplits.length === 0
+            ? "Enter at least one non-zero expense split line"
+            : "Net receipt total must be greater than $0.00",
+        detail:
+          cleanedSplits.length === 0
+            ? "Signed credit lines (e.g. -$320.00 patronage credit) are supported when net receipt total is positive."
+            : `Current net split total is ${formatMoney(netSplitTotal)}. Adjust split amounts so net total is positive.`,
       });
       return;
     }
@@ -578,8 +598,19 @@ export function ReceiptInboxPanel({
                               : "Photo attached — review side-by-side and enter vendor & total")}
                         </div>
                       </td>
-                      <td className="mono">
-                        {rec.extracted.suggested_category || defaultExpenseAccount}
+                      <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
+                        {(() => {
+                          const code = rec.extracted.suggested_category || defaultExpenseAccount;
+                          const name = coaNameByCode.get(code);
+                          return name ? (
+                            <>
+                              <span className="mono">{code}</span>
+                              <span> — {name}</span>
+                            </>
+                          ) : (
+                            <span className="mono">{code}</span>
+                          );
+                        })()}
                       </td>
                       <td className="align-right money">
                         {rec.extracted.total ? formatMoney(rec.extracted.total) : "—"}
@@ -772,8 +803,12 @@ export function ReceiptInboxPanel({
                       <span>
                         {" "}
                         — Suggested account{" "}
-                        <strong>{reviewReceipt.extracted.suggested_category}</strong> (
-                        {reviewReceipt.extracted.suggested_category_reason})
+                        <strong>
+                          {reviewReceipt.extracted.suggested_category
+                            ? formatGlLabel(reviewReceipt.extracted.suggested_category)
+                            : defaultExpenseAccount}
+                        </strong>{" "}
+                        ({reviewReceipt.extracted.suggested_category_reason})
                       </span>
                     )}
                   </div>
@@ -859,10 +894,16 @@ export function ReceiptInboxPanel({
               {!attachOnlyJournalId.trim() && (
                 <div className="card" style={{ margin: 0 }}>
                   <div className="card-header">
-                    <span className="card-title">Expense Distribution Lines</span>
+                    <span className="card-title">
+                      Expense Distribution Lines · Net{" "}
+                      <span className="money" data-testid="receipt-splits-net-total">
+                        {formatMoney(splits.reduce((sum, r) => sum + parseDecimal(r.amount), 0))}
+                      </span>
+                    </span>
                     <button
                       type="button"
                       className="btn"
+                      data-testid="receipt-add-split-btn"
                       onClick={() =>
                         setSplits((prev) => [
                           ...prev,
@@ -912,6 +953,7 @@ export function ReceiptInboxPanel({
                           <input
                             id={`rcp-amt-${idx}`}
                             className="input mono num"
+                            placeholder="0.00 or -credit"
                             value={s.amount}
                             onChange={(e) =>
                               setSplits((prev) =>

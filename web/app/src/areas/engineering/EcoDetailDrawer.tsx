@@ -2,15 +2,19 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  Box,
   CheckCircle2,
   CheckSquare,
   Clock,
+  Columns2,
   Copy,
   Download,
   Edit3,
   ExternalLink,
+  Eye,
   FileText,
   GitBranch,
+  GitCompare,
   History,
   Layers,
   Link2,
@@ -27,22 +31,31 @@ import {
   XCircle,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
+import {
+  BomcadViewer3D,
+  isLocalDirectCadFormat,
+  requiresServerCadConversion,
+} from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
-import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
+import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, formatSignedMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
+  CapabilityMap,
   EcoAuditEvent,
   EcoBomChangeDto,
   EcoRecordDto,
   EcoRoutingChangeDto,
   EcoWorkflowDto,
+  EcoWorkflowStageDto,
   ExportEcoToJiraResponse,
   ItemRecord,
   SalesOrderRecord,
+  TenantFileMeta,
   TenantMemberDto,
 } from "../../types/domain";
+import { DrawingViewerModal } from "./DrawingViewerModal";
 
 interface EcoShortComponentDto {
   part_id: string;
@@ -271,6 +284,167 @@ function isSelfApprovalError(err: unknown): boolean {
   return false;
 }
 
+type ExtendedStageDto = EcoWorkflowStageDto & {
+  required_role?: string | null;
+  role?: string | null;
+  approver_roles?: string[] | null;
+};
+
+interface EcoDrawingRedlineItem {
+  redline_id: string;
+  file_id: string;
+  filename?: string;
+  kind?: string;
+  page?: number;
+  label?: string | null;
+  text: string;
+  eco_id?: string | null;
+  status?: string;
+  author_name?: string;
+}
+
+function normalizeCcbRoleKey(raw: string): string {
+  const snake = raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[\s-]+/g, "_")
+    .toLowerCase();
+  switch (snake) {
+    case "admin":
+    case "administrator":
+    case "owner":
+      return "admin";
+    case "engineer":
+    case "engineering":
+      return "engineer";
+    case "quality":
+    case "quality_inspector":
+    case "qa":
+      return "quality_inspector";
+    case "planner":
+    case "manufacturing":
+    case "mfg":
+      return "planner";
+    case "operator":
+    case "shop_floor_operator":
+    case "shop_floor":
+      return "shop_floor_operator";
+    case "buyer":
+    case "purchasing":
+    case "procurement":
+      return "buyer";
+    case "accountant":
+    case "finance":
+      return "accountant";
+    case "sales":
+    case "sales_rep":
+      return "sales_rep";
+    case "auditor":
+    case "viewer":
+    case "read_only":
+      return "auditor";
+    default:
+      return snake;
+  }
+}
+
+function extractStageRoles(stage: ExtendedStageDto): string[] {
+  const raw: string[] = [];
+  if (Array.isArray(stage.roles)) raw.push(...stage.roles);
+  if (Array.isArray(stage.approver_roles)) raw.push(...stage.approver_roles);
+  if (typeof stage.required_role === "string" && stage.required_role.trim()) {
+    raw.push(stage.required_role.trim());
+  }
+  if (typeof stage.role === "string" && stage.role.trim()) {
+    raw.push(stage.role.trim());
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of raw) {
+    const trimmed = String(r ?? "").trim();
+    const key = normalizeCcbRoleKey(trimmed);
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function userMatchesCcbStage(
+  activeRoles: string[],
+  caps: CapabilityMap,
+  stageRoles: string[],
+): { allowed: boolean; matchedRole?: string } {
+  if (caps.is_agent) return { allowed: false };
+  const userRoles = activeRoles.map(normalizeCcbRoleKey).filter(Boolean);
+  const isAuditorOnly =
+    userRoles.length > 0 && userRoles.every((r) => r === "auditor") && !caps.is_admin;
+  if (isAuditorOnly) return { allowed: false };
+
+  if (caps.is_admin || userRoles.includes("admin")) {
+    return { allowed: true, matchedRole: stageRoles[0] || "admin" };
+  }
+
+  if (stageRoles.length === 0) {
+    if (caps.can_approve_eco || caps.can_review_eco) {
+      return { allowed: true, matchedRole: userRoles[0] };
+    }
+    return { allowed: false };
+  }
+
+  const hasExplicitRoles = userRoles.length > 0;
+  for (const rawStageRole of stageRoles) {
+    const canon = normalizeCcbRoleKey(rawStageRole);
+    let matches = false;
+    if (canon === "admin") {
+      matches = userRoles.includes("admin") || caps.is_admin;
+    } else if (canon === "engineer") {
+      matches =
+        userRoles.includes("engineer") ||
+        (!hasExplicitRoles && (caps.can_approve_eco || caps.can_edit_engineering_master));
+    } else if (canon === "quality_inspector") {
+      matches =
+        userRoles.includes("quality_inspector") ||
+        (!hasExplicitRoles && caps.can_manage_quality);
+    } else if (canon === "planner") {
+      matches =
+        userRoles.includes("planner") ||
+        userRoles.includes("shop_floor_operator") ||
+        (!hasExplicitRoles && (caps.can_edit_planning_params || caps.can_release_production));
+    } else if (canon === "shop_floor_operator") {
+      matches = userRoles.includes("shop_floor_operator");
+    } else if (canon === "buyer") {
+      matches =
+        userRoles.includes("buyer") ||
+        (!hasExplicitRoles && (caps.can_manage_procurement || caps.can_approve_po));
+    } else if (canon === "accountant") {
+      matches =
+        userRoles.includes("accountant") ||
+        (!hasExplicitRoles && (caps.can_manage_finance_master || caps.can_post_journal));
+    } else if (canon === "sales_rep") {
+      matches =
+        userRoles.includes("sales_rep") || (!hasExplicitRoles && caps.can_write_sales);
+    } else if (canon && userRoles.includes(canon)) {
+      matches = true;
+    }
+    if (matches) {
+      return { allowed: true, matchedRole: rawStageRole };
+    }
+  }
+  return { allowed: false };
+}
+
+function isCadModelFile(f: TenantFileMeta): boolean {
+  return isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename);
+}
+
+function isPdfDrawingFile(f: TenantFileMeta): boolean {
+  const name = (f.filename ?? "").toLowerCase();
+  const mime = (f.mime_type ?? "").toLowerCase();
+  return name.endsWith(".pdf") || mime.includes("pdf");
+}
+
 export interface EcoDetailDrawerProps {
   ecoId: string | null;
   onClose: () => void;
@@ -290,8 +464,16 @@ export function EcoDetailDrawer({
 }: EcoDetailDrawerProps) {
   const queryClient = useQueryClient();
   const caps = useCapabilities();
-  const { activeTenant, activeTenantObj, liveAuthenticated, navigate, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeRoles,
+    activeTenant,
+    activeTenantObj,
+    liveAuthenticated,
+    theme,
+    navigate,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const canEditEng = caps.can_edit_engineering_master;
   const canReviewEco = caps.can_review_eco || caps.can_approve_eco;
@@ -367,6 +549,23 @@ export function EcoDetailDrawer({
     retry: false,
   });
 
+  const tenantFilesQuery = useQuery({
+    queryKey: ["tenant-files", activeTenant],
+    queryFn: () => bomcadApi.listTenantFiles(activeTenant),
+    enabled: Boolean(ecoId) && liveAuthenticated,
+    retry: false,
+  });
+
+  const [cadBeforeFileId, setCadBeforeFileId] = useState("");
+  const [cadAfterFileId, setCadAfterFileId] = useState("");
+  const [drawingModalState, setDrawingModalState] = useState<{
+    file: TenantFileMeta;
+    initialTab?: "balloons" | "redlines" | "compare";
+    initialCompareBeforeId?: string;
+    initialCompareAfterId?: string;
+    initialCompareLayout?: "overlay" | "side_by_side";
+  } | null>(null);
+
   // Action states
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [sodOverrideContext, setSodOverrideContext] = useState<
@@ -432,6 +631,9 @@ export function EcoDetailDrawer({
     setLinkSoId("");
     setLinkSoReason("");
     setLinkSoNotified(false);
+    setCadBeforeFileId("");
+    setCadAfterFileId("");
+    setDrawingModalState(null);
   }, [ecoId]);
 
   // Pre-select all open work orders when detail loads
@@ -1011,6 +1213,145 @@ export function EcoDetailDrawer({
   const canEditDraft = canEditEng && (statusLower === "draft" || statusLower === "changes_requested");
   const canPushToWorkOrders =
     canPushWoCap && (statusLower === "approved" || statusLower === "implemented");
+
+  const matchesAnyWorkflowStage = useMemo(() => {
+    const stages = detail?.workflow?.stages;
+    if (!Array.isArray(stages) || stages.length === 0) return false;
+    return stages.some(
+      (st) => userMatchesCcbStage(activeRoles, caps, extractStageRoles(st as ExtendedStageDto)).allowed,
+    );
+  }, [activeRoles, caps, detail?.workflow?.stages]);
+
+  const canToggleChecklist =
+    !caps.is_agent &&
+    statusLower !== "implemented" &&
+    statusLower !== "rejected" &&
+    (canEditEng || canApproveEco || matchesAnyWorkflowStage || caps.can_write_draft);
+
+  const canPostComment =
+    !caps.is_agent &&
+    (caps.can_write_draft || canReviewEco || canApproveEco || matchesAnyWorkflowStage || caps.is_admin);
+
+  const affectedPartSet = useMemo(() => {
+    const set = new Set<string>();
+    if (eco?.part_id?.trim()) set.add(eco.part_id.trim().toLowerCase());
+    const rawAffected = (eco as (EcoRecordDto & { affected_parts?: unknown }) | null)?.affected_parts;
+    if (Array.isArray(rawAffected)) {
+      for (const p of rawAffected) {
+        if (typeof p === "string" && p.trim()) set.add(p.trim().toLowerCase());
+      }
+    }
+    for (const ch of eco?.bom_changes ?? []) {
+      if (ch.part_id?.trim()) set.add(ch.part_id.trim().toLowerCase());
+      if (ch.replacement_part_id?.trim()) set.add(ch.replacement_part_id.trim().toLowerCase());
+    }
+    return set;
+  }, [eco]);
+
+  const ecoScopedFiles = useMemo<TenantFileMeta[]>(() => {
+    const all = (tenantFilesQuery.data?.files ?? []).filter(
+      (f) => (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
+    );
+    if (!eco) return [];
+    const ecoExt = eco as EcoRecordDto & { before_file_id?: string | null; after_file_id?: string | null };
+    const explicitFileIds = new Set(
+      [ecoExt.before_file_id, ecoExt.after_file_id]
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim()),
+    );
+    const ecoLower = eco.eco_id.trim().toLowerCase();
+    const primaryLower = eco.part_id.trim().toLowerCase();
+    return all
+      .filter((f) => {
+        if (explicitFileIds.has(f.file_id)) return true;
+        if ((f.eco_id ?? "").trim().toLowerCase() === ecoLower) return true;
+        const linkedId = (f.linked_entity_id ?? "").trim().toLowerCase();
+        if (linkedId && (affectedPartSet.has(linkedId) || linkedId === ecoLower)) return true;
+        const cadPartId = ((f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? "")
+          .trim()
+          .toLowerCase();
+        if (cadPartId && affectedPartSet.has(cadPartId)) return true;
+        return false;
+      })
+      .sort((a, b) => {
+        const aPrimary = (a.linked_entity_id ?? "").trim().toLowerCase() === primaryLower ? 0 : 1;
+        const bPrimary = (b.linked_entity_id ?? "").trim().toLowerCase() === primaryLower ? 0 : 1;
+        if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+        return (a.uploaded_at || "").localeCompare(b.uploaded_at || "");
+      });
+  }, [affectedPartSet, eco, tenantFilesQuery.data]);
+
+  const ecoCadFiles = useMemo(
+    () => ecoScopedFiles.filter(isCadModelFile),
+    [ecoScopedFiles],
+  );
+  const ecoDrawingFiles = useMemo(
+    () => ecoScopedFiles.filter(isPdfDrawingFile),
+    [ecoScopedFiles],
+  );
+
+  useEffect(() => {
+    if (!eco || ecoCadFiles.length === 0) {
+      setCadBeforeFileId("");
+      setCadAfterFileId("");
+      return;
+    }
+    const ecoExt = eco as EcoRecordDto & { before_file_id?: string | null; after_file_id?: string | null };
+    const fromRevLower = (eco.from_rev ?? "").trim().toLowerCase();
+    const toRevLower = (eco.to_rev ?? "").trim().toLowerCase();
+    const preferredBefore =
+      (ecoExt.before_file_id
+        ? ecoCadFiles.find((f) => f.file_id === ecoExt.before_file_id)
+        : undefined) ??
+      (fromRevLower
+        ? ecoCadFiles.find((f) => (f.revision ?? "").trim().toLowerCase() === fromRevLower)
+        : undefined) ??
+      ecoCadFiles[0];
+    const preferredAfter =
+      (ecoExt.after_file_id
+        ? ecoCadFiles.find((f) => f.file_id === ecoExt.after_file_id)
+        : undefined) ??
+      (toRevLower
+        ? ecoCadFiles.find(
+            (f) =>
+              f.file_id !== preferredBefore?.file_id &&
+              (f.revision ?? "").trim().toLowerCase() === toRevLower,
+          )
+        : undefined) ??
+      ecoCadFiles.find((f) => f.file_id !== preferredBefore?.file_id) ??
+      preferredBefore;
+    setCadBeforeFileId((prev) =>
+      prev && ecoCadFiles.some((f) => f.file_id === prev) ? prev : (preferredBefore?.file_id ?? ""),
+    );
+    setCadAfterFileId((prev) =>
+      prev && ecoCadFiles.some((f) => f.file_id === prev) ? prev : (preferredAfter?.file_id ?? ""),
+    );
+  }, [eco, ecoCadFiles]);
+
+  const ecoRedlinesQuery = useQuery({
+    queryKey: ["eco-drawing-redlines", activeTenant, ecoId, ecoDrawingFiles.map((f) => f.file_id).join(",")],
+    queryFn: async () => {
+      const targetFiles = ecoDrawingFiles.slice(0, 4);
+      const lists = await Promise.all(
+        targetFiles.map(async (f) => {
+          try {
+            const res = await bomcadApi.listFileRedlines(activeTenant, f.file_id);
+            const raw = Array.isArray(res?.redlines) ? (res.redlines as EcoDrawingRedlineItem[]) : [];
+            return raw.map((r) => ({ ...r, file_id: r.file_id || f.file_id, filename: f.filename }));
+          } catch {
+            return [] as EcoDrawingRedlineItem[];
+          }
+        }),
+      );
+      return lists.flat();
+    },
+    enabled: Boolean(ecoId) && liveAuthenticated && ecoDrawingFiles.length > 0,
+    retry: false,
+  });
+
+  const ecoDrawingRedlines = ecoRedlinesQuery.data ?? [];
+  const selectedBeforeCad = ecoCadFiles.find((f) => f.file_id === cadBeforeFileId) ?? ecoCadFiles[0] ?? null;
+  const selectedAfterCad = ecoCadFiles.find((f) => f.file_id === cadAfterFileId) ?? ecoCadFiles[1] ?? selectedBeforeCad;
 
   const workflowVersion = useMemo(() => {
     const wfRec = detail?.workflow as ({ version?: number } & Record<string, unknown>) | null | undefined;
@@ -1976,6 +2317,8 @@ export function EcoDetailDrawer({
                   .slice()
                   .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
                   .map((stage) => {
+                    const extStage = stage as ExtendedStageDto;
+                    const stageRoles = extractStageRoles(extStage);
                     const stageSignoffs = signoffs.filter((s) => s.stage_id === stage.stage_id);
                     // Mirror backend `stage_approved_actor_count`: deduplicate by actor_id (latest non-superseded decision)
                     const latestByActor = new Map<string, string>();
@@ -1987,8 +2330,9 @@ export function EcoDetailDrawer({
                     ).length;
                     const minNeeded = Math.max(1, stage.min_approvals ?? 1);
                     const satisfied = approvedCount >= minNeeded;
-                    const canAct =
-                      (canReviewEco || canApproveEco) &&
+                    const stageRoleMatch = userMatchesCcbStage(activeRoles, caps, stageRoles);
+                    const canActOnStage =
+                      stageRoleMatch.allowed &&
                       statusLower !== "implemented" &&
                       statusLower !== "rejected";
                     return (
@@ -2019,7 +2363,7 @@ export function EcoDetailDrawer({
                               </span>
                             )}
                             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginLeft: 8 }}>
-                              Roles: {stage.roles.map(formatEnumLabel).join(", ")} · Need {minNeeded}
+                              Roles: {stageRoles.map(formatEnumLabel).join(", ")} · Need {minNeeded}
                             </span>
                           </div>
                           <span className={`badge ${satisfied ? "badge-green" : "badge-amber"}`}>
@@ -2069,7 +2413,7 @@ export function EcoDetailDrawer({
                           </div>
                         )}
 
-                        {canAct && (
+                        {canActOnStage && (
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                             <input
                               className="input"
@@ -2080,63 +2424,57 @@ export function EcoDetailDrawer({
                                 setStageComments((prev) => ({ ...prev, [stage.stage_id]: e.target.value }))
                               }
                             />
-                            {canApproveEco && (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                disabled={busyAction !== null}
-                                data-testid={`eco-signoff-approve-${stage.stage_id}`}
-                                onClick={() =>
-                                  void handleStageSignoff(
-                                    stage.stage_id,
-                                    stage.name,
-                                    "approved",
-                                    stage.roles[0],
-                                  )
-                                }
-                              >
-                                Approve
-                              </button>
-                            )}
-                            {canReviewEco && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                  disabled={busyAction !== null}
-                                  data-testid={`eco-signoff-changes-${stage.stage_id}`}
-                                  onClick={() =>
-                                    void handleStageSignoff(
-                                      stage.stage_id,
-                                      stage.name,
-                                      "changes_requested",
-                                      stage.roles[0],
-                                    )
-                                  }
-                                >
-                                  Request Changes
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-danger"
-                                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                                  disabled={busyAction !== null}
-                                  data-testid={`eco-signoff-reject-${stage.stage_id}`}
-                                  onClick={() =>
-                                    void handleStageSignoff(
-                                      stage.stage_id,
-                                      stage.name,
-                                      "rejected",
-                                      stage.roles[0],
-                                    )
-                                  }
-                                >
-                                  Reject
-                                </button>
-                              </>
-                            )}
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                              disabled={busyAction !== null}
+                              data-testid={`eco-signoff-approve-${stage.stage_id}`}
+                              onClick={() =>
+                                void handleStageSignoff(
+                                  stage.stage_id,
+                                  stage.name,
+                                  "approved",
+                                  stageRoleMatch.matchedRole ?? stageRoles[0],
+                                )
+                              }
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                              disabled={busyAction !== null}
+                              data-testid={`eco-signoff-changes-${stage.stage_id}`}
+                              onClick={() =>
+                                void handleStageSignoff(
+                                  stage.stage_id,
+                                  stage.name,
+                                  "changes_requested",
+                                  stageRoleMatch.matchedRole ?? stageRoles[0],
+                                )
+                              }
+                            >
+                              Request Changes
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger"
+                              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                              disabled={busyAction !== null}
+                              data-testid={`eco-signoff-reject-${stage.stage_id}`}
+                              onClick={() =>
+                                void handleStageSignoff(
+                                  stage.stage_id,
+                                  stage.name,
+                                  "rejected",
+                                  stageRoleMatch.matchedRole ?? stageRoles[0],
+                                )
+                              }
+                            >
+                              Reject
+                            </button>
                           </div>
                         )}
                       </div>
@@ -2184,7 +2522,7 @@ export function EcoDetailDrawer({
                       <input
                         type="checkbox"
                         checked={item.completed}
-                        disabled={!canEditEng || statusLower === "implemented" || busyAction === `chk-${item.id}`}
+                        disabled={!canToggleChecklist || busyAction === `chk-${item.id}`}
                         data-testid={`eco-checklist-item-${item.id}`}
                         onChange={(e) => void handleToggleChecklist(item.id, e.target.checked)}
                       />
@@ -2201,6 +2539,308 @@ export function EcoDetailDrawer({
                   </label>
                 ))
               )}
+            </div>
+          </div>
+
+          {/* Embedded 3D CAD & 2D Drawing / Redline Review (scoped strictly to this ECO's affected parts) */}
+          <div className="card" data-testid="eco-cad-drawing-review-section">
+            <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+              <h3 className="card-title">
+                <GitCompare size={14} />
+                <span>3D CAD &amp; 2D Drawing Review · {eco.part_id}</span>
+              </h3>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="badge badge-neutral mono">
+                  {ecoCadFiles.length} 3D model{ecoCadFiles.length === 1 ? "" : "s"}
+                </span>
+                <span className="badge badge-neutral mono">
+                  {ecoDrawingFiles.length} 2D drawing{ecoDrawingFiles.length === 1 ? "" : "s"}
+                </span>
+                {ecoDrawingFiles.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                    data-testid="eco-open-drawing-compare-btn"
+                    onClick={() => {
+                      const target = ecoDrawingFiles[ecoDrawingFiles.length - 1];
+                      const baseline = ecoDrawingFiles.length > 1 ? ecoDrawingFiles[0] : undefined;
+                      setDrawingModalState({
+                        file: target,
+                        initialTab: "compare",
+                        initialCompareBeforeId: baseline?.file_id,
+                        initialCompareAfterId: target.file_id,
+                        initialCompareLayout: "side_by_side",
+                      });
+                    }}
+                  >
+                    <Columns2 size={12} />
+                    <span>Compare Drawings</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {/* 3D CAD Revision Preview / Side-by-Side Compare */}
+              {ecoCadFiles.length === 0 ? (
+                <div
+                  data-testid="eco-cad-empty-state"
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px dashed var(--border-hairline)",
+                    fontSize: "var(--text-xs)",
+                    color: "var(--text-secondary)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                >
+                  <Box size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                  <span>
+                    No 3D CAD model files linked to <strong className="mono">{eco.part_id}</strong> or affected parts yet.
+                  </span>
+                </div>
+              ) : ecoCadFiles.length >= 2 && selectedBeforeCad && selectedAfterCad ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <label className="form-field">
+                      <span>Baseline CAD (Rev {eco.from_rev})</span>
+                      <select
+                        className="select mono"
+                        value={selectedBeforeCad.file_id}
+                        onChange={(e) => setCadBeforeFileId(e.target.value)}
+                        data-testid="eco-cad-before-select"
+                      >
+                        {ecoCadFiles.map((f) => (
+                          <option key={f.file_id} value={f.file_id}>
+                            {f.filename} ({formatRevDisplay(f.revision)})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      <span>Proposed CAD (Rev {eco.to_rev})</span>
+                      <select
+                        className="select mono"
+                        value={selectedAfterCad.file_id}
+                        onChange={(e) => setCadAfterFileId(e.target.value)}
+                        data-testid="eco-cad-after-select"
+                      >
+                        {ecoCadFiles.map((f) => (
+                          <option key={f.file_id} value={f.file_id}>
+                            {f.filename} ({formatRevDisplay(f.revision)})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="grid-2" data-testid="eco-drawer-3d-compare">
+                    {[
+                      { label: `Rev ${eco.from_rev} Baseline`, file: selectedBeforeCad, accent: "var(--text-primary)" },
+                      { label: `Rev ${eco.to_rev} Proposed`, file: selectedAfterCad, accent: "var(--accent)" },
+                    ].map((pane) => (
+                      <div
+                        key={`${pane.label}-${pane.file.file_id}`}
+                        style={{
+                          border: "1px solid var(--border-hairline)",
+                          borderRadius: "var(--radius-sm)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: "5px 8px",
+                            fontSize: "var(--text-xs)",
+                            borderBottom: "1px solid var(--border-hairline)",
+                            background: "var(--bg-elevated)",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            gap: 6,
+                          }}
+                        >
+                          <strong className="mono" style={{ color: pane.accent }}>{pane.label}</strong>
+                          <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                            {pane.file.filename}
+                          </span>
+                        </div>
+                        <BomcadViewer3D
+                          src={bomcadApi.getCadModelUrl(activeTenant, pane.file.file_id)}
+                          fileName={pane.file.filename}
+                          theme={theme}
+                          hideBuiltinToolbar
+                          height={220}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : selectedBeforeCad ? (
+                <div
+                  data-testid="eco-drawer-3d-single"
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-sm)",
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "6px 10px",
+                      fontSize: "var(--text-xs)",
+                      borderBottom: "1px solid var(--border-hairline)",
+                      background: "var(--bg-elevated)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <span>
+                      <strong className="mono">{selectedBeforeCad.filename}</strong> ·{" "}
+                      <span className="mono">{formatRevDisplay(selectedBeforeCad.revision)}</span>
+                    </span>
+                    <span className="badge badge-neutral">{formatPdmState(selectedBeforeCad.pdm_state)}</span>
+                  </div>
+                  <BomcadViewer3D
+                    src={bomcadApi.getCadModelUrl(activeTenant, selectedBeforeCad.file_id)}
+                    fileName={selectedBeforeCad.filename}
+                    theme={theme}
+                    hideBuiltinToolbar
+                    height={230}
+                  />
+                </div>
+              ) : null}
+
+              {/* Linked 2D Drawings & Redlines */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
+                  LINKED 2D DRAWINGS &amp; REDLINES ({ecoDrawingFiles.length})
+                </div>
+                {ecoDrawingFiles.length === 0 ? (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                    No 2D drawing PDFs linked to {eco.part_id} or affected parts yet.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {ecoDrawingFiles.map((drw) => {
+                      const fileRedlines = ecoDrawingRedlines.filter((r) => r.file_id === drw.file_id);
+                      const openCount = fileRedlines.filter(
+                        (r) => String(r.status ?? "open").toLowerCase() !== "resolved",
+                      ).length;
+                      const otherDrw = ecoDrawingFiles.find((f) => f.file_id !== drw.file_id);
+                      return (
+                        <div
+                          key={drw.file_id}
+                          data-testid={`eco-drawing-row-${drw.file_id}`}
+                          style={{
+                            padding: "7px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-panel)",
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <FileText size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                            <strong className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                              {drw.filename}
+                            </strong>
+                            <span className="badge badge-neutral mono" style={{ fontSize: 10 }}>
+                              {formatRevDisplay(drw.revision)}
+                            </span>
+                            <span className="badge badge-teal" style={{ fontSize: 10 }}>
+                              {formatPdmState(drw.pdm_state)}
+                            </span>
+                            {fileRedlines.length > 0 && (
+                              <span
+                                className={`badge ${openCount > 0 ? "badge-amber" : "badge-green"} mono`}
+                                style={{ fontSize: 10 }}
+                              >
+                                {openCount} open / {fileRedlines.length} redline{fileRedlines.length === 1 ? "" : "s"}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "inline-flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                              data-testid={`eco-drawing-inspect-${drw.file_id}`}
+                              onClick={() =>
+                                setDrawingModalState({
+                                  file: drw,
+                                  initialTab: fileRedlines.length > 0 ? "redlines" : "balloons",
+                                })
+                              }
+                            >
+                              <Eye size={11} />
+                              <span>Inspect</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                              data-testid={`eco-drawing-compare-${drw.file_id}`}
+                              onClick={() =>
+                                setDrawingModalState({
+                                  file: drw,
+                                  initialTab: "compare",
+                                  initialCompareBeforeId: otherDrw?.file_id,
+                                  initialCompareAfterId: drw.file_id,
+                                  initialCompareLayout: "side_by_side",
+                                })
+                              }
+                            >
+                              <Columns2 size={11} />
+                              <span>Compare</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {ecoDrawingRedlines.length > 0 && (
+                      <div
+                        data-testid="eco-drawer-redlines-summary"
+                        style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
+                      >
+                        {ecoDrawingRedlines.slice(0, 6).map((r) => {
+                          const resolved = String(r.status ?? "open").toLowerCase() === "resolved";
+                          return (
+                            <div
+                              key={r.redline_id}
+                              style={{
+                                fontSize: "var(--text-xs)",
+                                padding: "4px 8px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px dashed var(--border-hairline)",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span>
+                                <span className={`badge ${resolved ? "badge-green" : "badge-red"}`} style={{ fontSize: 10, marginRight: 6 }}>
+                                  {resolved ? "Resolved" : "Open"}
+                                </span>
+                                {r.label ? <strong className="mono">{r.label}: </strong> : null}
+                                {r.text}
+                              </span>
+                              <span className="mono nowrap" style={{ color: "var(--text-muted)" }}>
+                                {r.filename} · Pg {r.page ?? 1}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -3039,52 +3679,62 @@ export function EcoDetailDrawer({
                 </div>
               )}
 
-              <form onSubmit={(e) => void handlePostComment(e)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {members.length > 0 && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
-                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Mention:</span>
-                    {members.slice(0, 6).map((m) => {
-                      const handle = m.email.split("@")[0];
-                      return (
-                        <button
-                          key={m.user_id}
-                          type="button"
-                          className="btn"
-                          style={{ padding: "1px 6px", fontSize: "var(--text-xs)" }}
-                          onClick={() =>
-                            setCommentBody((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${handle} `)
-                          }
-                        >
-                          @{handle}
-                        </button>
-                      );
-                    })}
+              {canPostComment && (
+                <form onSubmit={(e) => void handlePostComment(e)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {members.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                      <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Mention:</span>
+                      {members.slice(0, 6).map((m) => {
+                        const handle = m.email.split("@")[0];
+                        return (
+                          <button
+                            key={m.user_id}
+                            type="button"
+                            className="btn"
+                            style={{ padding: "1px 6px", fontSize: "var(--text-xs)" }}
+                            onClick={() =>
+                              setCommentBody((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${handle} `)
+                            }
+                          >
+                            @{handle}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder="Add a review comment (supports @mentions)…"
+                      value={commentBody}
+                      onChange={(e) => setCommentBody(e.target.value)}
+                      data-testid="eco-comment-input"
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={postingComment || !commentBody.trim()}
+                      data-testid="eco-comment-submit-btn"
+                    >
+                      <Send size={12} />
+                      <span>{postingComment ? "Posting…" : "Post"}</span>
+                    </button>
                   </div>
-                )}
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    className="input"
-                    style={{ flex: 1 }}
-                    placeholder="Add a review comment (supports @mentions)…"
-                    value={commentBody}
-                    onChange={(e) => setCommentBody(e.target.value)}
-                    data-testid="eco-comment-input"
-                  />
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={postingComment || !commentBody.trim()}
-                    data-testid="eco-comment-submit-btn"
-                  >
-                    <Send size={12} />
-                    <span>{postingComment ? "Posting…" : "Post"}</span>
-                  </button>
-                </div>
-              </form>
+                </form>
+              )}
             </div>
           </div>
         </div>
       )}
+      <DrawingViewerModal
+        file={drawingModalState?.file ?? null}
+        initialTab={drawingModalState?.initialTab}
+        initialCompareBeforeId={drawingModalState?.initialCompareBeforeId}
+        initialCompareAfterId={drawingModalState?.initialCompareAfterId}
+        initialCompareLayout={drawingModalState?.initialCompareLayout}
+        onClose={() => setDrawingModalState(null)}
+      />
     </DrawerModal>
   );
 }

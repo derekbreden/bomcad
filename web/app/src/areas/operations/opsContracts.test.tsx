@@ -13,6 +13,8 @@ import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { ShopFloorMesView } from "./ShopFloorMesView";
 import { QualityCertsView } from "./QualityCertsView";
 import { MasterDataView } from "./MasterDataView";
+import { OpsOverviewView } from "./OpsOverviewView";
+import { PoNewRequisitionModal } from "./PoNewRequisitionModal";
 import { PendingReviewView } from "./PendingReviewView";
 import { IntegrationsImportView } from "./IntegrationsImportView";
 import type { BusinessProfile, CapabilityMap, TenantSummary } from "../../types/domain";
@@ -1490,5 +1492,470 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     // Switching to Customers does NOT render an always-open create form; clicking New opens modal
     fireEvent.click(screen.getByTestId("md-tab-customers"));
     expect(screen.queryByTestId("md-create-modal")).not.toBeInTheDocument();
+  });
+
+  it("MasterDataView aligns Planner capabilities with backend routes, separates Master Data vs Transactions, and hides DB lock Version column", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PRT-100",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "PRT-100",
+                  sku: "PRT-100",
+                  name: "Hydraulic Manifold",
+                  kind: "manufactured",
+                  base_unit: "ea",
+                  revision: "B",
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/purchase-orders")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PO-DRAFT-10",
+                version: 1,
+                archived: false,
+                data: { id: "PO-DRAFT-10", vendor_id: "VEND-1", status: "draft" },
+              },
+              {
+                id: "PO-ISSUED-11",
+                version: 2,
+                archived: false,
+                data: { id: "PO-ISSUED-11", vendor_id: "VEND-1", status: "issued" },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: { items: [] } });
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <MasterDataView />, {
+      capabilities: {
+        can_edit_planning_params: true,
+        can_release_production: true,
+        can_create_draft_po: true,
+        can_create_requisition: true,
+        can_edit_engineering_master: false,
+        can_approve_po: false,
+        can_manage_procurement: false,
+        can_write_sales: false,
+        can_manage_finance_master: false,
+      },
+    });
+
+    expect(screen.getByTestId("md-tab-group-master")).toBeInTheDocument();
+    expect(screen.getByTestId("md-tab-group-transactions")).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("md-edit-btn-PRT-100")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("md-new-item-mm02-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("md-archive-btn-PRT-100")).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /^Version$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("md-tab-boms"));
+    expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("md-tab-plants"));
+    expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("md-tab-customers"));
+    expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("md-tab-requisitions"));
+    expect(screen.getByTestId("md-new-record-btn")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("md-tab-purchase-orders"));
+    expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
+    await waitFor(() => {
+      expect(screen.getByTestId("md-edit-btn-PO-DRAFT-10")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("md-edit-btn-PO-ISSUED-11")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("md-archive-btn-PO-DRAFT-10")).not.toBeInTheDocument();
+  });
+
+  it("PlanningApsView hides PO cancel actions for Planner while preserving WO cancel actions", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/mrp/md07")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            cockpit: {
+              planning_date: "2026-12-14",
+              critical_count: 1,
+              warning_count: 1,
+              healthy_count: 0,
+              rows: [
+                {
+                  part_id: "MHC-COMP-020",
+                  plant_id: "P100",
+                  mrp_controller: "M01",
+                  on_hand: "10",
+                  safety_stock: "20",
+                  total_demand: "30",
+                  total_planned_order_qty: "20",
+                  planned_orders_count: 1,
+                  action_priority: "critical",
+                  exception_group_counts: { "6": 1 },
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/mrp/md04")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            mrp: {
+              exceptions: [
+                {
+                  part_id: "MHC-COMP-020",
+                  plant: "P100",
+                  kind: "cancel",
+                  sap_exception_group: 6,
+                  reference_id: "PO-5001",
+                  date: "2026-12-20",
+                  qty: "15",
+                  message: "Cancel PO-5001",
+                },
+                {
+                  part_id: "MHC-COMP-020",
+                  plant: "P100",
+                  kind: "cancel",
+                  sap_exception_group: 6,
+                  reference_id: "WO-9001",
+                  date: "2026-12-22",
+                  qty: "10",
+                  message: "Cancel WO-9001",
+                },
+              ],
+              md04_by_key: [],
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "MHC-COMP-020",
+                version: 1,
+                archived: false,
+                data: { id: "MHC-COMP-020", name: "Relief Valve Spool" },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: { items: [], triage: [] } });
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <PlanningApsView />, {
+      capabilities: {
+        can_edit_planning_params: true,
+        can_release_production: true,
+        can_create_draft_po: true,
+        can_create_requisition: true,
+        can_approve_po: false,
+        can_manage_procurement: false,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Relief Valve Spool")).toBeInTheDocument();
+      expect(screen.getByTestId("omdu-expedite-WO-9001")).toHaveTextContent(/Cancel order/i);
+    });
+    expect(screen.queryByTestId("omdu-expedite-PO-5001")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("omdu-cancel-PO-5001")).not.toBeInTheDocument();
+  });
+
+  it("ShopFloorMesView renders Planner Reschedule/Rush actions, Sales Order/Priority/ECO Rev columns, bulk rush, and derives WO revision from item master", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({
+        method: init?.method ?? "GET",
+        path: url.pathname,
+        search: url.search,
+        body: parsedBody,
+      });
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "PRT-REV-C",
+                version: 1,
+                archived: false,
+                data: { id: "PRT-REV-C", sku: "PRT-REV-C", name: "Valve Body", current_revision: "C", base_unit: "ea" },
+              },
+              {
+                id: "PRT-REV-D",
+                version: 1,
+                archived: false,
+                data: { id: "PRT-REV-D", sku: "PRT-REV-D", name: "Shaft Assembly", revision: "D", base_unit: "ea" },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/work-orders") || url.pathname.endsWith("/ops/work-orders")) {
+        if ((init?.method ?? "GET") === "POST") {
+          return jsonResp({ ok: true, data: { work_order: { id: "WO-NEW-99" } } });
+        }
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "WO-REL-20",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "WO-REL-20",
+                  item_id: "PRT-REV-C",
+                  revision: "C",
+                  sales_order_id: "SO-2026-088",
+                  priority: "high",
+                  is_rush: false,
+                  plant_id: "US01-01",
+                  qty_ordered: "10",
+                  qty_completed: "2",
+                  status: "released",
+                  due_date: "2026-12-30",
+                  components: [],
+                },
+              },
+            ],
+            work_orders: [],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/components") && init?.method === "PUT") {
+        return jsonResp({ ok: true, data: { id: "WO-REL-20", is_rush: true, priority: "rush" } });
+      }
+      return jsonResp({ ok: true, data: { items: [], executions: [], ecos: [] } });
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <ShopFloorMesView />, {
+      capabilities: {
+        can_release_production: true,
+        can_edit_planning_params: true,
+        can_post_stock: false,
+      },
+    });
+
+    const row = await screen.findByTestId("wo-table-row-WO-REL-20");
+    expect(within(row).getByText("SO-2026-088")).toBeInTheDocument();
+    expect(within(row).getByText("Rev C")).toBeInTheDocument();
+    expect(within(row).getByText("High")).toBeInTheDocument();
+    expect(screen.getByTestId("wo-reschedule-btn-WO-REL-20")).toBeInTheDocument();
+    expect(screen.getByTestId("wo-rush-toggle-WO-REL-20")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("wo-select-WO-REL-20"));
+    expect(screen.getByTestId("wo-bulk-rush-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("wo-bulk-reschedule-btn")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("wo-bulk-rush-btn"));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.method === "PUT" &&
+            r.path.endsWith("/ops/work-orders/WO-REL-20/components") &&
+            (r.body as Record<string, unknown>)?.is_rush === true,
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(screen.getByTestId("new-work-order-btn"));
+    const revInput = await screen.findByTestId("new-wo-revision-input");
+    expect(revInput).toHaveValue("C");
+    fireEvent.change(screen.getByTestId("new-wo-part-input"), { target: { value: "PRT-REV-D" } });
+    expect(revInput).toHaveValue("D");
+    fireEvent.click(screen.getByTestId("submit-new-wo-btn"));
+    await waitFor(() => {
+      const postWo = requests.find((r) => r.method === "POST" && r.path.endsWith("/ops/work-orders"));
+      expect(postWo).toBeDefined();
+      expect((postWo!.body as Record<string, unknown>).revision).toBe("D");
+    });
+  });
+
+  it("InventoryRemnantsView uses natural sort, omits stray separator dot, exposes Non-Stock PR in header, and derives Build WO revision", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "VAR-10",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "VAR-10",
+                  sku: "Variant 10",
+                  name: "Variant 10",
+                  kind: "manufactured",
+                  base_unit: "ea",
+                  revision: "C",
+                  standard_unit_cost_6dp: "25.00",
+                },
+              },
+              {
+                id: "VAR-2",
+                version: 1,
+                archived: false,
+                data: {
+                  id: "VAR-2",
+                  sku: "Variant 2",
+                  name: "Variant 2",
+                  kind: "manufactured",
+                  base_unit: "ea",
+                  revision: "B",
+                  standard_unit_cost_6dp: "25.00",
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ops/work-orders") && init?.method === "POST") {
+        return jsonResp({ ok: true, data: { id: "WO-BUILD-10" } });
+      }
+      return jsonResp({ ok: true, data: { items: [], positions: [], ecos: [] } });
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView />, {
+      capabilities: {
+        can_release_production: true,
+        can_create_requisition: true,
+        can_create_draft_po: true,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shelf-row-VAR-2")).toBeInTheDocument();
+      expect(screen.getByTestId("shelf-row-VAR-10")).toBeInTheDocument();
+    });
+
+    const rows = screen.getAllByTestId(/^shelf-row-VAR-/);
+    expect(rows[0]).toHaveAttribute("data-testid", "shelf-row-VAR-2");
+    expect(rows[1]).toHaveAttribute("data-testid", "shelf-row-VAR-10");
+    expect(rows[0].textContent).not.toContain("· Manufactured");
+    expect(screen.getByTestId("shelf-new-non-stock-pr-btn")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("shelf-build-wo-VAR-10"));
+    const submitBuildBtn = await screen.findByRole("button", { name: /Create Work Order/i });
+    fireEvent.click(submitBuildBtn);
+    await waitFor(() => {
+      const postWo = requests.find((r) => r.method === "POST" && r.path.endsWith("/ops/work-orders"));
+      expect(postWo).toBeDefined();
+      expect((postWo!.body as Record<string, unknown>).revision).toBe("C");
+    });
+  });
+
+  it("PoNewRequisitionModal mounts tenant CoA datalist directly and derives default expense account dynamically", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/accounts")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            accounts: [
+              { code: "1100", name: "Operating Checking", account_type: "asset", role: "bank", is_active: true },
+              { code: "6410", name: "Machine Maintenance", account_type: "expense", role: "maintenance", is_active: true },
+              { code: "6280", name: "Shop Supplies & Consumables", account_type: "expense", role: "supplies", is_active: true },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    renderLiveOps(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <PoNewRequisitionModal
+        open
+        onClose={() => {}}
+        activeTenant="ridgeway-cnc"
+        activeCompany="US01"
+        defaultPlantId="US01-01"
+        initialMode="non_stock"
+        isLiveServerConnected
+        itemsList={[]}
+        vendorsList={[]}
+        plantsList={[]}
+        openWorkOrders={[]}
+        onCreatedPreview={() => {}}
+        onInvalidate={async () => {}}
+        pushToast={() => {}}
+        reportApiError={() => {}}
+      />,
+      { capabilities: { can_create_requisition: true } },
+    );
+
+    const datalist = await screen.findByTestId("new-req-expense-datalist");
+    await waitFor(() => {
+      const optionValues = Array.from(datalist.querySelectorAll("option")).map((o) =>
+        o.getAttribute("value"),
+      );
+      expect(optionValues).toEqual(["6280", "6410"]);
+    });
+
+    const expenseInput = screen.getByTestId("new-req-expense-account") as HTMLInputElement;
+    expect(expenseInput.getAttribute("list")).toBe("req-expense-account-options");
+    await waitFor(() => {
+      expect(expenseInput.value).toBe("6280");
+    });
+    expect(expenseInput.value).not.toBe("6320");
+  });
+
+  it("OpsOverviewView displays company legal name and plain-English labels without raw tenant slug or SAP t-codes", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({ ok: true, data: { alerts: [] } });
+      }
+      return jsonResp({ ok: true, data: { items: [] } });
+    });
+
+    renderLiveOps("blank-mfg", "cnc_job_shop", <OpsOverviewView />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/blank-mfg Industrial/i)).toBeInTheDocument();
+    });
+    const text = document.body.textContent ?? "";
+    expect(text).not.toContain("MD07");
+    expect(text).not.toContain("CM25");
+    expect(text).not.toContain("COHV");
+    expect(text).not.toContain("ME51N");
+    expect(text).not.toContain("VA01");
   });
 });

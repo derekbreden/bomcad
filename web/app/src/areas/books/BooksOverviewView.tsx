@@ -1,12 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   BookOpen,
+  FileUp,
   ListTree,
   LogIn,
+  MoreHorizontal,
+  Printer,
   Receipt,
   RefreshCw,
   WifiOff,
@@ -52,6 +55,26 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   const [qbImportOpen, setQbImportOpen] = useState(false);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   const [openingBalOpen, setOpeningBalOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(ev.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setMoreMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreMenuOpen]);
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
@@ -282,6 +305,25 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     navigate("books.reports");
   };
 
+  const openReportsDefault = () => {
+    if (isAgFarm) {
+      emitNavHints({ "bomcad.books.reportsTab": "schedule-f" });
+    }
+    navigate("books.reports");
+  };
+
+  const openWriteCheck = () => {
+    emitNavHints({ "bomcad.books.bankingAction": "write-check" });
+    navigate("books.banking");
+  };
+
+  const openUploadReceipt = () => {
+    emitNavHints({ "bomcad.books.moneyOutTab": "bills" });
+    navigate("books.money-out");
+  };
+
+  const hasOverflowActions = canEditBooks || caps.can_download_backup;
+
   return (
     <>
       <div className="page-header">
@@ -314,47 +356,113 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => setTaxInfoOpen(true)}
-                    data-testid="books-overview-tax-info-btn"
+                    onClick={openWriteCheck}
+                    data-testid="books-overview-write-check-btn"
                   >
-                    {isAgFarm ? "Farm tax info" : "Company tax info"}
+                    <Printer size={13} />
+                    <span>Write check</span>
                   </button>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => setOpeningBalOpen(true)}
-                    data-testid="books-overview-opening-bal-btn"
+                    onClick={openUploadReceipt}
+                    data-testid="books-overview-upload-receipt-btn"
                   >
-                    Opening balances
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setQbImportOpen(true)}
-                    data-testid="books-overview-qb-import-btn"
-                  >
-                    Import books
+                    <FileUp size={13} />
+                    <span>Upload shoebox receipt</span>
                   </button>
                 </>
-              )}
-              {caps.can_download_backup && (
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={downloadingBackup}
-                  onClick={() => void handleDownloadBackup()}
-                  data-testid="books-overview-backup-btn"
-                >
-                  {downloadingBackup ? "Saving backup…" : "Back up"}
-                </button>
               )}
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => navigate("books.reports")}
+                onClick={openReportsDefault}
+                data-testid="books-overview-reports-btn"
               >
                 {isAgFarm ? "Schedule F & reports" : "Reports & P&L"}
               </button>
+              {hasOverflowActions && (
+                <div className="topbar-menu-wrap" ref={moreMenuRef}>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    aria-label="More workspace actions"
+                    aria-haspopup="menu"
+                    aria-expanded={moreMenuOpen}
+                    title="Setup, import & backup"
+                    onClick={() => setMoreMenuOpen((v) => !v)}
+                    data-testid="books-overview-more-btn"
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
+                  {moreMenuOpen && (
+                    <div
+                      className="topbar-menu-popover"
+                      role="menu"
+                      data-testid="books-overview-more-menu"
+                    >
+                      {canEditBooks && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="topbar-menu-item"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setTaxInfoOpen(true);
+                            }}
+                            data-testid="books-overview-tax-info-btn"
+                          >
+                            <span>{isAgFarm ? "Farm tax info" : "Company tax info"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="topbar-menu-item"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setOpeningBalOpen(true);
+                            }}
+                            data-testid="books-overview-opening-bal-btn"
+                          >
+                            <span>Opening balances</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="topbar-menu-item"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setQbImportOpen(true);
+                            }}
+                            data-testid="books-overview-qb-import-btn"
+                          >
+                            <span>{isAgFarm ? "Import PcMars or QuickBooks" : "Import QuickBooks"}</span>
+                          </button>
+                        </>
+                      )}
+                      {canEditBooks && caps.can_download_backup && (
+                        <div className="topbar-menu-divider" />
+                      )}
+                      {caps.can_download_backup && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="topbar-menu-item"
+                          disabled={downloadingBackup}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleDownloadBackup();
+                          }}
+                          data-testid="books-overview-backup-btn"
+                        >
+                          <span>{downloadingBackup ? "Saving backup…" : "Back up"}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -447,65 +555,13 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               </div>
               <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
                 {isAgFarm
-                  ? "Your farm chart of accounts is ready · 3 steps"
-                  : "Your chart of accounts is ready · 3 steps"}
+                  ? "Your farm chart of accounts is ready · 0 of 3 complete"
+                  : "Your chart of accounts is ready · 0 of 3 complete"}
               </span>
             </div>
 
             <div style={{ display: "flex", flexDirection: "column" }}>
-              {/* Step 1: Tax details */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 16,
-                  padding: "14px var(--card-pad)",
-                  borderBottom: "1px solid var(--line-subtle)",
-                  flexWrap: "wrap",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
-                  <span
-                    className="num"
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: "50%",
-                      border: "1px solid var(--line-control)",
-                      color: "var(--ink-secondary)",
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      display: "grid",
-                      placeItems: "center",
-                      flexShrink: 0,
-                      marginTop: 1,
-                    }}
-                  >
-                    1
-                  </span>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
-                      {isAgFarm ? "Add farm tax details" : "Add company tax details"}
-                    </div>
-                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      Enter your EIN, entity type, and fiscal year so tax forms and 1099s are ready.
-                    </div>
-                  </div>
-                </div>
-                {canEditBooks && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setTaxInfoOpen(true)}
-                    data-testid="books-overview-tax-info-btn"
-                  >
-                    Set up tax info
-                  </button>
-                )}
-              </div>
-
-              {/* Step 2: Opening balances or import (single primary CTA) */}
+              {/* Step 1: Opening balances or import (single primary CTA on Step 1) */}
               <div
                 style={{
                   display: "flex",
@@ -535,7 +591,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       marginTop: 1,
                     }}
                   >
-                    2
+                    1
                   </span>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
@@ -565,6 +621,58 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       {isAgFarm ? "Import PcMars or QuickBooks" : "Import from QuickBooks"}
                     </button>
                   </div>
+                )}
+              </div>
+
+              {/* Step 2: Tax details */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 16,
+                  padding: "14px var(--card-pad)",
+                  borderBottom: "1px solid var(--line-subtle)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                  <span
+                    className="num"
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: "50%",
+                      border: "1px solid var(--line-control)",
+                      color: "var(--ink-secondary)",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      display: "grid",
+                      placeItems: "center",
+                      flexShrink: 0,
+                      marginTop: 1,
+                    }}
+                  >
+                    2
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
+                      {isAgFarm ? "Add farm tax details" : "Add company tax details"}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Enter your EIN, entity type, and fiscal year so tax forms and 1099s are ready.
+                    </div>
+                  </div>
+                </div>
+                {canEditBooks && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTaxInfoOpen(true)}
+                    data-testid="books-overview-tax-info-btn"
+                  >
+                    Set up tax info
+                  </button>
                 )}
               </div>
 
@@ -869,7 +977,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       marginTop: 2,
                     }}
                   >
-                    Supplier bills, receipt OCR, checks &amp; 1099-NEC
+                    Supplier bills, receipt OCR, checks &amp; 1099-NEC / 1099-MISC
                   </div>
                 </div>
               </button>

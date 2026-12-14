@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ClipboardCheck, Package, ReceiptText } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
@@ -15,6 +16,69 @@ import type {
 export type ReqCategory = "stock" | "non_stock" | "service";
 type PrMode = "stock" | "non_stock";
 type PrUrgency = "routine" | "urgent" | "line_down";
+
+export interface CoaAccountOption {
+  code: string;
+  name: string;
+  accountType: string;
+  role: string;
+}
+
+const PREVIEW_EXPENSE_ACCOUNTS: CoaAccountOption[] = [
+  { code: "6200", name: "Tooling & Consumables", accountType: "expense", role: "supplies" },
+  { code: "5200", name: "Outside Processing", accountType: "cogs", role: "cogs" },
+  { code: "6100", name: "Shop Operations & Utilities", accountType: "expense", role: "operating" },
+  { code: "6500", name: "General & Admin Expense", accountType: "expense", role: "admin" },
+];
+
+function extractCoaExpenseOptions(
+  rawAccounts: Array<Record<string, unknown>> | undefined,
+): CoaAccountOption[] {
+  if (!Array.isArray(rawAccounts) || rawAccounts.length === 0) return [];
+  const active: CoaAccountOption[] = [];
+  for (const raw of rawAccounts) {
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.is_active === false || raw.active === false) continue;
+    const code = String(raw.code ?? "").trim();
+    if (!code) continue;
+    const name = String(raw.name ?? code).trim();
+    const accountType = String(raw.account_type ?? raw.kind ?? "").trim().toLowerCase();
+    const role = String(raw.role ?? "").trim().toLowerCase();
+    active.push({ code, name, accountType, role });
+  }
+  const expenseLike = active.filter(
+    (a) =>
+      a.accountType === "expense" ||
+      a.accountType === "cogs" ||
+      a.role.includes("expense") ||
+      a.role.includes("supplies") ||
+      a.role.includes("tooling") ||
+      a.role.includes("cogs") ||
+      a.code.startsWith("5") ||
+      a.code.startsWith("6"),
+  );
+  const pool = expenseLike.length > 0 ? expenseLike : active;
+  return pool.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+}
+
+function selectDefaultExpenseAccount(options: CoaAccountOption[]): string {
+  if (options.length === 0) return "";
+  const preferred = options.find((opt) => {
+    const hay = `${opt.role} ${opt.name}`.toLowerCase();
+    return (
+      hay.includes("supplies") ||
+      hay.includes("tooling") ||
+      hay.includes("consumable") ||
+      hay.includes("shop") ||
+      hay.includes("mro") ||
+      hay.includes("direct")
+    );
+  });
+  if (preferred) return preferred.code;
+  const firstExpense = options.find((opt) => opt.accountType === "expense");
+  if (firstExpense) return firstExpense.code;
+  return options[0].code;
+}
 
 export interface ExtendedRequisitionRecord extends PurchaseRequisitionRecord {
   item_category?: ReqCategory | string;
@@ -53,6 +117,7 @@ export interface PoNewRequisitionModalProps {
   vendorsList: VendorRecord[];
   plantsList: PlantRecord[];
   openWorkOrders: WorkOrderRecord[];
+  coaAccounts?: Array<Record<string, unknown>>;
   onCreatedPreview: (req: ExtendedRequisitionRecord) => void;
   onInvalidate: () => Promise<void>;
   pushToast: (toast: { tone: "ok" | "warn" | "error" | "info"; title: string; detail?: string }) => void;
@@ -72,6 +137,7 @@ export function PoNewRequisitionModal({
   vendorsList,
   plantsList,
   openWorkOrders,
+  coaAccounts,
   onCreatedPreview,
   onInvalidate,
   pushToast,
@@ -87,6 +153,26 @@ export function PoNewRequisitionModal({
     caps.is_admin ||
     (prMode === "non_stock" && caps.can_edit_engineering_master);
 
+  const accountsQuery = useQuery({
+    queryKey: ["master-accounts", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listAccounts(activeTenant, activeCompany),
+    enabled: open && isLiveServerConnected && Boolean(activeTenant) && !coaAccounts,
+    retry: false,
+  });
+
+  const expenseAccountOptions = useMemo<CoaAccountOption[]>(() => {
+    const raw = coaAccounts ?? accountsQuery.data?.accounts;
+    const derived = extractCoaExpenseOptions(raw);
+    if (derived.length > 0) return derived;
+    return isLiveServerConnected ? [] : PREVIEW_EXPENSE_ACCOUNTS;
+  }, [coaAccounts, accountsQuery.data, isLiveServerConnected]);
+
+  const defaultExpenseAccount = useMemo(
+    () => selectDefaultExpenseAccount(expenseAccountOptions),
+    [expenseAccountOptions],
+  );
+  const expenseAccountTouchedRef = useRef(false);
+
   const [reqId, setReqId] = useState("");
   const [category, setCategory] = useState<ReqCategory>("stock");
   const [itemId, setItemId] = useState("");
@@ -98,7 +184,7 @@ export function PoNewRequisitionModal({
   const [neededDate, setNeededDate] = useState(() => addDaysIso(todayIsoDate(), 7));
   const [plantId, setPlantId] = useState(defaultPlantId);
   const [preferredVendorId, setPreferredVendorId] = useState("");
-  const [expenseAccount, setExpenseAccount] = useState("6320");
+  const [expenseAccount, setExpenseAccount] = useState(() => defaultExpenseAccount);
   const [costCenter, setCostCenter] = useState("");
   const [workOrderId, setWorkOrderId] = useState("");
   const [urgency, setUrgency] = useState<PrUrgency>("routine");
@@ -112,6 +198,7 @@ export function PoNewRequisitionModal({
 
   useEffect(() => {
     if (!open) return;
+    expenseAccountTouchedRef.current = false;
     setPrMode(initialMode);
     setReqId(`PR-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`);
     setCategory(initialMode === "non_stock" ? "non_stock" : "stock");
@@ -124,7 +211,7 @@ export function PoNewRequisitionModal({
     setNeededDate(addDaysIso(todayIsoDate(), 7));
     setPlantId(defaultPlantId);
     setPreferredVendorId(vendorsList[0]?.id ?? "");
-    setExpenseAccount("6320");
+    setExpenseAccount(defaultExpenseAccount);
     setCostCenter("");
     setWorkOrderId("");
     setUrgency("routine");
@@ -134,7 +221,15 @@ export function PoNewRequisitionModal({
     setOtvEmail("");
     setOtvTaxId("");
     setOtvJustification("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialMode, defaultPlantId, defaultCurrency, vendorsList]);
+
+  useEffect(() => {
+    if (!open || expenseAccountTouchedRef.current) return;
+    if (defaultExpenseAccount && expenseAccount !== defaultExpenseAccount) {
+      setExpenseAccount(defaultExpenseAccount);
+    }
+  }, [open, defaultExpenseAccount, expenseAccount]);
 
   const isNonStockMode = prMode === "non_stock";
   const isExpense = isNonStockMode || category === "non_stock" || category === "service";
@@ -158,7 +253,7 @@ export function PoNewRequisitionModal({
         return;
       }
       if (!Number.isFinite(costNum) || costNum <= 0) {
-        pushToast({ tone: "error", title: "Estimated unit cost must be greater than zero for ME51N requisitions" });
+        pushToast({ tone: "error", title: "Estimated unit cost must be greater than zero for non-stock requisitions" });
         return;
       }
       if (!expenseAccount.trim()) {
@@ -307,7 +402,7 @@ export function PoNewRequisitionModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title={isNonStockMode ? "Non-Stock / Direct-Expense PR (ME51N)" : "New Purchase Requisition"}
+      title={isNonStockMode ? "Non-Stock / Direct-Expense Requisition" : "New Purchase Requisition"}
       subtitle={
         isNonStockMode
           ? "Request direct-expense tooling, supplies, or job services with Chart-of-Accounts validation and optional one-time vendor onboarding."
@@ -334,7 +429,7 @@ export function PoNewRequisitionModal({
               {submitting
                 ? "Creating…"
                 : isNonStockMode
-                  ? "Submit ME51N Requisition"
+                  ? "Submit Non-Stock Requisition"
                   : "Create Requisition"}
             </span>
           </button>
@@ -342,7 +437,6 @@ export function PoNewRequisitionModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {/* Clean Stock vs Non-Stock ME51N Mode Toggle */}
         <div
           className="segmented"
           role="group"
@@ -374,7 +468,7 @@ export function PoNewRequisitionModal({
             }}
           >
             <ReceiptText size={12} />
-            <span>Non-Stock / Direct-Expense (ME51N)</span>
+            <span>Non-Stock / Direct Expense</span>
           </button>
         </div>
 
@@ -396,7 +490,7 @@ export function PoNewRequisitionModal({
                 <input
                   id="new-req-item"
                   className="input mono"
-                  list="inv-part-options"
+                  list="req-part-options"
                   required
                   placeholder="Choose or enter part ID"
                   value={itemId}
@@ -531,11 +625,14 @@ export function PoNewRequisitionModal({
                   id="new-req-expense"
                   className="input mono"
                   data-testid="new-req-expense-account"
-                  list="po-expense-account-options"
+                  list="req-expense-account-options"
                   required
                   value={expenseAccount}
-                  onChange={(e) => setExpenseAccount(e.target.value)}
-                  placeholder="6320"
+                  onChange={(e) => {
+                    expenseAccountTouchedRef.current = true;
+                    setExpenseAccount(e.target.value);
+                  }}
+                  placeholder={defaultExpenseAccount || "Select expense account"}
                 />
               </div>
               <div className="field">
@@ -736,6 +833,20 @@ export function PoNewRequisitionModal({
               </div>
             )}
           </div>
+          <datalist id="req-expense-account-options" data-testid="new-req-expense-datalist">
+            {expenseAccountOptions.map((acct) => (
+              <option key={acct.code} value={acct.code}>
+                {acct.code} — {acct.name}
+              </option>
+            ))}
+          </datalist>
+          <datalist id="req-part-options">
+            {itemsList.map((it) => (
+              <option key={it.id} value={it.id}>
+                {it.name}
+              </option>
+            ))}
+          </datalist>
         </form>
       </div>
     </DrawerModal>

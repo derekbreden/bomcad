@@ -311,6 +311,7 @@ interface ShelfPartRow {
   partId: string;
   sku: string;
   name: string;
+  revision: string;
   category: string;
   itemKind: string;
   isManufactured: boolean;
@@ -326,6 +327,12 @@ interface ShelfPartRow {
   plantBreakdown: Array<{ plant: string; onHand: number; available: number }>;
   ecoWarnings: string[];
   openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
+}
+
+function resolveItemRevision(item: ItemRecord | undefined | null): string {
+  const rec = item as (ItemRecord & { current_revision?: string; revision?: string }) | undefined | null;
+  const rev = (rec?.current_revision ?? rec?.revision ?? "").trim();
+  return rev || "A";
 }
 
 const UNIT_OPTIONS = ["ea", "in", "ft", "mm", "lb", "kg", "hr", "set", "pack", "gal", "l"] as const;
@@ -1409,6 +1416,7 @@ export function InventoryRemnantsView() {
         partId: item.id,
         sku: item.sku || item.id,
         name: item.name || item.id,
+        revision: resolveItemRevision(item),
         category: formatItemCategoryLabel(item.kind),
         itemKind,
         isManufactured,
@@ -1436,6 +1444,7 @@ export function InventoryRemnantsView() {
           partId: pos.partId,
           sku: pos.partId,
           name: pos.partId,
+          revision: "A",
           category: "Tracked Stock",
           itemKind: "purchased",
           isManufactured: false,
@@ -1488,6 +1497,7 @@ export function InventoryRemnantsView() {
             partId: line.item_id,
             sku: line.item_id,
             name: line.description || line.item_id,
+            revision: "A",
             category: "Purchased",
             itemKind: "purchased",
             isManufactured: false,
@@ -1520,7 +1530,7 @@ export function InventoryRemnantsView() {
       const pMap = perPlantByPart.get(row.partId);
       const plantBreakdown = pMap
         ? Array.from(pMap.entries())
-            .sort(([a], [b]) => a.localeCompare(b))
+            .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
             .map(([plant, vals]) => ({ plant, onHand: vals.onHand, available: vals.available }))
         : [];
       let status: ShelfPartRow["status"] = "in_stock";
@@ -1535,7 +1545,9 @@ export function InventoryRemnantsView() {
     out.sort((a, b) => {
       const rank = { out_of_stock: 0, low_stock: 1, in_stock: 2 };
       const diff = rank[a.status] - rank[b.status];
-      return diff !== 0 ? diff : a.name.localeCompare(b.name);
+      return diff !== 0
+        ? diff
+        : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
     });
     return out;
   }, [itemsList, stockPositions, purchaseOrders, vendorNameById, shelfPlantFilter, ecoWarningsByPart]);
@@ -1545,8 +1557,9 @@ export function InventoryRemnantsView() {
     const inStock = shelfRows.filter((r) => r.status === "in_stock").length;
     const lowOrOut = shelfRows.filter((r) => r.status === "low_stock" || r.status === "out_of_stock").length;
     const openPoCount = purchaseOrders.filter((po) => isOpenPoStatus(po.status)).length;
+    const onOrderSkuCount = shelfRows.filter((r) => r.onOrder > 0).length;
     const totalUnitsOnOrder = shelfRows.reduce((acc, r) => acc + r.onOrder, 0);
-    return { totalParts, inStock, lowOrOut, openPoCount, totalUnitsOnOrder };
+    return { totalParts, inStock, lowOrOut, openPoCount, onOrderSkuCount, totalUnitsOnOrder };
   }, [shelfRows, purchaseOrders]);
 
   const filteredShelfRows = useMemo(() => {
@@ -2292,11 +2305,13 @@ export function InventoryRemnantsView() {
     setSubmittingBuildWo(true);
     try {
       if (isLiveServerConnected) {
+        const selectedItem = itemsList.find((it) => it.id === buildWoPart.partId);
+        const resolvedRevision = selectedItem ? resolveItemRevision(selectedItem) : buildWoPart.revision || "A";
         const res = await bomcadApi.createWorkOrder(activeTenant, {
           company: activeCompany,
           plant_id: buildWoPlantId.trim() || defaultPlantId,
           item_id: buildWoPart.partId,
-          revision: "A",
+          revision: resolvedRevision,
           qty_ordered: String(qtyNum),
           start_date: todayIsoDate(),
           due_date: buildWoDueDate || addDaysIso(todayIsoDate(), 7),
@@ -3122,6 +3137,20 @@ export function InventoryRemnantsView() {
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && (
             <>
+              {canCreateNonStockPr && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="shelf-new-non-stock-pr-btn"
+                  onClick={() => {
+                    setNewReqInitialMode("non_stock");
+                    setNewReqOpen(true);
+                  }}
+                >
+                  <ReceiptText size={13} />
+                  <span>Non-Stock PR</span>
+                </button>
+              )}
               {canPostStock && (
                 <button
                   type="button"
@@ -3159,7 +3188,7 @@ export function InventoryRemnantsView() {
                   }}
                 >
                   <ReceiptText size={13} />
-                  <span>Non-Stock PR (ME51N)</span>
+                  <span>Non-Stock PR</span>
                 </button>
               )}
               {canCreateDraftPo && (
@@ -3186,7 +3215,7 @@ export function InventoryRemnantsView() {
               }}
             >
               <ReceiptText size={13} />
-              <span>New Non-Stock PR (ME51N)</span>
+              <span>New Non-Stock PR</span>
             </button>
           )}
           {subtab === "remnants" && (
@@ -3370,14 +3399,16 @@ export function InventoryRemnantsView() {
               <span className="kpi-sub">Needs reorder or restock</span>
             </div>
             <div className="kpi-card" onClick={() => setSubtab("purchasing")} style={{ cursor: "pointer" }}>
-              <span className="kpi-label">On Order (Open POs)</span>
+              <span className="kpi-label">Open Purchase Orders</span>
               <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
                 {shelfStats.openPoCount}
               </span>
               <span className="kpi-sub">
-                {shelfStats.totalUnitsOnOrder > 0
-                  ? `${formatQty(shelfStats.totalUnitsOnOrder)} units incoming`
-                  : "View Purchasing & POs"}
+                {shelfStats.openPoCount > 0 && shelfStats.onOrderSkuCount > 0
+                  ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} across ${shelfStats.onOrderSkuCount} ${shelfStats.onOrderSkuCount === 1 ? "SKU" : "SKUs"} · ${formatQty(shelfStats.totalUnitsOnOrder)} units`
+                  : shelfStats.openPoCount > 0
+                    ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} (non-stock or fulfilled)`
+                    : "View Purchasing & POs"}
               </span>
             </div>
           </div>
@@ -3404,17 +3435,17 @@ export function InventoryRemnantsView() {
                   className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
                   onClick={() => setShelfFilter("on_order")}
                 >
-                  On Order ({shelfRows.filter((r) => r.onOrder > 0).length})
+                  On Order ({shelfStats.onOrderSkuCount} {shelfStats.onOrderSkuCount === 1 ? "SKU" : "SKUs"})
                 </button>
               </div>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginLeft: "auto" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "nowrap", marginLeft: "auto" }}>
                 <select
-                  className="select mono"
+                  className="select inline-select mono"
                   data-testid="shelf-plant-filter"
                   aria-label="Filter stock by plant"
                   value={shelfPlantFilter}
                   onChange={(e) => setShelfPlantFilter(e.target.value)}
-                  style={{ minWidth: 145 }}
+                  style={{ width: "auto", minWidth: 145 }}
                 >
                   <option value="">All Plants ({availableShelfPlants.length || 1})</option>
                   {availableShelfPlants.map((pid) => (
@@ -3445,12 +3476,20 @@ export function InventoryRemnantsView() {
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                  <colgroup>
+                    <col />
+                    <col style={{ width: 128 }} />
+                    <col style={{ width: 88 }} />
+                    <col style={{ width: 82 }} />
+                    <col style={{ width: 164 }} />
+                    <col style={{ width: 206 }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>Part &amp; SKU</th>
                       <th className="align-right">
-                        {shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand (Per Plant)"}
+                        {shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand"}
                       </th>
                       <th className="align-right">On Order</th>
                       <th className="align-right">Reorder</th>
@@ -3536,16 +3575,26 @@ export function InventoryRemnantsView() {
                           data-testid={`shelf-row-${row.partId}`}
                           onClick={() => inspectShelfRow(row)}
                         >
-                          <td>
-                            <div style={{ fontWeight: 650 }}>{row.name}</div>
+                          <td style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 650 }} title={row.name}>
+                              {row.name}
+                            </div>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-                              {row.sku && row.sku !== row.name && (
-                                <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                  {row.sku}
-                                </span>
+                              {Boolean(row.sku && row.sku !== row.name) && (
+                                <>
+                                  <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                    {row.sku}
+                                  </span>
+                                  <span
+                                    aria-hidden="true"
+                                    style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+                                  >
+                                    ·
+                                  </span>
+                                </>
                               )}
                               <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                · {row.category}
+                                {row.category}
                               </span>
                             </div>
                           </td>
@@ -7010,7 +7059,11 @@ export function InventoryRemnantsView() {
         open={Boolean(buildWoPart)}
         onClose={() => setBuildWoPart(null)}
         title={buildWoPart ? `Build / Create Work Order · ${buildWoPart.partId}` : "Create Work Order"}
-        subtitle={buildWoPart ? `${buildWoPart.name} · Schedule shop floor build directly from stock` : undefined}
+        subtitle={
+          buildWoPart
+            ? `${buildWoPart.name} · Rev ${buildWoPart.revision} · Schedule shop floor build directly from stock`
+            : undefined
+        }
         variant="modal"
         width="md"
         testId="shelf-create-wo-modal"

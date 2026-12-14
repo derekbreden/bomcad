@@ -81,6 +81,98 @@ export function cleanCheckbookMemo(
 }
 
 /**
+ * Separates a checkbook row's primary payee/counterparty from its descriptive memo
+ * so line 1 always shows the concise payee without truncating at 1280px.
+ */
+export function splitCheckbookPayeeAndMemo(
+  displayDesc: string,
+  cleanedMemo: string | undefined,
+  offsetAccountNames: string[] = [],
+): { payee: string; memo?: string } {
+  const desc = displayDesc.trim();
+  const extraMemo = cleanedMemo?.trim() || undefined;
+
+  const combineMemo = (primaryDetail: string, secondaryDetail?: string): string | undefined => {
+    const a = primaryDetail.trim();
+    const b = secondaryDetail?.trim() ?? "";
+    if (!a) return b || undefined;
+    if (!b) return a;
+    if (b.toLowerCase().includes(a.toLowerCase())) return b;
+    if (a.toLowerCase().includes(b.toLowerCase())) return a;
+    return `${a} · ${b}`;
+  };
+
+  // Opening balance multi-item descriptions -> concise "Opening balances" + item list on line 2
+  const openingMatch = /^Opening\s+(.+)$/i.exec(desc);
+  if (openingMatch && desc.length > 32) {
+    const detail = openingMatch[1].trim();
+    const formattedDetail = detail.charAt(0).toUpperCase() + detail.slice(1);
+    return {
+      payee: "Opening balances",
+      memo: extraMemo || formattedDetail,
+    };
+  }
+
+  // Loan principal repayment rows -> surface the loan account name on line 1
+  if (/^Principal repayment$/i.test(desc)) {
+    const loanAcct = offsetAccountNames.find((n) => /loan|note|mortgage|financing/i.test(n));
+    if (loanAcct) {
+      return {
+        payee: loanAcct,
+        memo: combineMemo("Principal repayment", extraMemo),
+      };
+    }
+  }
+
+  // "Fuel purchase (off-road diesel, 420 gal) - Lakeshore Bulk Fuel Co."
+  const parenThenVendor = /^(.+?\([^)]+\))\s+[—–-]\s+([A-Z][A-Za-z0-9&'.,\-\s]{2,56})$/.exec(desc);
+  if (parenThenVendor) {
+    const detail = parenThenVendor[1].trim();
+    const vendor = parenThenVendor[2].trim();
+    if (!/[@\d].*(?:gal|bu|lb|oz|hr)/i.test(vendor)) {
+      return {
+        payee: vendor,
+        memo: combineMemo(detail, extraMemo),
+      };
+    }
+  }
+
+  // "Net elevator settlement (Grand Traverse Grain Elevator) — ..."
+  const settlementParenVendor =
+    /^(Net elevator settlement|Elevator settlement|Grain settlement|Grain sale)\s*\(([^)]+)\)(?:\s*[—–-]\s*(.*))?$/i.exec(
+      desc,
+    );
+  if (settlementParenVendor) {
+    const kind = settlementParenVendor[1].trim();
+    const vendor = settlementParenVendor[2].trim();
+    const tail = settlementParenVendor[3]?.trim() ?? "";
+    return {
+      payee: vendor,
+      memo: combineMemo(tail ? `${kind} · ${tail}` : kind, extraMemo),
+    };
+  }
+
+  // "1099-PATR cash patronage — Heartland Ag Co-op"
+  const dashVendor = /^(.+?)\s+[—–]\s+([A-Z][A-Za-z0-9&'.,\-\s]{2,56})$/.exec(desc);
+  if (dashVendor) {
+    const detail = dashVendor[1].trim();
+    const vendor = dashVendor[2].trim();
+    if (!/^(?:Bill|Invoice|Ticket|Loan)\b/i.test(vendor) && !/[@]|^\d/.test(vendor)) {
+      const dedupedExtra =
+        extraMemo && extraMemo.toLowerCase().endsWith(vendor.toLowerCase())
+          ? extraMemo.slice(0, extraMemo.length - vendor.length).replace(/\s*[—–-]\s*$/, "").trim()
+          : extraMemo;
+      return {
+        payee: vendor,
+        memo: combineMemo(detail, dedupedExtra),
+      };
+    }
+  }
+
+  return { payee: desc, memo: extraMemo };
+}
+
+/**
  * Formats a checkbook reference cell to show only real check, ACH, wire, or card
  * numbers. Internal system references display as an em dash.
  */

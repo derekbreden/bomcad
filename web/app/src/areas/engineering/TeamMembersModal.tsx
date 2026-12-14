@@ -497,7 +497,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                           )}
                         </td>
                         <td>
-                          <span className={`status-signal ${m.is_active ? "status-signal--ok" : "status-signal--neutral"}`}>
+                          <span className={`status-signal ${m.is_active ? "ok" : "neutral"}`}>
                             <span className="dot" />
                             <span>{m.is_active ? "Active" : "Inactive"}</span>
                           </span>

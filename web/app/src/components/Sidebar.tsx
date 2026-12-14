@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
   ArrowDownLeft,
@@ -27,6 +28,7 @@ import {
   ShoppingCart,
   Wrench,
 } from "lucide-react";
+import { bomcadApi } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
 import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
@@ -74,16 +76,26 @@ interface SidebarProps {
   pendingReviewCount: number;
   cocBlockedCount: number;
   offlineQueuedCount: number;
+  openQualityCount?: number;
 }
 
 function getCompanyInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  const cleaned = name.replace(/\([^)]*\)/g, " ").trim();
+  const parts = cleaned
+    .split(/[\s._-]+/)
+    .map((p) => p.replace(/[^a-zA-Z0-9]/g, ""))
+    .filter(Boolean);
   if (parts.length === 0) return "B";
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
-export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCount }: SidebarProps) {
+export function Sidebar({
+  pendingReviewCount,
+  cocBlockedCount,
+  offlineQueuedCount,
+  openQualityCount,
+}: SidebarProps) {
   const {
     area,
     destination,
@@ -96,6 +108,7 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     setActiveTenant,
     setCreateTenantOpen,
     isLiveServerConnected,
+    liveAuthenticated,
     hanaMeta,
     showAllWorkspaces,
     setShowAllWorkspaces,
@@ -137,6 +150,39 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
   const isCalmBooksFirstLive =
     profileConfig.isCalmBooksFirst && !showAllWorkspaces && isLiveServerConnected;
   const hasProfileHiddenRoutes = baseProfileConfig.hiddenByDefaultRoutes.length > 0;
+  const activeCompany = activeTenantObj?.companies?.[0];
+  const shouldLoadQualityCounts =
+    openQualityCount === undefined && liveAuthenticated && !isCalmBooksFirstLive;
+
+  const qualityNcrsQuery = useQuery({
+    queryKey: ["quality-ncrs", activeTenant],
+    queryFn: () => bomcadApi.listQualityNcrs(activeTenant, { company: activeCompany }),
+    enabled: shouldLoadQualityCounts,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const qualityCapasQuery = useQuery({
+    queryKey: ["quality-capas", activeTenant],
+    queryFn: () => bomcadApi.listQualityCapas(activeTenant, { company: activeCompany }),
+    enabled: shouldLoadQualityCounts,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const liveOpenNcrs = Array.isArray(qualityNcrsQuery.data?.ncrs)
+    ? qualityNcrsQuery.data.ncrs.filter(
+        (n) => String(n.status ?? "open").toLowerCase() !== "closed",
+      ).length
+    : 0;
+  const liveOpenCapas = Array.isArray(qualityCapasQuery.data?.capas)
+    ? qualityCapasQuery.data.capas.filter((c) => {
+        const st = String(c.status ?? "open").toLowerCase();
+        return !st.includes("closed") && !st.includes("verified");
+      }).length
+    : 0;
+  const totalQualityAttentionCount =
+    cocBlockedCount + (openQualityCount ?? (liveOpenNcrs + liveOpenCapas));
 
   const destinationsForArea = (targetArea: BomcadArea): DestinationDef[] => {
     const primaryIds = new Set<DestinationId>(profileConfig.primaryDestinationsByArea[targetArea]);
@@ -175,8 +221,8 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
     if (destId === "ops.review" && pendingReviewCount > 0) {
       return { text: String(pendingReviewCount), tone: "warn" };
     }
-    if (destId === "ops.quality" && cocBlockedCount > 0) {
-      return { text: String(cocBlockedCount) };
+    if (destId === "ops.quality" && totalQualityAttentionCount > 0) {
+      return { text: String(totalQualityAttentionCount), tone: "warn" };
     }
     if (destId === "books.money-in" && offlineQueuedCount > 0) {
       return { text: `${offlineQueuedCount} q`, tone: "warn" };
@@ -191,14 +237,20 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
   return (
     <aside className="sidebar" aria-label="Primary workspace navigation">
       {/* Borderless Stripe Company Switcher */}
-      <div className="company-switcher-bar">
-        <div className="company-switcher-select-wrap">
-          <span className="company-badge" aria-hidden="true">
+      <div className="company-switcher-bar" style={{ padding: "0 6px 0 8px", gap: 2 }}>
+        <div className="company-switcher-select-wrap" style={{ gap: 6, padding: "0 4px" }}>
+          <span
+            className="company-badge"
+            aria-hidden="true"
+            style={{ width: 20, height: 20, fontSize: 10 }}
+          >
             {getCompanyInitials(companyDisplayName)}
           </span>
           <select
             className="company-switcher-native"
             aria-label="Company scope selector"
+            title={companyDisplayName}
+            style={{ paddingRight: 14 }}
             value={activeTenant}
             onChange={(e) => handleScopeChange(e.target.value)}
           >
@@ -208,18 +260,19 @@ export function Sidebar({ pendingReviewCount, cocBlockedCount, offlineQueuedCoun
               </option>
             ))}
           </select>
-          <span className="company-chevron" aria-hidden="true">
-            <ChevronDown size={13} />
+          <span className="company-chevron" aria-hidden="true" style={{ right: 2 }}>
+            <ChevronDown size={12} />
           </span>
         </div>
         <button
           type="button"
           className="icon-btn"
+          style={{ width: 22, height: 22, minWidth: 22, padding: 0, flexShrink: 0, opacity: 0.72 }}
           title="New company"
           aria-label="Create Company or Tenant"
           onClick={() => setCreateTenantOpen(true)}
         >
-          <Plus size={14} />
+          <Plus size={13} />
         </button>
       </div>
 

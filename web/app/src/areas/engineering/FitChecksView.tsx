@@ -331,15 +331,49 @@ export function FitChecksView() {
     () => (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data),
     [itemsQuery.data],
   );
-  const liveCadFiles = useMemo<TenantFileMeta[]>(
+  const vaultFiles = useMemo<TenantFileMeta[]>(
     () =>
       (filesQuery.data?.files ?? []).filter(
-        (f) =>
-          f.linked_entity_kind !== "configurator_quote" &&
-          (isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename)),
+        (f) => (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
       ),
     [filesQuery.data],
   );
+  const liveCadFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      vaultFiles.filter(
+        (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+      ),
+    [vaultFiles],
+  );
+
+  const normalizeDigest = (raw: unknown): string => {
+    if (typeof raw !== "string") return "";
+    return raw.trim().toLowerCase().replace(/^sha256:/, "");
+  };
+
+  const findVerifiedVaultFileForItem = (it: ItemRecord): TenantFileMeta | null => {
+    const digest = normalizeDigest(it.cad_digest);
+    if (!digest) return null;
+    const partLower = it.id.trim().toLowerCase();
+    const cadFileRef = typeof it.cad_file === "string" ? it.cad_file.trim().toLowerCase() : "";
+    for (const f of vaultFiles) {
+      const fDigest = normalizeDigest(
+        f.sha256 || (f as TenantFileMeta & { digest?: string }).digest,
+      );
+      if (!fDigest || fDigest !== digest) continue;
+      const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+      if (
+        !linked ||
+        linked === partLower ||
+        (cadFileRef &&
+          (f.file_id.trim().toLowerCase() === cadFileRef ||
+            f.filename.trim().toLowerCase() === cadFileRef))
+      ) {
+        return f;
+      }
+    }
+    return null;
+  };
 
   // Extract actual solid names from the selected CAD model's converted `.mesh` header
   const solidsQuery = useQuery({
@@ -809,7 +843,7 @@ export function FitChecksView() {
   };
 
   const liveDigestVerifiedCount = liveItems.filter(
-    (it) => typeof it.cad_digest === "string" && it.cad_digest.trim().length > 0,
+    (it) => findVerifiedVaultFileForItem(it) !== null,
   ).length;
 
   return (
@@ -868,8 +902,9 @@ export function FitChecksView() {
             className="card-body"
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
-              gap: 10,
+              gridTemplateColumns: "minmax(210px, 1fr) minmax(240px, 1.25fr) minmax(240px, 1.25fr) 128px",
+              gap: 8,
+              padding: "10px 12px",
               alignItems: "end",
             }}
           >
@@ -896,11 +931,13 @@ export function FitChecksView() {
                 )}
               </select>
             </label>
-            <label className="form-field">
+            <label className="form-field" style={{ minWidth: 0 }}>
               <span>Solid A (Moving)</span>
               {solidNames.length >= 2 ? (
                 <select
                   className="select mono"
+                  style={{ width: "100%" }}
+                  title={partA}
                   value={partA}
                   onChange={(e) => setPartA(e.target.value)}
                   aria-label="Part A moving side"
@@ -922,11 +959,13 @@ export function FitChecksView() {
                 />
               )}
             </label>
-            <label className="form-field">
+            <label className="form-field" style={{ minWidth: 0 }}>
               <span>Solid B (Fixed)</span>
               {solidNames.length >= 2 ? (
                 <select
                   className="select mono"
+                  style={{ width: "100%" }}
+                  title={partB}
                   value={partB}
                   onChange={(e) => setPartB(e.target.value)}
                   aria-label="Part B fixed side"
@@ -1116,10 +1155,10 @@ export function FitChecksView() {
                           <span
                             className={`status-signal ${
                               isClash
-                                ? "status-signal--err"
+                                ? "err"
                                 : isTight
-                                  ? "status-signal--warn"
-                                  : "status-signal--ok"
+                                  ? "warn"
+                                  : "ok"
                             }`}
                           >
                             <span className="dot" />
@@ -1173,6 +1212,53 @@ export function FitChecksView() {
 
       {/* Persisted Saved Fit Rules & ECO Gate Controls */}
       {isLiveServerConnected && (
+        savedFitRules.length === 0 && !rulesRunResult ? (
+          <div
+            className="card"
+            data-testid="saved-fit-rules-card"
+            style={{
+              padding: "7px 12px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
+              <ShieldCheck size={14} style={{ color: "var(--text-muted)" }} />
+              <strong style={{ color: "var(--text-primary)" }}>Saved Fit Rules (0)</strong>
+              <span style={{ color: "var(--text-secondary)" }}>
+                No clearance rules saved yet.
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {canEditEng && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                  data-testid="add-fit-rule-btn"
+                  onClick={() => openSaveRuleDrawer()}
+                >
+                  <Plus size={12} />
+                  <span>Save Fit Rule</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
+                data-testid="run-all-fit-rules-btn"
+                disabled
+                onClick={() => void handleRunAllFitRules()}
+              >
+                <Play size={12} />
+                <span>Run All Rules</span>
+              </button>
+            </div>
+          </div>
+        ) : (
         <div className="card" data-testid="saved-fit-rules-card">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="card-title">
@@ -1222,11 +1308,7 @@ export function FitChecksView() {
             </div>
           )}
 
-          {savedFitRules.length === 0 ? (
-            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No saved clearance rules yet. Click <strong>Save Fit Rule</strong> to persist required solid-to-solid clearance tolerances and optionally gate ECO approvals.
-            </div>
-          ) : (
+          {savedFitRules.length > 0 && (
             <div
               className="table-wrap"
               style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
@@ -1288,7 +1370,7 @@ export function FitChecksView() {
                           {latest ? (
                             <span
                               className={`status-signal ${
-                                latest.passed ? "status-signal--ok" : "status-signal--err"
+                                latest.passed ? "ok" : "err"
                               } mono`}
                               title={latest.summary || latest.error}
                             >
@@ -1301,7 +1383,7 @@ export function FitChecksView() {
                               </span>
                             </span>
                           ) : (
-                            <span className="status-signal status-signal--neutral">
+                            <span className="status-signal neutral">
                               <span className="dot" />
                               <span>Not run</span>
                             </span>
@@ -1339,9 +1421,33 @@ export function FitChecksView() {
             </div>
           )}
         </div>
+        )
       )}
 
       {/* Fit Check Results Table */}
+      {displayedPairs.length === 0 ? (
+        <div
+          className="card"
+          data-testid="fit-results-card"
+          style={{
+            padding: "7px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
+            <Ruler size={14} style={{ color: "var(--text-muted)" }} />
+            <strong style={{ color: "var(--text-primary)" }}>Clearance Results (0)</strong>
+            <span style={{ color: "var(--text-secondary)" }}>
+              Run a clearance check above to measure solid-to-solid gaps.
+            </span>
+          </div>
+          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
+        </div>
+      ) : (
       <div className="card" data-testid="fit-results-card">
         <div className="card-header">
           <h2 className="card-title">
@@ -1350,11 +1456,6 @@ export function FitChecksView() {
           </h2>
           <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
         </div>
-        {displayedPairs.length === 0 ? (
-          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            No clearance fit checks recorded in this session yet. Choose Solid A, Solid B, minimum clearance (mm), and an uploaded 3D model above, then run a check.
-          </div>
-        ) : (
           <div className="table-wrap">
             <table className="data-table" data-testid="fit-results-table">
               <thead>
@@ -1373,12 +1474,12 @@ export function FitChecksView() {
                   const isSelected = pair.id === selectedId;
                   const signalClass =
                     pair.status === "in_range"
-                      ? "status-signal--ok"
+                      ? "ok"
                       : pair.status === "interference"
-                        ? "status-signal--err"
+                        ? "err"
                         : pair.status === "tight"
-                          ? "status-signal--warn"
-                          : "status-signal--neutral";
+                          ? "warn"
+                          : "neutral";
                   const statusText =
                     pair.status === "in_range"
                       ? "Pass"
@@ -1452,8 +1553,8 @@ export function FitChecksView() {
               </tbody>
             </table>
           </div>
-        )}
       </div>
+      )}
 
       {/* CAD Digest Integrity Registry */}
       <div className="card" data-testid="cad-digest-registry">
@@ -1495,7 +1596,7 @@ export function FitChecksView() {
                     </td>
                     <td className="mono">Rev {p.revision}</td>
                     <td title={`SHA-256: ${p.cadSha256}`}>
-                      <span className="status-signal status-signal--ok">
+                      <span className="status-signal ok">
                         <span className="dot" />
                         <span>Digest verified</span>
                       </span>
@@ -1522,22 +1623,36 @@ export function FitChecksView() {
               <tbody>
                 {liveItems.map((it) => {
                   const digest = it.cad_digest?.trim() ?? "";
+                  const matchedFile = findVerifiedVaultFileForItem(it);
                   return (
-                    <tr key={it.id}>
+                    <tr key={it.id} data-testid={`cad-digest-row-${it.id}`}>
                       <td>
                         <span className="mono" style={{ fontWeight: 650 }}>{it.id}</span> · {it.name}
                       </td>
                       <td>
                         <span className="badge badge-neutral">Part</span>
                       </td>
-                      <td title={digest ? `SHA-256: ${digest}` : "No CAD digest linked"}>
-                        {digest ? (
-                          <span className="status-signal status-signal--ok">
+                      <td
+                        title={
+                          matchedFile
+                            ? `Verified against ${matchedFile.filename} (SHA-256: ${matchedFile.sha256})`
+                            : digest
+                              ? `Unverified digest (${digest}) — no matching tenant vault SHA-256`
+                              : "No CAD digest linked"
+                        }
+                      >
+                        {matchedFile ? (
+                          <span className="status-signal ok">
                             <span className="dot" />
                             <span>Digest verified</span>
                           </span>
+                        ) : digest ? (
+                          <span className="status-signal warn">
+                            <span className="dot" />
+                            <span>Unverified</span>
+                          </span>
                         ) : (
-                          <span className="status-signal status-signal--neutral">
+                          <span className="status-signal neutral">
                             <span className="dot" />
                             <span>No CAD digest</span>
                           </span>
@@ -1552,11 +1667,18 @@ export function FitChecksView() {
                     <td>
                       <span className="badge badge-teal">Vault File</span>
                     </td>
-                    <td title={`SHA-256: ${f.sha256}`}>
-                      <span className="status-signal status-signal--ok">
-                        <span className="dot" />
-                        <span>SHA-256 tracked</span>
-                      </span>
+                    <td title={f.sha256 ? `SHA-256: ${f.sha256}` : "Missing file SHA-256"}>
+                      {f.sha256 ? (
+                        <span className="status-signal ok">
+                          <span className="dot" />
+                          <span>SHA-256 tracked</span>
+                        </span>
+                      ) : (
+                        <span className="status-signal warn">
+                          <span className="dot" />
+                          <span>Unverified</span>
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1598,10 +1720,10 @@ export function FitChecksView() {
                     const v = (run.verdict || "").toLowerCase();
                     const signalClass =
                       v === "pass"
-                        ? "status-signal--ok"
+                        ? "ok"
                         : v === "warn" || v === "tight"
-                          ? "status-signal--warn"
-                          : "status-signal--err";
+                          ? "warn"
+                          : "err";
                     const inspectRun = () =>
                       inspect({
                         id: run.run_id,

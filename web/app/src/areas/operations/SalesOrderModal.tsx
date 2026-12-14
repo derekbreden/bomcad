@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Box, CheckCircle2, Copy, Plus, Save, ShoppingCart, Tag, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -66,6 +67,7 @@ export interface SalesOrderPrefill {
     qty_ordered: string;
     unit?: string;
     unit_price: string;
+    requested_date?: string;
     configuration_json?: Record<string, unknown> | null;
     configured_sku?: string | null;
     configured_file_id?: string | null;
@@ -100,6 +102,7 @@ interface DraftLine {
   qty_shipped: string;
   unit: string;
   unit_price: string;
+  requested_date: string;
   customMode: boolean;
   configuration_json?: Record<string, unknown> | null;
   configured_sku?: string | null;
@@ -245,7 +248,17 @@ function toPostalAddressOrUndefined(draft: DraftAddress): PostalAddress | undefi
   };
 }
 
-function makeBlankLine(lineNo: number): DraftLine {
+interface CustomerShipToLocationOption {
+  id: string;
+  label: string;
+  recipient_name?: string | null;
+  phone?: string | null;
+  address: PostalAddress;
+  delivery_instructions?: string | null;
+  is_default?: boolean;
+}
+
+function makeBlankLine(lineNo: number, defaultRequestedDate = ""): DraftLine {
   return {
     key: `line-${lineNo}-${Math.random().toString(36).slice(2, 7)}`,
     line_no: lineNo,
@@ -255,6 +268,7 @@ function makeBlankLine(lineNo: number): DraftLine {
     qty_shipped: "0",
     unit: "ea",
     unit_price: "0.00",
+    requested_date: defaultRequestedDate,
     customMode: false,
   };
 }
@@ -297,6 +311,7 @@ export function SalesOrderModal({
   const [billToName, setBillToName] = useState("");
   const [payerName, setPayerName] = useState("");
   const [shipToCustomerId, setShipToCustomerId] = useState("");
+  const [selectedShipToLocId, setSelectedShipToLocId] = useState("");
   const [billToCustomerId, setBillToCustomerId] = useState("");
   const [payerCustomerId, setPayerCustomerId] = useState("");
 
@@ -330,6 +345,31 @@ export function SalesOrderModal({
     () => (payerCustomerId ? findCustomer(payerCustomerId) : selectedCustomerObj),
     [findCustomer, payerCustomerId, selectedCustomerObj],
   );
+
+  const shipToLocationsQuery = useQuery({
+    queryKey: ["crm-ship-to", tenant, customerId],
+    queryFn: async () => {
+      try {
+        const res = (await bomcadApi.listCustomerShipTo(tenant, customerId)) as unknown as {
+          locations?: CustomerShipToLocationOption[];
+        };
+        return Array.isArray(res?.locations) ? res.locations : [];
+      } catch {
+        return [] as CustomerShipToLocationOption[];
+      }
+    },
+    enabled: open && isLiveServerConnected && Boolean(customerId.trim()),
+    retry: false,
+  });
+
+  const customerShipToLocations = shipToLocationsQuery.data ?? [];
+
+  const applyShipToLocation = (loc: CustomerShipToLocationOption) => {
+    setSelectedShipToLocId(loc.id);
+    setShipToCustomerId(customerId);
+    setShipToName(loc.recipient_name?.trim() || loc.label || selectedCustomerObj?.name || "");
+    setShipTo(toDraftAddress(loc.address));
+  };
 
   const itemByKey = useMemo(() => {
     const map = new Map<string, ExtendedItemRecord>();
@@ -401,6 +441,7 @@ export function SalesOrderModal({
     setBillToName(cust.name);
     setPayerName(cust.name);
     setShipToCustomerId(cust.id);
+    setSelectedShipToLocId("");
     setBillToCustomerId(cust.id);
     setPayerCustomerId(cust.id);
   };
@@ -440,6 +481,7 @@ export function SalesOrderModal({
       setBillToName(ord.partners?.bill_to_name ?? fallbackName);
       setPayerName(ord.partners?.payer_name ?? fallbackName);
       setShipToCustomerId(ord.partners?.ship_to_customer_id ?? ord.customer_id);
+      setSelectedShipToLocId("");
       setBillToCustomerId(ord.partners?.bill_to_customer_id ?? ord.customer_id);
       setPayerCustomerId(ord.partners?.payer_customer_id ?? ord.customer_id);
       setBillTo(toDraftAddress(ord.bill_to ?? matchedCust?.billing_address));
@@ -459,6 +501,7 @@ export function SalesOrderModal({
                 qty_shipped: String(l.qty_shipped ?? "0"),
                 unit: normalizeOrderUnit(l.unit),
                 unit_price: String(l.unit_price ?? "0.00"),
+                requested_date: l.requested_date ?? "",
                 customMode: !catalogMatch,
                 configuration_json: l.configuration_json ?? null,
                 configured_sku: l.configured_sku ?? null,
@@ -510,6 +553,7 @@ export function SalesOrderModal({
       setBillToName("");
       setPayerName("");
       setShipToCustomerId("");
+      setSelectedShipToLocId("");
       setBillToCustomerId("");
       setPayerCustomerId("");
     }
@@ -525,6 +569,7 @@ export function SalesOrderModal({
           qty_shipped: "0",
           unit: normalizeOrderUnit(l.unit),
           unit_price: l.unit_price,
+          requested_date: l.requested_date ?? "",
           customMode:
             Boolean(l.is_configured_mto) ||
             !items.some((it) => it.id === l.item_id || it.data.sku === l.item_id),
@@ -696,7 +741,7 @@ export function SalesOrderModal({
         qty_shipped: l.qty_shipped || "0",
         unit: normalizeOrderUnit(l.unit),
         unit_price: priceNum.toFixed(2),
-        requested_date: requestedDate || undefined,
+        requested_date: l.requested_date.trim() || requestedDate || undefined,
         ...(l.configuration_json ? { configuration_json: l.configuration_json } : {}),
         ...(l.configured_sku ? { configured_sku: l.configured_sku } : {}),
         ...(l.configured_file_id ? { configured_file_id: l.configured_file_id } : {}),
@@ -1096,6 +1141,7 @@ export function SalesOrderModal({
                   <th className="align-right" style={{ width: 78 }}>Qty</th>
                   <th style={{ width: 76 }}>Unit</th>
                   <th className="align-right" style={{ width: 140 }}>Unit Price</th>
+                  <th style={{ width: 128 }}>Req. Date</th>
                   <th className="align-right" style={{ width: 105 }}>Extended</th>
                   <th style={{ width: 40 }} aria-label="Remove line" />
                 </tr>
@@ -1277,6 +1323,23 @@ export function SalesOrderModal({
                           </div>
                         )}
                       </td>
+                      <td>
+                        <input
+                          type="date"
+                          className="input mono"
+                          aria-label={`Line ${idx + 1} requested date`}
+                          data-testid={`so-line-req-date-${idx}`}
+                          value={line.requested_date}
+                          onChange={(e) =>
+                            handleUpdateLine(line.key, { requested_date: e.target.value })
+                          }
+                          title={
+                            line.requested_date
+                              ? `Per-line requested ship date (${line.requested_date})`
+                              : `Uses order requested date (${requestedDate || "not set"})`
+                          }
+                        />
+                      </td>
                       <td className="align-right money" style={{ fontWeight: 650 }}>
                         {formatMoney(ext, currency)}
                       </td>
@@ -1298,7 +1361,7 @@ export function SalesOrderModal({
               </tbody>
               <tfoot>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: "right", color: "var(--text-secondary)" }}>
+                  <td colSpan={7} style={{ textAlign: "right", color: "var(--text-secondary)" }}>
                     Order Grand Total
                   </td>
                   <td className="align-right money" data-testid="so-modal-grand-total">
@@ -1332,15 +1395,22 @@ export function SalesOrderModal({
             </div>
 
             <div className="field">
-              <label htmlFor="so-partner-ship-select">Ship-To Account (WE)</label>
-              {customers.length > 0 ? (
+              <label htmlFor="so-partner-ship-select">Ship-To Account / Location (WE)</label>
+              {customers.length > 0 || customerShipToLocations.length > 0 ? (
                 <select
                   id="so-partner-ship-select"
                   data-testid="so-partner-ship-select"
                   className="select"
-                  value={shipToCustomerId}
+                  value={selectedShipToLocId ? `loc:${selectedShipToLocId}` : shipToCustomerId}
                   onChange={(e) => {
                     const val = e.target.value;
+                    if (val.startsWith("loc:")) {
+                      const locId = val.slice(4);
+                      const loc = customerShipToLocations.find((l) => l.id === locId);
+                      if (loc) applyShipToLocation(loc);
+                      return;
+                    }
+                    setSelectedShipToLocId("");
                     setShipToCustomerId(val);
                     const c = findCustomer(val);
                     if (c) {
@@ -1350,17 +1420,34 @@ export function SalesOrderModal({
                   }}
                 >
                   <option value="">Same as Sold-To</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.data.name} ({c.data.code || c.id})
-                    </option>
-                  ))}
+                  {customerShipToLocations.length > 0 && (
+                    <optgroup label="Customer Ship-To Locations">
+                      {customerShipToLocations.map((loc) => (
+                        <option key={loc.id} value={`loc:${loc.id}`}>
+                          {loc.label}
+                          {loc.is_default ? " (Default)" : ""}
+                          {loc.address?.city
+                            ? ` — ${loc.address.city}${loc.address.state ? `, ${loc.address.state}` : ""}`
+                            : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {customers.length > 0 && (
+                    <optgroup label="Customer Accounts">
+                      {customers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.data.name} ({c.data.code || c.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               ) : null}
               <input
                 id="so-partner-ship"
                 className="input"
-                style={{ marginTop: customers.length > 0 ? 4 : 0 }}
+                style={{ marginTop: customers.length > 0 || customerShipToLocations.length > 0 ? 4 : 0 }}
                 value={shipToName}
                 onChange={(e) => setShipToName(e.target.value)}
                 placeholder="Receiving facility or dock name"
@@ -1457,6 +1544,36 @@ export function SalesOrderModal({
               </button>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {customerShipToLocations.length > 0 && (
+                <div className="field">
+                  <label htmlFor="so-ship-to-saved-loc">Saved Ship-To Location</label>
+                  <select
+                    id="so-ship-to-saved-loc"
+                    data-testid="so-ship-to-location-select"
+                    className="select"
+                    value={selectedShipToLocId}
+                    onChange={(e) => {
+                      const locId = e.target.value;
+                      if (!locId) {
+                        setSelectedShipToLocId("");
+                        return;
+                      }
+                      const loc = customerShipToLocations.find((l) => l.id === locId);
+                      if (loc) applyShipToLocation(loc);
+                    }}
+                  >
+                    <option value="">Custom / Customer Default</option>
+                    {customerShipToLocations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        {loc.label}
+                        {loc.is_default ? " (Default)" : ""}
+                        {loc.address?.street ? ` · ${loc.address.street}` : ""}
+                        {loc.address?.city ? `, ${loc.address.city}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="field">
                 <label htmlFor="so-ship-street">Street</label>
                 <input

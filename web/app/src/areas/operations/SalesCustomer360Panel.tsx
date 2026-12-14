@@ -12,7 +12,7 @@ import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
-import type { CustomerContactRecord, CustomerRecord, InspectedRecord, PostalAddress } from "../../types/domain";
+import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
 import type { ExtendedCustomerRecord } from "./SalesOrderModal";
 
 export interface SalesCustomer360PanelProps {
@@ -124,6 +124,7 @@ export function SalesCustomer360Panel({
   const caps = useCapabilities();
   const canEditCustomers = !caps.is_agent && (caps.can_write_sales || caps.can_manage_credit_and_blocks || caps.is_admin);
   const canWriteSales = !caps.is_agent && (caps.can_write_sales || caps.is_admin);
+  const canRequestRelease = !caps.is_agent && (caps.can_write_sales || caps.can_write_draft || caps.is_admin);
   const canManageOwner = !caps.is_agent && (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
   const canCreateRma = !caps.is_agent && (caps.can_write_sales || caps.can_manage_quality || caps.is_admin);
   const canReceiveRma = !caps.is_agent && (caps.can_post_stock || caps.can_manage_quality || caps.is_admin);
@@ -167,11 +168,14 @@ export function SalesCustomer360Panel({
   const [savingShipTo, setSavingShipTo] = useState(false);
 
   const [newBlanketOpen, setNewBlanketOpen] = useState(false);
-  const [bForm, setBForm] = useState({ poNum: "", from: todayIsoDate(), until: addDays(todayIsoDate(), 180), itemId: "", desc: "", qty: "100", price: "50.00" });
+  const [bForm, setBForm] = useState({ poNum: "", from: todayIsoDate(), until: addDays(todayIsoDate(), 180) });
+  const [bLines, setBLines] = useState<Array<{ key: string; itemId: string; desc: string; qty: string; price: string }>>([
+    { key: "bl-1", itemId: "", desc: "", qty: "100", price: "50.00" },
+  ]);
   const [savingBlanket, setSavingBlanket] = useState(false);
   const [releaseTarget, setReleaseTarget] = useState<CrmBlanketOrderDto | null>(null);
   const [releaseDate, setReleaseDate] = useState(() => addDays(todayIsoDate(), 14));
-  const [releaseQty, setReleaseQty] = useState("10");
+  const [releaseLineQtys, setReleaseLineQtys] = useState<Record<number, string>>({});
   const [releasingBlanket, setReleasingBlanket] = useState(false);
 
   const [newRmaOpen, setNewRmaOpen] = useState(false);
@@ -273,6 +277,14 @@ export function SalesCustomer360Panel({
     retry: false,
   });
 
+  const catalogItemsQuery = useQuery({
+    queryKey: ["master-items-sales", tenant],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(tenant, "items", { company, limit: 250 }),
+    enabled: isLiveServerConnected && (innerTab === "blanket" || innerTab === "rmas"),
+    retry: false,
+  });
+  const catalogItems = useMemo(() => (catalogItemsQuery.data?.items ?? []).filter((it) => !it.archived), [catalogItemsQuery.data]);
+
   useEffect(() => {
     setOwnerSelect(shipToQuery.data?.account_owner?.owner_user_id ?? "");
   }, [shipToQuery.data?.account_owner?.owner_user_id, selectedCustomerId]);
@@ -290,6 +302,11 @@ export function SalesCustomer360Panel({
   const c360 = customer360Query.data ?? null;
   const customerBlankets = useMemo(() => (blanketOrdersQuery.data?.blanket_orders ?? []).filter((b) => !selectedCustomerId || b.customer_id === selectedCustomerId), [blanketOrdersQuery.data, selectedCustomerId]);
   const customerRmas = useMemo(() => (rmasQuery.data?.rmas ?? []).filter((r) => !selectedCustomerId || r.customer_id === selectedCustomerId), [rmasQuery.data, selectedCustomerId]);
+  const customerOrders = useMemo(() => c360?.orders ?? [], [c360]);
+  const selectedRmaOrder = useMemo(
+    () => customerOrders.find((o) => o.id === rmaForm.soId) ?? null,
+    [customerOrders, rmaForm.soId],
+  );
 
   const inspectCustomer360 = () => {
     if (!c360) return;
@@ -479,36 +496,91 @@ export function SalesCustomer360Panel({
 
   const handleCreateBlanket = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomerId || !bForm.poNum.trim() || !bForm.itemId.trim()) return;
+    const validLines = bLines
+      .filter((l) => l.itemId.trim())
+      .map((l) => ({
+        item_id: l.itemId.trim(),
+        description: l.desc.trim() || undefined,
+        agreed_qty: Math.max(1, parseDecimal(l.qty)).toString(),
+        unit_price: Math.max(0, parseDecimal(l.price)).toFixed(2),
+        unit: "ea",
+      }));
+    if (!selectedCustomerId || !bForm.poNum.trim() || validLines.length === 0) {
+      onToast({ tone: "error", title: "Enter a Blanket PO # and select at least one item." });
+      return;
+    }
     setSavingBlanket(true);
     try {
       await bomcadApi.createBlanketOrder(tenant, {
         company, customer_id: selectedCustomerId, blanket_po_number: bForm.poNum.trim(),
         valid_from: bForm.from, valid_until: bForm.until,
-        lines: [{ item_id: bForm.itemId.trim(), description: bForm.desc.trim() || undefined, agreed_qty: Math.max(1, parseDecimal(bForm.qty)).toString(), unit_price: Math.max(0, parseDecimal(bForm.price)).toFixed(2), unit: "ea" }],
+        lines: validLines,
       });
       await invalidate(["crm-blanket-orders", tenant]);
-      setBForm((p) => ({ ...p, poNum: "", itemId: "", desc: "" }));
+      setBForm((p) => ({ ...p, poNum: "" }));
+      setBLines([{ key: `bl-${Date.now()}`, itemId: "", desc: "", qty: "100", price: "50.00" }]);
       setNewBlanketOpen(false);
-      onToast({ tone: "ok", title: "Blanket PO created" });
+      onToast({ tone: "ok", title: "Blanket PO created", detail: `${validLines.length} line(s) registered.` });
     } catch (err) { onError("Create blanket PO", err); } finally { setSavingBlanket(false); }
+  };
+
+  const openReleaseBlanket = (b: CrmBlanketOrderDto) => {
+    setReleaseTarget(b);
+    const nextQtys: Record<number, string> = {};
+    for (const line of b.lines) {
+      const rem = parseDecimal(line.remaining_qty);
+      nextQtys[line.line_no] = rem > 0 ? String(rem) : "0";
+    }
+    setReleaseLineQtys(nextQtys);
+    const preferred = addDays(todayIsoDate(), 14);
+    const clamped = preferred < b.valid_from ? b.valid_from : preferred > b.valid_until ? b.valid_until : preferred;
+    setReleaseDate(clamped);
   };
 
   const handleReleaseBlanket = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!releaseTarget || !releaseTarget.lines[0]) return;
+    if (!releaseTarget) return;
+    const linesToRelease = releaseTarget.lines
+      .map((line) => ({
+        line_no: line.line_no,
+        item_id: line.item_id,
+        qtyNum: parseDecimal(releaseLineQtys[line.line_no] ?? "0"),
+        remNum: parseDecimal(line.remaining_qty),
+      }))
+      .filter((l) => l.qtyNum > 0);
+    if (linesToRelease.length === 0) {
+      onToast({ tone: "error", title: "Enter a release quantity for at least one line." });
+      return;
+    }
+    const overLine = linesToRelease.find((l) => l.qtyNum > l.remNum);
+    if (overLine) {
+      onToast({
+        tone: "error",
+        title: `Release qty exceeds remaining balance on ${overLine.item_id}`,
+        detail: `Max remaining: ${overLine.remNum}.`,
+      });
+      return;
+    }
     setReleasingBlanket(true);
     try {
-      const line = releaseTarget.lines[0];
       const res = (await bomcadApi.releaseBlanketOrder(tenant, releaseTarget.id, {
-        company, requested_date: releaseDate,
-        lines: [{ line_no: line.line_no, item_id: line.item_id, release_qty: Math.max(1, parseDecimal(releaseQty)).toString() }],
+        company,
+        requested_date: releaseDate,
+        lines: linesToRelease.map((l) => ({
+          line_no: l.line_no,
+          item_id: l.item_id,
+          release_qty: String(l.qtyNum),
+        })),
       })) as Record<string, unknown>;
       await invalidate(["crm-blanket-orders", tenant], ["master-sales-orders", tenant], ["sales-customer-360", tenant]);
       const soObj = (res.sales_order ?? res.order ?? {}) as Record<string, unknown>;
       const soId = typeof soObj.id === "string" ? soObj.id : typeof res.sales_order_id === "string" ? res.sales_order_id : "";
       setReleaseTarget(null);
-      onToast({ tone: "ok", title: soId ? `Released Sales Order ${soId}` : "Blanket release created" });
+      onToast({
+        tone: "ok",
+        title: soId ? `Released Sales Order ${soId}` : "Blanket release created",
+        detail: `${linesToRelease.length} line(s) scheduled for ${releaseDate}.`,
+      });
     } catch (err) { onError("Release blanket PO", err); } finally { setReleasingBlanket(false); }
   };
 
@@ -622,7 +694,7 @@ export function SalesCustomer360Panel({
                           overflow={[
                             ...(caps.can_write_sales ? [{ label: "New Sales Order", onClick: () => onCreateOrderForCustomer(entry.id) }] : []),
                             { label: "Open AR (FBL5N)", onClick: onOpenBooksReceivables },
-                            ...(!caps.can_manage_credit_and_blocks && (c.credit_hold || c.delivery_block || c.billing_block)
+                            ...(!caps.can_manage_credit_and_blocks && canRequestRelease && (c.credit_hold || c.delivery_block || c.billing_block)
                               ? [{ label: "Request Finance Release", dividerBefore: true, onClick: () => onRequestFinanceRelease ? onRequestFinanceRelease(entry.id, c.name) : onToast({ tone: "info", title: `Finance release requested for ${c.name}` }) }]
                               : []),
                           ]}
@@ -660,7 +732,7 @@ export function SalesCustomer360Panel({
               {selectedEntry && canEditCustomers && (
                 <button type="button" className="btn" data-testid="customer-360-edit-btn" onClick={() => openEditCustomer(selectedEntry)}><Edit3 size={13} /><span>Edit Account</span></button>
               )}
-              {!caps.can_manage_credit_and_blocks && (c360?.credit.credit_hold || c360?.customer.delivery_block || c360?.customer.billing_block) && (
+              {!caps.can_manage_credit_and_blocks && canRequestRelease && (c360?.credit.credit_hold || c360?.customer.delivery_block || c360?.customer.billing_block) && (
                 <button
                   type="button" className="btn" data-testid="customer-360-request-release-btn"
                   onClick={() => {
@@ -1182,17 +1254,117 @@ export function SalesCustomer360Panel({
               </div>
 
               {newBlanketOpen && canWriteSales && (
-                <form onSubmit={(e) => void handleCreateBlanket(e)} className="card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+                <form onSubmit={(e) => void handleCreateBlanket(e)} className="card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
                   <div className="form-grid">
-                    <input className="input mono" value={bForm.poNum} onChange={(e) => setBForm((p) => ({ ...p, poNum: e.target.value }))} required placeholder="Blanket PO # (e.g. BPO-2026-01)" />
-                    <input type="date" className="input mono" value={bForm.from} onChange={(e) => setBForm((p) => ({ ...p, from: e.target.value }))} required aria-label="Valid from" />
-                    <input type="date" className="input mono" value={bForm.until} onChange={(e) => setBForm((p) => ({ ...p, until: e.target.value }))} required aria-label="Valid until" />
-                    <input className="input mono" value={bForm.itemId} onChange={(e) => setBForm((p) => ({ ...p, itemId: e.target.value }))} required placeholder="Item ID / SKU" />
-                    <input className="input" value={bForm.desc} onChange={(e) => setBForm((p) => ({ ...p, desc: e.target.value }))} placeholder="Description (optional)" />
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                      <input type="number" min={1} className="input mono num" value={bForm.qty} onChange={(e) => setBForm((p) => ({ ...p, qty: e.target.value }))} required placeholder="Agreed Qty" />
-                      <input type="number" step="0.01" min={0} className="input mono num" value={bForm.price} onChange={(e) => setBForm((p) => ({ ...p, price: e.target.value }))} required placeholder="Unit Price" />
+                    <div className="field">
+                      <label htmlFor="blanket-po-num">Blanket PO #</label>
+                      <input id="blanket-po-num" className="input mono" value={bForm.poNum} onChange={(e) => setBForm((p) => ({ ...p, poNum: e.target.value }))} required placeholder="e.g. BPO-2026-01" />
                     </div>
+                    <div className="field">
+                      <label htmlFor="blanket-from">Valid From</label>
+                      <input id="blanket-from" type="date" className="input mono" value={bForm.from} onChange={(e) => setBForm((p) => ({ ...p, from: e.target.value }))} required />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="blanket-until">Valid Until</label>
+                      <input id="blanket-until" type="date" className="input mono" value={bForm.until} onChange={(e) => setBForm((p) => ({ ...p, until: e.target.value }))} required />
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>Agreement Lines</span>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ fontSize: "var(--text-xs)", padding: "2px 8px" }}
+                        onClick={() => setBLines((prev) => [...prev, { key: `bl-${Date.now()}-${prev.length}`, itemId: "", desc: "", qty: "50", price: "50.00" }])}
+                      >
+                        <Plus size={11} /><span>Add Line</span>
+                      </button>
+                    </div>
+                    {bLines.map((line, idx) => (
+                      <div key={line.key} style={{ display: "grid", gridTemplateColumns: "1.4fr 1.2fr 90px 100px 32px", gap: 6, alignItems: "center" }}>
+                        {catalogItems.length > 0 ? (
+                          <select
+                            className="select"
+                            data-testid={`blanket-item-select-${idx}`}
+                            aria-label={`Blanket line ${idx + 1} item`}
+                            value={line.itemId}
+                            required
+                            onChange={(e) => {
+                              const nextId = e.target.value;
+                              const matched = catalogItems.find((it) => (it.data.id || it.id) === nextId);
+                              setBLines((prev) =>
+                                prev.map((r) =>
+                                  r.key === line.key
+                                    ? {
+                                        ...r,
+                                        itemId: nextId,
+                                        desc: matched ? matched.data.name || matched.data.description || "" : r.desc,
+                                        price:
+                                          matched && parseDecimal(matched.data.default_sell_price) > 0
+                                            ? parseDecimal(matched.data.default_sell_price).toFixed(2)
+                                            : r.price,
+                                      }
+                                    : r,
+                                ),
+                              );
+                            }}
+                          >
+                            <option value="">Select catalog part…</option>
+                            {catalogItems.map((it) => (
+                              <option key={it.id} value={it.data.id || it.id}>
+                                {it.data.sku || it.id} — {it.data.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className="input mono"
+                            data-testid={`blanket-item-input-${idx}`}
+                            value={line.itemId}
+                            onChange={(e) => setBLines((prev) => prev.map((r) => (r.key === line.key ? { ...r, itemId: e.target.value } : r)))}
+                            required
+                            placeholder="Item ID / SKU"
+                          />
+                        )}
+                        <input
+                          className="input"
+                          value={line.desc}
+                          onChange={(e) => setBLines((prev) => prev.map((r) => (r.key === line.key ? { ...r, desc: e.target.value } : r)))}
+                          placeholder="Description (optional)"
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          className="input mono num"
+                          value={line.qty}
+                          onChange={(e) => setBLines((prev) => prev.map((r) => (r.key === line.key ? { ...r, qty: e.target.value } : r)))}
+                          required
+                          placeholder="Qty"
+                          aria-label={`Blanket line ${idx + 1} agreed qty`}
+                        />
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={0}
+                          className="input mono num"
+                          value={line.price}
+                          onChange={(e) => setBLines((prev) => prev.map((r) => (r.key === line.key ? { ...r, price: e.target.value } : r)))}
+                          required
+                          placeholder="Unit Price"
+                          aria-label={`Blanket line ${idx + 1} unit price`}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-icon btn-ghost"
+                          disabled={bLines.length <= 1}
+                          onClick={() => setBLines((prev) => prev.filter((r) => r.key !== line.key))}
+                          aria-label={`Remove blanket line ${idx + 1}`}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                   <div style={{ display: "flex", justifyContent: "flex-end" }}>
                     <button type="submit" className="btn btn-primary" disabled={savingBlanket}>{savingBlanket ? "Saving…" : "Create Blanket PO"}</button>
@@ -1201,13 +1373,86 @@ export function SalesCustomer360Panel({
               )}
 
               {releaseTarget && (
-                <form onSubmit={(e) => void handleReleaseBlanket(e)} className="card" style={{ padding: 12, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "var(--bg-panel)" }}>
-                  <strong className="mono">Release from {releaseTarget.blanket_po_number}</strong>
-                  <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>({releaseTarget.lines[0]?.item_id} · {releaseTarget.lines[0]?.remaining_qty} left)</span>
-                  <input type="number" min={1} className="input mono num" style={{ width: 90 }} value={releaseQty} onChange={(e) => setReleaseQty(e.target.value)} aria-label="Release quantity" />
-                  <input type="date" className="input mono" style={{ width: 150 }} value={releaseDate} onChange={(e) => setReleaseDate(e.target.value)} aria-label="Requested ship date" />
-                  <button type="submit" className="btn btn-primary" disabled={releasingBlanket}>{releasingBlanket ? "Releasing…" : "Create Release SO"}</button>
-                  <button type="button" className="btn" onClick={() => setReleaseTarget(null)}>Cancel</button>
+                <form
+                  onSubmit={(e) => void handleReleaseBlanket(e)}
+                  data-testid="blanket-release-form"
+                  className="card"
+                  style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, background: "var(--bg-panel)" }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <div>
+                      <strong className="mono">Release from {releaseTarget.blanket_po_number}</strong>
+                      <span className="cell-muted" style={{ fontSize: "var(--text-xs)", marginLeft: 8 }}>
+                        Window {releaseTarget.valid_from} → {releaseTarget.valid_until} · Set qty to 0 to skip a line
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <label htmlFor="blanket-release-date" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>Ship Date</label>
+                      <input
+                        id="blanket-release-date"
+                        type="date"
+                        className="input mono"
+                        style={{ width: 150 }}
+                        min={releaseTarget.valid_from}
+                        max={releaseTarget.valid_until}
+                        value={releaseDate}
+                        onChange={(e) => setReleaseDate(e.target.value)}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 54 }}>Line</th>
+                          <th>Part</th>
+                          <th>Description</th>
+                          <th className="align-right" style={{ width: 96 }}>Remaining</th>
+                          <th className="align-right" style={{ width: 120 }}>Release Qty</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {releaseTarget.lines.map((line) => {
+                          const rem = parseDecimal(line.remaining_qty);
+                          return (
+                            <tr key={line.line_no} style={{ cursor: "default" }}>
+                              <td className="mono">{line.line_no}</td>
+                              <td className="mono" style={{ fontWeight: 600 }}>{line.item_id}</td>
+                              <td>{line.description || "—"}</td>
+                              <td className="r mono num">{line.remaining_qty}</td>
+                              <td className="r">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={rem}
+                                  step="any"
+                                  disabled={rem <= 0}
+                                  data-testid={`blanket-release-qty-${line.line_no}`}
+                                  className="input mono num"
+                                  style={{ width: 96 }}
+                                  value={releaseLineQtys[line.line_no] ?? "0"}
+                                  onChange={(e) =>
+                                    setReleaseLineQtys((prev) => ({
+                                      ...prev,
+                                      [line.line_no]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Release quantity for ${line.item_id}`}
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <button type="button" className="btn" onClick={() => setReleaseTarget(null)}>Cancel</button>
+                    <button type="submit" className="btn btn-primary" data-testid="blanket-release-submit-btn" disabled={releasingBlanket}>
+                      {releasingBlanket ? "Releasing…" : "Create Release SO"}
+                    </button>
+                  </div>
                 </form>
               )}
 
@@ -1230,7 +1475,7 @@ export function SalesCustomer360Panel({
                           <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(b.status)}</span></span></td>
                           <td className="r">
                             <RowActionMenu
-                              primary={canWriteSales && parseDecimal(b.remaining_qty) > 0 ? { label: "Release", onClick: () => { setReleaseTarget(b); setReleaseQty(b.lines[0]?.remaining_qty ?? "1"); } } : undefined}
+                              primary={canWriteSales && parseDecimal(b.remaining_qty) > 0 ? { label: "Release", onClick: () => openReleaseBlanket(b) } : undefined}
                               menuLabel={`Actions for ${b.blanket_po_number}`}
                             />
                           </td>
@@ -1258,15 +1503,105 @@ export function SalesCustomer360Panel({
               {newRmaOpen && canCreateRma && (
                 <form onSubmit={(e) => void handleCreateRma(e)} className="card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
                   <div className="form-grid">
-                    <input className="input mono" value={rmaForm.soId} onChange={(e) => setRmaForm((p) => ({ ...p, soId: e.target.value }))} placeholder="Sales Order ID (optional)" />
-                    <input className="input" value={rmaForm.reason} onChange={(e) => setRmaForm((p) => ({ ...p, reason: e.target.value }))} required placeholder="Return reason (e.g. Damaged in transit)" />
-                    <input className="input mono" value={rmaForm.itemId} onChange={(e) => setRmaForm((p) => ({ ...p, itemId: e.target.value }))} required placeholder="Item ID / SKU" />
-                    <div style={{ display: "grid", gridTemplateColumns: "80px 1fr 120px", gap: 6 }}>
-                      <input type="number" min={1} className="input mono num" value={rmaForm.qty} onChange={(e) => setRmaForm((p) => ({ ...p, qty: e.target.value }))} required placeholder="Qty" />
-                      <input type="number" step="0.01" min={0} className="input mono num" value={rmaForm.price} onChange={(e) => setRmaForm((p) => ({ ...p, price: e.target.value }))} placeholder="Unit Price" />
-                      <select className="select" value={rmaForm.disposition} onChange={(e) => setRmaForm((p) => ({ ...p, disposition: e.target.value }))}>
-                        <option value="quarantine">Quarantine</option><option value="restock">Restock</option><option value="scrap">Scrap</option>
+                    <div className="field">
+                      <label htmlFor="rma-so-select">Linked Sales Order</label>
+                      <select
+                        id="rma-so-select"
+                        data-testid="rma-so-select"
+                        className="select"
+                        value={rmaForm.soId}
+                        onChange={(e) => {
+                          const nextSoId = e.target.value;
+                          const matchedSo = customerOrders.find((o) => o.id === nextSoId);
+                          const firstLine = matchedSo?.lines?.[0];
+                          setRmaForm((p) => ({
+                            ...p,
+                            soId: nextSoId,
+                            itemId: firstLine?.item_id ?? p.itemId,
+                            qty: firstLine?.qty_ordered ?? p.qty,
+                            price: firstLine?.unit_price ? parseDecimal(firstLine.unit_price).toFixed(2) : p.price,
+                          }));
+                        }}
+                      >
+                        <option value="">Standalone RMA (No Sales Order)</option>
+                        {customerOrders.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.id} · {o.order_date} · {formatStatusLabel(o.status ?? "confirmed")}
+                            {o.customer_po ? ` · PO ${o.customer_po}` : ""}
+                          </option>
+                        ))}
                       </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="rma-item-select">Return Item / Part</label>
+                      {catalogItems.length > 0 || (selectedRmaOrder?.lines?.length ?? 0) > 0 ? (
+                        <select
+                          id="rma-item-select"
+                          data-testid="rma-item-select"
+                          className="select"
+                          value={rmaForm.itemId}
+                          required
+                          onChange={(e) => {
+                            const nextItem = e.target.value;
+                            const soLine = selectedRmaOrder?.lines?.find((l) => l.item_id === nextItem);
+                            const catItem = catalogItems.find((it) => (it.data.id || it.id) === nextItem);
+                            const nextPrice = soLine?.unit_price
+                              ? parseDecimal(soLine.unit_price).toFixed(2)
+                              : catItem && parseDecimal(catItem.data.default_sell_price) > 0
+                                ? parseDecimal(catItem.data.default_sell_price).toFixed(2)
+                                : rmaForm.price;
+                            setRmaForm((p) => ({
+                              ...p,
+                              itemId: nextItem,
+                              qty: soLine?.qty_ordered ?? p.qty,
+                              price: nextPrice,
+                            }));
+                          }}
+                        >
+                          <option value="">Select part to return…</option>
+                          {selectedRmaOrder && (selectedRmaOrder.lines ?? []).length > 0 && (
+                            <optgroup label={`Lines on ${selectedRmaOrder.id}`}>
+                              {selectedRmaOrder.lines.map((l) => (
+                                <option key={`so-${l.line_no}-${l.item_id}`} value={l.item_id}>
+                                  {l.item_id} — {l.description} ({l.qty_ordered} @ {formatMoney(l.unit_price, selectedRmaOrder.currency)})
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {catalogItems.length > 0 && (
+                            <optgroup label="Catalog Parts">
+                              {catalogItems.map((it) => (
+                                <option key={it.id} value={it.data.id || it.id}>
+                                  {it.data.sku || it.id} — {it.data.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+                      ) : (
+                        <input
+                          id="rma-item-select"
+                          className="input mono"
+                          value={rmaForm.itemId}
+                          onChange={(e) => setRmaForm((p) => ({ ...p, itemId: e.target.value }))}
+                          required
+                          placeholder="Item ID / SKU"
+                        />
+                      )}
+                    </div>
+                    <div className="field">
+                      <label htmlFor="rma-reason">Return Reason</label>
+                      <input id="rma-reason" className="input" value={rmaForm.reason} onChange={(e) => setRmaForm((p) => ({ ...p, reason: e.target.value }))} required placeholder="e.g. Damaged in transit" />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="rma-qty">Qty · Unit Price · Disposition</label>
+                      <div style={{ display: "grid", gridTemplateColumns: "80px 1fr 120px", gap: 6 }}>
+                        <input id="rma-qty" type="number" min={1} className="input mono num" value={rmaForm.qty} onChange={(e) => setRmaForm((p) => ({ ...p, qty: e.target.value }))} required placeholder="Qty" />
+                        <input type="number" step="0.01" min={0} className="input mono num" value={rmaForm.price} onChange={(e) => setRmaForm((p) => ({ ...p, price: e.target.value }))} placeholder="Unit Price" aria-label="RMA unit price" />
+                        <select className="select" value={rmaForm.disposition} onChange={(e) => setRmaForm((p) => ({ ...p, disposition: e.target.value }))} aria-label="RMA disposition">
+                          <option value="quarantine">Quarantine</option><option value="restock">Restock</option><option value="scrap">Scrap</option>
+                        </select>
+                      </div>
                     </div>
                   </div>
                   <div style={{ display: "flex", justifyContent: "flex-end" }}>
@@ -1393,7 +1728,7 @@ export function SalesCustomer360Panel({
                     <span className="issue-tag">Read-Only</span>
                   </div>
                   <div className="issue-desc">Delivery Block: {cForm.deliveryBlock || "None"} · Billing Block: {cForm.billingBlock || "None"}</div>
-                  {(cForm.creditHold || cForm.deliveryBlock || cForm.billingBlock) && (
+                  {canRequestRelease && (cForm.creditHold || cForm.deliveryBlock || cForm.billingBlock) && (
                     <div className="issue-acts">
                       <button type="button" className="btn-link" data-testid="customer-request-finance-release-btn" onClick={() => {
                         setEditorOpen(false);

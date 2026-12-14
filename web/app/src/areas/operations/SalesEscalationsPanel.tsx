@@ -1,10 +1,11 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clock,
+  Download,
   Link2,
   MessageSquare,
   Paperclip,
@@ -14,10 +15,11 @@ import {
   Send,
   Upload,
 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { apiDownloadBinary, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
+import { triggerBlobDownload } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import type { InspectedRecord } from "../../types/domain";
 
@@ -25,6 +27,8 @@ export interface SalesEscalationsPanelProps {
   tenant: string;
   company: string;
   isLiveServerConnected: boolean;
+  focusEscalationId?: string | null;
+  onFocusConsumed?: () => void;
   onOpenOrder: (orderId: string) => void;
   onOpenProposal: (proposalId: string) => void;
   onInspect: (rec: InspectedRecord) => void;
@@ -250,6 +254,8 @@ export function SalesEscalationsPanel({
   tenant,
   company,
   isLiveServerConnected,
+  focusEscalationId,
+  onFocusConsumed,
   onOpenOrder,
   onInspect,
   onToast,
@@ -300,7 +306,29 @@ export function SalesEscalationsPanel({
   const [attachLabel, setAttachLabel] = useState("");
   const [attachFileId, setAttachFileId] = useState("");
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!focusEscalationId) return;
+    setSelectedId(focusEscalationId);
+    onFocusConsumed?.();
+  }, [focusEscalationId, onFocusConsumed]);
+
+  const handleDownloadAttachment = async (att: HubAttachment) => {
+    setDownloadingAttachmentId(att.id);
+    try {
+      const { blob, filename } = await apiDownloadBinary(
+        `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(att.file_id)}`,
+        { method: "GET", accept: "*/*" },
+      );
+      triggerBlobDownload(blob, att.filename || filename);
+    } catch (err) {
+      onError(`Download attachment ${att.filename}`, err);
+    } finally {
+      setDownloadingAttachmentId(null);
+    }
+  };
 
   const [resolveNote, setResolveNote] = useState("");
   const [resolveStatus, setResolveStatus] = useState<"resolved" | "closed">("resolved");
@@ -1450,15 +1478,26 @@ export function SalesEscalationsPanel({
                       }}
                     >
                       <div style={{ minWidth: 0 }}>
-                        <a
-                          href={bomcadApi.getTenantFileUrl(tenant, att.file_id)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mono"
-                          style={{ fontWeight: 600 }}
+                        <button
+                          type="button"
+                          className="btn-link mono"
+                          data-testid={`escalation-attachment-download-${att.id}`}
+                          disabled={downloadingAttachmentId === att.id}
+                          onClick={() => void handleDownloadAttachment(att)}
+                          style={{
+                            fontWeight: 600,
+                            padding: 0,
+                            textAlign: "left",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
                         >
-                          {att.filename}
-                        </a>
+                          <Download size={12} />
+                          <span>
+                            {downloadingAttachmentId === att.id ? "Downloading…" : att.filename}
+                          </span>
+                        </button>
                         <div className="cell-muted">
                           {formatBytes(att.byte_size)}
                           {att.label ? ` · ${att.label}` : ""} · {att.uploaded_by_name}
