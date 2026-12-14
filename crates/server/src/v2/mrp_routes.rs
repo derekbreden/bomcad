@@ -1426,6 +1426,7 @@ pub(crate) fn hydrate_live_tenant_mrp(
         if open_qty <= Decimal::ZERO {
             continue;
         }
+        let effective_in_transit = qty_in_transit.min(open_qty);
         let part_id = PartId::new(&sto.part_id);
         let recv_plant = PlantId::new(&sto.receiving_plant);
         let sup_plant = PlantId::new(&sto.supplying_plant);
@@ -1442,16 +1443,14 @@ pub(crate) fn hydrate_live_tenant_mrp(
             due_date,
             qty: open_qty,
         });
-        // Avoid double-counting in-transit balance already represented by this open STO.
-        if qty_in_transit > Decimal::ZERO
+        if effective_in_transit > Decimal::ZERO
             && let Some(it_qty) = mrp_v2
                 .in_transit_stock
                 .get_mut(&(part_id.clone(), recv_plant.clone()))
         {
-            *it_qty = (*it_qty - qty_in_transit).max(Decimal::ZERO);
+            *it_qty = (*it_qty - effective_in_transit).max(Decimal::ZERO);
         }
-        // Unshipped STO demand pulls on the supplying plant so cross-plant conservation holds.
-        let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
+        let unshipped = (open_qty - effective_in_transit).max(Decimal::ZERO);
         if unshipped > Decimal::ZERO && sup_plant != recv_plant {
             let transit_days = items_by_id
                 .get(&part_id)
@@ -2514,6 +2513,12 @@ pub async fn get_mrp_md04(
             )));
         }
         output = filter_mrp_output_by_plant(&output, plant_id);
+    } else {
+        output.exceptions.retain(|exc| {
+            exc.plant
+                .as_ref()
+                .is_none_or(|pl| principal.actor.can_access_scope(&company, Some(pl)))
+        });
     }
 
     let requested_part_id = query
@@ -2646,6 +2651,7 @@ pub async fn get_mrp_md04(
         if open_qty <= Decimal::ZERO {
             continue;
         }
+        let effective_in_transit = qty_in_transit.min(open_qty);
         let part_id = PartId::new(&sto.part_id);
         let recv_plant = PlantId::new(&sto.receiving_plant);
         let sup_plant = PlantId::new(&sto.supplying_plant);
@@ -2656,7 +2662,7 @@ pub async fn get_mrp_md04(
             stock_by_part_plant
                 .entry((part_id.clone(), recv_plant.clone()))
                 .or_default()
-                .sto_in_transit_in += qty_in_transit;
+                .sto_in_transit_in += effective_in_transit;
         }
         if principal.actor.can_access_scope(&company, Some(&sup_plant)) {
             plant_names
@@ -2681,12 +2687,13 @@ pub async fn get_mrp_md04(
                 "receiving_plant": sto.receiving_plant,
                 "to_plant_id": sto.receiving_plant,
                 "qty_ordered": qty_ordered.normalize().to_string(),
-                "qty_in_transit": qty_in_transit.normalize().to_string(),
+                "qty_in_transit": effective_in_transit.normalize().to_string(),
                 "qty_received": qty_received.normalize().to_string(),
                 "open_qty": open_qty.normalize().to_string(),
                 "due_date": sto.due_date,
                 "status": sto.status,
                 "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
+                "dest_storage_location": extra.get("dest_storage_location").and_then(|v| v.as_str()),
                 "notes": extra.get("notes").and_then(|v| v.as_str()),
             }));
         }

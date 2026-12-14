@@ -367,6 +367,18 @@ pub fn ingest_receipt(ws: &BooksWorkspace, req: IngestReceiptRequest) -> ErpResu
     Ok(rec)
 }
 
+fn build_receipt_split_dimensions(
+    job_or_wbs: Option<&str>,
+    is_ag_farm: bool,
+) -> Option<DimensionTags> {
+    let tag = job_or_wbs.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut dims = DimensionTags::new().with_job_id(tag);
+    if is_ag_farm {
+        dims = dims.with_enterprise(tag);
+    }
+    Some(dims)
+}
+
 /// Approves a reviewed receipt: either attaches to an existing journal/bill (zero extra expense)
 /// or posts a balanced single/split expense journal across one or more categories/jobs.
 pub fn approve_receipt(
@@ -452,6 +464,8 @@ pub fn approve_receipt(
             ));
         }
 
+        let is_ag_farm = crate::reports::is_ag_farm_workspace(ws, &catalog);
+
         // Paying via 2100 Accounts Payable (`AccountRole::Payable`) creates a real AP subledger bill
         // (`books.bill_recorded` + `ap.invoice_posted`) so AP aging ties 1:1 with GL 2100.
         if pay_acct.role == AccountRole::Payable
@@ -461,11 +475,7 @@ pub fn approve_receipt(
             let bill_lines: Vec<BillLineInput> = validated_splits
                 .iter()
                 .map(|(cat, amt, wbs_opt, memo)| {
-                    let dimensions = wbs_opt
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|w| DimensionTags::new().with_job_id(w));
+                    let dimensions = build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm);
                     BillLineInput {
                         account_code: cat.code.as_str().to_string(),
                         amount: *amt,
@@ -507,6 +517,9 @@ pub fn approve_receipt(
                     && !wbs.trim().is_empty()
                 {
                     jl = jl.with_wbs(Some(WbsId::new(wbs.trim())));
+                }
+                if let Some(dims) = build_receipt_split_dimensions(wbs_opt.as_deref(), is_ag_farm) {
+                    jl = jl.with_dimensions(dims);
                 }
                 lines.push(jl);
             }
@@ -3082,5 +3095,155 @@ mod tests {
                 assert_eq!(rec.extracted.confidence, "high");
             }
         }
+    }
+
+    #[test]
+    fn ag_farm_receipt_job_or_wbs_populates_enterprise_dimension_and_enterprise_pnl() {
+        use crate::reports::dimension_profit_and_loss;
+        use crate::types::AccountingBasis;
+
+        let (_dir, ws) = open_ag_farm_workspace();
+        let owner = ActionSignOff::owner_confirmed("jerry");
+
+        // 1. Direct bank-paid receipt tagged with crop enterprise in job_or_wbs.
+        let cash_rcpt = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "seed-corn-direct.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Pioneer Seed\nDate: 2026-04-08\nHybrid Seed Corn\nTOTAL $12,400.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let cash_approved = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: cash_rcpt.receipt_id,
+                date: NaiveDate::from_ymd_opt(2026, 4, 8).unwrap(),
+                vendor: "Pioneer Seed".into(),
+                paid_from_account: "1100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6260".into(),
+                    amount: "12400.00".parse().unwrap(),
+                    job_or_wbs: Some("CORN-2026".into()),
+                    memo: "North 80 seed corn".into(),
+                }],
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+
+        let cash_je = crate::accounts::find_existing_journal(
+            &ws,
+            cash_approved.journal_entry_id.as_deref().unwrap(),
+        )
+        .unwrap()
+        .expect("direct receipt journal");
+        let seed_line = cash_je
+            .entry
+            .lines
+            .iter()
+            .find(|l| l.account.as_str() == "6260")
+            .expect("6260 seed line");
+        assert_eq!(seed_line.wbs.as_ref().map(|w| w.as_str()), Some("CORN-2026"));
+        let seed_dims = seed_line.dimensions.as_ref().expect("seed dimensions");
+        assert_eq!(seed_dims.job_id.as_deref(), Some("CORN-2026"));
+        assert_eq!(seed_dims.enterprise.as_deref(), Some("CORN-2026"));
+
+        // 2. AP-bill receipt tagged with enterprise in job_or_wbs.
+        let ap_rcpt = ingest_receipt(
+            &ws,
+            IngestReceiptRequest {
+                filename: "beans-chem-ap.txt".into(),
+                mime_type: "text/plain".into(),
+                content_base64: None,
+                raw_text: Some(
+                    "Nutrien Ag\nDate: 2026-05-12\nSoybean Herbicide\nTOTAL $3,200.00".into(),
+                ),
+                search_statement_account: None,
+                sign_off: owner.clone(),
+            },
+        )
+        .unwrap();
+        let ap_approved = approve_receipt(
+            &ws,
+            ApproveReceiptRequest {
+                receipt_id: ap_rcpt.receipt_id,
+                date: NaiveDate::from_ymd_opt(2026, 5, 12).unwrap(),
+                vendor: "Nutrien Ag".into(),
+                paid_from_account: "2100".into(),
+                attach_only_to_journal_id: None,
+                link_statement_line_id: None,
+                splits: vec![ReceiptSplitLine {
+                    category_account: "6110".into(),
+                    amount: "3200.00".parse().unwrap(),
+                    job_or_wbs: Some("BEANS-2026".into()),
+                    memo: "Soybean herbicide".into(),
+                }],
+                sign_off: owner,
+            },
+        )
+        .unwrap();
+
+        let ap_je = crate::accounts::find_existing_journal(
+            &ws,
+            ap_approved.journal_entry_id.as_deref().unwrap(),
+        )
+        .unwrap()
+        .expect("AP bill receipt journal");
+        let chem_line = ap_je
+            .entry
+            .lines
+            .iter()
+            .find(|l| l.account.as_str() == "6110")
+            .expect("6110 chemical line");
+        let chem_dims = chem_line.dimensions.as_ref().expect("chemical dimensions");
+        assert_eq!(chem_dims.job_id.as_deref(), Some("BEANS-2026"));
+        assert_eq!(chem_dims.enterprise.as_deref(), Some("BEANS-2026"));
+
+        // 3. Enterprise P&L surfaces the tagged farm receipt under CORN-2026 on cash basis
+        //    and both CORN-2026 and BEANS-2026 on accrual basis.
+        let cash_ent = dimension_profit_and_loss(
+            &ws,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            AccountingBasis::Cash,
+            "enterprise",
+        )
+        .unwrap();
+        let corn_cash = cash_ent
+            .columns
+            .iter()
+            .find(|c| c.dimension_value == "CORN-2026")
+            .expect("CORN-2026 column in cash enterprise P&L");
+        assert_eq!(
+            corn_cash.total_operating_expenses,
+            "12400.00".parse::<Decimal>().unwrap()
+        );
+
+        let accrual_ent = dimension_profit_and_loss(
+            &ws,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            AccountingBasis::Accrual,
+            "enterprise",
+        )
+        .unwrap();
+        let beans_accrual = accrual_ent
+            .columns
+            .iter()
+            .find(|c| c.dimension_value == "BEANS-2026")
+            .expect("BEANS-2026 column in accrual enterprise P&L");
+        assert_eq!(
+            beans_accrual.total_operating_expenses,
+            "3200.00".parse::<Decimal>().unwrap()
+        );
     }
 }

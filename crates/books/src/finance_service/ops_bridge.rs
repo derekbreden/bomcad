@@ -80,11 +80,19 @@ pub fn execute_books_op(
         Some(&[Permission::ClosePeriod])
     } else if matches!(
         op_trimmed,
+        "books.invoices.credit" | "books.invoice.credit"
+    ) {
+        Some(&[
+            Permission::PostJournal,
+            Permission::ManageFinanceMaster,
+            Permission::Admin,
+        ])
+    } else if matches!(
+        op_trimmed,
         "books.invoices.create"
             | "books.invoice.create"
             | "books.invoices.send"
             | "books.invoice.send"
-            | "books.invoices.credit"
             | "books.payments.link"
             | "books.service.batch_invoice"
     ) {

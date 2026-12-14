@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -15,10 +15,11 @@ use bomcad_erp_core::{
     ErpResult, EventEnvelope, EventFilter, EventStore, FiscalPeriod, InvoiceKind, JournalEntry,
     JournalLine, PartId, PartyTaxInfo, TaxInvoice, TaxInvoiceLine, Unit, accounts,
 };
+use bomcad_master::BusinessProfile;
 
 use crate::accounts::{
-    AccountRole, CreateAccountRequest, build_finance_engine, create_account, load_accounts_catalog,
-    require_active_account, resolve_account_by_role, small_biz_accounts,
+    AccountRole, BooksAccount, CreateAccountRequest, build_finance_engine, create_account,
+    load_accounts_catalog, require_active_account, resolve_account_by_role, small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
@@ -863,6 +864,12 @@ pub fn import_payroll_register_v2(
             Some("Schedule C Line 26 / Schedule F Line 22"),
         )?;
     }
+    let is_ag_farm_profile = ws.business_profile() == Some(BusinessProfile::AgFarm);
+    let employer_tax_exp_acct = if is_ag_farm_profile {
+        resolve_ag_farm_taxes_account(&catalog).unwrap_or_else(|| payroll_exp_acct.clone())
+    } else {
+        payroll_exp_acct.clone()
+    };
     let ccy = ws.currency();
 
     let mut total_gross_wages = Decimal::ZERO;
@@ -1020,7 +1027,7 @@ pub fn import_payroll_register_v2(
         }
         if nl.employer_taxes > Decimal::ZERO {
             let mut dims = DimensionTags::new()
-                .with_tax_line_hint(if is_form_943 {
+                .with_tax_line_hint(if is_form_943 || is_ag_farm_profile {
                     "Schedule F Line 29 (Form 943 Employer Payroll Taxes)"
                 } else {
                     "Schedule C Line 23 (Form 941 Employer Payroll Taxes)"
@@ -1031,7 +1038,7 @@ pub fn import_payroll_register_v2(
                 dims = dims.with_enterprise(ent.clone());
             }
             let mut l = JournalLine::debit(
-                payroll_exp_acct.clone(),
+                employer_tax_exp_acct.clone(),
                 nl.employer_taxes,
                 ccy,
                 format!(
@@ -1790,6 +1797,29 @@ pub fn fuel_tax_credit_summary(
     })
 }
 
+/// Resolves the Schedule F Line 29 farm taxes expense account on an agricultural chart of accounts.
+fn resolve_ag_farm_taxes_account(
+    catalog: &BTreeMap<AccountCode, BooksAccount>,
+) -> Option<AccountCode> {
+    let default_code = AccountCode::from("6290");
+    if let Some(acct) = catalog.get(&default_code)
+        && acct.active
+        && acct.account_type == AccountType::Expense
+    {
+        return Some(acct.code.clone());
+    }
+    catalog
+        .values()
+        .find(|a| {
+            a.active
+                && a.account_type == AccountType::Expense
+                && a.tax_line_hint
+                    .as_deref()
+                    .is_some_and(|h| h.to_ascii_lowercase().contains("schedule f line 29"))
+        })
+        .map(|a| a.code.clone())
+}
+
 /// Ensures a standard Books account exists in the vault's persisted Chart of Accounts.
 pub(crate) fn ensure_system_books_account(
     ws: &BooksWorkspace,
@@ -2181,5 +2211,133 @@ mod tests {
         assert_eq!(sum.highway_diesel_gallons, dec("800.000"));
         assert_eq!(sum.total_gallons, dec("4500.000"));
         assert_eq!(sum.estimated_form_4136_credit, dec("279.60")); // 1000*0.243 + 200*0.183
+    }
+
+    #[test]
+    fn ag_farm_form_943_payroll_debits_wages_to_6220_and_employer_taxes_to_6290() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_master::MasterStore;
+        use bomcad_platform_db::TenantDb;
+        use crate::reports::build_schedule_f_report;
+        use crate::types::AccountingBasis;
+
+        let tmp = TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&tmp.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("AG943");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            tmp.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "INIT-AG943".into(),
+                date: d(2026, 1, 1),
+                memo: "Opening farm cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("50000.00"),
+                        side: None,
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("50000.00"),
+                        side: None,
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let res = import_payroll_register_v2(
+            &ws,
+            PayrollRegisterImportV2Request {
+                batch_id: "AG943-2026-10".into(),
+                provider_name: "AgPayroll Pro".into(),
+                pay_period_start: d(2026, 10, 1),
+                pay_period_end: d(2026, 10, 15),
+                posting_date: d(2026, 10, 15),
+                bank_account: "1100".into(),
+                lines: vec![
+                    PayrollLineV2Input {
+                        cost_center: "CC-HARVEST".into(),
+                        gross_wages: dec("4000.00"),
+                        employer_taxes: dec("306.00"),
+                        employee_withholdings: dec("600.00"),
+                        net_pay: dec("3400.00"),
+                        is_h2a_exempt: false,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: Some("CORN-2026".into()),
+                    },
+                    PayrollLineV2Input {
+                        cost_center: "CC-H2A".into(),
+                        gross_wages: dec("2500.00"),
+                        employer_taxes: dec("0.00"),
+                        employee_withholdings: dec("0.00"),
+                        net_pay: dec("2500.00"),
+                        is_h2a_exempt: true,
+                        h2a_exempt_wages: None,
+                        enterprise_tag: Some("CORN-2026".into()),
+                    },
+                ],
+                tax_remittance_date: None,
+                payroll_form: "943".into(),
+                is_agricultural_form_943: true,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        assert!(res.is_agricultural_form_943);
+        assert_eq!(res.total_gross_wages, dec("6500.00"));
+        assert_eq!(res.total_employer_taxes, dec("306.00"));
+
+        let engine = build_finance_engine(&ws).unwrap();
+        let tb = engine
+            .trial_balance(ws.store(), ws.company(), d(2026, 10, 31))
+            .unwrap();
+        assert!(tb.is_balanced);
+        assert_eq!(tb.account_debit_minus_credit("6220"), dec("6500.00"));
+        assert_eq!(tb.account_debit_minus_credit("6290"), dec("306.00"));
+        assert_eq!(
+            -tb.account_debit_minus_credit(accounts::EMPLOYER_PAYROLL_TAX_PAYABLE),
+            dec("306.00")
+        );
+        assert_eq!(
+            -tb.account_debit_minus_credit(accounts::WITHHOLDING_TAX_PAYABLE),
+            dec("600.00")
+        );
+        assert_eq!(-tb.account_debit_minus_credit(accounts::TAX_PAYABLE), Decimal::ZERO);
+
+        let sf = build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_amt = |code: &str| {
+            sf.part_ii_expenses
+                .iter()
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+        assert_eq!(line_amt("22"), dec("6500.00"));
+        assert_eq!(line_amt("29"), dec("306.00"));
     }
 }

@@ -931,11 +931,15 @@ fn serialize_ncr(
 }
 
 fn serialize_capa(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
     capa: &Capa,
     meta: Option<&CapaMetaRecord>,
-    opened_by_name: Option<String>,
 ) -> Value {
+    let opened_by_name = resolve_quality_actor_name(state, member_names, &capa.opened_by);
     let first_action = capa.corrective_actions.first();
+    let owner_name =
+        first_action.and_then(|a| resolve_quality_actor_name(state, member_names, &a.owner));
     let linked_eco_id = meta
         .and_then(|m| m.linked_eco_id.as_deref())
         .or_else(|| {
@@ -951,10 +955,12 @@ fn serialize_capa(
                 .and_then(|m| m.action_types.get(&a.action_id))
                 .map(String::as_str)
                 .unwrap_or("corrective");
+            let action_owner_name = resolve_quality_actor_name(state, member_names, &a.owner);
             json!({
                 "action_id": a.action_id,
                 "description": a.description,
                 "owner": a.owner,
+                "owner_name": action_owner_name,
                 "due_date": a.due_date.to_string(),
                 "completed_at": a.completed_at.map(|d| d.to_string()),
                 "linked_eco_id": a.linked_eco_id,
@@ -977,6 +983,7 @@ fn serialize_capa(
         "root_cause": capa.root_cause,
         "corrective_action": first_action.map(|a| a.description.as_str()).unwrap_or(""),
         "owner": first_action.map(|a| a.owner.as_str()),
+        "owner_name": owner_name,
         "due_date": first_action.map(|a| a.due_date.to_string()),
         "corrective_actions": actions_json,
         "containment_action": capa.containment_action,
@@ -2817,11 +2824,7 @@ async fn get_quality_capas(
     let member_names = build_member_display_name_map(&state, &tenant);
     let capas: Vec<Value> = list
         .into_iter()
-        .map(|c| {
-            let opened_by_name =
-                resolve_quality_actor_name(&state, Some(&member_names), &c.opened_by);
-            serialize_capa(c, capa_meta.get(c.id.as_str()), opened_by_name)
-        })
+        .map(|c| serialize_capa(&state, Some(&member_names), c, capa_meta.get(c.id.as_str())))
         .collect();
     ok_v2(json!({
         "company": company.as_str(),
@@ -3144,9 +3147,9 @@ async fn post_quality_capa(
         }),
     );
 
-    let opened_by_name = resolve_quality_actor_name(&state, None, &capa_record.opened_by);
+    let member_names = build_member_display_name_map(&state, &tenant);
     created_v2(json!({
-        "capa": serialize_capa(&capa_record, Some(&capa_meta), opened_by_name),
+        "capa": serialize_capa(&state, Some(&member_names), &capa_record, Some(&capa_meta)),
     }))
 }
 
@@ -3757,9 +3760,9 @@ async fn post_quality_capa_complete_action(
         }),
     );
 
-    let opened_by_name = resolve_quality_actor_name(&state, None, &updated.opened_by);
+    let member_names = build_member_display_name_map(&state, &tenant);
     ok_v2(json!({
-        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
+        "capa": serialize_capa(&state, Some(&member_names), &updated, capa_meta.get(updated.id.as_str())),
     }))
 }
 
@@ -3934,9 +3937,9 @@ async fn patch_quality_capa_8d(
         }),
     );
 
-    let opened_by_name = resolve_quality_actor_name(&state, None, &updated.opened_by);
+    let member_names = build_member_display_name_map(&state, &tenant);
     ok_v2(json!({
-        "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
+        "capa": serialize_capa(&state, Some(&member_names), &updated, capa_meta.get(updated.id.as_str())),
     }))
 }
 
@@ -4119,9 +4122,9 @@ async fn post_quality_capa_verify_close(
         }),
     );
 
-    let opened_by_name = resolve_quality_actor_name(&state, None, &out.capa.opened_by);
+    let member_names = build_member_display_name_map(&state, &tenant);
     ok_v2(json!({
-        "capa": serialize_capa(&out.capa, capa_meta.get(out.capa.id.as_str()), opened_by_name),
+        "capa": serialize_capa(&state, Some(&member_names), &out.capa, capa_meta.get(out.capa.id.as_str())),
         "closed_ncrs": out.closed_ncrs,
     }))
 }
@@ -4499,13 +4502,13 @@ async fn post_quality_capa_spawn_eco(
     )?;
 
     let capa_meta = load_capa_meta(&db, &company)?;
-    let opened_by_name = resolve_quality_actor_name(&state, None, &capa.opened_by);
+    let member_names = build_member_display_name_map(&state, &tenant);
     created_v2(json!({
         "eco_id": eco.eco_id,
         "eco": eco,
         "workflow_version": workflow_version,
         "linked_eco_id": eco.eco_id,
-        "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str()), opened_by_name),
+        "capa": serialize_capa(&state, Some(&member_names), &capa, capa_meta.get(capa.id.as_str())),
     }))
 }
 
@@ -5776,10 +5779,104 @@ mod tests {
         .await;
         assert_eq!(st_capa, StatusCode::CREATED, "{capa_res}");
         assert_eq!(capa_res["data"]["capa"]["opened_by_name"], "Quinn Quality");
-
-        // Unknown raw UUID stays null instead of leaking an internal ID; human names pass through.
+        assert_eq!(capa_res["data"]["capa"]["owner"], qa.user_id);
+        assert_eq!(capa_res["data"]["capa"]["owner_name"], "Quinn Quality");
         assert_eq!(
-            resolve_quality_actor_name(&state, None, "01944b5e-1111-7000-8000-000000000001"),
+            capa_res["data"]["capa"]["corrective_actions"][0]["owner_name"],
+            "Quinn Quality"
+        );
+
+        let unknown_uuid = "01944b5e-1111-7000-8000-000000000001";
+        let (st_multi, multi_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ncr-name-org/quality/capas",
+            &qa_cookie,
+            Some(json!({
+                "company": "NN01",
+                "ncr_id": ncr_id,
+                "root_cause": "Fixture wear on secondary station",
+                "corrective_actions": [
+                    {
+                        "action_id": "CA-MEMBER",
+                        "description": "Re-machine datum pin",
+                        "owner": qa.user_id
+                    },
+                    {
+                        "action_id": "CA-HUMAN",
+                        "description": "Update operator checklist",
+                        "owner": "Kelly Chen"
+                    },
+                    {
+                        "action_id": "CA-UNKNOWN",
+                        "description": "Audit legacy fixture logs",
+                        "owner": unknown_uuid,
+                        "action_type": "preventive"
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_multi, StatusCode::CREATED, "{multi_res}");
+        let multi_id = multi_res["data"]["capa"]["capa_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let multi_actions = multi_res["data"]["capa"]["corrective_actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(multi_actions[0]["owner_name"], "Quinn Quality");
+        assert_eq!(multi_actions[1]["owner_name"], "Kelly Chen");
+        assert!(multi_actions[2]["owner_name"].is_null(), "{multi_res}");
+        assert!(
+            multi_res["data"]["capa"]["preventive_action_items"][0]["owner_name"].is_null(),
+            "{multi_res}"
+        );
+
+        let (st_capas, capas_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ncr-name-org/quality/capas?company=NN01",
+            &qa_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_capas, StatusCode::OK, "{capas_res}");
+        let listed_multi = capas_res["data"]["capas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["capa_id"] == multi_id)
+            .expect("listed multi-action CAPA");
+        assert_eq!(listed_multi["owner_name"], "Quinn Quality");
+        assert_eq!(
+            listed_multi["corrective_actions"][0]["owner_name"],
+            "Quinn Quality"
+        );
+        assert_eq!(
+            listed_multi["corrective_actions"][1]["owner_name"],
+            "Kelly Chen"
+        );
+        assert!(listed_multi["corrective_actions"][2]["owner_name"].is_null());
+
+        let (st_done, done_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ncr-name-org/quality/capas/{multi_id}/actions/CA-MEMBER/complete"),
+            &qa_cookie,
+            Some(json!({ "company": "NN01" })),
+        )
+        .await;
+        assert_eq!(st_done, StatusCode::OK, "{done_res}");
+        assert_eq!(
+            done_res["data"]["capa"]["corrective_actions"][0]["owner_name"],
+            "Quinn Quality"
+        );
+        assert!(done_res["data"]["capa"]["corrective_actions"][2]["owner_name"].is_null());
+
+        // Unknown raw UUID stays null while human display names pass through unchanged.
+        assert_eq!(
+            resolve_quality_actor_name(&state, None, unknown_uuid),
             None
         );
         assert_eq!(

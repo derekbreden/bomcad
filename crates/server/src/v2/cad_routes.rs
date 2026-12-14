@@ -238,6 +238,125 @@ fn resolve_actor_display_name(
     "Team Member".to_string()
 }
 
+fn build_member_display_name_map(state: &V2State, tenant: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(members) = crate::v2::auth_routes::load_tenant_members_view(state, tenant) {
+        for m in members {
+            let dn = m.display_name.trim();
+            if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(dn) {
+                map.insert(m.user_id, dn.to_string());
+            } else {
+                let email = m.email.trim();
+                if !email.is_empty() && !email.eq_ignore_ascii_case("local-owner") {
+                    map.insert(m.user_id, email.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn resolve_optional_actor_display_name(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    actor_id: &str,
+) -> Option<String> {
+    let trimmed = actor_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = member_names.and_then(|m| m.get(trimmed)) {
+        let dn = name.trim();
+        if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed) {
+        let dn = user.display_name.trim();
+        if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+        let email = user.email.trim();
+        if !email.is_empty() && !email.eq_ignore_ascii_case("local-owner") {
+            return Some(email.to_string());
+        }
+    }
+    if let AuthMode::LocalSingleOwner {
+        owner_user_id,
+        owner_display_name,
+        ..
+    } = state.auth.mode()
+        && trimmed == owner_user_id
+    {
+        let dn = owner_display_name.trim();
+        if !dn.is_empty() && !dn.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if !trimmed.eq_ignore_ascii_case("local-owner") && !is_uuid_like_str(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn serialize_eco_signoff(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    row: &EcoSignoffRow,
+) -> Value {
+    let stored = row.actor_name.trim();
+    let actor_name = if !stored.is_empty()
+        && !stored.eq_ignore_ascii_case("local-owner")
+        && !is_uuid_like_str(stored)
+    {
+        Some(stored.to_string())
+    } else {
+        resolve_optional_actor_display_name(state, member_names, &row.actor_id)
+    };
+    let mut obj = json!({
+        "id": row.id,
+        "eco_id": row.eco_id,
+        "company": row.company.as_str(),
+        "stage_id": row.stage_id,
+        "stage_name": row.stage_name,
+        "role": row.role,
+        "actor_id": row.actor_id,
+        "actor_name": actor_name,
+        "decision": row.decision,
+        "created_at": row.created_at,
+    });
+    if let Some(ref c) = row.comment {
+        obj["comment"] = json!(c);
+    }
+    obj
+}
+
+fn serialize_eco_checklist_item(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    item: &EcoChecklistItemRow,
+) -> Value {
+    let completed_by_name = item
+        .completed_by
+        .as_deref()
+        .and_then(|id| resolve_optional_actor_display_name(state, member_names, id));
+    let mut obj = json!({
+        "id": item.id,
+        "eco_id": item.eco_id,
+        "company": item.company.as_str(),
+        "label": item.label,
+        "required": item.required,
+        "completed": item.completed,
+        "completed_by": item.completed_by,
+        "completed_by_name": completed_by_name,
+        "completed_at": item.completed_at,
+    });
+    if let Some(ref rule_id) = item.linked_rule_id {
+        obj["linked_rule_id"] = json!(rule_id);
+    }
+    obj
+}
+
 fn fmt_money_2dp(d: Decimal) -> String {
     let rounded = d.round_dp(2);
     if rounded.is_zero() {
@@ -1023,7 +1142,16 @@ pub async fn post_cad_compare_eco(
 // 5. SHA-256 Content-Addressed Tenant File Vault + SolidWorks PDM Lifecycle + 2D Balloons
 // ============================================================================
 
-fn tenant_file_to_meta_json(row: &TenantFileRow, tenant: &str) -> Value {
+fn tenant_file_to_meta_json(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    row: &TenantFileRow,
+    tenant: &str,
+) -> Value {
+    let checked_out_by_name = row
+        .checked_out_by
+        .as_deref()
+        .and_then(|id| resolve_optional_actor_display_name(state, member_names, id));
     json!({
         "file_id": row.file_id,
         "company": row.company.as_str(),
@@ -1040,6 +1168,7 @@ fn tenant_file_to_meta_json(row: &TenantFileRow, tenant: &str) -> Value {
         "revision": row.revision,
         "pdm_state": row.pdm_state,
         "checked_out_by": row.checked_out_by,
+        "checked_out_by_name": checked_out_by_name,
         "checked_out_at": row.checked_out_at,
         "supersedes_file_id": row.supersedes_file_id,
         "eco_id": row.eco_id,
@@ -1468,7 +1597,7 @@ async fn post_tenant_file(
         }),
     );
 
-    created_v2(tenant_file_to_meta_json(&row, &tenant))
+    created_v2(tenant_file_to_meta_json(&state, None, &row, &tenant))
 }
 
 async fn get_tenant_files(
@@ -1510,6 +1639,7 @@ async fn get_tenant_files(
         .list_tenant_files(&company, id_filter)
         .map_err(map_erp_err_v2)?;
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     let files: Vec<Value> = rows
         .into_iter()
         .filter(|r| kind_filter.is_none_or(|k| r.linked_entity_kind.as_deref() == Some(k)))
@@ -1519,7 +1649,7 @@ async fn get_tenant_files(
                 .is_none_or(|s| r.pdm_state.eq_ignore_ascii_case(s))
         })
         .filter(|r| doc_filter.is_none_or(|d| r.doc_number.as_deref() == Some(d)))
-        .map(|r| tenant_file_to_meta_json(&r, &tenant))
+        .map(|r| tenant_file_to_meta_json(&state, Some(&member_names), &r, &tenant))
         .collect();
 
     ok_v2(json!({
@@ -1577,9 +1707,11 @@ async fn post_file_checkout(
     if let Some(ref holder) = row.checked_out_by
         && holder != &principal.user_id
     {
+        let holder_label = resolve_optional_actor_display_name(&state, None, holder)
+            .unwrap_or_else(|| "another team member".to_string());
         return Err(ApiV2Err::conflict(format!(
             "File '{}' is already checked out by '{}'",
-            file_id, holder
+            file_id, holder_label
         )));
     }
 
@@ -1596,6 +1728,9 @@ async fn post_file_checkout(
         .map_err(map_erp_err_v2)?
         .ok_or_else(|| ApiV2Err::not_found(format!("file '{file_id}' not found")))?;
 
+    let member_names = build_member_display_name_map(&state, &tenant);
+    let checked_out_by_name =
+        resolve_optional_actor_display_name(&state, Some(&member_names), &principal.user_id);
     state.publish_tenant_event(
         &tenant,
         json!({
@@ -1603,11 +1738,12 @@ async fn post_file_checkout(
             "company": company.as_str(),
             "file_id": file_id,
             "checked_out_by": principal.user_id,
+            "checked_out_by_name": checked_out_by_name,
         }),
     );
 
     ok_v2(json!({
-        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "file": tenant_file_to_meta_json(&state, Some(&member_names), &updated, &tenant),
     }))
 }
 
@@ -1673,9 +1809,11 @@ async fn post_file_checkin(
         && holder != &principal.user_id
         && !principal.actor.roles.contains(&Role::Admin)
     {
+        let holder_label = resolve_optional_actor_display_name(&state, None, holder)
+            .unwrap_or_else(|| "another team member".to_string());
         return Err(ApiV2Err::conflict(format!(
             "File '{}' is checked out by '{}'; only the lock holder or an Admin can check it in",
-            file_id, holder
+            file_id, holder_label
         )));
     }
 
@@ -1785,7 +1923,7 @@ async fn post_file_checkin(
         );
 
         return ok_v2(json!({
-            "file": tenant_file_to_meta_json(&new_row, &tenant),
+            "file": tenant_file_to_meta_json(&state, None, &new_row, &tenant),
             "superseded_file_id": file_id,
         }));
     }
@@ -1826,7 +1964,7 @@ async fn post_file_checkin(
     );
 
     ok_v2(json!({
-        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "file": tenant_file_to_meta_json(&state, None, &updated, &tenant),
     }))
 }
 
@@ -1942,7 +2080,7 @@ async fn post_file_revise(
     );
 
     created_v2(json!({
-        "file": tenant_file_to_meta_json(&new_row, &tenant),
+        "file": tenant_file_to_meta_json(&state, None, &new_row, &tenant),
         "revised_from_file_id": file_id,
     }))
 }
@@ -2041,9 +2179,11 @@ async fn post_file_transition(
         && holder != &principal.user_id
         && target_state == "pending_approval"
     {
+        let holder_label = resolve_optional_actor_display_name(&state, None, holder)
+            .unwrap_or_else(|| "another team member".to_string());
         return Err(ApiV2Err::conflict(format!(
             "File '{}' is checked out by '{}'; check it in before transitioning to '{}'",
-            file_id, holder, target_state
+            file_id, holder_label, target_state
         )));
     }
 
@@ -2099,8 +2239,9 @@ async fn post_file_transition(
         }),
     );
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     ok_v2(json!({
-        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "file": tenant_file_to_meta_json(&state, Some(&member_names), &updated, &tenant),
         "previous_state": prev_state,
         "pdm_state": updated.pdm_state,
     }))
@@ -2123,9 +2264,10 @@ async fn get_file_history(
     let rows = db
         .list_file_history(&company, &file_id)
         .map_err(map_erp_err_v2)?;
+    let member_names = build_member_display_name_map(&state, &tenant);
     let history: Vec<Value> = rows
         .iter()
-        .map(|r| tenant_file_to_meta_json(r, &tenant))
+        .map(|r| tenant_file_to_meta_json(&state, Some(&member_names), r, &tenant))
         .collect();
 
     ok_v2(json!({
@@ -2169,9 +2311,11 @@ async fn post_file_undo_checkout(
         )));
     };
     if holder != principal.user_id && !principal.actor.has_permission(Permission::Admin) {
+        let holder_label = resolve_optional_actor_display_name(&state, None, &holder)
+            .unwrap_or_else(|| "another team member".to_string());
         return Err(ApiV2Err::forbidden(format!(
             "File '{}' is checked out by '{}'; only the lock holder or an Admin can undo check-out",
-            file_id, holder
+            file_id, holder_label
         )));
     }
 
@@ -2216,7 +2360,7 @@ async fn post_file_undo_checkout(
     );
 
     ok_v2(json!({
-        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "file": tenant_file_to_meta_json(&state, None, &updated, &tenant),
         "previous_holder": holder,
         "undone_by": principal.user_id,
     }))
@@ -2299,7 +2443,7 @@ async fn post_file_force_unlock(
     );
 
     ok_v2(json!({
-        "file": tenant_file_to_meta_json(&updated, &tenant),
+        "file": tenant_file_to_meta_json(&state, None, &updated, &tenant),
         "previous_holder": previous_holder,
         "unlocked_by": principal.user_id,
         "reason": reason,
@@ -6094,9 +6238,17 @@ fn actor_matches_stage_roles(actor_roles: &[Role], stage_roles: &[String]) -> bo
                     return true;
                 }
             }
-            "manufacturing" | "mfg" | "planner" => {
+            "manufacturing" | "production" | "mfg" | "planner" => {
                 if actor_roles.contains(&Role::Planner)
                     || actor_roles.contains(&Role::ShopFloorOperator)
+                {
+                    return true;
+                }
+            }
+            "operations" | "ops" => {
+                if actor_roles.contains(&Role::Planner)
+                    || actor_roles.contains(&Role::ShopFloorOperator)
+                    || actor_roles.contains(&Role::WarehouseOperator)
                 {
                     return true;
                 }
@@ -7836,6 +7988,7 @@ async fn get_ecm_workflows_audit(
         .map_err(map_erp_err_v2)?;
     raw_events.sort_by(|a, b| a.occurred_at.cmp(&b.occurred_at).then(a.seq.cmp(&b.seq)));
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     let mut prior_snapshot_by_wf: BTreeMap<String, Value> = BTreeMap::new();
     let mut entries: Vec<Value> = Vec::new();
     for ev in raw_events {
@@ -7902,7 +8055,8 @@ async fn get_ecm_workflows_audit(
             prior_snapshot_by_wf.insert(workflow_id.clone(), current_wf_val);
         }
 
-        let actor_name = resolve_actor_display_name(&state, &ev.actor_id, None);
+        let actor_name =
+            resolve_optional_actor_display_name(&state, Some(&member_names), &ev.actor_id);
         entries.push(json!({
             "event_id": ev.id.to_string(),
             "seq": ev.seq,
@@ -8393,9 +8547,12 @@ async fn get_ecm_eco_detail(
         .filter(|e| e.event_type == "eco.submitted")
         .map(|e| e.occurred_at)
         .max();
+    let member_names = build_member_display_name_map(&state, &tenant);
     let audit_events: Vec<Value> = raw_audit_events
         .into_iter()
         .map(|ev| {
+            let actor_name =
+                resolve_optional_actor_display_name(&state, Some(&member_names), &ev.actor_id);
             json!({
                 "id": ev.id.to_string(),
                 "seq": ev.seq,
@@ -8403,6 +8560,7 @@ async fn get_ecm_eco_detail(
                 "aggregate_type": ev.aggregate_type,
                 "aggregate_id": ev.aggregate_id,
                 "actor_id": ev.actor_id,
+                "actor_name": actor_name,
                 "occurred_at": ev.occurred_at.to_rfc3339(),
                 "recorded_at": ev.recorded_at.to_rfc3339(),
                 "payload": ev.payload,
@@ -8450,13 +8608,22 @@ async fn get_ecm_eco_detail(
     );
     let special_order_impact = compute_special_order_eco_impact(&state, &db, &company, &eco)?;
 
+    let serialized_signoffs: Vec<Value> = signoffs
+        .iter()
+        .map(|s| serialize_eco_signoff(&state, Some(&member_names), s))
+        .collect();
+    let serialized_checklist: Vec<Value> = checklist
+        .iter()
+        .map(|c| serialize_eco_checklist_item(&state, Some(&member_names), c))
+        .collect();
+
     ok_v2(json!({
         "company": company.as_str(),
         "eco": enriched_eco,
         "sla": sla,
         "workflow": workflow.as_ref().map(serialize_eco_workflow),
-        "signoffs": signoffs,
-        "checklist": checklist,
+        "signoffs": serialized_signoffs,
+        "checklist": serialized_checklist,
         "comments": comments,
         "audit_events": audit_events,
         "current_bom_lines": current_bom_lines,
@@ -10026,10 +10193,16 @@ async fn post_ecm_eco_submit(
         }),
     );
 
+    let member_names = build_member_display_name_map(&state, &tenant);
+    let serialized_checklist: Vec<Value> = checklist
+        .iter()
+        .map(|c| serialize_eco_checklist_item(&state, Some(&member_names), c))
+        .collect();
+
     ok_v2(json!({
         "eco": eco,
         "workflow": workflow.as_ref().map(serialize_eco_workflow),
-        "checklist": checklist,
+        "checklist": serialized_checklist,
         "superseded_signoffs": superseded_signoffs,
     }))
 }
@@ -10261,6 +10434,12 @@ async fn post_ecm_eco_reject(
             "ECO '{eco_id}' is already implemented and cannot be rejected"
         )));
     }
+    if eco.status.eq_ignore_ascii_case("draft") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO must be submitted for review before it can be rejected; current status is '{}'",
+            eco.status
+        )));
+    }
     eco.status = "rejected".to_string();
     eco.rejected_reason = Some(reason.to_string());
 
@@ -10322,6 +10501,12 @@ async fn post_ecm_eco_request_changes(
     if eco.status.eq_ignore_ascii_case("implemented") {
         return Err(ApiV2Err::conflict(format!(
             "ECO '{eco_id}' is already implemented and cannot be returned for changes"
+        )));
+    }
+    if eco.status.eq_ignore_ascii_case("draft") {
+        return Err(ApiV2Err::conflict(format!(
+            "ECO must be submitted for review before changes can be requested; current status is '{}'",
+            eco.status
         )));
     }
     eco.status = "changes_requested".to_string();
@@ -10557,6 +10742,10 @@ async fn post_ecm_eco_signoff(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let member_names = build_member_display_name_map(&state, &tenant);
+    let signoff_actor_name =
+        resolve_optional_actor_display_name(&state, Some(&member_names), &principal.user_id)
+            .unwrap_or_else(|| principal.display_name.clone());
     let signoff = EcoSignoffRow {
         id: format!("SGN-{}", Uuid::now_v7()),
         eco_id: eco_id.clone(),
@@ -10565,7 +10754,7 @@ async fn post_ecm_eco_signoff(
         stage_name,
         role: role_label,
         actor_id: principal.user_id.clone(),
-        actor_name: principal.display_name.clone(),
+        actor_name: signoff_actor_name,
         decision: decision.clone(),
         comment: comment_opt.clone(),
         created_at: Utc::now().to_rfc3339(),
@@ -10656,7 +10845,7 @@ async fn post_ecm_eco_signoff(
     );
 
     ok_v2(json!({
-        "signoff": signoff,
+        "signoff": serialize_eco_signoff(&state, Some(&member_names), &signoff),
         "eco": eco,
         "auto_approved": auto_approved,
         "single_owner_override": override_used,
@@ -10777,8 +10966,9 @@ async fn patch_ecm_eco_checklist_item(
         }
     }
 
+    let member_names = build_member_display_name_map(&state, &tenant);
     ok_v2(json!({
-        "item": item,
+        "item": serialize_eco_checklist_item(&state, Some(&member_names), &item),
         "eco": eco,
         "auto_approved": auto_approved,
     }))
@@ -17996,5 +18186,461 @@ mod eco_governance_and_pdm_tests {
             .expect("replayed SEAL-OLD reservation");
         assert_eq!(replayed_old.issued_qty, Decimal::from(4));
         assert_eq!(replayed_old.required_qty.value, Decimal::from(4));
+    }
+
+    #[tokio::test]
+    async fn actor_matches_stage_roles_supports_operations_and_production_stages() {
+        let ops_stage = vec!["operations".to_string()];
+        let ops_alias = vec!["ops".to_string()];
+        let prod_stage = vec!["production".to_string()];
+
+        assert!(actor_matches_stage_roles(&[Role::Planner], &ops_stage));
+        assert!(actor_matches_stage_roles(&[Role::ShopFloorOperator], &ops_stage));
+        assert!(actor_matches_stage_roles(&[Role::WarehouseOperator], &ops_stage));
+        assert!(actor_matches_stage_roles(&[Role::Admin], &ops_stage));
+        assert!(!actor_matches_stage_roles(&[Role::Engineer], &ops_stage));
+        assert!(!actor_matches_stage_roles(&[Role::QualityInspector], &ops_stage));
+        assert!(!actor_matches_stage_roles(&[Role::Auditor], &ops_stage));
+        assert!(!actor_matches_stage_roles(&[Role::Agent], &ops_stage));
+
+        assert!(actor_matches_stage_roles(&[Role::Planner], &ops_alias));
+        assert!(actor_matches_stage_roles(&[Role::WarehouseOperator], &ops_alias));
+        assert!(actor_matches_stage_roles(&[Role::Planner], &prod_stage));
+        assert!(actor_matches_stage_roles(&[Role::ShopFloorOperator], &prod_stage));
+        assert!(!actor_matches_stage_roles(&[Role::Engineer], &prod_stage));
+
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let wh = state
+            .auth
+            .register_user("wally@ccb.example", "Wally Warehouse", "WhPass!2026")
+            .unwrap();
+        state
+            .auth
+            .grant_membership(
+                &wh.user_id,
+                "ccb-org",
+                vec![Role::WarehouseOperator],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        let wh_cookie = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            state
+                .auth
+                .authenticate_password("wally@ccb.example", "WhPass!2026")
+                .unwrap()
+                .raw_token
+        );
+
+        let (st_wf, wf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/workflows",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "name": "Operations Release CCB",
+                "lane": "standard",
+                "stages": [{
+                    "stage_id": "stage-ops",
+                    "name": "Operations Readiness",
+                    "order": 1,
+                    "mode": "sequential",
+                    "roles": ["operations"],
+                    "min_approvals": 2
+                }],
+                "required_checklist": [],
+                "required_artifacts": []
+            })),
+        )
+        .await;
+        assert_eq!(st_wf, StatusCode::CREATED, "{wf_res}");
+        let wf_id = wf_res["data"]["workflow"]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-OPS-STAGE-1",
+                "part_id": "PUMP-OPS-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Add fixture tooling check",
+                "workflow_id": wf_id
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPS-STAGE-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+
+        let (st_eng_deny, eng_deny_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPS-STAGE-1/signoff",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-ops",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_eng_deny, StatusCode::FORBIDDEN, "{eng_deny_res}");
+
+        let (st_plan_ok, plan_ok_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPS-STAGE-1/signoff",
+            &planner_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-ops",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_plan_ok, StatusCode::OK, "{plan_ok_res}");
+        assert_eq!(plan_ok_res["data"]["signoff"]["actor_name"], "Austin Planner");
+
+        let (st_wh_ok, wh_ok_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-OPS-STAGE-1/signoff",
+            &wh_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "stage_id": "stage-ops",
+                "decision": "approved"
+            })),
+        )
+        .await;
+        assert_eq!(st_wh_ok, StatusCode::OK, "{wh_ok_res}");
+        assert_eq!(wh_ok_res["data"]["signoff"]["actor_name"], "Wally Warehouse");
+        assert_eq!(wh_ok_res["data"]["eco"]["status"], "approved");
+    }
+
+    #[tokio::test]
+    async fn draft_eco_reject_and_request_changes_return_409_until_submitted() {
+        let (_state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-DRAFT-REV-1",
+                "part_id": "BRKT-DRAFT-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Reinforce mounting flange"
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_rej, rej_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-REV-1/reject",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "reason": "Not ready" })),
+        )
+        .await;
+        assert_eq!(st_rej, StatusCode::CONFLICT, "{rej_res}");
+        assert!(
+            rej_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("submitted for review"),
+            "{rej_res}"
+        );
+
+        let (st_rc, rc_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-REV-1/request-changes",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "note": "Need tolerance callout" })),
+        )
+        .await;
+        assert_eq!(st_rc, StatusCode::CONFLICT, "{rc_res}");
+        assert!(
+            rc_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("submitted for review"),
+            "{rc_res}"
+        );
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-REV-1/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+
+        let (st_rc_ok, rc_ok_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-REV-1/request-changes",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "note": "Add chamfer spec" })),
+        )
+        .await;
+        assert_eq!(st_rc_ok, StatusCode::OK, "{rc_ok_res}");
+        assert_eq!(rc_ok_res["data"]["eco"]["status"], "changes_requested");
+
+        let (st_rej_ok, rej_ok_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-DRAFT-REV-1/reject",
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "reason": "Replaced by alternate bracket" })),
+        )
+        .await;
+        assert_eq!(st_rej_ok, StatusCode::OK, "{rej_ok_res}");
+        assert_eq!(rej_ok_res["data"]["eco"]["status"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn eco_timeline_checklist_and_pdm_checkout_resolve_human_display_names() {
+        let (state, app, admin_cookie, eng_cookie, _qa_cookie, _planner_cookie) =
+            setup_multi_user_eco_workspace().await;
+        let db = state.open_tenant_for_master("ccb-org").unwrap();
+        let co = CompanyCode::new("CCB1");
+        let unknown_uuid = "01944b5e-7777-7000-8000-000000000007";
+
+        let (st_up, up_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/files",
+            &eng_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "filename": "VALVE-LOCK-NAME.step",
+                "mime_type": "application/step",
+                "content_base64": "U1RFUF9EQVRB",
+                "linked_entity_kind": "item",
+                "linked_entity_id": "VALVE-NAME-1",
+                "revision": "A"
+            })),
+        )
+        .await;
+        assert_eq!(st_up, StatusCode::CREATED, "{up_res}");
+        assert!(up_res["data"]["checked_out_by_name"].is_null());
+        let file_id = up_res["data"]["file_id"].as_str().unwrap().to_string();
+
+        let (st_co, co_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/checkout"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_co, StatusCode::OK, "{co_res}");
+        assert_eq!(co_res["data"]["file"]["checked_out_by_name"], "Kelly Engineer");
+
+        let (st_list, list_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/files?company=CCB1",
+            &admin_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "{list_res}");
+        let listed_file = list_res["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file_id"] == file_id)
+            .expect("listed vault file");
+        assert_eq!(listed_file["checked_out_by_name"], "Kelly Engineer");
+
+        let (st_hist, hist_res) = req_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/history?company=CCB1"),
+            &admin_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_hist, StatusCode::OK, "{hist_res}");
+        assert_eq!(
+            hist_res["data"]["history"][0]["checked_out_by_name"],
+            "Kelly Engineer"
+        );
+
+        let (st_ci, ci_res) = req_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/ccb-org/files/{file_id}/checkin"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_ci, StatusCode::OK, "{ci_res}");
+        assert!(ci_res["data"]["file"]["checked_out_by_name"].is_null());
+
+        db.update_file_pdm_fields(
+            &file_id,
+            &FilePdmFieldsUpdate {
+                checked_out_by: Some(Some(unknown_uuid.to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (st_list2, list2_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/files?company=CCB1",
+            &admin_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_list2, StatusCode::OK, "{list2_res}");
+        let locked_unknown = list2_res["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file_id"] == file_id)
+            .expect("vault file with unknown lock holder");
+        assert!(locked_unknown["checked_out_by_name"].is_null());
+
+        let (st_eco, eco_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos",
+            &admin_cookie,
+            Some(json!({
+                "company": "CCB1",
+                "eco_id": "ECO-NAMES-01",
+                "part_id": "VALVE-NAME-1",
+                "from_rev": "A",
+                "to_rev": "B",
+                "title": "Resolve actor display names"
+            })),
+        )
+        .await;
+        assert_eq!(st_eco, StatusCode::CREATED, "{eco_res}");
+
+        let (st_sub, sub_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-NAMES-01/submit",
+            &admin_cookie,
+            Some(json!({ "company": "CCB1" })),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "{sub_res}");
+        let first_chk_id = sub_res["data"]["checklist"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(sub_res["data"]["checklist"][0]["completed_by_name"].is_null());
+
+        let (st_chk, chk_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-NAMES-01/checklist/{first_chk_id}"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "completed": true })),
+        )
+        .await;
+        assert_eq!(st_chk, StatusCode::OK, "{chk_res}");
+        assert_eq!(chk_res["data"]["item"]["completed_by_name"], "Kelly Engineer");
+
+        let unknown_chk = EcoChecklistItemRow {
+            id: "CHK-UNKNOWN-UUID".to_string(),
+            eco_id: "ECO-NAMES-01".to_string(),
+            company: co.clone(),
+            label: "Legacy imported verification".to_string(),
+            required: false,
+            completed: true,
+            completed_by: Some(unknown_uuid.to_string()),
+            completed_at: Some(Utc::now().to_rfc3339()),
+            linked_rule_id: None,
+        };
+        db.upsert_eco_checklist_item(&unknown_chk).unwrap();
+        let unknown_ev = EventEnvelope::new(
+            co.clone(),
+            None,
+            unknown_uuid,
+            CAD_WRITER_ID,
+            "eco",
+            "ECO-NAMES-01",
+            "eco.note_added",
+            json!({ "eco_id": "ECO-NAMES-01" }),
+        );
+        db.append(&[unknown_ev]).unwrap();
+
+        let (st_det, det_res) = req_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/ccb-org/ecm/ecos/ECO-NAMES-01/detail?company=CCB1",
+            &admin_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK, "{det_res}");
+
+        let checklist_rows = det_res["data"]["checklist"].as_array().unwrap();
+        let kelly_chk = checklist_rows
+            .iter()
+            .find(|c| c["id"] == first_chk_id)
+            .expect("completed checklist item");
+        assert_eq!(kelly_chk["completed_by_name"], "Kelly Engineer");
+        let legacy_chk = checklist_rows
+            .iter()
+            .find(|c| c["id"] == "CHK-UNKNOWN-UUID")
+            .expect("legacy checklist item");
+        assert!(legacy_chk["completed_by_name"].is_null());
+
+        let audit_rows = det_res["data"]["audit_events"].as_array().unwrap();
+        let submitted_ev = audit_rows
+            .iter()
+            .find(|e| e["event_type"] == "eco.submitted")
+            .expect("eco.submitted audit event");
+        assert_eq!(submitted_ev["actor_name"], "Alex Admin");
+        let unknown_audit = audit_rows
+            .iter()
+            .find(|e| e["event_type"] == "eco.note_added")
+            .expect("unknown actor audit event");
+        assert!(unknown_audit["actor_name"].is_null());
+
+        let (st_unchk, unchk_res) = req_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/v2/tenants/ccb-org/ecm/ecos/ECO-NAMES-01/checklist/{first_chk_id}"),
+            &eng_cookie,
+            Some(json!({ "company": "CCB1", "completed": false })),
+        )
+        .await;
+        assert_eq!(st_unchk, StatusCode::OK, "{unchk_res}");
+        assert!(unchk_res["data"]["item"]["completed_by_name"].is_null());
     }
 }

@@ -417,7 +417,7 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(format_credit_status)
-            .unwrap_or_else(|| "On Credit Hold".to_string())
+            .unwrap_or_else(|| "Pending Account Review".to_string())
     } else if !cleared_for_shipment && !is_cancelled {
         data.credit_status
             .as_deref()
@@ -514,15 +514,19 @@ fn format_credit_status(raw: &str) -> String {
     if trimmed.is_empty() {
         return "Pending Review".to_string();
     }
-    match trimmed
+    let normalized = trimmed
         .to_ascii_lowercase()
-        .replace(['-', ' '], "_")
-        .as_str()
-    {
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    match normalized.as_str() {
         "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
         "released" | "credit_released" => "Released".to_string(),
         "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
-        | "credit_exceeded" | "exceeded" => "On Credit Hold".to_string(),
+        | "credit_exceeded" | "exceeded" | "pending_account_review" | "account_review" => {
+            "Pending Account Review".to_string()
+        }
         "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
             "Pending Review".to_string()
         }
@@ -784,7 +788,8 @@ mod tests {
         assert!(text.contains("Pending Order Confirmation"));
         assert!(text.contains("Pending Clearance"));
         assert!(text.contains("TBD"));
-        assert!(text.contains("Credit Status: On Credit Hold"));
+        assert!(text.contains("Credit Status: Pending Account Review"));
+        assert!(!text.contains("On Credit Hold"));
         assert!(!text.contains("CONFIRMED"));
         assert!(!text.contains("Cleared for Scheduled Shipment"));
         assert!(text.contains("900 Harbor Industrial Blvd"));
@@ -806,13 +811,20 @@ mod tests {
         assert!(blocked_text.contains("2026-05-24"));
         assert!(!blocked_text.contains("2026-06-15"));
         assert!(!blocked_text.contains("2026-06-20"));
-        assert!(blocked_text.contains("Credit Status: On Credit Hold"));
+        assert!(blocked_text.contains("Credit Status: Pending Account Review"));
+        assert!(!blocked_text.contains("On Credit Hold"));
         assert!(!blocked_text.contains("Credit Status: credit_hold"));
 
         for (raw, expected) in [
             ("ok", "Credit Status: Approved"),
             ("released", "Credit Status: Released"),
             ("pending", "Credit Status: Pending Review"),
+            ("hold", "Credit Status: Pending Account Review"),
+            ("credit_hold", "Credit Status: Pending Account Review"),
+            ("credit_blocked", "Credit Status: Pending Account Review"),
+            ("blocked", "Credit Status: Pending Account Review"),
+            ("on credit hold", "Credit Status: Pending Account Review"),
+            ("On Credit Hold", "Credit Status: Pending Account Review"),
         ] {
             let mut doc = base_ack_doc();
             doc.credit_status = Some(raw.to_string());
@@ -822,6 +834,7 @@ mod tests {
                 text.contains(expected),
                 "expected '{expected}' for raw credit_status '{raw}', got: {text}"
             );
+            assert!(!text.contains("On Credit Hold"));
             assert!(!text.contains(&format!("Credit Status: {raw} ")));
         }
     }

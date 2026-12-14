@@ -1039,11 +1039,19 @@ pub async fn post_books_op(
         Some(&[Permission::ClosePeriod])
     } else if matches!(
         op_trimmed,
+        "books.invoices.credit" | "books.invoice.credit"
+    ) {
+        Some(&[
+            Permission::PostJournal,
+            Permission::ManageFinanceMaster,
+            Permission::Admin,
+        ])
+    } else if matches!(
+        op_trimmed,
         "books.invoices.create"
             | "books.invoice.create"
             | "books.invoices.send"
             | "books.invoice.send"
-            | "books.invoices.credit"
             | "books.payments.link"
             | "books.service.batch_invoice"
     ) {
@@ -1252,6 +1260,7 @@ pub async fn post_books_op(
 
     let dispatch_op = match op_trimmed {
         "books.invoice.create" => "books.invoices.create",
+        "books.invoice.credit" => "books.invoices.credit",
         other => other,
     };
 
@@ -2800,6 +2809,181 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn books_invoices_credit_enforces_finance_sod_and_blocks_sales_rep() {
+        use bomcad_auth::{AuthMode, SESSION_COOKIE_NAME};
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3484).expect("v2 state"),
+        );
+        let app = v2_router(Arc::clone(&state));
+
+        let _admin = state
+            .auth
+            .register_user("admin@sod.example", "Admin", "AdminPass!2026")
+            .unwrap();
+        let accountant = state
+            .auth
+            .register_user("cpa@sod.example", "Accountant", "AcctPass!2026")
+            .unwrap();
+        let sales = state
+            .auth
+            .register_user("sales@sod.example", "SalesRep", "SalesPass!2026")
+            .unwrap();
+
+        let login_cookie = |email: &str, pw: &str| {
+            let sess = state.auth.authenticate_password(email, pw).unwrap();
+            format!("{SESSION_COOKIE_NAME}={}", sess.raw_token)
+        };
+        let admin_cookie = login_cookie("admin@sod.example", "AdminPass!2026");
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "slug": "sod-ar-co",
+                            "company_code": "SD26",
+                            "legal_name": "SoD AR Co LLC",
+                            "industry": "farm"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        state
+            .auth
+            .grant_membership(&accountant.user_id, "sod-ar-co", vec![Role::Accountant], vec![], vec![])
+            .unwrap();
+        state
+            .auth
+            .grant_membership(&sales.user_id, "sod-ar-co", vec![Role::SalesRep], vec![], vec![])
+            .unwrap();
+
+        let acct_cookie = login_cookie("cpa@sod.example", "AcctPass!2026");
+        let sales_cookie = login_cookie("sales@sod.example", "SalesPass!2026");
+
+        // SalesRep retains invoice creation access.
+        let sales_inv = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v2/tenants/sod-ar-co/books/op/books.invoices.create")
+                    .header(header::COOKIE, &sales_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "company": "SD26",
+                            "invoice_id": "INV-SOD-1",
+                            "customer_id": "CUST-01",
+                            "customer_name": "ADM Grain",
+                            "date": "2026-06-01",
+                            "due_date": "2026-07-01",
+                            "lines": [
+                                {
+                                    "description": "Corn bushels",
+                                    "revenue_account": "4120",
+                                    "quantity": "100",
+                                    "unit_price": "5.00"
+                                }
+                            ]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sales_inv.status(), StatusCode::OK);
+
+        // SalesRep receives 403 on both standalone and applied AR credit notes.
+        for (op, apply_to) in [
+            ("books.invoices.credit", None),
+            ("books.invoices.credit", Some("INV-SOD-1")),
+            ("books.invoice.credit", None),
+        ] {
+            let mut body = json!({
+                "company": "SD26",
+                "credit_id": "CM-SALES-DENIED",
+                "date": "2026-06-02",
+                "customer_id": "CUST-01",
+                "customer_name": "ADM Grain",
+                "amount": "50.00",
+                "revenue_account": "4120",
+                "description": "Sales rep credit attempt"
+            });
+            if let Some(inv_id) = apply_to {
+                body["apply_to_invoice_id"] = json!(inv_id);
+            }
+            let denied = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v2/tenants/sod-ar-co/books/op/{op}"))
+                        .header(header::COOKIE, &sales_cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "SalesRep should be denied on {op} (apply_to={apply_to:?})"
+            );
+        }
+
+        // Accountant and Admin succeed on books.invoices.credit.
+        for (cookie, credit_id, amount) in [
+            (&acct_cookie, "CM-ACCT-1", "50.00"),
+            (&admin_cookie, "CM-ADMIN-1", "25.00"),
+        ] {
+            let ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v2/tenants/sod-ar-co/books/op/books.invoices.credit")
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "company": "SD26",
+                                "credit_id": credit_id,
+                                "date": "2026-06-02",
+                                "customer_id": "CUST-01",
+                                "customer_name": "ADM Grain",
+                                "amount": amount,
+                                "revenue_account": "4120",
+                                "apply_to_invoice_id": "INV-SOD-1",
+                                "description": format!("Authorized AR credit {credit_id}")
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                ok.status(),
+                StatusCode::OK,
+                "expected 200 OK for authorized credit note {credit_id}"
+            );
         }
     }
 }

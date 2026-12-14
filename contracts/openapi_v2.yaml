@@ -3549,6 +3549,37 @@ paths:
         '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '500': { $ref: '#/components/responses/InternalError' }
 
+  /api/v2/tenants/{tenant}/ops/transfers/{id}/receive:
+    parameters:
+      - $ref: '#/components/parameters/TenantSlug'
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Ledger]
+      operationId: receiveInterPlantTransfer
+      summary: Receive an in-transit inter-plant Stock Transfer Order (101-STO) into destination unrestricted stock
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                company: { type: string }
+                storage_location: { type: string }
+                qty: { type: string }
+                posting_date: { type: string, format: date }
+      responses:
+        '200': { description: Inter-plant STO receipt confirmation and updated transfer row }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
   # MES
   /api/v2/tenants/{tenant}/mes/stations:
     parameters:

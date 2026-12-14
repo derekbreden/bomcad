@@ -210,6 +210,42 @@ fn merge_capa_8d(base: Option<Capa8dDisciplines>, patch: Capa8dDisciplines) -> C
     }
 }
 
+fn serialize_capa_with_names(
+    capa: &Capa,
+    meta: Option<&CapaMetaRecord>,
+    member_names: &BTreeMap<String, String>,
+) -> Value {
+    let opened_by_name = resolve_quality_actor_name(member_names, &capa.opened_by);
+    let mut val = serialize_capa(capa, meta, opened_by_name);
+    if let Some(obj) = val.as_object_mut() {
+        let top_owner_name = capa
+            .corrective_actions
+            .first()
+            .and_then(|a| resolve_quality_actor_name(member_names, &a.owner));
+        obj.insert(
+            "owner_name".to_string(),
+            top_owner_name.map(Value::String).unwrap_or(Value::Null),
+        );
+        for key in ["corrective_actions", "preventive_action_items"] {
+            if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                for item in items {
+                    if let Some(item_obj) = item.as_object_mut() {
+                        let resolved = item_obj
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .and_then(|o| resolve_quality_actor_name(member_names, o));
+                        item_obj.insert(
+                            "owner_name".to_string(),
+                            resolved.map(Value::String).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    val
+}
+
 pub fn list_capas(
     db: &TenantDb,
     caller: &QualityCaller,
@@ -238,10 +274,7 @@ pub fn list_capas(
     let member_names = build_member_display_name_map(members, caller);
     let capas: Vec<Value> = list
         .into_iter()
-        .map(|c| {
-            let opened_by_name = resolve_quality_actor_name(&member_names, &c.opened_by);
-            serialize_capa(c, capa_meta.get(c.id.as_str()), opened_by_name)
-        })
+        .map(|c| serialize_capa_with_names(c, capa_meta.get(c.id.as_str()), &member_names))
         .collect();
     Ok(json!({
         "company": company.as_str(),
@@ -544,10 +577,9 @@ pub fn open_capa(
     }
 
     let member_names = build_member_display_name_map(members, caller);
-    let opened_by_name = resolve_quality_actor_name(&member_names, &capa_record.opened_by);
     Ok(QualityOutcome {
         data: json!({
-            "capa": serialize_capa(&capa_record, Some(&capa_meta), opened_by_name),
+            "capa": serialize_capa_with_names(&capa_record, Some(&capa_meta), &member_names),
         }),
         events: vec![json!({
             "kind": "capa.opened",
@@ -622,10 +654,9 @@ pub fn complete_capa_action(
 
     let capa_meta = load_capa_meta(db, &company)?;
     let member_names = build_member_display_name_map(members, caller);
-    let opened_by_name = resolve_quality_actor_name(&member_names, &updated.opened_by);
     Ok(QualityOutcome {
         data: json!({
-            "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
+            "capa": serialize_capa_with_names(&updated, capa_meta.get(updated.id.as_str()), &member_names),
         }),
         events: vec![json!({
             "kind": "capa.action_completed",
@@ -711,10 +742,9 @@ pub fn update_capa_8d(
 
     let capa_meta = load_capa_meta(db, &company)?;
     let member_names = build_member_display_name_map(members, caller);
-    let opened_by_name = resolve_quality_actor_name(&member_names, &updated.opened_by);
     Ok(QualityOutcome {
         data: json!({
-            "capa": serialize_capa(&updated, capa_meta.get(updated.id.as_str()), opened_by_name),
+            "capa": serialize_capa_with_names(&updated, capa_meta.get(updated.id.as_str()), &member_names),
         }),
         events: vec![json!({
             "kind": "capa.8d_updated",
@@ -851,10 +881,9 @@ pub fn verify_close_capa(
             QualityError::from(err)
         })?;
 
-    let opened_by_name = resolve_quality_actor_name(&member_names, &out.capa.opened_by);
     Ok(QualityOutcome {
         data: json!({
-            "capa": serialize_capa(&out.capa, capa_meta.get(out.capa.id.as_str()), opened_by_name),
+            "capa": serialize_capa_with_names(&out.capa, capa_meta.get(out.capa.id.as_str()), &member_names),
             "closed_ncrs": out.closed_ncrs,
         }),
         events: vec![json!({
@@ -914,15 +943,91 @@ pub fn spawn_eco_from_capa(
 
     let capa_meta = load_capa_meta(db, &company)?;
     let member_names = build_member_display_name_map(members, caller);
-    let opened_by_name = resolve_quality_actor_name(&member_names, &capa.opened_by);
     Ok(QualityOutcome {
         data: json!({
             "eco_id": eco.eco_id,
             "eco": eco,
             "workflow_version": workflow_version,
             "linked_eco_id": eco.eco_id,
-            "capa": serialize_capa(&capa, capa_meta.get(capa.id.as_str()), opened_by_name),
+            "capa": serialize_capa_with_names(&capa, capa_meta.get(capa.id.as_str()), &member_names),
         }),
         events: vec![event],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::CompanyCode;
+    use chrono::NaiveDate;
+
+    use crate::CapaStatus;
+
+    #[test]
+    fn serialize_capa_with_names_resolves_action_owners_and_omits_unknown_uuids() {
+        let member_uuid = "01944b5e-2222-7000-8000-000000000001";
+        let unknown_uuid = "01944b5e-9999-7000-8000-000000000009";
+        let due = NaiveDate::from_ymd_opt(2026, 6, 15).expect("due date");
+
+        let capa = Capa {
+            id: CapaId::new("CAPA-2026-0001"),
+            company: CompanyCode::new("US01"),
+            plant: PlantId::new("US01-01"),
+            ncr_ids: vec![NcrId::new("NCR-1")],
+            root_cause: "Fixture dowel wear".to_string(),
+            containment_action: None,
+            corrective_actions: vec![
+                CorrectiveAction {
+                    action_id: "CA-1".to_string(),
+                    description: "Replace worn dowel pin".to_string(),
+                    owner: member_uuid.to_string(),
+                    due_date: due,
+                    completed_at: None,
+                    linked_eco_id: None,
+                },
+                CorrectiveAction {
+                    action_id: "CA-2".to_string(),
+                    description: "Update setup sheet".to_string(),
+                    owner: "Kelly Chen".to_string(),
+                    due_date: due,
+                    completed_at: None,
+                    linked_eco_id: None,
+                },
+                CorrectiveAction {
+                    action_id: "PA-1".to_string(),
+                    description: "Schedule quarterly fixture gauge check".to_string(),
+                    owner: unknown_uuid.to_string(),
+                    due_date: due,
+                    completed_at: None,
+                    linked_eco_id: None,
+                },
+            ],
+            preventive_actions: vec!["Schedule quarterly fixture gauge check".to_string()],
+            status: CapaStatus::Open,
+            opened_by: member_uuid.to_string(),
+            opened_at: NaiveDate::from_ymd_opt(2026, 6, 1).expect("opened date"),
+            verification: None,
+            disciplines_8d: None,
+        };
+        let mut action_types = BTreeMap::new();
+        action_types.insert("CA-1".to_string(), "corrective".to_string());
+        action_types.insert("CA-2".to_string(), "corrective".to_string());
+        action_types.insert("PA-1".to_string(), "preventive".to_string());
+        let meta = CapaMetaRecord {
+            capa_id: capa.id.as_str().to_string(),
+            linked_eco_id: None,
+            action_types,
+        };
+
+        let mut member_names = BTreeMap::new();
+        member_names.insert(member_uuid.to_string(), "Quinn Quality".to_string());
+
+        let json = serialize_capa_with_names(&capa, Some(&meta), &member_names);
+        assert_eq!(json["opened_by_name"], "Quinn Quality");
+        assert_eq!(json["owner_name"], "Quinn Quality");
+        assert_eq!(json["corrective_actions"][0]["owner_name"], "Quinn Quality");
+        assert_eq!(json["corrective_actions"][1]["owner_name"], "Kelly Chen");
+        assert!(json["corrective_actions"][2]["owner_name"].is_null());
+        assert!(json["preventive_action_items"][0]["owner_name"].is_null());
+    }
 }

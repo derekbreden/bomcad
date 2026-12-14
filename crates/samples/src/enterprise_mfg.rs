@@ -389,6 +389,37 @@ pub fn seed_valve_drawing_balloons(
     Ok(())
 }
 
+fn seeded_po_actor(actor: &Actor) -> Actor {
+    let name_norm = actor.display_name.trim().to_ascii_lowercase();
+    let id_norm = actor.id.trim().to_ascii_lowercase();
+    let is_generic_name = name_norm.is_empty()
+        || matches!(
+            name_norm.as_str(),
+            "workspace owner"
+                | "workspace-owner"
+                | "workspace_owner"
+                | "local owner"
+                | "local-owner"
+                | "local_owner"
+                | "system"
+        );
+    if is_generic_name {
+        let mut cloned = actor.clone();
+        cloned.id = "Purchasing Operations".to_string();
+        cloned.display_name = "Purchasing Operations".to_string();
+        cloned
+    } else if matches!(
+        id_norm.as_str(),
+        "" | "local-owner" | "local_owner" | "local owner" | "workspace-owner" | "system"
+    ) {
+        let mut cloned = actor.clone();
+        cloned.id = actor.display_name.trim().to_string();
+        cloned
+    } else {
+        actor.clone()
+    }
+}
+
 pub(crate) fn seed_enterprise_mfg_workspace(
     tenant_dir: &Path,
     slug: &str,
@@ -505,8 +536,15 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         code: "V-FORGE".to_string(),
         name: "Great Lakes Forgings GmbH".to_string(),
         email: Some("orders@glforgings.example".to_string()),
-        phone: Some("414-555-0133".to_string()),
-        address: None,
+        phone: Some("+49 211 555 0148".to_string()),
+        address: Some(PostalAddress {
+            street: "Industriepark West 18".to_string(),
+            street2: None,
+            city: "Düsseldorf".to_string(),
+            state: "NW".to_string(),
+            postal_code: "40221".to_string(),
+            country_iso2: "DE".to_string(),
+        }),
         currency: Currency::USD,
         payment_terms_days: 30,
         tax_id_tin: None,
@@ -1059,6 +1097,7 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         LedgerService::post_movement(db.as_ref(), actor, &policy, mv)?;
     }
 
+    let po_actor = seeded_po_actor(actor);
     let mut po_dom = PurchaseOrder::draft(
         "PO-MH-5001",
         company.clone(),
@@ -1081,11 +1120,11 @@ pub(crate) fn seed_enterprise_mfg_workspace(
             wbs_id: None,
             expected_delivery: Some(po_due),
         }],
-        actor,
+        &po_actor,
         db.as_ref(),
         SAMPLE_SEEDER_WRITER,
     )?;
-    po_dom.approve(actor, db.as_ref(), SAMPLE_SEEDER_WRITER)?;
+    po_dom.approve(&po_actor, db.as_ref(), SAMPLE_SEEDER_WRITER)?;
 
     SalesOrder::create(
         "SO-MH-8001",
@@ -1347,5 +1386,70 @@ mod tests {
         assert_eq!(balloons[0].balloon_no, 1);
         assert_eq!(balloons[1].balloon_no, 2);
         assert_eq!(balloons[2].balloon_no, 3);
+    }
+
+    #[test]
+    fn enterprise_mfg_seed_populates_german_vendor_address_and_authentic_po_signer() {
+        use bomcad_erp_core::{EventFilter, EventStore};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tenant_dir = tmp.path().join("midwest-hydraulics-owner");
+        fs::create_dir_all(&tenant_dir).expect("tenant dir");
+        let db = Arc::new(TenantDb::open(tenant_dir.join("workspace.sqlite")).expect("tenant db"));
+        let spec = resolve_sample_spec("enterprise_mfg").expect("spec");
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("date");
+
+        seed_sample_workspace_db(
+            spec,
+            "midwest-hydraulics-owner",
+            &tenant_dir,
+            None,
+            &db,
+            spec.default_legal_name,
+            "local-owner",
+            "Workspace Owner",
+            Some(today),
+        )
+        .expect("seed enterprise_mfg");
+
+        let company = CompanyCode::new("MH01");
+        let vendor = db
+            .with_reader(|conn| MasterStore::get::<VendorRecord>(conn, "V-FORGE"))
+            .expect("get V-FORGE")
+            .expect("V-FORGE exists")
+            .data;
+        assert_eq!(vendor.phone.as_deref(), Some("+49 211 555 0148"));
+        let addr = vendor.address.expect("V-FORGE address");
+        assert_eq!(addr.street, "Industriepark West 18");
+        assert_eq!(addr.postal_code, "40221");
+        assert_eq!(addr.city, "Düsseldorf");
+        assert_eq!(addr.state, "NW");
+        assert_eq!(addr.country_iso2, "DE");
+
+        let po_events = db
+            .query(&EventFilter {
+                company: Some(company),
+                aggregate_id: Some("PO-MH-5001".to_string()),
+                ..Default::default()
+            })
+            .expect("query PO events");
+        let drafted = po_events
+            .iter()
+            .find(|e| e.event_type == "po.drafted")
+            .expect("po.drafted event");
+        let approved = po_events
+            .iter()
+            .find(|e| e.event_type == "po.approved")
+            .expect("po.approved event");
+        assert_eq!(drafted.actor_id, "Purchasing Operations");
+        assert_eq!(
+            drafted.payload.get("created_by").and_then(Value::as_str),
+            Some("Purchasing Operations")
+        );
+        assert_eq!(approved.actor_id, "Purchasing Operations");
+        assert_eq!(
+            approved.payload.get("approved_by").and_then(Value::as_str),
+            Some("Purchasing Operations")
+        );
     }
 }

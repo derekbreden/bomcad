@@ -1671,6 +1671,12 @@ pub struct PostMovementBody {
     #[serde(default)]
     pub so_id: Option<String>,
     #[serde(default)]
+    pub sto_id: Option<String>,
+    #[serde(default)]
+    pub source_plant: Option<String>,
+    #[serde(default)]
+    pub source_storage_location: Option<String>,
+    #[serde(default)]
     pub wbs_id: Option<String>,
     #[serde(default)]
     pub cost_center: Option<String>,
@@ -1808,8 +1814,49 @@ pub async fn post_ledger_movement(
         .order_id
         .or(req.po_id)
         .or(req.so_id)
+        .or(req.sto_id)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let movement_ref = req
+        .reference
+        .unwrap_or_else(|| format!("MVT-{}", mvt_type.sap_code()));
+    let movement_sloc = req.storage_location.trim().to_string();
+
+    if mvt_type == MovementType::StoReceive
+        && let Some(sto_row) = resolve_matching_sto_for_movement(
+            &db,
+            &company,
+            linked_order_id.as_deref(),
+            Some(&movement_ref),
+        )?
+        && sto_row.part_id == part_id.as_str()
+    {
+        let st_lower = sto_row.status.trim().to_ascii_lowercase();
+        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
+            return Err(ApiV2Err::conflict(format!(
+                "STO '{}' is already '{}' and cannot receive additional stock",
+                sto_row.sto_id, sto_row.status
+            )));
+        }
+        let qty_ordered = sto_row
+            .qty_ordered_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let qty_received = sto_row
+            .qty_received_str
+            .trim()
+            .parse::<Decimal>()
+            .unwrap_or(Decimal::ZERO);
+        let open_qty = (qty_ordered - qty_received).max(Decimal::ZERO);
+        if open_qty > Decimal::ZERO && qty_val > open_qty {
+            return Err(ApiV2Err::validation(format!(
+                "STO '{}' receipt qty ({qty_val}) exceeds open remaining qty ({open_qty}) for part '{}'",
+                sto_row.sto_id,
+                part_id.as_str()
+            )));
+        }
+    }
 
     // Pre-validate against MasterStore open order quantities when `order_id` is supplied on
     // `101` (PO GR), `101-WO` (WO FG receipt), or `601` (SO GI) so raw ledger movements NEVER
@@ -1878,7 +1925,7 @@ pub async fn post_ledger_movement(
         movement_type: mvt_type,
         company: company.clone(),
         plant: plant.clone(),
-        storage_location: StorageLocation::new(req.storage_location),
+        storage_location: StorageLocation::new(movement_sloc.clone()),
         part_id: part_id.clone(),
         qty: Qty::new(qty_val, unit),
         posting_date,
@@ -1892,16 +1939,15 @@ pub async fn post_ledger_movement(
         fx_rate: parse_decimal_opt(req.fx_rate.as_deref(), "fx_rate")?,
         lot_id: req.lot_id.map(LotId::new),
         serial_no: req.serial_no.map(SerialNo::new),
-        reference: req
-            .reference
-            .unwrap_or_else(|| format!("MVT-{}", mvt_type.sap_code())),
+        reference: movement_ref.clone(),
         order_id: linked_order_id.clone(),
         planned_qty: None,
         wbs_id: req.wbs_id.map(WbsId::new),
         cost_center: req.cost_center.map(CostCenter::new),
         partner_company: None,
-        source_plant: None,
-        source_storage_location: None,
+        source_plant: trim_non_empty(req.source_plant.as_deref()).map(PlantId::new),
+        source_storage_location: trim_non_empty(req.source_storage_location.as_deref())
+            .map(StorageLocation::new),
         consume_reservation: false,
         reason: req.reason,
         git_commit: None,
@@ -2004,6 +2050,35 @@ pub async fn post_ledger_movement(
             }
             _ => {}
         }
+    }
+    if mvt_type == MovementType::StoReceive
+        && let Some(mut sto_row) = resolve_matching_sto_for_movement(
+            &db,
+            &company,
+            linked_order_id.as_deref(),
+            Some(&movement_ref),
+        )?
+        && sto_row.part_id == part_id.as_str()
+        && !matches!(
+            sto_row.status.trim().to_ascii_lowercase().as_str(),
+            "received" | "closed" | "cancelled"
+        )
+    {
+        let seq_num = res
+            .stock_events
+            .first()
+            .and_then(|e| e.seq)
+            .unwrap_or(sto_row.updated_seq);
+        apply_sto_receipt_to_row(
+            &mut sto_row,
+            qty_val,
+            Some(movement_sloc.as_str()),
+            &[res.stock_event_id.to_string()],
+            &principal.actor.id,
+            seq_num,
+        );
+        db.upsert_sto(&sto_row).map_err(map_erp_err_v2)?;
+        order_synced = true;
     }
 
     state.publish_tenant_event(
@@ -12875,7 +12950,8 @@ async fn get_ops_multi_plant_stock(
         if open_qty <= Decimal::ZERO {
             continue;
         }
-        let unshipped = (qty_ordered - qty_in_transit - qty_received).max(Decimal::ZERO);
+        let effective_in_transit = qty_in_transit.min(open_qty);
+        let unshipped = (open_qty - effective_in_transit).max(Decimal::ZERO);
         part_ids.insert(sto.part_id.clone());
         if rec_ok {
             plant_names
@@ -12884,7 +12960,7 @@ async fn get_ops_multi_plant_stock(
             let rec_entry = metrics
                 .entry((sto.part_id.clone(), sto.receiving_plant.clone()))
                 .or_default();
-            rec_entry.sto_in_transit_in += qty_in_transit;
+            rec_entry.sto_in_transit_in += effective_in_transit;
             rec_entry.open_po_qty += unshipped;
         }
         if sup_ok {
@@ -12894,7 +12970,7 @@ async fn get_ops_multi_plant_stock(
             let sup_entry = metrics
                 .entry((sto.part_id.clone(), sto.supplying_plant.clone()))
                 .or_default();
-            sup_entry.sto_in_transit_out += qty_in_transit;
+            sup_entry.sto_in_transit_out += effective_in_transit;
             sup_entry.open_demand_qty += unshipped;
         }
 
@@ -12908,12 +12984,13 @@ async fn get_ops_multi_plant_stock(
             "to_plant_id": sto.receiving_plant,
             "part_id": sto.part_id,
             "qty_ordered": qty_ordered.normalize().to_string(),
-            "qty_in_transit": qty_in_transit.normalize().to_string(),
+            "qty_in_transit": effective_in_transit.normalize().to_string(),
             "qty_received": qty_received.normalize().to_string(),
             "open_qty": open_qty.normalize().to_string(),
             "due_date": sto.due_date,
             "status": sto.status,
             "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
+            "dest_storage_location": extra.get("dest_storage_location").and_then(|v| v.as_str()),
             "linked_work_order_id": extra.get("linked_work_order_id").and_then(|v| v.as_str()),
             "linked_sales_order_id": extra.get("linked_sales_order_id").and_then(|v| v.as_str()),
             "notes": extra.get("notes").and_then(|v| v.as_str()),
@@ -13199,6 +13276,210 @@ async fn get_ops_multi_plant_stock(
     }))
 }
 
+fn resolve_plant_primary_storage_location(
+    ledger: &StockLedger,
+    plant: &PlantId,
+    part_id: Option<&PartId>,
+) -> StorageLocation {
+    let pick_best = |totals: BTreeMap<String, Decimal>| -> Option<StorageLocation> {
+        totals
+            .into_iter()
+            .filter(|(sloc, qty)| !sloc.trim().is_empty() && *qty > Decimal::ZERO)
+            .max_by(|(a_sloc, a_qty), (b_sloc, b_qty)| {
+                a_qty.cmp(b_qty).then_with(|| b_sloc.cmp(a_sloc))
+            })
+            .map(|(sloc, _)| StorageLocation::new(sloc))
+    };
+
+    if let Some(target_part) = part_id {
+        let mut by_part_sloc: BTreeMap<String, Decimal> = BTreeMap::new();
+        for pos in ledger.positions() {
+            if pos.key.plant == *plant
+                && pos.key.part_id == *target_part
+                && pos.key.bucket == StockBucket::Unrestricted
+                && pos.on_hand > Decimal::ZERO
+            {
+                *by_part_sloc
+                    .entry(pos.key.storage_location.as_str().trim().to_string())
+                    .or_insert(Decimal::ZERO) += pos.on_hand;
+            }
+        }
+        if let Some(sloc) = pick_best(by_part_sloc) {
+            return sloc;
+        }
+    }
+
+    let mut by_unrestricted_sloc: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut by_any_sloc: BTreeMap<String, Decimal> = BTreeMap::new();
+    for pos in ledger.positions() {
+        if pos.key.plant != *plant || pos.on_hand <= Decimal::ZERO {
+            continue;
+        }
+        let sloc = pos.key.storage_location.as_str().trim().to_string();
+        if sloc.is_empty() {
+            continue;
+        }
+        if pos.key.bucket == StockBucket::Unrestricted {
+            *by_unrestricted_sloc.entry(sloc.clone()).or_insert(Decimal::ZERO) += pos.on_hand;
+        }
+        if pos.key.bucket != StockBucket::InTransit {
+            *by_any_sloc.entry(sloc).or_insert(Decimal::ZERO) += pos.on_hand;
+        }
+    }
+
+    pick_best(by_unrestricted_sloc)
+        .or_else(|| pick_best(by_any_sloc))
+        .unwrap_or_else(|| StorageLocation::new("MAIN"))
+}
+
+fn is_sto_dest_sloc_valid_for_plant(
+    ledger: &StockLedger,
+    receiving_plant: &PlantId,
+    supplying_plant: &PlantId,
+    candidate: &str,
+) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut recv_has_candidate = false;
+    let mut recv_has_other = false;
+    let mut sup_has_candidate = false;
+    for pos in ledger.positions() {
+        if pos.on_hand <= Decimal::ZERO || pos.key.bucket == StockBucket::InTransit {
+            continue;
+        }
+        let sloc = pos.key.storage_location.as_str().trim();
+        if pos.key.plant == *receiving_plant {
+            if sloc == trimmed {
+                recv_has_candidate = true;
+            } else if !sloc.is_empty() {
+                recv_has_other = true;
+            }
+        } else if pos.key.plant == *supplying_plant && sloc == trimmed {
+            sup_has_candidate = true;
+        }
+    }
+    if recv_has_candidate {
+        return true;
+    }
+    !(recv_has_other && sup_has_candidate)
+}
+
+fn extract_sto_candidate_ids(order_id: Option<&str>, reference: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |val: &str| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    for raw in [order_id, reference].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(stripped) = trimmed
+            .strip_prefix("STO:")
+            .or_else(|| trimmed.strip_prefix("sto:"))
+        {
+            push_unique(stripped);
+        }
+        push_unique(trimmed);
+    }
+    out
+}
+
+fn resolve_matching_sto_for_movement(
+    db: &TenantDb,
+    company: &CompanyCode,
+    order_id: Option<&str>,
+    reference: Option<&str>,
+) -> Result<Option<StoRow>, ApiV2Err> {
+    for candidate in extract_sto_candidate_ids(order_id, reference) {
+        if let Some(row) = db.get_sto(&candidate).map_err(map_erp_err_v2)?
+            && row.company == *company
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+fn apply_sto_receipt_to_row(
+    sto: &mut StoRow,
+    receive_qty: Decimal,
+    dest_sloc: Option<&str>,
+    receipt_movement_ids: &[String],
+    actor_id: &str,
+    updated_seq: u64,
+) {
+    let qty_ordered = sto
+        .qty_ordered_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_in_transit = sto
+        .qty_in_transit_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_received = sto
+        .qty_received_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+
+    let new_received = qty_received + receive_qty;
+    let remaining_open = (qty_ordered - new_received).max(Decimal::ZERO);
+    let new_in_transit = (qty_in_transit - receive_qty)
+        .max(Decimal::ZERO)
+        .min(remaining_open);
+    let new_status = if new_received >= qty_ordered {
+        "received"
+    } else {
+        "partially_received"
+    };
+    let now_iso = Utc::now().to_rfc3339();
+
+    sto.qty_received_str = new_received.normalize().to_string();
+    sto.qty_in_transit_str = new_in_transit.normalize().to_string();
+    sto.status = new_status.to_string();
+    sto.updated_seq = updated_seq;
+    sto.updated_at = now_iso.clone();
+
+    let mut payload_val: Value =
+        serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload_val.as_object_mut() {
+        obj.insert("qty_received".to_string(), json!(sto.qty_received_str));
+        obj.insert("qty_in_transit".to_string(), json!(sto.qty_in_transit_str));
+        obj.insert("status".to_string(), json!(sto.status));
+        if let Some(sloc) = dest_sloc.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("dest_storage_location".to_string(), json!(sloc));
+        }
+        obj.insert("received_by".to_string(), json!(actor_id));
+        obj.insert("received_at".to_string(), json!(now_iso));
+        if !receipt_movement_ids.is_empty() {
+            let mut existing_ids: Vec<String> = obj
+                .get("receipt_movement_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for mid in receipt_movement_ids {
+                if !existing_ids.iter().any(|x| x == mid) {
+                    existing_ids.push(mid.clone());
+                }
+            }
+            obj.insert("receipt_movement_ids".to_string(), json!(existing_ids));
+        }
+    }
+    sto.payload_json = serde_json::to_string(&payload_val).unwrap_or_else(|_| "{}".to_string());
+}
+
 #[derive(Debug, Deserialize)]
 struct ExpediteTransferBody {
     #[serde(default)]
@@ -13221,7 +13502,7 @@ struct ExpediteTransferBody {
     notes: Option<String>,
     #[serde(default)]
     storage_location: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "to_storage_location")]
     dest_storage_location: Option<String>,
     #[serde(default)]
     dispatch_now: Option<bool>,
@@ -13349,6 +13630,12 @@ async fn post_ops_expedite_transfer(
         .map_err(map_erp_err_v2)?;
     let transfer_id = format!("STO-EXP-{seq:04}");
 
+    let resolved_dest_sloc = trim_non_empty(req.dest_storage_location.as_deref())
+        .map(StorageLocation::new)
+        .unwrap_or_else(|| {
+            resolve_plant_primary_storage_location(&ledger, &to_plant, Some(&part_id))
+        });
+
     let mut movement_ids: Vec<String> = Vec::new();
     if should_dispatch {
         let policy = build_tenant_ledger_policy(&db, &company, "v2-ops-transfer")?;
@@ -13357,14 +13644,12 @@ async fn post_ops_expedite_transfer(
         } else {
             Actor::system_admin(&principal.actor.id)
         };
-        let dest_sloc_override = trim_non_empty(req.dest_storage_location.as_deref())
-            .map(StorageLocation::new);
         let mut remaining = qty;
         for pos in &source_positions {
             if remaining <= Decimal::ZERO {
                 break;
             }
-            let take = remaining.min(pos.available());
+            let take = remaining.min(pos.on_hand);
             if take <= Decimal::ZERO {
                 continue;
             }
@@ -13379,11 +13664,7 @@ async fn post_ops_expedite_transfer(
                 occurred_at: None,
                 bucket: StockBucket::Unrestricted,
                 dest_plant: Some(to_plant.clone()),
-                dest_storage_location: Some(
-                    dest_sloc_override
-                        .clone()
-                        .unwrap_or_else(|| pos.key.storage_location.clone()),
-                ),
+                dest_storage_location: Some(resolved_dest_sloc.clone()),
                 dest_bucket: Some(StockBucket::InTransit),
                 unit_cost: None,
                 currency: None,
@@ -13441,6 +13722,7 @@ async fn post_ops_expedite_transfer(
         "status": status,
         "priority": priority,
         "dispatched": should_dispatch,
+        "dest_storage_location": resolved_dest_sloc.as_str(),
         "linked_work_order_id": trim_non_empty(req.linked_work_order_id.as_deref()),
         "linked_sales_order_id": trim_non_empty(req.linked_sales_order_id.as_deref()),
         "notes": trim_non_empty(req.notes.as_deref()),
@@ -13499,10 +13781,258 @@ async fn post_ops_expedite_transfer(
         "transfer_id": transfer_id,
         "sto": sto_row,
         "dispatched": should_dispatch,
+        "dest_storage_location": resolved_dest_sloc.as_str(),
         "from_plant_available_stock": available_at_from.normalize().to_string(),
         "from_plant_remaining_stock": from_plant_remaining_stock.normalize().to_string(),
         "movement_id": movement_id,
         "movement_ids": movement_ids,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReceiveTransferBody {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default, alias = "dest_storage_location", alias = "to_storage_location")]
+    storage_location: Option<String>,
+    #[serde(default, alias = "quantity")]
+    qty: Option<FlexDec>,
+    #[serde(default)]
+    posting_date: Option<String>,
+}
+
+/// `POST /api/v2/tenants/{tenant}/ops/transfers/{id}/receive`
+///
+/// Posts SAP `101-STO` (`MovementType::StoReceive`) moving in-transit inter-plant stock into
+/// destination `Unrestricted` stock and updates the `proj_stos` row atomically.
+async fn post_ops_receive_transfer(
+    State(state): State<Arc<V2State>>,
+    AxumPath((tenant, transfer_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiV2Result {
+    let principal = authenticate_for_tenant(&state, &headers, &tenant)?;
+    let db = state
+        .open_tenant_for_master(&tenant)
+        .map_err(map_erp_err_v2)?;
+    let default_company = resolve_company_code(&db, &principal, None)?;
+    enforce_tenant_write(&principal, &default_company, None, Permission::PostStock)?;
+
+    let req: ReceiveTransferBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReceiveTransferBody::default()
+    } else {
+        parse_json_body(&body)?
+    };
+    let company = resolve_company_code(&db, &principal, req.company.as_deref())?;
+
+    let sto_id_trimmed = transfer_id.trim();
+    let mut sto = db
+        .get_sto(sto_id_trimmed)
+        .map_err(map_erp_err_v2)?
+        .filter(|row| row.company == company)
+        .ok_or_else(|| {
+            ApiV2Err::not_found(format!(
+                "Stock Transfer Order '{sto_id_trimmed}' was not found."
+            ))
+        })?;
+
+    let recv_plant = PlantId::new(&sto.receiving_plant);
+    let sup_plant = PlantId::new(&sto.supplying_plant);
+    let part_id = PartId::new(&sto.part_id);
+    enforce_tenant_write(&principal, &company, Some(&recv_plant), Permission::PostStock)?;
+
+    let status_lower = sto.status.trim().to_ascii_lowercase();
+    if matches!(status_lower.as_str(), "received" | "closed" | "cancelled") {
+        return Err(ApiV2Err::conflict(format!(
+            "Stock Transfer Order '{}' is already '{}' and cannot be received again.",
+            sto.sto_id, sto.status
+        )));
+    }
+
+    let qty_ordered = sto
+        .qty_ordered_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let qty_received = sto
+        .qty_received_str
+        .trim()
+        .parse::<Decimal>()
+        .unwrap_or(Decimal::ZERO);
+    let remaining_open = (qty_ordered - qty_received).max(Decimal::ZERO);
+    if remaining_open <= Decimal::ZERO {
+        return Err(ApiV2Err::conflict(format!(
+            "Stock Transfer Order '{}' has no remaining open quantity to receive.",
+            sto.sto_id
+        )));
+    }
+
+    let receive_qty = match req.qty {
+        Some(ref raw_qty) => raw_qty.parse("qty")?,
+        None => remaining_open,
+    };
+    if receive_qty <= Decimal::ZERO {
+        return Err(ApiV2Err::validation(
+            "Receive quantity must be greater than zero.",
+        ));
+    }
+    if receive_qty > remaining_open {
+        return Err(ApiV2Err::validation(format!(
+            "Receive quantity ({}) exceeds remaining open transfer quantity ({}) for '{}'.",
+            receive_qty.normalize(),
+            remaining_open.normalize(),
+            sto.sto_id
+        )));
+    }
+
+    let today = Utc::now().date_naive();
+    let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?.unwrap_or(today);
+
+    let ledger = StockLedger::project(db.as_ref(), &company).map_err(map_erp_err_v2)?;
+    let mut in_transit_positions: Vec<_> = ledger
+        .positions()
+        .filter(|pos| {
+            pos.key.plant == recv_plant
+                && pos.key.part_id == part_id
+                && pos.key.bucket == StockBucket::InTransit
+                && pos.on_hand > Decimal::ZERO
+        })
+        .cloned()
+        .collect();
+    in_transit_positions.sort_by(|a, b| {
+        a.key
+            .storage_location
+            .cmp(&b.key.storage_location)
+            .then(a.key.lot_id.cmp(&b.key.lot_id))
+            .then(a.key.serial_no.cmp(&b.key.serial_no))
+    });
+    let available_in_transit: Decimal = in_transit_positions.iter().map(|p| p.on_hand).sum();
+    if available_in_transit < receive_qty {
+        return Err(ApiV2Err::validation(format!(
+            "Plant '{}' has only {} in-transit units of '{}' ready to receive (requested {}). Ship the transfer first before posting receipt.",
+            recv_plant.as_str(),
+            available_in_transit.normalize(),
+            part_id.as_str(),
+            receive_qty.normalize()
+        )));
+    }
+
+    let extra_payload: Value =
+        serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
+    let dest_sloc = if let Some(explicit) = trim_non_empty(req.storage_location.as_deref()) {
+        StorageLocation::new(explicit)
+    } else if let Some(sto_sloc) = extra_payload
+        .get("dest_storage_location")
+        .and_then(|v| v.as_str())
+        .and_then(|s| trim_non_empty(Some(s)))
+        && is_sto_dest_sloc_valid_for_plant(&ledger, &recv_plant, &sup_plant, &sto_sloc)
+    {
+        StorageLocation::new(sto_sloc)
+    } else {
+        resolve_plant_primary_storage_location(&ledger, &recv_plant, Some(&part_id))
+    };
+
+    let policy = build_tenant_ledger_policy(&db, &company, "v2-ops-transfer-receive")?;
+    let mut movement_ids: Vec<String> = Vec::new();
+    let mut journal_entry_ids: Vec<String> = Vec::new();
+    let mut remaining = receive_qty;
+    for pos in &in_transit_positions {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        let take = remaining.min(pos.on_hand);
+        if take <= Decimal::ZERO {
+            continue;
+        }
+        let mut mvt = MovementRequest::sto_receive(
+            company.clone(),
+            recv_plant.clone(),
+            dest_sloc.clone(),
+            part_id.clone(),
+            Qty::new(take, pos.base_unit),
+            posting_date,
+            format!("STO:{}", sto.sto_id),
+        );
+        mvt.source_plant = Some(pos.key.plant.clone());
+        mvt.source_storage_location = Some(pos.key.storage_location.clone());
+        mvt.order_id = Some(sto.sto_id.clone());
+        mvt.lot_id = pos.key.lot_id.clone();
+        mvt.serial_no = pos.key.serial_no.clone();
+        mvt.reason = Some(format!(
+            "Receive inter-plant transfer {} into {}",
+            sto.sto_id,
+            dest_sloc.as_str()
+        ));
+        let res = LedgerService::post_movement(db.as_ref(), &principal.actor, &policy, mvt)
+            .map_err(map_erp_err_v2)?;
+        movement_ids.push(res.stock_event_id.to_string());
+        if let Some(ref je) = res.journal_entry {
+            journal_entry_ids.push(je.id.clone());
+        } else if let Some(jev) = res.journal_events.first() {
+            journal_entry_ids.push(jev.id.to_string());
+        }
+        remaining -= take;
+    }
+
+    let ev = EventEnvelope::new(
+        company.clone(),
+        Some(recv_plant.clone()),
+        &principal.actor.id,
+        "v2-ops-transfer-receive",
+        "ops_transfer_expedite",
+        &sto.sto_id,
+        "ops.transfer_received",
+        json!({
+            "sto_id": sto.sto_id,
+            "transfer_id": sto.sto_id,
+            "company": company.as_str(),
+            "receiving_plant": recv_plant.as_str(),
+            "storage_location": dest_sloc.as_str(),
+            "part_id": part_id.as_str(),
+            "received_qty": receive_qty.normalize().to_string(),
+            "posting_date": posting_date.to_string(),
+            "movement_ids": movement_ids,
+            "journal_entry_ids": journal_entry_ids,
+        }),
+    );
+    let appended = db.append(&[ev]).map_err(map_erp_err_v2)?;
+    let seq_num = appended
+        .first()
+        .and_then(|e| e.seq)
+        .unwrap_or(sto.updated_seq);
+
+    apply_sto_receipt_to_row(
+        &mut sto,
+        receive_qty,
+        Some(dest_sloc.as_str()),
+        &movement_ids,
+        &principal.actor.id,
+        seq_num,
+    );
+    db.upsert_sto(&sto).map_err(map_erp_err_v2)?;
+
+    state.publish_tenant_event(
+        &tenant,
+        json!({
+            "kind": "ops.transfer_received",
+            "company": company.as_str(),
+            "transfer_id": sto.sto_id,
+            "status": sto.status,
+            "storage_location": dest_sloc.as_str(),
+            "received_qty": receive_qty.normalize().to_string(),
+            "actor": principal.actor.id,
+        }),
+    );
+
+    ok_v2(json!({
+        "transfer": sto,
+        "sto": sto,
+        "movement_id": movement_ids.first().cloned(),
+        "movement_ids": movement_ids,
+        "journal_entry_id": journal_entry_ids.first().cloned(),
+        "status": sto.status,
+        "storage_location": dest_sloc.as_str(),
+        "received_qty": receive_qty.normalize().to_string(),
     }))
 }
 
@@ -13635,6 +14165,10 @@ pub fn extra_router() -> axum::Router<Arc<V2State>> {
         .route(
             "/tenants/{tenant}/ops/transfers/expedite",
             post(post_ops_expedite_transfer),
+        )
+        .route(
+            "/tenants/{tenant}/ops/transfers/{id}/receive",
+            post(post_ops_receive_transfer),
         )
         .route(
             "/tenants/{tenant}/sales/orders/{id}/ship",
@@ -16428,6 +16962,369 @@ mod tests {
         assert_eq!(
             r_ok["data"]["child_work_order"]["components"][0]["qty_issued"],
             "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn inter_plant_sto_expedite_defaults_destination_warehouse_and_receives_cleanly() {
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_t, r_t) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &owner_tok,
+            Some(&json!({
+                "slug": "sto-recv-co",
+                "company_code": "SR01",
+                "legal_name": "Inter-Plant STO Receive Corp",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{r_t}");
+
+        let planner_tok =
+            mint_role_token(&app, &owner_tok, "sto-recv-co", "planner-sr", "planner", false).await;
+        let wh_tok = mint_role_token(
+            &app,
+            &owner_tok,
+            "sto-recv-co",
+            "wh-sr",
+            "warehouse_operator",
+            false,
+        )
+        .await;
+        let sales_tok =
+            mint_role_token(&app, &owner_tok, "sto-recv-co", "sales-sr", "sales_rep", false).await;
+        let agent_tok =
+            mint_role_token(&app, &owner_tok, "sto-recv-co", "agent-sr", "agent", true).await;
+
+        let db = state.open_tenant_for_master("sto-recv-co").expect("open db");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: CompanyCode::new("SR01"),
+                    name: "Milwaukee Plant".to_string(),
+                    address: PostalAddress {
+                        street: "100 Harbor Way".to_string(),
+                        street2: None,
+                        city: "Milwaukee".to_string(),
+                        state: "WI".to_string(),
+                        postal_code: "53204".to_string(),
+                        country_iso2: "US".to_string(),
+                    },
+                    country_iso2: "US".to_string(),
+                    timezone: "America/Chicago".to_string(),
+                    calendar_code: "STD".to_string(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P200"),
+                    company: CompanyCode::new("SR01"),
+                    name: "Stuttgart Plant".to_string(),
+                    address: PostalAddress {
+                        street: "Industriestrasse 44".to_string(),
+                        street2: None,
+                        city: "Stuttgart".to_string(),
+                        state: "BW".to_string(),
+                        postal_code: "70565".to_string(),
+                        country_iso2: "DE".to_string(),
+                    },
+                    country_iso2: "DE".to_string(),
+                    timezone: "Europe/Berlin".to_string(),
+                    calendar_code: "STD".to_string(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &ItemRecord {
+                    id: PartId::new("SPOOL-01"),
+                    company: CompanyCode::new("SR01"),
+                    sku: "SPOOL-01".to_string(),
+                    name: "Precision Valve Spool".to_string(),
+                    description: "Machined hydraulic spool".to_string(),
+                    kind: ItemKind::Manufactured,
+                    base_unit: Unit::Ea,
+                    uom_conversions: Vec::new(),
+                    standard_unit_cost_6dp: Decimal::from(92),
+                    default_sell_price: Decimal::from(185),
+                    revenue_account: Some(AccountCode::new("4000")),
+                    cogs_account: Some(AccountCode::new("5000")),
+                    inventory_account: Some(AccountCode::new("1320")),
+                    service_tax_category: None,
+                    cad_part_id: None,
+                    cad_file: None,
+                    cad_digest: None,
+                    min_remaining_shelf_life_days: None,
+                    total_shelf_life_days: None,
+                    valuation_method: Some("fifo".to_string()),
+                    plant_mrp: BTreeMap::new(),
+                    revision: Some(Revision::new("A")),
+                    material_status: None,
+                    purchasing_group: None,
+                    procurement_type: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed plants and item");
+
+        // Stock P100 in WH-MKE (10 ea) and P200 in WH-STG (40 ea).
+        for (plant, sloc, qty) in [("P100", "WH-MKE", "10"), ("P200", "WH-STG", "40")] {
+            let (st, r) = call_json(
+                &app,
+                Method::POST,
+                "/api/v2/tenants/sto-recv-co/ledger/movements",
+                &owner_tok,
+                Some(&json!({
+                    "movement_type": "101",
+                    "company": "SR01",
+                    "plant": plant,
+                    "storage_location": sloc,
+                    "part_id": "SPOOL-01",
+                    "qty": qty,
+                    "unit": "ea",
+                    "unit_cost": "92.00",
+                    "posting_date": "2026-06-01",
+                    "reference": format!("INIT-{plant}")
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{r}");
+        }
+
+        // Expedite 15 ea from P200 -> P100 without specifying dest_storage_location.
+        // Destination warehouse resolves to P100's WH-MKE, not P200's WH-STG.
+        let (st_exp, r_exp) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sto-recv-co/ops/transfers/expedite",
+            &planner_tok,
+            Some(&json!({
+                "company": "SR01",
+                "from_plant_id": "P200",
+                "to_plant_id": "P100",
+                "part_id": "SPOOL-01",
+                "qty": "15",
+                "posting_date": "2026-06-02",
+                "dispatch_now": true
+            })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::CREATED, "{r_exp}");
+        assert_eq!(r_exp["data"]["dest_storage_location"], "WH-MKE");
+        let sto_id = r_exp["data"]["transfer_id"].as_str().unwrap().to_string();
+
+        // Verify InTransit stock landed in P100 / WH-MKE (not WH-STG).
+        let (st_stk1, r_stk1) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/sto-recv-co/ledger/stock?company=SR01&plant=P100&part_id=SPOOL-01",
+            &wh_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_stk1, StatusCode::OK, "{r_stk1}");
+        let pos1 = r_stk1["data"]["positions"].as_array().unwrap();
+        assert!(pos1.iter().any(|p| {
+            p["bucket"]["kind"] == "in_transit"
+                && p["storage_location"] == "WH-MKE"
+                && p["on_hand"] == "15"
+        }));
+        assert!(!pos1.iter().any(|p| p["storage_location"] == "WH-STG"));
+
+        // Pre-parse RBAC: SalesRep and Agent get 403 on malformed/empty body.
+        for bad_tok in [&sales_tok, &agent_tok] {
+            let (st_f, r_f) = call_json(
+                &app,
+                Method::POST,
+                &format!("/api/v2/tenants/sto-recv-co/ops/transfers/{sto_id}/receive"),
+                bad_tok,
+                Some(&json!({ "qty": "invalid-not-parsed" })),
+            )
+            .await;
+            assert_eq!(st_f, StatusCode::FORBIDDEN, "{r_f}");
+        }
+
+        // Unknown STO -> 404.
+        let (st_nf, r_nf) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sto-recv-co/ops/transfers/STO-MISSING-9999/receive",
+            &wh_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_nf, StatusCode::NOT_FOUND, "{r_nf}");
+
+        // Over-receive -> 422.
+        let (st_over, r_over) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/sto-recv-co/ops/transfers/{sto_id}/receive"),
+            &wh_tok,
+            Some(&json!({ "qty": "25" })),
+        )
+        .await;
+        assert_eq!(st_over, StatusCode::UNPROCESSABLE_ENTITY, "{r_over}");
+
+        // Partial receive 6 ea -> status partially_received.
+        let (st_part, r_part) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/sto-recv-co/ops/transfers/{sto_id}/receive"),
+            &wh_tok,
+            Some(&json!({ "qty": "6", "posting_date": "2026-06-03" })),
+        )
+        .await;
+        assert_eq!(st_part, StatusCode::OK, "{r_part}");
+        assert_eq!(r_part["data"]["status"], "partially_received");
+        assert_eq!(r_part["data"]["transfer"]["qty_received_str"], "6");
+        assert_eq!(r_part["data"]["transfer"]["qty_in_transit_str"], "9");
+        assert!(r_part["data"]["movement_id"].as_str().is_some());
+        assert!(r_part["data"]["journal_entry_id"].as_str().is_some());
+
+        // Receive remaining 9 ea with empty body -> status received.
+        let (st_full, r_full) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/sto-recv-co/ops/transfers/{sto_id}/receive"),
+            &wh_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_full, StatusCode::OK, "{r_full}");
+        assert_eq!(r_full["data"]["status"], "received");
+        assert_eq!(r_full["data"]["transfer"]["qty_received_str"], "15");
+        assert_eq!(r_full["data"]["transfer"]["qty_in_transit_str"], "0");
+        assert_eq!(r_full["data"]["storage_location"], "WH-MKE");
+
+        // Duplicate receive -> 409 Conflict.
+        let (st_dup, r_dup) = call_json(
+            &app,
+            Method::POST,
+            &format!("/api/v2/tenants/sto-recv-co/ops/transfers/{sto_id}/receive"),
+            &wh_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT, "{r_dup}");
+
+        // Multi-plant stock matrix shows zero in-transit and conserved total unrestricted (25 + 25 = 50).
+        let (st_mp, r_mp) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/sto-recv-co/ops/multi-plant-stock?company=SR01&part_id=SPOOL-01",
+            &planner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_mp, StatusCode::OK, "{r_mp}");
+        let row = &r_mp["data"]["parts"][0];
+        assert_eq!(row["total_unrestricted"], "50");
+        assert_eq!(row["total_in_transit"], "0");
+        assert_eq!(r_mp["data"]["active_transfers"].as_array().unwrap().len(), 0);
+        let by_plant = row["by_plant"].as_array().unwrap();
+        let p100 = by_plant.iter().find(|p| p["plant_id"] == "P100").unwrap();
+        let p200 = by_plant.iter().find(|p| p["plant_id"] == "P200").unwrap();
+        assert_eq!(p100["unrestricted"], "25");
+        assert_eq!(p100["in_transit_in"], "0");
+        assert_eq!(p200["unrestricted"], "25");
+        assert_eq!(p200["in_transit_out"], "0");
+
+        // Second STO received via raw POST /ledger/movements 101-sto also syncs proj_stos.
+        let today_str = Utc::now().date_naive().to_string();
+        let (st_exp2, r_exp2) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sto-recv-co/ops/transfers/expedite",
+            &planner_tok,
+            Some(&json!({
+                "company": "SR01",
+                "from_plant_id": "P200",
+                "to_plant_id": "P100",
+                "part_id": "SPOOL-01",
+                "qty": "5",
+                "posting_date": today_str,
+                "dispatch_now": true
+            })),
+        )
+        .await;
+        assert_eq!(st_exp2, StatusCode::CREATED, "{r_exp2}");
+        let sto_id_2 = r_exp2["data"]["transfer_id"].as_str().unwrap().to_string();
+
+        let (st_raw, r_raw) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/sto-recv-co/ledger/movements",
+            &wh_tok,
+            Some(&json!({
+                "movement_type": "101-sto",
+                "company": "SR01",
+                "plant": "P100",
+                "storage_location": "WH-MKE",
+                "part_id": "SPOOL-01",
+                "qty": "5",
+                "unit": "ea",
+                "posting_date": today_str,
+                "reference": format!("STO:{sto_id_2}")
+            })),
+        )
+        .await;
+        assert_eq!(st_raw, StatusCode::CREATED, "{r_raw}");
+        assert_eq!(r_raw["data"]["order_synced"], true);
+
+        let synced_sto = db.get_sto(&sto_id_2).expect("get sto").expect("sto exists");
+        assert_eq!(synced_sto.status, "received");
+        assert_eq!(synced_sto.qty_received_str, "5");
+        assert_eq!(synced_sto.qty_in_transit_str, "0");
+
+        let (st_mp2, r_mp2) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/sto-recv-co/ops/multi-plant-stock?company=SR01&part_id=SPOOL-01",
+            &planner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_mp2, StatusCode::OK, "{r_mp2}");
+        assert_eq!(r_mp2["data"]["parts"][0]["total_unrestricted"], "50");
+        assert_eq!(r_mp2["data"]["parts"][0]["total_in_transit"], "0");
+        assert_eq!(r_mp2["data"]["active_transfers"].as_array().unwrap().len(), 0);
+
+        // MRP MD04 for P100 sees 30 unrestricted on-hand (10 + 15 + 5) and zero duplicate STO supply.
+        let (st_md04, r_md04) = call_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/sto-recv-co/mrp/md04?company=SR01&plant=P100&part_id=SPOOL-01&planning_date=2026-06-05",
+            &planner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_md04, StatusCode::OK, "{r_md04}");
+        assert_eq!(
+            r_md04["data"]["active_inbound_transfers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let rows = r_md04["data"]["mrp"]["md04"]["SPOOL-01"]["rows"]
+            .as_array()
+            .expect("md04 rows");
+        assert_eq!(rows[0]["available_qty"], "30");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["reference_id"] == sto_id || r["reference_id"] == sto_id_2),
+            "received STOs should not appear as open MD04 receipts: {rows:?}"
         );
     }
 }

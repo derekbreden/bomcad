@@ -470,7 +470,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
 
     // 6. CPA Verification & Sign-Off Block.
     let status_summary_line = if missing_statement {
-        "Difference: N/A (No statement) — No bank statement imported for this period; book activity is listed below."
+        "Difference: N/A (No statement) — No bank statement imported for this period; book activity is listed above."
             .to_string()
     } else {
         format!(
@@ -683,5 +683,7 @@ mod tests {
         assert!(text.contains("Subtotal"));
         assert!(text.contains("ADM Grain Deposit"));
         assert!(text.contains("Van Wall Equipment"));
+        assert!(text.contains("book activity is listed above."));
+        assert!(!text.contains("listed below."));
     }
 }

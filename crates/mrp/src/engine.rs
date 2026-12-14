@@ -636,6 +636,7 @@ pub(crate) struct NodePlanOutcome {
     pub blocked_sourcing_errors: Vec<String>,
     pub expired_batch_exclusions: Vec<BatchExpiryExclusion>,
     pub planned_spend: Decimal,
+    pub had_negative_projected_stock: bool,
 }
 
 pub(crate) fn take_node_demands(
@@ -1377,6 +1378,7 @@ pub(crate) fn plan_node_at_level(
         blocked_sourcing_errors: Vec::new(),
         expired_batch_exclusions: Vec::new(),
         planned_spend: Decimal::ZERO,
+        had_negative_projected_stock: false,
     };
 
     for segment in segments {
@@ -1387,6 +1389,20 @@ pub(crate) fn plan_node_at_level(
         };
         let demands_in = incoming_by_segment.remove(&segment).unwrap_or_default();
         plan_single_segment(plan, node_idx, level, &part, &key, demands_in, &mut outcome)?;
+    }
+
+    if outcome.had_negative_projected_stock {
+        outcome
+            .exceptions
+            .retain(|e| e.kind != MrpExceptionKind::Defer);
+        outcome
+            .rescheduled_receipts
+            .retain(|r| r.action != MrpExceptionKind::Defer);
+        for (_, md04) in &mut outcome.md04_lists {
+            for row in &mut md04.rows {
+                row.exception_kinds.retain(|k| *k != MrpExceptionKind::Defer);
+            }
+        }
     }
 
     Ok(outcome)
@@ -1921,6 +1937,17 @@ fn plan_single_segment(
         }
 
         // 5.4 Chronological netting + iterative `OMDU` expedite rescheduling + FEFO batch expiry.
+        let mut had_negative_projected_stock = initial_on_hand < Decimal::ZERO;
+        let mut firm_balance = initial_on_hand;
+        for &(_, net) in &bucket_net_changes {
+            if let Some(next_firm) = firm_balance.checked_add(net) {
+                firm_balance = next_firm;
+                if firm_balance < Decimal::ZERO {
+                    had_negative_projected_stock = true;
+                    break;
+                }
+            }
+        }
         let mut projected = initial_on_hand;
         let mut deferred_fence_supply = Decimal::ZERO;
         let mut fence_supply_applied = false;
@@ -2021,6 +2048,10 @@ fn plan_single_segment(
                     part.part_id
                 ))
             })?;
+
+            if projected < Decimal::ZERO || effective_projected < Decimal::ZERO {
+                had_negative_projected_stock = true;
+            }
 
             if effective_projected < seg_safety_stock {
                 let mut deficit =
@@ -2336,7 +2367,11 @@ fn plan_single_segment(
             }
         }
 
-        // 5.5 Post-netting iterative Defer & Cancel rescheduling analysis for non-expedited receipts!
+        if had_negative_projected_stock {
+            outcome.had_negative_projected_stock = true;
+        }
+
+        // 5.5 Post-netting iterative Defer & Cancel rescheduling analysis for non-expedited receipts.
         analyze_defer_and_cancel(
             part,
             &key.segment,
@@ -2346,6 +2381,7 @@ fn plan_single_segment(
             &tracked_receipts,
             &part_planned_orders,
             &demands,
+            had_negative_projected_stock,
             &mut part_exceptions,
             &mut outcome.rescheduled_receipts,
         )?;
@@ -2739,6 +2775,9 @@ fn plan_single_segment(
         &part_planned_orders,
         &part_exceptions,
     )?;
+    if md04.rows.iter().any(|r| r.available_qty < Decimal::ZERO) {
+        outcome.had_negative_projected_stock = true;
+    }
     outcome.md04_lists.push((key.clone(), md04));
 
     outcome.planned_orders.extend(part_planned_orders);
@@ -3492,6 +3531,7 @@ fn analyze_defer_and_cancel(
     tracked_receipts: &[TrackedReceipt],
     planned_orders: &[PlannedOrder],
     demands: &[DemandSlot],
+    suppress_defer: bool,
     exceptions: &mut Vec<MrpException>,
     rescheduled_out: &mut Vec<RescheduledReceipt>,
 ) -> ErpResult<()> {
@@ -3609,31 +3649,33 @@ fn analyze_defer_and_cancel(
                 });
             }
             Some(need_date) if need_date > target.receipt.due_date => {
-                exceptions.push(MrpException {
-                    part_id: part.part_id.clone(),
-                    kind: MrpExceptionKind::Defer,
-                    reference_id: target.receipt.id.clone(),
-                    date: target.receipt.due_date,
-                    recommended_date: Some(need_date),
-                    qty: target.receipt.qty,
-                    message: format!(
-                        "Defer '{}' from {} to {} (supply not needed earlier)",
-                        target.receipt.id, target.receipt.due_date, need_date
-                    ),
-                    plant: Some(part.plant.clone()),
-                    segment: segment.clone(),
-                    sap_exception_group: 5,
-                });
-                rescheduled_out.push(RescheduledReceipt {
-                    receipt_id: target.receipt.id.clone(),
-                    part_id: part.part_id.clone(),
-                    plant: part.plant.clone(),
-                    segment: segment.clone(),
-                    original_due_date: target.receipt.due_date,
-                    recommended_date: Some(need_date),
-                    action: MrpExceptionKind::Defer,
-                    qty: target.receipt.qty,
-                });
+                if !suppress_defer {
+                    exceptions.push(MrpException {
+                        part_id: part.part_id.clone(),
+                        kind: MrpExceptionKind::Defer,
+                        reference_id: target.receipt.id.clone(),
+                        date: target.receipt.due_date,
+                        recommended_date: Some(need_date),
+                        qty: target.receipt.qty,
+                        message: format!(
+                            "Defer '{}' from {} to {} (supply not needed earlier)",
+                            target.receipt.id, target.receipt.due_date, need_date
+                        ),
+                        plant: Some(part.plant.clone()),
+                        segment: segment.clone(),
+                        sap_exception_group: 5,
+                    });
+                    rescheduled_out.push(RescheduledReceipt {
+                        receipt_id: target.receipt.id.clone(),
+                        part_id: part.part_id.clone(),
+                        plant: part.plant.clone(),
+                        segment: segment.clone(),
+                        original_due_date: target.receipt.due_date,
+                        recommended_date: Some(need_date),
+                        action: MrpExceptionKind::Defer,
+                        qty: target.receipt.qty,
+                    });
+                }
             }
             Some(_) => {}
         }
@@ -3960,4 +4002,107 @@ fn build_md04_list(
         segment: segment.clone(),
         mrp_controller: part.mrp_controller.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{IndependentDemand, MakeOrBuy, MrpPart};
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+    }
+
+    #[test]
+    fn suppresses_contradictory_defer_when_projected_stock_goes_negative() {
+        let input = MrpInput {
+            planning_date: ymd(2026, 6, 1),
+            calendar: BusinessCalendar::standard_mon_fri("STD"),
+            parts: vec![
+                MrpPart {
+                    part_id: PartId::new("VALVE-SHORT"),
+                    plant: PlantId::new("P100"),
+                    lead_days: 4,
+                    safety_stock: Decimal::from(10),
+                    lot_sizing: LotSizingRule::LotForLot,
+                    make_or_buy: MakeOrBuy::Make,
+                    unit_cost: Decimal::from(245),
+                },
+                MrpPart {
+                    part_id: PartId::new("PART-DEFER-OK"),
+                    plant: PlantId::new("P100"),
+                    lead_days: 2,
+                    safety_stock: Decimal::ZERO,
+                    lot_sizing: LotSizingRule::LotForLot,
+                    make_or_buy: MakeOrBuy::Buy,
+                    unit_cost: Decimal::from(10),
+                },
+            ],
+            bom_edges: Vec::new(),
+            initial_stock: BTreeMap::from([(PartId::new("VALVE-SHORT"), Decimal::from(14))]),
+            scheduled_receipts: vec![
+                // Arrives day 6 before day 14 demand of 30; net firm stock hits -4.
+                ScheduledReceipt {
+                    id: "WO-MH-3001".to_string(),
+                    part_id: PartId::new("VALVE-SHORT"),
+                    plant: PlantId::new("P100"),
+                    source: SupplySource::WorkOrder,
+                    due_date: ymd(2026, 6, 8),
+                    qty: Decimal::from(12),
+                },
+                // Arrives early on a healthy part whose projected stock stays non-negative.
+                ScheduledReceipt {
+                    id: "PO-DEF-OK".to_string(),
+                    part_id: PartId::new("PART-DEFER-OK"),
+                    plant: PlantId::new("P100"),
+                    source: SupplySource::PurchaseOrder,
+                    due_date: ymd(2026, 6, 5),
+                    qty: Decimal::from(10),
+                },
+            ],
+            independent_demands: vec![
+                IndependentDemand {
+                    id: "SO-MH-8001".to_string(),
+                    part_id: PartId::new("VALVE-SHORT"),
+                    plant: PlantId::new("P100"),
+                    source: DemandSource::SalesOrder,
+                    due_date: ymd(2026, 6, 15),
+                    qty: Decimal::from(30),
+                },
+                IndependentDemand {
+                    id: "SO-DEF-OK".to_string(),
+                    part_id: PartId::new("PART-DEFER-OK"),
+                    plant: PlantId::new("P100"),
+                    source: DemandSource::SalesOrder,
+                    due_date: ymd(2026, 6, 18),
+                    qty: Decimal::from(10),
+                },
+            ],
+        };
+
+        let out = run_mrp(&input).expect("run mrp");
+
+        assert!(
+            !out.exceptions.iter().any(|e| {
+                e.part_id == PartId::new("VALVE-SHORT") && e.kind == MrpExceptionKind::Defer
+            }),
+            "part experiencing negative projected stock should not emit Defer: {:?}",
+            out.exceptions
+        );
+        assert!(!out.rescheduled_receipts.iter().any(|r| {
+            r.part_id == PartId::new("VALVE-SHORT") && r.action == MrpExceptionKind::Defer
+        }));
+        let valve_md04 = out.md04.get(&PartId::new("VALVE-SHORT")).expect("valve md04");
+        assert!(!valve_md04
+            .rows
+            .iter()
+            .any(|r| r.exception_kinds.contains(&MrpExceptionKind::Defer)));
+
+        // Healthy part with early receipt and non-negative trajectory still emits Defer (group 5).
+        assert!(out.exceptions.iter().any(|e| {
+            e.part_id == PartId::new("PART-DEFER-OK")
+                && e.kind == MrpExceptionKind::Defer
+                && e.sap_exception_group == 5
+        }));
+    }
 }

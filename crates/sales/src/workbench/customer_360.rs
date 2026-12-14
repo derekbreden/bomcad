@@ -1,6 +1,6 @@
 //! B2B Customer 360 profile, credit utilization, quotes, orders, invoices, and audit history.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use bomcad_master::{QuoteEstimateRecord, SalesOrderRecord};
 use bomcad_platform_db::TenantDb;
 use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::workbench::{
@@ -18,6 +19,59 @@ use crate::workbench::{
     load_customer_for_order, resolve_company_code, resolved_payer_id, sales_order_open_value,
     unapplied_credit_from_doc,
 };
+
+/// Single credit or order-block audit event returned in Customer 360 history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Customer360AuditEvent {
+    pub event_id: String,
+    pub occurred_at: String,
+    pub event_type: String,
+    pub actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    pub aggregate_id: String,
+    pub summary: String,
+}
+
+fn is_uuid_like_str(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// Resolves an audit `actor_id` to a display name from the supplied member map, caller profile,
+/// or non-UUID fallback, returning `None` when `actor_id` is an unresolved UUID.
+pub fn resolve_customer_360_actor_name(
+    member_names: &BTreeMap<String, String>,
+    caller: Option<&WorkbenchCaller<'_>>,
+    actor_id: &str,
+) -> Option<String> {
+    let trimmed = actor_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = member_names.get(trimmed) {
+        let dn = name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if let Some(c) = caller
+        && c.actor.id.trim() == trimmed
+    {
+        let dn = c.display_name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if !is_uuid_like_str(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
 
 /// Aggregates customer profile, contacts, credit exposure (open AR + open SO backlog),
 /// quotes, sales orders, open invoices, and credit/block audit history.
@@ -29,6 +83,31 @@ pub fn get_customer_360(
     customer_id_raw: &str,
     company_opt: Option<&str>,
     hooks: &dyn SalesWorkbenchHooks,
+) -> WorkbenchResult<Value> {
+    get_customer_360_with_members(
+        db,
+        tenant,
+        tenant_dir,
+        caller,
+        customer_id_raw,
+        company_opt,
+        hooks,
+        &BTreeMap::new(),
+    )
+}
+
+/// Aggregates Customer 360 data while resolving audit trail `actor_id` values against
+/// caller-supplied tenant member display names.
+#[allow(clippy::too_many_arguments)]
+pub fn get_customer_360_with_members(
+    db: &Arc<TenantDb>,
+    tenant: &str,
+    tenant_dir: &Path,
+    caller: &WorkbenchCaller<'_>,
+    customer_id_raw: &str,
+    company_opt: Option<&str>,
+    hooks: &dyn SalesWorkbenchHooks,
+    member_names: &BTreeMap<String, String>,
 ) -> WorkbenchResult<Value> {
     let company = resolve_company_code(db, caller.actor, company_opt)?;
     check_permission(caller.actor, Permission::ReadAll, &company, None)?;
@@ -195,7 +274,7 @@ pub fn get_customer_360(
         })
         .unwrap_or_default();
 
-    let mut credit_history: Vec<Value> = events
+    let mut credit_history: Vec<Customer360AuditEvent> = events
         .into_iter()
         .filter(|ev| {
             matches!(
@@ -260,14 +339,17 @@ pub fn get_customer_360(
                 })
                 .unwrap_or(ev.event_type.as_str())
                 .to_string();
-            json!({
-                "event_id": ev.id.to_string(),
-                "occurred_at": ev.occurred_at.to_rfc3339(),
-                "event_type": ev.event_type,
-                "actor_id": ev.actor_id,
-                "aggregate_id": ev.aggregate_id,
-                "summary": summary,
-            })
+            let actor_name =
+                resolve_customer_360_actor_name(member_names, Some(caller), &ev.actor_id);
+            Customer360AuditEvent {
+                event_id: ev.id.to_string(),
+                occurred_at: ev.occurred_at.to_rfc3339(),
+                event_type: ev.event_type,
+                actor_id: ev.actor_id,
+                actor_name,
+                aggregate_id: ev.aggregate_id,
+                summary,
+            }
         })
         .collect();
     credit_history.reverse();
@@ -293,4 +375,59 @@ pub fn get_customer_360(
         "open_invoices": open_invoices,
         "credit_history": credit_history,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_customer_360_actor_name_uses_member_map_and_hides_unresolved_uuids() {
+        let mut members = BTreeMap::new();
+        members.insert(
+            "01944b5e-1111-7000-8000-000000000001".to_string(),
+            "Shari Sales".to_string(),
+        );
+
+        assert_eq!(
+            resolve_customer_360_actor_name(
+                &members,
+                None,
+                "01944b5e-1111-7000-8000-000000000001"
+            ),
+            Some("Shari Sales".to_string())
+        );
+        assert_eq!(
+            resolve_customer_360_actor_name(
+                &members,
+                None,
+                "01944b5e-1111-7000-8000-000000000099"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_customer_360_actor_name(&members, None, "Diane Accountant"),
+            Some("Diane Accountant".to_string())
+        );
+
+        let resolved_ev = Customer360AuditEvent {
+            event_id: "ev-1".to_string(),
+            occurred_at: "2026-06-10T12:00:00Z".to_string(),
+            event_type: "so.blocks_updated".to_string(),
+            actor_id: "01944b5e-1111-7000-8000-000000000001".to_string(),
+            actor_name: Some("Shari Sales".to_string()),
+            aggregate_id: "SO-100".to_string(),
+            summary: "Delivery block cleared".to_string(),
+        };
+        let resolved_json = serde_json::to_value(&resolved_ev).expect("serialize resolved event");
+        assert_eq!(resolved_json["actor_name"], "Shari Sales");
+
+        let unresolved_ev = Customer360AuditEvent {
+            actor_name: None,
+            ..resolved_ev
+        };
+        let unresolved_json =
+            serde_json::to_value(&unresolved_ev).expect("serialize unresolved event");
+        assert!(unresolved_json.get("actor_name").is_none());
+    }
 }

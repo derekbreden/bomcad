@@ -1557,6 +1557,9 @@ fn is_placeholder_owner(raw: &str) -> bool {
         || norm == "local-owner"
         || norm == "local_owner"
         || norm == "local owner"
+        || norm == "workspace owner"
+        || norm == "workspace-owner"
+        || norm == "workspace_owner"
         || norm == "system"
         || norm.starts_with("local-owner@")
         || norm == "owner@local.bomcad"
@@ -4962,6 +4965,53 @@ fn render_hydrated_work_order_pick_list_pdf(
             plant_id.as_str()
         ));
     }
+
+    let mut relevant_parts: BTreeSet<&str> = BTreeSet::new();
+    let parent_part_trimmed = part_id.as_str().trim();
+    if !parent_part_trimmed.is_empty() {
+        relevant_parts.insert(parent_part_trimmed);
+    }
+    for comp in &components {
+        let comp_part = comp.part_id.as_str().trim();
+        if !comp_part.is_empty() {
+            relevant_parts.insert(comp_part);
+        }
+    }
+    if let Ok(ecos) = db.with_reader(|conn| MasterStore::list_ecos(conn, company.as_str())) {
+        let mut pending_ecos: Vec<EcoRecord> = ecos
+            .into_iter()
+            .filter(|eco| {
+                is_pending_eco_status(&eco.status)
+                    && (relevant_parts.contains(eco.part_id.as_str().trim())
+                        || eco.held_work_orders.iter().any(|w| w.trim() == wo_trimmed)
+                        || eco.bom_changes.iter().any(|ch| {
+                            relevant_parts.contains(ch.part_id.as_str().trim())
+                                || ch.replacement_part_id.as_ref().is_some_and(|rep| {
+                                    relevant_parts.contains(rep.as_str().trim())
+                                })
+                        }))
+            })
+            .collect();
+        pending_ecos.sort_by(|a, b| a.eco_id.cmp(&b.eco_id));
+        for eco in pending_ecos {
+            let status_display = format_eco_status_label(&eco.status);
+            let from_rev = eco.from_rev.as_str().trim();
+            let to_rev = eco.to_rev.as_str().trim();
+            let rev_span = if from_rev.is_empty() && to_rev.is_empty() {
+                String::new()
+            } else {
+                format!(" Rev {from_rev} -> Rev {to_rev}")
+            };
+            callout_notes.push(format!(
+                "Pending ECO Cutover Notice: {} ({}, {}{}) affects this assembly/components \u{2014} verify revision cutover before issuing final kit.",
+                eco.eco_id,
+                status_display,
+                eco.part_id.as_str(),
+                rev_span
+            ));
+        }
+    }
+
     for n in extra_notes {
         let t = n.trim();
         if !t.is_empty() {
@@ -4980,6 +5030,41 @@ fn render_hydrated_work_order_pick_list_pdf(
 
     pdf.finish()
         .map_err(|e| ApiV2Err::validation(format!("pick list PDF finalize failed: {e}")))
+}
+
+fn is_pending_eco_status(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    !matches!(
+        norm.as_str(),
+        "implemented" | "completed" | "closed" | "rejected" | "cancelled" | "canceled"
+    )
+}
+
+fn format_eco_status_label(raw: &str) -> String {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "draft" => "Draft".to_string(),
+        "in_review" => "In Review".to_string(),
+        "changes_requested" => "Changes Requested".to_string(),
+        "approved" => "Approved".to_string(),
+        "analyzed" => "Analyzed".to_string(),
+        other => other
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 /// `GET /api/v2/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf`
@@ -5624,7 +5709,7 @@ async fn get_sales_order_acknowledgement_pdf(
             )
         });
     let credit_status = if has_credit_blocker {
-        Some("On Credit Hold".to_string())
+        Some("Pending Account Review".to_string())
     } else {
         so.credit_status.as_deref().and_then(format_so_credit_status)
     };
@@ -5852,7 +5937,7 @@ fn format_so_credit_status(raw: &str) -> Option<String> {
         "ok" | "approved" | "cleared" | "pass" | "passed" | "good" => "Approved".to_string(),
         "released" | "credit_released" => "Released".to_string(),
         "hold" | "credit_hold" | "on_hold" | "on_credit_hold" | "blocked" | "credit_blocked"
-        | "credit_exceeded" | "exceeded" => "On Credit Hold".to_string(),
+        | "credit_exceeded" | "exceeded" => "Pending Account Review".to_string(),
         "pending" | "pending_review" | "review" | "credit_review" | "under_review" => {
             "Pending Review".to_string()
         }
@@ -8598,6 +8683,11 @@ mod tests {
         assert!(pl_text.contains("ACTUAL LOT"));
         assert!(pl_text.contains("2026-05-12 \u{2013} 2026-05-20"));
         assert!(!pl_text.contains("2026-05-12 -> 2026-05-20"));
+        assert!(pl_text.contains("Pending ECO Cutover Notice"));
+        assert!(pl_text.contains("ECO-2026-001"));
+        assert!(pl_text.contains("In Review"));
+        assert!(pl_text.contains("MHC-VALVE-ASSY"));
+        assert!(pl_text.contains("Rev A -> Rev B"));
 
         // 3. Sales Order Acknowledgement PDF
         let (st_so, _, so_bytes) = call_raw(
@@ -8614,6 +8704,8 @@ mod tests {
         assert!(!so_text.contains("overdue 60 days"));
         assert!(so_text.contains("DRAFT \u{2014} PENDING HOLDS / ADDRESS"));
         assert!(so_text.contains("Pending Clearance"));
+        assert!(so_text.contains("Pending Account Review"));
+        assert!(!so_text.contains("On Credit Hold"));
         assert!(so_text.contains("TBD"));
         assert!(!so_text.contains("CONFIRMED"));
         assert!(!so_text.contains("Cleared for Scheduled Shipment"));
@@ -8839,5 +8931,159 @@ mod tests {
         assert!(ncr2_text.contains("QUARANTINED / OPEN"));
         assert!(ncr2_text.contains("144.00 USD"));
         assert!(ncr2_text.contains("JE JE-QUAR-4012"));
+    }
+
+    #[tokio::test]
+    async fn co27_pick_list_pdf_banner_includes_open_component_ecos_and_excludes_terminal_ecos() {
+        use axum::http::Method;
+        use bomcad_master::EcoBomChangeRecord;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+        let auth = format!("Bearer {owner_tok}");
+
+        let (st_t, _, body_t) = call_raw(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &auth,
+            Some(&json!({
+                "slug": "co27-eco-banner",
+                "company_code": "EB01",
+                "legal_name": "Cutover Banner Mfg LLC"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body_t));
+
+        let db = state.open_tenant_for_master("co27-eco-banner").expect("open db");
+        let company = CompanyCode::new("EB01");
+        let plant = PlantId::new("P100");
+        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+
+        db.with_writer_tx(|tx| {
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-ECO-10".to_string(),
+                    company: company.clone(),
+                    plant_id: plant.clone(),
+                    item_id: PartId::new("ASSY-MAIN"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(5),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: today,
+                    due_date: due,
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".to_string(),
+                    is_rush: false,
+                    components: vec![WorkOrderComponentRecord {
+                        part_id: PartId::new("COMP-SEAL-01"),
+                        description: "Elastomer Seal".to_string(),
+                        qty_required: Decimal::from(10),
+                        qty_issued: Decimal::ZERO,
+                        unit: Unit::Ea,
+                    }],
+                },
+            )?;
+
+            let mk_eco = |eco_id: &str, part_id: &str, status: &str, bom_part: Option<&str>| EcoRecord {
+                eco_id: eco_id.to_string(),
+                company: company.clone(),
+                part_id: PartId::new(part_id),
+                from_rev: Revision::new("A"),
+                to_rev: Revision::new("B"),
+                title: format!("Change for {eco_id}"),
+                reason: None,
+                status: status.to_string(),
+                process_kind: None,
+                before_file_id: None,
+                after_file_id: None,
+                affected_op_seq: None,
+                held_work_orders: Vec::new(),
+                stale_nc_programs: Vec::new(),
+                bom_changes: bom_part
+                    .map(|bp| {
+                        vec![EcoBomChangeRecord {
+                            action: "change_qty".to_string(),
+                            part_id: PartId::new(bp),
+                            replacement_part_id: None,
+                            qty_per: Some(Decimal::from(3)),
+                            unit: Some(Unit::Ea),
+                            note: None,
+                        }]
+                    })
+                    .unwrap_or_default(),
+                effective_date: None,
+                routing_changes: Vec::new(),
+                sales_order_id: None,
+                customer_id: None,
+                wbs_id: None,
+                source_ncr_id: None,
+                source_capa_id: None,
+                workflow_id: None,
+                lane: None,
+                priority: None,
+                assignee: None,
+                due_date: None,
+                external_issue_key: None,
+                drafted_by: None,
+                rejected_reason: None,
+                changes_requested_note: None,
+                created_at: None,
+            };
+
+            // Open ECO affecting component directly.
+            MasterStore::upsert_eco(tx, &mk_eco("ECO-COMP-OPEN", "COMP-SEAL-01", "approved", None))?;
+            // Open ECO referencing component through bom_changes on an unrelated parent.
+            MasterStore::upsert_eco(
+                tx,
+                &mk_eco("ECO-BOM-OPEN", "OTHER-ASSY", "changes_requested", Some("COMP-SEAL-01")),
+            )?;
+            // Terminal ECOs should be excluded.
+            MasterStore::upsert_eco(tx, &mk_eco("ECO-DONE", "ASSY-MAIN", "implemented", None))?;
+            MasterStore::upsert_eco(tx, &mk_eco("ECO-REJ", "COMP-SEAL-01", "rejected", None))?;
+            MasterStore::upsert_eco(tx, &mk_eco("ECO-CAN", "ASSY-MAIN", "cancelled", None))?;
+            Ok(())
+        })
+        .expect("seed wo and ecos");
+
+        let (st_pl, _, pl_bytes) = call_raw(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/co27-eco-banner/ops/work-orders/WO-ECO-10/pick-list.pdf",
+            &auth,
+            None,
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::OK, "{}", String::from_utf8_lossy(&pl_bytes));
+        let pl_text = extract_pdf_text_for_test(&pl_bytes);
+        assert!(pl_text.contains("Pending ECO Cutover Notice"));
+        assert!(pl_text.contains("ECO-COMP-OPEN"));
+        assert!(pl_text.contains("Approved"));
+        assert!(pl_text.contains("COMP-SEAL-01"));
+        assert!(pl_text.contains("ECO-BOM-OPEN"));
+        assert!(pl_text.contains("Changes Requested"));
+        assert!(pl_text.contains("OTHER-ASSY"));
+        assert!(pl_text.contains("Rev A -> Rev B"));
+        assert!(!pl_text.contains("ECO-DONE"));
+        assert!(!pl_text.contains("ECO-REJ"));
+        assert!(!pl_text.contains("ECO-CAN"));
     }
 }

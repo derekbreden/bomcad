@@ -604,6 +604,12 @@ pub struct JournalEntryView {
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<u8>,
+    #[serde(default)]
+    pub is_adjusting_entry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub is_reversed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversed_by_id: Option<String>,
@@ -1509,7 +1515,58 @@ fn load_opening_journal_ids(ws: &BooksWorkspace) -> ErpResult<BTreeSet<String>> 
 fn is_opening_journal(entry: &JournalEntry, opening_ids: &BTreeSet<String>) -> bool {
     opening_ids.contains(&entry.id)
         || entry.id.starts_with("OPEN-")
+        || entry.id.starts_with("JE-OPEN-")
         || entry.reference.starts_with("OPEN:")
+        || entry.reference.starts_with("OPEN-")
+}
+
+fn journal_entry_source_and_adjusting(entry: &JournalEntry) -> (Option<String>, bool) {
+    let explicit_source = entry.lines.iter().find_map(|l| {
+        l.dimensions.as_ref().and_then(|d| {
+            d.custom
+                .get("source")
+                .or_else(|| d.custom.get("journal_source"))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    });
+    let explicit_adjusting = entry.lines.iter().any(|l| {
+        l.dimensions.as_ref().is_some_and(|d| {
+            d.custom
+                .get("is_adjusting_entry")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        })
+    });
+    let ref_upper = entry.reference.trim().to_ascii_uppercase();
+    let prefix_adjusting = entry.id.starts_with("CPA-ADJ-")
+        || entry.id.starts_with("AJE-")
+        || ref_upper.starts_with("CPA-ADJ")
+        || ref_upper.starts_with("AJE");
+    let is_adjusting = entry.period.period == 13
+        || explicit_adjusting
+        || prefix_adjusting
+        || explicit_source
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cpa_adjustment"));
+    let source = explicit_source.or_else(|| {
+        if prefix_adjusting || entry.period.period == 13 {
+            Some("cpa_adjustment".to_string())
+        } else {
+            None
+        }
+    });
+    (source, is_adjusting)
+}
+
+fn is_manual_or_adjusting_journal(entry: &JournalEntry) -> bool {
+    let (source, is_adjusting) = journal_entry_source_and_adjusting(entry);
+    is_adjusting
+        || source.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("cpa_adjustment") || s.eq_ignore_ascii_case("manual")
+        })
+        || entry.id.starts_with("JE-")
 }
 
 fn is_fixed_asset_account(catalog: &BTreeMap<AccountCode, BooksAccount>, code: &AccountCode) -> bool {
@@ -2139,8 +2196,12 @@ pub(crate) fn collect_cash_basis_pnl_lines(
         let touches_opening_equity = entry.lines.iter().any(|l| {
             matches!(
                 l.account.as_str(),
-                accounts::COMMON_STOCK | accounts::RETAINED_EARNINGS
-            )
+                accounts::COMMON_STOCK | accounts::RETAINED_EARNINGS | "3900"
+            ) || catalog.get(&l.account).is_some_and(|a| {
+                a.name
+                    .to_ascii_lowercase()
+                    .contains("opening balance equity")
+            })
         });
         let is_pnl_reclass_entry = !entry.lines.is_empty()
             && entry.lines.iter().all(|l| {
@@ -2149,15 +2210,15 @@ pub(crate) fn collect_cash_basis_pnl_lines(
                     AccountType::Revenue | AccountType::Expense
                 )
             });
-        let ref_upper = entry.reference.trim().to_ascii_uppercase();
-        let is_cpa_adjusting_entry = !touches_accrual_subledger
+        let is_manual_or_cpa_adjustment = !touches_accrual_subledger
             && !touches_opening_equity
-            && (entry.id.starts_with("CPA-ADJ-")
-                || entry.id.starts_with("AJE-")
-                || ref_upper.starts_with("CPA-ADJ")
-                || ref_upper.starts_with("AJE")
+            && (is_manual_or_adjusting_journal(entry)
                 || entry.reverses_entry_id.as_deref().is_some_and(|orig| {
-                    orig.starts_with("CPA-ADJ-") || orig.starts_with("AJE-")
+                    orig.starts_with("CPA-ADJ-")
+                        || orig.starts_with("AJE-")
+                        || entries_by_id
+                            .get(orig)
+                            .is_some_and(|o| is_manual_or_adjusting_journal(o))
                 }));
         let is_qualified_patronage_entry = !touches_accrual_subledger
             && entry.lines.iter().any(|l| {
@@ -2210,7 +2271,7 @@ pub(crate) fn collect_cash_basis_pnl_lines(
             }
             let include = touches_settlement
                 || is_pnl_reclass_entry
-                || is_cpa_adjusting_entry
+                || is_manual_or_cpa_adjustment
                 || is_qualified_patronage_entry
                 || is_ccc_forfeiture_entry
                 || is_non_cash_tax_deduction(&l.account)
@@ -2689,6 +2750,29 @@ pub fn post_manual_journal_v2(
                 .custom
                 .insert("unit".to_string(), u.trim().to_string());
         }
+        if !eff_dims.custom.contains_key("source") && !eff_dims.custom.contains_key("journal_source")
+        {
+            let default_source = if req.period_13_adjustment {
+                "cpa_adjustment"
+            } else {
+                "manual"
+            };
+            eff_dims
+                .custom
+                .insert("source".to_string(), default_source.to_string());
+        }
+        let line_is_cpa_adj = req.period_13_adjustment
+            || eff_dims
+                .custom
+                .get("source")
+                .or_else(|| eff_dims.custom.get("journal_source"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("cpa_adjustment"));
+        if line_is_cpa_adj {
+            eff_dims
+                .custom
+                .entry("is_adjusting_entry".to_string())
+                .or_insert_with(|| "true".to_string());
+        }
         if !eff_dims.is_empty() {
             jl = jl.with_dimensions(eff_dims);
         }
@@ -2742,6 +2826,17 @@ pub fn reverse_journal(
     let entry_id = req.entry_id.trim();
     if entry_id.is_empty() {
         return Err(ErpError::Validation("entry_id must not be empty".into()));
+    }
+    let matched_journals = crate::banking::active_matched_journals_map(ws)?;
+    if let Some(cleared_ref) = matched_journals.get(entry_id) {
+        if let Some(recon_id) = cleared_ref.strip_prefix("paper_reconciliation:") {
+            return Err(ErpError::Validation(format!(
+                "cannot reverse journal entry '{entry_id}' because it is locked in completed paper reconciliation '{recon_id}'; reopen that reconciliation first"
+            )));
+        }
+        return Err(ErpError::Validation(format!(
+            "cannot reverse journal entry '{entry_id}' because it is matched to bank statement line '{cleared_ref}'; unmatch that statement line first"
+        )));
     }
     let reason = if req.reason.trim().is_empty() {
         None
@@ -3279,6 +3374,7 @@ pub fn list_journal_entries(
             }
         }
 
+        let (entry_source, entry_is_adjusting) = journal_entry_source_and_adjusting(entry);
         matched_views.push(JournalEntryView {
             id: entry.id.clone(),
             date: entry.posting_date,
@@ -3287,6 +3383,9 @@ pub fn list_journal_entries(
             payee_name,
             reference: entry.reference.clone(),
             source_event_id: entry.source_event_id.map(|id| id.to_string()),
+            period: Some(entry.period.period),
+            is_adjusting_entry: entry_is_adjusting,
+            source: entry_source,
             is_reversed,
             reversed_by_id,
             reverses_entry_id: entry.reverses_entry_id.clone(),
@@ -6038,5 +6137,347 @@ mod tests {
         assert_eq!(line_amt(&sf_accrual, "5b"), dec("9000.00"));
         assert_eq!(line_amt(&sf_accrual, "5c"), dec("9000.00"));
         assert_eq!(sf_accrual.gross_farm_income_line_9, dec("15800.00"));
+    }
+
+    #[test]
+    fn cash_basis_schedule_f_includes_manual_bs_to_pnl_adjusting_entries_without_secret_prefix() {
+        use std::sync::Arc;
+        use bomcad_erp_core::CompanyCode;
+        use bomcad_platform_db::TenantDb;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let tenant_db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("SFADJ");
+        tenant_db
+            .with_writer_tx(|tx| {
+                MasterStore::init_schema(tx)?;
+                MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+                Ok(())
+            })
+            .unwrap();
+        let ws = BooksWorkspace::open_on_tenant_db(
+            Arc::clone(&tenant_db),
+            company,
+            dir.path().join("attachments"),
+            Some(BusinessProfile::AgFarm),
+        )
+        .unwrap();
+
+        let post = |entry_id: &str,
+                    date: NaiveDate,
+                    reference: &str,
+                    p13: bool,
+                    dr_acct: &str,
+                    cr_acct: &str,
+                    amt: &str| {
+            post_manual_journal(
+                &ws,
+                PostManualJournalRequest {
+                    entry_id: entry_id.into(),
+                    date,
+                    reference: reference.into(),
+                    memo: reference.into(),
+                    period_13_adjustment: p13,
+                    lines: vec![
+                        ManualJournalLineInput {
+                            account: dr_acct.into(),
+                            debit: Some(dec(amt)),
+                            credit: None,
+                            memo: format!("Dr {dr_acct}"),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                        ManualJournalLineInput {
+                            account: cr_acct.into(),
+                            debit: None,
+                            credit: Some(dec(amt)),
+                            memo: format!("Cr {cr_acct}"),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                    ],
+                    sign_off: owner(),
+                },
+            )
+            .unwrap()
+        };
+
+        // Cash expenses paid from farm checking during 2026.
+        post("CASH-REPAIR", d(2026, 6, 15), "CHK-101", false, "6250", "1100", "8000.00");
+        post("CASH-SUPPLIES", d(2026, 7, 10), "CHK-102", false, "6280", "1100", "1500.00");
+        post("CASH-INTEREST", d(2026, 8, 12), "CHK-103", false, "6215", "1100", "900.00");
+
+        // Manual BS-to-P&L adjustments with ordinary references (no CPA-ADJ/AJE prefix).
+        let p13 = post("YE-2026-01", d(2026, 12, 31), "YE-2026-01", true, "1500", "6250", "5000.00");
+        assert_eq!(p13.entry.period.period, 13);
+        post("RECLASS-1", d(2026, 11, 20), "RECLASS-1", false, "3300", "6280", "450.00");
+        post("LOAN-RECLASS-1", d(2026, 12, 15), "LOAN-ADJ", false, "2520", "6215", "300.00");
+
+        // Accrual-only AR/AP/Deferred Revenue entries remain excluded on cash basis.
+        post("UNPAID-AR-1", d(2026, 12, 20), "INV-900", false, "1200", "4120", "4000.00");
+        post("UNPAID-AP-1", d(2026, 12, 20), "BILL-900", false, "6170", "2100", "1800.00");
+        post("DEF-REV-1", d(2026, 12, 20), "DEF-900", false, "2400", "4180", "750.00");
+
+        let sf = build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        let line_amt = |report: &ScheduleFReport, code: &str| {
+            report
+                .part_i_income
+                .iter()
+                .chain(report.part_ii_expenses.iter())
+                .find(|l| l.line == code)
+                .map(|l| l.amount)
+                .unwrap_or(Decimal::ZERO)
+        };
+        assert_eq!(line_amt(&sf, "25"), dec("3000.00"));
+        assert_eq!(line_amt(&sf, "28"), dec("1050.00"));
+        assert_eq!(line_amt(&sf, "21b"), dec("600.00"));
+        assert_eq!(line_amt(&sf, "2"), Decimal::ZERO);
+        assert_eq!(line_amt(&sf, "17"), Decimal::ZERO);
+        assert_eq!(line_amt(&sf, "8"), Decimal::ZERO);
+
+        // Reversing a manual BS-to-P&L adjustment restores the cash-basis balance.
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "RECLASS-1".into(),
+                date: d(2026, 12, 31),
+                reason: "Remove personal-use reclass".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let sf_after = build_schedule_f_report(
+            &ws,
+            d(2026, 1, 1),
+            d(2026, 12, 31),
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        assert_eq!(line_amt(&sf_after, "28"), dec("1500.00"));
+    }
+
+    #[test]
+    fn reverse_journal_enforces_statement_match_and_paper_reconciliation_locks() {
+        use crate::banking::{
+            ImportStatementRequest, MatchLineRequest, PaperReconcileCompleteRequest,
+            PaperReconcileReopenRequest, PaperReconcileToggleRequest, RawStatementLine,
+            StatementFormat, import_statement, list_statement_lines, match_statement_line,
+            paper_reconcile_complete, paper_reconcile_reopen, paper_reconcile_toggle,
+            unmatch_statement_line, UnmatchLineRequest,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = new_vault(tmp.path(), "REVLOCK", "Reconcile Lock Farms LLC");
+
+        record_opening_balances(
+            &ws,
+            OpeningBalanceRequest {
+                entry_id: "OPEN-LOCK".into(),
+                date: d(2026, 6, 1),
+                memo: "Opening cash".into(),
+                lines: vec![
+                    OpeningBalanceLine {
+                        account: "1100".into(),
+                        amount: dec("10000.00"),
+                        side: Some("debit".into()),
+                    },
+                    OpeningBalanceLine {
+                        account: "3000".into(),
+                        amount: dec("10000.00"),
+                        side: Some("credit".into()),
+                    },
+                ],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let post_cash_expense = |entry_id: &str, date: NaiveDate, amt: &str| {
+            post_manual_journal(
+                &ws,
+                PostManualJournalRequest {
+                    entry_id: entry_id.into(),
+                    date,
+                    reference: entry_id.into(),
+                    memo: "Farm supplies".into(),
+                    period_13_adjustment: false,
+                    lines: vec![
+                        ManualJournalLineInput {
+                            account: "6400".into(),
+                            debit: Some(dec(amt)),
+                            credit: None,
+                            memo: "Supplies".into(),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                        ManualJournalLineInput {
+                            account: "1100".into(),
+                            debit: None,
+                            credit: Some(dec(amt)),
+                            memo: "Checking".into(),
+                            dimensions: None,
+                            cost_center: None,
+                            wbs: None,
+                        },
+                    ],
+                    sign_off: owner(),
+                },
+            )
+            .unwrap()
+        };
+
+        post_cash_expense("JE-LOCK-STMT", d(2026, 6, 5), "250.00");
+        post_cash_expense("JE-LOCK-PAPER", d(2026, 6, 10), "400.00");
+
+        // 1. Bank statement line match blocks reversal until unmatched.
+        import_statement(
+            &ws,
+            ImportStatementRequest {
+                account_code: "1100".into(),
+                format: StatementFormat::JsonLines,
+                source_label: "june-bank.json".into(),
+                sign_convention: None,
+                statement_id: Some("STMT-JUN-2026".into()),
+                period_start: Some(d(2026, 6, 1)),
+                period_end: Some(d(2026, 6, 30)),
+                opening_balance: Some(dec("10000.00")),
+                closing_balance: Some(dec("9750.00")),
+                raw_content: None,
+                lines: vec![RawStatementLine {
+                    date: d(2026, 6, 5),
+                    external_id: Some("BANK-250".into()),
+                    description: "Farm supplies debit".into(),
+                    amount: dec("-250.00"),
+                    pending: false,
+                    replaces_pending_id: None,
+                    removed: false,
+                    check_number: None,
+                }],
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        let stmt_line_id = list_statement_lines(&ws, "1100").unwrap()[0].line_id.clone();
+        match_statement_line(
+            &ws,
+            MatchLineRequest {
+                line_id: stmt_line_id.clone(),
+                journal_entry_id: "JE-LOCK-STMT".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let stmt_err = reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "JE-LOCK-STMT".into(),
+                date: d(2026, 6, 12),
+                reason: "Attempt reverse while matched".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(stmt_err, ErpError::Validation(_))
+                && stmt_err.to_string().contains(&stmt_line_id)
+                && stmt_err.to_string().contains("unmatch"),
+            "unexpected statement lock error: {stmt_err}"
+        );
+
+        unmatch_statement_line(
+            &ws,
+            UnmatchLineRequest {
+                line_id: stmt_line_id,
+                reason: "Reversing entry".into(),
+                reverse_created_journal: false,
+                reversal_date: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "JE-LOCK-STMT".into(),
+                date: d(2026, 6, 12),
+                reason: "Reversed after unmatch".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        // 2. Completed paper reconciliation blocks reversal until reopened.
+        paper_reconcile_toggle(
+            &ws,
+            PaperReconcileToggleRequest {
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                journal_entry_id: "JE-LOCK-PAPER".into(),
+                cleared: Some(true),
+                ending_balance: Some(dec("9600.00")),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        paper_reconcile_complete(
+            &ws,
+            PaperReconcileCompleteRequest {
+                reconciliation_id: Some("PAPER-LOCK-2026".into()),
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                ending_balance: dec("9600.00"),
+                opening_balance: None,
+                cleared_entry_ids: None,
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+
+        let paper_err = reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "JE-LOCK-PAPER".into(),
+                date: d(2026, 6, 30),
+                reason: "Attempt reverse while paper reconciled".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(paper_err, ErpError::Validation(_))
+                && paper_err.to_string().contains("PAPER-LOCK-2026")
+                && paper_err.to_string().contains("reopen"),
+            "unexpected paper reconciliation lock error: {paper_err}"
+        );
+
+        paper_reconcile_reopen(
+            &ws,
+            PaperReconcileReopenRequest {
+                reconciliation_id: "PAPER-LOCK-2026".into(),
+                reason: "Correcting reconciled June entry".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
+        reverse_journal(
+            &ws,
+            ReverseJournalRequest {
+                entry_id: "JE-LOCK-PAPER".into(),
+                date: d(2026, 6, 30),
+                reason: "Reversed after reopening reconciliation".into(),
+                sign_off: owner(),
+            },
+        )
+        .unwrap();
     }
 }

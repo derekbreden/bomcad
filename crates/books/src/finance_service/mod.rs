@@ -28,7 +28,7 @@ use crate::export_zip::{
     build_accountant_zip_bytes_extended, import_cpa_adjusting_entries_csv_with_options,
 };
 use crate::reports::{
-    CloseMonthRequest, JournalListRequest, PostManualJournalRequest, ReopenMonthRequest,
+    CloseMonthRequest, JournalListRequest, PostManualJournalV2Request, ReopenMonthRequest,
     ReverseJournalRequest, build_schedule_f_report, close_month, dimension_profit_and_loss,
     financial_statements, list_journal_entries, post_manual_journal, reopen_month, reverse_journal,
 };
@@ -765,13 +765,85 @@ pub fn post_journal(
             "sign_off".to_string(),
             serde_json::to_value(sign_off).unwrap_or(Value::Null),
         );
+        let period_is_13 = obj.get("period").is_some_and(|v| {
+            v.as_u64() == Some(13)
+                || v.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t == "13" || t.ends_with("-13")
+                })
+                || v.as_object()
+                    .and_then(|o| o.get("period"))
+                    .and_then(Value::as_u64)
+                    == Some(13)
+        });
+        let mut period_13_adj = obj
+            .get("period_13_adjustment")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if period_is_13 && !period_13_adj {
+            period_13_adj = true;
+            obj.insert("period_13_adjustment".to_string(), Value::Bool(true));
+        }
+        let explicit_adjusting = obj
+            .get("is_adjusting_entry")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_source = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let effective_source = raw_source.unwrap_or_else(|| {
+            if explicit_adjusting || period_13_adj {
+                "cpa_adjustment".to_string()
+            } else {
+                "manual".to_string()
+            }
+        });
+        let is_adjusting =
+            explicit_adjusting || period_13_adj || effective_source == "cpa_adjustment";
+
         if !obj.contains_key("entry_id") && !obj.contains_key("journal_id") {
             let seq = db.next_sequence("JE")?;
             obj.insert("entry_id".to_string(), Value::String(format!("JE-{seq:06}")));
         }
+        if let Some(lines) = obj.get_mut("lines").and_then(Value::as_array_mut) {
+            for line in lines {
+                let Some(line_obj) = line.as_object_mut() else {
+                    continue;
+                };
+                let dims = line_obj
+                    .entry("dimensions".to_string())
+                    .or_insert_with(|| json!({}));
+                if dims.is_null() {
+                    *dims = json!({});
+                }
+                let Some(dims_obj) = dims.as_object_mut() else {
+                    continue;
+                };
+                let custom = dims_obj
+                    .entry("custom".to_string())
+                    .or_insert_with(|| json!({}));
+                if custom.is_null() {
+                    *custom = json!({});
+                }
+                let Some(custom_obj) = custom.as_object_mut() else {
+                    continue;
+                };
+                custom_obj
+                    .entry("source".to_string())
+                    .or_insert_with(|| Value::String(effective_source.clone()));
+                if is_adjusting {
+                    custom_obj
+                        .entry("is_adjusting_entry".to_string())
+                        .or_insert_with(|| Value::String("true".to_string()));
+                }
+            }
+        }
     }
 
-    let req: PostManualJournalRequest = serde_json::from_value(payload)
+    let req: PostManualJournalV2Request = serde_json::from_value(payload)
         .map_err(|e| FinanceError::Validation(format!("invalid journal payload: {e}")))?;
     let ws = open_books_workspace(db, tenant_dir, &company)?;
     let posted = post_manual_journal(&ws, req).map_err(map_books_err)?;
@@ -1161,4 +1233,122 @@ pub fn resolve_consolidation_targets(
     }
 
     Ok((targets, primary_currency))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+    use tempfile::TempDir;
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn post_journal_preserves_period_13_and_adjusting_metadata_on_cash_schedule_f() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FSVC01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: company.clone(),
+                    legal_name: "Callahan Creek Farms LLC".into(),
+                    business_profile: BusinessProfile::AgFarm,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let actor = Actor::system_admin("jerry");
+        let caller = FinanceCaller {
+            actor: &actor,
+            display_name: "Jerry Callahan",
+            is_agent: false,
+        };
+
+        // Cash repair expense paid during the year.
+        post_journal(
+            &db,
+            dir.path(),
+            caller,
+            json!({
+                "company": "FSVC01",
+                "date": "2026-08-10",
+                "reference": "CHK-410",
+                "memo": "Combine hydraulic overhaul",
+                "lines": [
+                    { "account": "6250", "debit": "8000.00", "memo": "Combine repair" },
+                    { "account": "1100", "credit": "8000.00", "memo": "Farm checking" }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Period-13 balance-sheet-to-P&L adjustment with an ordinary reference (no CPA-ADJ/AJE prefix).
+        let p13_outcome = post_journal(
+            &db,
+            dir.path(),
+            caller,
+            json!({
+                "company": "FSVC01",
+                "date": "2026-12-31",
+                "reference": "YE-2026-01",
+                "memo": "Capitalize combine overhaul to machinery",
+                "period": 13,
+                "is_adjusting_entry": true,
+                "lines": [
+                    { "account": "1500", "debit": "5000.00", "memo": "Capitalized machinery" },
+                    { "account": "6250", "credit": "5000.00", "memo": "Reduce repair expense" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(p13_outcome.data["entry"]["period"]["period"], json!(13));
+        assert_eq!(
+            p13_outcome.data["entry"]["lines"][0]["dimensions"]["custom"]["source"],
+            json!("cpa_adjustment")
+        );
+        assert_eq!(
+            p13_outcome.data["entry"]["lines"][0]["dimensions"]["custom"]["is_adjusting_entry"],
+            json!("true")
+        );
+
+        let ws = open_books_workspace(&db, dir.path(), &company).unwrap();
+        let sf = build_schedule_f_report(
+            &ws,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        let repairs_line_25 = sf
+            .part_ii_expenses
+            .iter()
+            .find(|l| l.line == "25")
+            .map(|l| l.amount)
+            .unwrap_or(Decimal::ZERO);
+        assert_eq!(repairs_line_25, dec("3000.00"));
+    }
 }

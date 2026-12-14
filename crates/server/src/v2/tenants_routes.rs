@@ -3119,6 +3119,37 @@ fn seed_local_service_workspace(
     ))
 }
 
+fn seeded_po_actor(actor: &Actor) -> Actor {
+    let name_norm = actor.display_name.trim().to_ascii_lowercase();
+    let id_norm = actor.id.trim().to_ascii_lowercase();
+    let is_generic_name = name_norm.is_empty()
+        || matches!(
+            name_norm.as_str(),
+            "workspace owner"
+                | "workspace-owner"
+                | "workspace_owner"
+                | "local owner"
+                | "local-owner"
+                | "local_owner"
+                | "system"
+        );
+    if is_generic_name {
+        let mut cloned = actor.clone();
+        cloned.id = "Purchasing Operations".to_string();
+        cloned.display_name = "Purchasing Operations".to_string();
+        cloned
+    } else if matches!(
+        id_norm.as_str(),
+        "" | "local-owner" | "local_owner" | "local owner" | "workspace-owner" | "system"
+    ) {
+        let mut cloned = actor.clone();
+        cloned.id = actor.display_name.trim().to_string();
+        cloned
+    } else {
+        actor.clone()
+    }
+}
+
 fn seed_enterprise_mfg_workspace(
     state: &V2State,
     slug: &str,
@@ -3245,8 +3276,15 @@ fn seed_enterprise_mfg_workspace(
         code: "V-FORGE".to_string(),
         name: "Great Lakes Forgings GmbH".to_string(),
         email: Some("orders@glforgings.example".to_string()),
-        phone: Some("414-555-0133".to_string()),
-        address: None,
+        phone: Some("+49 211 555 0148".to_string()),
+        address: Some(PostalAddress {
+            street: "Industriepark West 18".to_string(),
+            street2: None,
+            city: "Düsseldorf".to_string(),
+            state: "NW".to_string(),
+            postal_code: "40221".to_string(),
+            country_iso2: "DE".to_string(),
+        }),
         currency: Currency::USD,
         payment_terms_days: 30,
         tax_id_tin: None,
@@ -3800,6 +3838,7 @@ fn seed_enterprise_mfg_workspace(
         LedgerService::post_movement(db.as_ref(), actor, &policy, mv).map_err(map_erp_err_v2)?;
     }
 
+    let po_actor = seeded_po_actor(actor);
     let mut po_dom = PurchaseOrder::draft(
         "PO-MH-5001",
         company.clone(),
@@ -3822,13 +3861,13 @@ fn seed_enterprise_mfg_workspace(
             wbs_id: None,
             expected_delivery: Some(po_due),
         }],
-        actor,
+        &po_actor,
         db.as_ref(),
         SAMPLE_SEEDER_WRITER,
     )
     .map_err(map_erp_err_v2)?;
     po_dom
-        .approve(actor, db.as_ref(), SAMPLE_SEEDER_WRITER)
+        .approve(&po_actor, db.as_ref(), SAMPLE_SEEDER_WRITER)
         .map_err(map_erp_err_v2)?;
 
     SalesOrder::create(
@@ -5478,5 +5517,103 @@ mod tests {
             ov2["data"]["open_planning_exceptions"],
             json!(live_exceptions.len() - 1)
         );
+    }
+
+    #[tokio::test]
+    async fn enterprise_mfg_overview_and_mrp_report_identical_exceptions_without_contradictory_defer()
+    {
+        use bomcad_erp_core::EventFilter;
+
+        let state = Arc::new(V2State::open_in_temp(3480).expect("v2 state"));
+        let owner_tok = state.loopback_token().expect("loopback token").to_string();
+        let app = v2_router(Arc::clone(&state));
+
+        let (st_seed, r_seed) = call_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants/seed-sample",
+            &owner_tok,
+            Some(&json!({ "sample": "enterprise_mfg" })),
+        )
+        .await;
+        assert_eq!(st_seed, StatusCode::CREATED, "{r_seed}");
+        let slug = r_seed["data"]["slug"].as_str().expect("seeded slug");
+
+        let (st_md04, md04) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/{slug}/mrp/md04?company=MH01"),
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_md04, StatusCode::OK, "{md04}");
+        let md04_exceptions = md04["data"]["mrp"]["exceptions"]
+            .as_array()
+            .expect("md04 exceptions");
+        assert!(
+            !md04_exceptions
+                .iter()
+                .any(|e| e["part_id"] == "MHC-VALVE-ASSY" && e["kind"] == "defer"),
+            "MHC-VALVE-ASSY experiences negative projected stock and should not emit defer: {md04_exceptions:?}"
+        );
+
+        let (st_md07, md07) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/{slug}/mrp/md07?company=MH01"),
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_md07, StatusCode::OK, "{md07}");
+        let md07_group_sum: u64 = md07["data"]["cockpit"]["exception_group_totals"]
+            .as_object()
+            .expect("group totals")
+            .values()
+            .filter_map(Value::as_u64)
+            .sum();
+
+        let (st_ov, ov) = call_json(
+            &app,
+            Method::GET,
+            &format!("/api/v2/tenants/{slug}/overview?company=MH01"),
+            &owner_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_ov, StatusCode::OK, "{ov}");
+        let ov_count = ov["data"]["mrp"]["md07_exceptions"]
+            .as_u64()
+            .expect("overview exception count");
+        assert_eq!(ov_count, md04_exceptions.len() as u64);
+        assert_eq!(ov_count, md07_group_sum);
+
+        let db = state.open_tenant(slug).expect("open seeded tenant db");
+        let vendor = db
+            .with_reader(|conn| MasterStore::get::<VendorRecord>(conn, "V-FORGE"))
+            .expect("read V-FORGE")
+            .expect("V-FORGE exists")
+            .data;
+        assert_eq!(vendor.phone.as_deref(), Some("+49 211 555 0148"));
+        let addr = vendor.address.expect("V-FORGE address");
+        assert_eq!(addr.street, "Industriepark West 18");
+        assert_eq!(addr.postal_code, "40221");
+        assert_eq!(addr.city, "Düsseldorf");
+        assert_eq!(addr.state, "NW");
+        assert_eq!(addr.country_iso2, "DE");
+
+        let po_events = db
+            .query(&EventFilter {
+                company: Some(CompanyCode::new("MH01")),
+                aggregate_id: Some("PO-MH-5001".to_string()),
+                ..Default::default()
+            })
+            .expect("query PO-MH-5001 events");
+        let drafted = po_events
+            .iter()
+            .find(|e| e.event_type == "po.drafted")
+            .expect("po.drafted event");
+        assert_eq!(drafted.actor_id, "Purchasing Operations");
     }
 }

@@ -390,6 +390,68 @@ pub(crate) fn is_finance_delivery_block_text(text: &str) -> bool {
         || lower.contains("tax")
 }
 
+/// Formats a delivery or billing block code into readable Title Case prose.
+pub fn format_block_reason_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = trimmed
+        .to_ascii_lowercase()
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    match normalized.as_str() {
+        "credit_hold" | "credit_blocked" | "on_credit_hold" | "credit_block" => {
+            return "Credit Hold".to_string();
+        }
+        "credit_review" | "credit_check" => return "Credit Review".to_string(),
+        "credit_exceeded" | "credit_limit_exceeded" => return "Credit Limit Exceeded".to_string(),
+        "billing_hold" | "billing_block" => return "Billing Hold".to_string(),
+        "delivery_hold" | "delivery_block" => return "Delivery Hold".to_string(),
+        "engineering_hold" | "eng_hold" => return "Engineering Hold".to_string(),
+        "quality_hold" | "qa_hold" | "qc_hold" => return "Quality Hold".to_string(),
+        "pricing_hold" | "price_hold" => return "Pricing Hold".to_string(),
+        "pending_review" => return "Pending Review".to_string(),
+        _ => {}
+    }
+
+    let is_snake_or_kebab = trimmed.contains('_')
+        || (trimmed.contains('-')
+            && !trimmed.contains(' ')
+            && trimmed == trimmed.to_ascii_lowercase());
+    let is_all_lower_alpha =
+        trimmed == trimmed.to_ascii_lowercase() && trimmed.chars().any(|c| c.is_ascii_alphabetic());
+
+    if is_snake_or_kebab || is_all_lower_alpha {
+        return trimmed
+            .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+            .map(title_case_block_word)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    trimmed.to_string()
+}
+
+fn title_case_block_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    match lower.as_str() {
+        "ar" | "ap" | "bom" | "cad" | "eco" | "po" | "qa" | "qc" | "rma" | "so" | "sto" => {
+            lower.to_ascii_uppercase()
+        }
+        _ => {
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 pub(crate) fn configured_variant_clash_reason(cfg: &Value) -> Option<String> {
     let obj = cfg.as_object()?;
     let is_blocked_label = |s: &str| {
@@ -801,7 +863,11 @@ fn evaluate_order_with_snapshot(
             "error",
             dept,
             "Delivery block set on sales order".to_string(),
-            format!("Order {} has an active delivery block: \"{}\".", order.id, block),
+            format!(
+                "Order {} has an active delivery block: \"{}\".",
+                order.id,
+                format_block_reason_label(block)
+            ),
             format!(
                 "Confirm readiness with {dept} and clear the delivery block before shipping."
             ),
@@ -826,7 +892,7 @@ fn evaluate_order_with_snapshot(
                 customer
                     .map(|c| c.name.as_str())
                     .unwrap_or(order.customer_id.as_str()),
-                block
+                format_block_reason_label(block)
             ),
             "Review the customer account with Sales and lift the account delivery block."
                 .to_string(),
@@ -847,7 +913,11 @@ fn evaluate_order_with_snapshot(
             "error",
             "Finance",
             "Billing block set on sales order".to_string(),
-            format!("Order {} has an active billing block: \"{}\".", order.id, block),
+            format!(
+                "Order {} has an active billing block: \"{}\".",
+                order.id,
+                format_block_reason_label(block)
+            ),
             "Verify pricing, PO terms, or tax details and clear the billing block with Finance."
                 .to_string(),
             None,
@@ -868,7 +938,8 @@ fn evaluate_order_with_snapshot(
             "Billing block on customer account".to_string(),
             format!(
                 "Customer {} has an account-wide billing block: \"{}\".",
-                payer_label, block
+                payer_label,
+                format_block_reason_label(block)
             ),
             "Resolve billing details on the customer account with Finance.".to_string(),
             None,
@@ -1609,4 +1680,136 @@ pub fn get_sales_orders_readiness_summary(
         "open_order_value": open_order_value.round_dp(2).to_string(),
         "by_order": by_order,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{Currency, Unit};
+
+    use super::*;
+
+    #[test]
+    fn format_block_reason_label_humanizes_snake_case_tokens_and_preserves_sap_codes() {
+        assert_eq!(format_block_reason_label("credit_hold"), "Credit Hold");
+        assert_eq!(format_block_reason_label("credit_blocked"), "Credit Hold");
+        assert_eq!(format_block_reason_label("on_credit_hold"), "Credit Hold");
+        assert_eq!(format_block_reason_label("CREDIT_HOLD"), "Credit Hold");
+        assert_eq!(format_block_reason_label("credit-blocked"), "Credit Hold");
+        assert_eq!(
+            format_block_reason_label("awaiting_po_approval"),
+            "Awaiting PO Approval"
+        );
+        assert_eq!(
+            format_block_reason_label("eco_review_pending"),
+            "ECO Review Pending"
+        );
+        assert_eq!(format_block_reason_label("02"), "02");
+        assert_eq!(format_block_reason_label("Z1"), "Z1");
+        assert_eq!(format_block_reason_label("01 Credit Hold"), "01 Credit Hold");
+        assert_eq!(
+            format_block_reason_label("02 - Engineering Hold"),
+            "02 - Engineering Hold"
+        );
+    }
+
+    #[test]
+    fn diagnostics_humanizes_delivery_and_billing_block_tokens_in_prose() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-BLK",
+            "company": "US01",
+            "code": "BLK1",
+            "name": "Northstar Heavy Equipment",
+            "delivery_block": "credit_blocked",
+            "billing_block": "pricing_hold",
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            },
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-BLK-01",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-BLK",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "credit_hold",
+            "billing_block": "pending_review",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-01",
+                "description": "Control Valve",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "100.00"
+            }]
+        }))
+        .expect("sales order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed customer and order");
+
+        let diag = evaluate_sales_order_diagnostics(&db, "US01", &order).expect("diagnostics");
+        let order_del = diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "ORDER_DELIVERY_BLOCK")
+            .expect("ORDER_DELIVERY_BLOCK");
+        assert_eq!(order_del.department, "Finance");
+        assert_eq!(
+            order_del.detail,
+            "Order SO-BLK-01 has an active delivery block: \"Credit Hold\"."
+        );
+        assert!(!order_del.detail.contains("credit_hold"));
+
+        let cust_del = diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "CUSTOMER_DELIVERY_BLOCK")
+            .expect("CUSTOMER_DELIVERY_BLOCK");
+        assert_eq!(
+            cust_del.detail,
+            "Customer Northstar Heavy Equipment has an account-wide delivery block: \"Credit Hold\"."
+        );
+        assert!(!cust_del.detail.contains("credit_blocked"));
+
+        let order_bill = diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "ORDER_BILLING_BLOCK")
+            .expect("ORDER_BILLING_BLOCK");
+        assert_eq!(
+            order_bill.detail,
+            "Order SO-BLK-01 has an active billing block: \"Pending Review\"."
+        );
+
+        let cust_bill = diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "CUSTOMER_BILLING_BLOCK")
+            .expect("CUSTOMER_BILLING_BLOCK");
+        assert_eq!(
+            cust_bill.detail,
+            "Customer Northstar Heavy Equipment has an account-wide billing block: \"Pricing Hold\"."
+        );
+    }
 }

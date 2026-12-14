@@ -576,6 +576,15 @@ fn validate_master_update_governance(
             {
                 let cur = &existing.data;
                 let mut forbidden_fields: Vec<&'static str> = Vec::new();
+                if incoming.name.trim() != cur.name.trim() {
+                    forbidden_fields.push("name");
+                }
+                if incoming.description.trim() != cur.description.trim() {
+                    forbidden_fields.push("description");
+                }
+                if incoming.sku.trim() != cur.sku.trim() {
+                    forbidden_fields.push("sku");
+                }
                 if incoming.revision.as_ref().map(|r| r.as_str().trim())
                     != cur.revision.as_ref().map(|r| r.as_str().trim())
                 {
@@ -3198,6 +3207,7 @@ mod tests {
             "company": "PM01",
             "sku": "PART-MM02-1",
             "name": "Precision Housing",
+            "description": "CNC machined 6061-T6 precision housing",
             "kind": "manufactured",
             "base_unit": "ea",
             "standard_unit_cost_6dp": "125.500000",
@@ -3259,8 +3269,11 @@ mod tests {
         assert_eq!(r_ok["data"]["data"]["procurement_type"], "X");
         assert_eq!(r_ok["data"]["data"]["plant_mrp"]["P100"]["safety_stock"], "25");
 
-        // Planner edits to engineering or financial/valuation fields return 403 Forbidden.
+        // Planner edits to identity, engineering, or valuation fields return 403 Forbidden.
         let forbidden_mutations = [
+            ("name", json!("Renamed Housing")),
+            ("description", json!("Altered engineering description")),
+            ("sku", json!("PART-MM02-ALT")),
             ("revision", json!("C")),
             ("standard_unit_cost_6dp", json!("150.000000")),
             ("default_sell_price", json!("350.00")),
@@ -3295,8 +3308,11 @@ mod tests {
             );
         }
 
-        // Admin/Engineer may still update engineering and valuation fields.
+        // Admin/Engineer may still update identity, engineering, and valuation fields.
         let mut admin_update = planning_update.clone();
+        admin_update["name"] = json!("Precision Housing Rev C");
+        admin_update["description"] = json!("Updated engineering specification");
+        admin_update["sku"] = json!("PART-MM02-1C");
         admin_update["revision"] = json!("C");
         admin_update["standard_unit_cost_6dp"] = json!("140.000000");
         let (st_adm, r_adm) = call_json(
@@ -3311,6 +3327,8 @@ mod tests {
         )
         .await;
         assert_eq!(st_adm, StatusCode::OK, "{r_adm}");
+        assert_eq!(r_adm["data"]["data"]["name"], "Precision Housing Rev C");
+        assert_eq!(r_adm["data"]["data"]["sku"], "PART-MM02-1C");
         assert_eq!(r_adm["data"]["data"]["revision"], "C");
         assert_eq!(r_adm["data"]["data"]["standard_unit_cost_6dp"], "140.000000");
     }

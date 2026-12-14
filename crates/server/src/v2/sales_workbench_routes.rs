@@ -60,6 +60,7 @@ use bomcad_ops::{
     WorkOrderId, WorkOrderStatus,
 };
 use bomcad_platform_db::{DocumentRow, TenantDb, TenantFileRow};
+use bomcad_sales::workbench::diagnostics::format_block_reason_label;
 use bomcad_sales::{
     AtpQuery, CustomerMaster, CustomerTier, DiscountRule, FulfillmentLegKind, GlobalAtpNetwork,
     PlantInventorySnapshot, PriceList, PriceListEntry, SalesMasterCatalog, TransferLane,
@@ -4279,7 +4280,11 @@ fn evaluate_order_with_snapshot(
             "error",
             dept,
             "Delivery block set on sales order".to_string(),
-            format!("Order {} has an active delivery block: \"{}\".", order.id, block),
+            format!(
+                "Order {} has an active delivery block: \"{}\".",
+                order.id,
+                format_block_reason_label(block)
+            ),
             format!(
                 "Confirm readiness with {dept} and clear the delivery block before shipping."
             ),
@@ -4304,7 +4309,7 @@ fn evaluate_order_with_snapshot(
                 customer
                     .map(|c| c.name.as_str())
                     .unwrap_or(order.customer_id.as_str()),
-                block
+                format_block_reason_label(block)
             ),
             "Review the customer account with Sales and lift the account delivery block."
                 .to_string(),
@@ -4325,7 +4330,11 @@ fn evaluate_order_with_snapshot(
             "error",
             "Finance",
             "Billing block set on sales order".to_string(),
-            format!("Order {} has an active billing block: \"{}\".", order.id, block),
+            format!(
+                "Order {} has an active billing block: \"{}\".",
+                order.id,
+                format_block_reason_label(block)
+            ),
             "Verify pricing, PO terms, or tax details and clear the billing block with Finance."
                 .to_string(),
             None,
@@ -4346,7 +4355,8 @@ fn evaluate_order_with_snapshot(
             "Billing block on customer account".to_string(),
             format!(
                 "Customer {} has an account-wide billing block: \"{}\".",
-                payer_label, block
+                payer_label,
+                format_block_reason_label(block)
             ),
             "Resolve billing details on the customer account with Finance.".to_string(),
             None,
@@ -5509,7 +5519,10 @@ pub async fn post_sales_order_blocks(
 
     if let Some(normalized) = parsed_delivery_block {
         match &normalized {
-            Some(val) => change_parts.push(format!("Delivery block set to \"{val}\"")),
+            Some(val) => change_parts.push(format!(
+                "Delivery block set to \"{}\"",
+                format_block_reason_label(val)
+            )),
             None => change_parts.push("Delivery block cleared".to_string()),
         }
         updated.delivery_block = normalized;
@@ -5518,7 +5531,10 @@ pub async fn post_sales_order_blocks(
 
     if let Some(normalized) = parsed_billing_block {
         match &normalized {
-            Some(val) => change_parts.push(format!("Billing block set to \"{val}\"")),
+            Some(val) => change_parts.push(format!(
+                "Billing block set to \"{}\"",
+                format_block_reason_label(val)
+            )),
             None => change_parts.push("Billing block cleared".to_string()),
         }
         updated.billing_block = normalized;
@@ -7614,6 +7630,76 @@ pub async fn get_sales_escalations(
 // 5. B2B Customer 360 (`GET /sales/customers/{id}/360`)
 // ============================================================================
 
+fn is_uuid_like_str(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes()[8] == b'-'
+        && s.as_bytes()[13] == b'-'
+        && s.as_bytes()[18] == b'-'
+        && s.as_bytes()[23] == b'-'
+        && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn build_member_display_name_map(state: &V2State, tenant: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(members) = load_tenant_members_view(state, tenant) {
+        for m in members {
+            if !m.is_active {
+                continue;
+            }
+            let dn = m.display_name.trim();
+            if !dn.is_empty() && !is_uuid_like_str(dn) {
+                map.insert(m.user_id, dn.to_string());
+            } else if !m.email.trim().is_empty() {
+                map.insert(m.user_id, m.email.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn resolve_sales_actor_name(
+    state: &V2State,
+    member_names: Option<&BTreeMap<String, String>>,
+    actor_id: &str,
+) -> Option<String> {
+    let trimmed = actor_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = member_names.and_then(|m| m.get(trimmed)) {
+        let dn = name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if let Ok(Some(user)) = state.auth.store().get_user_by_id(trimmed) {
+        let dn = user.display_name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+        let email = user.email.trim();
+        if !email.is_empty() {
+            return Some(email.to_string());
+        }
+    }
+    if let bomcad_auth::AuthMode::LocalSingleOwner {
+        owner_user_id,
+        owner_display_name,
+        ..
+    } = state.auth.mode()
+        && trimmed == owner_user_id
+    {
+        let dn = owner_display_name.trim();
+        if !dn.is_empty() && !is_uuid_like_str(dn) {
+            return Some(dn.to_string());
+        }
+    }
+    if !is_uuid_like_str(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 /// `GET /api/v2/tenants/{tenant}/sales/customers/{id}/360`
 ///
 /// Aggregates customer profile, contacts, credit utilization (open AR + open SO backlog),
@@ -7800,6 +7886,7 @@ pub async fn get_sales_customer_360(
 
     // Credit & order block/audit history from EventStore
     let order_id_set: BTreeSet<String> = orders.iter().map(|o| o.id.clone()).collect();
+    let member_names = build_member_display_name_map(&state, &tenant);
     let events = db
         .query(&EventFilter {
             company: Some(company.clone()),
@@ -7874,11 +7961,14 @@ pub async fn get_sales_customer_360(
                 })
                 .unwrap_or(ev.event_type.as_str())
                 .to_string();
+            let actor_name =
+                resolve_sales_actor_name(&state, Some(&member_names), &ev.actor_id);
             json!({
                 "event_id": ev.id.to_string(),
                 "occurred_at": ev.occurred_at.to_rfc3339(),
                 "event_type": ev.event_type,
                 "actor_id": ev.actor_id,
+                "actor_name": actor_name,
                 "aggregate_id": ev.aggregate_id,
                 "summary": summary,
             })
@@ -11935,5 +12025,243 @@ mod tests {
             .collect();
         assert!(hsm_ids.contains(&"HSM-CFG"), "{hsm_ids:?}");
         assert!(!hsm_ids.contains(&"VT-MCR"), "{hsm_ids:?}");
+    }
+
+    #[tokio::test]
+    async fn customer_360_resolves_audit_actor_names_and_diagnostics_humanizes_delivery_blocks() {
+        use axum::http::Method;
+        use bomcad_auth::AuthMode;
+        use crate::v2::v2_router;
+
+        let state = Arc::new(
+            V2State::open_in_temp_with_mode(Some(AuthMode::MultiUser), 3490).expect("open V2State"),
+        );
+        let _admin = state
+            .auth
+            .register_user("dana@c360.example", "Dana Admin", "AdminPass!2026")
+            .expect("register admin");
+        let diane = state
+            .auth
+            .register_user("diane@c360.example", "Diane Accountant", "AcctPass!2026")
+            .expect("register accountant");
+        let shari = state
+            .auth
+            .register_user("shari@c360.example", "Shari Sales", "SalesPass!2026")
+            .expect("register sales");
+        let admin_sess = state
+            .auth
+            .authenticate_password("dana@c360.example", "AdminPass!2026")
+            .expect("login admin");
+        let admin_cookie = format!("bomcad_session={}", admin_sess.raw_token);
+        let app = v2_router(state.clone());
+
+        let (st_t, t_res) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/tenants",
+            &[("Cookie", &admin_cookie)],
+            Some(&json!({
+                "slug": "mhc-c360",
+                "legal_name": "Midwest Hydraulic Components Inc.",
+                "company_code": "US01",
+                "business_profile": "enterprise_mfg"
+            })),
+        )
+        .await;
+        assert_eq!(st_t, StatusCode::CREATED, "{t_res}");
+
+        state
+            .auth
+            .grant_membership(&diane.user_id, "mhc-c360", vec![Role::Accountant], vec![], vec![])
+            .expect("grant accountant");
+        state
+            .auth
+            .grant_membership(&shari.user_id, "mhc-c360", vec![Role::SalesRep], vec![], vec![])
+            .expect("grant sales");
+
+        let db = state
+            .open_tenant_for_master("mhc-c360")
+            .expect("open tenant db");
+        let plant: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "US-01",
+            "company": "US01",
+            "name": "Milwaukee Hydraulic Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "STD"
+        }))
+        .expect("plant");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-C360",
+            "company": "US01",
+            "code": "C360",
+            "name": "Northstar Heavy Equipment",
+            "delivery_block": "credit_blocked",
+            "shipping_address": {
+                "street": "880 Assembly Way",
+                "city": "Appleton",
+                "state": "WI",
+                "postal_code": "54911",
+                "country_iso2": "US"
+            },
+            "billing_address": {
+                "street": "500 Commerce Dr",
+                "city": "Green Bay",
+                "state": "WI",
+                "postal_code": "54301",
+                "country_iso2": "US"
+            }
+        }))
+        .expect("customer");
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-C360-01",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-C360",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "delivery_block": "credit_hold",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "MHC-VALVE-900",
+                "description": "Proportional Control Valve",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "400.00"
+            }]
+        }))
+        .expect("sales order");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &plant)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed records");
+
+        let unknown_uuid = "01944b5e-1111-7000-8000-000000000099";
+        let evs = vec![
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                &diane.user_id,
+                SALES_WORKBENCH_WRITER_ID,
+                "so",
+                "SO-C360-01",
+                "so.blocks_updated",
+                json!({
+                    "sales_order_id": "SO-C360-01",
+                    "summary": "Credit block reviewed"
+                }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                unknown_uuid,
+                SALES_WORKBENCH_WRITER_ID,
+                "so",
+                "SO-C360-01",
+                "so.note_added",
+                json!({
+                    "sales_order_id": "SO-C360-01",
+                    "summary": "Orphaned actor note"
+                }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                Some(PlantId::new("US-01")),
+                "Shari Chen",
+                SALES_WORKBENCH_WRITER_ID,
+                "so",
+                "SO-C360-01",
+                "so.note_resolved",
+                json!({
+                    "sales_order_id": "SO-C360-01",
+                    "summary": "Follow-up completed"
+                }),
+            ),
+        ];
+        db.append(&evs).expect("append audit events");
+
+        let shari_sess = state
+            .auth
+            .authenticate_password("shari@c360.example", "SalesPass!2026")
+            .expect("login sales");
+        let shari_cookie = format!("bomcad_session={}", shari_sess.raw_token);
+
+        let (st_360, c360_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mhc-c360/sales/customers/CUST-C360/360",
+            &[("Cookie", &shari_cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(st_360, StatusCode::OK, "{c360_res}");
+        let history = c360_res["data"]["credit_history"]
+            .as_array()
+            .expect("credit_history array");
+
+        let diane_ev = history
+            .iter()
+            .find(|e| e["actor_id"] == diane.user_id)
+            .expect("diane event");
+        assert_eq!(diane_ev["actor_name"], "Diane Accountant");
+
+        let orphan_ev = history
+            .iter()
+            .find(|e| e["actor_id"] == unknown_uuid)
+            .expect("unknown uuid event");
+        assert!(orphan_ev["actor_name"].is_null());
+
+        let human_ev = history
+            .iter()
+            .find(|e| e["actor_id"] == "Shari Chen")
+            .expect("human fallback event");
+        assert_eq!(human_ev["actor_name"], "Shari Chen");
+
+        // LocalSingleOwner resolution falls back to the configured owner display name.
+        let local_state = V2State::open_in_temp(3491).expect("open local V2State");
+        if let AuthMode::LocalSingleOwner {
+            owner_user_id,
+            owner_display_name,
+            ..
+        } = local_state.auth.mode()
+        {
+            assert_eq!(
+                resolve_sales_actor_name(&local_state, None, owner_user_id),
+                Some(owner_display_name.clone())
+            );
+        }
+
+        let (st_diag, diag_res) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/tenants/mhc-c360/sales/orders/SO-C360-01/diagnostics",
+            &[("Cookie", &shari_cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(st_diag, StatusCode::OK, "{diag_res}");
+        let blockers = diag_res["data"]["blockers"]
+            .as_array()
+            .expect("blockers array");
+        let order_del = blockers
+            .iter()
+            .find(|b| b["code"] == "ORDER_DELIVERY_BLOCK")
+            .expect("ORDER_DELIVERY_BLOCK");
+        let order_detail = order_del["detail"].as_str().expect("order detail");
+        assert!(order_detail.contains("\"Credit Hold\""), "{order_detail}");
+        assert!(!order_detail.contains("credit_hold"), "{order_detail}");
+
+        let cust_del = blockers
+            .iter()
+            .find(|b| b["code"] == "CUSTOMER_DELIVERY_BLOCK")
+            .expect("CUSTOMER_DELIVERY_BLOCK");
+        let cust_detail = cust_del["detail"].as_str().expect("customer detail");
+        assert!(cust_detail.contains("\"Credit Hold\""), "{cust_detail}");
+        assert!(!cust_detail.contains("credit_blocked"), "{cust_detail}");
     }
 }

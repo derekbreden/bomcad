@@ -226,6 +226,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         Some(&qr_uri),
         Some(&data.eco_id),
     )?;
+    doc.advance_y(-4.0);
 
     let eff_date_str = data
         .effective_date
@@ -253,6 +254,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         kv.push(("Linked CAPA", capa.trim().to_string()));
     }
     doc.draw_kv_strip(&kv);
+    doc.advance_y(-4.0);
 
     // Scope, Reason & Affected Parts.
     let mut summary_lines = vec![
@@ -276,6 +278,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         }
     }
     doc.draw_callout_box("Change Scope & Engineering Rationale", &summary_lines);
+    doc.advance_y(-4.0);
 
     // 1. Redline BOM Deltas Table.
     doc.draw_section_heading(&format!(
@@ -332,6 +335,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             .collect()
     };
     doc.draw_table(&bom_cols, &bom_rows);
+    doc.advance_y(-4.0);
 
     // 2. Redline Routing Deltas Table.
     doc.draw_section_heading(&format!(
@@ -385,11 +389,20 @@ pub fn render_eco_release_packet_pdf_with_signers(
             .collect()
     };
     doc.draw_table(&rt_cols, &rt_rows);
+    doc.advance_y(-4.0);
 
     // 3. Impact / Blast-Radius Analysis.
-    doc.draw_section_heading("Manufacturing & Supply-Chain Impact Analysis");
-    let impact_lines = vec![
-        format!(
+    let mut impact_lines = Vec::new();
+    if data.impact.open_work_orders.is_empty()
+        && data.impact.open_purchase_orders.is_empty()
+        && data.impact.stale_nc_programs.is_empty()
+    {
+        impact_lines.push(
+            "Active Exposure: Open Work Orders (0): None · Open Purchase Orders (0): None · Stale NC/CAM Programs (0): None"
+                .to_string(),
+        );
+    } else {
+        impact_lines.push(format!(
             "Open / Held Work Orders ({}): {}",
             data.impact.open_work_orders.len(),
             if data.impact.open_work_orders.is_empty() {
@@ -397,8 +410,8 @@ pub fn render_eco_release_packet_pdf_with_signers(
             } else {
                 data.impact.open_work_orders.join(", ")
             }
-        ),
-        format!(
+        ));
+        impact_lines.push(format!(
             "Open Purchase Orders ({}): {}",
             data.impact.open_purchase_orders.len(),
             if data.impact.open_purchase_orders.is_empty() {
@@ -406,8 +419,8 @@ pub fn render_eco_release_packet_pdf_with_signers(
             } else {
                 data.impact.open_purchase_orders.join(", ")
             }
-        ),
-        format!(
+        ));
+        impact_lines.push(format!(
             "Stale NC / CAM Programs ({}): {}",
             data.impact.stale_nc_programs.len(),
             if data.impact.stale_nc_programs.is_empty() {
@@ -415,35 +428,39 @@ pub fn render_eco_release_packet_pdf_with_signers(
             } else {
                 data.impact.stale_nc_programs.join(", ")
             }
-        ),
-        format!(
-            "Cost Impact Summary: {}",
-            data.impact
-                .cost_impact_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Standard BOM cost rollup to be evaluated at implementation.")
-        ),
-        format!(
-            "Schedule Impact Summary: {}",
-            data.impact
-                .schedule_impact_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Cutover planned per Effective Date; verify active shop-floor WIP.")
-        ),
-    ];
-    doc.draw_callout_box("Blast-Radius & Cutover Impact", &impact_lines);
+        ));
+    }
+    impact_lines.push(format!(
+        "Cost Impact Summary: {}",
+        data.impact
+            .cost_impact_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Standard BOM cost rollup to be evaluated at implementation.")
+    ));
+    impact_lines.push(format!(
+        "Schedule Impact Summary: {}",
+        data.impact
+            .schedule_impact_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Cutover planned per Effective Date; verify active shop-floor WIP.")
+    ));
+    doc.draw_callout_box(
+        "Manufacturing & Supply-Chain Blast-Radius Impact",
+        &impact_lines,
+    );
+    doc.advance_y(-4.0);
 
     // 4. CCB Stage Approvals & Sign-Offs Table.
     doc.draw_section_heading("Change Control Board (CCB) Stage Approvals & Sign-Offs");
     let app_cols = vec![
-        TableColumn::new("Stage", 96.0, Align::Left),
-        TableColumn::new("Role", 82.0, Align::Left),
-        TableColumn::new("Reviewer", 94.0, Align::Left),
-        TableColumn::new("Decision", 72.0, Align::Center),
-        TableColumn::new("Timestamp", 88.0, Align::Left),
-        TableColumn::new("Comment", 108.0, Align::Left),
+        TableColumn::new("Stage", 116.0, Align::Left),
+        TableColumn::new("Role", 72.0, Align::Left),
+        TableColumn::new("Reviewer", 88.0, Align::Left),
+        TableColumn::new("Decision", 74.0, Align::Center),
+        TableColumn::new("Timestamp", 76.0, Align::Left),
+        TableColumn::new("Comment", 114.0, Align::Left),
     ];
     let app_rows: Vec<TableRow> = if data.approvals.is_empty() {
         vec![TableRow::texts([
@@ -478,6 +495,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             .collect()
     };
     doc.draw_table(&app_cols, &app_rows);
+    doc.advance_y(-4.0);
 
     // 5. Release Checklist Verification Status.
     doc.draw_section_heading("Release Checklist Verification");
@@ -528,6 +546,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             .collect()
     };
     doc.draw_table(&chk_cols, &chk_rows);
+    doc.advance_y(-6.0);
 
     let originator = data
         .drafted_by
@@ -756,5 +775,133 @@ mod tests {
         let released_text = extract_pdf_text(&released_pdf);
         assert!(released_text.contains("Elena Rostova (2026-05-18)"));
         assert!(released_text.contains("Dana Admin (2026-05-19)"));
+    }
+
+    #[test]
+    fn draft_eco_packet_with_standard_ccb_and_checklist_fits_on_single_page() {
+        let mut draft = sample_eco_doc("draft");
+        draft.bom_deltas = vec![EcoBomDeltaLine {
+            action: "replace_part".to_string(),
+            part_id: "SEAL-BUNA-214".to_string(),
+            replacement_part_id: Some("SEAL-VITON-214".to_string()),
+            qty_per: Some(Decimal::from(2)),
+            unit: Some("EA".to_string()),
+            note: Some("Upgrade to high-temp Viton elastomer".to_string()),
+        }];
+        draft.routing_deltas = Vec::new();
+        draft.impact = EcoImpactSummary {
+            open_work_orders: Vec::new(),
+            open_purchase_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            cost_impact_summary: Some(
+                "Material +$2.40/unit · Labor $0.00/unit · Setup $0.00/batch · Total Cost Delta (0 SO): $0.00 · Margin Delta: $0.00"
+                    .to_string(),
+            ),
+            schedule_impact_summary: Some(
+                "Max Delivery Slip: 0 day(s) (Material LT +0d, Routing +0d) · 0 open WO(s), 0 open PO(s), 0 impacted SO(s) (0 special-order), 0 stale NC program(s)."
+                    .to_string(),
+            ),
+        };
+        draft.approvals = vec![
+            EcoApprovalSignoff {
+                stage_name: "Engineering Review".to_string(),
+                role: "Engineering".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Required upon submission".to_string()),
+            },
+            EcoApprovalSignoff {
+                stage_name: "Quality Review".to_string(),
+                role: "Quality".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Required upon submission".to_string()),
+            },
+            EcoApprovalSignoff {
+                stage_name: "Manufacturing Release".to_string(),
+                role: "Manufacturing".to_string(),
+                reviewer: "-".to_string(),
+                decision: "pending".to_string(),
+                timestamp: "-".to_string(),
+                comment: Some("Required upon submission".to_string()),
+            },
+        ];
+        draft.checklist = vec![
+            EcoChecklistEntry {
+                label: "3D CAD model and drawing revision updated".to_string(),
+                required: true,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+            EcoChecklistEntry {
+                label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+                required: true,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+            EcoChecklistEntry {
+                label: "Open work order and purchase order blast radius reviewed".to_string(),
+                required: true,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+            EcoChecklistEntry {
+                label: "Inspection plan / FAI impact assessed".to_string(),
+                required: false,
+                completed: false,
+                completed_by: None,
+                completed_at: None,
+            },
+        ];
+
+        let pdf = render_eco_release_packet_pdf_with_signers(
+            &draft,
+            Some(&EcoPacketSigners::default()),
+        )
+        .expect("render 1-page draft ECO packet");
+        let text = extract_pdf_text(&pdf);
+        assert!(text.contains("Page 1 of 1"), "expected single-page packet");
+        assert!(!text.contains("Page 2 of 2"));
+        assert!(text.contains("ORIGINATING ENGINEER"));
+        assert!(text.contains("CHANGE CONTROL BOARD CHAIR"));
+        assert!(text.contains("DOCUMENT CONTROL RELEASE"));
+
+        // Empty-redline draft also fits on a single page.
+        let mut empty_redline = draft.clone();
+        empty_redline.bom_deltas.clear();
+        let empty_pdf = render_eco_release_packet_pdf_with_signers(
+            &empty_redline,
+            Some(&EcoPacketSigners::default()),
+        )
+        .expect("render empty-redline draft ECO packet");
+        let empty_text = extract_pdf_text(&empty_pdf);
+        assert!(empty_text.contains("Page 1 of 1"));
+        assert!(!empty_text.contains("Page 2 of 2"));
+
+        // Large ECOs with many redline changes continue paginating onto subsequent pages.
+        let mut large = draft;
+        large.bom_deltas = (1..=14)
+            .map(|idx| EcoBomDeltaLine {
+                action: "replace_part".to_string(),
+                part_id: format!("COMP-OLD-{idx:02}"),
+                replacement_part_id: Some(format!("COMP-NEW-{idx:02}")),
+                qty_per: Some(Decimal::from(idx as i64)),
+                unit: Some("EA".to_string()),
+                note: Some(format!("Revision cutover item {idx}")),
+            })
+            .collect();
+        let large_pdf = render_eco_release_packet_pdf_with_signers(
+            &large,
+            Some(&EcoPacketSigners::default()),
+        )
+        .expect("render multi-page ECO packet");
+        let large_text = extract_pdf_text(&large_pdf);
+        assert!(large_text.contains("Page 1 of 2"));
+        assert!(large_text.contains("Page 2 of 2"));
     }
 }

@@ -1004,7 +1004,7 @@ fn draw_voucher_stub(
         doc.draw_text(
             margin + 4.0,
             bottom_y + 1.0,
-            "Blank-stock layout: negotiable bank clearing requires pre-printed MICR check stock or certified magnetic MICR E-13B toner.",
+            "Blank-stock layout omits the MICR encoding line; formatted for voucher/draft use or printing onto pre-printed MICR check stock.",
             Font::Helvetica,
             6.3,
             SLATE_MUTED,
@@ -1151,11 +1151,14 @@ mod tests {
         assert_eq!(pre_text.matches("Corn-North80").count(), 1);
         assert_eq!(pre_text.matches("CLASS / ENTERPRISE").count(), 1);
 
-        // Blank check stock mode prints a single "Dollars" suffix.
+        // Blank check stock mode prints a single "Dollars" suffix and accurate MICR footer copy.
         doc.draw_form_guides = true;
         let blank_pdf = render_voucher_check_pdf(&doc).expect("render blank check");
         let blank_text = decompress_pdf_text(&blank_pdf);
         assert!(blank_text.contains("One Thousand Two Hundred Fifty and 50/100 Dollars ***"));
         assert_eq!(blank_text.matches("Corn-North80").count(), 1);
+        assert!(blank_text.contains("Blank-stock layout omits the MICR encoding line"));
+        assert!(blank_text.contains("pre-printed MICR check stock"));
+        assert!(!blank_text.contains("certified magnetic MICR"));
     }
 }
