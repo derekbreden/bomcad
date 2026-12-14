@@ -2,8 +2,8 @@ use axum::Router;
 
 use crate::caller::Gate;
 use crate::handlers::{
-    analyzers, auth, crm, escalations, integrations, issues, master, migrations, odata, proposals,
-    system, tenants,
+    analyzers, auth, crm, escalations, hana, integrations, issues, master, migrations, odata,
+    proposals, system, tenants,
 };
 use crate::router::{RouteDoc, RouteTable, delete, get, patch, post, put};
 use crate::state::App;
@@ -149,6 +149,28 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_webhook", "Receive a cryptographically signed tenant webhook"))
         .route("/api/tenants/{tenant}/integrations/webhooks/{provider}", post(integrations::post_tenant_webhook), Gate::signed_webhook(), doc("webhooks", "receive_tenant_integration_webhook", "Receive a cryptographically signed tenant integration webhook"))
         .route("/api/webhooks/{provider}", post(integrations::post_global_webhook), Gate::signed_webhook(), doc("webhooks", "receive_global_webhook", "Receive and route a cryptographically signed global webhook"))
+        // SAP HANA Full-Copy Sandbox
+        .route("/api/tenants/{tenant}/hana/import", post(hana::import_sandbox), Gate::tenant_human_any(hana::PERMS_HANA_ADMIN), doc("hana", "import_hana_sandbox", "Import a read-only SAP HANA snapshot into the tenant sandbox"))
+        .route("/api/tenants/{tenant}/hana/coverage", get(hana::get_coverage), Gate::tenant_read(), doc("hana", "get_hana_coverage", "Get imported SAP HANA table coverage scorecard and custom table previews"))
+        .route("/api/tenants/{tenant}/hana/custom-tables/{table}", get(hana::get_custom_table_page), Gate::tenant_read(), doc("hana", "get_hana_custom_table_page", "Paginate rows of a preserved SAP Z* or raw table"))
+        .route("/api/tenants/{tenant}/hana/lineage/{entity}/{id}", get(hana::get_lineage), Gate::tenant_read(), doc("hana", "get_hana_lineage", "Inspect SAP source column lineage and ZZ_* extensions for an entity"))
+        .route("/api/tenants/{tenant}/hana/search-extensions", get(hana::search_extensions), Gate::tenant_read(), doc("hana", "search_hana_extensions", "Search ZZ_* extension fields and Z* custom tables across the snapshot"))
+        .route("/api/tenants/{tenant}/hana/sales/orders", get(hana::list_sales_orders), Gate::tenant_read(), doc("hana", "list_hana_sales_orders", "List hydrated SAP SD sales orders, deliveries, and billing documents"))
+        .route("/api/tenants/{tenant}/hana/sales/orders/{id}/simulate-release", post(hana::simulate_sales_release), Gate::tenant_human_write(), doc("hana", "simulate_hana_sales_release", "Simulate a reversible sandbox credit-hold release on a sales order"))
+        .route("/api/tenants/{tenant}/hana/mrp/special-stock", get(hana::get_mrp_special_stock), Gate::tenant_read(), doc("hana", "get_hana_mrp_special_stock", "Inspect MMBE special stock buckets, batch shelf life, and QM holds"))
+        .route("/api/tenants/{tenant}/hana/mrp/plan", get(hana::get_mrp_plan), Gate::tenant_read(), doc("hana", "get_hana_mrp_plan", "Run SAP date-effective BOM explosion, MRP netting, and quota allocation"))
+        .route("/api/tenants/{tenant}/hana/procure/orders", get(hana::get_procure_orders), Gate::tenant_read(), doc("hana", "get_hana_procure_orders", "Inspect hydrated MM purchase orders, EKBE execution, and subcontracting"))
+        .route("/api/tenants/{tenant}/hana/finance/ledgers", get(hana::get_finance_ledgers), Gate::tenant_read(), doc("hana", "get_hana_finance_ledgers", "Inspect 0L/2L parallel ledgers, open items, and group consolidation"))
+        .route("/api/tenants/{tenant}/hana/finance/gr-ir", get(hana::get_finance_gr_ir), Gate::tenant_read(), doc("hana", "get_hana_finance_gr_ir", "Inspect WRX GR/IR aging and MIRO blocked supplier invoices"))
+        .route("/api/tenants/{tenant}/hana/finance/controlling", get(hana::get_finance_controlling), Gate::tenant_read(), doc("hana", "get_hana_finance_controlling", "Inspect controlling P&L, dual-book fixed assets, and Material Ledger PUP"))
+        .route("/api/tenants/{tenant}/hana/finance/treasury", get(hana::get_finance_treasury), Gate::tenant_read(), doc("hana", "get_hana_finance_treasury", "Inspect bank statements, payment runs, cash flows, and OB52/FYV rules"))
+        .route("/api/tenants/{tenant}/hana/finance/change-audit", get(hana::get_finance_change_audit), Gate::tenant_read(), doc("hana", "get_hana_finance_change_audit", "Inspect PII-masked CDHDR/CDPOS change audit records"))
+        .route("/api/tenants/{tenant}/hana/ops/wm-pm-qm", get(hana::get_ops_wm_pm_qm), Gate::tenant_read(), doc("hana", "get_hana_ops_wm_pm_qm", "Inspect WM bins, PM equipment and outages, and QM notifications"))
+        .route("/api/tenants/{tenant}/hana/engineering/plm", get(hana::get_engineering_plm), Gate::tenant_read(), doc("hana", "get_hana_engineering_plm", "Inspect AENR cutover blast radius, DMS packets, and REVLV drift"))
+        .route("/api/tenants/{tenant}/hana/engineering/validate-order", post(hana::validate_engineering_order), Gate::tenant_human_write(), doc("hana", "validate_hana_engineering_order", "Validate a plant material status against T141 rules for an order action"))
+        .route("/api/tenants/{tenant}/hana/compare-source", get(hana::get_compare_source), Gate::tenant_read(), doc("hana", "get_hana_compare_source", "Compare live sandbox totals against HANA baseline or mounted source"))
+        .route("/api/tenants/{tenant}/hana/compare-source", post(hana::post_compare_source), Gate::tenant_read(), doc("hana", "post_hana_compare_source", "Compare live sandbox against an explicit read-only HANA source"))
+        .route("/api/tenants/{tenant}/hana/reset-snapshot", post(hana::reset_snapshot), Gate::tenant_human_any(hana::PERMS_HANA_ADMIN), doc("hana", "reset_hana_snapshot", "Revert local sandbox deltas and restore the imported HANA baseline"))
 }
 
 /// Builds the complete HTTP server [`Router`] with CORS and request-ID layers attached.

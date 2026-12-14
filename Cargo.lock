@@ -833,6 +833,7 @@ dependencies = [
  "bomcad-master",
  "bomcad-platform-db",
  "bomcad-samples",
+ "bomcad-sap-bridge",
  "bomcad-wire",
  "chrono",
  "futures-util",

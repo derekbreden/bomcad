@@ -15,6 +15,7 @@ use bomcad_samples::{
     SampleError, SampleResult, SeedSampleRequest, list_seeded_files_meta, resolve_sample_spec,
     seed_sample_workspace_db,
 };
+use bomcad_sap_bridge::hana::service::HanaHostRoots;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::broadcast;
 
@@ -146,6 +147,19 @@ impl App {
         principal: &AuthenticatedPrincipal,
     ) -> ErpResult<PathBuf> {
         self.inner.tenants.tenant_dir(&principal.tenant_slug)
+    }
+
+    /// Returns the confined filesystem roots for HANA mirror or CSV export access on a verified
+    /// caller principal's tenant.
+    pub(crate) fn verified_hana_host_roots(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> ErpResult<HanaHostRoots> {
+        Ok(HanaHostRoots {
+            tenant_dir: self.inner.tenants.tenant_dir(&principal.tenant_slug)?,
+            tenants_dir: self.inner.tenants.tenants_dir().to_path_buf(),
+            workspace_root: self.inner.workspace_root.clone(),
+        })
     }
 
     /// Opens the encrypted per-tenant credential vault for a verified caller principal.

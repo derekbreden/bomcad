@@ -2,6 +2,7 @@ pub mod analyzers;
 pub mod auth;
 pub mod crm;
 pub mod escalations;
+pub mod hana;
 pub mod integrations;
 pub mod issues;
 pub mod master;

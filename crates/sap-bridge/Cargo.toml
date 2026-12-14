@@ -25,6 +25,7 @@ sha2.workspace = true
 hmac.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+tempfile.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 bomcad-erp-core.workspace = true
 bomcad-platform-db.workspace = true
@@ -39,6 +40,5 @@ bomcad-ops.workspace = true
 bomcad-ecm.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 wiremock.workspace = true
 tokio.workspace = true

@@ -8,6 +8,7 @@ pub mod fixture_nhp;
 pub mod ingestor;
 pub mod pii;
 pub mod schema;
+pub mod service;
 pub mod source;
 pub mod store;
 

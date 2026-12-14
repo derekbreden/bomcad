@@ -24,6 +24,7 @@ use bomcad_platform_db::{
     InPlaceRestoreReport, TenantBackupReport, TenantDb, TenantDescriptor,
 };
 use bomcad_samples::{SampleResult, SeedSampleRequest};
+use bomcad_sap_bridge::hana::service::HanaHostRoots;
 use serde_json::Value as JsonValue;
 use tokio::sync::broadcast;
 
@@ -273,6 +274,10 @@ impl TenantContext {
 
     pub fn tenant_dir(&self) -> ErpResult<PathBuf> {
         self.app.verified_tenant_dir(&self.principal)
+    }
+
+    pub fn hana_host_roots(&self) -> ErpResult<HanaHostRoots> {
+        self.app.verified_hana_host_roots(&self.principal)
     }
 
     pub fn credential_vault(&self) -> Result<TenantCredentialVault, VaultError> {
