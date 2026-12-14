@@ -151,5 +151,15 @@ jobs:
       - name: Create GitHub Release and attach installers
         uses: softprops/action-gh-release@v2
         with:
+          name: "Bomcad ${{ github.ref_name }}"
+          body: |
+            ## Desktop Installers (Local-First · MIT Open Source)
+
+            Every business workspace stays privately on your computer in its own open `workspace.sqlite` file — zero monthly subscription or cloud lock-in.
+
+            - **Mac (Apple Silicon — M1/M2/M3/M4):** Download `Bomcad_*_aarch64.dmg`, open it, and drag **Bomcad** to **Applications**. *(First launch of an unsigned open-source build: right-click **Bomcad** → **Open** → **Open**, or **System Settings → Privacy & Security → Open Anyway**.)*
+            - **Windows (64-bit):** Download `Bomcad_*_x64-setup.exe` (recommended) or `Bomcad_*_x64_en-US.msi` and double-click to install. *(First launch on Windows SmartScreen: click **More info** → **Run anyway**.)*
+
+            ---
           files: release-assets/*
           generate_release_notes: true
