@@ -35,6 +35,7 @@ export interface LiveReceiptRecord {
   approved_total?: string | null;
   approved_vendor?: string | null;
   approved_date?: string | null;
+  ocr_raw_text?: string | null;
   extracted: {
     extractor_mode?: string;
     vendor?: string | null;
@@ -176,6 +177,18 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
         r.extracted && typeof r.extracted === "object"
           ? (r.extracted as Record<string, unknown>)
           : {};
+      const rawOcrCandidate =
+        typeof r.ocr_raw_text === "string"
+          ? r.ocr_raw_text
+          : typeof r.ocrRawText === "string"
+            ? r.ocrRawText
+            : typeof ext.ocr_raw_text === "string"
+              ? ext.ocr_raw_text
+              : typeof ext.ocrRawText === "string"
+                ? ext.ocrRawText
+                : null;
+      const ocrRawText =
+        rawOcrCandidate && rawOcrCandidate.trim().length > 0 ? rawOcrCandidate : null;
       return {
         receipt_id: String(r.receipt_id),
         attachment_id: String(r.attachment_id ?? ""),
@@ -192,6 +205,7 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
         approved_total: extractApprovedTotal(r),
         approved_vendor: typeof r.approved_vendor === "string" ? r.approved_vendor : null,
         approved_date: typeof r.approved_date === "string" ? r.approved_date : null,
+        ocr_raw_text: ocrRawText,
         extracted: {
           extractor_mode: typeof ext.extractor_mode === "string" ? ext.extractor_mode : undefined,
           vendor: typeof ext.vendor === "string" ? ext.vendor : null,
@@ -328,6 +342,8 @@ export function ReceiptInboxPanel({
   const [linkStatementLineId, setLinkStatementLineId] = useState("");
   const [splits, setSplits] = useState<ReceiptSplitDraft[]>([]);
   const [approving, setApproving] = useState(false);
+  const [expandedOcrIds, setExpandedOcrIds] = useState<Set<string>>(() => new Set());
+  const [drawerOcrExpanded, setDrawerOcrExpanded] = useState(false);
 
   // Side-by-side attachment preview state (loaded via `books.attachments.read`)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -427,6 +443,7 @@ export function ReceiptInboxPanel({
 
   const openApproveDrawer = (rec: LiveReceiptRecord) => {
     setReviewReceipt(rec);
+    setDrawerOcrExpanded(false);
     setApproveVendor(rec.extracted.vendor ?? rec.filename.replace(/\.[^.]+$/, ""));
     setApproveDate(rec.extracted.date ?? todayIsoDate());
     setPaidFromAccount("2100");
@@ -823,8 +840,18 @@ export function ReceiptInboxPanel({
                     const ocrDiffers =
                       Boolean(postedTotal && rec.extracted.total) &&
                       Math.abs(parseDecimal(postedTotal) - parseDecimal(rec.extracted.total)) >= 0.005;
+                    const hasOcrRaw = Boolean(rec.ocr_raw_text && rec.ocr_raw_text.trim().length > 0);
+                    const isOcrExpanded = expandedOcrIds.has(rec.receipt_id);
+                    const toggleOcr = () =>
+                      setExpandedOcrIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(rec.receipt_id)) next.delete(rec.receipt_id);
+                        else next.add(rec.receipt_id);
+                        return next;
+                      });
                     return (
-                    <tr key={rec.receipt_id}>
+                    <React.Fragment key={rec.receipt_id}>
+                    <tr>
                       <td className="mono" style={{ fontWeight: 700 }}>
                         {rec.receipt_id}
                       </td>
@@ -865,7 +892,26 @@ export function ReceiptInboxPanel({
                               : undefined
                         }
                       >
-                        {displayTotal ? formatMoney(displayTotal) : "—"}
+                        <div>{displayTotal ? formatMoney(displayTotal) : "—"}</div>
+                        {hasOcrRaw && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{
+                              height: 20,
+                              minHeight: 20,
+                              padding: "0 4px",
+                              marginTop: 2,
+                              fontSize: "11px",
+                              color: "var(--accent-ink)",
+                            }}
+                            aria-expanded={isOcrExpanded}
+                            data-testid={`toggle-ocr-text-${rec.receipt_id}`}
+                            onClick={toggleOcr}
+                          >
+                            {isOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
+                          </button>
+                        )}
                       </td>
                       <td>
                         <span
@@ -914,6 +960,58 @@ export function ReceiptInboxPanel({
                         )}
                       </td>
                     </tr>
+                    {hasOcrRaw && isOcrExpanded && (
+                      <tr data-testid={`receipt-ocr-text-${rec.receipt_id}`}>
+                        <td
+                          colSpan={7}
+                          style={{
+                            padding: "8px 12px",
+                            background: "var(--bg-subtle)",
+                            borderTop: "none",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              marginBottom: 4,
+                              fontSize: "11px",
+                              color: "var(--ink-muted)",
+                            }}
+                          >
+                            <span>Raw OCR Text — {rec.filename}</span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{ height: 20, minHeight: 20, padding: "0 6px", fontSize: "11px" }}
+                              onClick={toggleOcr}
+                            >
+                              Hide
+                            </button>
+                          </div>
+                          <pre
+                            className="mono"
+                            style={{
+                              margin: 0,
+                              padding: "8px 10px",
+                              maxHeight: 180,
+                              overflowY: "auto",
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              fontSize: "11px",
+                              lineHeight: 1.4,
+                              background: "var(--bg-panel)",
+                              border: "1px solid var(--border-hairline)",
+                              borderRadius: "var(--radius-sm)",
+                            }}
+                          >
+                            {rec.ocr_raw_text}
+                          </pre>
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                     );
                   })
                 )}
@@ -1066,31 +1164,124 @@ export function ReceiptInboxPanel({
               </datalist>
 
               {hasOcrExtraction(reviewReceipt) ? (
-                <div className="banner banner-info" data-testid="receipt-ocr-status">
-                  <div>
-                    <strong>
-                      {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
-                      {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
-                    </strong>
-                    {reviewReceipt.extracted.suggested_category_reason && (
-                      <span>
-                        {" "}
-                        — Suggested account{" "}
-                        <strong>
-                          {reviewReceipt.extracted.suggested_category
-                            ? formatGlLabel(reviewReceipt.extracted.suggested_category)
-                            : defaultExpenseAccount}
-                        </strong>{" "}
-                        ({reviewReceipt.extracted.suggested_category_reason})
-                      </span>
+                <div
+                  className="banner banner-info"
+                  data-testid="receipt-ocr-status"
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div>
+                      <strong>
+                        {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
+                        {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
+                      </strong>
+                      {reviewReceipt.extracted.suggested_category_reason && (
+                        <span>
+                          {" "}
+                          — Suggested account{" "}
+                          <strong>
+                            {reviewReceipt.extracted.suggested_category
+                              ? formatGlLabel(reviewReceipt.extracted.suggested_category)
+                              : defaultExpenseAccount}
+                          </strong>{" "}
+                          ({reviewReceipt.extracted.suggested_category_reason})
+                        </span>
+                      )}
+                    </div>
+                    {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 22, minHeight: 22, padding: "0 6px", fontSize: "11px" }}
+                        aria-expanded={drawerOcrExpanded}
+                        data-testid="drawer-toggle-ocr-text"
+                        onClick={() => setDrawerOcrExpanded((v) => !v)}
+                      >
+                        {drawerOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
+                      </button>
                     )}
                   </div>
+                  {drawerOcrExpanded && reviewReceipt.ocr_raw_text && (
+                    <pre
+                      className="mono"
+                      data-testid="drawer-receipt-ocr-text"
+                      style={{
+                        margin: 0,
+                        padding: "8px 10px",
+                        maxHeight: 160,
+                        overflowY: "auto",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        fontSize: "11px",
+                        lineHeight: 1.4,
+                        background: "var(--bg-panel)",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                      }}
+                    >
+                      {reviewReceipt.ocr_raw_text}
+                    </pre>
+                  )}
                 </div>
               ) : (
-                <div className="banner banner-info" data-testid="receipt-ocr-status">
-                  <span style={{ fontSize: "var(--text-xs)" }}>
-                    <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
-                  </span>
+                <div
+                  className="banner banner-info"
+                  data-testid="receipt-ocr-status"
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: "var(--text-xs)" }}>
+                      <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
+                    </span>
+                    {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 22, minHeight: 22, padding: "0 6px", fontSize: "11px" }}
+                        aria-expanded={drawerOcrExpanded}
+                        data-testid="drawer-toggle-ocr-text"
+                        onClick={() => setDrawerOcrExpanded((v) => !v)}
+                      >
+                        {drawerOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
+                      </button>
+                    )}
+                  </div>
+                  {drawerOcrExpanded && reviewReceipt.ocr_raw_text && (
+                    <pre
+                      className="mono"
+                      data-testid="drawer-receipt-ocr-text"
+                      style={{
+                        margin: 0,
+                        padding: "8px 10px",
+                        maxHeight: 160,
+                        overflowY: "auto",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        fontSize: "11px",
+                        lineHeight: 1.4,
+                        background: "var(--bg-panel)",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-sm)",
+                      }}
+                    >
+                      {reviewReceipt.ocr_raw_text}
+                    </pre>
+                  )}
                 </div>
               )}
 

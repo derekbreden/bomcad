@@ -785,7 +785,7 @@ export function AssetsLoansTaxView() {
             <span>Fixed Assets Register (MACRS / Section 179 / Form 4797)</span>
           </h2>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-            <span className="badge badge-teal mono">GL 1510 / 1520 / 1590</span>
+            <span className="badge badge-teal mono">GL 1500 / 1510 / 1520 / 1590</span>
             {caps.can_post_journal && (
               <>
                 <button

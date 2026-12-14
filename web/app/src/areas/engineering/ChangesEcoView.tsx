@@ -73,6 +73,14 @@ function nextRevisionLabel(fromRev: string): string {
   return trimmed === "Z" ? "AA" : "B";
 }
 
+function formatVaultFileOptionLabel(file: TenantFileMeta): string {
+  const rev = (file.revision ?? "").trim();
+  const revPart = rev ? `Rev ${rev}` : "Unrevised";
+  const stateRaw = (file.pdm_state ?? "").trim();
+  const statePart = stateRaw ? ` · ${formatStatusLabel(stateRaw)}` : "";
+  return `${file.filename} · ${revPart}${statePart}`;
+}
+
 function emptyBomRedlineDraft(): BomRedlineDraft {
   return {
     action: "add",
@@ -693,6 +701,8 @@ export function ChangesEcoView() {
   const [markupPct] = useState("15");
   const [beforeFileId, setBeforeFileId] = useState("");
   const [afterFileId, setAfterFileId] = useState("");
+  const [beforeFileTouched, setBeforeFileTouched] = useState(false);
+  const [afterFileTouched, setAfterFileTouched] = useState(false);
   const [compareResult, setCompareResult] = useState<LiveCompareEcoResult | null>(null);
 
   // Persisted ECO lifecycle state
@@ -765,6 +775,8 @@ export function ChangesEcoView() {
     setSelectedHanaIdx(0);
     setBeforeFileId("");
     setAfterFileId("");
+    setBeforeFileTouched(false);
+    setAfterFileTouched(false);
     if (isLiveServerConnected) {
       setEcoId(defaultLiveEcoId());
       setPartId(ctxSelectedPartId || "");
@@ -916,11 +928,33 @@ export function ChangesEcoView() {
   );
   const liveWorkflows: EcoWorkflowDto[] = workflowsQuery.data?.workflows ?? [];
   const liveMembers: TenantMemberDto[] = membersQuery.data?.members ?? [];
+  const liveVaultFiles = useMemo<TenantFileMeta[]>(
+    () =>
+      (filesQuery.data?.files ?? []).filter(
+        (f) => (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
+      ),
+    [filesQuery.data],
+  );
+  const { partVaultFiles, otherVaultFiles } = useMemo(() => {
+    const pLower = partId.trim().toLowerCase();
+    const matched: TenantFileMeta[] = [];
+    const other: TenantFileMeta[] = [];
+    for (const f of liveVaultFiles) {
+      const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+      const cadPart = ((f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? "")
+        .trim()
+        .toLowerCase();
+      const isMatch =
+        Boolean(pLower) &&
+        (linked === pLower || cadPart === pLower || f.filename.toLowerCase().includes(pLower));
+      if (isMatch) matched.push(f);
+      else other.push(f);
+    }
+    return { partVaultFiles: matched, otherVaultFiles: other };
+  }, [liveVaultFiles, partId]);
   const liveCadFiles = useMemo<TenantFileMeta[]>(() => {
-    const base = (filesQuery.data?.files ?? []).filter(
-      (f) =>
-        f.linked_entity_kind !== "configurator_quote" &&
-        (isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename)),
+    const base = liveVaultFiles.filter(
+      (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
     );
     const pLower = partId.trim().toLowerCase();
     if (!pLower) return base;
@@ -934,7 +968,7 @@ export function ChangesEcoView() {
       if (aMatch !== bMatch) return aMatch ? -1 : 1;
       return 0;
     });
-  }, [filesQuery.data, partId]);
+  }, [liveVaultFiles, partId]);
   const persistedEcos = useMemo<EcoRecordDto[]>(
     () => (isLiveServerConnected ? (ecosQuery.data?.ecos ?? []) : []),
     [ecosQuery.data, isLiveServerConnected],
@@ -1101,45 +1135,93 @@ export function ChangesEcoView() {
     }
   }, [ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
 
-  // Sync CAD compare dropdowns to files matching the selected part when switching parts
+  // Sync default vault file selections to files matching the active part
   const prevSyncedPartRef = useRef<string>(partId);
   useEffect(() => {
-    if (!liveAuthenticated || liveCadFiles.length === 0) return;
+    if (!liveAuthenticated) return;
     const partChanged = prevSyncedPartRef.current !== partId;
     prevSyncedPartRef.current = partId;
-    const pLower = partId.trim().toLowerCase();
-    const partMatched = pLower
-      ? liveCadFiles.filter(
-          (f) =>
-            (f.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
-            f.filename.toLowerCase().includes(pLower),
-        )
-      : [];
-    const pool = partMatched.length > 0 ? partMatched : liveCadFiles;
+    if (partChanged) {
+      setBeforeFileTouched(false);
+      setAfterFileTouched(false);
+    }
+    if (liveVaultFiles.length === 0) {
+      if (beforeFileId) setBeforeFileId("");
+      if (afterFileId) setAfterFileId("");
+      return;
+    }
+    const validIds = new Set(liveVaultFiles.map((f) => f.file_id));
+    const currentBeforeValid = Boolean(beforeFileId && validIds.has(beforeFileId));
+    const currentAfterValid = Boolean(afterFileId && validIds.has(afterFileId));
+    if (beforeFileId && !currentBeforeValid) setBeforeFileId("");
+    if (afterFileId && !currentAfterValid) setAfterFileId("");
 
-    if (partChanged && partMatched.length > 0) {
-      setBeforeFileId(partMatched[0].file_id);
-      setAfterFileId(partMatched[1]?.file_id ?? liveCadFiles.find((f) => f.file_id !== partMatched[0].file_id)?.file_id ?? "");
+    const partCadMatched = partVaultFiles.filter(
+      (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
+    );
+    const pool = partCadMatched.length > 0 ? partCadMatched : partVaultFiles;
+    const fromRevLower = fromRev.trim().toLowerCase();
+    const toRevLower = toRev.trim().toLowerCase();
+
+    const pickDefaultBefore = (): string => {
+      if (pool.length === 0) return "";
+      const byRev = fromRevLower
+        ? pool.find((f) => (f.revision ?? "").trim().toLowerCase() === fromRevLower)
+        : undefined;
+      const byCtx = ctxSelectedCadFileId
+        ? pool.find((f) => f.file_id === ctxSelectedCadFileId)
+        : undefined;
+      return (byRev ?? byCtx ?? pool[0])?.file_id ?? "";
+    };
+
+    const pickDefaultAfter = (chosenBeforeId: string): string => {
+      if (pool.length === 0) return "";
+      const byRev = toRevLower
+        ? pool.find(
+            (f) =>
+              f.file_id !== chosenBeforeId &&
+              (f.revision ?? "").trim().toLowerCase() === toRevLower,
+          )
+        : undefined;
+      if (byRev) return byRev.file_id;
+      const distinct = pool.find((f) => f.file_id !== chosenBeforeId);
+      return distinct?.file_id ?? "";
+    };
+
+    if (partChanged) {
+      const nextBefore = pickDefaultBefore();
+      setBeforeFileId(nextBefore);
+      setAfterFileId(pickDefaultAfter(nextBefore));
       return;
     }
 
-    if (!beforeFileId || !liveCadFiles.some((f) => f.file_id === beforeFileId)) {
-      const preferred =
-        (ctxSelectedCadFileId ? pool.find((f) => f.file_id === ctxSelectedCadFileId) : undefined) ??
-        pool[0];
-      if (preferred) {
-        setBeforeFileId(preferred.file_id);
+    let resolvedBefore = currentBeforeValid ? beforeFileId : "";
+    if (!beforeFileTouched && !resolvedBefore) {
+      const nextBefore = pickDefaultBefore();
+      if (nextBefore) {
+        resolvedBefore = nextBefore;
+        setBeforeFileId(nextBefore);
       }
     }
-    if ((!afterFileId || !liveCadFiles.some((f) => f.file_id === afterFileId)) && liveCadFiles.length >= 2) {
-      const firstId = beforeFileId || pool[0]?.file_id;
-      const second =
-        pool.find((f) => f.file_id !== firstId) ?? liveCadFiles.find((f) => f.file_id !== firstId);
-      if (second) {
-        setAfterFileId(second.file_id);
+    if (!afterFileTouched && !currentAfterValid) {
+      const nextAfter = pickDefaultAfter(resolvedBefore);
+      if (nextAfter) {
+        setAfterFileId(nextAfter);
       }
     }
-  }, [afterFileId, beforeFileId, ctxSelectedCadFileId, liveAuthenticated, liveCadFiles, partId]);
+  }, [
+    afterFileId,
+    afterFileTouched,
+    beforeFileId,
+    beforeFileTouched,
+    ctxSelectedCadFileId,
+    fromRev,
+    liveAuthenticated,
+    liveVaultFiles,
+    partId,
+    partVaultFiles,
+    toRev,
+  ]);
 
   const offlineBlastRadius = {
     ecoId: "ECO-2026-09",
@@ -1277,7 +1359,8 @@ export function ChangesEcoView() {
       pushToast({
         tone: "warn",
         title: "Two 3D CAD files required for 3D Compare",
-        detail: "Upload two CAD revisions for the part to compute a 3D blast-radius diff.",
+        detail:
+          "Select both Before and After CAD vault files in New ECO or an ECO drawer, or leave them blank when no 3D change is required.",
       });
       return;
     }
@@ -1365,7 +1448,7 @@ export function ChangesEcoView() {
           tone: "warn",
           title: "Two 3D CAD files required for 3D Compare",
           detail:
-            "Upload and select both Baseline and Proposed CAD models, or enable 'BOM / Routing-Only ECO (No 3D Compare)'.",
+            "Select Before and After CAD vault files to run a 3D revision comparison, or leave them blank in New ECO when no 3D change is required.",
         });
       } else {
         reportApiError("ECO blast-radius analysis", err);
@@ -1425,6 +1508,8 @@ export function ChangesEcoView() {
       setNewEcoTitle("");
       setNewEcoBomChanges([]);
       setNewEcoRoutingChanges([]);
+      setBeforeFileTouched(false);
+      setAfterFileTouched(false);
       setDetailEcoId(created.eco.eco_id);
     } catch (err) {
       reportApiError("Create ECO", err);
@@ -2572,12 +2657,13 @@ export function ChangesEcoView() {
                                       menuLabel={`Actions for ${eco.eco_id}`}
                                       primary={{
                                         label:
-                                          isWorkflowGoverned &&
-                                          (statusLower === "draft" ||
-                                            statusLower === "in_review" ||
-                                            statusLower === "changes_requested")
-                                            ? "Review & Sign Off"
-                                            : "Review",
+                                          statusLower === "draft"
+                                            ? "Open Draft"
+                                            : isWorkflowGoverned &&
+                                                (statusLower === "in_review" ||
+                                                  statusLower === "changes_requested")
+                                              ? "Review & Sign Off"
+                                              : "Review",
                                         testId: `eco-open-detail-btn-${eco.eco_id}`,
                                         onClick: () => setDetailEcoId(eco.eco_id),
                                       }}
@@ -3416,6 +3502,83 @@ export function ChangesEcoView() {
                 <option value="additive_fff">3D Printing</option>
               </select>
             </label>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <label className="form-field">
+              <span>Before File (Rev {fromRev.trim() || "from"})</span>
+              <select
+                className="select mono"
+                value={beforeFileId}
+                onChange={(e) => {
+                  setBeforeFileTouched(true);
+                  setBeforeFileId(e.target.value);
+                }}
+                data-testid="eco-create-before-file-select"
+              >
+                <option value="">None (leave blank if no 3D/file change)</option>
+                {partVaultFiles.length > 0 && (
+                  <optgroup label={`Files for ${partId.trim() || "Selected Part"}`}>
+                    {partVaultFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {formatVaultFileOptionLabel(f)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {otherVaultFiles.length > 0 && (
+                  <optgroup
+                    label={
+                      partVaultFiles.length > 0 ? "Other Workspace Vault Files" : "Workspace Vault Files"
+                    }
+                  >
+                    {otherVaultFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {formatVaultFileOptionLabel(f)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
+            <label className="form-field">
+              <span>After File (Rev {toRev.trim() || "to"})</span>
+              <select
+                className="select mono"
+                value={afterFileId}
+                onChange={(e) => {
+                  setAfterFileTouched(true);
+                  setAfterFileId(e.target.value);
+                }}
+                data-testid="eco-create-after-file-select"
+              >
+                <option value="">None (leave blank if no 3D/file change)</option>
+                {partVaultFiles.length > 0 && (
+                  <optgroup label={`Files for ${partId.trim() || "Selected Part"}`}>
+                    {partVaultFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {formatVaultFileOptionLabel(f)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {otherVaultFiles.length > 0 && (
+                  <optgroup
+                    label={
+                      partVaultFiles.length > 0 ? "Other Workspace Vault Files" : "Workspace Vault Files"
+                    }
+                  >
+                    {otherVaultFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {formatVaultFileOptionLabel(f)}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
+          </div>
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: -6 }}>
+            Attach baseline and revised vault files to compare CAD or drawings, or leave blank for BOM/routing-only ECOs.
           </div>
           <datalist id="eco-member-options">
             {liveMembers.map((m) => (

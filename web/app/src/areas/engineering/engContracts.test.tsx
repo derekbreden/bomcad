@@ -1506,7 +1506,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
     const registry = await screen.findByTestId("cad-digest-registry");
     await waitFor(() => {
-      expect(registry.textContent).toContain("1 / 3 Verified");
+      expect(registry.textContent).toContain("2 / 4 Verified");
     });
     expect(screen.getByTestId("cad-digest-row-PRT-VERIFIED").textContent).toContain("Digest verified");
     expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).toContain("Unverified");

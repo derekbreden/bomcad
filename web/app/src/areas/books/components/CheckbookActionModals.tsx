@@ -5,6 +5,7 @@ import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import {
   formatMoney,
+  normalizeZero,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -222,7 +223,7 @@ export function CheckbookWriteCheckModal({
   const [payeeVendor1099, setPayeeVendor1099] = useState(false);
   const [payeeName, setPayeeName] = useState("");
   const [memo, setMemo] = useState("");
-  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("blank");
+  const [checkStock, setCheckStock] = useState<"preprinted" | "blank">("preprinted");
   const [lines, setLines] = useState<CheckSplitDraft[]>([
     { id: "chk-l-1", accountCode: "6280", amount: "", enterprise: "", fieldTract: "", memo: "" },
   ]);
@@ -265,7 +266,7 @@ export function CheckbookWriteCheckModal({
   }, [open, nextNumQuery.data, isLiveServerConnected]);
 
   const totalAmount = useMemo(
-    () => lines.reduce((sum, l) => sum + Math.max(0, parseDecimal(l.amount)), 0),
+    () => normalizeZero(lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0)),
     [lines],
   );
 
@@ -274,8 +275,28 @@ export function CheckbookWriteCheckModal({
       pushToast({ tone: "warn", title: "Enter a payee name" });
       return;
     }
+    const hasInvalidLine = lines.some((l) => {
+      const raw = l.amount.trim();
+      if (!raw) return false;
+      const parsed = Number(raw.replace(/[$,\s]/g, ""));
+      return !Number.isFinite(parsed) || normalizeZero(parsed) === 0;
+    });
+    if (hasInvalidLine) {
+      pushToast({
+        tone: "warn",
+        title: "Split line amounts must be non-zero numbers",
+        detail:
+          "Signed negative offset lines (e.g. -$320.00 credit) are supported when the net check total is positive.",
+      });
+      return;
+    }
+
     const cleanedLines = lines
-      .filter((l) => l.accountCode.trim() && parseDecimal(l.amount) > 0)
+      .filter((l) => {
+        if (!l.accountCode.trim() || !l.amount.trim()) return false;
+        const parsed = parseDecimal(l.amount);
+        return Number.isFinite(parsed) && normalizeZero(parsed) !== 0;
+      })
       .map((l) => {
         const dims: Record<string, string> = {};
         if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
@@ -288,44 +309,58 @@ export function CheckbookWriteCheckModal({
         };
       });
 
-    if (cleanedLines.length === 0 || totalAmount <= 0) {
-      pushToast({ tone: "warn", title: "Check amount must be greater than $0.00" });
+    const netTotal = normalizeZero(
+      cleanedLines.reduce((sum, l) => sum + parseDecimal(l.amount), 0),
+    );
+    if (cleanedLines.length === 0 || netTotal <= 0) {
+      pushToast({
+        tone: "warn",
+        title: "Net check amount must be greater than $0.00",
+        detail:
+          "Signed negative offset lines (e.g. -$320.00 patronage credit) are allowed when the net check total stays positive.",
+      });
       return;
     }
 
     if (!isLiveServerConnected) {
       const bankName = bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
       const numLabel = checkNumber.trim() || "1043";
+      const grossDebit = cleanedLines
+        .filter((cl) => parseDecimal(cl.amount) > 0)
+        .reduce((sum, cl) => sum + parseDecimal(cl.amount), 0);
       onPreviewPosted?.(bankAccount, {
         id: `JE-CHK-${Date.now().toString().slice(-5)}`,
         date,
         description: `${payeeName.trim()}${memo.trim() ? ` — ${memo.trim()}` : ""}`,
         reference: `CHK #${numLabel}`,
         is_reversed: false,
-        total_debit: totalAmount.toFixed(2),
-        total_credit: totalAmount.toFixed(2),
-        account_delta: (-totalAmount).toFixed(2),
+        total_debit: grossDebit.toFixed(2),
+        total_credit: grossDebit.toFixed(2),
+        account_delta: (-netTotal).toFixed(2),
         running_balance: "0.00",
         lines: [
-          ...cleanedLines.map((cl) => ({
-            account: cl.account_code,
-            account_name: allAccounts.find((a) => a.code === cl.account_code)?.name ?? `Account ${cl.account_code}`,
-            debit: cl.amount,
-            credit: "0.00",
-            memo: cl.memo,
-          })),
+          ...cleanedLines.map((cl) => {
+            const amt = parseDecimal(cl.amount);
+            return {
+              account: cl.account_code,
+              account_name: allAccounts.find((a) => a.code === cl.account_code)?.name ?? `Account ${cl.account_code}`,
+              debit: amt > 0 ? amt.toFixed(2) : "0.00",
+              credit: amt < 0 ? Math.abs(amt).toFixed(2) : "0.00",
+              memo: cl.memo,
+            };
+          }),
           {
             account: bankAccount,
             account_name: bankName,
             debit: "0.00",
-            credit: totalAmount.toFixed(2),
+            credit: netTotal.toFixed(2),
             memo: `Check #${numLabel}`,
           },
         ],
       });
       pushToast({
         tone: "ok",
-        title: `Recorded Check #${numLabel} to ${payeeName.trim()} (${formatMoney(totalAmount)})`,
+        title: `Recorded Check #${numLabel} to ${payeeName.trim()} (${formatMoney(netTotal)})`,
         detail: printPdf
           ? "Preview mode — sign in to download printable 3-part Laser Check PDF."
           : "Added to preview register.",
@@ -375,7 +410,7 @@ export function CheckbookWriteCheckModal({
               check_number: writtenCheckNum,
               date,
               payee_name: payeeName.trim(),
-              amount: totalAmount.toFixed(2),
+              amount: netTotal.toFixed(2),
               memo: memo.trim(),
               preprinted_stock: checkStock === "preprinted",
               draw_form_guides: checkStock === "blank",
@@ -396,7 +431,7 @@ export function CheckbookWriteCheckModal({
 
       pushToast({
         tone: "ok",
-        title: `${printPdf ? "Recorded & Downloaded" : "Recorded"} Check #${writtenCheckNum} (${formatMoney(totalAmount)})`,
+        title: `${printPdf ? "Recorded & Downloaded" : "Recorded"} Check #${writtenCheckNum} (${formatMoney(netTotal)})`,
         detail: `Paid ${payeeName.trim()} across ${cleanedLines.length} line(s) from account ${bankAccount}.`,
       });
       onClose();
@@ -513,8 +548,8 @@ export function CheckbookWriteCheckModal({
               }
               data-testid="checkbook-check-stock-select"
             >
-              <option value="blank">Blank Check Stock</option>
               <option value="preprinted">Pre-Printed Check Stock</option>
+              <option value="blank">Blank Check Stock</option>
             </select>
           </div>
         </div>
@@ -573,7 +608,12 @@ export function CheckbookWriteCheckModal({
         {/* Multi-line category splits with Enterprise & Field tags */}
         <div className="card" style={{ margin: 0 }}>
           <div className="card-header">
-            <span className="card-title">Category Splits ({lines.length})</span>
+            <span className="card-title">
+              Category Splits ({lines.length}) · Net{" "}
+              <span className="money" data-testid="checkbook-check-net-total">
+                {formatMoney(totalAmount)}
+              </span>
+            </span>
             <button
               type="button"
               className="btn"
@@ -630,7 +670,7 @@ export function CheckbookWriteCheckModal({
                   <input
                     id={`cb-chk-amt-${idx}`}
                     className="input mono num"
-                    placeholder="0.00"
+                    placeholder="0.00 or -credit"
                     value={line.amount}
                     onChange={(e) =>
                       setLines((prev) =>

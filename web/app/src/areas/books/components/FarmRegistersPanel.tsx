@@ -58,11 +58,21 @@ type FarmRegisterTab =
   | "crop_share";
 
 const CONTRACT_KIND_LABELS: Record<string, string> = {
-  deferred_payment_sec451d: "IRC §451(d) Deferred Payment",
+  deferred_payment_sec453: "Deferred Payment (IRC § 453)",
+  deferred_payment_sec451d: "Deferred Payment (IRC § 453)",
+  deferred_payment: "Deferred Payment (IRC § 453)",
   cash_forward: "Cash Forward",
   basis: "Basis Contract",
   hedge_to_arrive: "Hedge-to-Arrive (HTA)",
 };
+
+function isDeferredGrainContractKind(kind: string): boolean {
+  return (
+    kind === "deferred_payment_sec453" ||
+    kind === "deferred_payment_sec451d" ||
+    kind === "deferred_payment"
+  );
+}
 
 const CCC_SETTLEMENT_LABELS: Record<string, string> = {
   cash_repayment: "Cash Repayment / MLG",
@@ -285,7 +295,7 @@ export function FarmRegistersPanel() {
   const [ctrBuyer, setCtrBuyer] = useState("Cargill Grain Elevator");
   const [ctrCommodity, setCtrCommodity] = useState("corn");
   const [ctrCropYear, setCtrCropYear] = useState(() => String(new Date().getFullYear()));
-  const [ctrKind, setCtrKind] = useState<AgGrainContractKind>("deferred_payment_sec451d");
+  const [ctrKind, setCtrKind] = useState<AgGrainContractKind>("deferred_payment_sec453");
   const [ctrBushels, setCtrBushels] = useState("10000.00");
   const [ctrFutures, setCtrFutures] = useState("");
   const [ctrBasis, setCtrBasis] = useState("");
@@ -374,7 +384,7 @@ export function FarmRegistersPanel() {
   const [splitPostGl, setSplitPostGl] = useState(true);
   const [splitEnterprise, setSplitEnterprise] = useState("corn-2026");
 
-  // Deferred Payment Receipt modal state (for IRC §451(d) deferred contracts)
+  // Deferred Payment Receipt modal state (for IRC § 453 deferred contracts)
   const [deferredPayContract, setDeferredPayContract] = useState<AgGrainContractRecord | null>(null);
   const [deferredPayInvoiceId, setDeferredPayInvoiceId] = useState("");
   const [deferredPayDate, setDeferredPayDate] = useState(todayIsoDate);
@@ -456,7 +466,7 @@ export function FarmRegistersPanel() {
     setDeferredPayAmount(estAmount);
     setDeferredPayBank("1100");
     setDeferredPayMemo(
-      `IRC §451(d) deferred settlement — ${ctr.buyer_name} (${ctr.contract_id})`,
+      `IRC § 453 deferred settlement — ${ctr.buyer_name} (${ctr.contract_id})`,
     );
   };
 
@@ -621,7 +631,7 @@ export function FarmRegistersPanel() {
         delivery_start: ctrDeliveryStart,
         delivery_end: ctrDeliveryEnd,
         deferred_payment_date:
-          ctrKind === "deferred_payment_sec451d" && ctrDeferredDate.trim()
+          isDeferredGrainContractKind(ctrKind) && ctrDeferredDate.trim()
             ? ctrDeferredDate.trim()
             : undefined,
         enterprise_tag: ctrEnterprise.trim() || undefined,
@@ -1181,7 +1191,7 @@ export function FarmRegistersPanel() {
                         <div>{c.delivery_start} → {c.delivery_end}</div>
                         {c.deferred_payment_date && (
                           <div style={{ color: "var(--status-orange)" }}>
-                            Pay {c.deferred_payment_date} (§451d)
+                            Pay {c.deferred_payment_date} (IRC § 453)
                           </div>
                         )}
                       </td>
@@ -1196,7 +1206,7 @@ export function FarmRegistersPanel() {
                             <Truck size={12} />
                             <span>Deliver</span>
                           </button>
-                          {(c.contract_kind === "deferred_payment_sec451d" ||
+                          {(isDeferredGrainContractKind(c.contract_kind) ||
                             Boolean(c.deferred_payment_date)) && (
                             <button
                               type="button"
@@ -1796,7 +1806,7 @@ export function FarmRegistersPanel() {
         open={contractModalOpen}
         onClose={() => setContractModalOpen(false)}
         title="Add / Update Grain Marketing Contract"
-        subtitle="Supports IRC §451(d) deferred payment, cash forward, basis, and hedge-to-arrive contracts."
+        subtitle="Supports IRC § 453 deferred payment (installment sale), cash forward, basis, and hedge-to-arrive contracts."
         width="md"
         testId="farm-contract-modal"
         footer={
@@ -1821,7 +1831,7 @@ export function FarmRegistersPanel() {
             <div className="field">
               <label htmlFor="fc-kind">Contract Type</label>
               <select id="fc-kind" className="select" value={ctrKind} onChange={(e) => setCtrKind(e.target.value as AgGrainContractKind)}>
-                <option value="deferred_payment_sec451d">IRC §451(d) Deferred Payment</option>
+                <option value="deferred_payment_sec453">Deferred Payment (IRC § 453)</option>
                 <option value="cash_forward">Cash Forward</option>
                 <option value="basis">Basis Contract</option>
                 <option value="hedge_to_arrive">Hedge-to-Arrive (HTA)</option>
@@ -1865,7 +1875,7 @@ export function FarmRegistersPanel() {
               <input id="fc-end" type="date" className="input mono" value={ctrDeliveryEnd} onChange={(e) => setCtrDeliveryEnd(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="fc-def">Deferred Payment Date (§451d)</label>
+              <label htmlFor="fc-def">Deferred Payment Date (IRC § 453)</label>
               <input id="fc-def" type="date" className="input mono" value={ctrDeferredDate} onChange={(e) => setCtrDeferredDate(e.target.value)} />
             </div>
             <div className="field">
@@ -2407,12 +2417,12 @@ export function FarmRegistersPanel() {
         </form>
       </DrawerModal>
 
-      {/* Record Deferred Payment Modal (IRC §451(d)) */}
+      {/* Record Deferred Payment Modal (IRC § 453) */}
       <DrawerModal
         open={Boolean(deferredPayContract)}
         onClose={() => setDeferredPayContract(null)}
         title={`Record Deferred Payment — ${deferredPayContract?.contract_id ?? ""}`}
-        subtitle="Posts cash receipt into the chosen bank account for an IRC §451(d) deferred grain contract."
+        subtitle="Posts cash receipt into the chosen bank account for an IRC § 453 deferred grain contract."
         width="md"
         testId="farm-deferred-payment-modal"
         footer={

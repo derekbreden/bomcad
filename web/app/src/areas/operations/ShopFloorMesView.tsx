@@ -37,7 +37,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { formatStatusLabel } from "../../lib/enumLabels";
-import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -549,7 +549,7 @@ export function ShopFloorMesView() {
   });
 
   const ecoByPartId = useMemo(() => {
-    const map = new Map<string, { ecoId: string; toRev: string; status: string }>();
+    const map = new Map<string, { ecoId: string; toRev: string; status: string; isClosed: boolean }>();
     const raw = (ecosQuery.data ?? {}) as Record<string, unknown>;
     const list = Array.isArray(raw.ecos) ? (raw.ecos as Array<Record<string, unknown>>) : [];
     for (const eco of list) {
@@ -558,8 +558,10 @@ export function ShopFloorMesView() {
       const partId = String(eco.part_id ?? "").trim();
       const ecoId = String(eco.eco_id ?? eco.id ?? "").trim();
       const toRev = String(eco.to_rev ?? "").trim();
-      if (partId && ecoId && !map.has(partId)) {
-        map.set(partId, { ecoId, toRev, status });
+      const isClosed = status === "implemented" || status === "closed";
+      const existing = map.get(partId);
+      if (partId && ecoId && (!existing || (existing.isClosed && !isClosed))) {
+        map.set(partId, { ecoId, toRev, status, isClosed });
       }
     }
     return map;
@@ -2523,12 +2525,26 @@ export function ShopFloorMesView() {
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%" }}>
                             <span>Rev {job.revision}</span>
                             {activeEco && (
-                              <span
+                              <button
+                                type="button"
                                 className="badge badge-amber"
-                                style={{ fontSize: 9.5, padding: "0 4px", flexShrink: 0 }}
+                                data-testid={`wo-eco-link-${job.workOrderId}`}
+                                title={`Open ${activeEco.ecoId}${activeEco.toRev ? ` (→ Rev ${activeEco.toRev})` : ""} in Engineering Changes`}
+                                style={{
+                                  fontSize: 9.5,
+                                  padding: "0 4px",
+                                  flexShrink: 0,
+                                  border: "none",
+                                  cursor: "pointer",
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  emitNavHints({ "bomcad.eco.focusEcoId": activeEco.ecoId });
+                                  navigate("eng.eco");
+                                }}
                               >
                                 ECO
-                              </span>
+                              </button>
                             )}
                           </span>
                         </td>

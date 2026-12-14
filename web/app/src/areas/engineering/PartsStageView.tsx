@@ -278,11 +278,15 @@ function findCadFileForPart(
   });
   if (cadPartMatches.length > 0) return preferReleased(cadPartMatches);
 
-  // 3. Exact filename stem match only when linked_entity_id is absent
+  // 3. Exact filename stem or explicit cad_file match only when linked_entity_id is absent
+  const cadFileLower = (part.cadFileName ?? "").trim().toLowerCase();
   const stemMatches = cadFiles.filter(
     (f) =>
       !(f.linked_entity_id ?? "").trim() &&
-      cadFilenameStem(f.filename).toLowerCase() === partLower,
+      (cadFilenameStem(f.filename).toLowerCase() === partLower ||
+        (cadFileLower !== "" &&
+          (f.file_id.trim().toLowerCase() === cadFileLower ||
+            f.filename.trim().toLowerCase() === cadFileLower))),
   );
   if (stemMatches.length > 0) return preferReleased(stemMatches);
 
@@ -961,7 +965,26 @@ export function PartsStageView() {
   const [newPartKind, setNewPartKind] = useState<ItemKind>("manufactured");
   const [newPartAlloy, setNewPartAlloy] = useState("6061-T6 Aluminum");
   const [newPartCost, setNewPartCost] = useState("0.00");
+  const [newPartVaultFileId, setNewPartVaultFileId] = useState("");
   const [creatingPart, setCreatingPart] = useState(false);
+
+  const openNewPartFromVaultFile = (file?: TenantFileMeta | null) => {
+    const candidate = file ?? cadFiles[0] ?? engineeringFiles[0] ?? null;
+    if (candidate) {
+      const stem = cadFilenameStem(candidate.filename).trim();
+      const suggestedSku =
+        (candidate.linked_entity_id ?? "").trim() ||
+        stem.toUpperCase().replace(/[^A-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") ||
+        "PRT-001";
+      const suggestedName = stem.replace(/[_-]+/g, " ").trim() || candidate.filename;
+      setNewPartId(suggestedSku);
+      setNewPartName(suggestedName);
+      setNewPartVaultFileId(candidate.file_id);
+    } else {
+      setNewPartVaultFileId("");
+    }
+    setNewPartOpen(true);
+  };
 
   // Scoped 3D viewport state
   const [viewportMode, setViewportMode] = useState<"schematic" | "webgl">(() =>
@@ -1414,6 +1437,9 @@ export function PartsStageView() {
     }
     setCreatingPart(true);
     try {
+      const linkedVaultFile = newPartVaultFileId
+        ? engineeringFiles.find((f) => f.file_id === newPartVaultFileId) ?? null
+        : null;
       const payload: ItemRecord = {
         id: sku,
         company: activeCompany,
@@ -1424,6 +1450,12 @@ export function PartsStageView() {
         base_unit: "ea",
         standard_unit_cost_6dp: (Number(newPartCost) || 0).toFixed(6),
         default_sell_price: "0.00",
+        ...(linkedVaultFile
+          ? {
+              cad_file: linkedVaultFile.file_id,
+              ...(linkedVaultFile.sha256 ? { cad_digest: linkedVaultFile.sha256 } : {}),
+            }
+          : {}),
         ...(newPartAlloy.trim()
           ? {
               uom_conversions: [
@@ -1442,13 +1474,21 @@ export function PartsStageView() {
         "items",
         payload as unknown as Record<string, unknown>,
       );
-      await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
+        queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] }),
+      ]);
       setSelectedPartId(sku);
       setCtxSelectedPartId(sku);
       setNewPartOpen(false);
       setNewPartId("");
       setNewPartName("");
-      pushToast({ tone: "ok", title: `Created part ${sku}`, detail: name });
+      setNewPartVaultFileId("");
+      pushToast({
+        tone: "ok",
+        title: `Created part ${sku}`,
+        detail: linkedVaultFile ? `${name} · linked to ${linkedVaultFile.filename}` : name,
+      });
     } catch (err) {
       reportApiError(`Create part ${sku}`, err);
     } finally {
@@ -2498,7 +2538,10 @@ export function PartsStageView() {
                 type="button"
                 className="btn"
                 data-testid="studio-new-part-btn"
-                onClick={() => setNewPartOpen(true)}
+                onClick={() => {
+                  setNewPartVaultFileId("");
+                  setNewPartOpen(true);
+                }}
               >
                 <Plus size={13} />
                 <span>New Part</span>
@@ -2645,8 +2688,32 @@ export function PartsStageView() {
                 Loading parts…
               </div>
             ) : filteredRailParts.length === 0 ? (
-              <div style={{ padding: "10px 8px", fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                {activeParts.length === 0 ? "No parts yet." : "No matching parts."}
+              <div
+                style={{
+                  padding: "10px 8px",
+                  fontSize: "var(--fs-xs)",
+                  color: "var(--ink-muted)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <span>{activeParts.length === 0 ? "No parts yet." : "No matching parts."}</span>
+                {isLiveServerConnected &&
+                  activeParts.length === 0 &&
+                  engineeringFiles.length > 0 &&
+                  canEditEng && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ fontSize: "var(--fs-xs)", padding: "5px 8px", justifyContent: "center" }}
+                      data-testid="rail-create-part-from-vault-btn"
+                      onClick={() => openNewPartFromVaultFile(cadFiles[0] ?? engineeringFiles[0])}
+                    >
+                      <Plus size={12} />
+                      <span>Create Part from Vault Model</span>
+                    </button>
+                  )}
               </div>
             ) : (
               filteredRailParts.map((part) => {
@@ -2863,6 +2930,42 @@ export function PartsStageView() {
                 </div>
               )}
 
+              {/* Blank-slate prompt when 3D model is rendered before any Part exists */}
+              {isLiveServerConnected &&
+                activeParts.length === 0 &&
+                engineeringFiles.length > 0 &&
+                hasLoaded3dModel &&
+                canEditEng && (
+                  <div
+                    className="banner banner-info"
+                    data-testid="create-part-from-vault-banner"
+                    style={{
+                      position: "absolute",
+                      top: 52,
+                      left: 16,
+                      zIndex: 14,
+                      maxWidth: 460,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <span style={{ fontSize: "var(--fs-xs)" }}>
+                      Vault model <strong className="mono">{(cadFiles[0] ?? engineeringFiles[0]).filename}</strong> uploaded with no parts yet.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flexShrink: 0, padding: "4px 10px", fontSize: "var(--fs-xs)" }}
+                      data-testid="create-part-from-vault-btn"
+                      onClick={() => openNewPartFromVaultFile(cadFiles[0] ?? engineeringFiles[0])}
+                    >
+                      <Plus size={12} />
+                      <span>Create Part from Vault Model</span>
+                    </button>
+                  </div>
+                )}
+
               {/* Edge-to-Edge 3D WebGL Canvas OR Clean Dropzone OR Schematic Fallback */}
               {viewportMode === "webgl" && hasLoaded3dModel ? (
                 <div
@@ -2935,37 +3038,67 @@ export function PartsStageView() {
                         ? "Checking CAD vault…"
                         : selectedPart
                           ? "No 3D model attached to this part yet — upload a STEP or mesh file"
-                          : "Drop a 3D CAD file here"}
+                          : isLiveServerConnected && engineeringFiles.length > 0
+                            ? `${engineeringFiles.length} vault model${engineeringFiles.length === 1 ? "" : "s"} uploaded — create a part to get started`
+                            : "Drop a 3D CAD file here"}
                     </div>
-                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 4, maxWidth: 380 }}>
+                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 4, maxWidth: 420 }}>
                       {selectedPart ? (
                         <>
                           Part <span className="mono">{selectedPart.id}</span> · supports{" "}
+                          <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
+                          <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
+                          <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
+                        </>
+                      ) : isLiveServerConnected && engineeringFiles.length > 0 ? (
+                        <>
+                          Turn <span className="mono">{(cadFiles[0] ?? engineeringFiles[0]).filename}</span> into an engineering part to inspect 3D geometry, build a BOM, and run ECOs.
                         </>
                       ) : (
-                        "Supports "
+                        <>
+                          Supports <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
+                          <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
+                          <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
+                        </>
                       )}
-                      <span className="mono">.step</span>, <span className="mono">.stp</span>,{" "}
-                      <span className="mono">.stl</span>, <span className="mono">.glb</span>,{" "}
-                      <span className="mono">.3mf</span>, and <span className="mono">.mesh</span>.
                     </div>
                   </div>
                   {canEditEng && (
-                    <label className="btn btn-primary" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
-                      <Upload size={13} />
-                      <span>{uploadingCad ? "Uploading…" : "Choose 3D CAD File"}</span>
-                      <input
-                        type="file"
-                        accept=".mesh,.glb,.stl,.step,.stp,.3mf"
-                        hidden
-                        disabled={uploadingCad}
-                        onChange={(e) => {
-                          const f = e.target.files?.[0] ?? null;
-                          void handleUploadCadFile(f);
-                          e.currentTarget.value = "";
-                        }}
-                      />
-                    </label>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                      {isLiveServerConnected && !selectedPart && engineeringFiles.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          data-testid="create-part-from-vault-btn"
+                          onClick={() => openNewPartFromVaultFile(cadFiles[0] ?? engineeringFiles[0])}
+                        >
+                          <Plus size={13} />
+                          <span>Create Part from Vault Model</span>
+                        </button>
+                      )}
+                      <label
+                        className={
+                          isLiveServerConnected && !selectedPart && engineeringFiles.length > 0
+                            ? "btn"
+                            : "btn btn-primary"
+                        }
+                        style={{ cursor: uploadingCad ? "wait" : "pointer" }}
+                      >
+                        <Upload size={13} />
+                        <span>{uploadingCad ? "Uploading…" : "Choose 3D CAD File"}</span>
+                        <input
+                          type="file"
+                          accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+                          hidden
+                          disabled={uploadingCad}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] ?? null;
+                            void handleUploadCadFile(f);
+                            e.currentTarget.value = "";
+                          }}
+                        />
+                      </label>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -3519,6 +3652,25 @@ export function PartsStageView() {
               onChange={(e) => setNewPartAlloy(e.target.value)}
             />
           </label>
+          {isLiveServerConnected && engineeringFiles.length > 0 && (
+            <label className="field">
+              <span>Link Vault Model (optional)</span>
+              <select
+                className="select mono"
+                value={newPartVaultFileId}
+                onChange={(e) => setNewPartVaultFileId(e.target.value)}
+                data-testid="studio-new-part-vault-select"
+              >
+                <option value="">None</option>
+                {(cadFiles.length > 0 ? cadFiles : engineeringFiles).map((f) => (
+                  <option key={f.file_id} value={f.file_id}>
+                    {f.filename}
+                    {f.revision ? ` · Rev ${f.revision}` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </form>
       </DrawerModal>
 

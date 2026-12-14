@@ -230,12 +230,15 @@ interface MultiPlantActiveTransferDto {
   to_plant_id: string;
   part_id: string;
   qty_ordered: string;
+  qty_shipped?: string;
   qty_in_transit: string;
   qty_received: string;
   open_qty: string;
   due_date?: string | null;
   status: string;
   priority: string;
+  from_storage_location?: string | null;
+  dest_storage_location?: string | null;
   notes?: string | null;
 }
 
@@ -868,6 +871,7 @@ export function InventoryRemnantsView() {
   const [submittingOtvReject, setSubmittingOtvReject] = useState(false);
   const [tracePrId, setTracePrId] = useState<string | null>(null);
   const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
+  const [shippingTransferId, setShippingTransferId] = useState<string | null>(null);
   const [receivingTransferId, setReceivingTransferId] = useState<string | null>(null);
   const [manualTransferOpen, setManualTransferOpen] = useState(false);
   const [manualTransferPartId, setManualTransferPartId] = useState("");
@@ -2007,35 +2011,77 @@ export function InventoryRemnantsView() {
     }
   };
 
+  const handleShipShelfTransfer = async (transfer: MultiPlantActiveTransferDto) => {
+    if (!caps.can_post_stock) return;
+    const transferId = transfer.transfer_id || transfer.sto_id;
+    if (!transferId) return;
+    const inTransitNum = parseDecimal(transfer.qty_in_transit);
+    const orderedNum = parseDecimal(transfer.qty_ordered);
+    const receivedNum = parseDecimal(transfer.qty_received);
+    const shippedNum =
+      transfer.qty_shipped !== undefined && transfer.qty_shipped !== null
+        ? parseDecimal(transfer.qty_shipped)
+        : inTransitNum + receivedNum;
+    const openNum = parseDecimal(transfer.open_qty);
+    const unshippedNum = Math.max(
+      0,
+      orderedNum > 0 ? orderedNum - shippedNum : openNum - inTransitNum,
+    );
+    if (unshippedNum <= 0) return;
+    const unshippedQty = String(unshippedNum);
+    const srcSloc =
+      transfer.from_storage_location?.trim() ||
+      resolveDestinationStorageLocation(transfer.from_plant_id, transfer.part_id);
+    const destSloc =
+      transfer.dest_storage_location?.trim() ||
+      resolveDestinationStorageLocation(transfer.to_plant_id, transfer.part_id);
+    setShippingTransferId(transferId);
+    try {
+      const res = await bomcadApi.shipTransfer(activeTenant, transferId, {
+        company: activeCompany,
+        ...(srcSloc ? { from_storage_location: srcSloc } : {}),
+        ...(destSloc ? { dest_storage_location: destSloc } : {}),
+        qty: unshippedQty,
+      });
+      await invalidateInventoryQueries();
+      const shippedQty = String(res.shipped_qty ?? unshippedQty);
+      const resolvedDest = String(res.dest_storage_location ?? destSloc ?? "").trim();
+      const mvtId = res.movement_id ? ` · Movement ${String(res.movement_id)}` : "";
+      pushToast({
+        tone: "ok",
+        title: `Shipped Transfer ${transferId}`,
+        detail: `${shippedQty} of ${transfer.part_id} shipped (SAP 641) from ${transfer.from_plant_id}${srcSloc ? ` (${srcSloc})` : ""} to ${transfer.to_plant_id}${resolvedDest ? ` (${resolvedDest})` : ""}${mvtId}.`,
+      });
+    } catch (err) {
+      reportApiError(`Ship transfer ${transferId}`, err);
+    } finally {
+      setShippingTransferId(null);
+    }
+  };
+
   const handleReceiveShelfTransfer = async (transfer: MultiPlantActiveTransferDto) => {
     if (!caps.can_post_stock) return;
     const transferId = transfer.transfer_id || transfer.sto_id;
     if (!transferId) return;
     const inTransitNum = parseDecimal(transfer.qty_in_transit);
-    const openNum = parseDecimal(transfer.open_qty);
-    const orderedNum = parseDecimal(transfer.qty_ordered);
-    const receivedNum = parseDecimal(transfer.qty_received);
-    const remainingNum =
-      inTransitNum > 0
-        ? inTransitNum
-        : openNum > 0
-          ? openNum
-          : Math.max(0, orderedNum - receivedNum);
-    const remainingQty = remainingNum > 0 ? String(remainingNum) : undefined;
-    const destSloc = resolveDestinationStorageLocation(transfer.to_plant_id, transfer.part_id);
+    if (inTransitNum <= 0) return;
+    const receiveQty = String(inTransitNum);
+    const destSloc =
+      transfer.dest_storage_location?.trim() ||
+      resolveDestinationStorageLocation(transfer.to_plant_id, transfer.part_id);
     setReceivingTransferId(transferId);
     try {
       const res = await bomcadApi.receiveTransfer(activeTenant, transferId, {
         company: activeCompany,
         ...(destSloc ? { dest_storage_location: destSloc, storage_location: destSloc } : {}),
-        ...(remainingQty ? { qty: remainingQty } : {}),
+        qty: receiveQty,
       });
       await invalidateInventoryQueries();
       const mvtId = res.movement_id ? ` · Movement ${String(res.movement_id)}` : "";
       pushToast({
         tone: "ok",
         title: `Received Transfer ${transferId}`,
-        detail: `${remainingQty ?? transfer.qty_ordered} of ${transfer.part_id} received into ${transfer.to_plant_id}${destSloc ? ` (${destSloc})` : ""}${mvtId}.`,
+        detail: `${receiveQty} of ${transfer.part_id} received into ${transfer.to_plant_id}${destSloc ? ` (${destSloc})` : ""}${mvtId}.`,
       });
     } catch (err) {
       reportApiError(`Receive transfer ${transferId}`, err);
@@ -3945,21 +3991,26 @@ export function InventoryRemnantsView() {
                               statusNorm === "completed" ||
                               statusNorm === "closed" ||
                               statusNorm === "cancelled";
+                            const transferId = t.transfer_id || t.sto_id;
                             const inTransitNum = parseDecimal(t.qty_in_transit);
                             const openNum = parseDecimal(t.open_qty);
                             const orderedNum = parseDecimal(t.qty_ordered);
                             const receivedNum = parseDecimal(t.qty_received);
-                            const remainingNum =
-                              inTransitNum > 0
-                                ? inTransitNum
-                                : openNum > 0
-                                  ? openNum
-                                  : Math.max(0, orderedNum - receivedNum);
-                            const canReceiveRow = !isFinished && remainingNum > 0;
-                            const isReceiving = receivingTransferId === t.transfer_id;
+                            const shippedNum =
+                              t.qty_shipped !== undefined && t.qty_shipped !== null
+                                ? parseDecimal(t.qty_shipped)
+                                : inTransitNum + receivedNum;
+                            const unshippedNum = Math.max(
+                              0,
+                              orderedNum > 0 ? orderedNum - shippedNum : openNum - inTransitNum,
+                            );
+                            const canReceiveRow = !isFinished && inTransitNum > 0;
+                            const canShipRow = !isFinished && inTransitNum <= 0 && unshippedNum > 0;
+                            const isShipping = shippingTransferId === transferId;
+                            const isReceiving = receivingTransferId === transferId;
                             return (
-                              <tr key={t.transfer_id} data-testid={`shelf-active-sto-${t.transfer_id}`}>
-                                <td className="mono" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
+                              <tr key={transferId} data-testid={`shelf-active-sto-${transferId}`}>
+                                <td className="mono" style={{ fontWeight: 650 }}>{transferId}</td>
                                 <td className="mono">{t.part_id}</td>
                                 <td className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
                                 <td className="align-right mono num">
@@ -3981,11 +4032,22 @@ export function InventoryRemnantsView() {
                                         type="button"
                                         className="btn btn-primary"
                                         style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
-                                        data-testid={`shelf-receive-sto-${t.transfer_id}`}
-                                        disabled={isReceiving}
+                                        data-testid={`shelf-receive-sto-${transferId}`}
+                                        disabled={isReceiving || isShipping}
                                         onClick={() => void handleReceiveShelfTransfer(t)}
                                       >
                                         {isReceiving ? "Receiving…" : "Receive Transfer"}
+                                      </button>
+                                    ) : canShipRow ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                                        data-testid={`shelf-ship-sto-${transferId}`}
+                                        disabled={isShipping || isReceiving}
+                                        onClick={() => void handleShipShelfTransfer(t)}
+                                      >
+                                        {isShipping ? "Shipping…" : "Ship Transfer"}
                                       </button>
                                     ) : (
                                       <span className="cell-muted">—</span>

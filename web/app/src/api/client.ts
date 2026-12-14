@@ -3143,6 +3143,12 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
 
+  shipTransfer: (tenant: string, transferId: string, payload: Record<string, unknown> = {}) =>
+    apiRequest<Record<string, unknown>>(
+      `/tenants/${encodeURIComponent(tenant)}/ops/transfers/${encodeURIComponent(transferId)}/ship`,
+      { method: "POST", body: payload },
+    ),
+
   receiveTransfer: (tenant: string, transferId: string, payload: Record<string, unknown> = {}) =>
     apiRequest<Record<string, unknown>>(
       `/tenants/${encodeURIComponent(tenant)}/ops/transfers/${encodeURIComponent(transferId)}/receive`,

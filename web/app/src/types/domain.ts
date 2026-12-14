@@ -4248,6 +4248,10 @@ export interface ExportEcoToJiraResponse {
   stamped: boolean;
   deep_link: string;
   webhook_url?: string | null;
+  webhook_delivered?: boolean;
+  webhook_http_status?: number | null;
+  webhook_error?: string | null;
+  message?: string | null;
   export_status: string;
   payload: Record<string, unknown>;
   eco: EcoRecordDto;

@@ -249,6 +249,14 @@ function formatRevDisplay(rev?: string | null): string {
   return `Rev ${cleaned}`;
 }
 
+function formatVaultFileOption(file: TenantFileMeta): string {
+  const rev = (file.revision ?? "").trim();
+  const revPart = rev ? `Rev ${rev}` : "Unrevised";
+  const stateRaw = (file.pdm_state ?? "").trim();
+  const statePart = stateRaw ? ` · ${formatStatusLabel(stateRaw)}` : "";
+  return `${file.filename} · ${revPart}${statePart}`;
+}
+
 function formatWipWarningText(w: Record<string, unknown>): string {
   if (typeof w.message === "string" && w.message.trim()) return w.message.trim();
   if (typeof w.reason === "string" && w.reason.trim()) {
@@ -673,6 +681,8 @@ export function EcoDetailDrawer({
   const [editAssignee, setEditAssignee] = useState("");
   const [editDueDate, setEditDueDate] = useState("");
   const [editEffectiveDate, setEditEffectiveDate] = useState("");
+  const [editBeforeFileId, setEditBeforeFileId] = useState("");
+  const [editAfterFileId, setEditAfterFileId] = useState("");
   const [editBomChanges, setEditBomChanges] = useState<EcoBomChangeDto[]>([]);
   const [editRoutingChanges, setEditRoutingChanges] = useState<EcoRoutingChangeDto[]>([]);
 
@@ -681,12 +691,15 @@ export function EcoDetailDrawer({
   const [pushWoSummary, setPushWoSummary] = useState<string | null>(null);
   const [pushWoWarnings, setPushWoWarnings] = useState<Array<Record<string, unknown>>>([]);
 
-  // Export to JIRA inline panel
+  // External Jira link and webhook panel
   const [showJiraPanel, setShowJiraPanel] = useState(false);
+  const [jiraExternalIssueKey, setJiraExternalIssueKey] = useState("");
   const [jiraProjectKey, setJiraProjectKey] = useState("ENG");
   const [jiraIssueType, setJiraIssueType] = useState("Task");
   const [jiraWebhookUrl, setJiraWebhookUrl] = useState("");
-  const [jiraResult, setJiraResult] = useState<ExportEcoToJiraResponse | null>(null);
+  const [jiraResult, setJiraResult] = useState<
+    (ExportEcoToJiraResponse & { mode?: string | null }) | null
+  >(null);
 
   // Threaded comment input
   const [commentBody, setCommentBody] = useState("");
@@ -701,6 +714,8 @@ export function EcoDetailDrawer({
     setRejectReason("");
     setEditingDraft(false);
     setShowJiraPanel(false);
+    setJiraExternalIssueKey("");
+    setJiraWebhookUrl("");
     setJiraResult(null);
     setPushWoSummary(null);
     setPushWoWarnings([]);
@@ -773,6 +788,10 @@ export function EcoDetailDrawer({
 
   const openEditDraft = () => {
     if (!eco) return;
+    const ecoExt = eco as EcoRecordDto & {
+      before_file_id?: string | null;
+      after_file_id?: string | null;
+    };
     setEditTitle(eco.title || "");
     setEditReason(eco.reason || "");
     setEditFromRev(eco.from_rev || "A");
@@ -783,6 +802,8 @@ export function EcoDetailDrawer({
     setEditAssignee(eco.assignee || "");
     setEditDueDate(eco.due_date || "");
     setEditEffectiveDate(eco.effective_date || "");
+    setEditBeforeFileId(ecoExt.before_file_id || "");
+    setEditAfterFileId(ecoExt.after_file_id || "");
     setEditBomChanges((eco.bom_changes ?? []).map((b) => ({ ...b })));
     setEditRoutingChanges((eco.routing_changes ?? []).map((r) => ({ ...r })));
     setEditingDraft(true);
@@ -798,6 +819,8 @@ export function EcoDetailDrawer({
         reason: editReason.trim() || undefined,
         from_rev: editFromRev.trim() || eco.from_rev,
         to_rev: editToRev.trim() || eco.to_rev,
+        before_file_id: editBeforeFileId.trim(),
+        after_file_id: editAfterFileId.trim(),
         lane: editLane || undefined,
         workflow_id: editWorkflowId || undefined,
         priority: editPriority || undefined,
@@ -812,6 +835,27 @@ export function EcoDetailDrawer({
       pushToast({ tone: "ok", title: `Saved changes to ${eco.eco_id}` });
     } catch (err) {
       reportApiError(`Update ${eco.eco_id}`, err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAttachAfterFile = async (file: TenantFileMeta) => {
+    if (!eco) return;
+    setBusyAction("attach-after-file");
+    try {
+      await bomcadApi.patchEco(activeTenant, eco.eco_id, {
+        company: activeCompany,
+        after_file_id: file.file_id,
+      });
+      await refreshEco();
+      pushToast({
+        tone: "ok",
+        title: `Set ${file.filename} as ECO After File`,
+        detail: `${eco.eco_id} now references ${file.filename} (${formatRevDisplay(file.revision)}).`,
+      });
+    } catch (err) {
+      reportApiError(`Attach ${file.filename} to ${eco.eco_id}`, err);
     } finally {
       setBusyAction(null);
     }
@@ -1043,27 +1087,75 @@ export function EcoDetailDrawer({
 
   const handleExportJira = async () => {
     if (!eco) return;
+    const trimmedKey = jiraExternalIssueKey.trim();
+    const trimmedWebhook = jiraWebhookUrl.trim();
+    if (!trimmedKey && !trimmedWebhook) {
+      pushToast({
+        tone: "warn",
+        title: "Enter a Jira issue key or webhook URL",
+        detail:
+          "Provide an existing external Jira issue key to link, or a webhook URL to deliver the ECO payload.",
+      });
+      return;
+    }
     setBusyAction("jira");
     try {
-      const res = await bomcadApi.exportEcoToJira(activeTenant, {
+      const res = (await bomcadApi.exportEcoToJira(activeTenant, {
         company: activeCompany,
         eco_id: eco.eco_id,
         project_key: jiraProjectKey.trim() || "ENG",
         issue_type: jiraIssueType.trim() || "Task",
-        webhook_url: jiraWebhookUrl.trim() || undefined,
-        stamp_issue_key: true,
-      });
+        ...(trimmedKey
+          ? { external_issue_key: trimmedKey, stamp_issue_key: true }
+          : { stamp_issue_key: false }),
+        ...(trimmedWebhook ? { webhook_url: trimmedWebhook } : {}),
+      })) as ExportEcoToJiraResponse & { mode?: string | null };
       setJiraResult(res);
       await refreshEco();
-      pushToast({
-        tone: "ok",
-        title: `Exported ${eco.eco_id} to JIRA`,
-        detail: res.external_issue_key
-          ? `Issue key ${res.external_issue_key} stamped (${res.export_status}).`
-          : `Status: ${res.export_status}.`,
-      });
+      const modeLower = (res.mode ?? "").trim().toLowerCase();
+      const webhookFailed =
+        modeLower === "webhook_failed" ||
+        (Boolean(trimmedWebhook) && res.webhook_delivered === false) ||
+        Boolean(res.webhook_error);
+      const webhookSent = modeLower === "webhook_sent" || res.webhook_delivered === true;
+      const linkedKey = res.external_issue_key?.trim() || "";
+      const detailParts = [
+        res.webhook_error ? `Error: ${res.webhook_error}` : "",
+        res.message?.trim() || "",
+        linkedKey ? `Linked key ${linkedKey}` : "",
+        res.export_status ? `status: ${res.export_status}` : "",
+      ].filter(Boolean);
+      if (webhookFailed) {
+        pushToast({
+          tone: "warn",
+          title: `Webhook delivery failed${
+            res.webhook_http_status ? ` (HTTP ${res.webhook_http_status})` : ""
+          }`,
+          detail: detailParts.join(" · ") || "The remote webhook endpoint did not accept the payload.",
+        });
+      } else if (webhookSent) {
+        pushToast({
+          tone: "ok",
+          title: `Webhook delivered${
+            res.webhook_http_status ? ` (HTTP ${res.webhook_http_status})` : ""
+          }`,
+          detail: detailParts.join(" · ") || `Delivered ${eco.eco_id} payload.`,
+        });
+      } else if (linkedKey) {
+        pushToast({
+          tone: "ok",
+          title: `Linked Jira issue ${linkedKey}`,
+          detail: detailParts.join(" · ") || `Saved external key on ${eco.eco_id}.`,
+        });
+      } else {
+        pushToast({
+          tone: "info",
+          title: `Updated Jira / webhook tracking for ${eco.eco_id}`,
+          detail: detailParts.join(" · ") || undefined,
+        });
+      }
     } catch (err) {
-      reportApiError("Export ECO to JIRA", err);
+      reportApiError("Link Jira issue / send webhook", err);
     } finally {
       setBusyAction(null);
     }
@@ -1325,6 +1417,40 @@ export function EcoDetailDrawer({
     }
     return set;
   }, [eco]);
+
+  const ecoExtFiles = (eco ?? {}) as Partial<EcoRecordDto> & {
+    before_file_id?: string | null;
+    after_file_id?: string | null;
+  };
+  const ecoBeforeFileId = (ecoExtFiles.before_file_id ?? "").trim();
+  const ecoAfterFileId = (ecoExtFiles.after_file_id ?? "").trim();
+
+  const { ecoPartVaultFiles, ecoOtherVaultFiles } = useMemo(() => {
+    const all = (tenantFilesQuery.data?.files ?? []).filter(
+      (f) => (f.linked_entity_kind ?? "").trim().toLowerCase() !== "configurator_quote",
+    );
+    if (!eco) return { ecoPartVaultFiles: [] as TenantFileMeta[], ecoOtherVaultFiles: all };
+    const ecoLower = eco.eco_id.trim().toLowerCase();
+    const partLower = eco.part_id.trim().toLowerCase();
+    const matched: TenantFileMeta[] = [];
+    const other: TenantFileMeta[] = [];
+    for (const f of all) {
+      const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+      const cadPart = ((f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? "")
+        .trim()
+        .toLowerCase();
+      const isMatch =
+        f.file_id === ecoBeforeFileId ||
+        f.file_id === ecoAfterFileId ||
+        (f.eco_id ?? "").trim().toLowerCase() === ecoLower ||
+        (linked !== "" && (affectedPartSet.has(linked) || linked === ecoLower)) ||
+        (cadPart !== "" && affectedPartSet.has(cadPart)) ||
+        (partLower !== "" && f.filename.toLowerCase().includes(partLower));
+      if (isMatch) matched.push(f);
+      else other.push(f);
+    }
+    return { ecoPartVaultFiles: matched, ecoOtherVaultFiles: other };
+  }, [affectedPartSet, eco, ecoAfterFileId, ecoBeforeFileId, tenantFilesQuery.data]);
 
   const ecoScopedFiles = useMemo<TenantFileMeta[]>(() => {
     const all = (tenantFilesQuery.data?.files ?? []).filter(
@@ -1845,7 +1971,27 @@ export function EcoDetailDrawer({
               <button
                 type="button"
                 className="btn"
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || approvalProgress?.ready_to_approve === false}
+                title={
+                  approvalProgress?.ready_to_approve === false
+                    ? [
+                        approvalProgress.remaining_stages.length > 0
+                          ? `${approvalProgress.remaining_stages.length} review stage(s) remaining`
+                          : "",
+                        approvalProgress.incomplete_required_checklist_count > 0
+                          ? `${approvalProgress.incomplete_required_checklist_count} required checklist item(s) incomplete`
+                          : "",
+                        missingArtifacts.length > 0
+                          ? `${missingArtifacts.length} required artifact(s) missing`
+                          : "",
+                        fitGateFailures.length > 0
+                          ? `${fitGateFailures.length} fit check failure(s)`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "Complete required review stages and checklist before approving"
+                    : "Approve ECO"
+                }
                 onClick={() => void handleApprove(false)}
                 data-testid="eco-detail-approve-btn"
               >
@@ -1920,11 +2066,19 @@ export function EcoDetailDrawer({
             <button
               type="button"
               className="btn"
-              onClick={() => setShowJiraPanel((v) => !v)}
+              onClick={() => {
+                setShowJiraPanel((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setJiraExternalIssueKey(eco.external_issue_key || "");
+                  }
+                  return next;
+                });
+              }}
               data-testid="eco-detail-export-jira-btn"
             >
               <ExternalLink size={12} />
-              <span>Export to JIRA</span>
+              <span>Link Jira / Webhook</span>
             </button>
           </div>
 
@@ -2047,19 +2201,44 @@ export function EcoDetailDrawer({
             </div>
           )}
 
-          {/* Inline JIRA Export Panel */}
+          {/* Inline External Jira Link & Webhook Delivery Panel */}
           {showJiraPanel && (
             <div className="card" data-testid="eco-jira-export-panel">
               <div className="card-header">
                 <h3 className="card-title">
                   <ExternalLink size={13} />
-                  <span>Export ECO to JIRA</span>
+                  <span>Link Jira Issue / Send Webhook</span>
                 </h3>
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1.6fr", gap: 8 }}>
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  Link an existing external Jira issue key onto this ECO, send this ECO payload via HTTP POST to a webhook URL, or export JSON/CSV locally.
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 8 }}>
                   <label className="form-field">
-                    <span>Project Key</span>
+                    <span>Existing Jira Issue Key</span>
+                    <input
+                      className="input mono"
+                      placeholder="ENG-412"
+                      value={jiraExternalIssueKey}
+                      onChange={(e) => setJiraExternalIssueKey(e.target.value)}
+                      data-testid="eco-jira-issue-key-input"
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span>Webhook URL (HTTP POST)</span>
+                    <input
+                      className="input mono"
+                      placeholder="https://hooks.example.com/jira-eco"
+                      value={jiraWebhookUrl}
+                      onChange={(e) => setJiraWebhookUrl(e.target.value)}
+                      data-testid="eco-jira-webhook-input"
+                    />
+                  </label>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <label className="form-field">
+                    <span>Payload Project Key</span>
                     <input
                       className="input mono"
                       value={jiraProjectKey}
@@ -2068,20 +2247,11 @@ export function EcoDetailDrawer({
                     />
                   </label>
                   <label className="form-field">
-                    <span>Issue Type</span>
+                    <span>Payload Issue Type</span>
                     <input
                       className="input"
                       value={jiraIssueType}
                       onChange={(e) => setJiraIssueType(e.target.value)}
-                    />
-                  </label>
-                  <label className="form-field">
-                    <span>Webhook URL (optional)</span>
-                    <input
-                      className="input mono"
-                      placeholder="https://… (blank generates payload + key)"
-                      value={jiraWebhookUrl}
-                      onChange={(e) => setJiraWebhookUrl(e.target.value)}
                     />
                   </label>
                 </div>
@@ -2095,7 +2265,7 @@ export function EcoDetailDrawer({
                       data-testid="eco-jira-download-json-btn"
                     >
                       <Download size={12} />
-                      <span>Download JIRA JSON</span>
+                      <span>Download JSON</span>
                     </button>
                     <button
                       type="button"
@@ -2105,7 +2275,7 @@ export function EcoDetailDrawer({
                       data-testid="eco-jira-download-csv-btn"
                     >
                       <Download size={12} />
-                      <span>Download JIRA CSV</span>
+                      <span>Download CSV</span>
                     </button>
                     <button
                       type="button"
@@ -2125,23 +2295,95 @@ export function EcoDetailDrawer({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={busyAction === "jira"}
+                      disabled={
+                        busyAction === "jira" ||
+                        (!jiraExternalIssueKey.trim() && !jiraWebhookUrl.trim())
+                      }
+                      title={
+                        !jiraExternalIssueKey.trim() && !jiraWebhookUrl.trim()
+                          ? "Enter a Jira issue key or webhook URL first"
+                          : undefined
+                      }
                       onClick={() => void handleExportJira()}
                       data-testid="eco-jira-export-submit-btn"
                     >
                       <ExternalLink size={12} />
-                      <span>{busyAction === "jira" ? "Exporting…" : "Export & Stamp Key"}</span>
+                      <span>
+                        {busyAction === "jira"
+                          ? "Sending…"
+                          : jiraExternalIssueKey.trim() && jiraWebhookUrl.trim()
+                            ? "Link Key & Send Webhook"
+                            : jiraWebhookUrl.trim()
+                              ? "Send Webhook"
+                              : "Link Jira Issue"}
+                      </span>
                     </button>
                   </div>
                 </div>
-                {jiraResult && (
-                  <div className="banner banner-ok" data-testid="eco-jira-export-result">
-                    <span>
-                      Stamped <strong className="mono">{jiraResult.external_issue_key || jiraResult.project_key}</strong> ({jiraResult.export_status}) · Deep link{" "}
-                      <span className="mono">{jiraResult.deep_link}</span>
-                    </span>
-                  </div>
-                )}
+                {jiraResult && (() => {
+                  const resMode = (jiraResult.mode ?? "").trim().toLowerCase();
+                  const isFailed =
+                    resMode === "webhook_failed" ||
+                    jiraResult.webhook_delivered === false ||
+                    Boolean(jiraResult.webhook_error);
+                  const isSent = resMode === "webhook_sent" || jiraResult.webhook_delivered === true;
+                  const modeLabel =
+                    resMode === "linked"
+                      ? "Linked"
+                      : resMode === "webhook_sent"
+                        ? "Webhook Sent"
+                        : resMode === "webhook_failed"
+                          ? "Webhook Failed"
+                          : isFailed
+                            ? "Webhook Failed"
+                            : isSent
+                              ? "Webhook Sent"
+                              : formatStatusLabel(jiraResult.export_status);
+                  return (
+                    <div
+                      className={`banner ${isFailed ? "banner-error" : "banner-ok"}`}
+                      data-testid="eco-jira-export-result"
+                      style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
+                    >
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                        <strong>{modeLabel}</strong>
+                        {jiraResult.external_issue_key && (
+                          <span className="badge badge-neutral mono">
+                            Key: {jiraResult.external_issue_key}
+                          </span>
+                        )}
+                        {jiraResult.webhook_http_status !== undefined &&
+                          jiraResult.webhook_http_status !== null && (
+                            <span
+                              className={`badge ${isFailed ? "badge-red" : "badge-green"} mono`}
+                            >
+                              HTTP {jiraResult.webhook_http_status}
+                            </span>
+                          )}
+                        {jiraResult.export_status && (
+                          <span className="badge badge-neutral mono">
+                            {jiraResult.export_status}
+                          </span>
+                        )}
+                      </div>
+                      {jiraResult.webhook_error && (
+                        <div style={{ fontSize: "var(--text-xs)" }}>
+                          <strong>Webhook error:</strong> {jiraResult.webhook_error}
+                        </div>
+                      )}
+                      {jiraResult.message && (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                          {jiraResult.message}
+                        </div>
+                      )}
+                      {jiraResult.deep_link && (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          Deep link: <span className="mono">{jiraResult.deep_link}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -2220,6 +2462,79 @@ export function EcoDetailDrawer({
                   <label className="form-field">
                     <span>Effective Date (DATUV)</span>
                     <input type="date" className="input mono" value={editEffectiveDate} onChange={(e) => setEditEffectiveDate(e.target.value)} />
+                  </label>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <label className="form-field">
+                    <span>Before File (Rev {editFromRev.trim() || eco.from_rev})</span>
+                    <select
+                      className="select mono"
+                      value={editBeforeFileId}
+                      onChange={(e) => setEditBeforeFileId(e.target.value)}
+                      data-testid="eco-edit-before-file-select"
+                    >
+                      <option value="">None (no file attached)</option>
+                      {ecoPartVaultFiles.length > 0 && (
+                        <optgroup label={`Files for ${eco.part_id}`}>
+                          {ecoPartVaultFiles.map((f) => (
+                            <option key={f.file_id} value={f.file_id}>
+                              {formatVaultFileOption(f)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {ecoOtherVaultFiles.length > 0 && (
+                        <optgroup
+                          label={
+                            ecoPartVaultFiles.length > 0
+                              ? "Other Workspace Vault Files"
+                              : "Workspace Vault Files"
+                          }
+                        >
+                          {ecoOtherVaultFiles.map((f) => (
+                            <option key={f.file_id} value={f.file_id}>
+                              {formatVaultFileOption(f)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </label>
+                  <label className="form-field">
+                    <span>After File (Rev {editToRev.trim() || eco.to_rev})</span>
+                    <select
+                      className="select mono"
+                      value={editAfterFileId}
+                      onChange={(e) => setEditAfterFileId(e.target.value)}
+                      data-testid="eco-edit-after-file-select"
+                    >
+                      <option value="">None (no file attached)</option>
+                      {ecoPartVaultFiles.length > 0 && (
+                        <optgroup label={`Files for ${eco.part_id}`}>
+                          {ecoPartVaultFiles.map((f) => (
+                            <option key={f.file_id} value={f.file_id}>
+                              {formatVaultFileOption(f)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {ecoOtherVaultFiles.length > 0 && (
+                        <optgroup
+                          label={
+                            ecoPartVaultFiles.length > 0
+                              ? "Other Workspace Vault Files"
+                              : "Workspace Vault Files"
+                          }
+                        >
+                          {ecoOtherVaultFiles.map((f) => (
+                            <option key={f.file_id} value={f.file_id}>
+                              {formatVaultFileOption(f)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
                   </label>
                 </div>
 
@@ -2976,6 +3291,41 @@ export function EcoDetailDrawer({
                       </select>
                     </label>
                   </div>
+                  {canEditDraft && (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "flex-end",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      {selectedAfterCad.file_id === ecoAfterFileId ? (
+                        <span
+                          className="badge badge-green"
+                          data-testid="eco-after-file-attached-badge"
+                        >
+                          Attached as ECO After File
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
+                          disabled={busyAction !== null}
+                          onClick={() => void handleAttachAfterFile(selectedAfterCad)}
+                          data-testid="eco-set-after-file-btn"
+                        >
+                          <CheckCircle2 size={12} />
+                          <span>
+                            {busyAction === "attach-after-file"
+                              ? "Attaching…"
+                              : "Set as ECO After File"}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div className="grid-2" data-testid="eco-drawer-3d-compare">
                     {[
                       { label: `Rev ${eco.from_rev} Baseline`, file: selectedBeforeCad, accent: "var(--text-primary)" },
@@ -3163,7 +3513,36 @@ export function EcoDetailDrawer({
                       <strong className="mono">{selectedBeforeCad.filename}</strong> ·{" "}
                       <span className="mono">{formatRevDisplay(selectedBeforeCad.revision)}</span>
                     </span>
-                    <span className="badge badge-neutral">{formatPdmState(selectedBeforeCad.pdm_state)}</span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {canEditDraft &&
+                        (selectedBeforeCad.file_id === ecoAfterFileId ? (
+                          <span
+                            className="badge badge-green"
+                            data-testid="eco-after-file-attached-badge"
+                          >
+                            Attached as ECO After File
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                            disabled={busyAction !== null}
+                            onClick={() => void handleAttachAfterFile(selectedBeforeCad)}
+                            data-testid="eco-set-after-file-btn"
+                          >
+                            <CheckCircle2 size={11} />
+                            <span>
+                              {busyAction === "attach-after-file"
+                                ? "Attaching…"
+                                : "Set as ECO After File"}
+                            </span>
+                          </button>
+                        ))}
+                      <span className="badge badge-neutral">
+                        {formatPdmState(selectedBeforeCad.pdm_state)}
+                      </span>
+                    </div>
                   </div>
                   <BomcadViewer3D
                     src={bomcadApi.getCadModelUrl(activeTenant, selectedBeforeCad.file_id)}
@@ -3228,7 +3607,20 @@ export function EcoDetailDrawer({
                               </span>
                             )}
                           </div>
-                          <div style={{ display: "inline-flex", gap: 6 }}>
+                          <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            {canEditDraft && drw.file_id !== ecoAfterFileId && (
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                                disabled={busyAction !== null}
+                                data-testid={`eco-drawing-set-after-file-${drw.file_id}`}
+                                onClick={() => void handleAttachAfterFile(drw)}
+                              >
+                                <CheckCircle2 size={11} />
+                                <span>Set as ECO After File</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn"

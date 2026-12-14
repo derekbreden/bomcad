@@ -470,6 +470,13 @@ export function MoneyOutView() {
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
   const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
   const coaOptions = useMemo(() => extractCoaOptions(accountsQuery.data), [accountsQuery.data]);
+  const defaultCheckExpenseAcct =
+    isAgFarm || coaOptions.some((a) => a.code === "6280") ? "6280" : "6300";
+  useEffect(() => {
+    setCheckExpenseAccount((prev) =>
+      prev === "6300" || prev === "6320" || prev === "6280" ? defaultCheckExpenseAcct : prev,
+    );
+  }, [activeTenant, defaultCheckExpenseAcct]);
   const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
   const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
 
@@ -777,7 +784,7 @@ export function MoneyOutView() {
             {
               reference: `CHK-${checkNumber}`,
               date: checkDate,
-              account_code: checkExpenseAccount.trim() || "6320",
+              account_code: checkExpenseAccount.trim() || defaultCheckExpenseAcct,
               description: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
               amount: totalAmt.toFixed(2),
             },
@@ -805,7 +812,7 @@ export function MoneyOutView() {
             : {
                 lines: [
                   {
-                    account_code: checkExpenseAccount.trim() || "6320",
+                    account_code: checkExpenseAccount.trim() || defaultCheckExpenseAcct,
                     amount: totalAmt.toFixed(2),
                     memo: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
                   },
@@ -847,7 +854,7 @@ export function MoneyOutView() {
           detail:
             selectedBillsForCheck.length > 0
               ? `Settled ${selectedBillsForCheck.length} AP bill(s) via Dr 2100 / Cr ${checkBankAccount}.`
-              : `Posted Dr ${checkExpenseAccount} / Cr ${checkBankAccount} and streamed Laser Check PDF.`,
+              : `Posted Dr ${checkExpenseAccount.trim() || defaultCheckExpenseAcct} / Cr ${checkBankAccount} and streamed Laser Check PDF.`,
         });
       } catch (err) {
         reportApiError(`Write & print check #${checkNumber}`, err);

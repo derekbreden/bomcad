@@ -2743,7 +2743,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(optValues).toEqual(expect.arrayContaining(["2100", "2510", "3000", "1100", "2050"]));
     moView.unmount();
 
-    // 4. AssetsLoansTaxView: formatted enums, zero -$0.00, and 150% DB MACRS default on ag_farm
+    // 4. AssetsLoansTaxView: formatted enums, zero -$0.00, and post-TCJA 200% DB MACRS default on ag_farm
     const assetsView = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
     expect(assetsView.container.querySelector(".view-subtitle")).toBeNull();
     await waitFor(() => {
@@ -2757,7 +2757,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     fireEvent.click(screen.getByTestId("register-asset-btn"));
     const dbSelect = (await screen.findByTestId("asset-declining-balance-select")) as HTMLSelectElement;
-    expect(dbSelect.value).toBe("150");
+    expect(dbSelect.value).toBe("200");
     fireEvent.change(screen.getByLabelText(/Asset Description/i), {
       target: { value: "Case IH Magnum 340" },
     });
@@ -2766,7 +2766,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.assets.register"))).toBe(true);
     });
     const regReq = requests.find((r) => r.path.endsWith("/books/op/books.assets.register"))!;
-    expect(regReq.body).toMatchObject({ method: "macrs7", declining_balance_pct: 150 });
+    expect(regReq.body).toMatchObject({ method: "macrs7", declining_balance_pct: 200 });
     assetsView.unmount();
 
     // 5. BooksOverviewView: calm ag_farm blank-slate (zero Create First Invoice, no hardcoded Reconciled)

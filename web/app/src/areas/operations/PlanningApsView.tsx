@@ -28,7 +28,10 @@ import { RowActionMenu, type RowActionItem } from "../../components/RowActionMen
 import { MrpShortageAnalyzerModal } from "./MrpShortageAnalyzerModal";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
-import type { ExecuteMrpExceptionRequest } from "../../types/domain";
+import type {
+  BatchConvertPlannedOrdersRequest,
+  ExecuteMrpExceptionRequest,
+} from "../../types/domain";
 import {
   DEMO_CM25_GANTT,
   DEMO_MD04_ROWS,
@@ -299,9 +302,22 @@ function formatPlanningDocumentLabel(refId: string, fallbackDate?: string): {
     return { label: `Projected stock · ${formatShortDate(bucketMatch[1])}`, isCode: false };
   }
   if (/^PLO-/i.test(trimmed)) {
-    const dateMatch = /(\d{4}-\d{2}-\d{2})/.exec(trimmed);
-    const d = dateMatch?.[1] || fallbackDate;
-    return { label: d ? `Planned order · ${formatShortDate(d)}` : "Planned order", isCode: false };
+    const dateSeqMatch = /-(\d{4}-\d{2}-\d{2})(?:-([A-Za-z0-9-]+))?$/.exec(trimmed);
+    const anyDateMatch = /(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+    const d = dateSeqMatch?.[1] || anyDateMatch?.[1] || fallbackDate;
+    let shortId = trimmed;
+    if (dateSeqMatch) {
+      if (dateSeqMatch[2]) {
+        shortId = `PLO-${dateSeqMatch[2]}`;
+      } else {
+        const prefix = trimmed.slice(0, dateSeqMatch.index);
+        shortId = prefix.length <= 16 ? prefix : "";
+      }
+    } else if (trimmed.length > 20) {
+      shortId = `${trimmed.slice(0, 14)}…${trimmed.slice(-4)}`;
+    }
+    const parts = ["Planned order", shortId, d ? formatShortDate(d) : ""].filter(Boolean);
+    return { label: parts.join(" · "), isCode: false };
   }
   return { label: trimmed || "—", isCode: true };
 }
@@ -449,13 +465,16 @@ function resolveOmduTargetDate(
     exc.kind.toLowerCase().includes("past_due") || Boolean(needDate && needDate < planDate);
 
   if (action === "cancel") return undefined;
-  if (action === "defer") return recDate || needDate || planDate;
+  if (action === "defer") {
+    const candidate = recDate || needDate;
+    return candidate && candidate >= planDate ? candidate : planDate;
+  }
   if (action === "create_order") {
     return needDate && needDate >= planDate ? needDate : planDate;
   }
 
   if (isPastDue) {
-    return planDate;
+    return recDate && recDate >= planDate ? recDate : planDate;
   }
 
   if (recDate && (!needDate || recDate <= needDate)) {
@@ -1344,6 +1363,7 @@ export function PlanningApsView() {
   const [controllerFilter, setControllerFilter] = useState<string>("");
   const [partFilter, setPartFilter] = useState<string>("");
   const [planningDate, setPlanningDate] = useState<string>(todayIsoDate);
+  const effectivePlanDate = /^\d{4}-\d{2}-\d{2}$/.test(planningDate) ? planningDate : todayIsoDate();
   const [mrpRunMode, setMrpRunMode] = useState<"regenerative" | "netch">("regenerative");
   const [runningMrp, setRunningMrp] = useState(false);
 
@@ -2105,6 +2125,7 @@ export function PlanningApsView() {
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+      queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "planned-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["breakdowns", activeTenant] }),
@@ -2302,7 +2323,7 @@ export function PlanningApsView() {
         const res = await bomcadApi.convertPlannedOrder(activeTenant, row.docRef, {
           company: activeCompany,
           plant: row.plant || plantFilter || undefined,
-          planning_date: planningDate || undefined,
+          planning_date: effectivePlanDate,
           target: resolved.target,
           ...(resolved.target === "po" && !canApprovePo ? { status: "draft" } : {}),
           is_subcontract: resolved.isSubcontract || undefined,
@@ -2345,12 +2366,16 @@ export function PlanningApsView() {
     }
     try {
       if (row.firmed) {
-        await bomcadApi.unfirmPlannedOrder(activeTenant, row.docRef, { company: activeCompany });
+        await bomcadApi.unfirmPlannedOrder(activeTenant, row.docRef, {
+          company: activeCompany,
+          planning_date: effectivePlanDate,
+        });
         pushToast({ tone: "ok", title: `Unfirmed ${row.docRef}` });
       } else {
         await bomcadApi.firmPlannedOrder(activeTenant, row.docRef, {
           company: activeCompany,
-          plant: row.plant || undefined,
+          plant: row.plant || plantFilter || undefined,
+          planning_date: effectivePlanDate,
           part_id: row.partId,
           qty: String(Math.abs(row.deltaQty)),
           due_date: row.date || undefined,
@@ -2448,7 +2473,17 @@ export function PlanningApsView() {
     }
 
     try {
-      await bomcadApi.batchConvertPlannedOrders(activeTenant, { conversions });
+      const batchPayload: BatchConvertPlannedOrdersRequest & {
+        company?: string;
+        plant?: string;
+        planning_date?: string;
+      } = {
+        company: activeCompany,
+        ...(plantFilter ? { plant: plantFilter } : {}),
+        planning_date: effectivePlanDate,
+        conversions,
+      };
+      await bomcadApi.batchConvertPlannedOrders(activeTenant, batchPayload);
       setConvertedOrders((prev) => {
         const next = new Set(prev);
         for (const r of rowsToConvert) next.add(r.docRef);
@@ -2470,9 +2505,17 @@ export function PlanningApsView() {
     if (ids.length === 0) return;
     if (!isLiveServerConnected) return;
     try {
-      await bomcadApi.batchConvertPlannedOrders(activeTenant, {
+      const batchPayload: BatchConvertPlannedOrdersRequest & {
+        company?: string;
+        plant?: string;
+        planning_date?: string;
+      } = {
+        company: activeCompany,
+        ...(plantFilter ? { plant: plantFilter } : {}),
+        planning_date: effectivePlanDate,
         conversions: ids.map((id) => ({ planned_order_id: id, target })),
-      });
+      };
+      await bomcadApi.batchConvertPlannedOrders(activeTenant, batchPayload);
       await invalidatePlanningQueries();
       const targetLabel =
         target === "wo"
@@ -2513,16 +2556,17 @@ export function PlanningApsView() {
   ) => {
     if (!isLiveServerConnected) return;
     try {
-      const targetDate = resolveOmduTargetDate(exc, action, planningDate);
+      const targetDate = resolveOmduTargetDate(exc, action, effectivePlanDate);
       const parsedQty = Math.abs(parseDecimal(exc.qty));
       const fallbackProj = extractProjectedStockFromMessage(exc.message);
       const resolvedQty =
         parsedQty > 0 ? parsedQty : fallbackProj !== null && fallbackProj < 0 ? Math.abs(fallbackProj) : 0;
       const resolvedPlant = exc.plant || plantFilter || undefined;
-      const payload: ExecuteMrpExceptionRequest = {
+      const payload: ExecuteMrpExceptionRequest & { planning_date?: string } = {
         exception_code: exc.kind,
         reference_id: exc.referenceId,
         action,
+        planning_date: effectivePlanDate,
         ...(targetDate ? { target_date: targetDate } : {}),
         ...(exc.partId ? { part_id: exc.partId } : {}),
         ...(resolvedPlant ? { plant: resolvedPlant } : {}),
@@ -2533,8 +2577,12 @@ export function PlanningApsView() {
       const docObj =
         res.document && typeof res.document === "object"
           ? (res.document as Record<string, unknown>)
-          : undefined;
+          : res.planned_order && typeof res.planned_order === "object"
+            ? (res.planned_order as Record<string, unknown>)
+            : undefined;
       const vendorAck = String(res.vendor_ack_status ?? docObj?.vendor_ack_status ?? "").toLowerCase();
+      const updatedStart = String(docObj?.start_date ?? "").trim();
+      const updatedDue = String(docObj?.due_date ?? targetDate ?? "").trim();
       await invalidatePlanningQueries();
       if (action === "create_order") {
         const createdId = String(res.created_order_id ?? res.created_id ?? res.order_id ?? docObj?.id ?? "");
@@ -2542,7 +2590,7 @@ export function PlanningApsView() {
         pushToast({
           tone: "ok",
           title: createdId ? `Created order ${createdId}` : `Created replenishment order for ${exc.partId}`,
-          detail: `${exc.partId}${resolvedPlant ? ` (${resolvedPlant})` : ""} scheduled for ${targetDate ?? planningDate}.`,
+          detail: `${exc.partId}${resolvedPlant ? ` (${resolvedPlant})` : ""} scheduled for ${targetDate ?? effectivePlanDate}.`,
         });
       } else if (action === "expedite" && (vendorAck === "expedite_requested" || exc.referenceId.toUpperCase().startsWith("PO-"))) {
         const statusKey = vendorAck || "expedite_requested";
@@ -2554,10 +2602,16 @@ export function PlanningApsView() {
         });
       } else {
         setOmduStatusByRef((prev) => ({ ...prev, [exc.referenceId]: action === "cancel" ? "cancelled" : "rescheduled" }));
+        const scheduleDetail =
+          action !== "cancel" && updatedStart && updatedDue
+            ? `${exc.partId} moved to ${formatShortDate(updatedStart)} – ${formatShortDate(updatedDue)}.`
+            : action !== "cancel" && updatedDue
+              ? `${exc.partId} rescheduled to ${formatShortDate(updatedDue)}.`
+              : `${exc.partId} updated cleanly.`;
         pushToast({
           tone: "ok",
           title: `OMDU ${formatEnumLabel(action)} executed on ${exc.referenceId}`,
-          detail: `${exc.partId} updated cleanly.`,
+          detail: scheduleDetail,
         });
       }
     } catch (err) {
@@ -4502,11 +4556,11 @@ export function PlanningApsView() {
                     <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                       <colgroup>
                         <col style={{ width: 146 }} />
-                        <col style={{ width: 194 }} />
+                        <col style={{ width: 240 }} />
                         <col />
-                        <col style={{ width: 124 }} />
-                        <col style={{ width: 52 }} />
-                        <col style={{ width: 112 }} />
+                        <col style={{ width: 118 }} />
+                        <col style={{ width: 48 }} />
+                        <col style={{ width: 106 }} />
                         <col style={{ width: 144 }} />
                       </colgroup>
                       <thead>
@@ -4543,7 +4597,7 @@ export function PlanningApsView() {
                           const displayTargetDate = resolveOmduTargetDate(
                             exc,
                             triageMeta.primaryVerb,
-                            planningDate,
+                            effectivePlanDate,
                           );
                           const overflowActions: RowActionItem[] = [
                             ...(!isBucketRef && canRescheduleExc && triageMeta.primaryVerb !== "expedite" && triageMeta.primaryVerb !== "create_order"

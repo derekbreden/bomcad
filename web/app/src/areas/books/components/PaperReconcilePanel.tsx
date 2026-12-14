@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -134,10 +134,12 @@ export function PaperReconcilePanel({
       accountName.toLowerCase().includes("loan"));
 
   const [statementDate, setStatementDate] = useState(todayIsoDate);
-  const [endingBalance, setEndingBalance] = useState(() =>
-    isLiveServerConnected ? "0.00" : "148250.00",
-  );
+  const [endingBalance, setEndingBalance] = useState("");
   const [openingBalance, setOpeningBalance] = useState("");
+
+  useEffect(() => {
+    setEndingBalance("");
+  }, [accountCode]);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
@@ -150,7 +152,8 @@ export function PaperReconcilePanel({
   const [previewCompleted, setPreviewCompleted] = useState(false);
   const [previewHistory, setPreviewHistory] = useState<PaperReconcileHistoryItem[]>([]);
 
-  const endingBalNum = parseDecimal(endingBalance);
+  const hasEndingBalance = endingBalance.trim() !== "";
+  const endingBalNum = hasEndingBalance ? parseDecimal(endingBalance) : 0;
 
   const statusQuery = useQuery({
     queryKey: [
@@ -271,7 +274,7 @@ export function PaperReconcilePanel({
   };
 
   const handleComplete = async () => {
-    if (!report || !report.is_balanced || report.is_completed) return;
+    if (!canComplete || !report) return;
 
     if (!isLiveServerConnected) {
       const reconId = `PAPER-${accountCode}-${statementDate.replace(/-/g, "")}`;
@@ -309,7 +312,7 @@ export function PaperReconcilePanel({
         reconciliation_id: reconId,
         account_code: accountCode,
         statement_date: statementDate,
-        ending_balance: endingBalNum.toFixed(2),
+        ending_balance: hasEndingBalance ? endingBalNum.toFixed(2) : report.ending_balance,
         ...(openingBalance.trim() !== ""
           ? { opening_balance: parseDecimal(openingBalance).toFixed(2) }
           : {}),
@@ -420,7 +423,15 @@ export function PaperReconcilePanel({
   };
 
   const diffNum = report ? parseDecimal(report.difference) : 0;
-  const isBalanced = report ? report.is_balanced || Math.abs(diffNum) < 0.005 : false;
+  const hasServerProvidedEnding =
+    report != null && Math.abs(parseDecimal(report.ending_balance)) >= 0.005;
+  const showPendingEndingPrompt =
+    !hasEndingBalance && !report?.is_completed && !hasServerProvidedEnding;
+  const isBalanced =
+    report && !showPendingEndingPrompt
+      ? report.is_balanced || Math.abs(diffNum) < 0.005
+      : false;
+  const canComplete = Boolean(report && !report.is_completed && isBalanced);
   const entries = report?.all_entries ?? [];
   const clearedCount = entries.filter((e) => e.cleared).length;
 
@@ -518,13 +529,15 @@ export function PaperReconcilePanel({
                 type="button"
                 className="btn btn-primary"
                 style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
-                disabled={!canMutateRecon || !report || !isBalanced || completing}
+                disabled={!canMutateRecon || !canComplete || completing}
                 title={
                   !canMutateRecon
                     ? "Insufficient permissions to lock reconciliation"
-                    : !isBalanced
-                      ? "Check off cleared items until difference reaches $0.00"
-                      : undefined
+                    : showPendingEndingPrompt
+                      ? "Enter the ending balance from your statement first"
+                      : !isBalanced
+                        ? "Check off cleared items until difference reaches $0.00"
+                        : undefined
                 }
                 onClick={() => void handleComplete()}
                 data-testid="paper-reconcile-complete-btn"
@@ -573,8 +586,15 @@ export function PaperReconcilePanel({
                 Statement ending
               </div>
               <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-                <span className="money" style={{ fontSize: 14, fontWeight: 600 }}>
-                  {formatMoney(report.ending_balance)}
+                <span
+                  className="money"
+                  style={{
+                    fontSize: 14,
+                    fontWeight: 600,
+                    color: showPendingEndingPrompt ? "var(--ink-muted)" : undefined,
+                  }}
+                >
+                  {showPendingEndingPrompt ? "—" : formatMoney(report.ending_balance)}
                 </span>
                 <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                   Open {formatMoney(report.opening_cleared_balance)}
@@ -616,20 +636,36 @@ export function PaperReconcilePanel({
               </div>
               <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
                 <span
-                  className={`money ${isBalanced ? "money-pos" : "money-neg"}`}
-                  style={{ fontSize: 14, fontWeight: 600 }}
+                  className={
+                    showPendingEndingPrompt
+                      ? "money"
+                      : `money ${isBalanced ? "money-pos" : "money-neg"}`
+                  }
+                  style={{
+                    fontSize: 14,
+                    fontWeight: 600,
+                    color: showPendingEndingPrompt ? "var(--ink-muted)" : undefined,
+                  }}
                   data-testid="paper-recon-difference"
                 >
-                  {formatMoney(report.difference)}
+                  {showPendingEndingPrompt ? "—" : formatMoney(report.difference)}
                 </span>
                 <span
                   style={{
                     fontSize: 11,
-                    color: isBalanced ? "var(--status-green)" : "var(--ink-muted)",
-                    fontWeight: isBalanced ? 600 : 400,
+                    color: showPendingEndingPrompt
+                      ? "var(--ink-muted)"
+                      : isBalanced
+                        ? "var(--status-green)"
+                        : "var(--ink-muted)",
+                    fontWeight: isBalanced && !showPendingEndingPrompt ? 600 : 400,
                   }}
                 >
-                  {isBalanced ? "Balanced" : "Target $0.00"}
+                  {showPendingEndingPrompt
+                    ? "Enter ending balance"
+                    : isBalanced
+                      ? "Balanced"
+                      : "Target $0.00"}
                 </span>
               </div>
             </div>

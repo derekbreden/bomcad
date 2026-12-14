@@ -11,7 +11,7 @@ import { DEMO_MASTER_ROWS } from "../../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { todayIsoDate } from "../../lib/format";
 import { formatAccountRole, formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import {
@@ -1826,6 +1826,97 @@ function normalizeLiveMasterItems(
   });
 }
 
+function formatSobslTag(raw: unknown): string {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s || s === "none") return "";
+  if (s === "sto_transfer40" || s === "40") return "STO 40";
+  if (s === "subcontract30" || s === "30") return "Sub 30";
+  if (s === "phantom50" || s === "50") return "Phantom 50";
+  return s.toUpperCase();
+}
+
+function pickMrpLeadDays(cfg: Record<string, unknown>): number | null {
+  const proc = String(cfg.procurement_type ?? "").trim().toUpperCase();
+  const candidates =
+    proc === "E"
+      ? [cfg.in_house_production_days, cfg.lead_time_days, cfg.planned_delivery_days]
+      : proc === "F"
+        ? [cfg.planned_delivery_days, cfg.lead_time_days, cfg.in_house_production_days]
+        : [cfg.lead_time_days, cfg.in_house_production_days, cfg.planned_delivery_days];
+  let zeroSeen = false;
+  for (const c of candidates) {
+    if (c === undefined || c === null || String(c).trim() === "") continue;
+    const n = Number(String(c).trim());
+    if (!Number.isFinite(n) || n < 0) continue;
+    if (n > 0) return n;
+    zeroSeen = true;
+  }
+  return zeroSeen ? 0 : null;
+}
+
+function formatSinglePlantMrpGlance(cfg: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const mrpType = String(cfg.mrp_type ?? "").trim().toUpperCase();
+  if (mrpType) parts.push(mrpType);
+
+  const ssRaw = cfg.safety_stock;
+  if (ssRaw !== undefined && ssRaw !== null && String(ssRaw).trim() !== "") {
+    const ssNum = Number(String(ssRaw).trim());
+    if (Number.isFinite(ssNum)) {
+      const ssLabel = Number.isInteger(ssNum) ? String(ssNum) : String(Number(ssNum.toFixed(2)));
+      parts.push(`SS ${ssLabel}`);
+    }
+  }
+
+  const leadDays = pickMrpLeadDays(cfg);
+  if (leadDays !== null) {
+    parts.push(`${leadDays}d`);
+  }
+
+  const sobsl = formatSobslTag(cfg.special_procurement ?? cfg.sobsl);
+  if (sobsl) parts.push(sobsl);
+
+  return parts.join(" · ");
+}
+
+function formatItemMrpGlance(
+  raw: Record<string, unknown> | undefined,
+  defaultPlant: string,
+): { summary: string; title?: string } {
+  if (!raw) return { summary: "—" };
+  const plantMrp =
+    raw.plant_mrp && typeof raw.plant_mrp === "object"
+      ? (raw.plant_mrp as Record<string, Record<string, unknown>>)
+      : null;
+
+  if (plantMrp) {
+    const entries = Object.entries(plantMrp)
+      .filter(([, cfg]) => Boolean(cfg && typeof cfg === "object"))
+      .map(([plantId, cfg]) => ({
+        plantId,
+        text: formatSinglePlantMrpGlance(cfg),
+        sobsl: formatSobslTag(cfg.special_procurement ?? cfg.sobsl),
+      }))
+      .filter((e) => e.text.length > 0);
+
+    if (entries.length > 0) {
+      const fullTitle = entries.map((e) => `${e.plantId}: ${e.text}`).join(" | ");
+      const primary =
+        entries.find((e) => e.plantId === defaultPlant) ??
+        entries.find((e) => e.sobsl.length > 0) ??
+        entries[0];
+      const otherSobsl = !primary.sobsl
+        ? entries.find((e) => e.sobsl.length > 0)?.sobsl ?? ""
+        : "";
+      const summary = otherSobsl ? `${primary.text} · ${otherSobsl}` : primary.text;
+      return { summary, title: fullTitle };
+    }
+  }
+
+  const topLevel = formatSinglePlantMrpGlance(raw);
+  return { summary: topLevel || "—", title: topLevel || undefined };
+}
+
 export function MasterDataView() {
   const {
     activeTenant,
@@ -1837,16 +1928,33 @@ export function MasterDataView() {
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
   const caps = useCapabilities();
   const queryClient = useQueryClient();
 
+  const openWorkOrderInShopFloor = (woId?: string) => {
+    emitNavHints({
+      "bomcad.mes.viewMode": "table",
+      ...(woId
+        ? {
+            "bomcad.mes.focusWorkOrderId": woId,
+            "bomcad.mes.focusWoId": woId,
+          }
+        : {}),
+    });
+    navigate("ops.mes");
+  };
+
   const canIssuePurchaseOrder =
     !isLiveServerConnected || caps.is_admin || caps.can_approve_po || caps.can_manage_procurement;
 
   const canTabAction = (tab: MasterViewTab, action: MasterWriteAction): boolean => {
+    if (tab === "work-orders") {
+      return false;
+    }
     if (!isLiveServerConnected || caps.is_admin) return true;
     switch (tab) {
       case "items":
@@ -1865,8 +1973,6 @@ export function MasterDataView() {
           caps.can_manage_procurement ||
           caps.can_edit_engineering_master
         );
-      case "work-orders":
-        return caps.can_edit_planning_params || caps.can_release_production;
       case "planned-orders":
         return caps.can_edit_planning_params;
       case "bins":
@@ -2147,6 +2253,7 @@ export function MasterDataView() {
   }, [isAccountsTab, isLiveServerConnected, accountsQuery.data, previewAccounts]);
 
   const openEditDrawer = (row: MasterRow) => {
+    if (kind === "work-orders") return;
     if (kind === "items") {
       setMm02Modal({ open: true, mode: "edit", row });
       return;
@@ -2546,6 +2653,7 @@ export function MasterDataView() {
   };
 
   const handleArchive = async (row: MasterRow) => {
+    if (kind === "work-orders") return;
     if (isLiveServerConnected) {
       try {
         await bomcadApi.archiveMaster(activeTenant, kind, row.id, row.version);
@@ -2617,11 +2725,34 @@ export function MasterDataView() {
           </span>
         ),
       },
-      {
-        accessorKey: "code",
-        header: "Code",
-        cell: ({ row }) => <span className="mono">{row.original.code}</span>,
-      },
+      kind === "items"
+        ? {
+            id: "mrp_summary",
+            header: "MRP",
+            accessorFn: (row) => formatItemMrpGlance(row.rawData, defaultPlant).summary,
+            cell: ({ row }) => {
+              const glance = formatItemMrpGlance(row.original.rawData, defaultPlant);
+              return (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: "var(--text-xs)",
+                    color: glance.summary === "—" ? "var(--text-muted)" : "var(--text-secondary)",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={glance.title}
+                  data-testid={`md-item-mrp-${row.original.id}`}
+                >
+                  {glance.summary}
+                </span>
+              );
+            },
+          }
+        : {
+            accessorKey: "code",
+            header: "Code",
+            cell: ({ row }) => <span className="mono">{row.original.code}</span>,
+          },
       { accessorKey: "name", header: "Display Name" },
       {
         accessorKey: "meta",
@@ -2646,7 +2777,19 @@ export function MasterDataView() {
         header: "Actions",
         meta: { align: "right" },
         cell: ({ row }) =>
-          row.original.status !== "archived" ? (
+          kind === "work-orders" ? (
+            <div onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "3px 8px", fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}
+                data-testid={`md-manage-wo-btn-${row.original.id}`}
+                onClick={() => openWorkOrderInShopFloor(row.original.id)}
+              >
+                Manage in Work Orders →
+              </button>
+            </div>
+          ) : row.original.status !== "archived" ? (
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
                 primary={
@@ -2698,6 +2841,7 @@ export function MasterDataView() {
     ],
     [
       kind,
+      defaultPlant,
       isLiveServerConnected,
       activeTenant,
       activeCompany,
@@ -2706,6 +2850,7 @@ export function MasterDataView() {
       canRestoreCurrentTab,
       canIssuePurchaseOrder,
       caps.can_edit_engineering_master,
+      navigate,
     ],
   );
 
@@ -3813,6 +3958,16 @@ export function MasterDataView() {
             >
               <Plus size={14} />
               <span>New Material</span>
+            </button>
+          )}
+          {!isAccountsTab && kind === "work-orders" && (
+            <button
+              type="button"
+              className="btn"
+              data-testid="md-open-work-orders-btn"
+              onClick={() => openWorkOrderInShopFloor()}
+            >
+              Manage in Work Orders →
             </button>
           )}
           {canCreateCurrentTab && !isItemsKind && (

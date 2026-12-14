@@ -845,6 +845,9 @@ export function FitChecksView() {
   const liveDigestVerifiedCount = liveItems.filter(
     (it) => findVerifiedVaultFileForItem(it) !== null,
   ).length;
+  const liveCadTrackedCount = liveCadFiles.filter((f) => Boolean(f.sha256)).length;
+  const totalRegistryRows = liveItems.length + liveCadFiles.length;
+  const totalRegistryVerified = liveDigestVerifiedCount + liveCadTrackedCount;
 
   return (
     <>
@@ -1563,19 +1566,21 @@ export function FitChecksView() {
           {isLiveServerConnected ? (
             <span
               className={`badge ${
-                liveItems.length > 0 && liveDigestVerifiedCount === liveItems.length
+                totalRegistryRows > 0 && totalRegistryVerified === totalRegistryRows
                   ? "badge-green"
-                  : liveDigestVerifiedCount > 0 || liveCadFiles.length > 0
+                  : totalRegistryVerified > 0
                     ? "badge-teal"
                     : "badge-neutral"
               }`}
             >
-              {liveItems.length > 0
-                ? `${liveDigestVerifiedCount} / ${liveItems.length} Verified`
-                : `${liveCadFiles.length} Vault Files Tracked`}
+              {totalRegistryRows > 0
+                ? `${totalRegistryVerified} / ${totalRegistryRows} Verified`
+                : "0 / 0 Verified"}
             </span>
           ) : (
-            <span className="badge badge-green">4 / 4 Verified</span>
+            <span className="badge badge-green">
+              {DEMO_ENGINEERING_PARTS.length} / {DEMO_ENGINEERING_PARTS.length} Verified
+            </span>
           )}
         </div>
         {!isLiveServerConnected ? (

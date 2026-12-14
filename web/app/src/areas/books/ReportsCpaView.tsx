@@ -761,9 +761,9 @@ function defaultPeriodYm(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function makeEmptyJeLines(): ManualJeLineDraft[] {
+function makeEmptyJeLines(defaultDebitAccount = "6320"): ManualJeLineDraft[] {
   return [
-    { id: "l-1", account: "6320", debit: "", credit: "", memo: "", costCenter: "", dimKey: "enterprise", dimVal: "" },
+    { id: "l-1", account: defaultDebitAccount, debit: "", credit: "", memo: "", costCenter: "", dimKey: "enterprise", dimVal: "" },
     { id: "l-2", account: "1100", debit: "", credit: "", memo: "", costCenter: "", dimKey: "enterprise", dimVal: "" },
   ];
 }
@@ -984,7 +984,9 @@ export function ReportsCpaView() {
   const [jeReference, setJeReference] = useState("");
   const [jeMemo, setJeMemo] = useState("");
   const [jePeriod13, setJePeriod13] = useState(false);
-  const [jeLines, setJeLines] = useState<ManualJeLineDraft[]>(makeEmptyJeLines);
+  const [jeLines, setJeLines] = useState<ManualJeLineDraft[]>(() =>
+    makeEmptyJeLines(isAgFarm ? "6280" : "6320"),
+  );
   const [submittingJe, setSubmittingJe] = useState(false);
 
   const [reverseJeOpen, setReverseJeOpen] = useState(false);
@@ -1085,6 +1087,31 @@ export function ReportsCpaView() {
     enabled: liveAuthenticated && manualJeOpen,
     retry: false,
   });
+
+  const defaultJeDebitAccount = useMemo(() => {
+    const has6280 = (accountsQuery.data?.accounts ?? []).some(
+      (acct) => String(acct.code ?? "") === "6280",
+    );
+    return isAgFarm || has6280 ? "6280" : "6320";
+  }, [accountsQuery.data, isAgFarm]);
+
+  useEffect(() => {
+    setJeLines((prev) => {
+      if (
+        prev.length === 2 &&
+        prev[0].id === "l-1" &&
+        prev[0].debit === "" &&
+        prev[0].credit === "" &&
+        prev[1].debit === "" &&
+        prev[1].credit === "" &&
+        (prev[0].account === "6320" || prev[0].account === "6280") &&
+        prev[0].account !== defaultJeDebitAccount
+      ) {
+        return [{ ...prev[0], account: defaultJeDebitAccount }, prev[1]];
+      }
+      return prev;
+    });
+  }, [activeTenant, defaultJeDebitAccount]);
 
   const statementsQuery = useQuery({
     queryKey: ["statements", activeTenant, basis, fromDate, toDate],
@@ -2465,7 +2492,7 @@ export function ReportsCpaView() {
       setJeReference("");
       setJeMemo("");
       setJePeriod13(false);
-      setJeLines(makeEmptyJeLines());
+      setJeLines(makeEmptyJeLines(defaultJeDebitAccount));
     } catch (err) {
       reportApiError("Post Manual Journal Entry", err);
     } finally {

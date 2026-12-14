@@ -59,6 +59,8 @@ const ROLE_OPTIONS = [
   "planner",
   "shop_floor_operator",
   "buyer",
+  "sales_rep",
+  "accountant",
   "admin",
 ];
 
@@ -985,18 +987,21 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                 style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
                 data-testid="wf-add-stage-btn"
                 onClick={() =>
-                  setStages((prev) => [
-                    ...prev,
-                    {
-                      stage_id: makeStageId(prev.length),
-                      name: `Department Stage ${prev.length + 1}`,
-                      order: prev.length + 1,
-                      mode: "sequential",
-                      roles: ["engineer"],
-                      min_approvals: 1,
-                      sla_hours: 24,
-                    },
-                  ])
+                  setStages((prev) => {
+                    const maxOrder = prev.reduce((max, s) => Math.max(max, Number(s.order) || 0), 0);
+                    return [
+                      ...prev,
+                      {
+                        stage_id: makeStageId(prev.length),
+                        name: `Department Stage ${prev.length + 1}`,
+                        order: maxOrder + 1,
+                        mode: "sequential",
+                        roles: ["engineer"],
+                        min_approvals: 1,
+                        sla_hours: 24,
+                      },
+                    ];
+                  })
                 }
               >
                 <Plus size={12} />

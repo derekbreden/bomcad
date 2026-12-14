@@ -1297,23 +1297,23 @@ export function MaterialsBomView() {
             </button>
           </div>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" style={{ ["--cell-px" as string]: "7px" }}>
             <table
               className="data-table"
               data-testid="bom-explosion-table"
               style={{ tableLayout: "fixed", width: "100%", minWidth: 960 }}
             >
               <colgroup>
-                <col style={{ width: 140 }} />
+                <col style={{ width: 118 }} />
                 <col />
-                <col style={{ width: 60 }} />
-                <col style={{ width: 74 }} />
-                <col style={{ width: 68 }} />
-                <col style={{ width: 100 }} />
-                <col style={{ width: 78 }} />
-                <col style={{ width: 78 }} />
+                <col style={{ width: 56 }} />
+                <col style={{ width: 70 }} />
+                <col style={{ width: 66 }} />
                 <col style={{ width: 84 }} />
-                <col style={{ width: 128 }} />
+                <col style={{ width: 76 }} />
+                <col style={{ width: 70 }} />
+                <col style={{ width: 78 }} />
+                <col style={{ width: 132 }} />
               </colgroup>
               <thead>
                 <tr>
@@ -1344,7 +1344,7 @@ export function MaterialsBomView() {
                         whiteSpace: "nowrap",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
-                        paddingLeft: 10 + (line.level - 1) * 14,
+                        paddingLeft: 7 + (line.level - 1) * 14,
                       }}
                     >
                       {line.level > 1 ? `↳ ${line.id}` : line.id}

@@ -2206,7 +2206,9 @@ export function SalesCpqView() {
   const configuratorFamiliesQuery = useQuery({
     queryKey: ["configurator-families", activeTenant],
     queryFn: () => bomcadApi.getConfiguratorFamilies(activeTenant, activeCompany),
-    enabled: liveAuthenticated && (subtab === "configurator" || rescueModal?.mode === "reconfigure"),
+    enabled:
+      liveAuthenticated &&
+      (subtab === "configurator" || rescueModal?.mode === "reconfigure" || orderDrawerOpen),
     retry: false,
   });
 
@@ -2456,41 +2458,54 @@ export function SalesCpqView() {
         (n) => !n.resolved && (n.kind === "escalation" || n.kind === "workaround"),
       );
     const dateInvalid = Boolean(ord.order_date && ord.requested_date && ord.requested_date < ord.order_date);
-    const topBlockerDept =
-      rowReadiness?.top_blocker_department?.trim() ||
-      (ord.credit_status?.toLowerCase() === "blocked" || cust?.credit_hold || ord.billing_block?.trim() || cust?.billing_block?.trim()
-        ? "Finance"
-        : ord.delivery_block?.toLowerCase().includes("eng")
-          ? "Engineering"
-          : ord.delivery_block?.trim() || cust?.delivery_block?.trim()
-            ? "Operations"
-            : dateInvalid
-              ? "Sales"
-              : null);
-    const blockerDepts = new Set<string>();
-    for (const d of rowReadiness?.blocker_departments ?? []) {
-      const normalized = d.trim().toLowerCase();
-      if (normalized) blockerDepts.add(normalized);
-    }
-    if (topBlockerDept) {
-      blockerDepts.add(topBlockerDept.toLowerCase());
-    }
-    if (!closed) {
-      if (netShortLines > 0) blockerDepts.add("operations");
-      if (
-        ord.credit_status?.toLowerCase() === "blocked" ||
+    const backendBlockerDepts = Array.isArray(rowReadiness?.blocker_departments)
+      ? rowReadiness.blocker_departments
+      : null;
+    const topBlockerDept = backendBlockerDepts
+      ? rowReadiness?.top_blocker_department?.trim() || backendBlockerDepts[0]?.trim() || null
+      : rowReadiness?.top_blocker_department?.trim() ||
+        (ord.credit_status?.toLowerCase() === "blocked" ||
         cust?.credit_hold ||
         ord.billing_block?.trim() ||
         cust?.billing_block?.trim()
-      ) {
-        blockerDepts.add("finance");
+          ? "Finance"
+          : ord.delivery_block?.toLowerCase().includes("eng")
+            ? "Engineering"
+            : ord.delivery_block?.trim() || cust?.delivery_block?.trim()
+              ? "Operations"
+              : dateInvalid
+                ? "Sales"
+                : null);
+    const blockerDepts = new Set<string>();
+    if (backendBlockerDepts) {
+      for (const d of backendBlockerDepts) {
+        const normalized = d.trim().toLowerCase();
+        if (normalized) blockerDepts.add(normalized);
       }
-      if (ord.delivery_block?.toLowerCase().includes("eng")) {
-        blockerDepts.add("engineering");
-      } else if (ord.delivery_block?.trim() || cust?.delivery_block?.trim()) {
-        blockerDepts.add("operations");
+      if (topBlockerDept) {
+        blockerDepts.add(topBlockerDept.toLowerCase());
       }
-      if (dateInvalid) blockerDepts.add("sales");
+    } else {
+      if (topBlockerDept) {
+        blockerDepts.add(topBlockerDept.toLowerCase());
+      }
+      if (!closed) {
+        if (netShortLines > 0) blockerDepts.add("operations");
+        if (
+          ord.credit_status?.toLowerCase() === "blocked" ||
+          cust?.credit_hold ||
+          ord.billing_block?.trim() ||
+          cust?.billing_block?.trim()
+        ) {
+          blockerDepts.add("finance");
+        }
+        if (ord.delivery_block?.toLowerCase().includes("eng")) {
+          blockerDepts.add("engineering");
+        } else if (ord.delivery_block?.trim() || cust?.delivery_block?.trim()) {
+          blockerDepts.add("operations");
+        }
+        if (dateInvalid) blockerDepts.add("sales");
+      }
     }
     const needsReview =
       !closed &&
@@ -3047,6 +3062,85 @@ export function SalesCpqView() {
           b.code.toUpperCase(),
         ),
       );
+    const hasCustomerDeliveryBlock =
+      Boolean(cust?.delivery_block?.trim()) ||
+      (matchingDiag?.blockers ?? []).some(
+        (b) => b.code.toUpperCase() === "CUSTOMER_DELIVERY_BLOCK",
+      );
+    const hasCustomerBillingBlock =
+      Boolean(cust?.billing_block?.trim()) ||
+      (matchingDiag?.blockers ?? []).some(
+        (b) => b.code.toUpperCase() === "CUSTOMER_BILLING_BLOCK",
+      );
+    const hasAccountOnlyBlock =
+      (hasCustomerDeliveryBlock || hasCustomerBillingBlock) &&
+      !hasActiveCreditIssue &&
+      !hasLiveDeliveryBlock &&
+      !hasLiveBillingBlock;
+    const isFinanceApprover = caps.can_manage_finance_master || caps.is_admin;
+
+    if (requestApproval && hasAccountOnlyBlock) {
+      const custName = resolveCustomerName(blocksTarget.customer_id, blocksTarget);
+      const blockLabels = [
+        hasCustomerDeliveryBlock ? "delivery block" : "",
+        hasCustomerBillingBlock ? "billing block" : "",
+      ]
+        .filter(Boolean)
+        .join(" and ");
+      const targetDept = hasCustomerBillingBlock ? "finance" : "sales";
+      if (!isLiveServerConnected) {
+        pushToast({
+          tone: "info",
+          title: `Account-level ${blockLabels} on ${custName}`,
+          detail: "Resolve customer-level holds in Customer 360 or log an account escalation.",
+        });
+        setBlocksTarget(null);
+        return;
+      }
+      setSubmittingBlocks(true);
+      try {
+        const res = await bomcadApi.createHubEscalation(activeTenant, {
+          company: activeCompany,
+          department: targetDept,
+          title: `Release account ${blockLabels} for ${custName}`,
+          summary: [
+            `Order ${blocksTarget.id} is blocked by a customer account ${blockLabels} (${blocksTarget.customer_id}).`,
+            blockReason.trim() ? `Notes: ${blockReason.trim()}` : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
+          priority: "high",
+          pre_order: false,
+          entity_kind: "customer",
+          entity_id: blocksTarget.customer_id,
+          customer_id: blocksTarget.customer_id,
+          customer_name: custName,
+        });
+        const ticketId = String(
+          res.id ?? (res.escalation as Record<string, unknown> | undefined)?.id ?? "",
+        );
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["hub-escalations-summary", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["hub-escalations", activeTenant] }),
+          queryClient.invalidateQueries({
+            queryKey: ["hub-escalations-order", activeTenant, activeCompany, blocksTarget.id],
+          }),
+        ]);
+        pushToast({
+          tone: "ok",
+          title: ticketId
+            ? `Account Hold Escalation ${ticketId} Logged`
+            : `Account hold escalation logged for ${custName}`,
+          detail: `Routed to ${formatHubDepartmentLabel(targetDept)} for customer account ${blockLabels} review in Customer 360.`,
+        });
+        setBlocksTarget(null);
+      } catch (err) {
+        reportApiError(`Escalate account hold on ${blocksTarget.id}`, err);
+      } finally {
+        setSubmittingBlocks(false);
+      }
+      return;
+    }
 
     let nextDeliveryBlock: string | null = blockDeliveryInput.trim()
       ? blockDeliveryInput.trim()
@@ -3072,7 +3166,14 @@ export function SalesCpqView() {
       if (!caps.can_manage_credit_and_blocks || !alreadyClearingSomething) {
         nextDeliveryBlock = null;
         nextBillingBlock = null;
-        if (!isCreditAlreadyReleased && (hasActiveCreditIssue || (!hasLiveDeliveryBlock && !hasLiveBillingBlock))) {
+        if (
+          !isCreditAlreadyReleased &&
+          (hasActiveCreditIssue ||
+            (!hasLiveDeliveryBlock &&
+              !hasLiveBillingBlock &&
+              !hasCustomerDeliveryBlock &&
+              !hasCustomerBillingBlock))
+        ) {
           nextCreditStatus = "released";
         }
       }
@@ -3091,15 +3192,20 @@ export function SalesCpqView() {
     if (!isLiveServerConnected) {
       if (requestApproval) {
         const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
+        const previewMsg = isFinanceApprover
+          ? "Approval request staged in preview."
+          : "Submitted to Finance in Pending Review.";
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId: fakeProp,
-          message: "Approval request staged in preview.",
+          message: previewMsg,
         });
         pushToast({
           tone: "info",
           title: `Staged Approval Request ${fakeProp}`,
-          detail: "Routed to Pending Review for Finance / Engineering sign-off.",
+          detail: isFinanceApprover
+            ? "Routed to Pending Review for Finance / Engineering sign-off."
+            : "Submitted to Finance in Pending Review.",
         });
         setBlocksTarget(null);
         return;
@@ -3161,9 +3267,14 @@ export function SalesCpqView() {
       );
       const proposalId = allProposalIds[0] ?? "";
       if (isStaged && allProposalIds.length > 0) {
-        const msg = String(
-          resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
-        );
+        const rawMsg = String(resObj.message ?? "").trim();
+        const isEngineeringOnly = rawMsg.toLowerCase().includes("engineering");
+        const nonFinanceMsg = isEngineeringOnly
+          ? "Submitted to Engineering in Pending Review."
+          : "Submitted to Finance in Pending Review.";
+        const msg = isFinanceApprover
+          ? rawMsg || "Release request routed to Operations → Pending Review for sign-off."
+          : nonFinanceMsg;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId,
@@ -3176,13 +3287,20 @@ export function SalesCpqView() {
             allProposalIds.length > 1
               ? `${allProposalIds.length} Approval Requests Staged (${allProposalIds.join(", ")})`
               : `Approval Request ${proposalId} Staged`,
-          detail: `${msg} Open Pending Review to approve and execute.`,
+          detail: isFinanceApprover
+            ? `${msg} Open Pending Review to approve and execute.`
+            : nonFinanceMsg,
         });
         setBlocksTarget(null);
       } else if (isStaged) {
-        const msg = String(
-          resObj.message ?? "Release request routed to Operations → Pending Review for sign-off.",
-        );
+        const rawMsg = String(resObj.message ?? "").trim();
+        const isEngineeringOnly = rawMsg.toLowerCase().includes("engineering");
+        const nonFinanceMsg = isEngineeringOnly
+          ? "Submitted to Engineering in Pending Review."
+          : "Submitted to Finance in Pending Review.";
+        const msg = isFinanceApprover
+          ? rawMsg || "Release request routed to Operations → Pending Review for sign-off."
+          : nonFinanceMsg;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId: "",
@@ -3448,17 +3566,22 @@ export function SalesCpqView() {
     blocker: ExtendedSalesOrderBlocker,
   ) => {
     const reason = `${blocker.title}: ${blocker.detail}`;
+    const isFinanceApprover = caps.can_manage_finance_master || caps.is_admin;
     if (!isLiveServerConnected) {
       const fakeProp = `PROP-${Date.now().toString().slice(-4)}`;
       setStagedApprovalBanner({
         orderId: order.id,
         proposalId: fakeProp,
-        message: "Margin approval request staged in preview.",
+        message: isFinanceApprover
+          ? "Margin approval request staged in preview."
+          : "Submitted to Finance in Pending Review.",
       });
       pushToast({
         tone: "info",
         title: `Margin Approval Request ${fakeProp} Staged`,
-        detail: "Routed to Pending Review for Finance sign-off.",
+        detail: isFinanceApprover
+          ? "Routed to Pending Review for Finance sign-off."
+          : "Submitted to Finance in Pending Review.",
       });
       return;
     }
@@ -3489,9 +3612,10 @@ export function SalesCpqView() {
       const proposalId = String(
         res.proposal_id ?? (res.proposal as Record<string, unknown> | undefined)?.id ?? "",
       );
-      const message =
-        res.message ||
-        "Margin-floor approval request routed to Operations → Pending Review for Finance sign-off.";
+      const message = isFinanceApprover
+        ? res.message ||
+          "Margin-floor approval request routed to Operations → Pending Review for Finance sign-off."
+        : "Submitted to Finance in Pending Review.";
       setStagedApprovalBanner({
         orderId: order.id,
         proposalId,
@@ -3502,7 +3626,9 @@ export function SalesCpqView() {
         title: proposalId
           ? `Margin Approval ${proposalId} Staged`
           : `Margin Approval Requested for ${order.id}`,
-        detail: `${message} Open Pending Review to approve and execute.`,
+        detail: isFinanceApprover
+          ? `${message} Open Pending Review to approve and execute.`
+          : "Submitted to Finance in Pending Review.",
       });
     } catch (err) {
       reportApiError(`Request margin approval for ${order.id}`, err);
@@ -3577,13 +3703,28 @@ export function SalesCpqView() {
     const ordered = Math.max(1, parseDecimal(line.qty_ordered));
     const shipped = Math.max(0, parseDecimal(line.qty_shipped ?? "0"));
     const openQty = Math.max(1, ordered - shipped);
-    setRescueShipNowQty(String(Math.max(1, Math.floor(openQty / 2) || 1)));
+    const linePlantOverride = resolveLineFulfillmentPlant(line, order.plant_id);
+    const diagAvail =
+      activeDiagnostics?.order?.id === order.id
+        ? activeDiagnostics.line_availability?.find((a) => a.line_no === line.line_no)
+        : undefined;
+    const availQty = diagAvail
+      ? parseDecimal(diagAvail.available)
+      : (unrestrictedAvailByPlantPart.get(`${linePlantOverride}::${line.item_id}`) ??
+        unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
+        0);
+    const maxShipNow =
+      openQty > 1 ? (Number.isInteger(openQty) ? openQty - 1 : Math.floor(openQty)) : 1;
+    const defaultShipNow =
+      availQty > 0
+        ? Math.max(1, Math.min(availQty, maxShipNow))
+        : Math.max(1, Math.floor(openQty / 2) || 1);
+    setRescueShipNowQty(String(defaultShipNow));
     setRescueBackorderDate(addDaysIso(line.requested_date || order.requested_date || todayIsoDate(), 14));
     setRescueSplitNewOrder(false);
     setRescueSwapItemId("");
     setRescueSwapPrice(mode === "swap" ? "" : line.unit_price || "");
     setRescueSwapDesc("");
-    const linePlantOverride = resolveLineFulfillmentPlant(line, order.plant_id);
     setRescuePlantId(linePlantOverride || livePlants[0]?.data?.plant_id || "MAIN");
     setRescueReconfigQty(line.qty_ordered);
 
@@ -5635,13 +5776,13 @@ export function SalesCpqView() {
                   style={{ width: "100%", tableLayout: "fixed" }}
                 >
                   <colgroup>
-                    <col style={{ width: 102 }} />
-                    <col />
-                    <col style={{ width: 136 }} />
-                    <col style={{ width: 54 }} />
-                    <col style={{ width: 96 }} />
-                    <col style={{ width: 178 }} />
                     <col style={{ width: 100 }} />
+                    <col />
+                    <col style={{ width: 144 }} />
+                    <col style={{ width: 52 }} />
+                    <col style={{ width: 96 }} />
+                    <col style={{ width: 166 }} />
+                    <col style={{ width: 98 }} />
                     <col style={{ width: 118 }} />
                   </colgroup>
                   <thead>
@@ -5699,6 +5840,24 @@ export function SalesCpqView() {
                       const total = computeOrderTotal(ord);
                       const statusMeta = humanOrderStatus(ord.status);
                       const cls = classifyOrderRow(entry);
+                      const openEscCount = openHubEscCountByOrder.get(ord.id) ?? 0;
+                      const escPill =
+                        openEscCount > 0 ? (
+                          <span
+                            className="badge badge-amber mono"
+                            data-testid={`so-row-escalation-pill-${ord.id}`}
+                            title={`${openEscCount} open escalation${openEscCount === 1 ? "" : "s"} in Escalations Hub`}
+                            style={{
+                              fontSize: "10.5px",
+                              padding: "1px 6px",
+                              lineHeight: 1.35,
+                              flexShrink: 0,
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {openEscCount} esc.
+                          </span>
+                        ) : null;
                       const topBlocker = cls.rowReadiness?.top_blocker_title;
                       const shortTopBlocker = topBlocker
                         ? topBlocker.toLowerCase().includes("shipping address is missing")
@@ -5730,7 +5889,9 @@ export function SalesCpqView() {
                             ? "Order is partially shipped"
                             : cls.statusLower === "draft"
                               ? "Draft order pending review"
-                              : "Order has open warnings or escalations to review";
+                              : openEscCount > 0
+                                ? `${openEscCount} open escalation${openEscCount === 1 ? "" : "s"} to review`
+                                : "Order has open warnings or escalations to review";
 
                       return (
                         <tr
@@ -5804,17 +5965,28 @@ export function SalesCpqView() {
                           >
                             {cls.blocked ? (
                               <div style={{ minWidth: 0, overflow: "hidden" }}>
-                                <span
-                                  className="status-signal err"
-                                  data-testid={`so-row-blocker-badge-${ord.id}`}
-                                  title={rowBlockerTip}
-                                  style={{ maxWidth: "100%", overflow: "hidden" }}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 0,
+                                    overflow: "hidden",
+                                  }}
                                 >
-                                  <span className="dot" />
-                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                  <span
+                                    className="status-signal err"
+                                    data-testid={`so-row-blocker-badge-${ord.id}`}
+                                    title={rowBlockerTip}
+                                    style={{ minWidth: 0, overflow: "hidden" }}
+                                  >
+                                    <span className="dot" />
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                      {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                    </span>
                                   </span>
-                                </span>
+                                  {escPill}
+                                </div>
                                 {blockerSubline && (
                                   <div
                                     className="cell-muted"
@@ -5834,17 +6006,28 @@ export function SalesCpqView() {
                               </div>
                             ) : cls.needsReview ? (
                               <div style={{ minWidth: 0, overflow: "hidden" }}>
-                                <span
-                                  className="status-signal warn"
-                                  title={rowReviewTip}
-                                  style={{ maxWidth: "100%", overflow: "hidden" }}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 0,
+                                    overflow: "hidden",
+                                  }}
                                 >
-                                  <span className="dot" />
-                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    Needs review
-                                    {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
+                                  <span
+                                    className="status-signal warn"
+                                    title={rowReviewTip}
+                                    style={{ minWidth: 0, overflow: "hidden" }}
+                                  >
+                                    <span className="dot" />
+                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                      Needs review
+                                      {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
+                                    </span>
                                   </span>
-                                </span>
+                                  {escPill}
+                                </div>
                                 {(topBlocker || cls.dateInvalid) && (
                                   <div
                                     className="cell-muted"
@@ -5863,56 +6046,111 @@ export function SalesCpqView() {
                                 )}
                               </div>
                             ) : cls.ready ? (
-                              <span
-                                className="status-signal ok"
-                                data-testid={`so-row-ready-badge-${ord.id}`}
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
-                                <span className="dot" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  Ready to ship
+                                <span
+                                  className="status-signal ok"
+                                  data-testid={`so-row-ready-badge-${ord.id}`}
+                                  style={{ minWidth: 0, overflow: "hidden" }}
+                                >
+                                  <span className="dot" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    Ready to ship
+                                  </span>
                                 </span>
-                              </span>
+                                {escPill}
+                              </div>
                             ) : cls.statusLower === "draft" ? (
-                              <span
-                                className="status-signal neutral"
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
-                                <span className="dot hollow" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  Draft
+                                <span
+                                  className="status-signal neutral"
+                                  style={{ minWidth: 0, overflow: "hidden" }}
+                                >
+                                  <span className="dot hollow" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    Draft
+                                  </span>
                                 </span>
-                              </span>
+                                {escPill}
+                              </div>
                             ) : cls.statusLower === "cancelled" ? (
-                              <span
-                                className="status-signal neutral"
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
-                                <span className="dot hollow" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  Cancelled
+                                <span
+                                  className="status-signal neutral"
+                                  style={{ minWidth: 0, overflow: "hidden" }}
+                                >
+                                  <span className="dot hollow" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    Cancelled
+                                  </span>
                                 </span>
-                              </span>
+                                {escPill}
+                              </div>
                             ) : cls.closed ? (
-                              <span
-                                className="status-signal neutral"
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
-                                <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  {statusMeta.label}
+                                <span
+                                  className="status-signal neutral"
+                                  style={{ minWidth: 0, overflow: "hidden" }}
+                                >
+                                  <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    {statusMeta.label}
+                                  </span>
                                 </span>
-                              </span>
+                                {escPill}
+                              </div>
                             ) : (
-                              <span
-                                className="status-signal neutral"
-                                style={{ maxWidth: "100%", overflow: "hidden" }}
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0,
+                                  overflow: "hidden",
+                                }}
                               >
-                                <span className="dot" />
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                  {statusMeta.label}
+                                <span
+                                  className="status-signal neutral"
+                                  style={{ minWidth: 0, overflow: "hidden" }}
+                                >
+                                  <span className="dot" />
+                                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                    {statusMeta.label}
+                                  </span>
                                 </span>
-                              </span>
+                                {escPill}
+                              </div>
                             )}
                           </td>
                           <td className="r num money">
@@ -6169,8 +6407,13 @@ export function SalesCpqView() {
                 ["ORDER_BILLING_BLOCK", "CUSTOMER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
               )?.title ||
               null;
-            const hasHoldOrCreditIssue =
-              hasCreditBlocker || Boolean(effectiveDeliveryBlock) || Boolean(effectiveBillingBlock);
+            const hasOrderLevelHoldOrCreditIssue =
+              hasCreditBlocker ||
+              Boolean(activeSelectedOrder.delivery_block?.trim()) ||
+              Boolean(activeSelectedOrder.billing_block?.trim()) ||
+              blockers.some((b) =>
+                ["ORDER_DELIVERY_BLOCK", "ORDER_BILLING_BLOCK"].includes(b.code.toUpperCase()),
+              );
 
             const shipTooltip = shipBlocked
               ? `Shipment blocked by ${detailErrCount} active blocker${detailErrCount === 1 ? "" : "s"}: ${
@@ -6197,7 +6440,15 @@ export function SalesCpqView() {
             const primaryBlockerCode = primaryErrorBlocker?.code.toUpperCase() ?? "";
 
             const resolvePrimaryNextStep = (): {
-              kind: "edit" | "edit_only" | "blocks" | "reschedule" | "atp" | "eco" | "reconfigure";
+              kind:
+                | "edit"
+                | "edit_only"
+                | "blocks"
+                | "customer"
+                | "reschedule"
+                | "atp"
+                | "eco"
+                | "reconfigure";
               label: string;
               testId: string;
               onClick: () => void;
@@ -6220,16 +6471,31 @@ export function SalesCpqView() {
                 };
               }
               if (
+                primaryBlockerCode === "CUSTOMER_DELIVERY_BLOCK" ||
+                primaryBlockerCode === "CUSTOMER_BILLING_BLOCK"
+              ) {
+                return {
+                  kind: "customer",
+                  label: "Open Customer 360",
+                  testId: "so-action-next-step",
+                  onClick: () => {
+                    setFocusCustomerId(
+                      primaryErrorBlocker?.target_id || activeSelectedOrder.customer_id,
+                    );
+                    setOrderDrawerOpen(false);
+                    setSubtab("customers");
+                  },
+                };
+              }
+              if (
                 [
                   "CREDIT_BLOCKED",
                   "CUSTOMER_CREDIT_HOLD",
                   "CREDIT_LIMIT_EXCEEDED",
                   "ORDER_DELIVERY_BLOCK",
                   "ORDER_BILLING_BLOCK",
-                  "CUSTOMER_DELIVERY_BLOCK",
-                  "CUSTOMER_BILLING_BLOCK",
                 ].includes(primaryBlockerCode) ||
-                (!primaryBlockerCode && hasHoldOrCreditIssue)
+                (!primaryBlockerCode && hasOrderLevelHoldOrCreditIssue)
               ) {
                 if (!canRequestRelease) return null;
                 return {
@@ -6491,7 +6757,7 @@ export function SalesCpqView() {
                       {canRequestRelease &&
                         !caps.can_manage_credit_and_blocks &&
                         !shipClosed &&
-                        hasHoldOrCreditIssue &&
+                        hasOrderLevelHoldOrCreditIssue &&
                         primaryNextStep?.kind !== "blocks" && (
                           <button
                             type="button"
@@ -6552,7 +6818,7 @@ export function SalesCpqView() {
                           ...(canRequestRelease &&
                           !caps.can_manage_credit_and_blocks &&
                           !shipClosed &&
-                          !hasHoldOrCreditIssue
+                          !hasOrderLevelHoldOrCreditIssue
                             ? [
                                 {
                                   label: "Request Finance Release",
@@ -6908,24 +7174,14 @@ export function SalesCpqView() {
                                       code === "CUSTOMER_DELIVERY_BLOCK" ||
                                       code === "CUSTOMER_BILLING_BLOCK"
                                     ) {
-                                      const offerRelease =
-                                        canRequestRelease &&
-                                        !caps.can_manage_credit_and_blocks &&
-                                        code !== "MISSING_TAX_EXEMPTION_CERT";
                                       return {
-                                        label: offerRelease
-                                          ? "Request Finance Release →"
-                                          : "Open Customer 360 →",
+                                        label: "Open Customer 360 →",
                                         run: () => {
-                                          if (offerRelease) {
-                                            openBlocksDrawerFor(activeSelectedOrder);
-                                          } else {
-                                            setFocusCustomerId(
-                                              blocker.target_id || activeSelectedOrder.customer_id,
-                                            );
-                                            setOrderDrawerOpen(false);
-                                            setSubtab("customers");
-                                          }
+                                          setFocusCustomerId(
+                                            blocker.target_id || activeSelectedOrder.customer_id,
+                                          );
+                                          setOrderDrawerOpen(false);
+                                          setSubtab("customers");
                                         },
                                       };
                                     }
@@ -7310,7 +7566,9 @@ export function SalesCpqView() {
                                         !caps.is_agent &&
                                         (caps.can_write_sales ||
                                           caps.can_configure_quote ||
-                                          caps.is_admin)
+                                          caps.is_admin) &&
+                                        (Boolean(line.is_configured_mto) ||
+                                          configuratorFamilies.length > 0)
                                           ? [
                                               {
                                                 label: "Reconfigure Variant",
@@ -7870,9 +8128,19 @@ export function SalesCpqView() {
           }}
           onOpenBooksReceivables={() => navigate("books.money-in")}
           onRequestFinanceRelease={(custId, custName) => {
-            const heldOrder = salesOrderEntries.find(
-              (e) => e.data.customer_id === custId && !isOrderClosedStatus(e.data.status),
-            );
+            const cust = customerMap.get(custId);
+            const heldOrder = salesOrderEntries.find((e) => {
+              if (e.data.customer_id !== custId || isOrderClosedStatus(e.data.status)) {
+                return false;
+              }
+              const cs = (e.data.credit_status ?? "").toLowerCase();
+              return (
+                cs === "blocked" ||
+                Boolean(cust?.credit_hold && cs !== "released") ||
+                Boolean(e.data.delivery_block?.trim()) ||
+                Boolean(e.data.billing_block?.trim())
+              );
+            });
             if (heldOrder) {
               setSelectedSoId(heldOrder.id);
               setSubtab("orders");
@@ -11216,6 +11484,22 @@ export function SalesCpqView() {
                 <span className="kv-v">{blocksTarget?.delivery_block?.trim() || "None"}</span>
                 <span className="kv-k">Billing Block</span>
                 <span className="kv-v">{blocksTarget?.billing_block?.trim() || "None"}</span>
+                {blocksTarget && customerMap.get(blocksTarget.customer_id)?.delivery_block?.trim() && (
+                  <>
+                    <span className="kv-k">Account Delivery Block</span>
+                    <span className="kv-v">
+                      {customerMap.get(blocksTarget.customer_id)?.delivery_block?.trim()} (Customer 360)
+                    </span>
+                  </>
+                )}
+                {blocksTarget && customerMap.get(blocksTarget.customer_id)?.billing_block?.trim() && (
+                  <>
+                    <span className="kv-k">Account Billing Block</span>
+                    <span className="kv-v">
+                      {customerMap.get(blocksTarget.customer_id)?.billing_block?.trim()} (Customer 360)
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -11923,46 +12207,84 @@ export function SalesCpqView() {
             onSubmit={(e) => void handleSubmitOrderRescue(e)}
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
-            {rescueModal.mode === "split" && (
-              <>
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="rescue-ship-now">Ship-Now Quantity</label>
-                    <input
-                      id="rescue-ship-now"
-                      data-testid="rescue-ship-now-input"
-                      type="number"
-                      min={1}
-                      step="any"
-                      className="input mono num"
-                      value={rescueShipNowQty}
-                      onChange={(e) => setRescueShipNowQty(e.target.value)}
-                      required
-                    />
+            {rescueModal.mode === "split" && (() => {
+              const splitOrdered = Math.max(1, parseDecimal(rescueModal.line.qty_ordered));
+              const splitShipped = Math.max(0, parseDecimal(rescueModal.line.qty_shipped ?? "0"));
+              const splitOpenQty = Math.max(1, splitOrdered - splitShipped);
+              const splitPlant = resolveLineFulfillmentPlant(
+                rescueModal.line,
+                rescueModal.order.plant_id,
+              );
+              const splitDiagAvail =
+                activeDiagnostics?.order?.id === rescueModal.order.id
+                  ? activeDiagnostics.line_availability?.find(
+                      (a) => a.line_no === rescueModal.line.line_no,
+                    )
+                  : undefined;
+              const splitAvailQty = splitDiagAvail
+                ? parseDecimal(splitDiagAvail.available)
+                : (unrestrictedAvailByPlantPart.get(`${splitPlant}::${rescueModal.line.item_id}`) ??
+                  unrestrictedAvailByPlantPart.get(`*::${rescueModal.line.item_id}`) ??
+                  0);
+              const splitUnit = (rescueModal.line.unit || "ea").toLowerCase();
+              const shipNowNum = Math.max(0, parseDecimal(rescueShipNowQty));
+              const backorderRem = Math.max(0, splitOpenQty - shipNowNum);
+              return (
+                <>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="rescue-ship-now">Ship-Now Quantity</label>
+                      <input
+                        id="rescue-ship-now"
+                        data-testid="rescue-ship-now-input"
+                        type="number"
+                        min={1}
+                        step="any"
+                        className="input mono num"
+                        value={rescueShipNowQty}
+                        onChange={(e) => setRescueShipNowQty(e.target.value)}
+                        required
+                      />
+                      <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                        {splitAvailQty > 0
+                          ? `${splitAvailQty} ${splitUnit} available now of ${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`
+                          : `${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`}
+                      </span>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="rescue-bo-date">Backorder Requested Date</label>
+                      <input
+                        id="rescue-bo-date"
+                        data-testid="rescue-bo-date-input"
+                        type="date"
+                        className="input mono"
+                        value={rescueBackorderDate}
+                        onChange={(e) => setRescueBackorderDate(e.target.value)}
+                      />
+                    </div>
                   </div>
-                  <div className="field">
-                    <label htmlFor="rescue-bo-date">Backorder Requested Date</label>
-                    <input
-                      id="rescue-bo-date"
-                      data-testid="rescue-bo-date-input"
-                      type="date"
-                      className="input mono"
-                      value={rescueBackorderDate}
-                      onChange={(e) => setRescueBackorderDate(e.target.value)}
-                    />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)" }}>
+                      <input
+                        type="checkbox"
+                        data-testid="rescue-split-new-order"
+                        checked={rescueSplitNewOrder}
+                        onChange={(e) => setRescueSplitNewOrder(e.target.checked)}
+                      />
+                      <span>Create child backorder sales order ({rescueModal.order.id}-BO1)</span>
+                    </label>
+                    <p
+                      className="cell-muted"
+                      style={{ margin: 0, fontSize: "var(--text-xs)", lineHeight: 1.45 }}
+                    >
+                      {rescueSplitNewOrder
+                        ? `Moves the ${backorderRem} ${splitUnit} remainder onto child order ${rescueModal.order.id}-BO1, which inherits any order delivery, billing, or credit holds.`
+                        : `Keeps both lines on ${rescueModal.order.id} so the ship-now line can ship immediately while the ${backorderRem} ${splitUnit} remainder stays open. Check above to spin off ${rescueModal.order.id}-BO1 instead (inherits any order delivery or billing holds).`}
+                    </p>
                   </div>
-                </div>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)" }}>
-                  <input
-                    type="checkbox"
-                    data-testid="rescue-split-new-order"
-                    checked={rescueSplitNewOrder}
-                    onChange={(e) => setRescueSplitNewOrder(e.target.checked)}
-                  />
-                  <span>Create child backorder sales order ({rescueModal.order.id}-BO)</span>
-                </label>
-              </>
-            )}
+                </>
+              );
+            })()}
 
             {rescueModal.mode === "swap" && (
               <>

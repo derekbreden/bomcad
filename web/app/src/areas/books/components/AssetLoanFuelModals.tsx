@@ -15,16 +15,31 @@ export interface RegisterFixedAssetModalProps {
 
 const MACRS_OPTIONS = [
   { value: "macrs3", label: "MACRS 3-Year (Breeding hogs, specialty tools)" },
-  { value: "macrs5", label: "MACRS 5-Year (Trucks, breeding cattle, computers)" },
-  { value: "macrs7", label: "MACRS 7-Year (Farm machinery, CNC mills, equipment)" },
-  { value: "macrs10", label: "MACRS 10-Year (Single-purpose ag structures, grain bins)" },
-  { value: "macrs15", label: "MACRS 15-Year (Land improvements, fencing, drainage tile)" },
+  { value: "macrs5", label: "MACRS 5-Year (New farm machinery & equipment [post-2017], trucks, breeding cattle)" },
+  { value: "macrs7", label: "MACRS 7-Year (Used farm machinery & equipment, grain bins, CNC mills)" },
+  { value: "macrs10", label: "MACRS 10-Year (Single-purpose ag structures, fruit/nut trees & vines)" },
+  { value: "macrs15", label: "MACRS 15-Year (Land improvements, drainage tile, wells)" },
   { value: "macrs20", label: "MACRS 20-Year (Farm buildings, machine sheds)" },
   { value: "macrs27_5", label: "MACRS 27.5-Year (Residential rental real property)" },
   { value: "macrs39", label: "MACRS 39-Year (Commercial / shop real property)" },
   { value: "section179", label: "Section 179 Immediate Expensing" },
   { value: "straight_line", label: "Straight-Line Book Depreciation" },
 ] as const;
+
+function defaultDecliningBalancePct(
+  method: string,
+  inServiceDate: string,
+  isAgFarm: boolean,
+): 150 | 200 {
+  if (method === "macrs15" || method === "macrs20") return 150;
+  const year = Number(inServiceDate.slice(0, 4));
+  if (isAgFarm && Number.isFinite(year) && year > 0 && year < 2018) return 150;
+  return 200;
+}
+
+function defaultTaxRegimeForYear(year: number): "obbba_2025" | "tcja_phase_down" {
+  return year >= 2025 ? "obbba_2025" : "tcja_phase_down";
+}
 
 export function RegisterFixedAssetModal({
   open,
@@ -43,7 +58,9 @@ export function RegisterFixedAssetModal({
     retry: false,
   });
 
-  const liveFixedAssetAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
+  const liveActiveAccounts = useMemo<
+    Array<{ code: string; name: string; role: string; type: string }>
+  >(() => {
     const raw = coaQuery.data;
     const list = Array.isArray(raw)
       ? raw
@@ -51,17 +68,70 @@ export function RegisterFixedAssetModal({
         ? ((raw as Record<string, unknown>).accounts as unknown[])
         : [];
     return (list as Array<Record<string, unknown>>)
-      .filter((a) => {
-        if (!a || typeof a.code !== "string" || a.active === false) return false;
-        const role = String(a.role ?? "").toLowerCase();
-        const type = String(a.account_type ?? "").toLowerCase();
-        return (
-          role === "fixed_asset" ||
-          (type.includes("asset") && (a.code.startsWith("15") || a.code.startsWith("16")))
-        );
-      })
-      .map((a) => ({ code: String(a.code), name: String(a.name ?? `GL ${String(a.code)}`) }));
+      .filter((a) => a && typeof a.code === "string" && a.active !== false)
+      .map((a) => ({
+        code: String(a.code),
+        name: String(a.name ?? `GL ${String(a.code)}`),
+        role: String(a.role ?? "").toLowerCase(),
+        type: String(a.account_type ?? "").toLowerCase(),
+      }));
   }, [coaQuery.data]);
+
+  const liveFixedAssetAccounts = useMemo<Array<{ code: string; name: string }>>(
+    () =>
+      liveActiveAccounts
+        .filter(
+          (a) =>
+            a.role === "fixed_asset" ||
+            (a.type.includes("asset") && (a.code.startsWith("15") || a.code.startsWith("16"))),
+        )
+        .map((a) => ({ code: a.code, name: a.name })),
+    [liveActiveAccounts],
+  );
+
+  const fundingAccountOptions = useMemo<Array<{ code: string; label: string }>>(() => {
+    const liveByCode = new Map(liveActiveAccounts.map((a) => [a.code, a]));
+    const defaults: Array<{ code: string; fallbackLabel: string }> = [
+      { code: "1100", fallbackLabel: "1100 — Paid Cash from Checking" },
+      { code: "1110", fallbackLabel: isAgFarm ? "1110 — Farm Savings" : "1110 — Reserve / Savings" },
+      {
+        code: "2050",
+        fallbackLabel: isAgFarm ? "2050 — Farm Credit Card" : "2050 — Business Credit Card",
+      },
+      { code: "2500", fallbackLabel: "2500 — Financed via Equipment Loan" },
+      ...(isAgFarm
+        ? [
+            { code: "2510", fallbackLabel: "2510 — Farm Credit Operating LOC" },
+            { code: "2520", fallbackLabel: "2520 — Combine & Machinery Term Loan" },
+            { code: "2530", fallbackLabel: "2530 — Farmland Mortgage Payable" },
+          ]
+        : []),
+    ];
+    const seen = new Set<string>();
+    const options: Array<{ code: string; label: string }> = [];
+    for (const def of defaults) {
+      seen.add(def.code);
+      const live = liveByCode.get(def.code);
+      options.push({
+        code: def.code,
+        label: live ? `${live.code} — ${live.name}` : def.fallbackLabel,
+      });
+    }
+    const fundingRoles = new Set(["bank", "credit_card", "loan", "term_loan", "operating_loc"]);
+    for (const acct of liveActiveAccounts) {
+      if (seen.has(acct.code)) continue;
+      const isFundingCode =
+        (acct.code.startsWith("11") && acct.code !== "1120" && acct.code !== "1150") ||
+        acct.code.startsWith("25") ||
+        acct.code === "2310" ||
+        acct.code === "2050";
+      if (fundingRoles.has(acct.role) || isFundingCode) {
+        seen.add(acct.code);
+        options.push({ code: acct.code, label: `${acct.code} — ${acct.name}` });
+      }
+    }
+    return options;
+  }, [liveActiveAccounts, isAgFarm]);
 
   const resolveDefaultAssetAccount = (cat: string): string => {
     const preferredOrder =
@@ -87,11 +157,14 @@ export function RegisterFixedAssetModal({
   const [salvageValue, setSalvageValue] = useState("0.00");
   const [method, setMethod] = useState("macrs7");
   const [decliningBalancePct, setDecliningBalancePct] = useState<150 | 200>(() =>
-    isAgFarm ? 150 : 200,
+    defaultDecliningBalancePct("macrs7", todayIsoDate(), isAgFarm),
   );
+  const [dbPctTouched, setDbPctTouched] = useState(false);
   const [sec179Election, setSec179Election] = useState("0.00");
   const [bonusElected, setBonusElected] = useState(false);
-  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">("obbba_2025");
+  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">(() =>
+    defaultTaxRegimeForYear(new Date().getFullYear()),
+  );
   const [livestockClass, setLivestockClass] = useState("none");
   const [headCount, setHeadCount] = useState("");
   const [assetAccount, setAssetAccount] = useState("1500");
@@ -103,10 +176,16 @@ export function RegisterFixedAssetModal({
 
   useEffect(() => {
     if (!open) return;
-    setAssetId(`FA-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
+    const today = todayIsoDate();
+    setAssetId(`FA-${today.replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     setAssetAccountTouched(false);
+    setDbPctTouched(false);
     setAssetAccount(resolveDefaultAssetAccount(category));
-    setDecliningBalancePct(isAgFarm ? 150 : 200);
+    setDecliningBalancePct(defaultDecliningBalancePct(method, inServiceDate, isAgFarm));
+    const yr = Number(inServiceDate.slice(0, 4));
+    if (Number.isFinite(yr) && yr >= 1900) {
+      setTaxRegime(defaultTaxRegimeForYear(yr));
+    }
   }, [open, isAgFarm]);
 
   useEffect(() => {
@@ -140,8 +219,13 @@ export function RegisterFixedAssetModal({
     };
   }, [inServiceDate, costBasis, method, existingAssets]);
 
+  const is15Or20Yr = method === "macrs15" || method === "macrs20";
   const supportsDecliningBalanceRate =
-    method === "macrs3" || method === "macrs5" || method === "macrs7" || method === "macrs10";
+    method === "macrs3" ||
+    method === "macrs5" ||
+    method === "macrs7" ||
+    method === "macrs10" ||
+    is15Or20Yr;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -156,7 +240,9 @@ export function RegisterFixedAssetModal({
       cost_basis: basisNum.toFixed(2),
       salvage_value: parseDecimal(salvageValue).toFixed(2),
       method,
-      ...(supportsDecliningBalanceRate ? { declining_balance_pct: decliningBalancePct } : {}),
+      ...(supportsDecliningBalanceRate
+        ? { declining_balance_pct: is15Or20Yr ? 150 : decliningBalancePct }
+        : {}),
       ...(sec179Num > 0 ? { section_179_election: sec179Num.toFixed(2) } : {}),
       bonus_depreciation_elected: bonusElected,
       ...(bonusElected || sec179Num > 0 ? { tax_regime: taxRegime } : {}),
@@ -276,7 +362,17 @@ export function RegisterFixedAssetModal({
               type="date"
               className="input mono"
               value={inServiceDate}
-              onChange={(e) => setInServiceDate(e.target.value)}
+              onChange={(e) => {
+                const nextDate = e.target.value;
+                setInServiceDate(nextDate);
+                const yr = Number(nextDate.slice(0, 4));
+                if (Number.isFinite(yr) && yr >= 1900) {
+                  setTaxRegime(defaultTaxRegimeForYear(yr));
+                  if (supportsDecliningBalanceRate && (!dbPctTouched || is15Or20Yr)) {
+                    setDecliningBalancePct(defaultDecliningBalancePct(method, nextDate, isAgFarm));
+                  }
+                }
+              }}
               required
             />
           </div>
@@ -304,7 +400,23 @@ export function RegisterFixedAssetModal({
               id="fa-method"
               className="select"
               value={method}
-              onChange={(e) => setMethod(e.target.value)}
+              onChange={(e) => {
+                const nextMethod = e.target.value;
+                setMethod(nextMethod);
+                setDbPctTouched(false);
+                if (
+                  nextMethod === "macrs3" ||
+                  nextMethod === "macrs5" ||
+                  nextMethod === "macrs7" ||
+                  nextMethod === "macrs10" ||
+                  nextMethod === "macrs15" ||
+                  nextMethod === "macrs20"
+                ) {
+                  setDecliningBalancePct(
+                    defaultDecliningBalancePct(nextMethod, inServiceDate, isAgFarm),
+                  );
+                }
+              }}
             >
               {MACRS_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -319,14 +431,19 @@ export function RegisterFixedAssetModal({
               <select
                 id="fa-db-pct"
                 className="select"
-                value={decliningBalancePct}
-                onChange={(e) =>
-                  setDecliningBalancePct(Number(e.target.value) === 150 ? 150 : 200)
-                }
+                value={is15Or20Yr ? 150 : decliningBalancePct}
+                onChange={(e) => {
+                  setDbPctTouched(true);
+                  setDecliningBalancePct(Number(e.target.value) === 150 ? 150 : 200);
+                }}
                 data-testid="asset-declining-balance-select"
               >
-                <option value={150}>150% DB — Farm Property / Machinery (Pub. 225)</option>
-                <option value={200}>200% DB — General Business MACRS (Pub. 946)</option>
+                <option value={200} disabled={is15Or20Yr}>
+                  200% DB — Post-2017 3/5/7/10-Yr Farm Machinery &amp; Business GDS (Pub. 225 / 946)
+                </option>
+                <option value={150}>
+                  150% DB — 15/20-Yr Property or Optional Election (Pub. 225)
+                </option>
               </select>
             </div>
           )}
@@ -424,7 +541,13 @@ export function RegisterFixedAssetModal({
                   const val = e.target.value;
                   setLivestockClass(val);
                   if (val === "raised_breeding") setCostBasis("0.00");
-                  if (val === "purchased_breeding") setMethod("macrs5");
+                  if (val === "purchased_breeding") {
+                    setMethod("macrs5");
+                    setDbPctTouched(false);
+                    setDecliningBalancePct(
+                      defaultDecliningBalancePct("macrs5", inServiceDate, isAgFarm),
+                    );
+                  }
                 }}
               >
                 <option value="none">Not Livestock</option>
@@ -481,8 +604,11 @@ export function RegisterFixedAssetModal({
               value={fundingAccount}
               onChange={(e) => setFundingAccount(e.target.value)}
             >
-              <option value="1100">1100 — Paid Cash from Checking</option>
-              <option value="2500">2500 — Financed via Equipment Loan</option>
+              {fundingAccountOptions.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.label}
+                </option>
+              ))}
               <option value="">Register Only (Already Booked in GL)</option>
             </select>
           </div>
@@ -514,7 +640,9 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
   const [taxYear, setTaxYear] = useState(String(currentYear));
   const [postingDate, setPostingDate] = useState(() => `${currentYear}-12-31`);
   const [runId, setRunId] = useState(() => `DEPR-${currentYear}-ANNUAL`);
-  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">("obbba_2025");
+  const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">(() =>
+    defaultTaxRegimeForYear(currentYear),
+  );
   const [businessIncomeLimit, setBusinessIncomeLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -618,6 +746,10 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
               setTaxYear(e.target.value);
               setRunId(`DEPR-${e.target.value}-ANNUAL`);
               setPostingDate(`${e.target.value}-12-31`);
+              const yrNum = Number(e.target.value);
+              if (Number.isFinite(yrNum) && yrNum >= 1900) {
+                setTaxRegime(defaultTaxRegimeForYear(yrNum));
+              }
             }}
             required
           />

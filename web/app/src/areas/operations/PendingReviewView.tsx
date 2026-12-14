@@ -750,7 +750,13 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         );
   const canRunSimulationAnalyzers =
     hasSimulationCapability && caps.can_write_draft && !isAuditor;
-  const canRunInvoiceMatchStaging = caps.can_write_draft && !isAuditor;
+  const hasInvoiceMatchCapability =
+    caps.can_post_journal ||
+    caps.can_manage_finance_master ||
+    caps.can_manage_procurement ||
+    caps.is_admin;
+  const canRunInvoiceMatchStaging =
+    hasInvoiceMatchCapability && caps.can_write_draft && !isAuditor && !caps.is_agent;
 
   const proposalDecisionAccess = useCallback(
     (p: NormalizedProposal): { allowed: boolean; reason?: string } => {
@@ -1293,6 +1299,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   };
 
   const handleRunInvoiceMatchAnalyzer = async () => {
+    if (!canRunInvoiceMatchStaging) return;
     if (!invPayloadText.trim() && !invFileMeta?.contentBase64) return;
     setRunningAnalyzer("invoice-match");
     try {
@@ -1764,6 +1771,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       </DrawerModal>
 
       {/* 3-Way Invoice Match Deterministic Analyzer Modal */}
+      {canRunInvoiceMatchStaging && (
       <DrawerModal
         open={invoiceMatchOpen}
         onClose={() => setInvoiceMatchOpen(false)}
@@ -1865,6 +1873,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           )}
         </div>
       </DrawerModal>
+      )}
     </>
   );
 }

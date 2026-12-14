@@ -1105,22 +1105,36 @@ export function QualityCertsView() {
     };
     setSubmittingNcr(true);
     try {
-      const res = await bomcadApi.createQualityNcr(activeTenant, payload);
+      const res = (await bomcadApi.createQualityNcr(activeTenant, payload)) as {
+        ncr: QualityNcrDto;
+        quarantine_warning?: string | null;
+        quarantined_in_stock_ledger?: boolean;
+        work_order_quality_hold_placed?: boolean;
+      };
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
       ]);
       const ncrData = res.ncr as Record<string, unknown> | undefined;
-      const quarantined = Boolean(ncrData?.quarantined_in_stock_ledger);
-      const woHeld = Boolean(ncrData?.work_order_quality_hold_placed);
+      const quarantined = Boolean(
+        res.quarantined_in_stock_ledger ?? ncrData?.quarantined_in_stock_ledger,
+      );
+      const woHeld = Boolean(
+        res.work_order_quality_hold_placed ?? ncrData?.work_order_quality_hold_placed,
+      );
+      const quarantineWarning =
+        (typeof res.quarantine_warning === "string" && res.quarantine_warning.trim()) ||
+        (typeof ncrData?.quarantine_warning === "string" && ncrData.quarantine_warning.trim()) ||
+        "";
       const detailParts = [
         `${formatEnumLabel(ncrSeverity)} non-conformance on ${ncrPartId.trim()} (qty ${qtyNum})`,
         quarantined ? "SAP 322 quarantine posted (GL 1340)" : "",
         woHeld ? `WO ${ncrWoId.trim()} placed on Quality hold` : "",
+        quarantineWarning,
       ].filter(Boolean);
       pushToast({
-        tone: "ok",
+        tone: quarantineWarning ? "warn" : "ok",
         title: `Logged NCR ${res.ncr?.ncr_id ?? ""}`,
         detail: detailParts.join(" · "),
       });
@@ -1292,12 +1306,23 @@ export function QualityCertsView() {
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       setMrbNcr(null);
+      const dispLower = String(mrbDisposition).trim().toLowerCase();
+      const dispDetail =
+        dispLower === "scrap"
+          ? res.journal_entry
+            ? "Scrap — scrap GL entry posted"
+            : "Scrap"
+          : dispLower === "rework"
+            ? "Rework"
+            : dispLower === "use_as_is"
+              ? "Use As Is"
+              : dispLower === "return_to_vendor"
+                ? "Return to Vendor"
+                : formatMrbDispositionLabel(mrbDisposition);
       pushToast({
         tone: "ok",
         title: `MRB Disposition Recorded (${ncrId})`,
-        detail: `${formatMrbDispositionLabel(mrbDisposition)}${
-          res.journal_entry ? " · scrap GL entry posted" : ""
-        }.`,
+        detail: `${dispDetail}.`,
       });
     } catch (err) {
       reportApiError(`MRB disposition for ${ncrId}`, err);
