@@ -337,7 +337,8 @@ export function resolveIssueMemberName(
 }
 
 export function memberInitials(name: string): string {
-  const words = name.trim().split(/\s+/).filter(Boolean);
+  const cleaned = name.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
   if (words.length === 0) return "?";
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
@@ -363,8 +364,15 @@ export function resolveLinkedEntityRoute(
     case "eco":
       return { destination: "eng.eco", hints: { "bomcad.eco.focusEcoId": id } };
     case "ncr":
+      return {
+        destination: "ops.quality",
+        hints: { "bomcad.quality.tab": "ncrs", "bomcad.quality.focusNcrId": id },
+      };
     case "capa":
-      return { destination: "ops.quality" };
+      return {
+        destination: "ops.quality",
+        hints: { "bomcad.quality.tab": "capas", "bomcad.quality.focusCapaId": id },
+      };
     case "work_order":
       return {
         destination: "ops.mes",

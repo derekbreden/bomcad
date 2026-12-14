@@ -577,6 +577,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByText("$320,000.00")).not.toBeInTheDocument();
 
     // Submit Payroll Register Import -> assert exact C2 PayrollRegisterImportV2Request
+    expect(screen.getByLabelText("Gross Wages (6220 Labor Hired)")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(/Batch ID/i), { target: { value: "PR-2026-06A" } });
     fireEvent.change(screen.getByLabelText(/Cost Center/i), { target: { value: "AG-HARVEST" } });
     fireEvent.change(screen.getByLabelText(/Gross Wages/i), { target: { value: "10000.00" } });
@@ -1139,7 +1140,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(ticketReq.body as Record<string, unknown>).toHaveProperty("shrink_bushels");
     expect(ticketReq.body as Record<string, unknown>).toHaveProperty("crop_year");
 
-    // 1b. IRC §451(d) Deferred Contract -> books.ag.grain.contract.upsert
+    // 1b. IRC § 453 Deferred Contract -> books.ag.grain.contract.upsert
     fireEvent.click(screen.getByTestId("ag-deferred-contract-btn"));
     fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
     await waitFor(() => {
@@ -1148,7 +1149,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const contractReq = requests.find((r) => r.path.endsWith("/books/op/books.ag.grain.contract.upsert"))!;
     expect(contractReq.body).toMatchObject({
       buyer_name: "Cargill Grain Elevator",
-      contract_kind: "deferred_payment_sec451d",
+      contract_kind: "deferred_payment_sec453",
       contracted_bushels: "1050.00",
       cash_price: "4.4500",
     });
@@ -2051,7 +2052,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
               buyer_name: "Cargill",
               commodity: "corn",
               crop_year: 2026,
-              contract_kind: "deferred_payment_sec451d",
+              contract_kind: "deferred_payment_sec453",
               contracted_bushels: "5000",
               delivered_bushels: "5000",
               remaining_bushels: "0",
@@ -3297,5 +3298,114 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("schedule-f-statement")).toBeInTheDocument();
     });
     ovRepView.unmount();
+  });
+
+  it("renders Retained Earnings 3100 on Balance Sheet (while matching 3100 or 3200) and 6220 Labor Hired on ag_farm payroll", async () => {
+    let retainedMode: "separate" | "code3100" | "code3200" = "separate";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/finance/statements")) {
+        const balanceSheet =
+          retainedMode === "separate"
+            ? {
+                assets: { "1100": "50000.00" },
+                liabilities: {},
+                equity_accounts: { "3000": "20000.00" },
+                retained_earnings: "18000.00",
+                current_period_net_income: "12000.00",
+                total_assets: "50000.00",
+                total_liabilities: "0.00",
+                total_equity: "50000.00",
+                is_balanced: true,
+              }
+            : retainedMode === "code3100"
+              ? {
+                  assets: { "1100": "50000.00" },
+                  liabilities: {},
+                  equity_accounts: { "3000": "20000.00", "3100": "18000.00" },
+                  current_period_net_income: "12000.00",
+                  total_assets: "50000.00",
+                  total_liabilities: "0.00",
+                  total_equity: "50000.00",
+                  is_balanced: true,
+                }
+              : {
+                  assets: { "1100": "50000.00" },
+                  liabilities: {},
+                  equity_accounts: { "3000": "20000.00", "3200": "18000.00" },
+                  current_period_net_income: "12000.00",
+                  total_assets: "50000.00",
+                  total_liabilities: "0.00",
+                  total_equity: "50000.00",
+                  is_balanced: true,
+                };
+        return jsonResp({
+          ok: true,
+          data: {
+            income_statement: {
+              account_balances: { "4120": "12000.00" },
+              account_sections: { "4120": "revenue" },
+              total_revenue: "12000.00",
+              total_cogs: "0.00",
+              gross_margin: "12000.00",
+              total_opex: "0.00",
+              net_income: "12000.00",
+            },
+            balance_sheet: balanceSheet,
+            trial_balance: { lines: [] },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({ ok: true, data: [] });
+      }
+      if (url.pathname.endsWith("/books/op/books.assets.list")) {
+        return jsonResp({ ok: true, data: { assets: [] } });
+      }
+      if (url.pathname.endsWith("/books/op/books.loans.list")) {
+        return jsonResp({ ok: true, data: { loans: [] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    // Separate retained_earnings fallback maps to code 3100 and Equity header cites Retained Earnings 3100
+    const repSeparate = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("bs-retained-earnings")).toHaveTextContent("$18,000.00");
+    });
+    expect(repSeparate.container.textContent).toContain("Retained Earnings 3100");
+    expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("3100");
+    expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("Retained Earnings");
+    repSeparate.unmount();
+
+    // Direct 3100 equity account renders as Retained Earnings
+    retainedMode = "code3100";
+    const rep3100 = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("bs-retained-earnings")).toHaveTextContent("$18,000.00");
+    });
+    expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("3100");
+    rep3100.unmount();
+
+    // Direct 3200 equity account remains recognized as Retained Earnings
+    retainedMode = "code3200";
+    const rep3200 = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("bs-retained-earnings")).toHaveTextContent("$18,000.00");
+    });
+    expect(screen.getByTestId("bs-retained-earnings").closest("tr")?.textContent).toContain("3200");
+    rep3200.unmount();
+
+    // AssetsLoansTaxView shows 6220 Labor Hired on ag_farm and 5300 / 6010 on non-ag profiles
+    const agAssets = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
+    expect(screen.getByLabelText("Gross Wages (6220 Labor Hired)")).toBeInTheDocument();
+    agAssets.unmount();
+
+    const shopAssets = renderLiveView("acme-cnc", "cnc_job_shop", <AssetsLoansTaxView />);
+    expect(screen.getByLabelText("Gross Wages (5300 / 6010)")).toBeInTheDocument();
+    shopAssets.unmount();
   });
 });

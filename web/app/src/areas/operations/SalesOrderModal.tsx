@@ -422,7 +422,7 @@ export function SalesOrderModal({
         if (autoApplyNetPrice && parseDecimal(res.net_unit_price) > 0) {
           setLines((prev) =>
             prev.map((row) =>
-              row.key === lineKey
+              row.key === lineKey && parseDecimal(row.qty_shipped) <= 0
                 ? { ...row, unit_price: parseDecimal(res.net_unit_price).toFixed(2) }
                 : row,
             ),
@@ -671,7 +671,13 @@ export function SalesOrderModal({
     const isShipped = Boolean(current && parseDecimal(current.qty_shipped) > 0);
     const safePatch: Partial<DraftLine> = isShipped
       ? (() => {
-          const { item_id: _ignoredItem, customMode: _ignoredMode, ...rest } = patch;
+          const {
+            item_id: _ignoredItem,
+            customMode: _ignoredMode,
+            unit: _ignoredUnit,
+            unit_price: _ignoredPrice,
+            ...rest
+          } = patch;
           return rest;
         })()
       : patch;
@@ -1187,6 +1193,8 @@ export function SalesOrderModal({
                   const hasShippedQty = shippedQty > 0;
                   const shippedLockTitle =
                     "Cannot change part after shipment — split remaining qty instead";
+                  const shippedPriceUnitLockTitle =
+                    "Shipped lines cannot change unit price or unit — split remaining qty instead";
                   const itemObj = line.item_id.trim() ? itemByKey.get(line.item_id.trim()) : undefined;
                   const mmsta = resolveItemMmstaStatus(itemObj, plantId);
                   const lookup = linePriceLookups[line.key];
@@ -1309,7 +1317,10 @@ export function SalesOrderModal({
                         <select
                           className="select mono"
                           aria-label={`Line ${idx + 1} unit`}
+                          data-testid={`so-line-unit-${idx}`}
                           value={line.unit}
+                          disabled={hasShippedQty}
+                          title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
                           onChange={(e) => handleUpdateLine(line.key, { unit: e.target.value })}
                         >
                           {VALID_UNITS.map((u) => (
@@ -1328,6 +1339,8 @@ export function SalesOrderModal({
                           aria-label={`Line ${idx + 1} unit price`}
                           data-testid={`so-line-price-${idx}`}
                           value={line.unit_price}
+                          disabled={hasShippedQty}
+                          title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
                           onChange={(e) => handleUpdateLine(line.key, { unit_price: e.target.value })}
                         />
                         {lookup && (
@@ -1345,18 +1358,20 @@ export function SalesOrderModal({
                                 <span className="badge badge-red mono">
                                   Below floor ({formatMoney(lookup.floor_unit_price, lookup.currency)})
                                 </span>
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  style={{ fontSize: "11px", padding: "1px 4px" }}
-                                  onClick={() =>
-                                    handleUpdateLine(line.key, {
-                                      unit_price: parseDecimal(lookup.net_unit_price).toFixed(2),
-                                    })
-                                  }
-                                >
-                                  Use {formatMoney(lookup.net_unit_price, lookup.currency)}
-                                </button>
+                                {!hasShippedQty && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost"
+                                    style={{ fontSize: "11px", padding: "1px 4px" }}
+                                    onClick={() =>
+                                      handleUpdateLine(line.key, {
+                                        unit_price: parseDecimal(lookup.net_unit_price).toFixed(2),
+                                      })
+                                    }
+                                  >
+                                    Use {formatMoney(lookup.net_unit_price, lookup.currency)}
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <span

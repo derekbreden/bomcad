@@ -830,6 +830,21 @@ export interface HealthResponse {
   [key: string]: unknown;
 }
 
+export interface CreateSpecialOrderEcoRequest {
+  company?: string;
+  part_id: string;
+  from_rev?: string;
+  to_rev?: string;
+  title: string;
+  reason?: string;
+  sales_order_id?: string;
+  customer_id?: string;
+  before_file_id?: string;
+  cad_file_id?: string;
+  priority?: string;
+  notes?: string;
+}
+
 export const bomcadApi = {
   // Health & Auth
   health: async (): Promise<HealthResponse> => {
@@ -2301,6 +2316,14 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
+  createSpecialOrderEcoRequest: (tenant: string, payload: CreateSpecialOrderEcoRequest) =>
+    apiRequest<{ eco: EcoRecordDto; [key: string]: unknown }>(
+      `/tenants/${encodeURIComponent(tenant)}/ecm/special-order-requests`,
+      {
+        method: "POST",
+        body: payload,
+      },
+    ),
   getEcoDetail: (tenant: string, ecoId: string, company?: string) =>
     apiRequest<EcoDetailResponse>(
       `/tenants/${encodeURIComponent(tenant)}/ecm/ecos/${encodeURIComponent(ecoId)}/detail`,

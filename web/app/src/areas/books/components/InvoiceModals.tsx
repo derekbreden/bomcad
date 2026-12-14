@@ -2085,7 +2085,7 @@ export function AgDomainQuickPanel() {
         buyer_name: elevatorName.trim(),
         commodity,
         crop_year: cropYear,
-        contract_kind: "deferred_payment_sec451d",
+        contract_kind: "deferred_payment_sec453",
         contracted_bushels: parseDecimal(grossBushels).toFixed(2),
         cash_price: parseDecimal(pricePerBu).toFixed(4),
         delivery_start: date,

@@ -419,6 +419,11 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
 
 type OmduActionVerb = "expedite" | "defer" | "cancel" | "create_order";
 
+function extractIsoDate(value?: string): string | undefined {
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec((value ?? "").trim());
+  return match ? match[1] : undefined;
+}
+
 function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
   badgeClass: string;
   badgeLabel: string;
@@ -427,6 +432,10 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
 } {
   const k = exc.kind.toLowerCase();
   const isBucketRef = /^BUCKET-/i.test(exc.referenceId.trim());
+  const excDate = extractIsoDate(exc.date);
+  const recDate = extractIsoDate(exc.recommendedDate);
+  const isPushOut = Boolean(recDate && excDate && recDate > excDate);
+  const isPullIn = Boolean(recDate && excDate && recDate < excDate);
   if (isNegativeProjectedStockException(exc)) {
     return {
       badgeClass: "badge-red",
@@ -455,7 +464,7 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
     return {
       badgeClass: "badge-neutral",
       badgeLabel: formatEnumLabel(exc.kind),
-      primaryLabel: exc.recommendedDate ? `Push to ${formatShortDate(exc.recommendedDate)}` : "Push out",
+      primaryLabel: recDate ? `Push to ${formatShortDate(recDate)}` : "Push out",
       primaryVerb: "defer",
     };
   }
@@ -475,10 +484,29 @@ function resolveExceptionTriageMeta(exc: LiveMrpExceptionRow): {
       primaryVerb: "expedite",
     };
   }
+  if (isPushOut && recDate) {
+    return {
+      badgeClass: "badge-red",
+      badgeLabel: formatEnumLabel(exc.kind),
+      primaryLabel: `Push to ${formatShortDate(recDate)}`,
+      primaryVerb: "defer",
+    };
+  }
+  if (isPullIn) {
+    return {
+      badgeClass: "badge-red",
+      badgeLabel: formatEnumLabel(exc.kind),
+      primaryLabel: "Expedite",
+      primaryVerb: "expedite",
+    };
+  }
   return {
     badgeClass: "badge-red",
     badgeLabel: formatEnumLabel(exc.kind),
-    primaryLabel: "Expedite",
+    primaryLabel:
+      !recDate && (k.includes("expedite") || k.includes("reschedule_in"))
+        ? "Expedite"
+        : "Reschedule",
     primaryVerb: "expedite",
   };
 }
@@ -488,10 +516,9 @@ function resolveOmduTargetDate(
   action: OmduActionVerb,
   planningDate: string,
 ): string | undefined {
-  const isIso = (v?: string): v is string => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
-  const planDate = isIso(planningDate) ? planningDate : todayIsoDate();
-  const needDate = isIso(exc.date) ? exc.date : undefined;
-  const recDate = isIso(exc.recommendedDate) ? exc.recommendedDate : undefined;
+  const planDate = extractIsoDate(planningDate) ?? todayIsoDate();
+  const needDate = extractIsoDate(exc.date);
+  const recDate = extractIsoDate(exc.recommendedDate);
   const isPastDue =
     exc.kind.toLowerCase().includes("past_due") || Boolean(needDate && needDate < planDate);
 
@@ -4741,8 +4768,11 @@ export function PlanningApsView() {
                             triageMeta.primaryVerb,
                             effectivePlanDate,
                           );
+                          const excIsoDate = extractIsoDate(exc.date);
+                          const recIsoDate = extractIsoDate(exc.recommendedDate);
+                          const isPushOutExc = Boolean(recIsoDate && excIsoDate && recIsoDate > excIsoDate);
                           const overflowActions: RowActionItem[] = [
-                            ...(!isBucketRef && canRescheduleExc && triageMeta.primaryVerb !== "expedite" && triageMeta.primaryVerb !== "create_order"
+                            ...(!isBucketRef && !isPushOutExc && canRescheduleExc && triageMeta.primaryVerb !== "expedite" && triageMeta.primaryVerb !== "create_order"
                               ? [
                                   {
                                     label: "Expedite",

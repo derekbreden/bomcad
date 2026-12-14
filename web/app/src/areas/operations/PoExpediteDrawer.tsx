@@ -151,6 +151,7 @@ export function PoExpediteDrawer({
     caps.can_edit_planning_params;
   const [requiredDate, setRequiredDate] = useState("");
   const [confirmedDate, setConfirmedDate] = useState("");
+  const [confirmedDateEdited, setConfirmedDateEdited] = useState(false);
   const [ackStatus, setAckStatus] = useState<VendorAckStatus>("unconfirmed");
   const [carrier, setCarrier] = useState("");
   const [trackingNumber, setTrackingNumber] = useState("");
@@ -161,8 +162,7 @@ export function PoExpediteDrawer({
     if (!po) return;
     const firstLine = (po.lines ?? [])[0];
     const initRequired = po.required_date || firstLine?.required_date || po.expected_date || "";
-    const initConfirmed =
-      po.vendor_confirmed_date || firstLine?.vendor_confirmed_date || firstLine?.vendor_promise_date || "";
+    const initConfirmed = po.vendor_confirmed_date || firstLine?.vendor_confirmed_date || "";
     const rawAck = (po.vendor_ack_status ?? "unconfirmed").toLowerCase();
     const validAck: VendorAckStatus =
       rawAck === "confirmed" ||
@@ -175,6 +175,7 @@ export function PoExpediteDrawer({
 
     setRequiredDate(initRequired);
     setConfirmedDate(initConfirmed);
+    setConfirmedDateEdited(false);
     setAckStatus(validAck);
     setCarrier(po.carrier ?? "");
     setTrackingNumber(po.tracking_number ?? "");
@@ -190,11 +191,19 @@ export function PoExpediteDrawer({
     if (!po) return;
     setSubmitting(true);
     try {
+      const trimmedConfirmedDate = confirmedDate.trim();
+      const isConfirmedAck =
+        ackStatus === "confirmed" || ackStatus === "expedited" || ackStatus === "in_transit";
+      const submittedConfirmedDate =
+        trimmedConfirmedDate && (confirmedDateEdited || isConfirmedAck)
+          ? trimmedConfirmedDate
+          : undefined;
+
       if (isLiveServerConnected) {
         const res = await bomcadApi.expeditePurchaseOrder(activeTenant, po.id, {
           company: activeCompany,
           required_date: requiredDate.trim() || undefined,
-          vendor_confirmed_date: confirmedDate.trim() || undefined,
+          ...(submittedConfirmedDate ? { vendor_confirmed_date: submittedConfirmedDate } : {}),
           vendor_ack_status: ackStatus,
           carrier: carrier.trim(),
           tracking_number: trackingNumber.trim(),
@@ -204,6 +213,7 @@ export function PoExpediteDrawer({
         if (res.record) {
           onUpdated(res.record);
         }
+        setConfirmedDateEdited(false);
         setNote("");
         pushToast({
           tone: "ok",
@@ -211,8 +221,8 @@ export function PoExpediteDrawer({
           detail:
             ackStatus === "expedite_requested"
               ? `Expedite request logged (${ackMeta.label}) — awaiting vendor confirmation.`
-              : confirmedDate
-                ? `Vendor confirmed ${confirmedDate} (${ackMeta.label}).`
+              : submittedConfirmedDate
+                ? `Vendor confirmed ${submittedConfirmedDate} (${ackMeta.label}).`
                 : `Status marked ${ackMeta.label}.`,
         });
       } else {
@@ -222,15 +232,15 @@ export function PoExpediteDrawer({
           author: authorName || "Buyer",
           note:
             note.trim() ||
-            `Status: ${ackMeta.label}${confirmedDate ? ` · Confirmed ${confirmedDate}` : ""}`,
-          confirmed_date: confirmedDate.trim() || undefined,
+            `Status: ${ackMeta.label}${submittedConfirmedDate ? ` · Confirmed ${submittedConfirmedDate}` : ""}`,
+          confirmed_date: submittedConfirmedDate,
           status: ackStatus,
         };
         const updatedPo: PurchaseOrderRecord = {
           ...po,
           required_date: requiredDate.trim() || po.required_date,
-          vendor_confirmed_date: confirmedDate.trim() || po.vendor_confirmed_date,
-          expected_date: confirmedDate.trim() || po.expected_date,
+          vendor_confirmed_date: submittedConfirmedDate || po.vendor_confirmed_date,
+          expected_date: submittedConfirmedDate || po.expected_date,
           vendor_ack_status: ackStatus,
           carrier: carrier.trim() || undefined,
           tracking_number: trackingNumber.trim() || undefined,
@@ -238,11 +248,12 @@ export function PoExpediteDrawer({
           lines: (po.lines ?? []).map((l) => ({
             ...l,
             required_date: requiredDate.trim() || l.required_date,
-            vendor_confirmed_date: confirmedDate.trim() || l.vendor_confirmed_date,
-            vendor_promise_date: confirmedDate.trim() || l.vendor_promise_date,
+            vendor_confirmed_date: submittedConfirmedDate || l.vendor_confirmed_date,
+            vendor_promise_date: submittedConfirmedDate || l.vendor_promise_date,
           })),
         };
         onUpdated(updatedPo);
+        setConfirmedDateEdited(false);
         setNote("");
         pushToast({
           tone: "ok",
@@ -343,7 +354,10 @@ export function PoExpediteDrawer({
                   className="input mono"
                   data-testid="po-expedite-confirmed-date"
                   value={confirmedDate}
-                  onChange={(e) => setConfirmedDate(e.target.value)}
+                  onChange={(e) => {
+                    setConfirmedDate(e.target.value);
+                    setConfirmedDateEdited(true);
+                  }}
                 />
               </div>
               <div className="field">

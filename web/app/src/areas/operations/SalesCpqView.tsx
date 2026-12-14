@@ -503,6 +503,62 @@ function isOrderClosedStatus(status?: string): boolean {
   return s === "shipped" || s === "invoiced" || s === "closed" || s === "cancelled";
 }
 
+function isOrderPartiallyShipped(order?: ExtendedSalesOrderRecord | null): boolean {
+  if (!order) return false;
+  const s = (order.status ?? "").trim().toLowerCase();
+  if (s === "partially_shipped" || s === "partiallyshipped") return true;
+  return (order.lines ?? []).some((l) => parseDecimal(l.qty_shipped ?? "0") > 0);
+}
+
+const PARTIALLY_SHIPPED_CANCEL_TOOLTIP =
+  "Partially shipped orders cannot be cancelled — close remaining open lines or issue an RMA";
+
+function isIsoDateStrictlyBefore(dateStr: string | null | undefined, todayIso: string): boolean {
+  const trimmed = (dateStr ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return false;
+  return trimmed.slice(0, 10) < todayIso;
+}
+
+function getQuoteAwardBlockReason(
+  quote: { status: string; convertedSoId?: string; validUntil?: string },
+  todayIso: string,
+): string | null {
+  const statusLower = quote.status.trim().toLowerCase();
+  if (statusLower === "converted" || Boolean(quote.convertedSoId)) {
+    return "Quote has already been converted to a Sales Order";
+  }
+  if (statusLower === "superseded") {
+    return "Superseded quote cannot be awarded — use the latest revision";
+  }
+  if (statusLower === "expired") {
+    return "Expired quote cannot be awarded";
+  }
+  if (statusLower === "declined") {
+    return "Declined quote cannot be awarded";
+  }
+  if (isIsoDateStrictlyBefore(quote.validUntil, todayIso)) {
+    return "Expired quote cannot be awarded";
+  }
+  return null;
+}
+
+function formatQuoteStatusDisplay(status: string): string {
+  const lower = status.trim().toLowerCase();
+  if (lower === "superseded") return "Superseded";
+  if (lower === "expired") return "Expired";
+  if (lower === "declined") return "Declined";
+  return formatStatusLabel(status);
+}
+
+function quoteInspectorTone(status: string, alreadyConverted: boolean): StatusTone {
+  const lower = status.trim().toLowerCase();
+  if (alreadyConverted || lower === "accepted" || lower === "approved") return "green";
+  if (lower === "expired") return "amber";
+  if (lower === "declined") return "red";
+  if (lower === "superseded") return "neutral";
+  return "teal";
+}
+
 function isEngineeringBlockText(text?: string | null): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
@@ -1867,6 +1923,9 @@ export function SalesCpqView() {
     source: "sales_quote" | "books_estimate";
     mode: "standard_lines" | "mutually_exclusive_qty_breaks";
     customerId: string;
+    status: string;
+    validUntil?: string;
+    convertedSoId?: string;
     lines: UnifiedQuoteRow["lines"];
     options: Array<{ qty: string; unitPrice: string; totalPrice: string }>;
   } | null>(null);
@@ -3543,6 +3602,17 @@ export function SalesCpqView() {
   const handleCancelOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cancelTarget) return;
+    if (isOrderClosedStatus(cancelTarget.status) || isOrderPartiallyShipped(cancelTarget)) {
+      pushToast({
+        tone: "warn",
+        title: `Cannot cancel order ${cancelTarget.id}`,
+        detail: isOrderPartiallyShipped(cancelTarget)
+          ? PARTIALLY_SHIPPED_CANCEL_TOOLTIP
+          : "Order is already closed.",
+      });
+      setCancelTarget(null);
+      return;
+    }
 
     if (!isLiveServerConnected) {
       setPreviewOrders((prev) =>
@@ -4204,7 +4274,7 @@ export function SalesCpqView() {
     }
     setSubmittingEco(true);
     try {
-      const res = await bomcadApi.createEco(activeTenant, {
+      const res = await bomcadApi.createSpecialOrderEcoRequest(activeTenant, {
         company: activeCompany,
         part_id: ecoPartId.trim(),
         from_rev: ecoFromRev.trim() || "A",
@@ -4214,7 +4284,6 @@ export function SalesCpqView() {
         sales_order_id: ecoRequestTarget.orderId,
         customer_id: ecoRequestTarget.customerId,
         before_file_id: ecoRequestTarget.beforeFileId,
-        lane: "special_order_fast_track",
         priority: "high",
       });
       const ecoId = res.eco?.eco_id || "ECO";
@@ -4669,17 +4738,45 @@ export function SalesCpqView() {
       if (revNum > prev) maxRevByBase.set(baseId, revNum);
     }
 
+    const todayIso = todayIsoDate();
+
     for (let i = 0; i < rawSalesQuotes.length; i++) {
       const q = rawSalesQuotes[i];
       const qId = String(q.id ?? `QTE-${i + 1}`);
       const qCustId = String(q.customer_id ?? "");
       const qTitle = String(q.title ?? qId);
       const { baseId, revNum } = splitQuoteBaseAndRevision(qId);
-      const rawStatus = String(q.lifecycle_status ?? q.status ?? "draft");
+      const masterStatusRaw = String(q.status ?? "").trim();
+      const masterStatusLower = masterStatusRaw.toLowerCase();
+      const lifecycleRaw =
+        typeof q.lifecycle_status === "string" ? q.lifecycle_status.trim() : "";
+      const lifecycleLower = lifecycleRaw.toLowerCase();
+      const rawStatus = lifecycleRaw || masterStatusRaw || "draft";
+      const rawLower = rawStatus.toLowerCase();
+      const convertedSoId = q.converted_so_id ? String(q.converted_so_id) : undefined;
+      const validUntilStr = q.valid_until ? String(q.valid_until).trim() : undefined;
+      const isConverted =
+        masterStatusLower === "converted" ||
+        lifecycleLower === "converted" ||
+        Boolean(convertedSoId);
       const isSupersededRevision =
-        rawStatus.toLowerCase() === "superseded" ||
-        (rawStatus.toLowerCase() === "declined" && (maxRevByBase.get(baseId) ?? 1) > revNum);
-      const qStatus = isSupersededRevision ? "superseded" : rawStatus;
+        rawLower === "superseded" ||
+        (rawLower === "declined" &&
+          lifecycleLower !== "expired" &&
+          (maxRevByBase.get(baseId) ?? 1) > revNum);
+      const isExpired =
+        !isConverted &&
+        !isSupersededRevision &&
+        (lifecycleLower === "expired" ||
+          rawLower === "expired" ||
+          (rawLower !== "declined" && isIsoDateStrictlyBefore(validUntilStr, todayIso)));
+      const qStatus = isSupersededRevision
+        ? "superseded"
+        : isConverted
+          ? "converted"
+          : isExpired
+            ? "expired"
+            : rawStatus;
       const rawOpts = Array.isArray(q.qty_options)
         ? (q.qty_options as Array<Record<string, unknown>>)
         : [];
@@ -4777,6 +4874,15 @@ export function SalesCpqView() {
         unit: "ea",
         unit_price: String(l.unit_price ?? "0.00"),
       }));
+      const estRawStatus = String(est.status ?? "open").trim() || "open";
+      const estLower = estRawStatus.toLowerCase();
+      const estValidUntil = est.valid_until ? String(est.valid_until).trim() : undefined;
+      const estConverted = estLower === "converted";
+      const estExpired =
+        !estConverted &&
+        estLower !== "superseded" &&
+        estLower !== "declined" &&
+        (estLower === "expired" || isIsoDateStrictlyBefore(estValidUntil, todayIso));
       byId.set(estId, {
         id: estId,
         source: "books_estimate",
@@ -4784,9 +4890,9 @@ export function SalesCpqView() {
         customerName: cname,
         title: lines[0]?.description || `Books Estimate ${estId}`,
         date: String(est.date ?? ""),
-        validUntil: est.valid_until ? String(est.valid_until) : undefined,
+        validUntil: estValidUntil,
         mode: "standard_lines",
-        status: String(est.status ?? "open"),
+        status: estExpired ? "expired" : estRawStatus,
         totalDisplay: formatMoney(String(est.total ?? est.subtotal ?? "0")),
         qtyOptions: [],
         lines,
@@ -4807,7 +4913,8 @@ export function SalesCpqView() {
     if (subtab !== "quotes" || !focusedQuoteId) return;
     const q = unifiedQuotes.find((row) => row.id === focusedQuoteId);
     if (!q) return;
-    const alreadyConverted = q.status === "converted" || Boolean(q.convertedSoId);
+    const alreadyConverted =
+      q.status.toLowerCase() === "converted" || Boolean(q.convertedSoId);
     inspect({
       id: q.id,
       kind: q.source === "books_estimate" ? "Customer Estimate" : "Sales Quote",
@@ -4815,8 +4922,8 @@ export function SalesCpqView() {
       title: q.title,
       subtitle: q.customerName,
       status: {
-        label: q.status,
-        tone: alreadyConverted ? "green" : "teal",
+        label: formatQuoteStatusDisplay(q.status),
+        tone: quoteInspectorTone(q.status, alreadyConverted),
       },
       deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${q.id}`,
       sections: [
@@ -4839,6 +4946,20 @@ export function SalesCpqView() {
   const handleAwardQuote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!awardQuoteTarget || !isLiveServerConnected) return;
+    const latestQuote = unifiedQuotes.find((row) => row.id === awardQuoteTarget.id);
+    const awardBlockReason = getQuoteAwardBlockReason(
+      latestQuote ?? awardQuoteTarget,
+      todayIsoDate(),
+    );
+    if (awardBlockReason) {
+      pushToast({
+        tone: "warn",
+        title: `Cannot award ${awardQuoteTarget.id}`,
+        detail: awardBlockReason,
+      });
+      setAwardQuoteTarget(null);
+      return;
+    }
 
     setSubmittingAward(true);
     try {
@@ -6442,7 +6563,12 @@ export function SalesCpqView() {
                                         label: "Cancel Order",
                                         tone: "danger" as const,
                                         dividerBefore: true,
+                                        disabled: isOrderPartiallyShipped(ord),
+                                        title: isOrderPartiallyShipped(ord)
+                                          ? PARTIALLY_SHIPPED_CANCEL_TOOLTIP
+                                          : undefined,
                                         onClick: () => {
+                                          if (isOrderPartiallyShipped(ord)) return;
                                           setCancelTarget(ord);
                                           setCancelReason("");
                                         },
@@ -6484,6 +6610,7 @@ export function SalesCpqView() {
             const orderTotal = computeOrderTotal(activeSelectedOrder);
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
+            const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
             const rawBlockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
             const blockers: ExtendedSalesOrderBlocker[] = rawBlockers.map((b) => {
               const c = b.code.toUpperCase();
@@ -7069,7 +7196,12 @@ export function SalesCpqView() {
                                   label: "Cancel Order",
                                   tone: "danger" as const,
                                   dividerBefore: true,
+                                  disabled: isPartiallyShippedOrder,
+                                  title: isPartiallyShippedOrder
+                                    ? PARTIALLY_SHIPPED_CANCEL_TOOLTIP
+                                    : undefined,
                                   onClick: () => {
+                                    if (isPartiallyShippedOrder) return;
                                     setCancelTarget(activeSelectedOrder);
                                     setCancelReason("");
                                   },
@@ -9420,11 +9552,24 @@ export function SalesCpqView() {
                   </thead>
                   <tbody>
                     {unifiedQuotes.map((q) => {
-                      const statusLower = q.status.toLowerCase();
+                      const todayIso = todayIsoDate();
+                      const statusLower = q.status.trim().toLowerCase();
                       const alreadyConverted =
                         statusLower === "converted" || Boolean(q.convertedSoId);
                       const isSuperseded = statusLower === "superseded";
-                      const isAccepted = statusLower === "accepted" || statusLower === "approved";
+                      const isDeclined = statusLower === "declined";
+                      const isExpired =
+                        statusLower === "expired" ||
+                        (!alreadyConverted &&
+                          !isSuperseded &&
+                          !isDeclined &&
+                          isIsoDateStrictlyBefore(q.validUntil, todayIso));
+                      const isAccepted =
+                        !isExpired && (statusLower === "accepted" || statusLower === "approved");
+                      const displayStatusLabel = isExpired
+                        ? "Expired"
+                        : formatQuoteStatusDisplay(q.status);
+                      const awardBlockReason = getQuoteAwardBlockReason(q, todayIso);
                       return (
                         <tr
                           key={q.id}
@@ -9442,8 +9587,11 @@ export function SalesCpqView() {
                               title: q.title,
                               subtitle: q.customerName,
                               status: {
-                                label: q.status,
-                                tone: alreadyConverted ? "green" : "teal",
+                                label: displayStatusLabel,
+                                tone: quoteInspectorTone(
+                                  isExpired ? "expired" : q.status,
+                                  alreadyConverted,
+                                ),
                               },
                               deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${q.id}`,
                               sections: [
@@ -9502,9 +9650,11 @@ export function SalesCpqView() {
                               className={`status-signal ${
                                 alreadyConverted || isAccepted
                                   ? "ok"
-                                  : statusLower === "expired"
+                                  : isExpired
                                     ? "warn"
-                                    : "neutral"
+                                    : isDeclined
+                                      ? "err"
+                                      : "neutral"
                               }`}
                               data-testid={`quote-status-${q.id}`}
                             >
@@ -9513,7 +9663,7 @@ export function SalesCpqView() {
                                   alreadyConverted || isAccepted ? "" : " hollow"
                                 }`}
                               />
-                              <span>{isSuperseded ? "Superseded" : formatStatusLabel(q.status)}</span>
+                              <span>{displayStatusLabel}</span>
                             </span>
                           </td>
                           <td className="r" onClick={(e) => e.stopPropagation()}>
@@ -9522,14 +9672,24 @@ export function SalesCpqView() {
                                 caps.can_write_sales
                                   ? {
                                       label: "Award",
-                                      disabled: alreadyConverted || isSuperseded || !isLiveServerConnected,
+                                      testId: `quote-award-${q.id}`,
+                                      disabled: Boolean(awardBlockReason) || !isLiveServerConnected,
+                                      title:
+                                        awardBlockReason ??
+                                        (!isLiveServerConnected
+                                          ? "Connect to your live workspace to award quotes"
+                                          : undefined),
                                       onClick: () => {
+                                        if (awardBlockReason || !isLiveServerConnected) return;
                                         setAwardQuoteTarget({
                                           id: q.id,
                                           title: q.title,
                                           source: q.source,
                                           mode: q.mode,
                                           customerId: q.customerId,
+                                          status: isExpired ? "expired" : q.status,
+                                          validUntil: q.validUntil,
+                                          convertedSoId: q.convertedSoId,
                                           lines: q.lines,
                                           options: q.qtyOptions,
                                         });
@@ -9646,8 +9806,9 @@ export function SalesCpqView() {
                                               disabled:
                                                 quoteLifecycleBusyId === q.id ||
                                                 alreadyConverted ||
-                                                ["accepted", "approved", "expired", "superseded"].includes(
-                                                  q.status.toLowerCase(),
+                                                isExpired ||
+                                                ["accepted", "approved", "expired", "declined", "superseded"].includes(
+                                                  statusLower,
                                                 ),
                                               testId: `quote-accept-${q.id}`,
                                               onClick: () =>
@@ -9659,8 +9820,9 @@ export function SalesCpqView() {
                                               disabled:
                                                 quoteLifecycleBusyId === q.id ||
                                                 alreadyConverted ||
-                                                ["accepted", "approved", "expired", "superseded"].includes(
-                                                  q.status.toLowerCase(),
+                                                isExpired ||
+                                                ["accepted", "approved", "expired", "declined", "superseded"].includes(
+                                                  statusLower,
                                                 ),
                                               testId: `quote-expire-${q.id}`,
                                               onClick: () =>
@@ -12062,7 +12224,13 @@ export function SalesCpqView() {
               type="submit"
               form="award-quote-form"
               className="btn btn-primary"
-              disabled={submittingAward}
+              disabled={
+                submittingAward ||
+                Boolean(
+                  awardQuoteTarget &&
+                    getQuoteAwardBlockReason(awardQuoteTarget, todayIsoDate()),
+                )
+              }
             >
               <Award size={13} />
               <span>
@@ -13143,22 +13311,44 @@ export function SalesCpqView() {
                 </tr>
               </thead>
               <tbody>
-                {(quoteRevisionsQuery.data?.revisions ?? []).map((rev) => (
-                  <tr key={rev.quote_id} style={{ cursor: "default" }}>
-                    <td className="mono" style={{ fontWeight: 700 }}>{rev.quote_id}</td>
-                    <td className="mono">R{rev.revision_number}</td>
-                    <td className="mono date-cell">{rev.quote_date}</td>
-                    <td className="mono date-cell">{rev.valid_until || "—"}</td>
-                    <td className="r num money">{formatMoney(rev.grand_total)}</td>
-                    <td>
-                      <span className="status-signal neutral">
-                        <span className="dot" />
-                        <span>{formatStatusLabel(rev.lifecycle_status)}</span>
-                      </span>
-                    </td>
-                    <td className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
-                  </tr>
-                ))}
+                {(quoteRevisionsQuery.data?.revisions ?? []).map((rev) => {
+                  const revStatusLower = String(rev.lifecycle_status ?? "").trim().toLowerCase();
+                  const revExpired =
+                    revStatusLower === "expired" ||
+                    (revStatusLower !== "converted" &&
+                      revStatusLower !== "superseded" &&
+                      revStatusLower !== "declined" &&
+                      isIsoDateStrictlyBefore(rev.valid_until, todayIsoDate()));
+                  const revDisplayStatus = revExpired
+                    ? "Expired"
+                    : formatQuoteStatusDisplay(rev.lifecycle_status);
+                  const revSignalTone =
+                    revStatusLower === "converted"
+                      ? "ok"
+                      : revExpired
+                        ? "warn"
+                        : revStatusLower === "accepted" || revStatusLower === "approved"
+                          ? "ok"
+                          : revStatusLower === "declined"
+                            ? "err"
+                            : "neutral";
+                  return (
+                    <tr key={rev.quote_id} style={{ cursor: "default" }}>
+                      <td className="mono" style={{ fontWeight: 700 }}>{rev.quote_id}</td>
+                      <td className="mono">R{rev.revision_number}</td>
+                      <td className="mono date-cell">{rev.quote_date}</td>
+                      <td className="mono date-cell">{rev.valid_until || "—"}</td>
+                      <td className="r num money">{formatMoney(rev.grand_total)}</td>
+                      <td>
+                        <span className={`status-signal ${revSignalTone}`}>
+                          <span className="dot" />
+                          <span>{revDisplayStatus}</span>
+                        </span>
+                      </td>
+                      <td className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

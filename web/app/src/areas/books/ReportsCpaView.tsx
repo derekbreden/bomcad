@@ -187,13 +187,17 @@ function parseAccountingBasis(raw: unknown): "cash" | "accrual" | null {
 
 function defaultEquityAccountName(code: string): string {
   if (code === "3000") return "Owner's Capital";
-  if (code === "3200") return "Retained Earnings";
+  if (code === "3100" || code === "3200") return "Retained Earnings";
   if (code === "3300") return "Owner's Draw";
   return `GL Account ${code}`;
 }
 
 function isRetainedEarningsLine(line: StatementLine): boolean {
-  return line.code === "3200" || line.name.toLowerCase().includes("retained earnings");
+  return (
+    line.code === "3100" ||
+    line.code === "3200" ||
+    line.name.toLowerCase().includes("retained earnings")
+  );
 }
 
 interface ScheduleFAccountBreakdown {
@@ -520,8 +524,8 @@ function extractLiveStatements(
     Math.abs(postedEquitySum + rawSeparateRetained + currentPeriodNetIncome - totalEquity) <= 0.01
   ) {
     equityAccounts.push({
-      code: "3200",
-      name: nameByCode.get("3200") ?? "Retained Earnings",
+      code: "3100",
+      name: nameByCode.get("3100") ?? "Retained Earnings",
       amount: rawSeparateRetained,
     });
     equityAccounts.sort((a, b) => a.code.localeCompare(b.code));
@@ -3918,7 +3922,7 @@ export function ReportsCpaView() {
 
                   <tr className="stmt-section-row">
                     <td colSpan={3}>
-                      Equity (Capital 3000, Retained Earnings 3200, Owner&apos;s Draw 3300, Current Period Net Income)
+                      Equity (Capital 3000, Retained Earnings 3100, Owner&apos;s Draw 3300, Current Period Net Income)
                     </td>
                   </tr>
                   {model.otherEquityAccounts.map((e) => (

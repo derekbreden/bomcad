@@ -1486,7 +1486,9 @@ export function AssetsLoansTaxView() {
 
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="pr-gross">Gross Wages (5300 / 6010)</label>
+                <label htmlFor="pr-gross">
+                  {isAgFarm ? "Gross Wages (6220 Labor Hired)" : "Gross Wages (5300 / 6010)"}
+                </label>
                 <input
                   id="pr-gross"
                   className="input mono num"

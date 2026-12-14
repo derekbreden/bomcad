@@ -49,7 +49,7 @@ import {
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
-import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
@@ -310,6 +310,13 @@ interface NewPoLineDraft {
   vendor_promise_date: string;
 }
 
+interface ShelfEcoWarning {
+  label: string;
+  destination?: "eng.eco" | "ops.mes";
+  ecoId?: string;
+  workOrderId?: string;
+}
+
 interface ShelfPartRow {
   partId: string;
   sku: string;
@@ -329,7 +336,7 @@ interface ShelfPartRow {
   status: "in_stock" | "low_stock" | "out_of_stock";
   positions: StockPositionRow[];
   plantBreakdown: Array<{ plant: string; onHand: number; available: number }>;
-  ecoWarnings: string[];
+  ecoWarnings: ShelfEcoWarning[];
   openPos: Array<{ poId: string; vendorName: string; openQty: number; expectedDate?: string }>;
 }
 
@@ -706,6 +713,7 @@ export function InventoryRemnantsView() {
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -1381,10 +1389,10 @@ export function InventoryRemnantsView() {
   }, [plantsList, stockPositions, itemsList]);
 
   const ecoWarningsByPart = useMemo(() => {
-    const map = new Map<string, string[]>();
-    const pushWarn = (partId: string, msg: string) => {
+    const map = new Map<string, ShelfEcoWarning[]>();
+    const pushWarn = (partId: string, warning: ShelfEcoWarning) => {
       const list = map.get(partId) ?? [];
-      if (!list.includes(msg)) list.push(msg);
+      if (!list.some((w) => w.label === warning.label)) list.push(warning);
       map.set(partId, list);
     };
     const activeEcos = ecosQuery.data?.ecos ?? [];
@@ -1394,13 +1402,20 @@ export function InventoryRemnantsView() {
       if (!eco.part_id) continue;
       const revSuffix = eco.to_rev ? ` → Rev ${eco.to_rev}` : "";
       if (st !== "implemented") {
-        pushWarn(
-          eco.part_id,
-          `ECO Cutover · ${eco.eco_id}${revSuffix}${eco.effective_date ? ` (${eco.effective_date})` : ""}`,
-        );
+        pushWarn(eco.part_id, {
+          label: `ECO Cutover · ${eco.eco_id}${revSuffix}${eco.effective_date ? ` (${eco.effective_date})` : ""}`,
+          destination: "eng.eco",
+          ecoId: eco.eco_id,
+        });
       }
       if (Array.isArray(eco.held_work_orders) && eco.held_work_orders.length > 0) {
-        pushWarn(eco.part_id, `WIP Held (${eco.held_work_orders.length} WO)`);
+        const firstHeldWo =
+          typeof eco.held_work_orders[0] === "string" ? eco.held_work_orders[0] : undefined;
+        pushWarn(eco.part_id, {
+          label: `WIP Held (${eco.held_work_orders.length} WO)`,
+          destination: "ops.mes",
+          workOrderId: firstHeldWo,
+        });
       }
     }
     for (const it of itemsList) {
@@ -1409,19 +1424,24 @@ export function InventoryRemnantsView() {
         : Object.values(it.plant_mrp ?? {});
       for (const mrp of mrpEntries) {
         if (mrp.material_status && mrp.material_status.trim()) {
-          pushWarn(it.id, `Material block (${formatEnumLabel(mrp.material_status)})`);
+          pushWarn(it.id, {
+            label: `Material block (${formatEnumLabel(mrp.material_status)})`,
+          });
         }
         if (mrp.discontinuation_date && mrp.discontinuation_date.trim()) {
-          pushWarn(
-            it.id,
-            `Cutover ${mrp.discontinuation_date}${mrp.followup_item_id ? ` → ${mrp.followup_item_id}` : ""}`,
-          );
+          pushWarn(it.id, {
+            label: `Cutover ${mrp.discontinuation_date}${mrp.followup_item_id ? ` → ${mrp.followup_item_id}` : ""}`,
+          });
         }
       }
     }
     for (const wo of openWorkOrders) {
-      if (wo.item_id && (map.get(wo.item_id)?.some((w) => w.startsWith("ECO Cutover")) ?? false)) {
-        pushWarn(wo.item_id, `Active WIP · ${wo.id}`);
+      if (wo.item_id && (map.get(wo.item_id)?.some((w) => w.label.startsWith("ECO Cutover")) ?? false)) {
+        pushWarn(wo.item_id, {
+          label: `Active WIP · ${wo.id}`,
+          destination: "ops.mes",
+          workOrderId: wo.id,
+        });
       }
     }
     return map;
@@ -3335,15 +3355,18 @@ export function InventoryRemnantsView() {
   const headerCopy: Record<InvSubtab, { title: string; subtitle: string }> = {
     shelf: {
       title: "Parts & Stock on Shelf",
-      subtitle: "See what's on hand, what's on order from suppliers, and reorder low parts in one click.",
+      subtitle:
+        "Manage on-hand stock, Purchasing & POs, Non-Stock PRs, and multi-plant STO Transfers from one workbench.",
     },
     purchasing: {
       title: "Purchasing & Purchase Orders",
-      subtitle: "Order stock parts, shop supplies, or outside services from suppliers and receive deliveries.",
+      subtitle:
+        "Order stock parts, Non-Stock PRs, shop supplies, or outside services from suppliers and receive deliveries.",
     },
     "buyer-queue": {
       title: "Buyer Queue & One-Time Vendors",
-      subtitle: "Approve one-time vendors, convert non-stock requisitions, and inspect end-to-end procurement traces.",
+      subtitle:
+        "Approve one-time vendors, convert Non-Stock PRs, and inspect end-to-end procurement traces.",
     },
     remnants: {
       title: "Bar Stock & 6-dp Remnants",
@@ -3351,7 +3374,8 @@ export function InventoryRemnantsView() {
     },
     movements: {
       title: "Stock Movements",
-      subtitle: "Audit trail of goods receipts, work-order issues, location transfers, subcontract shipments, and adjustments.",
+      subtitle:
+        "Audit trail of goods receipts, work-order issues, STO Transfers, subcontract shipments, and adjustments.",
     },
     reconcile: {
       title: "Inventory GL Proof",
@@ -3366,7 +3390,18 @@ export function InventoryRemnantsView() {
   return (
     <>
       <div className="page-header">
-        <h1 className="page-title">{headerCopy[subtab].title}</h1>
+        <div
+          className="page-header-left"
+          style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}
+        >
+          <h1 className="page-title">{headerCopy[subtab].title}</h1>
+          <p
+            data-testid="inv-page-subtitle"
+            style={{ margin: 0, fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
+          >
+            {headerCopy[subtab].subtitle}
+          </p>
+        </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && (
             <>
@@ -3891,18 +3926,68 @@ export function InventoryRemnantsView() {
                                     {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
                                   </span>
                                 ))}
-                              {row.ecoWarnings.map((warn) => (
-                                <span
-                                  key={warn}
-                                  className="badge badge-orange"
-                                  data-testid={`shelf-eco-warning-${row.partId}`}
-                                  title={warn}
-                                  style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
-                                >
-                                  <AlertTriangle size={10} style={{ flexShrink: 0 }} />
-                                  <span>{warn}</span>
-                                </span>
-                              ))}
+                              {row.ecoWarnings.map((warn) =>
+                                warn.destination ? (
+                                  <button
+                                    key={warn.label}
+                                    type="button"
+                                    className="badge badge-orange"
+                                    data-testid={
+                                      warn.destination === "eng.eco"
+                                        ? `shelf-eco-warning-${row.partId}`
+                                        : `shelf-wip-warning-${row.partId}`
+                                    }
+                                    title={
+                                      warn.destination === "eng.eco"
+                                        ? `Open ${warn.ecoId ?? "ECO"} in Engineering Changes`
+                                        : `Open ${warn.workOrderId ?? "Work Orders"} in Work Orders & Shop`
+                                    }
+                                    style={{
+                                      whiteSpace: "normal",
+                                      lineHeight: 1.25,
+                                      maxWidth: "100%",
+                                      borderRadius: 6,
+                                      border: "none",
+                                      cursor: "pointer",
+                                      textAlign: "left",
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (warn.destination === "eng.eco") {
+                                        if (warn.ecoId) {
+                                          emitNavHints({ "bomcad.eco.focusEcoId": warn.ecoId });
+                                        }
+                                        navigate("eng.eco");
+                                      } else {
+                                        emitNavHints({
+                                          "bomcad.mes.viewMode": "table",
+                                          ...(warn.workOrderId
+                                            ? {
+                                                "bomcad.mes.focusWorkOrderId": warn.workOrderId,
+                                                "bomcad.mes.focusWoId": warn.workOrderId,
+                                              }
+                                            : {}),
+                                        });
+                                        navigate("ops.mes");
+                                      }
+                                    }}
+                                  >
+                                    <AlertTriangle size={10} style={{ flexShrink: 0 }} />
+                                    <span>{warn.label}</span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    key={warn.label}
+                                    className="badge badge-orange"
+                                    data-testid={`shelf-eco-warning-${row.partId}`}
+                                    title={warn.label}
+                                    style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
+                                  >
+                                    <AlertTriangle size={10} style={{ flexShrink: 0 }} />
+                                    <span>{warn.label}</span>
+                                  </span>
+                                ),
+                              )}
                               {topTransferRec && (
                                 <span
                                   className="badge badge-teal mono"

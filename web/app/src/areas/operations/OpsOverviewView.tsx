@@ -63,6 +63,7 @@ export function OpsOverviewView() {
     activeCompany,
     activeTenantObj,
     activeTenantProfile,
+    activeRoles,
     isLiveServerConnected,
     liveAuthenticated,
     navigate,
@@ -70,6 +71,14 @@ export function OpsOverviewView() {
   const caps = useCapabilities();
   const isNonMfg = NON_MFG_PROFILES.has(activeTenantProfile);
   const canSeeEcoReviewPill = !isNonMfg && (caps.can_review_eco || caps.can_edit_planning_params);
+  const hasPlannerRole = activeRoles.some((r) => {
+    const norm = r.trim().toLowerCase();
+    return norm === "planner" || norm === "manufacturing";
+  });
+  const isPlannerPrimary =
+    !isNonMfg &&
+    !caps.is_admin &&
+    (hasPlannerRole || (caps.can_edit_planning_params && !caps.can_manage_finance_master));
 
   const overviewQuery = useQuery({
     queryKey: ["overview", activeTenant, "operations"],
@@ -313,7 +322,7 @@ export function OpsOverviewView() {
         },
         {
           id: "ops.planning",
-          label: "Planning & Capacity",
+          label: "Planning & MRP",
           metric: `${shortages} exceptions · ${pmOutages} outages`,
           detail: "Pegged supply/demand, exceptions, and finite capacity",
           icon: Activity,
@@ -329,9 +338,9 @@ export function OpsOverviewView() {
         },
         {
           id: "ops.inventory",
-          label: "Parts & Stock",
+          label: "Parts & Inventory",
           metric: `${remnantCount} bar remnants`,
-          detail: "On-hand stock buckets, lot traceability, and remnants",
+          detail: "On-hand stock, Purchasing & POs, Non-Stock PRs, STO Transfers, lot traceability, and remnants",
           icon: Boxes,
           visible: true,
         },
@@ -417,9 +426,25 @@ export function OpsOverviewView() {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => navigate(readyProposals > 0 ? "ops.review" : isNonMfg ? "ops.master" : "ops.sales")}
+            data-testid="ops-overview-primary-cta"
+            onClick={() =>
+              navigate(
+                isPlannerPrimary
+                  ? "ops.planning"
+                  : readyProposals > 0
+                    ? "ops.review"
+                    : isNonMfg
+                      ? "ops.master"
+                      : "ops.sales",
+              )
+            }
           >
-            {readyProposals > 0 ? (
+            {isPlannerPrimary ? (
+              <>
+                <Activity size={13} />
+                <span>Planning &amp; MRP</span>
+              </>
+            ) : readyProposals > 0 ? (
               <>
                 <Inbox size={13} />
                 <span>Review Approvals ({readyProposals})</span>
