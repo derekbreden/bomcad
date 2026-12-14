@@ -1294,6 +1294,32 @@ pub(crate) fn validate_master_update_governance(
                     });
                 }
                 if let Ok(incoming) = serde_json::from_value::<SalesOrderRecord>(payload.clone()) {
+                    if incoming.status != cur.status
+                        && (matches!(
+                            incoming.status,
+                            SalesOrderStatus::PartiallyShipped
+                                | SalesOrderStatus::Shipped
+                                | SalesOrderStatus::Invoiced
+                                | SalesOrderStatus::Closed
+                                | SalesOrderStatus::Cancelled
+                        ) || cur.status == SalesOrderStatus::PartiallyShipped)
+                    {
+                        return Err(MasterError::Conflict {
+                            message: format!(
+                                "Sales order '{}' cannot transition from '{}' to '{}' via Master Data; execution and terminal status transitions must go through /sales/orders/{}/ship, /cancel, or invoicing workflows.",
+                                cur.id,
+                                cur.status.as_str(),
+                                incoming.status.as_str(),
+                                cur.id,
+                            ),
+                            details: json!({
+                                "entity_kind": "sales_order",
+                                "id": cur.id,
+                                "existing_status": cur.status.as_str(),
+                                "requested_status": incoming.status.as_str(),
+                            }),
+                        });
+                    }
                     if !has_finance_or_admin_control(actor)
                         && (norm_opt_control(&incoming.credit_status)
                             != norm_opt_control(&cur.credit_status)
@@ -1607,5 +1633,110 @@ mod tests {
                 "unexpected error for {status:?}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn sales_order_update_rejects_execution_and_terminal_status_transitions() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let admin = Actor::system_admin("admin-user");
+
+        let make_so = |id: &str, status: SalesOrderStatus, qty_shipped: &str| -> SalesOrderRecord {
+            serde_json::from_value(json!({
+                "id": id,
+                "company": "US01",
+                "plant_id": "P100",
+                "customer_id": "CUST-01",
+                "order_date": "2026-06-01",
+                "requested_date": "2026-06-15",
+                "currency": Currency::USD,
+                "status": status,
+                "lines": [{
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Valve Assembly",
+                    "qty_ordered": "10",
+                    "qty_shipped": qty_shipped,
+                    "unit": Unit::Ea,
+                    "unit_price": "250.00"
+                }]
+            }))
+            .expect("sales order")
+        };
+
+        let draft_so = make_so("SO-GOV-TRANS-DRAFT", SalesOrderStatus::Draft, "0");
+        let conf_so = make_so("SO-GOV-TRANS-CONF", SalesOrderStatus::Confirmed, "0");
+        let part_so = make_so("SO-GOV-TRANS-PART", SalesOrderStatus::PartiallyShipped, "4");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &draft_so)?;
+            MasterStore::create(tx, &conf_so)?;
+            MasterStore::create(tx, &part_so)?;
+            Ok(())
+        })
+        .expect("seed orders");
+
+        let blocked_targets = [
+            SalesOrderStatus::PartiallyShipped,
+            SalesOrderStatus::Shipped,
+            SalesOrderStatus::Invoiced,
+            SalesOrderStatus::Closed,
+            SalesOrderStatus::Cancelled,
+        ];
+
+        for base in [&draft_so, &conf_so, &part_so] {
+            for target in blocked_targets {
+                if target == base.status {
+                    continue;
+                }
+                let mut mutated = base.clone();
+                mutated.status = target;
+                let err = MasterEngine::update_entity(
+                    &db,
+                    &admin,
+                    "sales-orders",
+                    &base.id,
+                    1,
+                    serde_json::to_value(&mutated).unwrap(),
+                )
+                .expect_err("execution or terminal status transition rejected");
+                assert!(
+                    matches!(err, MasterError::Conflict { ref message, .. } if message.contains("/sales/orders/")),
+                    "expected Conflict for {:?} -> {:?}, got {err:?}",
+                    base.status,
+                    target
+                );
+            }
+        }
+
+        // Benign header edits keeping the same status succeed.
+        for base in [&conf_so, &part_so] {
+            let mut edited = base.clone();
+            edited.customer_po = Some("PO-HEADER-OK".to_string());
+            let ok = MasterEngine::update_entity(
+                &db,
+                &admin,
+                "sales-orders",
+                &base.id,
+                1,
+                serde_json::to_value(&edited).unwrap(),
+            )
+            .expect("header edit preserving status succeeds");
+            assert_eq!(ok["data"]["customer_po"], "PO-HEADER-OK");
+            assert_eq!(ok["data"]["status"], base.status.as_str());
+        }
+
+        // Draft to Confirmed pre-execution transition remains permitted.
+        let mut promoted = draft_so.clone();
+        promoted.status = SalesOrderStatus::Confirmed;
+        let ok = MasterEngine::update_entity(
+            &db,
+            &admin,
+            "sales-orders",
+            &draft_so.id,
+            1,
+            serde_json::to_value(&promoted).unwrap(),
+        )
+        .expect("draft to confirmed succeeds");
+        assert_eq!(ok["data"]["status"], "confirmed");
     }
 }

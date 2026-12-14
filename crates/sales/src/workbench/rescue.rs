@@ -797,12 +797,21 @@ pub fn override_sales_order_line_plant(
             ))
         })?;
 
+    let line_qty_open = updated.lines[line_idx].qty_ordered - updated.lines[line_idx].qty_shipped;
+    if line_qty_open <= Decimal::ZERO {
+        return Err(WorkbenchError::Validation(format!(
+            "Cannot override fulfillment plant on line {line_no} of sales order '{}' because the line is already fully shipped ({} of {} {} shipped).",
+            updated.id,
+            updated.lines[line_idx].qty_shipped.normalize(),
+            updated.lines[line_idx].qty_ordered.normalize(),
+            updated.lines[line_idx].unit
+        )));
+    }
+
     let reason_clean = normalize_opt_text(req.reason);
     let now_rfc3339 = Utc::now().to_rfc3339();
     let target_plant_id = target_plant_rec.plant_id.clone();
     let line_item_id = updated.lines[line_idx].item_id.clone();
-    let line_qty_open = (updated.lines[line_idx].qty_ordered - updated.lines[line_idx].qty_shipped)
-        .max(Decimal::ZERO);
 
     {
         let line = &mut updated.lines[line_idx];
@@ -1738,5 +1747,187 @@ mod tests {
                 "unexpected reconfigure error for {status:?}: {err_reconf:?}"
             );
         }
+    }
+
+    #[test]
+    fn override_line_plant_rejects_fully_shipped_line_with_zero_open_qty() {
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-PLANT",
+            "company": "US01",
+            "code": "PLNT",
+            "name": "Badger Hydraulics"
+        }))
+        .expect("customer");
+        let p100: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P100",
+            "company": "US01",
+            "name": "Milwaukee Plant",
+            "country_iso2": "US",
+            "timezone": "America/Chicago",
+            "calendar_code": "US-STD"
+        }))
+        .expect("p100");
+        let p200: PlantRecord = serde_json::from_value(json!({
+            "plant_id": "P200",
+            "company": "US01",
+            "name": "Detroit Plant",
+            "country_iso2": "US",
+            "timezone": "America/Detroit",
+            "calendar_code": "US-STD"
+        }))
+        .expect("p200");
+        let order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-PLANT-OPEN-GUARD",
+            "company": "US01",
+            "plant_id": "P100",
+            "customer_id": "CUST-PLANT",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::PartiallyShipped,
+            "lines": [
+                {
+                    "line_no": 1,
+                    "item_id": "PART-A",
+                    "description": "Manifold Block",
+                    "qty_ordered": "10",
+                    "qty_shipped": "10",
+                    "unit": Unit::Ea,
+                    "unit_price": "200.00"
+                },
+                {
+                    "line_no": 2,
+                    "item_id": "PART-B",
+                    "description": "Seal Kit",
+                    "qty_ordered": "5",
+                    "qty_shipped": "2",
+                    "unit": Unit::Ea,
+                    "unit_price": "50.00"
+                }
+            ]
+        }))
+        .expect("order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &p100)?;
+            MasterStore::create(tx, &p200)?;
+            MasterStore::create(tx, &order)?;
+            Ok(())
+        })
+        .expect("seed fixture");
+
+        let actor = Actor {
+            id: "user-shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: Vec::new(),
+            allowed_plants: Vec::new(),
+        };
+        let caller = WorkbenchCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            is_agent: false,
+        };
+
+        let err = override_sales_order_line_plant(
+            &db,
+            &caller,
+            "SO-PLANT-OPEN-GUARD",
+            1,
+            OverrideSalesOrderLinePlantRequest {
+                company: Some("US01".to_string()),
+                fulfillment_plant_id: "P200".to_string(),
+                reason: Some("Reroute completed line".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect_err("fully shipped line cannot override fulfillment plant");
+        assert!(
+            matches!(err, WorkbenchError::Validation(ref msg) if msg.contains("fully shipped")),
+            "expected Validation error, got {err:?}"
+        );
+
+        let ok = override_sales_order_line_plant(
+            &db,
+            &caller,
+            "SO-PLANT-OPEN-GUARD",
+            2,
+            OverrideSalesOrderLinePlantRequest {
+                company: Some("US01".to_string()),
+                fulfillment_plant_id: "P200".to_string(),
+                reason: Some("Ship remaining 3 units from P200".to_string()),
+            },
+            Vec::new(),
+        )
+        .expect("partially open line can override fulfillment plant");
+        assert_eq!(ok.payload["fulfillment_plant_id"], "P200");
+    }
+
+    #[test]
+    fn fulfilled_orders_short_circuit_pre_shipment_blockers() {
+        use crate::workbench::diagnostics::evaluate_sales_order_diagnostics;
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-HIST", "company": "US01", "code": "HIST", "name": "Historical Buyer",
+            "credit_hold": true, "credit_limit": "1.00",
+            "delivery_block": "credit_hold", "billing_block": "pricing_hold"
+        }))
+        .expect("customer");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            Ok(())
+        })
+        .expect("seed customer");
+
+        for (id, status, shipped) in [
+            ("SO-HIST-SHIP", SalesOrderStatus::Shipped, "0"),
+            ("SO-HIST-INV", SalesOrderStatus::Invoiced, "5"),
+            ("SO-HIST-CLS", SalesOrderStatus::Closed, "5"),
+            ("SO-HIST-ALL", SalesOrderStatus::PartiallyShipped, "5"),
+        ] {
+            let order: SalesOrderRecord = serde_json::from_value(json!({
+                "id": id, "company": "US01", "plant_id": "US-01", "customer_id": "CUST-HIST",
+                "order_date": "2026-06-01", "requested_date": "2026-06-15",
+                "currency": Currency::USD, "status": status,
+                "credit_status": "blocked", "delivery_block": "engineering_hold",
+                "lines": [{"line_no": 1, "item_id": "PART-01", "description": "Valve",
+                    "qty_ordered": "5", "qty_shipped": shipped, "unit": Unit::Ea, "unit_price": "100.00"}]
+            }))
+            .expect("order");
+            let diag = evaluate_sales_order_diagnostics(&db, "US01", &order).expect("diag");
+            assert!(
+                diag.blockers.is_empty(),
+                "{id} unexpected blockers: {:?}",
+                diag.blockers
+            );
+            assert_eq!(diag.error_count, 0);
+            assert!(!diag.customer.credit_hold);
+            assert!(diag.customer.delivery_block.is_none());
+            assert!(diag.customer.billing_block.is_none());
+            assert_eq!(diag.line_availability.len(), 1);
+            assert_eq!(diag.line_availability[0].shortfall, "0");
+        }
+
+        let open_order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-HIST-OPEN", "company": "US01", "plant_id": "US-01", "customer_id": "CUST-HIST",
+            "order_date": "2026-06-01", "requested_date": "2026-06-15",
+            "currency": Currency::USD, "status": SalesOrderStatus::Confirmed,
+            "lines": [{"line_no": 1, "item_id": "PART-01", "description": "Valve",
+                "qty_ordered": "5", "qty_shipped": "0", "unit": Unit::Ea, "unit_price": "100.00"}]
+        }))
+        .expect("open order");
+        let open_diag = evaluate_sales_order_diagnostics(&db, "US01", &open_order).expect("open");
+        assert!(
+            open_diag
+                .blockers
+                .iter()
+                .any(|b| b.code == "CUSTOMER_CREDIT_HOLD")
+        );
+        assert!(open_diag.customer.credit_hold);
     }
 }

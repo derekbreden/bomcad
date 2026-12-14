@@ -295,6 +295,132 @@ fn compute_rolled_up_costs(
     Ok(cache)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleasedBomConflict {
+    pub bom_id: String,
+    pub part_id: String,
+    pub revision: String,
+    pub version: u64,
+}
+
+impl ReleasedBomConflict {
+    fn conflict_message(&self) -> String {
+        format!(
+            "Released BOM '{}' for part '{}' revision '{}' cannot be overwritten by CAD sync; open an ECO to revise this BOM",
+            self.bom_id, self.part_id, self.revision
+        )
+    }
+
+    fn to_erp_error(&self) -> ErpError {
+        ErpError::ConcurrencyConflict {
+            aggregate: self.conflict_message(),
+            expected: self.version,
+            actual: self.version,
+        }
+    }
+}
+
+enum SyncMasterError {
+    ReleasedBom(ReleasedBomConflict),
+    Erp(ErpError),
+}
+
+impl From<ErpError> for SyncMasterError {
+    fn from(err: ErpError) -> Self {
+        Self::Erp(err)
+    }
+}
+
+fn is_draft_revision_label(rev: &str) -> bool {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper == "0"
+        || upper == "00"
+        || upper == "DRAFT"
+        || upper == "WIP"
+        || upper == "PRELIM"
+        || upper == "PRELIMINARY"
+        || upper.starts_with("DRAFT-")
+        || upper.starts_with("DRAFT_")
+        || upper.starts_with("WIP-")
+        || upper.starts_with("WIP_")
+        || upper.ends_with("-DRAFT")
+        || upper.ends_with("_DRAFT")
+        || upper.ends_with("-WIP")
+        || upper.ends_with("_WIP")
+}
+
+fn revision_matches(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.eq_ignore_ascii_case(tb) {
+        return true;
+    }
+    let na = normalize_revision_token(ta);
+    let nb = normalize_revision_token(tb);
+    !na.is_empty() && na == nb
+}
+
+fn is_bom_released_on_conn(
+    conn: &SqliteConnection,
+    bom: &BomRecord,
+    pre_sync_item_revisions: &BTreeMap<String, Option<Revision>>,
+) -> ErpResult<bool> {
+    let rev = bom.revision.as_str().trim();
+    if is_draft_revision_label(rev) {
+        return Ok(false);
+    }
+
+    let item_rev = match pre_sync_item_revisions.get(bom.parent_item_id.as_str()) {
+        Some(cached) => cached.as_ref().map(|r| r.as_str().to_string()),
+        None => MasterStore::get::<ItemRecord>(conn, bom.parent_item_id.as_str())?
+            .filter(|s| s.data.company == bom.company)
+            .and_then(|s| s.data.revision)
+            .map(|r| r.as_str().to_string()),
+    };
+    if item_rev.as_deref().is_some_and(|r| revision_matches(r, rev)) {
+        return Ok(true);
+    }
+
+    let ecos = MasterStore::list_ecos(conn, bom.company.as_str())?;
+    if ecos.iter().any(|e| {
+        e.part_id == bom.parent_item_id
+            && e.status.trim().eq_ignore_ascii_case("implemented")
+            && (revision_matches(e.from_rev.as_str(), rev)
+                || revision_matches(e.to_rev.as_str(), rev))
+    }) {
+        return Ok(true);
+    }
+
+    let has_tenant_files: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_files')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_tenant_files != 0 {
+        let mut stmt = conn.prepare(
+            "SELECT revision FROM tenant_files \
+             WHERE company = ?1 AND linked_entity_id = ?2 AND LOWER(TRIM(pdm_state)) = 'released'",
+        )?;
+        let rows = stmt.query_map([bom.company.as_str(), bom.parent_item_id.as_str()], |row| {
+            row.get::<_, Option<String>>(0)
+        })?;
+        for row in rows {
+            if let Some(file_rev) = row?
+                && revision_matches(&file_rev, rev)
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    let today = chrono::Utc::now().date_naive();
+    Ok(bom.valid_to.is_some() || bom.valid_from.is_some_and(|d| d <= today))
+}
+
 /// Synchronizes a Git-tracked BOMCAD project (`bomcad.toml`, `parts.json`, `.step`, `.mesh`)
 /// read-only into the tenant SQLite [`MasterStore`] (`ItemRecord` + `BomRecord`).
 ///
@@ -303,20 +429,34 @@ fn compute_rolled_up_costs(
 /// - Computes deterministic SHA-256 digests of `.mesh`/`.step` CAD model files on disk.
 /// - Preserves existing financial/ERP fields on already-synced items (`default_sell_price`,
 ///   GL accounts, `uom_conversions`, other-plant MRP settings).
-/// - **NEVER writes any file into `project_root`.**
+/// - Rejects mutating a released BOM in place so released revisions change only via ECO.
+/// - Leaves `project_root` untouched on disk.
 pub fn sync_cad_project_to_master(
     project_root: &Path,
     company: &str,
     plant: &str,
     conn: &SqliteConnection,
 ) -> ErpResult<CadSyncReport> {
+    match sync_cad_project_to_master_inner(project_root, company, plant, conn) {
+        Ok(report) => Ok(report),
+        Err(SyncMasterError::ReleasedBom(conflict)) => Err(conflict.to_erp_error()),
+        Err(SyncMasterError::Erp(err)) => Err(err),
+    }
+}
+
+fn sync_cad_project_to_master_inner(
+    project_root: &Path,
+    company: &str,
+    plant: &str,
+    conn: &SqliteConnection,
+) -> Result<CadSyncReport, SyncMasterError> {
     let company = company.trim();
     let plant = plant.trim();
     if company.is_empty() {
-        return Err(ErpError::Validation("company must not be empty".into()));
+        return Err(ErpError::Validation("company must not be empty".into()).into());
     }
     if plant.is_empty() {
-        return Err(ErpError::Validation("plant must not be empty".into()));
+        return Err(ErpError::Validation("plant must not be empty".into()).into());
     }
 
     let project = Project::open(project_root, &ProjectOptions::default())
@@ -388,6 +528,7 @@ pub fn sync_cad_project_to_master(
     // First pass: upsert all ItemRecords
     let mut item_actions: BTreeMap<String, (SyncAction, Option<String>, Option<String>, ItemKind, Unit, Decimal, Option<Decimal>)> =
         BTreeMap::new();
+    let mut pre_sync_item_revisions: BTreeMap<String, Option<Revision>> = BTreeMap::new();
 
     for part in &target_parts {
         let base_unit = Unit::parse(&part.unit).unwrap_or_else(|_| {
@@ -439,6 +580,15 @@ pub fn sync_cad_project_to_master(
             });
 
         let existing = MasterStore::get::<ItemRecord>(conn, &part.id)?;
+        pre_sync_item_revisions.insert(
+            part.id.clone(),
+            existing
+                .as_ref()
+                .filter(|e| e.data.company == company_code)
+                .and_then(|e| e.data.revision.as_ref())
+                .filter(|r| !r.as_str().trim().is_empty())
+                .cloned(),
+        );
         let mut plant_mrp = existing
             .as_ref()
             .map(|e| e.data.plant_mrp.clone())
@@ -606,6 +756,14 @@ pub fn sync_cad_project_to_master(
                         boms_unchanged += 1;
                         SyncAction::Unchanged
                     } else {
+                        if is_bom_released_on_conn(conn, &stored.data, &pre_sync_item_revisions)? {
+                            return Err(SyncMasterError::ReleasedBom(ReleasedBomConflict {
+                                bom_id: stored.data.id.clone(),
+                                part_id: stored.data.parent_item_id.as_str().to_string(),
+                                revision: stored.data.revision.as_str().to_string(),
+                                version: stored.version,
+                            }));
+                        }
                         MasterStore::update(conn, &candidate_bom, stored.version)?;
                         boms_updated += 1;
                         SyncAction::Updated
@@ -660,6 +818,32 @@ pub fn sync_cad_project_to_tenant_db(
     db: &TenantDb,
 ) -> ErpResult<CadSyncReport> {
     db.with_writer_tx(|tx| sync_cad_project_to_master(project_root, company, plant, tx))
+}
+
+pub(crate) fn sync_cad_project_to_tenant_db_checked(
+    project_root: &Path,
+    company: &str,
+    plant: &str,
+    db: &TenantDb,
+) -> service::CadServiceResult<CadSyncReport> {
+    let mut released_conflict: Option<ReleasedBomConflict> = None;
+    let res = db.with_writer_tx(|tx| {
+        match sync_cad_project_to_master_inner(project_root, company, plant, tx) {
+            Ok(report) => Ok(report),
+            Err(SyncMasterError::ReleasedBom(conflict)) => {
+                let err = conflict.to_erp_error();
+                released_conflict = Some(conflict);
+                Err(err)
+            }
+            Err(SyncMasterError::Erp(err)) => Err(err),
+        }
+    });
+    if let Some(conflict) = released_conflict {
+        return Err(service::CadServiceError::Conflict(
+            conflict.conflict_message(),
+        ));
+    }
+    Ok(res?)
 }
 
 // ============================================================================
@@ -1612,6 +1796,91 @@ mod tests {
             assert_eq!(item.material_status.as_deref(), Some("01"));
             assert_eq!(item.purchasing_group.as_deref(), Some("PG2"));
             assert_eq!(item.procurement_type.as_deref(), Some("E"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn sync_rejects_released_bom_mutation_and_updates_draft_bom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("bom-protect");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("bomcad.toml"),
+            "name = \"BOM Protect\"\nid = \"bom-protect\"\n[costs]\ncurrency = \"USD\"\n",
+        )
+        .unwrap();
+        let write_parts = |rel_qty: i64, draft_qty: i64| {
+            let doc = serde_json::json!({
+                "schema": 1,
+                "roots": ["ASM-REL"],
+                "parts": [
+                    {
+                        "id": "ASM-REL",
+                        "name": "Released Assembly",
+                        "kind": "assembly",
+                        "bom": [{ "part": "CMP-1", "quantity": rel_qty }]
+                    },
+                    {
+                        "id": "ASM-DRAFT",
+                        "name": "Draft Assembly",
+                        "kind": "assembly",
+                        "revision": "DRAFT",
+                        "bom": [{ "part": "CMP-1", "quantity": draft_qty }]
+                    },
+                    {
+                        "id": "CMP-1",
+                        "name": "M6 Bolt",
+                        "kind": "bought",
+                        "buy": [{ "from": "Hardware Co", "price": 0.5 }]
+                    }
+                ]
+            });
+            std::fs::write(proj.join("parts.json"), serde_json::to_string_pretty(&doc).unwrap())
+                .unwrap();
+        };
+        write_parts(2, 1);
+
+        let db = TenantDb::open_in_memory().unwrap();
+        let first = sync_cad_project_to_tenant_db(&proj, "US01", "SHOP-1", &db).unwrap();
+        assert_eq!(first.boms_created, 2);
+
+        // Mark ASM-REL BOM effective in the past so it is treated as released.
+        db.with_writer_tx(|tx| {
+            let mut stored = MasterStore::get::<BomRecord>(tx, "BOM-SHOP-1-ASM-REL-A")?.unwrap();
+            stored.data.valid_from = Some(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+            MasterStore::update(tx, &stored.data, stored.version)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Updating the draft BOM succeeds while the released BOM is unchanged.
+        write_parts(2, 4);
+        let draft_upd = sync_cad_project_to_tenant_db(&proj, "US01", "SHOP-1", &db).unwrap();
+        assert_eq!(draft_upd.boms_updated, 1);
+        assert_eq!(draft_upd.boms_unchanged, 1);
+
+        // Attempting to change the released BOM fails with a conflict and preserves SQLite state.
+        write_parts(6, 4);
+        let erp_err = sync_cad_project_to_tenant_db(&proj, "US01", "SHOP-1", &db)
+            .expect_err("released BOM overwrite should fail");
+        assert!(matches!(erp_err, ErpError::ConcurrencyConflict { .. }));
+
+        let svc_err = sync_cad_project_to_tenant_db_checked(&proj, "US01", "SHOP-1", &db)
+            .expect_err("checked sync should return Conflict");
+        assert!(
+            matches!(svc_err, service::CadServiceError::Conflict(ref msg) if msg.contains("ECO")),
+            "unexpected error: {svc_err:?}"
+        );
+
+        db.with_reader(|conn| {
+            let rel = MasterStore::get::<BomRecord>(conn, "BOM-SHOP-1-ASM-REL-A")?.unwrap();
+            assert_eq!(rel.version, 2);
+            assert_eq!(rel.data.lines[0].qty_per, Decimal::from(2));
+            let draft = MasterStore::get::<BomRecord>(conn, "BOM-SHOP-1-ASM-DRAFT-DRAFT")?.unwrap();
+            assert_eq!(draft.version, 2);
+            assert_eq!(draft.data.lines[0].qty_per, Decimal::from(4));
             Ok(())
         })
         .unwrap();

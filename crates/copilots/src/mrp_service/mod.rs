@@ -30,7 +30,12 @@ pub use planning::{
     get_pegging, run_mrp, run_what_if,
 };
 
-pub const PERMS_MRP_RUN: &[Permission] = &[Permission::RunSimulation];
+pub const PERMS_MRP_RUN: &[Permission] = &[
+    Permission::EditPlanningParams,
+    Permission::ReleaseProduction,
+    Permission::ManageMasterData,
+    Permission::Admin,
+];
 pub const PERMS_CM25_DISPATCH: &[Permission] = &[Permission::ReleaseProduction];
 pub const PERMS_MRP_EXCEPTION_EXECUTE: &[Permission] = &[
     Permission::EditPlanningParams,

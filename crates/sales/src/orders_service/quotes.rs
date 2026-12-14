@@ -1,13 +1,15 @@
 //! Quantity-break quote matrix evaluation, persisted sales quotes, quote awarding
 //! (with optional work-order creation and customer deposit), and PDF rendering.
 
+use std::collections::BTreeMap;
+
 use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing,
     render_quote_pdf,
 };
 use bomcad_erp_core::{
-    CustomerId, EventEnvelope, EventStore, FiscalPeriod, JournalEntry, JournalLine, PartId,
-    Permission, PlantId, Qty, Revision, Unit,
+    CompanyCode, CustomerId, EventEnvelope, EventFilter, EventStore, FiscalPeriod, JournalEntry,
+    JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, append_journal_entries_to_db, company_currency, default_plant_for_company,
@@ -26,7 +28,7 @@ use bomcad_ops::service::hydration::{
 };
 use bomcad_ops::{CreateWorkOrderInput, WorkOrderId};
 use bomcad_platform_db::TenantDb;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -171,6 +173,80 @@ pub fn evaluate_quote_matrix(
     Ok(SalesOrdersOutcome::ok(value))
 }
 
+const CRM_QUOTE_LIFECYCLE_AGG: &str = "crm_quote_lifecycle";
+const CRM_EV_QUOTE_REVISED: &str = "crm.quote_revised";
+const CRM_EV_QUOTE_LIFECYCLE_CHANGED: &str = "crm.quote_lifecycle_changed";
+
+fn load_quote_lifecycle_statuses(
+    db: &TenantDb,
+    company: &CompanyCode,
+) -> SalesOrdersResult<BTreeMap<String, String>> {
+    let events = db.query(&EventFilter {
+        company: Some(company.clone()),
+        aggregate_type: Some(CRM_QUOTE_LIFECYCLE_AGG.to_string()),
+        ..Default::default()
+    })?;
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type.as_str() {
+            CRM_EV_QUOTE_REVISED => {
+                if let Some(prev) = ev.payload.get("previous_quote_id").and_then(Value::as_str) {
+                    map.insert(prev.to_string(), "superseded".to_string());
+                }
+                if let Some(next) = ev.payload.get("new_quote_id").and_then(Value::as_str) {
+                    map.insert(next.to_string(), "draft".to_string());
+                }
+            }
+            CRM_EV_QUOTE_LIFECYCLE_CHANGED => {
+                if let (Some(qid), Some(to_status)) = (
+                    ev.payload.get("quote_id").and_then(Value::as_str),
+                    ev.payload.get("to_status").and_then(Value::as_str),
+                ) {
+                    let norm = to_status.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        map.insert(qid.to_string(), norm);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_quote_lifecycle_status(
+    quote: &QuoteEstimateRecord,
+    crm_status: Option<&str>,
+    today: NaiveDate,
+) -> String {
+    if quote.status == QuoteStatus::Converted || quote.converted_so_id.is_some() {
+        return "converted".to_string();
+    }
+    if let Some(st) = crm_status {
+        match st {
+            "superseded" => return "superseded".to_string(),
+            "expired" => return "expired".to_string(),
+            "converted" => return "converted".to_string(),
+            _ => {}
+        }
+    }
+    if quote.status == QuoteStatus::Approved
+        || (crm_status == Some("accepted") && quote.status != QuoteStatus::Declined)
+    {
+        return "accepted".to_string();
+    }
+    if quote.valid_until.is_some_and(|expiry| expiry < today) {
+        return "expired".to_string();
+    }
+    if quote.status == QuoteStatus::Declined || crm_status == Some("declined") {
+        return "declined".to_string();
+    }
+    if let Some(st) = crm_status {
+        return st.to_string();
+    }
+    quote.status.as_str().to_string()
+}
+
 /// Lists persisted sales quotes for a company, optionally filtered by customer ID.
 pub fn list_quotes(
     db: &TenantDb,
@@ -187,10 +263,28 @@ pub fn list_quotes(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let quotes: Vec<QuoteEstimateRecord> = list_all_master::<QuoteEstimateRecord>(db, &company)?
+    let today = Utc::now().date_naive();
+    let lifecycle_statuses = load_quote_lifecycle_statuses(db, &company)?;
+    let quotes: Vec<Value> = list_all_master::<QuoteEstimateRecord>(db, &company)?
         .into_iter()
         .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid))
-        .collect();
+        .map(|q| {
+            let lifecycle_status = resolve_quote_lifecycle_status(
+                &q,
+                lifecycle_statuses.get(&q.id).map(String::as_str),
+                today,
+            );
+            let mut val = serde_json::to_value(&q)
+                .map_err(|e| SalesOrdersError::Internal(format!("serializing quote: {e}")))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "lifecycle_status".to_string(),
+                    Value::String(lifecycle_status),
+                );
+            }
+            Ok(val)
+        })
+        .collect::<SalesOrdersResult<Vec<Value>>>()?;
 
     Ok(SalesOrdersOutcome::ok(json!({
         "company": company.as_str(),
@@ -321,6 +415,38 @@ pub fn award_quote(
             quote.converted_so_id.as_deref().unwrap_or("")
         )));
     }
+    if quote.status == QuoteStatus::Converted {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' has already been converted and cannot be awarded again"
+        )));
+    }
+
+    let today = Utc::now().date_naive();
+    let lifecycle_statuses = load_quote_lifecycle_statuses(db, &company)?;
+    let crm_lifecycle = lifecycle_statuses.get(&quote.id).map(String::as_str);
+
+    if crm_lifecycle == Some("superseded") {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' has been superseded by a newer revision and cannot be awarded"
+        )));
+    }
+    if crm_lifecycle == Some("expired") {
+        return Err(SalesOrdersError::Validation(format!(
+            "quote '{quote_id}' has expired and must be re-quoted or extended before award"
+        )));
+    }
+    if quote.status == QuoteStatus::Declined || crm_lifecycle == Some("declined") {
+        return Err(SalesOrdersError::Conflict(format!(
+            "quote '{quote_id}' is declined or superseded and cannot be awarded"
+        )));
+    }
+    if let Some(expiry) = quote.valid_until
+        && expiry < today
+    {
+        return Err(SalesOrdersError::Validation(format!(
+            "quote '{quote_id}' expired on {expiry} and must be re-quoted or extended before award"
+        )));
+    }
 
     let selected_qty = req.selected_qty.parse("selected_qty")?;
     if selected_qty <= Decimal::ZERO {
@@ -398,7 +524,6 @@ pub fn award_quote(
     };
 
     let currency = company_currency(db, &company)?;
-    let today = Utc::now().date_naive();
 
     let mut lead_days: i64 = 14;
     let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
@@ -1012,7 +1137,7 @@ pub fn render_quote_pdf_bytes(
 
 #[cfg(test)]
 mod tests {
-    use bomcad_erp_core::{Actor, CompanyCode, EventFilter, Role};
+    use bomcad_erp_core::{Actor, Role};
     use bomcad_master::{ItemKind, PlantRecord};
 
     use super::*;
@@ -1172,5 +1297,242 @@ mod tests {
             .and_then(|s| s.parse::<Decimal>().ok());
         assert_eq!(dep_amount, Some(Decimal::from(500)));
         assert_eq!(acct_ok.data["deposit"]["account"], "2400");
+    }
+
+    fn seed_quote_with_state(
+        db: &TenantDb,
+        quote_id: &str,
+        status: QuoteStatus,
+        valid_until: Option<NaiveDate>,
+        converted_so_id: Option<&str>,
+    ) {
+        let quote: QuoteEstimateRecord = serde_json::from_value(json!({
+            "id": quote_id,
+            "company": "US01",
+            "customer_id": "CUST-DEP-1",
+            "quote_date": "2026-06-01",
+            "valid_until": valid_until,
+            "title": format!("Manifold Lot {quote_id}"),
+            "status": status,
+            "converted_so_id": converted_so_id,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-DEP-1",
+                "description": "Precision Manifold",
+                "qty": "5",
+                "unit": Unit::Ea,
+                "unit_price": "400.00",
+                "line_total": "2000.00"
+            }]
+        }))
+        .expect("quote");
+        db.with_writer_tx(|tx| {
+            MasterStore::create(tx, &quote)?;
+            Ok(())
+        })
+        .expect("insert quote");
+    }
+
+    fn sales_rep_actor() -> Actor {
+        Actor {
+            id: "shari".to_string(),
+            display_name: "Shari Sales".to_string(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![CompanyCode::new("US01")],
+            allowed_plants: Vec::new(),
+        }
+    }
+
+    fn default_award_req() -> AwardSalesQuoteRequest {
+        AwardSalesQuoteRequest {
+            company: Some("US01".to_string()),
+            plant: Some("P100".to_string()),
+            selected_qty: FlexDec::Int(5),
+            customer_po: Some("PO-GUARD".to_string()),
+            create_work_order: false,
+            deposit_pct: None,
+            part_id: None,
+        }
+    }
+
+    #[test]
+    fn award_quote_rejects_declined_and_superseded_with_conflict() {
+        let db = seed_quote_fixture("QT-BASE");
+        let today = Utc::now().date_naive();
+        let future = Some(today + chrono::Duration::days(15));
+        seed_quote_with_state(&db, "QT-DECLINED", QuoteStatus::Declined, future, None);
+        seed_quote_with_state(&db, "QT-SUPER", QuoteStatus::Sent, future, None);
+        seed_quote_with_state(&db, "QT-CRM-DEC", QuoteStatus::Sent, future, None);
+
+        db.append(&[
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                None,
+                "shari",
+                "crm",
+                CRM_QUOTE_LIFECYCLE_AGG,
+                "QT-SUPER",
+                CRM_EV_QUOTE_REVISED,
+                json!({
+                    "base_quote_id": "QT-SUPER",
+                    "previous_quote_id": "QT-SUPER",
+                    "new_quote_id": "QT-SUPER-R2",
+                    "revision_number": 2
+                }),
+            ),
+            EventEnvelope::new(
+                CompanyCode::new("US01"),
+                None,
+                "shari",
+                "crm",
+                CRM_QUOTE_LIFECYCLE_AGG,
+                "QT-CRM-DEC",
+                CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+                json!({
+                    "quote_id": "QT-CRM-DEC",
+                    "from_status": "sent",
+                    "to_status": "declined"
+                }),
+            ),
+        ])
+        .expect("append lifecycle events");
+
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        for qid in ["QT-DECLINED", "QT-SUPER", "QT-CRM-DEC"] {
+            let err = award_quote(&db, caller, qid, default_award_req())
+                .expect_err("declined or superseded quote cannot be awarded");
+            assert!(
+                matches!(err, SalesOrdersError::Conflict(_)),
+                "expected Conflict for {qid}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn award_quote_rejects_expired_quotes_with_validation() {
+        let db = seed_quote_fixture("QT-BASE-EXP");
+        let today = Utc::now().date_naive();
+        let past = Some(today - chrono::Duration::days(1));
+        let future = Some(today + chrono::Duration::days(10));
+        seed_quote_with_state(&db, "QT-LAPSED", QuoteStatus::Sent, past, None);
+        seed_quote_with_state(&db, "QT-CRM-EXP", QuoteStatus::Declined, future, None);
+
+        db.append(&[EventEnvelope::new(
+            CompanyCode::new("US01"),
+            None,
+            "shari",
+            "crm",
+            CRM_QUOTE_LIFECYCLE_AGG,
+            "QT-CRM-EXP",
+            CRM_EV_QUOTE_LIFECYCLE_CHANGED,
+            json!({
+                "quote_id": "QT-CRM-EXP",
+                "from_status": "sent",
+                "to_status": "expired"
+            }),
+        )])
+        .expect("append expired event");
+
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller {
+            actor: &rep,
+            is_agent: false,
+        };
+
+        for qid in ["QT-LAPSED", "QT-CRM-EXP"] {
+            let err = award_quote(&db, caller, qid, default_award_req())
+                .expect_err("expired quote cannot be awarded");
+            assert!(
+                matches!(err, SalesOrdersError::Validation(ref m) if m.contains("expired")),
+                "expected Validation for {qid}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_quotes_hydrates_lifecycle_status_for_lapsed_and_crm_states() {
+        let db = seed_quote_fixture("QT-ACTIVE");
+        let today = Utc::now().date_naive();
+        let past = Some(today - chrono::Duration::days(2));
+        let future = Some(today + chrono::Duration::days(20));
+
+        seed_quote_with_state(&db, "QT-LAPSED-SENT", QuoteStatus::Sent, past, None);
+        seed_quote_with_state(&db, "QT-LAPSED-DECL", QuoteStatus::Declined, past, None);
+        seed_quote_with_state(&db, "QT-DECL-OPEN", QuoteStatus::Declined, future, None);
+        seed_quote_with_state(&db, "QT-REV-OLD", QuoteStatus::Declined, past, None);
+        seed_quote_with_state(
+            &db,
+            "QT-WON",
+            QuoteStatus::Converted,
+            past,
+            Some("SO-WON-1"),
+        );
+
+        db.append(&[EventEnvelope::new(
+            CompanyCode::new("US01"),
+            None,
+            "shari",
+            "crm",
+            CRM_QUOTE_LIFECYCLE_AGG,
+            "QT-REV-OLD",
+            CRM_EV_QUOTE_REVISED,
+            json!({
+                "base_quote_id": "QT-REV-OLD",
+                "previous_quote_id": "QT-REV-OLD",
+                "new_quote_id": "QT-REV-OLD-R2",
+                "revision_number": 2
+            }),
+        )])
+        .expect("append revised event");
+
+        let rep = sales_rep_actor();
+        let out = list_quotes(
+            &db,
+            SalesOrdersCaller {
+                actor: &rep,
+                is_agent: false,
+            },
+            ListSalesQuotesQuery {
+                company: Some("US01".to_string()),
+                customer_id: None,
+            },
+        )
+        .expect("list quotes");
+
+        let by_id: BTreeMap<String, String> = out.data["quotes"]
+            .as_array()
+            .expect("quotes array")
+            .iter()
+            .map(|q| {
+                (
+                    q["id"].as_str().unwrap().to_string(),
+                    q["lifecycle_status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+
+        assert_eq!(by_id.get("QT-ACTIVE").map(String::as_str), Some("sent"));
+        assert_eq!(
+            by_id.get("QT-LAPSED-SENT").map(String::as_str),
+            Some("expired")
+        );
+        assert_eq!(
+            by_id.get("QT-LAPSED-DECL").map(String::as_str),
+            Some("expired")
+        );
+        assert_eq!(
+            by_id.get("QT-DECL-OPEN").map(String::as_str),
+            Some("declined")
+        );
+        assert_eq!(
+            by_id.get("QT-REV-OLD").map(String::as_str),
+            Some("superseded")
+        );
+        assert_eq!(by_id.get("QT-WON").map(String::as_str), Some("converted"));
     }
 }

@@ -342,7 +342,7 @@ pub fn download_file(
     })
 }
 
-/// Checks out a non-released file for exclusive editing by the caller.
+/// Checks out an editable (non-released, non-obsolete) file for exclusive editing by the caller.
 pub fn checkout_file(
     db: &TenantDb,
     caller: &CadCaller<'_>,
@@ -353,11 +353,25 @@ pub fn checkout_file(
     enforce_pdm_write(caller, &company)?;
 
     let row = load_tenant_file_row(db, &company, file_id)?;
-    if row.pdm_state.eq_ignore_ascii_case("released") {
+    if row.pdm_state.trim().eq_ignore_ascii_case("released") {
         return Err(CadServiceError::Unprocessable {
             code: "PDM_RELEASED_IMMUTABLE",
             message: format!(
                 "Released file '{}' is immutable and cannot be checked out — create a new revision instead",
+                file_id
+            ),
+            details: Some(json!({
+                "file_id": file_id,
+                "pdm_state": row.pdm_state,
+                "revision": row.revision,
+            })),
+        });
+    }
+    if row.pdm_state.trim().eq_ignore_ascii_case("obsolete") {
+        return Err(CadServiceError::Unprocessable {
+            code: "PDM_OBSOLETE_TERMINAL",
+            message: format!(
+                "Obsolete file '{}' is terminal and cannot be checked out — use Revise to create a new revision",
                 file_id
             ),
             details: Some(json!({
@@ -416,11 +430,25 @@ pub fn checkin_file(
     enforce_pdm_write(caller, &company)?;
 
     let row = load_tenant_file_row(db, &company, file_id)?;
-    if row.pdm_state.eq_ignore_ascii_case("released") {
+    if row.pdm_state.trim().eq_ignore_ascii_case("released") {
         return Err(CadServiceError::Unprocessable {
             code: "PDM_RELEASED_IMMUTABLE",
             message: format!(
                 "Released file '{}' is immutable and cannot be checked in or modified in place — create a new revision instead",
+                file_id
+            ),
+            details: Some(json!({
+                "file_id": file_id,
+                "pdm_state": row.pdm_state,
+                "revision": row.revision,
+            })),
+        });
+    }
+    if row.pdm_state.trim().eq_ignore_ascii_case("obsolete") {
+        return Err(CadServiceError::Unprocessable {
+            code: "PDM_OBSOLETE_TERMINAL",
+            message: format!(
+                "Obsolete file '{}' is terminal and cannot be checked in or modified in place — use Revise to create a new revision",
                 file_id
             ),
             details: Some(json!({
@@ -1225,4 +1253,201 @@ pub fn get_file_references(
         "contains": contains,
         "where_used": where_used,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bomcad_erp_core::{Actor, CompanyCode, Role};
+
+    use super::*;
+    use crate::service::CadHostRoots;
+
+    #[test]
+    fn checkout_and_checkin_reject_obsolete_files_with_terminal_code() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let roots = CadHostRoots {
+            tenant_dir: tmp.path().to_path_buf(),
+            tenants_dir: tmp.path().to_path_buf(),
+            workspace_root: None,
+        };
+        let company = CompanyCode::new("US01");
+        let eng_actor = Actor {
+            id: "eng-vault".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: vec![],
+        };
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let caller = CadCaller {
+            tenant: "test-co",
+            user_id: eng_actor.id.as_str(),
+            display_name: eng_actor.display_name.as_str(),
+            actor: &eng_actor,
+            is_agent: false,
+            host_roots: &roots,
+            resolve_user: &resolver,
+            member_names: &names,
+        };
+
+        let uploaded = upload_file(
+            &db,
+            &caller,
+            UploadTenantFileRequest {
+                company: Some("US01".into()),
+                filename: "valve_body.step".into(),
+                mime_type: "application/step".into(),
+                content_base64: "SGVsbG8gQ0FE".into(),
+                linked_entity_kind: Some("item".into()),
+                linked_entity_id: Some("VALVE-1".into()),
+                doc_number: Some("DWG-100".into()),
+                revision: Some("A".into()),
+                pdm_state: None,
+                supersedes_file_id: None,
+                eco_id: None,
+                doc_kind: None,
+                parent_file_ids: Vec::new(),
+                child_file_ids: Vec::new(),
+            },
+        )
+        .expect("upload file");
+        let file_id = uploaded.data["file_id"]
+            .as_str()
+            .expect("file_id")
+            .to_string();
+
+        for target in ["pending_approval", "released", "obsolete"] {
+            transition_file(
+                &db,
+                &caller,
+                &file_id,
+                FileTransitionRequest {
+                    company: Some("US01".into()),
+                    to_state: target.into(),
+                    eco_id: None,
+                    note: None,
+                    doc_kind: None,
+                },
+            )
+            .expect("lifecycle transition");
+        }
+
+        let co_err = checkout_file(
+            &db,
+            &caller,
+            &file_id,
+            FileCheckoutRequest {
+                company: Some("US01".into()),
+            },
+        )
+        .expect_err("checkout on obsolete file fails");
+        assert!(
+            matches!(
+                co_err,
+                CadServiceError::Unprocessable {
+                    code: "PDM_OBSOLETE_TERMINAL",
+                    ..
+                }
+            ),
+            "unexpected checkout error: {co_err:?}"
+        );
+
+        let ci_err = checkin_file(
+            &db,
+            &caller,
+            &file_id,
+            FileCheckinRequest {
+                company: Some("US01".into()),
+                note: Some("attempt checkin".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("checkin on obsolete file fails");
+        assert!(
+            matches!(
+                ci_err,
+                CadServiceError::Unprocessable {
+                    code: "PDM_OBSOLETE_TERMINAL",
+                    ..
+                }
+            ),
+            "unexpected checkin error: {ci_err:?}"
+        );
+
+        // Case-insensitive obsolete state stored in SQLite is also rejected.
+        db.insert_tenant_file(&TenantFileRow {
+            file_id: "FILE-OBS-UPPER".into(),
+            company,
+            filename: "legacy.step".into(),
+            mime_type: "application/step".into(),
+            sha256: "0".repeat(64),
+            size_bytes: 9,
+            storage_rel_path: format!("files/{}", "0".repeat(64)),
+            linked_entity_kind: Some("item".into()),
+            linked_entity_id: Some("VALVE-1".into()),
+            uploaded_by: eng_actor.id.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            doc_number: Some("DWG-099".into()),
+            revision: Some("A".into()),
+            pdm_state: "OBSOLETE".into(),
+            checked_out_by: None,
+            checked_out_at: None,
+            supersedes_file_id: None,
+            eco_id: None,
+        })
+        .expect("insert uppercase obsolete row");
+
+        let upper_co = checkout_file(
+            &db,
+            &caller,
+            "FILE-OBS-UPPER",
+            FileCheckoutRequest {
+                company: Some("US01".into()),
+            },
+        )
+        .expect_err("uppercase obsolete checkout fails");
+        assert!(matches!(
+            upper_co,
+            CadServiceError::Unprocessable {
+                code: "PDM_OBSOLETE_TERMINAL",
+                ..
+            }
+        ));
+
+        let upper_ci = checkin_file(
+            &db,
+            &caller,
+            "FILE-OBS-UPPER",
+            FileCheckinRequest {
+                company: Some("US01".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("uppercase obsolete checkin fails");
+        assert!(matches!(
+            upper_ci,
+            CadServiceError::Unprocessable {
+                code: "PDM_OBSOLETE_TERMINAL",
+                ..
+            }
+        ));
+
+        // Revising an obsolete file into a new in_work revision remains allowed.
+        let revised = revise_file(
+            &db,
+            &caller,
+            &file_id,
+            FileReviseRequest {
+                company: Some("US01".into()),
+                ..Default::default()
+            },
+        )
+        .expect("revise obsolete file succeeds");
+        assert_eq!(revised.data["file"]["pdm_state"], "in_work");
+        assert_eq!(revised.data["file"]["revision"], "B");
+    }
 }

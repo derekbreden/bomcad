@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use bomcad_erp_core::Permission;
 use bomcad_fit::{Kind as FitKind, Meant as FitMeant, Options as FitOptions, State as FitState};
-use bomcad_ledger::inventory_service::{enforce_read, enforce_write, resolve_company_code};
+use bomcad_ledger::inventory_service::{
+    enforce_read, enforce_write, enforce_write_any, resolve_company_code,
+};
 use bomcad_platform_db::{CadFitRuleRow, CadFitRunRow, TenantDb};
 use bomcad_print::{NcAnalysisOptions, parse_nc_str};
 use bomcad_query::{
@@ -17,12 +19,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::sync_cad_project_to_tenant_db;
+use crate::sync_cad_project_to_tenant_db_checked;
 
 use super::{
     CadBinaryReply, CadCaller, CadOutcome, CadServiceError, CadServiceResult, CompanyOnlyQuery,
-    InlineSceneInput, SceneOrPath, confine_host_path, load_scene_from_bytes, load_tenant_file_row,
-    read_tenant_file_bytes, resolve_default_plant, resolve_scene_with_file_id,
+    InlineSceneInput, PERMS_ENGINEERING_WRITE, SceneOrPath, confine_host_path,
+    load_scene_from_bytes, load_tenant_file_row, read_tenant_file_bytes, resolve_default_plant,
+    resolve_scene_with_file_id,
 };
 
 #[derive(Debug, Deserialize)]
@@ -188,7 +191,7 @@ pub fn sync_project(
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
     let plant = resolve_default_plant(db, &company, req.plant.as_deref())?;
-    enforce_write(lc, &company, Some(&plant), Permission::WriteDraft)?;
+    enforce_write_any(lc, &company, Some(&plant), PERMS_ENGINEERING_WRITE)?;
 
     let root = confine_host_path(caller.host_roots, &req.project_root)?;
     if !root.is_dir() {
@@ -197,7 +200,7 @@ pub fn sync_project(
         ));
     }
 
-    let report = sync_cad_project_to_tenant_db(&root, company.as_str(), plant.as_str(), db)?;
+    let report = sync_cad_project_to_tenant_db_checked(&root, company.as_str(), plant.as_str(), db)?;
     let data = serde_json::to_value(&report)
         .map_err(|e| CadServiceError::Internal(format!("serializing CAD sync report: {e}")))?;
 
@@ -1124,5 +1127,186 @@ mod tests {
         )
         .expect("admin should delete fit rule");
         assert_eq!(deleted.data["deleted"], true);
+    }
+
+    fn write_sync_fixture(project_dir: &std::path::Path, rel_qty: i64, draft_qty: i64) {
+        std::fs::create_dir_all(project_dir).expect("create project dir");
+        std::fs::write(
+            project_dir.join("bomcad.toml"),
+            "name = \"Valve Fixture\"\nid = \"valve-fixture\"\n[costs]\ncurrency = \"USD\"\n",
+        )
+        .expect("write bomcad.toml");
+        let doc = json!({
+            "schema": 1,
+            "roots": ["ASM-100"],
+            "parts": [
+                {
+                    "id": "ASM-100",
+                    "name": "Valve Assembly",
+                    "kind": "assembly",
+                    "revision": "A",
+                    "bom": [{ "part": "BOLT-M6", "quantity": rel_qty }]
+                },
+                {
+                    "id": "ASM-DRAFT",
+                    "name": "Fixture Draft",
+                    "kind": "assembly",
+                    "revision": "DRAFT",
+                    "bom": [{ "part": "BOLT-M6", "quantity": draft_qty }]
+                },
+                {
+                    "id": "BOLT-M6",
+                    "name": "M6 Socket Bolt",
+                    "kind": "bought",
+                    "buy": [{ "from": "Hardware Co", "price": 0.5 }]
+                }
+            ]
+        });
+        std::fs::write(
+            project_dir.join("parts.json"),
+            serde_json::to_string_pretty(&doc).expect("serialize parts"),
+        )
+        .expect("write parts.json");
+    }
+
+    #[test]
+    fn sync_project_requires_engineering_master_permission() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("valve-fixture");
+        write_sync_fixture(&proj, 2, 1);
+
+        let roots = CadHostRoots {
+            tenant_dir: tmp.path().to_path_buf(),
+            tenants_dir: tmp.path().to_path_buf(),
+            workspace_root: Some(tmp.path().to_path_buf()),
+        };
+        let company = CompanyCode::new("US01");
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let make_req = || CadSyncRequest {
+            project_root: proj.to_string_lossy().into_owned(),
+            company: Some("US01".into()),
+            plant: Some("US-01".into()),
+        };
+
+        for denied_role in [
+            Role::SalesRep,
+            Role::Planner,
+            Role::Buyer,
+            Role::WarehouseOperator,
+            Role::ShopFloorOperator,
+            Role::Accountant,
+            Role::QualityInspector,
+            Role::Auditor,
+            Role::Agent,
+        ] {
+            let actor = Actor {
+                id: format!("sync-{denied_role:?}"),
+                display_name: format!("User {denied_role:?}"),
+                roles: vec![denied_role],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: vec![],
+            };
+            let caller = make_caller(&actor, denied_role == Role::Agent, &roots, &names, &resolver);
+            let err = sync_project(&db, &caller, make_req())
+                .expect_err("non-engineering role cannot run CAD sync");
+            assert!(
+                is_forbidden(&err),
+                "role {denied_role:?} unexpected error={err:?}"
+            );
+        }
+
+        let eng_actor = Actor {
+            id: "eng-sync".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company],
+            allowed_plants: vec![],
+        };
+        let eng_agent = make_caller(&eng_actor, true, &roots, &names, &resolver);
+        let agent_err =
+            sync_project(&db, &eng_agent, make_req()).expect_err("agent cannot run CAD sync");
+        assert!(is_forbidden(&agent_err), "unexpected error={agent_err:?}");
+
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let synced = sync_project(&db, &eng, make_req()).expect("engineer runs CAD sync");
+        assert_eq!(synced.data["items_created"], 3);
+        assert_eq!(synced.data["boms_created"], 2);
+
+        let admin_actor = Actor::system_admin("admin-sync");
+        let admin = make_caller(&admin_actor, false, &roots, &names, &resolver);
+        let resync = sync_project(&db, &admin, make_req()).expect("admin runs CAD sync");
+        assert_eq!(resync.data["boms_unchanged"], 2);
+    }
+
+    #[test]
+    fn sync_project_rejects_released_bom_conflict_and_allows_draft_bom_update() {
+        use bomcad_master::BomRecord;
+        use rust_decimal::Decimal;
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj = tmp.path().join("valve-fixture");
+        write_sync_fixture(&proj, 2, 1);
+
+        let roots = CadHostRoots {
+            tenant_dir: tmp.path().to_path_buf(),
+            tenants_dir: tmp.path().to_path_buf(),
+            workspace_root: Some(tmp.path().to_path_buf()),
+        };
+        let company = CompanyCode::new("US01");
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+        let eng_actor = Actor {
+            id: "eng-1".into(),
+            display_name: "Kelly Engineer".into(),
+            roles: vec![Role::Engineer],
+            allowed_companies: vec![company],
+            allowed_plants: vec![],
+        };
+        let eng = make_caller(&eng_actor, false, &roots, &names, &resolver);
+        let make_req = || CadSyncRequest {
+            project_root: proj.to_string_lossy().into_owned(),
+            company: Some("US01".into()),
+            plant: Some("US-01".into()),
+        };
+
+        // Initial sync creates ASM-100 (revision A on ItemRecord and BomRecord) and ASM-DRAFT (DRAFT).
+        sync_project(&db, &eng, make_req()).expect("initial sync");
+
+        // Changing only the draft BOM succeeds even while ASM-100 revision A is released.
+        write_sync_fixture(&proj, 2, 3);
+        let draft_out = sync_project(&db, &eng, make_req()).expect("draft BOM update succeeds");
+        assert_eq!(draft_out.data["boms_updated"], 1);
+        assert_eq!(draft_out.data["boms_unchanged"], 1);
+
+        // Changing the released ASM-100 revision A BOM fails with Conflict (HTTP 409).
+        write_sync_fixture(&proj, 5, 3);
+        let conflict =
+            sync_project(&db, &eng, make_req()).expect_err("released BOM overwrite fails");
+        assert!(
+            matches!(conflict, CadServiceError::Conflict(ref msg) if msg.contains("ECO")),
+            "expected Conflict mentioning ECO, got {conflict:?}"
+        );
+
+        // Released BOM remains untouched in SQLite while the draft BOM keeps its updated quantity.
+        db.with_reader(|conn| {
+            let released_bom = MasterStore::get::<BomRecord>(conn, "BOM-US-01-ASM-100-A")?
+                .expect("released bom exists");
+            assert_eq!(released_bom.version, 1);
+            assert_eq!(released_bom.data.lines[0].qty_per, Decimal::from(2));
+
+            let draft_bom = MasterStore::get::<BomRecord>(conn, "BOM-US-01-ASM-DRAFT-DRAFT")?
+                .expect("draft bom exists");
+            assert_eq!(draft_bom.version, 2);
+            assert_eq!(draft_bom.data.lines[0].qty_per, Decimal::from(3));
+            Ok(())
+        })
+        .expect("read boms");
     }
 }

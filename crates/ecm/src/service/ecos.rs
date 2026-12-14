@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bomcad_cad_bridge::service::CompanyOnlyQuery;
+use bomcad_cad_bridge::service::{CompanyOnlyQuery, bump_revision_label};
 use bomcad_erp_core::{
     Authorizer, CompanyCode, EventEnvelope, EventFilter, EventStore, PartId, Permission, Revision,
     WbsId,
 };
 use bomcad_ledger::inventory_service::{
-    company_currency, enforce_read, enforce_write, list_all_master, resolve_company_code,
+    company_currency, enforce_read, enforce_write, enforce_write_any, list_all_master,
+    resolve_company_code,
 };
 use bomcad_master::{
     BomLineRecord, BomRecord, EcoBomChangeRecord, EcoRecord, EcoRoutingChangeRecord, ItemRecord,
@@ -48,6 +49,13 @@ pub const PERMS_ECO_EDIT: &[Permission] = &[Permission::EditEngineeringMaster, P
 pub const PERMS_ECO_CHECKLIST_WRITE: &[Permission] = &[
     Permission::EditEngineeringMaster,
     Permission::ManageQuality,
+    Permission::Admin,
+];
+
+pub const PERMS_SPECIAL_ORDER_REQUEST: &[Permission] = &[
+    Permission::WriteSales,
+    Permission::ConfigureQuote,
+    Permission::EditEngineeringMaster,
     Permission::Admin,
 ];
 
@@ -109,6 +117,32 @@ pub struct CreateEcoRequest {
     pub due_date: Option<String>,
     #[serde(default)]
     pub external_issue_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateSpecialOrderRequest {
+    #[serde(default)]
+    pub company: Option<String>,
+    pub part_id: String,
+    #[serde(default)]
+    pub from_rev: Option<String>,
+    #[serde(default)]
+    pub to_rev: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub sales_order_id: Option<String>,
+    #[serde(default)]
+    pub customer_id: Option<String>,
+    #[serde(default, alias = "cad_file_id")]
+    pub before_file_id: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -282,6 +316,13 @@ pub fn list_ecos(
     })))
 }
 
+fn trim_opt(opt: Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Creates a new draft ECO, capturing an immutable workflow snapshot when a workflow is attached.
 pub fn create_eco(
     db: &TenantDb,
@@ -290,8 +331,70 @@ pub fn create_eco(
 ) -> EcmServiceResult<EcmOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    enforce_write(lc, &company, None, Permission::EditEngineeringMaster)?;
+    enforce_write_any(lc, &company, None, PERMS_ECO_EDIT)?;
+    create_eco_inner(db, caller, company, req)
+}
 
+/// Creates a draft special-order ECO request in the `special_order_fast_track` lane with empty redlines.
+pub fn create_special_order_request(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    req: CreateSpecialOrderRequest,
+) -> EcmServiceResult<EcmOutcome> {
+    let lc = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
+    enforce_write_any(lc, &company, None, PERMS_SPECIAL_ORDER_REQUEST)?;
+
+    let _ = req.lane;
+    let from_rev = trim_opt(req.from_rev).unwrap_or_else(|| "A".to_string());
+    let to_rev = trim_opt(req.to_rev).unwrap_or_else(|| bump_revision_label(Some(&from_rev)));
+    let reason = match (trim_opt(req.reason), trim_opt(req.notes)) {
+        (Some(r), Some(n)) if !r.eq_ignore_ascii_case(&n) => Some(format!("{r}\n\n{n}")),
+        (Some(r), _) => Some(r),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
+
+    create_eco_inner(
+        db,
+        caller,
+        company.clone(),
+        CreateEcoRequest {
+            company: Some(company.as_str().to_string()),
+            eco_id: None,
+            part_id: req.part_id,
+            from_rev,
+            to_rev,
+            title: req.title,
+            reason,
+            process_kind: None,
+            before_file_id: req.before_file_id,
+            after_file_id: None,
+            affected_op_seq: None,
+            bom_changes: Vec::new(),
+            routing_changes: Vec::new(),
+            effective_date: None,
+            sales_order_id: req.sales_order_id,
+            customer_id: req.customer_id,
+            wbs_id: None,
+            source_ncr_id: None,
+            source_capa_id: None,
+            workflow_id: None,
+            lane: Some("special_order_fast_track".to_string()),
+            priority: req.priority,
+            assignee: None,
+            due_date: None,
+            external_issue_key: None,
+        },
+    )
+}
+
+fn create_eco_inner(
+    db: &TenantDb,
+    caller: &EcmCaller<'_>,
+    company: CompanyCode,
+    req: CreateEcoRequest,
+) -> EcmServiceResult<EcmOutcome> {
     let part_id = req.part_id.trim();
     if part_id.is_empty() {
         return Err(EcmServiceError::Validation(
@@ -330,13 +433,6 @@ pub fn create_eco(
             let seq = db.next_sequence(&format!("ECO-{}", company.as_str()))?;
             format!("ECO-{}-{seq:04}", Utc::now().format("%Y"))
         }
-    };
-
-    let trim_opt = |opt: Option<String>| -> Option<String> {
-        opt.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
     };
 
     let eco = EcoRecord {
@@ -1768,5 +1864,109 @@ mod tests {
             .expect("query approved events after peer completion");
         assert_eq!(events_after.len(), 1);
         assert_eq!(events_after[0].payload["approved_by"], "eng-peer");
+    }
+
+    #[test]
+    fn special_order_request_allows_sales_rep_forces_fast_track_and_blocks_auditor() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        db.with_writer_tx(|tx| MasterStore::init_schema(tx))
+            .expect("master schema");
+        let company = CompanyCode::new("US01");
+        let roots = test_roots();
+        let names = BTreeMap::new();
+        let resolver = |_: &str| None;
+
+        let sales_actor = actor_with("sales-1", "Sam Sales", Role::SalesRep, &company);
+        let auditor_actor = actor_with("aud-1", "Alex Auditor", Role::Auditor, &company);
+        let sales = make_caller(&sales_actor, false, &roots, &names, &resolver);
+        let sales_agent = make_caller(&sales_actor, true, &roots, &names, &resolver);
+        let auditor = make_caller(&auditor_actor, false, &roots, &names, &resolver);
+
+        let direct_eco_req: CreateEcoRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "part_id": "VALVE-100",
+            "from_rev": "A",
+            "to_rev": "B",
+            "title": "Direct master redline attempt",
+        }))
+        .expect("create eco request");
+        let direct_err =
+            create_eco(&db, &sales, direct_eco_req).expect_err("sales rep cannot author ECO");
+        assert!(is_forbidden(&direct_err), "unexpected error: {direct_err:?}");
+
+        let special_req: CreateSpecialOrderRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "part_id": "VALVE-100",
+            "title": "Custom flange port for SO-900",
+            "reason": "Customer manifold clearance",
+            "notes": "Ship with anodized finish",
+            "sales_order_id": "SO-900",
+            "customer_id": "CUST-42",
+            "cad_file_id": "FILE-000010",
+            "priority": "urgent",
+            "lane": "standard_ccb",
+            "bom_changes": [{ "action": "add", "part_id": "HACK-99" }],
+        }))
+        .expect("special order request");
+        let created = create_special_order_request(&db, &sales, special_req)
+            .expect("sales rep creates special-order request");
+        assert_eq!(created.data["eco"]["status"], "draft");
+        assert_eq!(created.data["eco"]["lane"], "special_order_fast_track");
+        assert_eq!(created.data["eco"]["from_rev"], "A");
+        assert_eq!(created.data["eco"]["to_rev"], "B");
+        assert_eq!(created.data["eco"]["sales_order_id"], "SO-900");
+        assert_eq!(created.data["eco"]["customer_id"], "CUST-42");
+        assert_eq!(created.data["eco"]["before_file_id"], "FILE-000010");
+        assert_eq!(
+            created.data["eco"]["reason"],
+            "Customer manifold clearance\n\nShip with anodized finish"
+        );
+        assert!(
+            created.data["eco"]
+                .get("bom_changes")
+                .and_then(|v| v.as_array())
+                .map_or(true, Vec::is_empty),
+            "special-order request should not carry bom_changes: {}",
+            created.data["eco"]
+        );
+        assert!(
+            created.data["eco"]
+                .get("routing_changes")
+                .and_then(|v| v.as_array())
+                .map_or(true, Vec::is_empty),
+            "special-order request should not carry routing_changes: {}",
+            created.data["eco"]
+        );
+        assert_eq!(created.notify_events.len(), 1);
+        assert_eq!(created.notify_events[0]["kind"], "eco.created");
+
+        let notes_only_req: CreateSpecialOrderRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "part_id": "VALVE-100",
+            "from_rev": "B",
+            "title": "Config quote tweak",
+            "notes": "Metric mounting holes",
+        }))
+        .expect("notes-only special order request");
+        let created_notes = create_special_order_request(&db, &sales, notes_only_req)
+            .expect("notes-only special-order request succeeds");
+        assert_eq!(created_notes.data["eco"]["from_rev"], "B");
+        assert_eq!(created_notes.data["eco"]["to_rev"], "C");
+        assert_eq!(created_notes.data["eco"]["reason"], "Metric mounting holes");
+        assert_eq!(created_notes.data["eco"]["lane"], "special_order_fast_track");
+
+        let auditor_req: CreateSpecialOrderRequest = serde_json::from_value(json!({
+            "company": "US01",
+            "part_id": "VALVE-100",
+            "title": "Auditor special-order attempt",
+        }))
+        .expect("auditor request");
+        let auditor_err = create_special_order_request(&db, &auditor, auditor_req.clone())
+            .expect_err("auditor cannot submit special-order request");
+        assert!(is_forbidden(&auditor_err), "unexpected error: {auditor_err:?}");
+
+        let agent_err = create_special_order_request(&db, &sales_agent, auditor_req)
+            .expect_err("agent token cannot submit special-order request");
+        assert!(is_forbidden(&agent_err), "unexpected error: {agent_err:?}");
     }
 }

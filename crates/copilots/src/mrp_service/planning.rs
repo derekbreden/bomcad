@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventEnvelope, EventStore, InMemoryEventStore, PartId, Permission, PlantId,
+    EventEnvelope, EventStore, InMemoryEventStore, PartId, PlantId,
 };
 use bomcad_ledger::{StockBucket, StockLedger};
 use bomcad_master::{
@@ -25,8 +25,8 @@ use crate::mrp_hydration::{hydrate_live_tenant_mrp, list_all_master_stored};
 use crate::service::resolve_company_code;
 
 use super::{
-    MrpCaller, MrpError, MrpOutcome, MrpResult, enforce_tenant_read, enforce_tenant_write,
-    parse_planning_date,
+    MrpCaller, MrpError, MrpOutcome, MrpResult, PERMS_MRP_RUN, enforce_tenant_read,
+    enforce_tenant_write_any, parse_planning_date,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -525,12 +525,7 @@ pub fn run_mrp(db: &TenantDb, caller: &MrpCaller, req: RunMrpRequest) -> MrpResu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PlantId::new);
-    enforce_tenant_write(
-        caller,
-        &company,
-        plant_filter.as_ref(),
-        Permission::RunSimulation,
-    )?;
+    enforce_tenant_write_any(caller, &company, plant_filter.as_ref(), PERMS_MRP_RUN)?;
 
     let planning_date = parse_planning_date(req.planning_date.as_deref())?;
     let hydrated = hydrate_live_tenant_mrp(
@@ -818,7 +813,9 @@ pub fn run_what_if(db: &TenantDb, caller: &MrpCaller, req: WhatIfRequest) -> Mrp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bomcad_erp_core::{Actor, CompanyCode, Currency, CustomerId, Qty, StorageLocation, Unit};
+    use bomcad_erp_core::{
+        Actor, CompanyCode, Currency, CustomerId, Qty, Role, StorageLocation, Unit,
+    };
     use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
     use bomcad_ledger::{LedgerService, MovementRequest};
     use bomcad_master::{
@@ -1053,5 +1050,90 @@ mod tests {
         assert_eq!(p200_row["net_available_qty"], "4");
         assert_eq!(p200_row["can_cover_shortage"], false);
         assert_eq!(p200_row["recommended_expedite_qty"], "4");
+    }
+
+    #[test]
+    fn run_mrp_rejects_auditor_and_allows_planner() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Planning RBAC Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: co.clone(),
+                    name: "Milwaukee".into(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed company and plant");
+
+        let mk_caller = |id: &str, role: Role| MrpCaller {
+            actor: Actor {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                roles: vec![role],
+                allowed_companies: vec![co.clone()],
+                allowed_plants: vec![],
+            },
+            is_agent: false,
+        };
+        let mk_req = || RunMrpRequest {
+            mode: "regenerative".into(),
+            company: Some("US01".into()),
+            plant: Some("P100".into()),
+            planning_date: Some("2026-12-14".into()),
+        };
+
+        for (name, role) in [
+            ("auditor", Role::Auditor),
+            ("engineer", Role::Engineer),
+            ("buyer", Role::Buyer),
+            ("sales", Role::SalesRep),
+        ] {
+            let err = run_mrp(&db, &mk_caller(name, role), mk_req())
+                .expect_err("non-planning role should be rejected");
+            assert!(
+                matches!(err, MrpError::Forbidden(_)),
+                "expected Forbidden for {name}, got {err:?}"
+            );
+        }
+
+        let planner_out = run_mrp(&db, &mk_caller("planner", Role::Planner), mk_req())
+            .expect("planner should be allowed to run MRP");
+        assert_eq!(planner_out.data["company"], "US01");
+
+        let admin_out = run_mrp(&db, &mk_caller("admin", Role::Admin), mk_req())
+            .expect("admin should be allowed to run MRP");
+        assert_eq!(admin_out.data["company"], "US01");
     }
 }

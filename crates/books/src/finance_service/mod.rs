@@ -31,6 +31,7 @@ use crate::reports::{
     CloseMonthRequest, JournalListRequest, PostManualJournalV2Request, ReopenMonthRequest,
     ReverseJournalRequest, build_schedule_f_report, close_month, dimension_profit_and_loss,
     financial_statements, list_journal_entries, post_manual_journal, reopen_month, reverse_journal,
+    workspace_fiscal_year_start_month,
 };
 use crate::tax_payroll::payroll_tax_filing_summary;
 use crate::types::{AccountingBasis, ActionSignOff};
@@ -650,8 +651,9 @@ pub fn get_trial_balance(
     let as_of = parse_optional_date(query.as_of.as_deref(), "as_of")?.unwrap_or_else(today_utc);
     let ws = open_books_workspace(db, tenant_dir, &company)?;
     let engine = build_finance_engine(&ws).map_err(map_books_err)?;
+    let fy_start_month = workspace_fiscal_year_start_month(&ws);
     let tb = engine
-        .trial_balance(ws.store(), ws.company(), as_of)
+        .trial_balance_with_fy_start(ws.store(), ws.company(), as_of, fy_start_month)
         .map_err(map_books_err)?;
     to_json(tb)
 }
@@ -1350,5 +1352,117 @@ mod tests {
             .map(|l| l.amount)
             .unwrap_or(Decimal::ZERO);
         assert_eq!(repairs_line_25, dec("3000.00"));
+    }
+
+    #[test]
+    fn get_trial_balance_honors_non_calendar_fiscal_year_start_month() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let company = CompanyCode::new("FYTB01");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::seed_coa_for_profile(tx, company.as_str(), BusinessProfile::AgFarm)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: company.clone(),
+                    legal_name: "April Fiscal Farms LLC".into(),
+                    business_profile: BusinessProfile::AgFarm,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 4,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let actor = Actor::system_admin("jerry");
+        let caller = FinanceCaller {
+            actor: &actor,
+            display_name: "Jerry Callahan",
+            is_agent: false,
+        };
+
+        for (date, reference, dr_acct, cr_acct, amount) in [
+            ("2025-04-15", "OPEN-CAP", "1100", "3000", "10000.00"),
+            ("2025-11-15", "FY25-REV", "1100", "4120", "2000.00"),
+            ("2026-02-15", "FY25-EXP", "6250", "1100", "500.00"),
+            ("2026-05-10", "FY26-REV", "1100", "4120", "5000.00"),
+        ] {
+            post_journal(
+                &db,
+                dir.path(),
+                caller,
+                json!({
+                    "company": "FYTB01",
+                    "date": date,
+                    "reference": reference,
+                    "memo": reference,
+                    "lines": [
+                        { "account": dr_acct, "debit": amount, "memo": reference },
+                        { "account": cr_acct, "credit": amount, "memo": reference }
+                    ]
+                }),
+            )
+            .unwrap();
+        }
+
+        let line_net = |tb: &Value, acct: &str| -> (Decimal, Decimal) {
+            tb["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["account"].as_str() == Some(acct))
+                .map(|l| {
+                    (
+                        dec(l["net_debit"].as_str().unwrap()),
+                        dec(l["net_credit"].as_str().unwrap()),
+                    )
+                })
+                .unwrap_or((Decimal::ZERO, Decimal::ZERO))
+        };
+
+        let tb_fy25_end = get_trial_balance(
+            &db,
+            dir.path(),
+            caller,
+            &TrialBalanceQuery {
+                company: Some("FYTB01".to_string()),
+                as_of: Some("2026-03-31".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(tb_fy25_end["is_balanced"], json!(true));
+        assert_eq!(line_net(&tb_fy25_end, "3100"), (Decimal::ZERO, Decimal::ZERO));
+        assert_eq!(line_net(&tb_fy25_end, "4120"), (Decimal::ZERO, dec("2000.00")));
+        assert_eq!(line_net(&tb_fy25_end, "6250"), (dec("500.00"), Decimal::ZERO));
+
+        let tb_fy26 = get_trial_balance(
+            &db,
+            dir.path(),
+            caller,
+            &TrialBalanceQuery {
+                company: Some("FYTB01".to_string()),
+                as_of: Some("2026-05-31".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(tb_fy26["is_balanced"], json!(true));
+        assert_eq!(line_net(&tb_fy26, "3100"), (Decimal::ZERO, dec("1500.00")));
+        assert_eq!(line_net(&tb_fy26, "6250"), (Decimal::ZERO, Decimal::ZERO));
+        assert_eq!(line_net(&tb_fy26, "4120"), (Decimal::ZERO, dec("5000.00")));
     }
 }

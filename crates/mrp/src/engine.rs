@@ -59,6 +59,7 @@ struct TrackedFirmedOrder {
     order: PlannedOrder,
     effective_due_date: NaiveDate,
     pulled_forward: bool,
+    credited_for_netting: bool,
 }
 
 /// Applies the part's [`LotSizingRule`] to a net requirement at `bucket_date`, returning
@@ -1696,6 +1697,7 @@ fn plan_single_segment(
             effective_due_date: order.due_date,
             order,
             pulled_forward: false,
+            credited_for_netting: false,
         })
         .collect();
 
@@ -1968,6 +1970,8 @@ fn plan_single_segment(
         let mut projected = initial_on_hand;
         let mut deferred_fence_supply = Decimal::ZERO;
         let mut fence_supply_applied = false;
+        let mut deferred_firmed_supply = Decimal::ZERO;
+        let mut deferred_pulled_firmed: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
         let kind = planned_order_kind(&part.make_or_buy);
 
         for &dt in &dates {
@@ -1982,6 +1986,23 @@ fn plan_single_segment(
                     })?;
                     deferred_fence_supply = Decimal::ZERO;
                     fence_supply_applied = true;
+                }
+            }
+            if !deferred_pulled_firmed.is_empty() {
+                let matured_dates: Vec<NaiveDate> = deferred_pulled_firmed
+                    .range(..=dt)
+                    .map(|(&d, _)| d)
+                    .collect();
+                for arrived_dt in matured_dates {
+                    if let Some(arrived_qty) = deferred_pulled_firmed.remove(&arrived_dt) {
+                        projected = projected.checked_add(arrived_qty).ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow applying expedited firmed supply for '{}'",
+                                part.part_id
+                            ))
+                        })?;
+                        deferred_firmed_supply = deferred_firmed_supply.saturating_sub(arrived_qty);
+                    }
                 }
             }
 
@@ -2031,6 +2052,7 @@ fn plan_single_segment(
                 }
             }
             let mut sup_f = Decimal::ZERO;
+            let mut arrived_credited_firmed = Decimal::ZERO;
             for tf in &tracked_firmed {
                 if !tf.pulled_forward && tf.order.due_date == dt {
                     sup_f = sup_f.checked_add(tf.order.qty).ok_or_else(|| {
@@ -2039,7 +2061,21 @@ fn plan_single_segment(
                             dt, part.part_id
                         ))
                     })?;
+                    if tf.credited_for_netting {
+                        arrived_credited_firmed = arrived_credited_firmed
+                            .checked_add(tf.order.qty)
+                            .ok_or_else(|| {
+                                ErpError::Validation(format!(
+                                    "numeric overflow settling credited firmed orders on {} for '{}'",
+                                    dt, part.part_id
+                                ))
+                            })?;
+                    }
                 }
+            }
+            if arrived_credited_firmed > Decimal::ZERO {
+                deferred_firmed_supply =
+                    deferred_firmed_supply.saturating_sub(arrived_credited_firmed);
             }
             let dem = demands_by_date.get(&dt).copied().unwrap_or(Decimal::ZERO);
 
@@ -2069,43 +2105,30 @@ fn plan_single_segment(
                     ))
                 })?;
 
-            let effective_projected = projected.checked_add(deferred_fence_supply).ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "numeric overflow computing effective projected stock for '{}'",
-                    part.part_id
-                ))
-            })?;
+            let effective_projected = projected
+                .checked_add(deferred_fence_supply)
+                .and_then(|v| v.checked_add(deferred_firmed_supply))
+                .ok_or_else(|| {
+                    ErpError::Validation(format!(
+                        "numeric overflow computing effective projected stock for '{}'",
+                        part.part_id
+                    ))
+                })?;
 
             if projected < Decimal::ZERO || effective_projected < Decimal::ZERO {
                 had_negative_projected_stock = true;
             }
 
             if effective_projected < seg_safety_stock {
-                let mut deficit =
+                let initial_effective_projected = effective_projected;
+                let initial_deficit =
                     seg_safety_stock.checked_sub(effective_projected).ok_or_else(|| {
                         ErpError::Validation(format!(
                             "numeric overflow computing net requirement for part '{}'",
                             part.part_id
                         ))
                     })?;
-
-                if seg_safety_stock > Decimal::ZERO && !ss_breach_dates.contains(&dt) {
-                    ss_breach_dates.insert(dt);
-                    part_exceptions.push(MrpException {
-                        part_id: part.part_id.clone(),
-                        kind: MrpExceptionKind::SafetyStockBreach,
-                        reference_id: format!("BUCKET-{dt}"),
-                        date: dt,
-                        recommended_date: None,
-                        qty: deficit,
-                        message: format!(
-                            "Projected stock ({effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}"
-                        ),
-                        plant: Some(part.plant.clone()),
-                        segment: key.segment.clone(),
-                        sap_exception_group: 8,
-                    });
-                }
+                let mut deficit = initial_deficit;
 
                 // Iterative `OMDU` Expedite: pull forward open scheduled receipts within
                 // `rescheduling_horizon_days` to cover `deficit` and suppress duplicate PLOs!
@@ -2160,8 +2183,10 @@ fn plan_single_segment(
                                     part.part_id
                                 ))
                             })?;
-                            let next_eff =
-                                projected.checked_add(deferred_fence_supply).ok_or_else(|| {
+                            let next_eff = projected
+                                .checked_add(deferred_fence_supply)
+                                .and_then(|v| v.checked_add(deferred_firmed_supply))
+                                .ok_or_else(|| {
                                     ErpError::Validation(format!(
                                         "numeric overflow recomputing effective balance for '{}'",
                                         part.part_id
@@ -2181,8 +2206,11 @@ fn plan_single_segment(
                     }
                 }
 
-                // Credit future firmed planned orders arriving within the rescheduling horizon
-                // so rescheduled firmed supply covers earlier deficits without spawning duplicates.
+                // Pull forward future firmed planned orders only when an earlier arrival date
+                // is feasible within lead time; defer un-expeditable firmed supply so projected
+                // stock and shortage exceptions reflect the actual stockout window.
+                let mut firmed_covered_shortage = false;
+                let mut unexpeditable_firmed_ref: Option<(String, NaiveDate)> = None;
                 if deficit > Decimal::ZERO && !tracked_firmed.is_empty() {
                     let firmed_horizon_days = if plan.rescheduling_horizon_days > 0 {
                         i64::from(plan.rescheduling_horizon_days).max(effective_lead_days)
@@ -2190,53 +2218,145 @@ fn plan_single_segment(
                         effective_lead_days.max(14)
                     };
                     let firmed_horizon_end = cal.add_working_days(dt, firmed_horizon_days);
+                    let earliest_feasible =
+                        cal.add_working_days(plan.planning_date, effective_lead_days);
+                    let cur_balance_before_firmed = projected
+                        .checked_add(deferred_fence_supply)
+                        .and_then(|v| v.checked_add(deferred_firmed_supply))
+                        .ok_or_else(|| {
+                            ErpError::Validation(format!(
+                                "numeric overflow computing balance before firmed netting for '{}'",
+                                part.part_id
+                            ))
+                        })?;
+                    let mut remaining_stockout = if cur_balance_before_firmed < Decimal::ZERO {
+                        -cur_balance_before_firmed
+                    } else {
+                        Decimal::ZERO
+                    };
+
                     for tf in &mut tracked_firmed {
                         if deficit <= Decimal::ZERO {
                             break;
                         }
-                        if tf.pulled_forward {
+                        if tf.pulled_forward || tf.credited_for_netting {
                             continue;
                         }
                         if tf.order.due_date > dt && tf.order.due_date <= firmed_horizon_end {
-                            tf.pulled_forward = true;
-                            tf.effective_due_date = dt;
                             let orig_dt = tf.order.due_date;
                             let f_qty = tf.order.qty;
+                            let rec_date = dt.max(earliest_feasible);
+                            let can_expedite =
+                                tf.order.start_date > plan.planning_date && rec_date < orig_dt;
                             if let Some((_, net_delta)) =
                                 bucket_net_changes.iter_mut().find(|(d, _)| *d == orig_dt)
                             {
                                 *net_delta = net_delta.saturating_sub(f_qty);
                             }
-                            if tf.order.start_date > plan.planning_date {
-                                let earliest_feasible =
-                                    cal.add_working_days(plan.planning_date, effective_lead_days);
-                                let rec_date = dt.max(earliest_feasible);
-                                if rec_date < orig_dt {
+
+                            if can_expedite {
+                                tf.pulled_forward = true;
+                                tf.effective_due_date = rec_date;
+                                part_exceptions.push(MrpException {
+                                    part_id: part.part_id.clone(),
+                                    kind: MrpExceptionKind::Expedite,
+                                    reference_id: tf.order.id.clone(),
+                                    date: orig_dt,
+                                    recommended_date: Some(rec_date),
+                                    qty: f_qty,
+                                    message: format!(
+                                        "Expedite firmed planned order '{}' from {} to {} to cover earlier deficit",
+                                        tf.order.id, orig_dt, rec_date
+                                    ),
+                                    plant: Some(part.plant.clone()),
+                                    segment: key.segment.clone(),
+                                    sap_exception_group: 4,
+                                });
+                                if rec_date <= dt {
+                                    projected = projected.checked_add(f_qty).ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "numeric overflow applying firmed order supply for '{}'",
+                                            part.part_id
+                                        ))
+                                    })?;
+                                    remaining_stockout = remaining_stockout.saturating_sub(f_qty);
+                                } else {
+                                    deferred_firmed_supply = deferred_firmed_supply
+                                        .checked_add(f_qty)
+                                        .ok_or_else(|| {
+                                            ErpError::Validation(format!(
+                                                "numeric overflow deferring expedited firmed supply for '{}'",
+                                                part.part_id
+                                            ))
+                                        })?;
+                                    let entry = deferred_pulled_firmed.entry(rec_date).or_default();
+                                    *entry = entry.checked_add(f_qty).ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "numeric overflow recording expedited firmed arrival for '{}'",
+                                            part.part_id
+                                        ))
+                                    })?;
+                                    if remaining_stockout > Decimal::ZERO {
+                                        let covered = remaining_stockout.min(f_qty);
+                                        remaining_stockout -= covered;
+                                        firmed_covered_shortage = true;
+                                        part_exceptions.push(MrpException {
+                                            part_id: part.part_id.clone(),
+                                            kind: MrpExceptionKind::Shortage,
+                                            reference_id: tf.order.id.clone(),
+                                            date: dt,
+                                            recommended_date: Some(rec_date),
+                                            qty: covered,
+                                            message: format!(
+                                                "Shortage on {} for '{}': expedited firmed order '{}' earliest receipt is {}",
+                                                dt, part.part_id, tf.order.id, rec_date
+                                            ),
+                                            plant: Some(part.plant.clone()),
+                                            segment: key.segment.clone(),
+                                            sap_exception_group: 7,
+                                        });
+                                    } else if unexpeditable_firmed_ref.is_none() {
+                                        unexpeditable_firmed_ref =
+                                            Some((tf.order.id.clone(), rec_date));
+                                    }
+                                }
+                            } else {
+                                tf.credited_for_netting = true;
+                                deferred_firmed_supply =
+                                    deferred_firmed_supply.checked_add(f_qty).ok_or_else(|| {
+                                        ErpError::Validation(format!(
+                                            "numeric overflow deferring firmed order supply for '{}'",
+                                            part.part_id
+                                        ))
+                                    })?;
+                                if remaining_stockout > Decimal::ZERO {
+                                    let covered = remaining_stockout.min(f_qty);
+                                    remaining_stockout -= covered;
+                                    firmed_covered_shortage = true;
                                     part_exceptions.push(MrpException {
                                         part_id: part.part_id.clone(),
-                                        kind: MrpExceptionKind::Expedite,
+                                        kind: MrpExceptionKind::Shortage,
                                         reference_id: tf.order.id.clone(),
-                                        date: orig_dt,
-                                        recommended_date: Some(rec_date),
-                                        qty: f_qty,
+                                        date: dt,
+                                        recommended_date: Some(orig_dt),
+                                        qty: covered,
                                         message: format!(
-                                            "Expedite firmed planned order '{}' from {} to {} to cover earlier deficit",
-                                            tf.order.id, orig_dt, rec_date
+                                            "Shortage on {} for '{}': firmed planned order '{}' cannot be expedited earlier than {}",
+                                            dt, part.part_id, tf.order.id, orig_dt
                                         ),
                                         plant: Some(part.plant.clone()),
                                         segment: key.segment.clone(),
-                                        sap_exception_group: 4,
+                                        sap_exception_group: 7,
                                     });
+                                } else if unexpeditable_firmed_ref.is_none() {
+                                    unexpeditable_firmed_ref = Some((tf.order.id.clone(), orig_dt));
                                 }
                             }
-                            projected = projected.checked_add(f_qty).ok_or_else(|| {
-                                ErpError::Validation(format!(
-                                    "numeric overflow applying firmed order supply for '{}'",
-                                    part.part_id
-                                ))
-                            })?;
-                            let next_eff =
-                                projected.checked_add(deferred_fence_supply).ok_or_else(|| {
+
+                            let next_eff = projected
+                                .checked_add(deferred_fence_supply)
+                                .and_then(|v| v.checked_add(deferred_firmed_supply))
+                                .ok_or_else(|| {
                                     ErpError::Validation(format!(
                                         "numeric overflow recomputing effective balance for '{}'",
                                         part.part_id
@@ -2258,6 +2378,28 @@ fn plan_single_segment(
 
                 // If expediting open PO(s) or crediting firmed orders covered the deficit, skip emitting a new order.
                 if deficit <= Decimal::ZERO {
+                    if firmed_covered_shortage {
+                        ss_breach_dates.insert(dt);
+                    } else if seg_safety_stock > Decimal::ZERO
+                        && !ss_breach_dates.contains(&dt)
+                        && let Some((firmed_id, arrival_dt)) = unexpeditable_firmed_ref
+                    {
+                        ss_breach_dates.insert(dt);
+                        part_exceptions.push(MrpException {
+                            part_id: part.part_id.clone(),
+                            kind: MrpExceptionKind::SafetyStockBreach,
+                            reference_id: firmed_id.clone(),
+                            date: dt,
+                            recommended_date: Some(arrival_dt),
+                            qty: initial_deficit,
+                            message: format!(
+                                "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}; firmed order '{firmed_id}' arrives {arrival_dt}"
+                            ),
+                            plant: Some(part.plant.clone()),
+                            segment: key.segment.clone(),
+                            sap_exception_group: 8,
+                        });
+                    }
                     continue;
                 }
 
@@ -2333,6 +2475,7 @@ fn plan_single_segment(
                 // `HB`/`WB`/`MB`/`EX`/`FX`/`BSTRF` rounding, `BSTMI` min lot, and `BSTMA` max lot!
                 let cur_eff_projected = projected
                     .checked_add(deferred_fence_supply)
+                    .and_then(|v| v.checked_add(deferred_firmed_supply))
                     .unwrap_or(effective_projected);
                 let (lots, exact_good_match_total) = match effective_policy {
                     LotSizingPolicy::PeriodOfSupply(_)
@@ -2424,6 +2567,7 @@ fn plan_single_segment(
                         (total_gross_emitted / scrap_factor).round_dp(6)
                     };
 
+                let plo_start_idx = part_planned_orders.len();
                 for lot_qty in lots {
                     emit_planned_order_with_sourcing(
                         plan,
@@ -2445,6 +2589,52 @@ fn plan_single_segment(
                         &mut part_exceptions,
                         outcome,
                     )?;
+                }
+
+                let first_emitted_plo_id = part_planned_orders
+                    .get(plo_start_idx)
+                    .map(|o| o.id.clone());
+                if seg_safety_stock > Decimal::ZERO && !ss_breach_dates.contains(&dt) {
+                    ss_breach_dates.insert(dt);
+                    match first_emitted_plo_id {
+                        Some(plo_id) => {
+                            if !fenced
+                                && start_date >= plan.planning_date
+                                && !firmed_covered_shortage
+                            {
+                                part_exceptions.push(MrpException {
+                                    part_id: part.part_id.clone(),
+                                    kind: MrpExceptionKind::SafetyStockBreach,
+                                    reference_id: plo_id,
+                                    date: dt,
+                                    recommended_date: None,
+                                    qty: initial_deficit,
+                                    message: format!(
+                                        "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}"
+                                    ),
+                                    plant: Some(part.plant.clone()),
+                                    segment: key.segment.clone(),
+                                    sap_exception_group: 8,
+                                });
+                            }
+                        }
+                        None => {
+                            part_exceptions.push(MrpException {
+                                part_id: part.part_id.clone(),
+                                kind: MrpExceptionKind::SafetyStockBreach,
+                                reference_id: format!("BUCKET-{dt}"),
+                                date: dt,
+                                recommended_date: None,
+                                qty: initial_deficit,
+                                message: format!(
+                                    "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}"
+                                ),
+                                plant: Some(part.plant.clone()),
+                                segment: key.segment.clone(),
+                                sap_exception_group: 8,
+                            });
+                        }
+                    }
                 }
 
                 if fenced {
@@ -4408,6 +4598,244 @@ mod tests {
             }),
             "future firmed order with start slack should emit feasible Expedite: {:?}",
             out.exceptions
+        );
+    }
+
+    #[test]
+    fn unexpeditable_firmed_order_emits_shortage_when_safety_stock_is_zero() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let planning_date = ymd(2026, 12, 14);
+        // Lead time 7 working days puts earliest feasible receipt at 2026-12-23, past orig due 2026-12-21.
+        let orig_due = ymd(2026, 12, 21);
+
+        let firmed = PlannedOrder {
+            id: "PLO-FIRM-LOCKED-01".to_string(),
+            part_id: PartId::new("SHAFT-LOCKED"),
+            plant: PlantId::new("P100"),
+            kind: PlannedOrderKind::Buy,
+            llc: 0,
+            start_date: ymd(2026, 12, 15),
+            due_date: orig_due,
+            qty: Decimal::from(10),
+            estimated_cost: Decimal::from(500),
+        };
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(MrpPartV2::new(
+                "SHAFT-LOCKED",
+                "P100",
+                MakeOrBuyV2::Buy,
+                7,
+                Decimal::from(50),
+            ))
+            .with_firmed_planned_orders(vec![firmed.clone()]);
+        input.independent_demands = vec![IndependentDemand {
+            id: "SO-LOCKED-1".to_string(),
+            part_id: PartId::new("SHAFT-LOCKED"),
+            plant: PlantId::new("P100"),
+            source: DemandSource::SalesOrder,
+            due_date: planning_date,
+            qty: Decimal::from(10),
+        }];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+
+        let orders: Vec<&PlannedOrder> = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("SHAFT-LOCKED"))
+            .collect();
+        assert_eq!(orders.len(), 1, "{orders:?}");
+        assert_eq!(orders[0].id, firmed.id);
+
+        assert!(
+            !out.exceptions
+                .iter()
+                .any(|e| e.reference_id == firmed.id && e.kind == MrpExceptionKind::Expedite),
+            "infeasible expedite should not emit Expedite: {:?}",
+            out.exceptions
+        );
+        assert!(
+            out.exceptions.iter().any(|e| {
+                e.part_id == PartId::new("SHAFT-LOCKED")
+                    && e.reference_id == firmed.id
+                    && e.kind == MrpExceptionKind::Shortage
+                    && e.date == planning_date
+                    && e.recommended_date == Some(orig_due)
+                    && e.qty == Decimal::from(10)
+                    && e.sap_exception_group == 7
+            }),
+            "un-expeditable firmed order must surface line-down Shortage: {:?}",
+            out.exceptions
+        );
+
+        let md04 = out
+            .md04
+            .get(&PartId::new("SHAFT-LOCKED"))
+            .expect("md04 for SHAFT-LOCKED");
+        assert!(
+            md04.rows
+                .iter()
+                .any(|r| r.date == planning_date && r.available_qty == Decimal::from(-10)),
+            "MD04 should reflect negative balance before firmed receipt arrives: {:?}",
+            md04.rows
+        );
+    }
+
+    #[test]
+    fn expeditable_firmed_order_pulls_forward_and_emits_expedite() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let planning_date = ymd(2026, 12, 14);
+        let demand_date = ymd(2026, 12, 23);
+        let firmed_due = ymd(2027, 1, 8);
+
+        let firmed = PlannedOrder {
+            id: "PLO-FIRM-EXP-01".to_string(),
+            part_id: PartId::new("ROTOR-EXP"),
+            plant: PlantId::new("P100"),
+            kind: PlannedOrderKind::Buy,
+            llc: 0,
+            start_date: ymd(2027, 1, 1),
+            due_date: firmed_due,
+            qty: Decimal::from(8),
+            estimated_cost: Decimal::from(400),
+        };
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(MrpPartV2::new(
+                "ROTOR-EXP",
+                "P100",
+                MakeOrBuyV2::Buy,
+                5,
+                Decimal::from(50),
+            ))
+            .with_firmed_planned_orders(vec![firmed.clone()]);
+        input.independent_demands = vec![IndependentDemand {
+            id: "SO-EXP-1".to_string(),
+            part_id: PartId::new("ROTOR-EXP"),
+            plant: PlantId::new("P100"),
+            source: DemandSource::SalesOrder,
+            due_date: demand_date,
+            qty: Decimal::from(8),
+        }];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+
+        let orders: Vec<&PlannedOrder> = out
+            .planned_orders
+            .iter()
+            .filter(|o| o.part_id == PartId::new("ROTOR-EXP"))
+            .collect();
+        assert_eq!(orders.len(), 1, "{orders:?}");
+        assert!(
+            out.exceptions.iter().any(|e| {
+                e.reference_id == firmed.id
+                    && e.kind == MrpExceptionKind::Expedite
+                    && e.date == firmed_due
+                    && e.recommended_date == Some(demand_date)
+            }),
+            "feasible firmed pull-forward should emit Expedite: {:?}",
+            out.exceptions
+        );
+        assert!(
+            !out.exceptions
+                .iter()
+                .any(|e| e.part_id == PartId::new("ROTOR-EXP") && e.kind == MrpExceptionKind::Shortage),
+            "on-time firmed expedite should not emit Shortage: {:?}",
+            out.exceptions
+        );
+    }
+
+    #[test]
+    fn bucket_covered_by_generated_planned_order_omits_duplicate_bucket_alert() {
+        let cal = BusinessCalendar::standard_mon_fri("STD");
+        let planning_date = ymd(2026, 12, 14);
+
+        let mut input = MrpV2Input::new(planning_date, cal)
+            .with_part(
+                MrpPartV2::new("SPOOL-LATE", "P100", MakeOrBuyV2::Buy, 7, Decimal::from(92))
+                    .with_safety_stock(Decimal::from(15)),
+            )
+            .with_part(
+                MrpPartV2::new("SPOOL-ONTIME", "P100", MakeOrBuyV2::Buy, 2, Decimal::from(92))
+                    .with_safety_stock(Decimal::from(15)),
+            )
+            .with_plant_stock("SPOOL-LATE", "P100", Decimal::from(18))
+            .with_plant_stock("SPOOL-ONTIME", "P100", Decimal::from(18));
+
+        input.independent_demands = vec![
+            // Inside 7-day lead time: generates a past-due PLO carrying its own PastDue + Shortage.
+            IndependentDemand {
+                id: "SO-LATE".to_string(),
+                part_id: PartId::new("SPOOL-LATE"),
+                plant: PlantId::new("P100"),
+                source: DemandSource::SalesOrder,
+                due_date: ymd(2026, 12, 18),
+                qty: Decimal::from(6),
+            },
+            // Outside 2-day lead time: generates an on-time PLO covering the safety-stock dip.
+            IndependentDemand {
+                id: "SO-ONTIME".to_string(),
+                part_id: PartId::new("SPOOL-ONTIME"),
+                plant: PlantId::new("P100"),
+                source: DemandSource::SalesOrder,
+                due_date: ymd(2026, 12, 24),
+                qty: Decimal::from(6),
+            },
+        ];
+
+        let out = run_mrp_v2(&input).expect("run mrp");
+
+        let late_plo = out
+            .planned_orders
+            .iter()
+            .find(|o| o.part_id == PartId::new("SPOOL-LATE"))
+            .expect("generated PLO for SPOOL-LATE");
+        let late_excs: Vec<&MrpException> = out
+            .exceptions
+            .iter()
+            .filter(|e| e.part_id == PartId::new("SPOOL-LATE"))
+            .collect();
+        assert!(
+            !late_excs.iter().any(|e| e.reference_id.starts_with("BUCKET-")),
+            "generated PLO bucket must not emit duplicate BUCKET alert: {late_excs:?}"
+        );
+        assert!(
+            !late_excs
+                .iter()
+                .any(|e| e.kind == MrpExceptionKind::SafetyStockBreach),
+            "past-due PLO bucket already carries Shortage/PastDue without duplicate SafetyStockBreach: {late_excs:?}"
+        );
+        assert!(
+            late_excs
+                .iter()
+                .any(|e| e.reference_id == late_plo.id && e.kind == MrpExceptionKind::Shortage),
+            "expected Shortage linked to generated PLO '{}': {late_excs:?}",
+            late_plo.id
+        );
+
+        let ontime_plo = out
+            .planned_orders
+            .iter()
+            .find(|o| o.part_id == PartId::new("SPOOL-ONTIME"))
+            .expect("generated PLO for SPOOL-ONTIME");
+        let ontime_excs: Vec<&MrpException> = out
+            .exceptions
+            .iter()
+            .filter(|e| e.part_id == PartId::new("SPOOL-ONTIME"))
+            .collect();
+        assert!(
+            !ontime_excs
+                .iter()
+                .any(|e| e.reference_id.starts_with("BUCKET-")),
+            "on-time generated PLO bucket must not emit BUCKET alert: {ontime_excs:?}"
+        );
+        assert!(
+            ontime_excs.iter().any(|e| {
+                e.reference_id == ontime_plo.id && e.kind == MrpExceptionKind::SafetyStockBreach
+            }),
+            "on-time safety-stock breach should reference generated PLO '{}': {ontime_excs:?}",
+            ontime_plo.id
         );
     }
 }

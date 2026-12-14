@@ -2,10 +2,10 @@ use axum::http::StatusCode;
 use bomcad_cad_bridge::service::CompanyOnlyQuery;
 use bomcad_ecm::service::compare::{CompareEcoRequest, compare_eco};
 use bomcad_ecm::service::ecos::{
-    CreateEcoRequest, LinkEcoSalesOrderRequest, ListEcosQuery, PatchEcoChecklistItemRequest,
-    PatchEcoRequest, PostEcoCommentRequest, create_comment, create_eco, get_eco_detail,
-    get_special_order_impact, link_sales_order, list_comments, list_ecos, patch_checklist_item,
-    patch_eco,
+    CreateEcoRequest, CreateSpecialOrderRequest, LinkEcoSalesOrderRequest, ListEcosQuery,
+    PatchEcoChecklistItemRequest, PatchEcoRequest, PostEcoCommentRequest, create_comment,
+    create_eco, create_special_order_request, get_eco_detail, get_special_order_impact,
+    link_sales_order, list_comments, list_ecos, patch_checklist_item, patch_eco,
 };
 use bomcad_ecm::service::implement::{
     ImplementEcoRequest, PushWorkOrdersEcoRequest, implement_eco, push_work_orders,
@@ -195,6 +195,27 @@ impl ApiSchema for CreateEcoRequest {
                 ("assignee", String::schema(r), false),
                 ("due_date", String::schema(r), false),
                 ("external_issue_key", String::schema(r), false),
+            ])
+        })
+    }
+}
+
+impl ApiSchema for CreateSpecialOrderRequest {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("CreateSpecialOrderRequest", |r| {
+            object_schema(vec![
+                ("company", String::schema(r), false),
+                ("part_id", String::schema(r), true),
+                ("from_rev", String::schema(r), false),
+                ("to_rev", String::schema(r), false),
+                ("title", String::schema(r), true),
+                ("reason", String::schema(r), false),
+                ("notes", String::schema(r), false),
+                ("sales_order_id", String::schema(r), false),
+                ("customer_id", String::schema(r), false),
+                ("before_file_id", String::schema(r), false),
+                ("priority", String::schema(r), false),
+                ("lane", String::schema(r), false),
             ])
         })
     }
@@ -422,6 +443,16 @@ pub async fn post_ecm_eco(
     JsonBody(body): JsonBody<CreateEcoRequest>,
 ) -> ApiCreatedResult<JsonValue> {
     let outcome = with_ecm_caller(&ctx, |caller| create_eco(&ctx.db, caller, body))?;
+    Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
+}
+
+pub async fn post_ecm_special_order_request(
+    ctx: TenantContext,
+    JsonBody(body): JsonBody<CreateSpecialOrderRequest>,
+) -> ApiCreatedResult<JsonValue> {
+    let outcome = with_ecm_caller(&ctx, |caller| {
+        create_special_order_request(&ctx.db, caller, body)
+    })?;
     Ok(ApiCreated::new(ctx.emit_events(outcome.data, outcome.notify_events)).with_tenant(ctx.tenant()))
 }
 

@@ -59,6 +59,33 @@ pub struct DispatchCm25Request {
     pub reason: Option<String>,
 }
 
+fn resolve_cm25_dispatch_dates(
+    old_start: NaiveDate,
+    old_due: NaiveDate,
+    new_start_opt: Option<NaiveDate>,
+    new_due_opt: Option<NaiveDate>,
+) -> MrpResult<(NaiveDate, NaiveDate)> {
+    let span = (old_due - old_start).num_days().max(0);
+    let final_start = new_start_opt.unwrap_or_else(|| {
+        new_due_opt
+            .map(|d| d - Duration::days(span))
+            .unwrap_or(old_start)
+    });
+    let final_due = new_due_opt.unwrap_or_else(|| {
+        if final_start > old_due {
+            final_start + Duration::days(span)
+        } else {
+            old_due
+        }
+    });
+    if final_start > final_due {
+        return Err(MrpError::Validation(format!(
+            "start_date ({final_start}) cannot be after due_date ({final_due})"
+        )));
+    }
+    Ok((final_start, final_due))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_cm25_order_override(
     cfg: &ApsConfig,
@@ -538,19 +565,8 @@ pub fn dispatch_cm25(
                 )));
             }
             enforce_tenant_write(caller, &company, Some(&pl), Permission::ReleaseProduction)?;
-            let span = (old_due - old_start).num_days().max(0);
-            let final_start = new_start_opt.unwrap_or_else(|| {
-                new_due_opt
-                    .map(|d| d - Duration::days(span))
-                    .unwrap_or(old_start)
-            });
-            let final_due = new_due_opt.unwrap_or_else(|| {
-                if final_start > old_due {
-                    final_start + Duration::days(span)
-                } else {
-                    old_due
-                }
-            });
+            let (final_start, final_due) =
+                resolve_cm25_dispatch_dates(old_start, old_due, new_start_opt, new_due_opt)?;
             if final_start != old_start || final_due != old_due {
                 if event_wo.is_some() {
                     ops.reschedule_work_order(
@@ -633,19 +649,8 @@ pub fn dispatch_cm25(
                 )));
             }
             enforce_tenant_write(caller, &company, Some(&pl), Permission::ReleaseProduction)?;
-            let span = (old_due - old_start).num_days().max(0);
-            let final_start = new_start_opt.unwrap_or_else(|| {
-                new_due_opt
-                    .map(|d| d - Duration::days(span))
-                    .unwrap_or(old_start)
-            });
-            let final_due = new_due_opt.unwrap_or_else(|| {
-                if final_start > old_due {
-                    final_start + Duration::days(span)
-                } else {
-                    old_due
-                }
-            });
+            let (final_start, final_due) =
+                resolve_cm25_dispatch_dates(old_start, old_due, new_start_opt, new_due_opt)?;
             let firmed_rec = PlannedOrderRecord {
                 id: plo_id.clone(),
                 company: company.clone(),
@@ -757,4 +762,201 @@ pub fn dispatch_cm25(
             "actor": caller.actor.id,
         })],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, EventFilter, Revision};
+    use bomcad_master::{
+        BusinessProfile, CompanyRecord, PlantRecord, PostalAddress, WorkOrderStatus,
+    };
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+
+    #[test]
+    fn dispatch_cm25_rejects_start_after_due_for_planned_and_work_orders() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let plant = PlantId::new("P100");
+        let caller = MrpCaller {
+            actor: Actor::system_admin("planner-1"),
+            is_agent: false,
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "CM25 Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: plant.clone(),
+                    company: co.clone(),
+                    name: "Milwaukee".into(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &WorkCenterRecord {
+                    id: "WC-ASM-01".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    code: "WC-ASM-01".into(),
+                    name: "Assembly Bench".into(),
+                    daily_capacity_minutes: 480,
+                    shifts_per_day: 1,
+                    machine_count: 1,
+                    labor_rate_per_hr: Decimal::from(60),
+                    setup_rate_per_hr: None,
+                    machine_overhead_rate_per_hr: Decimal::from(40),
+                    alternate_wc_id: None,
+                    equipment_ids: Vec::new(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlannedOrderRecord {
+                    id: "PLO-CM25-01".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    part_id: PartId::new("VALVE-01"),
+                    segment: None,
+                    kind: MasterPlannedOrderKind::Make,
+                    qty: Decimal::from(10),
+                    start_date: d(2026, 6, 10),
+                    due_date: d(2026, 6, 15),
+                    firmed: true,
+                    root_pegging_ref: None,
+                    source_plant: None,
+                    status: PlannedOrderStatus::Firmed,
+                    converted_ref: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-CM25-01".into(),
+                    company: co.clone(),
+                    plant_id: plant.clone(),
+                    item_id: PartId::new("VALVE-01"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(10),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 6, 10),
+                    due_date: d(2026, 6, 15),
+                    status: WorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed CM25 fixture");
+
+        let plo_err = dispatch_cm25(
+            &db,
+            &caller,
+            DispatchCm25Request {
+                company: Some("US01".into()),
+                work_order_id: None,
+                planned_order_id: Some("PLO-CM25-01".into()),
+                work_center_id: "WC-ASM-01".into(),
+                op_seq: Some(10),
+                start_date: Some("2026-06-20".into()),
+                due_date: Some("2026-06-15".into()),
+                planning_date: Some("2026-06-01".into()),
+                reason: Some("Invalid inverted range".into()),
+            },
+        )
+        .expect_err("start_date > due_date on planned order should be rejected");
+        assert!(
+            matches!(plo_err, MrpError::Validation(_)),
+            "expected Validation error for planned order, got {plo_err:?}"
+        );
+
+        let wo_err = dispatch_cm25(
+            &db,
+            &caller,
+            DispatchCm25Request {
+                company: Some("US01".into()),
+                work_order_id: Some("WO-CM25-01".into()),
+                planned_order_id: None,
+                work_center_id: "WC-ASM-01".into(),
+                op_seq: Some(10),
+                start_date: Some("2026-06-20".into()),
+                due_date: Some("2026-06-15".into()),
+                planning_date: Some("2026-06-01".into()),
+                reason: Some("Invalid inverted range".into()),
+            },
+        )
+        .expect_err("start_date > due_date on work order should be rejected");
+        assert!(
+            matches!(wo_err, MrpError::Validation(_)),
+            "expected Validation error for work order, got {wo_err:?}"
+        );
+
+        let stored_plo = db
+            .with_reader(|conn| MasterStore::get::<PlannedOrderRecord>(conn, "PLO-CM25-01"))
+            .expect("read PLO")
+            .expect("PLO exists")
+            .data;
+        assert_eq!(stored_plo.start_date, d(2026, 6, 10));
+        assert_eq!(stored_plo.due_date, d(2026, 6, 15));
+
+        let stored_wo = db
+            .with_reader(|conn| MasterStore::get::<WorkOrderRecord>(conn, "WO-CM25-01"))
+            .expect("read WO")
+            .expect("WO exists")
+            .data;
+        assert_eq!(stored_wo.start_date, d(2026, 6, 10));
+        assert_eq!(stored_wo.due_date, d(2026, 6, 15));
+
+        let events = db.query(&EventFilter::default()).expect("query events");
+        assert!(
+            events.is_empty(),
+            "rejected CM25 dispatches should not append override events: {events:?}"
+        );
+    }
 }

@@ -1683,6 +1683,36 @@ components:
         - customer_id
         - title
       type: object
+    CreateSpecialOrderRequest:
+      properties:
+        before_file_id:
+          type: string
+        company:
+          type: string
+        customer_id:
+          type: string
+        from_rev:
+          type: string
+        lane:
+          type: string
+        notes:
+          type: string
+        part_id:
+          type: string
+        priority:
+          type: string
+        reason:
+          type: string
+        sales_order_id:
+          type: string
+        title:
+          type: string
+        to_rev:
+          type: string
+      required:
+        - part_id
+        - title
+      type: object
     CreateSprintRequest:
       properties:
         end_date:
@@ -7276,7 +7306,8 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - write_draft
+          - edit_engineering_master
+          - admin
   /api/tenants/{tenant}/configurator/configure:
     post:
       operationId: configure_variant
@@ -10369,6 +10400,52 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
+          - edit_engineering_master
+          - admin
+  /api/tenants/{tenant}/ecm/special-order-requests:
+    post:
+      operationId: create_ecm_special_order_request
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/CreateSpecialOrderRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data: {}
+                    type: object
+          description: Created
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Submit a sales special-order engineering change request into the Engineering draft ECO queue
+      tags:
+        - ecm
+      x-bomcad-access:
+        allow_agent: false
+        kind: tenant
+        permissions:
+          - write_sales
+          - configure_quote
           - edit_engineering_master
           - admin
   /api/tenants/{tenant}/ecm/workflows:
@@ -17988,7 +18065,10 @@ paths:
         allow_agent: false
         kind: tenant
         permissions:
-          - run_simulation
+          - edit_planning_params
+          - release_production
+          - manage_master_data
+          - admin
   /api/tenants/{tenant}/mrp/what-if:
     post:
       operationId: run_mrp_what_if

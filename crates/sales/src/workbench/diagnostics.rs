@@ -571,8 +571,96 @@ fn evaluate_order_with_snapshot(
     let open_so_backlog = (other_open_so_backlog + this_order_open_value).round_dp(2);
     let total_exposure = (open_ar_estimate + open_so_backlog).round_dp(2);
 
+    let payer_credit_hold = payer_customer.is_some_and(|c| c.credit_hold);
+    let payer_credit_limit = payer_customer.and_then(|c| c.credit_limit);
+    let payer_label = payer_customer
+        .map(|c| c.name.as_str())
+        .unwrap_or(payer_id.as_str());
+    let all_lines_shipped = !order.lines.is_empty()
+        && order
+            .lines
+            .iter()
+            .all(|l| l.qty_ordered > Decimal::ZERO && l.qty_shipped >= l.qty_ordered);
+    let is_fulfilled = matches!(
+        order.status,
+        SalesOrderStatus::Shipped | SalesOrderStatus::Invoiced | SalesOrderStatus::Closed
+    ) || (order.status != SalesOrderStatus::Cancelled && all_lines_shipped);
+
+    let customer_summary = SalesOrderCustomerSummary {
+        id: order.customer_id.as_str().to_string(),
+        name: customer
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| order.customer_id.as_str().to_string()),
+        payer_id: payer_id.as_str().to_string(),
+        payer_name: payer_label.to_string(),
+        credit_limit: payer_credit_limit.map(|d| d.round_dp(2).to_string()),
+        credit_hold: !is_fulfilled && payer_credit_hold,
+        open_ar_estimate: open_ar_estimate.to_string(),
+        open_so_backlog: open_so_backlog.to_string(),
+        order_total: order_total.to_string(),
+        total_exposure: total_exposure.to_string(),
+        delivery_block: if is_fulfilled {
+            None
+        } else {
+            customer
+                .and_then(|c| c.delivery_block.clone())
+                .filter(|s| !s.trim().is_empty())
+        },
+        billing_block: if is_fulfilled {
+            None
+        } else {
+            payer_customer
+                .and_then(|c| c.billing_block.clone())
+                .filter(|s| !s.trim().is_empty())
+        },
+        tax_exempt: customer.is_some_and(|c| c.tax_exempt)
+            || payer_customer.is_some_and(|c| c.tax_exempt),
+        exemption_cert_no: customer
+            .and_then(|c| c.exemption_cert_no.clone())
+            .or_else(|| payer_customer.and_then(|c| c.exemption_cert_no.clone()))
+            .filter(|s| !s.trim().is_empty()),
+    };
+
     let mut line_availability = Vec::with_capacity(order.lines.len());
     let mut blockers: Vec<SalesOrderBlocker> = Vec::new();
+
+    if is_fulfilled {
+        let mut ordered_lines: Vec<&SalesOrderLineRecord> = order.lines.iter().collect();
+        ordered_lines.sort_by_key(|l| l.line_no);
+        for line in ordered_lines {
+            let line_plant = effective_line_plant(order, line);
+            let plant_summary =
+                snap.ledger
+                    .summary_filtered(&line.item_id, Some(&line_plant), None);
+            line_availability.push(SalesOrderLineAvailability {
+                line_no: line.line_no,
+                item_id: line.item_id.as_str().to_string(),
+                part_id: line.item_id.as_str().to_string(),
+                description: line.description.clone(),
+                unit: line.unit.to_string(),
+                fulfillment_plant_id: line_plant.as_str().to_string(),
+                qty_ordered: line.qty_ordered.to_string(),
+                qty_shipped: line.qty_shipped.to_string(),
+                qty_open: Decimal::ZERO.to_string(),
+                on_hand: plant_summary.total_on_hand.to_string(),
+                available: plant_summary.available.max(Decimal::ZERO).to_string(),
+                shortfall: Decimal::ZERO.to_string(),
+                status: "available".to_string(),
+                is_configured_mto: line.is_configured_mto,
+            });
+        }
+        return SalesOrderDiagnosticsResult {
+            company: snap.company.as_str().to_string(),
+            order: order.clone(),
+            customer: customer_summary,
+            line_availability,
+            blockers,
+            can_ship: true,
+            can_release: true,
+            error_count: 0,
+            warning_count: 0,
+        };
+    }
 
     let push_blocker = |blockers: &mut Vec<SalesOrderBlocker>,
                         code: &str,
@@ -701,11 +789,6 @@ fn evaluate_order_with_snapshot(
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let payer_credit_hold = payer_customer.is_some_and(|c| c.credit_hold);
-    let payer_credit_limit = payer_customer.and_then(|c| c.credit_limit);
-    let payer_label = payer_customer
-        .map(|c| c.name.as_str())
-        .unwrap_or(payer_id.as_str());
 
     if order_credit_status.as_deref() == Some("blocked") {
         push_blocker(
@@ -1564,33 +1647,6 @@ fn evaluate_order_with_snapshot(
     let error_count = blockers.iter().filter(|b| b.severity == "error").count();
     let warning_count = blockers.iter().filter(|b| b.severity == "warning").count();
     let can_ship = error_count == 0;
-
-    let customer_summary = SalesOrderCustomerSummary {
-        id: order.customer_id.as_str().to_string(),
-        name: customer
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| order.customer_id.as_str().to_string()),
-        payer_id: payer_id.as_str().to_string(),
-        payer_name: payer_label.to_string(),
-        credit_limit: payer_credit_limit.map(|d| d.round_dp(2).to_string()),
-        credit_hold: payer_credit_hold,
-        open_ar_estimate: open_ar_estimate.to_string(),
-        open_so_backlog: open_so_backlog.to_string(),
-        order_total: order_total.to_string(),
-        total_exposure: total_exposure.to_string(),
-        delivery_block: customer
-            .and_then(|c| c.delivery_block.clone())
-            .filter(|s| !s.trim().is_empty()),
-        billing_block: payer_customer
-            .and_then(|c| c.billing_block.clone())
-            .filter(|s| !s.trim().is_empty()),
-        tax_exempt: customer.is_some_and(|c| c.tax_exempt)
-            || payer_customer.is_some_and(|c| c.tax_exempt),
-        exemption_cert_no: customer
-            .and_then(|c| c.exemption_cert_no.clone())
-            .or_else(|| payer_customer.and_then(|c| c.exemption_cert_no.clone()))
-            .filter(|s| !s.trim().is_empty()),
-    };
 
     SalesOrderDiagnosticsResult {
         company: snap.company.as_str().to_string(),

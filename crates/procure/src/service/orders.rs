@@ -879,11 +879,12 @@ pub fn reschedule_po(
     let updated_master = db.with_writer_tx(|tx| {
         if let Some(mut stored) = MasterStore::get::<PurchaseOrderRecord>(tx, &po.id)? {
             stored.data.expected_date = Some(new_date);
-            stored.data.vendor_confirmed_date = Some(new_date);
+            stored.data.vendor_confirmed_date = None;
+            stored.data.vendor_ack_status = Some("unconfirmed".to_string());
             for line in &mut stored.data.lines {
                 if line.qty_ordered > line.qty_received {
                     line.vendor_promise_date = Some(new_date);
-                    line.vendor_confirmed_date = Some(new_date);
+                    line.vendor_confirmed_date = None;
                 }
             }
             MasterStore::update(tx, &stored.data, stored.version)?;
@@ -948,4 +949,171 @@ pub fn cancel_po(
         json!({ "purchase_order": po }),
         event,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bomcad_erp_core::{Actor, CompanyCode};
+    use bomcad_master::{BusinessProfile, CompanyRecord, Form1099Type, PlantRecord, PostalAddress};
+    use chrono::NaiveDate;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+
+    #[test]
+    fn reschedule_po_clears_vendor_confirmed_date_and_marks_unconfirmed() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let actor = Actor::system_admin("buyer-1");
+        let caller = ProcureCaller {
+            actor: &actor,
+            display_name: "Buyer One",
+            is_agent: false,
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Procure Test Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &PlantRecord {
+                    plant_id: PlantId::new("P100"),
+                    company: co.clone(),
+                    name: "Milwaukee".into(),
+                    address: PostalAddress::default(),
+                    country_iso2: "US".into(),
+                    timezone: "America/Chicago".into(),
+                    calendar_code: "STD".into(),
+                },
+            )?;
+            MasterStore::create(
+                tx,
+                &VendorRecord {
+                    id: VendorId::new("V-STEEL"),
+                    company: co.clone(),
+                    code: "V-STEEL".into(),
+                    name: "Midwest Steel Supply".into(),
+                    email: None,
+                    phone: None,
+                    address: None,
+                    currency: Currency::USD,
+                    payment_terms_days: 30,
+                    tax_id_tin: None,
+                    legal_entity_type: None,
+                    track_1099: false,
+                    form_1099_type: Form1099Type::None,
+                    default_expense_account: None,
+                    is_subcontractor: false,
+                    intercompany_partner: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed procurement master");
+
+        create_po(
+            &db,
+            caller,
+            CreatePoRequest {
+                id: Some("PO-RESCHED-01".into()),
+                company: Some("US01".into()),
+                plant_id: Some("P100".into()),
+                vendor_id: "V-STEEL".into(),
+                order_date: Some("2026-06-01".into()),
+                expected_date: Some("2026-06-12".into()),
+                currency: Some("USD".into()),
+                status: Some("issued".into()),
+                is_subcontract: false,
+                parent_wo_id: None,
+                lines: vec![CreatePoLineInput {
+                    line_no: Some(10),
+                    item_id: "BAR-4140".into(),
+                    description: Some("4140 Alloy Steel Bar".into()),
+                    unit_cost: FlexDec::Str("25.00".into()),
+                    unit: "EA".into(),
+                    qty_ordered: FlexDec::Int(40),
+                    require_mtr_cert: false,
+                    item_category: None,
+                    expense_account: None,
+                    cost_center: None,
+                    vendor_promise_date: Some("2026-06-12".into()),
+                    work_order_id: None,
+                    wbs_id: None,
+                    required_date: None,
+                }],
+            },
+        )
+        .expect("create issued PO");
+
+        expedite_po(
+            &db,
+            caller,
+            "PO-RESCHED-01",
+            ExpeditePoRequest {
+                company: Some("US01".into()),
+                vendor_confirmed_date: Some("2026-06-15".into()),
+                vendor_ack_status: Some("confirmed".into()),
+                note: Some("Supplier confirmed June 15".into()),
+                ..ExpeditePoRequest::default()
+            },
+        )
+        .expect("record vendor confirmation");
+
+        let before = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-RESCHED-01"))
+            .expect("read PO before reschedule")
+            .expect("PO exists")
+            .data;
+        assert_eq!(before.vendor_confirmed_date, Some(d(2026, 6, 15)));
+        assert_eq!(before.vendor_ack_status.as_deref(), Some("confirmed"));
+        assert_eq!(before.lines[0].vendor_confirmed_date, Some(d(2026, 6, 15)));
+
+        reschedule_po(
+            &db,
+            caller,
+            "PO-RESCHED-01",
+            ReschedulePoRequest {
+                company: Some("US01".into()),
+                expected_date: Some("2026-06-22".into()),
+                due_date: None,
+                reason: Some("Align to updated production schedule".into()),
+            },
+        )
+        .expect("reschedule PO");
+
+        let after = db
+            .with_reader(|conn| MasterStore::get::<PurchaseOrderRecord>(conn, "PO-RESCHED-01"))
+            .expect("read PO after reschedule")
+            .expect("PO exists")
+            .data;
+        assert_eq!(after.expected_date, Some(d(2026, 6, 22)));
+        assert_eq!(after.vendor_confirmed_date, None);
+        assert_eq!(after.vendor_ack_status.as_deref(), Some("unconfirmed"));
+        assert_eq!(after.lines[0].vendor_promise_date, Some(d(2026, 6, 22)));
+        assert_eq!(after.lines[0].vendor_confirmed_date, None);
+    }
 }

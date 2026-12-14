@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::engine::CreateWorkOrderInput;
 use crate::service::hydration::{
     build_wo_components_and_reservations_from_configured_bom, build_wo_components_from_bom,
-    build_wo_reservations_from_bom, build_wo_reservations_from_components,
+    build_wo_reservations_from_bom, build_wo_reservations_from_components_for_plant,
     check_item_mmsta_block_db, hydrate_ops_engine, map_ops_wo_status_to_master,
     register_configured_routing_for_wo, resolve_real_routing_for_wo, resolve_wo_priority_and_rush,
 };
@@ -451,7 +451,12 @@ pub fn split_work_order(
         orig_stored.data.routing_id.as_deref(),
         None,
     )?;
-    let child_reservations = build_wo_reservations_from_components(db, &company, &child_components)?;
+    let child_reservations = build_wo_reservations_from_components_for_plant(
+        db,
+        &company,
+        Some(&orig_stored.data.plant_id),
+        &child_components,
+    )?;
     let item_std_cost = db.with_reader(|conn| {
         Ok(
             MasterStore::get::<ItemRecord>(conn, orig_stored.data.item_id.as_str())?
@@ -598,4 +603,206 @@ pub fn split_work_order(
             "actor": caller.actor.id,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use bomcad_erp_core::{Actor, CompanyCode, Currency, PlantId, StorageLocation};
+    use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
+    use bomcad_ledger::{LedgerService, MovementRequest};
+    use bomcad_master::{BusinessProfile, CompanyRecord, ItemKind, PlantRecord, PostalAddress};
+    use chrono::NaiveDate;
+
+    use crate::OpsEngine;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
+    }
+
+    #[test]
+    fn split_work_order_in_p200_creates_child_reservations_in_p200_storage_location() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        let p200 = PlantId::new("P200");
+        let actor = Actor::system_admin("planner-1");
+        let caller = OpsCaller {
+            actor: &actor,
+            is_agent: false,
+        };
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &CompanyRecord {
+                    company_code: co.clone(),
+                    legal_name: "Multi-Plant Ops Co".into(),
+                    business_profile: BusinessProfile::EnterpriseMfg,
+                    base_currency: Currency::USD,
+                    fiscal_year_start_month: 1,
+                    tax_id: String::new(),
+                    street: String::new(),
+                    city: String::new(),
+                    state: String::new(),
+                    postal_code: String::new(),
+                    country_iso2: "US".into(),
+                    phone: None,
+                    email: None,
+                    website: None,
+                    remit_to_note: None,
+                    logo_base64: None,
+                    show_barcode: false,
+                    multi_entity_group_id: None,
+                },
+            )?;
+            for (pl, name) in [(&p100, "Milwaukee"), (&p200, "Stuttgart")] {
+                MasterStore::create(
+                    tx,
+                    &PlantRecord {
+                        plant_id: pl.clone(),
+                        company: co.clone(),
+                        name: name.into(),
+                        address: PostalAddress::default(),
+                        country_iso2: "US".into(),
+                        timezone: "America/Chicago".into(),
+                        calendar_code: "STD".into(),
+                    },
+                )?;
+            }
+            for (id, kind, cost) in [
+                ("MHC-CAST-01", ItemKind::Purchased, 48i64),
+                ("MHC-SPOOL-01", ItemKind::Manufactured, 92i64),
+            ] {
+                MasterStore::create(
+                    tx,
+                    &ItemRecord {
+                        id: PartId::new(id),
+                        company: co.clone(),
+                        sku: id.into(),
+                        name: id.into(),
+                        description: String::new(),
+                        kind,
+                        base_unit: Unit::Ea,
+                        uom_conversions: Vec::new(),
+                        standard_unit_cost_6dp: Decimal::from(cost),
+                        default_sell_price: Decimal::from(cost * 2),
+                        revenue_account: None,
+                        cogs_account: None,
+                        inventory_account: None,
+                        service_tax_category: None,
+                        cad_part_id: None,
+                        cad_file: None,
+                        cad_digest: None,
+                        min_remaining_shelf_life_days: None,
+                        total_shelf_life_days: None,
+                        valuation_method: None,
+                        plant_mrp: BTreeMap::new(),
+                        revision: Some(Revision::new("A")),
+                        material_status: None,
+                        purchasing_group: None,
+                        procurement_type: None,
+                    },
+                )?;
+            }
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-P200-01".into(),
+                    company: co.clone(),
+                    plant_id: p200.clone(),
+                    item_id: PartId::new("MHC-SPOOL-01"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(20),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 6, 10),
+                    due_date: d(2026, 6, 18),
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components: vec![WorkOrderComponentRecord {
+                        part_id: PartId::new("MHC-CAST-01"),
+                        description: "Casting".into(),
+                        qty_required: Decimal::from(20),
+                        qty_issued: Decimal::ZERO,
+                        unit: Unit::Ea,
+                    }],
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed split WO fixture");
+
+        let policy = build_tenant_ledger_policy(&db, &co, "test").expect("policy");
+        for (pl, sloc, ref_id) in [(&p100, "WH-MKE", "INIT-P100"), (&p200, "WH-STG", "INIT-P200")] {
+            LedgerService::post_movement(
+                &db,
+                &actor,
+                &policy,
+                MovementRequest::goods_receipt_po(
+                    co.clone(),
+                    pl.clone(),
+                    StorageLocation::new(sloc),
+                    PartId::new("MHC-CAST-01"),
+                    Qty::new(Decimal::from(60), Unit::Ea),
+                    Decimal::from(48),
+                    d(2026, 6, 1),
+                    ref_id,
+                ),
+            )
+            .expect("seed stock");
+        }
+
+        let outcome = split_work_order(
+            &db,
+            caller,
+            "WO-P200-01",
+            SplitWorkOrderBody {
+                company: Some("US01".into()),
+                split_qty: FlexDec::Int(8),
+                new_priority: Some("high".into()),
+                new_is_rush: Some(true),
+                new_due_date: None,
+                new_start_date: None,
+                reason: Some("Split urgent batch".into()),
+            },
+        )
+        .expect("split work order in P200");
+
+        let child_id = outcome.data["child_work_order"]["id"]
+            .as_str()
+            .expect("child WO id");
+        assert_eq!(outcome.data["child_work_order"]["plant_id"], "P200");
+
+        let mut ops = OpsEngine::new("verify");
+        ops.replay_orders_from_store(&db, Some(&co))
+            .expect("replay work orders");
+        let child_wo = ops
+            .work_order(&WorkOrderId::new(child_id))
+            .expect("replayed child work order");
+        assert_eq!(child_wo.plant, p200);
+        assert_eq!(child_wo.reservations.len(), 1);
+        assert_eq!(child_wo.reservations[0].part_id, PartId::new("MHC-CAST-01"));
+        assert_eq!(child_wo.reservations[0].required_qty.value, Decimal::from(8));
+        assert_eq!(
+            child_wo.reservations[0].storage_location,
+            StorageLocation::new("WH-STG")
+        );
+    }
 }
