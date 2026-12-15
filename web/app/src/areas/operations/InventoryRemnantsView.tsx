@@ -29,6 +29,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { InventoryCount, type CountItem } from "./InventoryCount";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
@@ -271,7 +272,7 @@ type StockBucketCode =
   | "CustomerReturns"
   | "Unknown";
 
-interface StockPositionRow {
+export interface StockPositionRow {
   id: string;
   partId: string;
   plant: string;
@@ -279,6 +280,7 @@ interface StockPositionRow {
   bucket: StockBucketCode;
   bucketQualifier?: string;
   lotId: string;
+  serialNo?: string;
   onHand: string;
   reserved: string;
   available: string;
@@ -538,8 +540,9 @@ function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string 
     return showHanaCodes ? "Ship to Subcontractor (541)" : "Ship to Subcontractor";
   if (key === "601" || key.includes("DELIVERY"))
     return showHanaCodes ? "Customer Shipment (601)" : "Customer Shipment";
-  if (key === "701" || key.includes("CYCLE") || key.includes("ADJUST"))
-    return showHanaCodes ? "Cycle Count Adjustment (701)" : "Cycle Count Adjustment";
+  if (key === "701") return showHanaCodes ? "Count increase (701)" : "Count increase";
+  if (key === "702") return showHanaCodes ? "Count decrease (702)" : "Count decrease";
+  if (key.includes("CYCLE") || key.includes("ADJUST")) return "Count adjustment";
   if (key === "551" || key.includes("SCRAP"))
     return showHanaCodes ? "Scrap Write-Off (551)" : "Scrap Write-Off";
   return typeOrCode;
@@ -677,7 +680,8 @@ function extractLiveStock(raw: Record<string, unknown> | undefined): StockPositi
       storageLocation: String(pos.storage_location ?? "MAIN"),
       bucket: decoded.bucket,
       bucketQualifier: decoded.qualifier,
-      lotId: String(pos.lot_id ?? pos.serial_no ?? "—"),
+      lotId: String(pos.lot_id ?? ""),
+      serialNo: pos.serial_no ? String(pos.serial_no) : undefined,
       onHand: String(pos.on_hand ?? "0"),
       reserved: String(pos.reserved ?? "0"),
       available: String(pos.available ?? pos.on_hand ?? "0"),
@@ -763,6 +767,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const caps = useCapabilities();
   const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
+  const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
+  const canAddItem = canCount && (caps.can_edit_engineering_master || caps.is_admin);
+  const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
   const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_create_draft_po ||
@@ -848,15 +855,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [retNotes, setRetNotes] = useState("Usable saw drop returned from CNC job");
   const [submittingReturn, setSubmittingReturn] = useState(false);
 
-  // Modal: Quick Receive (101) / Adjust (701) / Full Post Stock Movement (`POST /ledger/movements`)
   const [movementDrawerOpen, setMovementDrawerOpen] = useState(false);
-  const [movementQuickMode, setMovementQuickMode] = useState<"full" | "receive" | "adjust">("full");
+  const [movementQuickMode, setMovementQuickMode] = useState<"full" | "receive">("full");
   const [mvtType, setMvtType] = useState<string>("101");
   const [mvtPartId, setMvtPartId] = useState("");
   const [mvtPlant, setMvtPlant] = useState("");
   const [mvtSloc, setMvtSloc] = useState("MAIN");
   const [mvtDestSloc, setMvtDestSloc] = useState("QA");
-  const [mvtQty, setMvtQty] = useState("10");
+  const [mvtQty, setMvtQty] = useState("");
   const [mvtUnit, setMvtUnit] = useState("ea");
   const [mvtUnitCost, setMvtUnitCost] = useState("");
   const [mvtVendorId, setMvtVendorId] = useState("");
@@ -1056,6 +1062,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       setSubtab(section === "purchasing" ? "purchasing" : wantHana ? "hana-mmbe" : "shelf");
     }
     setMmbeFilter("all");
+    setCounting(null);
     setShelfSearch("");
     setShelfFilter("all");
   }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
@@ -1855,7 +1862,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         row.partId.toLowerCase().includes(q) ||
         row.sku.toLowerCase().includes(q) ||
         row.name.toLowerCase().includes(q) ||
-        row.category.toLowerCase().includes(q)
+        row.category.toLowerCase().includes(q) ||
+        row.positions.some((p) =>
+          [p.storageLocation, p.lotId, p.serialNo, p.plant].some((value) => value?.toLowerCase().includes(q)),
+        )
       );
     });
   }, [shelfRows, shelfFilter, shelfSearch]);
@@ -2318,21 +2328,22 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   };
 
   // Modal openers
-  const openQuickMovementModal = (mode: "full" | "receive" | "adjust", part?: ShelfPartRow) => {
+  const openQuickMovementModal = (mode: "full" | "receive", part?: ShelfPartRow) => {
     setMovementQuickMode(mode);
-    setMvtType(mode === "adjust" ? "701" : mode === "receive" ? "101" : "101");
+    setMvtType("101");
     setMvtPartId(part?.partId ?? "");
     setMvtUnit(part?.unit ?? "ea");
     setMvtUnitCost(part && parseDecimal(part.unitCost) > 0 ? part.unitCost : "");
-    setMvtPlant(defaultPlantId);
-    setMvtSloc(part?.positions[0]?.storageLocation ?? "MAIN");
-    setMvtQty(mode === "adjust" ? "1" : "10");
+    const plant = shelfPlantFilter || part?.positions[0]?.plant || defaultPlantId;
+    setMvtPlant(plant);
+    setMvtSloc(part?.positions.find((p) => p.plant === plant)?.storageLocation ?? "MAIN");
+    setMvtQty("");
     setMvtVendorId("");
     setMvtServiceFee("");
     setMvtOrderId("");
     setMvtLotId("");
-    setMvtReference(mode === "receive" ? "RCV-SHELF" : mode === "adjust" ? "ADJ-COUNT" : "");
-    setMvtReason(mode === "adjust" ? "Shelf cycle count adjustment" : "");
+    setMvtReference(mode === "receive" ? "RCV-SHELF" : "");
+    setMvtReason("");
     setMovementDrawerOpen(true);
   };
 
@@ -3272,9 +3283,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       const actionLabel =
         movementQuickMode === "receive"
           ? `Received ${qtyNum} ${mvtUnit} of ${partId}`
-          : movementQuickMode === "adjust"
-            ? `Adjusted stock for ${partId} (${qtyNum > 0 ? `+${qtyNum}` : qtyNum} ${mvtUnit})`
-            : `Posted stock movement ${mvtType} (${qtyNum} ${mvtUnit} of ${partId})`;
+          : `Posted stock movement ${mvtType} (${qtyNum} ${mvtUnit} of ${partId})`;
       pushToast({
         tone: "ok",
         title: actionLabel,
@@ -3368,7 +3377,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   const meta = BUCKET_META[pos.bucket] ?? BUCKET_META.Unknown;
                   return {
                     label: `${pos.storageLocation} · ${meta.plainLabel}`,
-                    value: `${formatQty(parseDecimal(pos.onHand))} ${pos.unit}${pos.lotId && pos.lotId !== "—" ? ` (Lot ${pos.lotId})` : ""}`,
+                    value: `${formatQty(parseDecimal(pos.onHand))} ${pos.unit}${pos.lotId && pos.lotId !== "—" ? ` (Lot ${pos.lotId})` : ""}${pos.serialNo ? ` (Serial ${pos.serialNo})` : ""}`,
                     mono: true,
                     tone: meta.tone,
                   };
@@ -3580,6 +3589,42 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   );
 
   const reconcileData = reconcileQuery.data;
+  const shelfLoading = isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading || plantsQuery.isLoading);
+  const firstItem = !shelfRows.length && canAddItem && !shelfLoading && !itemsQuery.isError && !stockQuery.isError;
+  const countItem = counting && counting !== "new" ? counting : undefined;
+  const countPlants = availableShelfPlants.length ? availableShelfPlants : [defaultPlantId];
+  const countForm = (first: boolean) => (
+    <InventoryCount
+      key={activeTenant}
+      tenant={activeTenant}
+      company={activeCompany}
+      currency={companyCurrency}
+      units={UNIT_OPTIONS}
+      plants={countPlants}
+      initialPlant={shelfPlantFilter || (countPlants.length === 1 ? countPlants[0] : "")}
+      item={countItem}
+      ids={new Set(shelfRows.flatMap((row) => [row.partId.toLowerCase(), row.sku.toLowerCase()]))}
+      load={async (plant, part_id) => {
+        const stock = extractLiveStock(await bomcadApi.getStockLedger(activeTenant, { company: activeCompany, plant, part_id }));
+        if (!stock) throw new Error("The shelf balance is unavailable. Try again.");
+        return stock.filter((p) => p.plant === plant && p.partId === part_id);
+      }}
+      onClose={first ? undefined : () => setCounting(null)}
+      onSaved={(id, name, location, qty, unit, changed) => {
+        setCounting(null);
+        setSelectedId(id);
+        setShelfFilter("all");
+        setShelfSearch("");
+        if (!countItem) void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
+        void invalidateInventoryQueries();
+        pushToast({
+          tone: "ok",
+          title: changed ? `${name} · ${qty} ${unit} at ${location}` : "Count matches the shelf",
+          detail: changed ? "Inventory updated." : "No stock moved.",
+        });
+      }}
+    />
+  );
 
   return (
     <>
@@ -3635,6 +3680,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && shelfRows.length > 0 && (
             <>
+              {canAddItem && <button type="button" className="btn" data-testid="shelf-add-item"
+                onClick={() => setCounting("new")}><Plus size={13} />Add item</button>}
               {canPostStock && (
                 <button
                   type="button"
@@ -3798,65 +3845,58 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {shelfRows.length === 0 ? (
+          {counting && (countItem ? canCount : canAddItem) && countForm(false)}
+          {firstItem ? countForm(true) : shelfRows.length === 0 ? (
             <div className="ops-empty">
-              {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading) ? (
-                <p className="ops-empty-text">Loading parts and stock…</p>
-              ) : (
+              {shelfLoading ? <p className="ops-empty-text">Loading parts and stock…</p> : (
                 <>
-                  <h2 className="ops-empty-title">No stock yet</h2>
-                  <p className="ops-empty-text">
-                    Receive your opening stock to start counting it here, or add the parts you buy and make in Master
-                    Data first.
-                  </p>
+                  <h2 className="ops-empty-title">{itemsQuery.isError || stockQuery.isError ? "Couldn’t load the shelf" : "No stock yet"}</h2>
                   <div className="ops-empty-actions">
                     {canPostStock && (
                       <button type="button" className="btn btn-primary" onClick={() => openQuickMovementModal("receive")}>
-                        <PackagePlus size={13} />
-                        <span>Receive Stock</span>
+                        <PackagePlus size={13} />Receive stock
                       </button>
                     )}
-                    <button type="button" className="btn" onClick={() => navigate("ops.master")}>
-                      <span>Add parts</span>
-                    </button>
+                    <button type="button" className="btn" onClick={() => navigate("ops.master")}>View catalog</button>
                   </div>
                 </>
               )}
             </div>
           ) : (
           <div className="card">
-            {(shelfStats.lowOrOut > 0 || shelfStats.onOrderSkuCount > 0 || availableShelfPlants.length > 1 || shelfRows.length > 8) && (
             <div className="filter-bar ops-card-filters">
-              <div className="chip-group" role="group" aria-label="Show parts">
-                <button
-                  type="button"
-                  className={`filter-chip${shelfFilter === "all" ? " active" : ""}`}
-                  onClick={() => setShelfFilter("all")}
-                >
-                  <span>All</span>
-                  <span className="num cell-muted">{shelfRows.length}</span>
-                </button>
-                {(shelfStats.lowOrOut > 0 || shelfFilter === "low_or_out") && (
+              {(shelfStats.lowOrOut > 0 || shelfStats.onOrderSkuCount > 0 || shelfFilter !== "all") && (
+                <div className="chip-group" role="group" aria-label="Show parts">
                   <button
                     type="button"
-                    className={`filter-chip${shelfFilter === "low_or_out" ? " active" : ""}`}
-                    onClick={() => setShelfFilter("low_or_out")}
+                    className={`filter-chip${shelfFilter === "all" ? " active" : ""}`}
+                    onClick={() => setShelfFilter("all")}
                   >
-                    <span>Low or out</span>
-                    <span className="num cell-muted">{shelfStats.lowOrOut}</span>
+                    <span>All</span>
+                    <span className="num cell-muted">{shelfRows.length}</span>
                   </button>
-                )}
-                {(shelfStats.onOrderSkuCount > 0 || shelfFilter === "on_order") && (
-                  <button
-                    type="button"
-                    className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
-                    onClick={() => setShelfFilter("on_order")}
-                  >
-                    <span>On order</span>
-                    <span className="num cell-muted">{shelfStats.onOrderSkuCount}</span>
-                  </button>
-                )}
-              </div>
+                  {(shelfStats.lowOrOut > 0 || shelfFilter === "low_or_out") && (
+                    <button
+                      type="button"
+                      className={`filter-chip${shelfFilter === "low_or_out" ? " active" : ""}`}
+                      onClick={() => setShelfFilter("low_or_out")}
+                    >
+                      <span>Low or out</span>
+                      <span className="num cell-muted">{shelfStats.lowOrOut}</span>
+                    </button>
+                  )}
+                  {(shelfStats.onOrderSkuCount > 0 || shelfFilter === "on_order") && (
+                    <button
+                      type="button"
+                      className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
+                      onClick={() => setShelfFilter("on_order")}
+                    >
+                      <span>On order</span>
+                      <span className="num cell-muted">{shelfStats.onOrderSkuCount}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="ops-filter-fields">
                 {availableShelfPlants.length > 1 && (
                   <select
@@ -3874,22 +3914,19 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                     ))}
                   </select>
                 )}
-                {shelfRows.length > 8 && (
-                  <label className="table-search">
-                    <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
-                    <input
-                      type="search"
-                      data-testid="shelf-search-input"
-                      value={shelfSearch}
-                      onChange={(e) => setShelfSearch(e.target.value)}
-                      placeholder="Find a part"
-                      aria-label="Find a part"
-                    />
-                  </label>
-                )}
+                <label className="table-search">
+                  <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <input
+                    type="search"
+                    data-testid="shelf-search-input"
+                    value={shelfSearch}
+                    onChange={(e) => setShelfSearch(e.target.value)}
+                    placeholder="Item or location"
+                    aria-label="Find a part or location"
+                  />
+                </label>
               </div>
             </div>
-            )}
 
             {filteredShelfRows.length === 0 ? (
               <div className="ops-empty">
@@ -3924,13 +3961,20 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 onClick: () => openNewPoModal(row),
                               }
                             : undefined;
-                      const secondary: RowActionItem | undefined = canPostStock
+                      const receive: RowActionItem = {
+                        label: "Receive",
+                        testId: `shelf-receive-${row.partId}`,
+                        onClick: () => openQuickMovementModal("receive", row),
+                      };
+                      const secondary: RowActionItem | undefined = canCount
                         ? {
-                            label: "Receive",
-                            testId: `shelf-receive-${row.partId}`,
-                            onClick: () => openQuickMovementModal("receive", row),
+                            label: "Count",
+                            testId: `shelf-count-${row.partId}`,
+                            onClick: () => setCounting({
+                              ...row, positions: stockPositions.filter((p) => p.partId === row.partId),
+                            }),
                           }
-                        : undefined;
+                        : canPostStock ? receive : undefined;
                       const overflow: RowActionItem[] = [];
                       const mpPart = multiPlantByPart.get(row.partId);
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
@@ -3955,13 +3999,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           onClick: () => openNewPoModal(row),
                         });
                       }
-                      if (canPostStock) {
-                        overflow.push({
-                          label: "Adjust stock",
-                          testId: `shelf-adjust-${row.partId}`,
-                          onClick: () => openQuickMovementModal("adjust", row),
-                        });
-                      }
+                      if (canCount) overflow.push(receive);
                       if (canEditMaterial) {
                         overflow.push({
                           label: "Planning settings",
@@ -3991,6 +4029,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               {Boolean(row.sku && row.sku !== row.name) && <span aria-hidden="true"> · </span>}
                               <span>{row.category}</span>
                             </div>
+                            {row.positions.length > 0 && (
+                              <div className="shelf-locations">
+                                {Array.from(new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0)
+                                  .map((p) => p.storageLocation))).join(" · ")}
+                              </div>
+                            )}
                           </td>
                           <td
                             className="align-right num"
@@ -6915,16 +6959,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         title={
           movementQuickMode === "receive"
             ? "Receive Stock onto Shelf"
-            : movementQuickMode === "adjust"
-              ? "Adjust Shelf Count"
-              : "Post Stock Movement"
+            : "Post Stock Movement"
         }
         subtitle={
           movementQuickMode === "receive"
             ? "Adds incoming stock directly onto the shelf and updates inventory value."
-            : movementQuickMode === "adjust"
-              ? "Posts a cycle-count adjustment to keep shelf balances accurate."
-              : profileConfig.showHanaTabs
+            : profileConfig.showHanaTabs
                 ? "Records a balanced stock movement (Receive 101, Issue 261, Transfer 311, Subcontract 541, Adjust 701)."
                 : "Records a stock receipt, work-order issue, transfer, subcontract shipment, or cycle-count adjustment."
         }
@@ -6948,9 +6988,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   ? "Posting…"
                   : movementQuickMode === "receive"
                     ? "Receive Stock"
-                    : movementQuickMode === "adjust"
-                      ? "Save Adjustment"
-                      : "Post Movement"}
+                    : "Post Movement"}
               </span>
             </button>
           </div>
@@ -6982,7 +7020,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   {profileConfig.showHanaTabs ? "Receive 101-SUB — Return Finished Goods from Vendor" : "Subcontract Receipt — Return Finished Goods from Vendor"}
                 </option>
                 <option value="701">
-                  {profileConfig.showHanaTabs ? "Adjust 701 — Cycle Count Adjustment" : "Cycle Count Adjustment — Update Shelf Count"}
+                  {profileConfig.showHanaTabs ? "Adjust 701 — Cycle Count Adjustment" : "Count adjustment — Add or subtract units"}
                 </option>
                 <option value="531">
                   {profileConfig.showHanaTabs ? "By-Product 531 — Regrind / Drop Receipt" : "By-Product Receipt — Regrind / Drop"}
@@ -7014,18 +7052,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 const val = e.target.value;
                 setMvtPartId(val);
                 const matched = itemsList.find((i) => i.id === val || i.sku === val);
-                if (matched) {
-                  setMvtUnit(matched.base_unit || "ea");
-                  if (parseDecimal(matched.standard_unit_cost_6dp) > 0) {
-                    setMvtUnitCost(matched.standard_unit_cost_6dp);
-                  }
-                }
+                if (matched) setMvtUnit(matched.base_unit || "ea");
+                setMvtUnitCost(matched && parseDecimal(matched.standard_unit_cost_6dp) > 0
+                  ? matched.standard_unit_cost_6dp : "");
               }}
               placeholder="Choose or enter part ID"
             />
           </div>
           <div className="field">
-            <label htmlFor="mvt-qty">Quantity</label>
+            <label htmlFor="mvt-qty">{mvtType === "701" ? "Change in quantity (+ or −)" : "Quantity"}</label>
             <input
               id="mvt-qty"
               className="input mono num"
@@ -7058,9 +7093,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               onChange={(e) => setMvtSloc(e.target.value)}
             />
           </div>
-          {movementQuickMode === "full" && (
+          {(movementQuickMode === "full" || availableShelfPlants.length > 1) && (
             <div className="field">
-              <label htmlFor="mvt-plant">Plant (optional)</label>
+              <label htmlFor="mvt-plant">Plant</label>
               <input
                 id="mvt-plant"
                 className="input mono"

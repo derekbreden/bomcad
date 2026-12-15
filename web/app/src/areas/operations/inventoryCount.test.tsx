@@ -1,0 +1,119 @@
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { bomcadApi } from "../../api/client";
+import { jsonResp, renderLive } from "../../test/liveView";
+import { InventoryRemnantsView } from "./InventoryRemnantsView";
+import { countDifference } from "./InventoryCount";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const access = { can_post_stock: true, can_edit_engineering_master: true };
+const each = {
+  part_id: "M8", base_unit: "ea", company: "US01", plant: "P1", storage_location: "Blue crate",
+  on_hand: "45", reserved: "10", available: "35", unit_cost: "0.25", bucket: { kind: "unrestricted" },
+};
+
+function shelf(positions: Record<string, unknown>[], capabilities: Partial<typeof access> = access) {
+  const items: unknown[] = [];
+  const movements: Record<string, string>[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const data = JSON.parse(String(init?.body ?? "{}"));
+    const ok = (value: unknown) => jsonResp({ ok: true, data: value });
+    if (url.pathname.endsWith("/master/items")) {
+      if (init?.method !== "POST") return ok({ items });
+      const record = { id: data.id, data, version: 1, archived: false };
+      items.push(record);
+      return ok(record);
+    }
+    if (url.pathname.endsWith("/ledger/stock")) return ok({ positions });
+    if (url.pathname.endsWith("/ledger/movements")) {
+      movements.push(data);
+      return ok({});
+    }
+    return ok({ items: [], parts: [], positions: [], active_transfers: [] });
+  });
+  renderLive("garage", "enterprise_mfg", <InventoryRemnantsView section="stock" />, { capabilities });
+  return { items, movements };
+}
+
+const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const save = () => fireEvent.click(screen.getByTestId("save-inventory-count"));
+
+it("shows the first item immediately and retries a failed opening count without duplicating it", async () => {
+  const { items, movements } = shelf([]);
+  vi.spyOn(bomcadApi, "postStockMovement").mockRejectedValueOnce(new Error("Check the posting date."));
+  await screen.findByText("Count your first item");
+  enter("Item name", "M8 hex bolts");
+  enter("Location", "Blue crate");
+  enter("Quantity counted", "45");
+  expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
+  enter("Unit cost (USD)", "0.25");
+  expect(screen.getByText("$11.25")).toBeVisible();
+  save();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Item saved. Count unconfirmed.");
+  save();
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(items).toMatchObject([{ id: "M8-HEX-BOLTS", data: { name: "M8 hex bolts", standard_unit_cost_6dp: "0.25" } }]);
+  expect(movements[0]).toMatchObject({
+    movement_type: "701", part_id: "M8-HEX-BOLTS", qty: "45", storage_location: "Blue crate", unit_cost: "0.25",
+  });
+});
+
+it("finds a shelf by location and subtracts from physical stock for that plant and lot alone", async () => {
+  const { movements } = shelf([
+    { ...each, lot_id: "B" }, { ...each, lot_id: "C", on_hand: "9" },
+    { ...each, bucket: { kind: "quarantine" }, on_hand: "12", available: "0" },
+    { ...each, plant: "P2", on_hand: "80", storage_location: "Shop" },
+  ], { can_post_stock: true });
+  const row = await screen.findByTestId("shelf-row-M8");
+  expect(screen.queryByTestId("shelf-add-item")).toBeNull();
+  expect(row).toHaveTextContent("Blue crate");
+  enter("Filter stock by plant", "P1");
+  enter("Find a part or location", "blue");
+  fireEvent.click(screen.getByTestId("shelf-count-M8"));
+  const lot = screen.getByRole("option", { name: /Lot B/ }) as HTMLOptionElement;
+  expect(screen.getByLabelText("Count at")).toHaveValue("");
+  expect(screen.getByLabelText("Quantity counted (ea)")).toBeDisabled();
+  enter("Count at", lot.value);
+  enter("Quantity counted (ea)", "8");
+  expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
+  enter("Quantity counted (ea)", "40");
+  expect(screen.getByText("-5 ea")).toBeVisible();
+  save();
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(movements[0]).toMatchObject({ plant: "P1", lot_id: "B", qty: "-5", movement_type: "702", storage_location: "Blue crate" });
+  expect(movements[0]).not.toHaveProperty("unit_cost");
+});
+
+it("requires a fresh count after stock changes and skips posting a matching balance", async () => {
+  const rows = [{ ...each }];
+  const { movements } = shelf(rows);
+  fireEvent.click(await screen.findByTestId("shelf-count-M8"));
+  enter("Quantity counted (ea)", "40");
+  rows[0] = { ...each, on_hand: "42", available: "32" };
+  save();
+  expect(await screen.findByRole("alert")).toHaveTextContent("stock changed");
+  expect(screen.getByLabelText("Quantity counted (ea)")).toHaveValue("");
+  enter("Quantity counted (ea)", "42");
+  save();
+  await screen.findByText("Count matches the shelf");
+  expect(movements).toEqual([]);
+});
+
+it("keeps viewing stock independent of posting permission", async () => {
+  shelf([each], { can_edit_engineering_master: true, can_post_stock: false });
+  await screen.findByTestId("shelf-row-M8");
+  expect(screen.queryByTestId("shelf-count-M8")).toBeNull();
+  expect(screen.queryByTestId("shelf-add-item")).toBeNull();
+});
+
+it("keeps fractional counts exact", () => {
+  expect(countDifference("0.3", "0.10")).toBe("0.2");
+  expect(countDifference("0", "1.000001")).toBe("-1.000001");
+  expect(countDifference("12.0", "12")).toBe("0");
+  expect(countDifference("-1", "1")).toBe("");
+});
