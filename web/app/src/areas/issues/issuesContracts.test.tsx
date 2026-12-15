@@ -159,8 +159,7 @@ function LiveIssuesBoot({ authSession, children }: { authSession?: AuthMeRespons
   );
 }
 
-function renderLiveIssues(authSession?: AuthMeResponse, view = <IssuesView />) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderLiveIssues(authSession?: AuthMeResponse, view = <IssuesView />, qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
       <AppStateProvider>
@@ -419,7 +418,8 @@ describe("Ticket board", () => {
       if (path.endsWith("/issues/CAP-1/transition")) return jsonResp(await issues.transitionIssue(TENANT, "CAP-1", body as TransitionIssueRequest));
       return jsonResp({});
     });
-    renderLiveIssues();
+    const queryClient = new QueryClient();
+    renderLiveIssues(undefined, <IssuesView />, queryClient);
     await screen.findByTestId("issue-card-CAP-1");
     fireEvent.drop(screen.getByTestId("board-column-decided"), { dataTransfer: { getData: () => "CAP-1" } });
     const drawer = within(await screen.findByTestId("issue-detail-drawer"));
@@ -428,12 +428,51 @@ describe("Ticket board", () => {
     fireEvent.click(drawer.getByRole("button", { name: "Decline purchase" }));
     expect(drawer.getByTestId("issue-transition-confirm-btn")).toBeDisabled();
     expect(requests.some((r) => r.method === "POST")).toBe(false);
+    fireEvent.change(drawer.getByLabelText("Reason for declining"), { target: { value: "Budget exhausted." } });
+    const edited = await issues.updateIssue(TENANT, "CAP-1", { expected_version: 3, description: "A technician can repair this lift." });
+    queryClient.setQueryData(["issues-detail", TENANT, "CAP-1"], edited);
+    expect(await drawer.findByRole("alert")).toHaveTextContent("This ticket changed");
+    expect(drawer.getByTestId("issue-transition-confirm-btn")).toBeDisabled();
+    fireEvent.click(drawer.getByRole("button", { name: "Decline purchase" }));
     fireEvent.change(drawer.getByLabelText("Reason for declining"), { target: { value: "Repair the existing lift." } });
     fireEvent.click(drawer.getByTestId("issue-transition-confirm-btn"));
     expect(await drawer.findByText("Declined")).toBeInTheDocument();
     expect(requests.filter((r) => r.method === "POST").map((r) => r.body)).toEqual([
-      { expected_version: 3, action: "Decline purchase", resolution: null, comment: "Repair the existing lift." },
+      { expected_version: 4, action: "Decline purchase", resolution: null, comment: "Repair the existing lift." },
     ]);
+  });
+
+  it("opens the blocker instead of moving a waiting card and offers a clean address when copying fails", async () => {
+    const { issues } = browserWork();
+    const requests = mockIssuesFetch(async ({ path }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "APP"));
+      if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (/issues\/APP-\d+$/.test(path)) return jsonResp(await issues.getIssue(TENANT, path.split("/").at(-1)!));
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    await screen.findByTestId("issue-card-APP-4");
+    fireEvent.drop(screen.getByTestId("board-column-in_progress"), { dataTransfer: { getData: () => "APP-4" } });
+    const drawer = within(await screen.findByTestId("issue-detail-drawer"));
+    fireEvent.click(await drawer.findByRole("button", { name: "Waiting on APP-1" }));
+    await waitFor(() => expect(drawer.getByLabelText("Ticket title")).toHaveValue("Duplicate photos after reconnecting"));
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    const original = window.location.href;
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    try {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      window.history.replaceState(null, "", "?access=temporary&tenant=other#work/issues");
+      fireEvent.click(drawer.getByRole("button", { name: "Copy link" }));
+      const field = await drawer.findByLabelText("Ticket link") as HTMLInputElement;
+      expect(new URL(field.value).search).toBe("?tenant=" + TENANT);
+      expect(new URL(field.value).hash).toBe("#work/issues/APP-1?project=APP");
+      expect(field.selectionEnd).toBe(field.value.length);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      window.history.replaceState(null, "", original);
+    }
   });
 
   it("links a ticket to its tenant, board and drawer while omitting unrelated access parameters", () => {

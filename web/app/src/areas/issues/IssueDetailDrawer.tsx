@@ -105,7 +105,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [transitionPrompt, setTransitionPrompt] = useState<{ transition: WorkflowTransition; resolution: IssueResolution; comment: string } | null>(null);
+  const [copyAddress, setCopyAddress] = useState("");
+  const [transitionPrompt, setTransitionPrompt] = useState<{ version: number; transition: WorkflowTransition; resolution: IssueResolution; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
   const linkText = linkForm.targetKey.trim();
   const searchIssues = useQuery({
@@ -122,6 +123,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   useEffect(() => {
     setExpanded(false); setCommenting(false);
+    setCopyAddress("");
     setTransitionPrompt(null);
     setLinkForm(INITIAL_LINK_FORM);
     setSubtaskForm({ open: false, title: "" });
@@ -200,17 +202,20 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   };
 
   const handleTransitionClick = (tr: WorkflowTransition) => {
-    if (!canWrite || busyAction) return;
+    if (!issue || !canWrite || busyAction) return;
     if (tr.require_resolution || tr.require_comment || tr.outcome || tr.human_only || tr.lead_only) {
-      setTransitionPrompt({ transition: tr, resolution: "done", comment: "" });
+      setTransitionPrompt({ version: issue.version, transition: tr, resolution: "done", comment: "" });
       return;
     }
     executeTransition(tr);
   };
 
+  const staleDecision = transitionPrompt && transitionPrompt.version !== issue?.version;
+  const canConfirm = transitionPrompt && !busyAction && !staleDecision &&
+    (!transitionPrompt.transition.require_comment || Boolean(transitionPrompt.comment.trim()));
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!transitionPrompt || busyAction || (transitionPrompt.transition.require_comment && !transitionPrompt.comment.trim())) return;
+    if (!transitionPrompt || !canConfirm) return;
     executeTransition(
       transitionPrompt.transition,
       transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
@@ -351,10 +356,13 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       await navigator.clipboard.writeText(address);
       pushToast({ tone: "info", title: `Copied link to ${issue.key}` });
     } catch {
-      pushToast({ tone: "warn", title: "Copy the link from the address bar." });
+      setCopyAddress(address);
     }
   };
-  const linkButton = <button type="button" className="btn btn-xs btn-ghost" onClick={copyLink}>
+  const linkButton = copyAddress
+    ? <input className="input" style={{ flex: "1 1 220px", minWidth: 0 }} aria-label="Ticket link" autoFocus readOnly
+        value={copyAddress} onFocus={(event) => event.currentTarget.select()} onBlur={() => setCopyAddress("")} />
+    : <button type="button" className="btn btn-xs btn-ghost" onClick={copyLink}>
     <Copy size={12} /> Copy link
   </button>;
 
@@ -383,26 +391,27 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       {concise && <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => setCommenting(!commenting)}>{commenting ? "Cancel" : "Add comment"}</button>}
     </div>
     {transitionPrompt && visibleTransitions.some((tr) => tr.name === transitionPrompt.transition.name) && (
-    <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-      <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
-        {transitionPrompt.transition.name} → {formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
-        {transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
-      </span>
-      {transitionPrompt.transition.require_resolution && (
-        <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
-          {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
-        </select>
-      )}
-      {transitionPrompt.transition.require_comment && (
-        <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
-          {actionEvidence(transitionPrompt.transition.name)}
-          <textarea className="textarea" autoFocus rows={2} value={transitionPrompt.comment} required
-            onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
-        </label>
-      )}
-      <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={Boolean(busyAction) || (Boolean(transitionPrompt.transition.require_comment) && !transitionPrompt.comment.trim())}>Confirm</button>
-      <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
-    </form>
+      <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+        <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
+          {transitionPrompt.transition.name} → {formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
+          {transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
+        </span>
+        {transitionPrompt.transition.require_resolution && (
+          <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
+            {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
+          </select>
+        )}
+        {transitionPrompt.transition.require_comment && (
+          <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
+            {actionEvidence(transitionPrompt.transition.name)}
+            <textarea className="textarea" autoFocus rows={2} value={transitionPrompt.comment} required
+              onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
+          </label>
+        )}
+        {staleDecision && <span className="work-hold" role="alert">This ticket changed. Review it and choose an action again.</span>}
+        <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={!canConfirm}>Confirm</button>
+        <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
+      </form>
     )}
   </>;
 
