@@ -404,6 +404,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
   it("ShopFloorMesView sends each ClockAction variant and ScrapAndRemakeInput { seq, scrap_qty, scrap_date, reason } as the server reads them", async () => {
     const requests: CapturedRequest[] = [];
+    const clocks = new Map([["WO-501", "running"], ["WO-502", "paused"]]);
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
       const method = init?.method ?? "GET";
@@ -455,7 +456,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
                 work_order_id: "WO-501",
                 routing_step_seq: 10,
                 station_id: "WC-VF4",
-                status: "running",
+                status: clocks.get("WO-501"),
                 phase: "run",
                 good_qty: "5",
                 scrap_qty: "0",
@@ -464,7 +465,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
                 work_order_id: "WO-502",
                 routing_step_seq: 20,
                 station_id: "WC-NLX",
-                status: "paused",
+                status: clocks.get("WO-502"),
                 phase: "setup",
                 good_qty: "0",
                 scrap_qty: "0",
@@ -477,6 +478,8 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { work_orders: [] } });
       }
       if (url.pathname.endsWith("/mes/clock")) {
+        const { work_order_id, action } = parsedBody;
+        clocks.set(work_order_id, action === "pause" ? "paused" : action === "complete_operation" ? "completed" : "running");
         return jsonResp({ ok: true, data: { recorded: true } });
       }
       if (url.pathname.endsWith("/ops/scrap-remake")) {
@@ -495,6 +498,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(screen.getByTestId("wo-table-row-WO-501")).not.toHaveClass("selected");
 
+    expect(screen.getByTestId("wo-table-row-WO-502")).toHaveTextContent("Paused");
     fireEvent.click(screen.getByTestId("wo-view-cards-btn"));
 
     await waitFor(() => {
@@ -517,8 +521,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Unattended Spindle/i }));
     // 4. pause (paused_at + reason, NO started_at!)
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Clock Out/i }));
+    await within(wo501Card).findByText("Paused");
     // 5. resume on paused WO-502 (resumed_at!)
     fireEvent.click(within(wo502Card).getByRole("button", { name: /Clock In/i }));
+    await within(wo502Card).findByText("Running");
     // 6. complete_operation (completed_at + good_qty + scrap_qty strings!)
     fireEvent.click(within(wo501Card).getByRole("button", { name: /Complete Op/i }));
     const confirmComplete = await screen.findByRole("button", { name: /Confirm Completion/i });

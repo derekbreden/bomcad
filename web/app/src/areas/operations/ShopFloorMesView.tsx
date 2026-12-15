@@ -56,7 +56,7 @@ import type {
 type ClockPhase = "setup" | "run" | "unattended_spindle";
 type WoPriority = "normal" | "high" | "rush";
 type WoViewMode = "cards" | "table";
-type WoFilterPill = "all" | "rush" | "missing_parts" | "running" | "released" | "planned" | "overdue" | "on_hold";
+type WoFilterPill = "all" | "rush" | "missing_parts" | "running" | "paused" | "released" | "planned" | "overdue" | "on_hold";
 type WoSortMode = "due_asc" | "due_desc" | "priority";
 
 interface MesJob {
@@ -75,9 +75,8 @@ interface MesJob {
   routingStepSeq: number;
   station: string;
   operator: string;
-  status: "Running" | "Idle" | "QA Hold" | "Completed" | "Cancelled";
+  status: "Running" | "Paused" | "Idle" | "QA Hold" | "Completed" | "Cancelled";
   phase: ClockPhase;
-  hasActiveExecution: boolean;
   goodQty: number;
   scrapQty: number;
   targetQty: number;
@@ -222,7 +221,6 @@ const INITIAL_JOBS: MesJob[] = [
     operator: "O. Miller",
     status: "Running",
     phase: "run",
-    hasActiveExecution: true,
     goodQty: 9,
     scrapQty: 0,
     targetQty: 12,
@@ -253,7 +251,6 @@ const INITIAL_JOBS: MesJob[] = [
     operator: "M. Alvarez",
     status: "QA Hold",
     phase: "setup",
-    hasActiveExecution: false,
     goodQty: 14,
     scrapQty: 1,
     targetQty: 15,
@@ -309,15 +306,11 @@ function normalizeJobStatus(woStatus: unknown, execStatus?: unknown): MesJob["st
   if (s === "completed" || s === "closed") return "Completed";
   if (s === "on_hold" || s.includes("hold")) return "QA Hold";
 
-  const execStr = String(execStatus ?? "").toLowerCase();
-  if (execStr.includes("active") || execStr.includes("running") || execStr.includes("in_progress")) {
-    return "Running";
-  }
-  if (execStr.includes("paused") || execStr.includes("idle")) {
-    return "Idle";
-  }
-  if (execStr.includes("completed")) {
-    return "Completed";
+  switch (execStatus) {
+    case "blocked_by_ncr": return "QA Hold";
+    case "running": return "Running";
+    case "paused": return "Paused";
+    case "completed": return "Completed";
   }
   if (s === "in_progress") return "Running";
   return "Idle";
@@ -416,12 +409,6 @@ function mapLiveWorkOrdersToJobs(
       const phase = normalizePhase(exec?.phase ?? (d.status === "in_progress" ? "run" : "setup"));
       const rawStatus = String(d.status ?? "released").toLowerCase();
       const status = normalizeJobStatus(rawStatus, exec?.status);
-      const execStatusLower = String(exec?.status ?? "").toLowerCase();
-      const hasActiveExecution = Boolean(
-        exec &&
-          !execStatusLower.includes("completed") &&
-          !execStatusLower.includes("cancelled"),
-      );
       const { priority, isRush } = normalizePriority(d.priority, d.is_rush);
 
       const rawSalesOrderId = d.sales_order_id ?? d.so_id ?? d.pegged_sales_order_id;
@@ -448,7 +435,6 @@ function mapLiveWorkOrdersToJobs(
         operator: String(exec?.operator_id ?? operatorFallback),
         status,
         phase,
-        hasActiveExecution,
         goodQty: parseDecimal(String(exec?.good_qty ?? d.qty_completed ?? d.completed_qty ?? "0")),
         scrapQty: parseDecimal(String(exec?.scrap_qty ?? d.qty_scrapped ?? d.scrapped_qty ?? "0")),
         targetQty: parseDecimal(
@@ -513,7 +499,6 @@ export function ShopFloorMesView() {
   const operatorLabel = authUser?.display_name ?? authUser?.email ?? "Shop Operator";
 
   const [previewJobs, setPreviewJobs] = useState<MesJob[]>(INITIAL_JOBS);
-  const [liveOverrides, setLiveOverrides] = useState<Record<string, Partial<MesJob>>>({});
   const [selectedWo, setSelectedWo] = useState<string>("");
 
   // View mode and work order table controls
@@ -809,10 +794,7 @@ export function ShopFloorMesView() {
     }
 
     const execs = Array.isArray(executionsQuery.data?.executions) ? executionsQuery.data.executions : [];
-    return mapLiveWorkOrdersToJobs(mergedItems, execs, operatorLabel, routingsList).map((job) => ({
-      ...job,
-      ...(liveOverrides[job.workOrderId] ?? {}),
-    }));
+    return mapLiveWorkOrdersToJobs(mergedItems, execs, operatorLabel, routingsList);
   }, [
     isLiveServerConnected,
     previewJobs,
@@ -821,7 +803,6 @@ export function ShopFloorMesView() {
     executionsQuery.data,
     routingsList,
     operatorLabel,
-    liveOverrides,
   ]);
 
   useEffect(() => {
@@ -954,11 +935,12 @@ export function ShopFloorMesView() {
       all: jobs.length,
       rush: jobs.filter((j) => j.isRush).length,
       missing_parts: jobs.filter((j) => getJobMissingComponentsCount(j) > 0).length,
-      running: jobs.filter((j) => j.status === "Running" || j.rawStatus === "in_progress").length,
-      released: jobs.filter((j) => j.rawStatus === "released").length,
+      running: jobs.filter((j) => j.status === "Running").length,
+      paused: jobs.filter((j) => j.status === "Paused").length,
+      released: jobs.filter((j) => j.status === "Idle" && j.rawStatus === "released").length,
       planned: jobs.filter((j) => isJobPlanned(j)).length,
       overdue: jobs.filter((j) => isJobOverdue(j)).length,
-      on_hold: jobs.filter((j) => j.status === "QA Hold" || j.rawStatus === "on_hold").length,
+      on_hold: jobs.filter((j) => j.status === "QA Hold").length,
     };
   }, [jobs, todayIso, stockFallbackByPart, nonInventoryItemIds, isLiveServerConnected, stockLedgerQuery.data]);
   const manyJobs = jobs.length > 8;
@@ -966,7 +948,8 @@ export function ShopFloorMesView() {
     ["all", "All", cohvCounts.all],
     ["rush", "Rush", cohvCounts.rush],
     ["missing_parts", "Missing parts", cohvCounts.missing_parts],
-    ["running", "In progress", cohvCounts.running],
+    ["running", "Running", cohvCounts.running],
+    ["paused", "Paused", cohvCounts.paused],
     ["released", "Released", cohvCounts.released],
     ["planned", "Planned", cohvCounts.planned],
     ["overdue", "Overdue", cohvCounts.overdue],
@@ -989,13 +972,15 @@ export function ShopFloorMesView() {
         case "overdue":
           return isJobOverdue(j);
         case "running":
-          return j.status === "Running" || j.rawStatus === "in_progress";
+          return j.status === "Running";
+        case "paused":
+          return j.status === "Paused";
         case "released":
-          return j.rawStatus === "released";
+          return j.status === "Idle" && j.rawStatus === "released";
         case "planned":
           return isJobPlanned(j);
         case "on_hold":
-          return j.status === "QA Hold" || j.rawStatus === "on_hold";
+          return j.status === "QA Hold";
         default:
           return true;
       }
@@ -1020,6 +1005,9 @@ export function ShopFloorMesView() {
     }
     if (job.status === "Running") {
       return { label: formatStatusLabel("in_progress"), badgeClass: "badge-green", signalTone: "ok" };
+    }
+    if (job.status === "Paused") {
+      return { label: "Paused", badgeClass: "badge-amber", signalTone: "warn" };
     }
     if (job.status === "QA Hold") {
       return { label: formatStatusLabel("on_hold"), badgeClass: "badge-red", signalTone: "err" };
@@ -1295,11 +1283,6 @@ export function ShopFloorMesView() {
           priority: nextPriority,
           is_rush: nextRush,
         });
-        setLiveOverrides((prev) => {
-          const next = { ...prev };
-          delete next[job.workOrderId];
-          return next;
-        });
         await invalidateLiveMes(job.workOrderId);
       } else {
         setPreviewJobs((prev) =>
@@ -1516,7 +1499,6 @@ export function ShopFloorMesView() {
           operator: operatorLabel,
           status: "Idle",
           phase: "setup",
-          hasActiveExecution: false,
           goodQty: 0,
           scrapQty: 0,
           targetQty: qtyNum,
@@ -1706,11 +1688,6 @@ export function ShopFloorMesView() {
           priority: effectivePriority,
           is_rush: effectiveRush,
         });
-        setLiveOverrides((prev) => {
-          const next = { ...prev };
-          delete next[editingCompJob.workOrderId];
-          return next;
-        });
         await invalidateLiveMes(editingCompJob.workOrderId);
       } else {
         setPreviewJobs((prev) =>
@@ -1818,11 +1795,6 @@ export function ShopFloorMesView() {
           storage_location: woCompleteSloc.trim() || "MAIN",
           close_when_complete: woCompleteClose,
         });
-        setLiveOverrides((prev) => {
-          const next = { ...prev };
-          delete next[completingWoJob.workOrderId];
-          return next;
-        });
         await invalidateLiveMes(completingWoJob.workOrderId);
       } else {
         setPreviewJobs((prev) =>
@@ -1832,7 +1804,6 @@ export function ShopFloorMesView() {
                   ...j,
                   rawStatus: "completed",
                   status: "Completed",
-                  hasActiveExecution: false,
                   goodQty: j.goodQty + goodNum,
                   scrapQty: j.scrapQty + scrapNum,
                 }
@@ -1905,17 +1876,12 @@ export function ShopFloorMesView() {
           company: activeCompany,
           reason: cancelReason.trim() || "Cancelled from shop floor",
         });
-        setLiveOverrides((prev) => {
-          const next = { ...prev };
-          delete next[cancellingJob.workOrderId];
-          return next;
-        });
         await invalidateLiveMes(cancellingJob.workOrderId);
       } else {
         setPreviewJobs((prev) =>
           prev.map((j) =>
             j.workOrderId === cancellingJob.workOrderId
-              ? { ...j, rawStatus: "cancelled", status: "Cancelled", hasActiveExecution: false }
+              ? { ...j, rawStatus: "cancelled", status: "Cancelled" }
               : j,
           ),
         );
@@ -1985,7 +1951,7 @@ export function ShopFloorMesView() {
           paused_at: nowIso,
           reason: "Operator clocked out / paused",
         };
-        nextStatus = "Idle";
+        nextStatus = "Paused";
         toastTitle = `Clocked Out (Paused) · ${job.workOrderId}`;
         break;
       case "resume":
@@ -2006,14 +1972,6 @@ export function ShopFloorMesView() {
           company: activeCompany,
           ...payload,
         });
-        setLiveOverrides((prev) => ({
-          ...prev,
-          [job.workOrderId]: {
-            status: nextStatus,
-            phase: nextPhase,
-            hasActiveExecution: true,
-          },
-        }));
         await invalidateLiveMes(job.workOrderId);
       } catch (err) {
         reportApiError(`MES ${intent} on ${job.workOrderId}`, err);
@@ -2023,7 +1981,7 @@ export function ShopFloorMesView() {
       setPreviewJobs((prev) =>
         prev.map((j) =>
           j.workOrderId === job.workOrderId
-            ? { ...j, status: nextStatus, phase: nextPhase, hasActiveExecution: true }
+            ? { ...j, status: nextStatus, phase: nextPhase }
             : j,
         ),
       );
@@ -2037,7 +1995,7 @@ export function ShopFloorMesView() {
   };
 
   const handleClockIn = async (job: MesJob) => {
-    if (job.hasActiveExecution && job.status === "Idle") {
+    if (job.status === "Paused") {
       await sendClockAction(job, "resume");
       return;
     }
@@ -2075,15 +2033,6 @@ export function ShopFloorMesView() {
           company: activeCompany,
           ...payload,
         });
-        setLiveOverrides((prev) => ({
-          ...prev,
-          [completingJob.workOrderId]: {
-            status: "Completed",
-            hasActiveExecution: false,
-            goodQty: completingJob.goodQty + goodQtyNum,
-            scrapQty: completingJob.scrapQty + scrapQtyNum,
-          },
-        }));
         await invalidateLiveMes(completingJob.workOrderId);
       } catch (err) {
         reportApiError(`Complete operation on ${completingJob.workOrderId}`, err);
@@ -2096,7 +2045,6 @@ export function ShopFloorMesView() {
             ? {
                 ...j,
                 status: "Completed",
-                hasActiveExecution: false,
                 goodQty: j.goodQty + goodQtyNum,
                 scrapQty: j.scrapQty + scrapQtyNum,
               }
@@ -2216,7 +2164,7 @@ export function ShopFloorMesView() {
               ? "red"
               : job.status === "Completed"
                 ? "blue"
-                : isJobPlanned(job)
+                : isJobPlanned(job) || job.status === "Paused"
                   ? "amber"
                   : "teal",
       },
@@ -4150,11 +4098,6 @@ export function ShopFloorMesView() {
         onClose={() => setReleasingJob(null)}
         onReleased={async (woId) => {
           if (isLiveServerConnected) {
-            setLiveOverrides((prev) => {
-              const next = { ...prev };
-              delete next[woId];
-              return next;
-            });
             await invalidateLiveMes(woId);
           } else {
             setPreviewJobs((prev) =>
