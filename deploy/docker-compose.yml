@@ -1,0 +1,49 @@
+services:
+  bomcad:
+    image: ${BOMCAD_IMAGE:-ghcr.io/derekbreden/bomcad:latest}
+    restart: unless-stopped
+    # Kept strictly on the internal Docker network; Caddy handles all external HTTPS traffic.
+    expose:
+      - "3480"
+    environment:
+      BOMCAD_AUTH_MODE: multi_user
+      BOMCAD_SECURE_COOKIES: "true"
+      BOMCAD_CORS_ORIGINS: "https://${BOMCAD_DOMAIN:-localhost}"
+    volumes:
+      - bomcad_data:/data
+    networks:
+      - bomcad_internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3480/api/status"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      bomcad:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      BOMCAD_DOMAIN: ${BOMCAD_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - bomcad_internal
+
+networks:
+  bomcad_internal:
+    driver: bridge
+
+volumes:
+  bomcad_data:
+  caddy_data:
+  caddy_config:

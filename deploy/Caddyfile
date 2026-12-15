@@ -1,0 +1,19 @@
+{$BOMCAD_DOMAIN:localhost} {
+	# Public domains (for example erp.yourcompany.com) receive automatic Let's Encrypt HTTPS.
+	# localhost and IP addresses receive automatic local internal HTTPS.
+	# For private LAN DNS names without public DNS (for example bomcad.corp.lan), uncomment:
+	# tls internal
+
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "SAMEORIGIN"
+	}
+
+	reverse_proxy bomcad:3480 {
+		# Stream Server-Sent Events (/api/tenants/{tenant}/events) immediately without buffering.
+		flush_interval -1
+	}
+}

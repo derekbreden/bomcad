@@ -58,6 +58,7 @@
     "shortDescription": "Bomcad unified Engineering, Operations, and Books desktop platform",
     "longDescription": "Cross-platform desktop workbench for Bomcad unifying 3D CAD engineering, multi-plant manufacturing operations, and dual-basis Books over a local loopback Rust engine.",
     "windows": {
+      "digestAlgorithm": "sha256",
       "nsis": {
         "installMode": "currentUser"
       },
@@ -74,7 +75,8 @@
       }
     },
     "macOS": {
-      "minimumSystemVersion": "13.0"
+      "minimumSystemVersion": "13.0",
+      "entitlements": "entitlements.plist"
     }
   },
   "plugins": {

@@ -4,10 +4,10 @@
 // to --out. Diagnostics go to stderr. Any problem ends with exit code 1 and no output written.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import shared from './convert.cjs';
 
@@ -91,10 +91,14 @@ let occtPromise = null;
 
 function loadOcct() {
   // The WebAssembly module prints through these hooks; keep stdout for the scene file.
-  occtPromise ??= require('occt-import-js')({
-    print: (line) => process.stderr.write(`occt: ${line}\n`),
-    printErr: (line) => process.stderr.write(`occt: ${line}\n`),
-  });
+  if (!occtPromise) {
+    const localOcct = join(dirname(fileURLToPath(import.meta.url)), 'occt-import-js.js');
+    const factory = existsSync(localOcct) ? require(localOcct) : require('occt-import-js');
+    occtPromise = factory({
+      print: (line) => process.stderr.write(`occt: ${line}\n`),
+      printErr: (line) => process.stderr.write(`occt: ${line}\n`),
+    });
+  }
   return occtPromise;
 }
 

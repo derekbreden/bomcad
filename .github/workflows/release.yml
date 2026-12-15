@@ -1,4 +1,4 @@
-name: Release Desktop Installers
+name: Release Bomcad
 
 on:
   push:
@@ -8,8 +8,255 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
+  build-server:
+    name: Build Server Archive (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            exe_ext: ''
+            archive_ext: tar.gz
+          - platform: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe_ext: ''
+            archive_ext: tar.gz
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe_ext: ''
+            archive_ext: tar.gz
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            exe_ext: ''
+            archive_ext: tar.gz
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe_ext: '.exe'
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          key: server-${{ matrix.platform }}
+
+      - name: Build web application
+        working-directory: web/app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build bomcad release binary
+        run: cargo build --release --locked -p bomcad --bin bomcad --target ${{ matrix.target }}
+
+      - name: Smoke-test bomcad binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          "target/${{ matrix.target }}/release/bomcad${{ matrix.exe_ext }}" --version
+
+      - name: Install replaceable STEP assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix step ci --omit=dev
+
+      - name: Sign standalone macOS server binary (when Apple Developer ID secrets are configured)
+        id: macos_server_sign
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/bomcad"
+          if [ -z "${APPLE_CERTIFICATE}" ]; then
+            echo "status=unsigned" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${APPLE_CERTIFICATE_PASSWORD}" ] || [ -z "${APPLE_SIGNING_IDENTITY}" ]; then
+            echo "::error::APPLE_CERTIFICATE is set, but APPLE_CERTIFICATE_PASSWORD or APPLE_SIGNING_IDENTITY is missing."
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/bomcad-server-signing.keychain-db"
+          p12="$RUNNER_TEMP/bomcad-server-cert.p12"
+          kc_pass="$(openssl rand -hex 24)"
+          trap 'rm -f "$p12"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          codesign --force --options runtime --timestamp \
+            --entitlements desktop/tauri/src-tauri/entitlements.plist \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+          echo "status=signed" >> "$GITHUB_OUTPUT"
+
+      - name: Sign standalone Windows server binary (when Authenticode secrets are configured)
+        id: win_server_sign
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            "status=unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Error "WINDOWS_CERTIFICATE_BASE64 is set, but WINDOWS_CERTIFICATE_PASSWORD is missing."
+            exit 1
+          }
+
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_TIMESTAMP_URL)) {
+            "http://timestamp.digicert.com"
+          } else {
+            $env:WINDOWS_SIGNING_TIMESTAMP_URL.Trim()
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "bomcad-server-signing.pfx"
+          $thumbprint = $null
+          try {
+            $bytes = [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64.Trim())
+            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
+            $secPass = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $secPass
+            $leaf = @($imported) | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+            if (-not $leaf) {
+              throw "Imported PFX did not contain a certificate with a private key."
+            }
+            $thumbprint = $leaf.Thumbprint.Trim().ToUpperInvariant()
+
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) {
+              throw "signtool.exe not found under Windows Kits."
+            }
+
+            $exe = "target\${{ matrix.target }}\release\bomcad.exe"
+            & $signtool.FullName sign /sha1 $thumbprint /fd sha256 /tr $timestampUrl /td sha256 $exe
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool exited with code $LASTEXITCODE"
+            }
+
+            $sig = Get-AuthenticodeSignature -FilePath $exe
+            if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch" -or -not $sig.SignerCertificate) {
+              throw "Authenticode verification failed for ${exe}: $($sig.Status)"
+            }
+            Write-Host "Signed ${exe}: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+            "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+            if ($thumbprint) {
+              Remove-Item -Path "Cert:\CurrentUser\My\$thumbprint" -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Package standalone server archive
+        shell: bash
+        env:
+          MACOS_SIGN_STATUS: ${{ steps.macos_server_sign.outputs.status }}
+          WIN_SIGN_STATUS: ${{ steps.win_server_sign.outputs.status }}
+        run: |
+          set -euo pipefail
+          pkg_name="bomcad-server-${{ matrix.platform }}"
+          stage="dist-stage/${pkg_name}"
+          out_dir="dist-server"
+          sign_dir="dist-signing"
+          rm -rf "$stage" "$out_dir" "$sign_dir"
+          mkdir -p "$stage/step" "$out_dir" "$sign_dir"
+
+          cp -f "target/${{ matrix.target }}/release/bomcad${{ matrix.exe_ext }}" "$stage/bomcad${{ matrix.exe_ext }}"
+          if [ -z "${{ matrix.exe_ext }}" ]; then
+            chmod +x "$stage/bomcad"
+          fi
+          cp -f LICENSE THIRD-PARTY.md "$stage/"
+          cp -f \
+            step/convert.cjs \
+            step/import.mjs \
+            step/jsc.js \
+            step/NOTICE.txt \
+            step/node_modules/occt-import-js/dist/occt-import-js.js \
+            step/node_modules/occt-import-js/dist/occt-import-js.wasm \
+            step/node_modules/occt-import-js/dist/license.occt.txt \
+            step/node_modules/occt-import-js/dist/license.occt-import-js.txt \
+            "$stage/step/"
+
+          if [ "${{ matrix.archive_ext }}" = "tar.gz" ]; then
+            tar -C dist-stage -czf "${out_dir}/${pkg_name}.tar.gz" "${pkg_name}"
+          else
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist-stage/${pkg_name}' -DestinationPath '${out_dir}/${pkg_name}.zip' -Force"
+          fi
+
+          sign_status="n/a"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            sign_status="${MACOS_SIGN_STATUS:-unsigned}"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            sign_status="${WIN_SIGN_STATUS:-unsigned}"
+          fi
+          echo "server-${{ matrix.platform }}=${sign_status}" > "${sign_dir}/signing-status-server-${{ matrix.platform }}.txt"
+          echo "### Server Archive (${{ matrix.platform }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Archive: \`${pkg_name}.${{ matrix.archive_ext }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Signing status: **${sign_status}**" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$out_dir"
+
+      - name: Upload server archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bomcad-server-${{ matrix.platform }}
+          path: dist-server/*
+          if-no-files-found: error
+
+      - name: Upload server signing status
+        uses: actions/upload-artifact@v4
+        with:
+          name: bomcad-signing-server-${{ matrix.platform }}
+          path: dist-signing/*
+          if-no-files-found: error
+
   build-desktop:
     name: Build Desktop (${{ matrix.platform }})
     strategy:
@@ -47,6 +294,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
+          key: desktop-${{ matrix.platform }}
           workspaces: |
             . -> target
             desktop/tauri/src-tauri -> target
@@ -58,9 +306,9 @@ jobs:
           npm run build
 
       - name: Build bomcad release binary
-        run: cargo build --release -p bomcad --bin bomcad
+        run: cargo build --release --locked -p bomcad --bin bomcad
 
-      - name: Stage bomcad sidecar and zero-Node STEP assets for Tauri
+      - name: Stage bomcad sidecar and replaceable STEP assets for Tauri
         shell: bash
         run: |
           set -euo pipefail
@@ -72,9 +320,9 @@ jobs:
             chmod +x "$dst"
           fi
           ls -lh "$dst"
-          npm --prefix step ci
+          npm --prefix step ci --omit=dev
           mkdir -p desktop/tauri/src-tauri/resources/step
-          cp -f step/convert.cjs step/jsc.js step/NOTICE.txt desktop/tauri/src-tauri/resources/step/
+          cp -f step/convert.cjs step/import.mjs step/jsc.js step/NOTICE.txt desktop/tauri/src-tauri/resources/step/
           cp -f step/node_modules/occt-import-js/dist/occt-import-js.js \
                 step/node_modules/occt-import-js/dist/occt-import-js.wasm \
                 step/node_modules/occt-import-js/dist/license.occt.txt \
@@ -93,27 +341,213 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Build Tauri installers
+      - name: Validate macOS code signing and notarization secrets
+        id: macos_signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-signing
+          if [ -z "${APPLE_CERTIFICATE}" ]; then
+            echo "status=unsigned" >> "$GITHUB_OUTPUT"
+            echo "desktop-macos-aarch64=unsigned" > dist-signing/signing-status-desktop-macos-aarch64.txt
+            echo "macOS code signing skipped (APPLE_CERTIFICATE secret not configured)."
+            exit 0
+          fi
+
+          if [ -z "${APPLE_CERTIFICATE_PASSWORD}" ] || [ -z "${APPLE_SIGNING_IDENTITY}" ]; then
+            echo "::error::APPLE_CERTIFICATE is set, but APPLE_CERTIFICATE_PASSWORD or APPLE_SIGNING_IDENTITY is missing."
+            exit 1
+          fi
+
+          notary_count=0
+          [ -n "${APPLE_ID}" ] && notary_count=$((notary_count + 1))
+          [ -n "${APPLE_PASSWORD}" ] && notary_count=$((notary_count + 1))
+          [ -n "${APPLE_TEAM_ID}" ] && notary_count=$((notary_count + 1))
+
+          if [ "$notary_count" -eq 3 ]; then
+            status="signed-and-notarized"
+          elif [ "$notary_count" -eq 0 ]; then
+            status="signed"
+            echo "::warning::APPLE_CERTIFICATE is configured, but APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are unset; macOS app will be signed without notarization."
+          else
+            echo "::error::Partial Apple notarization secrets configured; set all three of APPLE_ID, APPLE_PASSWORD, and APPLE_TEAM_ID."
+            exit 1
+          fi
+
+          echo "status=${status}" >> "$GITHUB_OUTPUT"
+          echo "desktop-macos-aarch64=${status}" > dist-signing/signing-status-desktop-macos-aarch64.txt
+
+      - name: Import Windows Authenticode certificate (when configured)
+        id: win_signing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist-signing" | Out-Null
+
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            "status=unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "desktop-windows-x64=unsigned" | Out-File -FilePath "dist-signing/signing-status-desktop-windows-x64.txt" -Encoding ascii
+            Write-Host "Windows code signing skipped (WINDOWS_CERTIFICATE_BASE64 secret not configured)."
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            Write-Error "WINDOWS_CERTIFICATE_BASE64 is set, but WINDOWS_CERTIFICATE_PASSWORD is missing."
+            exit 1
+          }
+
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_TIMESTAMP_URL)) {
+            "http://timestamp.digicert.com"
+          } else {
+            $env:WINDOWS_SIGNING_TIMESTAMP_URL.Trim()
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "bomcad-desktop-signing.pfx"
+          try {
+            $bytes = [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64.Trim())
+            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
+            $secPass = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $secPass
+            $leaf = @($imported) | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+            if (-not $leaf) {
+              throw "Imported PFX did not contain a certificate with a private key."
+            }
+            $thumbprint = $leaf.Thumbprint.Trim().ToUpperInvariant()
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
+          $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-windows-signing.json"
+          $cfg = @{
+            bundle = @{
+              windows = @{
+                certificateThumbprint = $thumbprint
+                digestAlgorithm = "sha256"
+                timestampUrl = $timestampUrl
+              }
+            }
+          } | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText($cfgPath, $cfg, [System.Text.UTF8Encoding]::new($false))
+
+          "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "thumbprint=$thumbprint" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "config_path=$cfgPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "desktop-windows-x64=signed" | Out-File -FilePath "dist-signing/signing-status-desktop-windows-x64.txt" -Encoding ascii
+          Write-Host "Imported Windows Authenticode certificate (timestamp: $timestampUrl)."
+
+      - name: Build Tauri installers (macOS)
+        if: runner.os == 'macOS'
         working-directory: desktop/tauri
+        shell: bash
         env:
           CI: true
-          # Optional macOS code signing and notarization (add repository secrets to enable):
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # APPLE_ID: ${{ secrets.APPLE_ID }}
-          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          #
-          # Optional Windows code signing (add repository secrets to enable):
-          # WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
-          # WINDOWS_SIGNING_TIMESTAMP_URL: http://timestamp.digicert.com
-          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles ${{ matrix.bundles }}
+          SIGNING_STATUS: ${{ steps.macos_signing.outputs.status }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNING_STATUS" = "unsigned" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          elif [ "$SIGNING_STATUS" = "signed" ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          npx tauri build --bundles ${{ matrix.bundles }}
 
-      - name: Collect release artifacts
+          if [ "$SIGNING_STATUS" != "unsigned" ]; then
+            bundle_dir="src-tauri/target/release/bundle"
+            for app in "$bundle_dir"/macos/*.app; do
+              codesign --verify --deep --strict --verbose=2 "$app"
+              if [ "$SIGNING_STATUS" = "signed-and-notarized" ]; then
+                xcrun stapler validate "$app"
+              fi
+            done
+            if [ "$SIGNING_STATUS" = "signed-and-notarized" ]; then
+              for dmg in "$bundle_dir"/dmg/*.dmg; do
+                if ! xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+                  xcrun notarytool submit "$dmg" \
+                    --apple-id "$APPLE_ID" \
+                    --password "$APPLE_PASSWORD" \
+                    --team-id "$APPLE_TEAM_ID" \
+                    --wait
+                  xcrun stapler staple "$dmg"
+                fi
+                xcrun stapler validate "$dmg"
+              done
+            fi
+          fi
+
+      - name: Build Tauri installers (Windows)
+        if: runner.os == 'Windows'
+        working-directory: desktop/tauri
+        shell: pwsh
+        env:
+          CI: true
+          SIGNING_STATUS: ${{ steps.win_signing.outputs.status }}
+          SIGNING_CONFIG_PATH: ${{ steps.win_signing.outputs.config_path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:SIGNING_STATUS -eq "signed") {
+            npx tauri build --bundles ${{ matrix.bundles }} --config "$env:SIGNING_CONFIG_PATH"
+          } else {
+            npx tauri build --bundles ${{ matrix.bundles }}
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          if ($env:SIGNING_STATUS -eq "signed") {
+            $bundleDir = "src-tauri\target\release\bundle"
+            $installers = @()
+            $installers += Get-ChildItem "$bundleDir\msi\*.msi"
+            $installers += Get-ChildItem "$bundleDir\nsis\*-setup.exe"
+            if ($installers.Count -eq 0) {
+              throw "No Windows installers found to verify."
+            }
+            foreach ($file in $installers) {
+              $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+              if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch" -or -not $sig.SignerCertificate) {
+                throw "Authenticode verification failed for $($file.Name): $($sig.Status)"
+              }
+              Write-Host "Verified $($file.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+            }
+          }
+
+      - name: Clean up Windows signing certificate
+        if: always() && runner.os == 'Windows' && steps.win_signing.outputs.thumbprint != ''
+        shell: pwsh
+        env:
+          CERT_THUMBPRINT: ${{ steps.win_signing.outputs.thumbprint }}
+          SIGNING_CONFIG_PATH: ${{ steps.win_signing.outputs.config_path }}
+        run: |
+          if ($env:CERT_THUMBPRINT) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$($env:CERT_THUMBPRINT)" -ErrorAction SilentlyContinue
+          }
+          if ($env:SIGNING_CONFIG_PATH -and (Test-Path $env:SIGNING_CONFIG_PATH)) {
+            Remove-Item -Force $env:SIGNING_CONFIG_PATH -ErrorAction SilentlyContinue
+          }
+
+      - name: Collect release artifacts and write signing summary
         shell: bash
+        env:
+          MACOS_SIGN_STATUS: ${{ steps.macos_signing.outputs.status }}
+          WIN_SIGN_STATUS: ${{ steps.win_signing.outputs.status }}
         run: |
           set -euo pipefail
           out_dir="dist-release"
@@ -126,49 +560,266 @@ jobs:
               app_name="$(basename "$app" .app)"
               ditto -c -k --sequesterRsrc --keepParent "$app" "$out_dir/${app_name}-${{ matrix.target }}.app.zip"
             done
+            sign_status="${MACOS_SIGN_STATUS:-unsigned}"
           elif [ "${{ runner.os }}" = "Windows" ]; then
             cp "$bundle_dir"/msi/*.msi "$out_dir"/
             cp "$bundle_dir"/nsis/*-setup.exe "$out_dir"/
+            sign_status="${WIN_SIGN_STATUS:-unsigned}"
           fi
 
+          echo "### Desktop Installers (${{ matrix.platform }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Signing status: **${sign_status}**" >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$out_dir"
 
-      - name: Upload build artifacts
+      - name: Upload desktop installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: bomcad-desktop-${{ matrix.platform }}
           path: dist-release/*
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: build-desktop
+      - name: Upload desktop signing status
+        uses: actions/upload-artifact@v4
+        with:
+          name: bomcad-signing-desktop-${{ matrix.platform }}
+          path: dist-signing/*
+          if-no-files-found: error
+
+  build-docker:
+    name: Build Docker Image (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Prepare lowercase GHCR image name
+        id: meta
+        shell: bash
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "image=ghcr.io/${repo}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push architecture digest (tag releases)
+        id: build_push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Build-only verification (workflow_dispatch)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: false
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Export image digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build_push.outputs.digest }}"
+          echo "$digest" > "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload image digest artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+
+  publish-docker:
+    name: Publish Multi-Arch Docker Image
+    needs: build-docker
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download installer artifacts
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-*
+          merge-multiple: true
+          path: /tmp/digests
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="${GITHUB_REF_NAME}"
+          sources=()
+          for f in /tmp/digests/*; do
+            sources+=("${image}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create \
+            -t "${image}:${tag}" \
+            -t "${image}:latest" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "${image}:${tag}"
+          {
+            echo "### Docker Image Published"
+            echo "- \`${image}:${tag}\` (linux/amd64, linux/arm64)"
+            echo "- \`${image}:latest\` (linux/amd64, linux/arm64)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-desktop, build-server, publish-docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download desktop installer artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: bomcad-desktop-*
           merge-multiple: true
           path: release-assets
 
-      - name: List release assets
-        run: ls -lh release-assets
+      - name: Download server archive artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bomcad-server-*
+          merge-multiple: true
+          path: release-assets
 
-      - name: Create GitHub Release and attach installers
+      - name: Download signing status reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bomcad-signing-*
+          merge-multiple: true
+          path: signing-status
+
+      - name: Generate SHA256SUMS.txt and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            LC_ALL=C sha256sum * > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+          get_status() {
+            local key="$1"
+            local val
+            val="$(grep -h "^${key}=" signing-status/*.txt 2>/dev/null | head -n 1 | cut -d= -f2 || true)"
+            echo "${val:-unsigned}"
+          }
+
+          mac_desktop="$(get_status desktop-macos-aarch64)"
+          win_desktop="$(get_status desktop-windows-x64)"
+          mac_arm_srv="$(get_status server-macos-aarch64)"
+          mac_x64_srv="$(get_status server-macos-x86_64)"
+          win_srv="$(get_status server-windows-x86_64)"
+
+          {
+            echo "### Release Code Signing Status (${GITHUB_REF_NAME})"
+            echo ""
+            echo "| Artifact | Status |"
+            echo "| --- | --- |"
+            echo "| macOS Desktop (\`macos-aarch64\`) | **${mac_desktop}** |"
+            echo "| Windows Desktop (\`windows-x64\`) | **${win_desktop}** |"
+            echo "| macOS Server Binary (\`macos-aarch64\`) | **${mac_arm_srv}** |"
+            echo "| macOS Server Binary (\`macos-x86_64\`) | **${mac_x64_srv}** |"
+            echo "| Windows Server Binary (\`windows-x86_64\`) | **${win_srv}** |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$mac_desktop" = "signed-and-notarized" ]; then
+            mac_note="Signed and notarized with Apple Developer ID."
+          elif [ "$mac_desktop" = "signed" ]; then
+            mac_note="Signed with Apple Developer ID (notarization not enabled on this run)."
+          else
+            mac_note="Unsigned build: on first launch, right-click **Bomcad** → **Open** → **Open**, or **System Settings → Privacy & Security → Open Anyway**."
+          fi
+
+          if [ "$win_desktop" = "signed" ]; then
+            win_note="Signed with Authenticode."
+          else
+            win_note="Unsigned build: on Windows SmartScreen, click **More info** → **Run anyway**."
+          fi
+
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          cat > release-body.md <<EOF
+          ## Desktop Installers (Local-First · MIT Open Source)
+
+          Every business workspace stays privately on your computer in its own open \`workspace.sqlite\` file — zero monthly subscription or cloud lock-in.
+
+          - **Mac (Apple Silicon — M1/M2/M3/M4):** Download \`Bomcad_*_aarch64.dmg\`, open it, and drag **Bomcad** to **Applications**. *(${mac_note})*
+          - **Windows (64-bit):** Download \`Bomcad_*_x64-setup.exe\` (recommended) or \`Bomcad_*_x64_en-US.msi\` and double-click to install. *(${win_note})*
+
+          ## Self-Hosted Team Server — Docker + Caddy Automatic HTTPS
+
+          Multi-arch image (\`linux/amd64\`, \`linux/arm64\`): \`${image}\` (also tagged \`:latest\`).
+
+          \`\`\`sh
+          cd deploy && cp .env.example .env
+          # Set BOMCAD_DOMAIN=erp.yourcompany.com in .env
+          docker compose up -d
+          \`\`\`
+
+          ## Standalone Prebuilt Server Archives (No Rust or Git Required)
+
+          Each archive bundles the \`bomcad\` server binary (with the web app embedded) and replaceable LGPL-2.1 \`step/\` assets:
+
+          - \`bomcad-server-macos-aarch64.tar.gz\`
+          - \`bomcad-server-macos-x86_64.tar.gz\`
+          - \`bomcad-server-linux-x86_64.tar.gz\`
+          - \`bomcad-server-linux-aarch64.tar.gz\`
+          - \`bomcad-server-windows-x86_64.zip\`
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release files
+
+          **Code signing status for this release:** macOS desktop \`${mac_desktop}\` · Windows desktop \`${win_desktop}\` · macOS server \`${mac_arm_srv}\` / \`${mac_x64_srv}\` · Windows server \`${win_srv}\`.
+
+          ---
+          EOF
+
+      - name: Create GitHub Release and attach all assets
         uses: softprops/action-gh-release@v2
         with:
           name: "Bomcad ${{ github.ref_name }}"
-          body: |
-            ## Desktop Installers (Local-First · MIT Open Source)
-
-            Every business workspace stays privately on your computer in its own open `workspace.sqlite` file — zero monthly subscription or cloud lock-in.
-
-            - **Mac (Apple Silicon — M1/M2/M3/M4):** Download `Bomcad_*_aarch64.dmg`, open it, and drag **Bomcad** to **Applications**. *(First launch of an unsigned open-source build: right-click **Bomcad** → **Open** → **Open**, or **System Settings → Privacy & Security → Open Anyway**.)*
-            - **Windows (64-bit):** Download `Bomcad_*_x64-setup.exe` (recommended) or `Bomcad_*_x64_en-US.msi` and double-click to install. *(First launch on Windows SmartScreen: click **More info** → **Run anyway**.)*
-
-            ---
+          body_path: release-body.md
           files: release-assets/*
           generate_release_notes: true
