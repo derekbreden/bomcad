@@ -39,7 +39,7 @@ Bomcad uses plain English screen names by default so every department can read t
 | Goods receipt, issue, transfer & scrap | `MIGO` (`101` / `261` / `301` / `322` / `551`) | GRPO / Goods Issue / Transfer | **Operations → Parts & Inventory** & **Work Orders & Shop** |
 | Production orders & shop floor travelers | `CO01` / `COHV` / `CM25` | Production Order (`OWOR`) | **Operations → Work Orders & Shop** |
 | Quality inspection lots, NCRs, CAPAs & certs | `QA32` / `QM01` / `QC20` | External QMS | **Operations → Quality & Certs** |
-| Cross-department holds & approvals | `VKM3` / Workflow inbox | Alerts & Approvals | **Operations → Escalations** & **Pending Review** |
+| Cross-department holds & approvals | `VKM3` / Workflow inbox | Alerts & Approvals | **Operations → Escalations** & **Approvals** |
 | Engineering & shop sprint tasks | External tracker | External tracker | **Operations → Issues** |
 
 ## Sales, CRM, pricing & 3D configurator
@@ -48,7 +48,7 @@ Bomcad uses plain English screen names by default so every department can read t
 | --- | --- | --- | --- |
 | Customer accounts & contacts | `BP` / `XD03` | Business Partner Master (`OCRD`) | **Operations → Sales & Orders → Customer 360** |
 | Price lists, volume breaks & margin floors | `VK11` / `VK13` | Price Lists (`OPLN`) | **Operations → Sales & Orders → Price Lists** |
-| Variant configuration & 3D CPQ | `CU41` / `CU50` / `AVC` | External CPQ add-on | **Operations → Sales & Orders → 3D Configurator** |
+| Variant configuration & 3D CPQ | `CU41` / `CU50` / `AVC` | External CPQ add-on | **Operations → Sales & Orders → Configurator** |
 | Quotes, sales orders & blocked orders | `VA21` / `VA01` / `VA05` | Sales Quotation / Order (`OQUT` / `ORDR`) | **Operations → Sales & Orders** |
 | Multi-plant availability check (ATP) | `CO09` | Available-to-Promise | **Check availability** inside **Operations → Sales & Orders** |
 | Recurring service routes & batch billing | External field tool | Recurring Transactions | **Books → Money In** |
@@ -62,4 +62,4 @@ Bomcad uses plain English screen names by default so every department can read t
 | Vendor bills, 3-way match & payables | `MIRO` / `FBL1N` | A/P Invoice (`OPCH`) | **Books → Money Out** |
 | General ledger, P&L, Balance Sheet & CPA export | `FB50` / `FBL3N` / `F.01` | Financial Reports | **Books → Reports & CPA** |
 | Fixed assets, depreciation & equipment loans | `AS01` / `AFAB` | Fixed Assets | **Books → Assets & Tax** |
-| Legacy book imports (PcMars & QuickBooks) | `LTMC` / Migration Cockpit | Data Transfer Workbench | **Books → Overview → Setup & import** |
+| Moving data in | `LTMC` / Migration Cockpit | Data Transfer Workbench | **Operations → Integrations & Import** (SAP migration templates, parts, BOMs, and stock) |

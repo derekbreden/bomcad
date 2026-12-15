@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SAP S/4HANA &amp; Business One to Bomcad Crosswalk · bomcad reference</title>
-<meta name="description" content="Plain-English mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens.">
+<meta name="description" content="Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -15,7 +15,7 @@
 <div class="bar">
 <a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">Bomcad home</span></a>
 <a class="mobile-dl" href="../../#get">Download</a>
-<nav aria-label="Site"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a class="nav-cta" href="../../#get">Download</a></nav>
+<nav aria-label="Site"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a class="nav-cta" href="../../#get">Download</a></nav>
 </div>
 </header>
 <main id="content" class="reference">
@@ -61,7 +61,7 @@
 <tr><td>Goods receipt, issue, transfer &amp; scrap</td><td><code>MIGO</code> (<code>101</code> / <code>261</code> / <code>301</code> / <code>322</code> / <code>551</code>)</td><td>GRPO / Goods Issue / Transfer</td><td><strong>Operations → Parts &amp; Inventory</strong> &amp; <strong>Work Orders &amp; Shop</strong></td></tr>
 <tr><td>Production orders &amp; shop floor travelers</td><td><code>CO01</code> / <code>COHV</code> / <code>CM25</code></td><td>Production Order (<code>OWOR</code>)</td><td><strong>Operations → Work Orders &amp; Shop</strong></td></tr>
 <tr><td>Quality inspection lots, NCRs, CAPAs &amp; certs</td><td><code>QA32</code> / <code>QM01</code> / <code>QC20</code></td><td>External QMS</td><td><strong>Operations → Quality &amp; Certs</strong></td></tr>
-<tr><td>Cross-department holds &amp; approvals</td><td><code>VKM3</code> / Workflow inbox</td><td>Alerts &amp; Approvals</td><td><strong>Operations → Escalations</strong> &amp; <strong>Pending Review</strong></td></tr>
+<tr><td>Cross-department holds &amp; approvals</td><td><code>VKM3</code> / Workflow inbox</td><td>Alerts &amp; Approvals</td><td><strong>Operations → Escalations</strong> &amp; <strong>Approvals</strong></td></tr>
 <tr><td>Engineering &amp; shop sprint tasks</td><td>External tracker</td><td>External tracker</td><td><strong>Operations → Issues</strong></td></tr>
 </tbody>
 </table></div>
@@ -71,7 +71,7 @@
 <tbody>
 <tr><td>Customer accounts &amp; contacts</td><td><code>BP</code> / <code>XD03</code></td><td>Business Partner Master (<code>OCRD</code>)</td><td><strong>Operations → Sales &amp; Orders → Customer 360</strong></td></tr>
 <tr><td>Price lists, volume breaks &amp; margin floors</td><td><code>VK11</code> / <code>VK13</code></td><td>Price Lists (<code>OPLN</code>)</td><td><strong>Operations → Sales &amp; Orders → Price Lists</strong></td></tr>
-<tr><td>Variant configuration &amp; 3D CPQ</td><td><code>CU41</code> / <code>CU50</code> / <code>AVC</code></td><td>External CPQ add-on</td><td><strong>Operations → Sales &amp; Orders → 3D Configurator</strong></td></tr>
+<tr><td>Variant configuration &amp; 3D CPQ</td><td><code>CU41</code> / <code>CU50</code> / <code>AVC</code></td><td>External CPQ add-on</td><td><strong>Operations → Sales &amp; Orders → Configurator</strong></td></tr>
 <tr><td>Quotes, sales orders &amp; blocked orders</td><td><code>VA21</code> / <code>VA01</code> / <code>VA05</code></td><td>Sales Quotation / Order (<code>OQUT</code> / <code>ORDR</code>)</td><td><strong>Operations → Sales &amp; Orders</strong></td></tr>
 <tr><td>Multi-plant availability check (ATP)</td><td><code>CO09</code></td><td>Available-to-Promise</td><td><strong>Check availability</strong> inside <strong>Operations → Sales &amp; Orders</strong></td></tr>
 <tr><td>Recurring service routes &amp; batch billing</td><td>External field tool</td><td>Recurring Transactions</td><td><strong>Books → Money In</strong></td></tr>
@@ -86,7 +86,7 @@
 <tr><td>Vendor bills, 3-way match &amp; payables</td><td><code>MIRO</code> / <code>FBL1N</code></td><td>A/P Invoice (<code>OPCH</code>)</td><td><strong>Books → Money Out</strong></td></tr>
 <tr><td>General ledger, P&amp;L, Balance Sheet &amp; CPA export</td><td><code>FB50</code> / <code>FBL3N</code> / <code>F.01</code></td><td>Financial Reports</td><td><strong>Books → Reports &amp; CPA</strong></td></tr>
 <tr><td>Fixed assets, depreciation &amp; equipment loans</td><td><code>AS01</code> / <code>AFAB</code></td><td>Fixed Assets</td><td><strong>Books → Assets &amp; Tax</strong></td></tr>
-<tr><td>Legacy book imports (PcMars &amp; QuickBooks)</td><td><code>LTMC</code> / Migration Cockpit</td><td>Data Transfer Workbench</td><td><strong>Books → Overview → Setup &amp; import</strong></td></tr>
+<tr><td>Moving data in</td><td><code>LTMC</code> / Migration Cockpit</td><td>Data Transfer Workbench</td><td><strong>Operations → Integrations &amp; Import</strong> (SAP migration templates, parts, BOMs, and stock)</td></tr>
 </tbody>
 </table></div>
 </article>
@@ -94,7 +94,7 @@
 <footer class="site">
 <div class="bar">
 <p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
-<nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
+<nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>
 </body>

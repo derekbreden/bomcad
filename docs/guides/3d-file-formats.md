@@ -6,7 +6,7 @@ Bomcad inspects 3D assemblies, parts, and 2D engineering drawing PDFs directly i
 
 | Format | Extensions | Recommended use |
 | --- | --- | --- |
-| **STEP (solid B-rep)** | `.step`, `.stp` | Primary exchange format from SolidWorks, Fusion, Inventor, Creo, NX, and Onshape. Preserves exact part names, assembly hierarchy, and dimensions. |
+| **STEP (solid B-rep)** | `.step`, `.stp` | Primary exchange format from SolidWorks, Fusion, Inventor, Creo, NX, and Onshape. Preserves exact part names, assembly hierarchy, and dimensions. Opens in the Mac app and on a team server. |
 | **2D engineering drawings** | `.pdf` | Controlled drawings stored in **Engineering → Parts & 3D → Drawings & Vault**, with revision lifecycle and ECO approval gating. |
 | **3MF** | `.3mf` | Multi-part assemblies and slicer packages (Bomcad also reads print time and filament usage from sliced 3MF files). |
 | **glTF / GLB** | `.glb`, `.gltf` | Lightweight visual assemblies and textured models for fast browser inspection. |
@@ -33,6 +33,7 @@ Controlled files in **Drawings & Vault** track revision status (`In Work`, `In R
 
 ## Troubleshooting CAD imports
 
+- **On Windows:** the Windows app opens 3MF, glTF, STL, and OBJ files. Export one of those from your CAD program, or open the STEP file in the Mac app or on a team server.
 - **Model opens empty or missing faces:** Re-export as **solid STEP AP214 or AP242**. Surface-only or wireframe STEP exports without closed solid bodies may not triangulate cleanly.
 - **Dimensions look 25.4× off:** STL and OBJ files do not store physical units; switch the viewer unit toggle (`in` / `mm`) or export **STEP** or **3MF**, which carry explicit physical units.
 - **Assembly loads as one merged body:** Export as a multi-body STEP assembly (`AP214` / `AP242`) or `.3mf` rather than a flattened `.stl` so Bomcad can display each sub-part in the component tree and run clearance checks between mating parts.

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>3D File Formats &amp; SolidWorks STEP Export Guide · bomcad reference</title>
-<meta name="description" content="Supported STEP, 3MF, glTF, STL, OBJ, and 2D PDF drawing rules plus SolidWorks export tips.">
+<meta name="description" content="Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -15,7 +15,7 @@
 <div class="bar">
 <a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">Bomcad home</span></a>
 <a class="mobile-dl" href="../../#get">Download</a>
-<nav aria-label="Site"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a class="nav-cta" href="../../#get">Download</a></nav>
+<nav aria-label="Site"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a class="nav-cta" href="../../#get">Download</a></nav>
 </div>
 </header>
 <main id="content" class="reference">
@@ -28,7 +28,7 @@
 <div class="table"><table>
 <thead><tr><th scope="col">Format</th><th scope="col">Extensions</th><th scope="col">Recommended use</th></tr></thead>
 <tbody>
-<tr><td><strong>STEP (solid B-rep)</strong></td><td><code>.step</code>, <code>.stp</code></td><td>Primary exchange format from SolidWorks, Fusion, Inventor, Creo, NX, and Onshape. Preserves exact part names, assembly hierarchy, and dimensions.</td></tr>
+<tr><td><strong>STEP (solid B-rep)</strong></td><td><code>.step</code>, <code>.stp</code></td><td>Primary exchange format from SolidWorks, Fusion, Inventor, Creo, NX, and Onshape. Preserves exact part names, assembly hierarchy, and dimensions. Opens in the Mac app and on a team server.</td></tr>
 <tr><td><strong>2D engineering drawings</strong></td><td><code>.pdf</code></td><td>Controlled drawings stored in <strong>Engineering → Parts &amp; 3D → Drawings &amp; Vault</strong>, with revision lifecycle and ECO approval gating.</td></tr>
 <tr><td><strong>3MF</strong></td><td><code>.3mf</code></td><td>Multi-part assemblies and slicer packages (Bomcad also reads print time and filament usage from sliced 3MF files).</td></tr>
 <tr><td><strong>glTF / GLB</strong></td><td><code>.glb</code>, <code>.gltf</code></td><td>Lightweight visual assemblies and textured models for fast browser inspection.</td></tr>
@@ -49,7 +49,8 @@
 <h2 id="revision-control--eco-gated-releases"><a class="anchor" href="#revision-control--eco-gated-releases">Revision control &amp; ECO-gated releases</a></h2>
 <p>Controlled files in <strong>Drawings &amp; Vault</strong> track revision status (<code>In Work</code>, <code>In Review</code>, <code>Released</code>, <code>Obsolete</code>). Moving a controlled 2D drawing PDF to <strong>Released</strong> requires an approved Engineering Change Order (ECO) so unreviewed drawings never reach the shop floor.</p>
 <h2 id="troubleshooting-cad-imports"><a class="anchor" href="#troubleshooting-cad-imports">Troubleshooting CAD imports</a></h2>
-<ul><li><strong>Model opens empty or missing faces:</strong> Re-export as <strong>solid STEP AP214 or AP242</strong>. Surface-only or wireframe STEP exports without closed solid bodies may not triangulate cleanly.</li>
+<ul><li><strong>On Windows:</strong> the Windows app opens 3MF, glTF, STL, and OBJ files. Export one of those from your CAD program, or open the STEP file in the Mac app or on a team server.</li>
+<li><strong>Model opens empty or missing faces:</strong> Re-export as <strong>solid STEP AP214 or AP242</strong>. Surface-only or wireframe STEP exports without closed solid bodies may not triangulate cleanly.</li>
 <li><strong>Dimensions look 25.4× off:</strong> STL and OBJ files do not store physical units; switch the viewer unit toggle (<code>in</code> / <code>mm</code>) or export <strong>STEP</strong> or <strong>3MF</strong>, which carry explicit physical units.</li>
 <li><strong>Assembly loads as one merged body:</strong> Export as a multi-body STEP assembly (<code>AP214</code> / <code>AP242</code>) or <code>.3mf</code> rather than a flattened <code>.stl</code> so Bomcad can display each sub-part in the component tree and run clearance checks between mating parts.</li>
 <li><strong>Very large assemblies slow to load:</strong> Suppress cosmetic threads, embossed text, and tiny purchased fastener internals before exporting STEP for shop-floor and quoting previews.</li></ul>
@@ -58,7 +59,7 @@
 <footer class="site">
 <div class="bar">
 <p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
-<nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
+<nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>
 </body>

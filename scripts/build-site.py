@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build the reference pages, refresh the model credits and sync the web assets.
+"""Build bomcad.com's reference pages and shared header and footer, refresh the model credits,
+and sync the web assets.
 
-    python3 scripts/build-site.py
-    python3 scripts/build-site.py --credits-only
-    python3 scripts/build-site.py --reference-only
+    python3 scripts/build-site.py                  # credits, pages and assets
+    python3 scripts/build-site.py --credits-only   # the contributors chart
+    python3 scripts/build-site.py --pages-only     # reference pages, header and footer
 
 Standard library only. The converter reads what the references use: ATX headings, paragraphs,
 fenced code, tables, nested lists, rules, inline code, links, bold and italics.
@@ -25,36 +26,47 @@ BRAND = ROOT / "app/Brand"
 REPO = "https://github.com/derekbreden/bomcad"
 
 # slug, source, title in the index, one line on what it holds
+SETUP_PAGES = [
+    ("team-server", "deploy/README.md", "Team server", "Run one Bomcad server for your team, over HTTPS, on a computer with Docker."),
+    ("quickbooks-pcmars", "docs/guides/quickbooks-pcmars.md", "Coming from QuickBooks or PcMars", "Where your checks, bills, invoices, reports and Schedule F are in Bomcad, and how to bring your prior books in."),
+    ("sap-crosswalk", "docs/guides/sap-crosswalk.md", "SAP crosswalk", "Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad."),
+]
+
 CAD_PAGES = [
-    ("links", "crates/link/LINKS.md", "Links", "How deep links open specific parts, drawings, fits, and views in the desktop app."),
-    ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The coordinate text copied when you click a face or edge in the 3D viewer."),
-    ("projects", "crates/project/PROJECT.md", "Project folders", "How bomcad.toml, parts catalogs, print profiles, fit checks, and assembly guides are laid out on disk."),
-    ("formats", "docs/guides/3d-file-formats.md", "3D file formats & STEP export", "Supported STEP, 3MF, glTF, STL, OBJ, and 2D PDF drawing rules plus SolidWorks export tips."),
-    ("fit", "crates/fit/FIT.md", "Fit checks", "How mating clearances, interference, and assembly travel are measured between parts."),
-    ("print", "crates/print/PRINT.md", "3D print estimates", "How sliced G-code and 3MF files are read for slicer print time and filament usage."),
-    ("viewer", "web/viewer/README.md", "Web 3D viewer", "Embed the <bomcad-viewer> component on your own site."),
+    ("formats", "docs/guides/3d-file-formats.md", "3D file formats & SolidWorks export", "Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks."),
+    ("projects", "crates/project/PROJECT.md", "Project folders", "How a CAD project folder holds bomcad.toml, the parts catalog, prints, fit checks and assembly guides."),
+    ("fit", "crates/fit/FIT.md", "Fit checks", "How clearance, interference and travel between mating parts are measured."),
+    ("print", "crates/print/PRINT.md", "3D print estimates", "How print time and filament are read from sliced G-code and 3MF files."),
+    ("viewer", "web/viewer/README.md", "Web 3D viewer", "Put the <bomcad-viewer> 3D component on your own web page."),
+    ("links", "crates/link/LINKS.md", "Links", "How a link names one view of a CAD project, such as a part, a fit or a print, so you and an AI assistant open the same thing."),
+    ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The text the 3D viewer copies when you click a face or an edge."),
 ]
 
 TOOL_PAGES = [
-    ("commands", "crates/cli/COMMANDS.md", "CLI commands", "Command-line reference for bomcad, with example output."),
-    ("agent-tools", "crates/tools/TOOLS.md", "MCP tools", "Read-only inspection and draft-proposal tools exposed when you connect an AI assistant via bomcad mcp."),
-    ("plugin", "plugin/README.md", "Editor plugin", "3D file viewer and side panel integration for Antigravity, Codex, and Claude Code."),
+    ("commands", "crates/cli/COMMANDS.md", "Command line", "The bomcad command line, with example output."),
+    ("server-api", "contracts/README.md", "HTTP & OData API", "The endpoints a program calls, how it signs in, and the OpenAPI file."),
+    ("agent-tools", "crates/tools/TOOLS.md", "AI assistant tools", "What an AI assistant connected through bomcad mcp can read, and what it can only propose for a person to approve."),
+    ("plugin", "plugin/README.md", "Editor plugin", "The 3D viewer and side panel for Claude Code, Codex and Antigravity."),
 ]
 
-# Hand-authored HTML pages under docs/reference/ preserved on every build.
+# Hand-written pages under docs/reference/, listed in the index after TOOL_PAGES.
 STATIC_TOOL_PAGES = [
-    ("remote", "Remote access", "Opt-in remote viewing from a phone or tablet through relay.bomcad.com (or your own relay), encrypted end to end so the relay only forwards opaque packets."),
+    ("remote", "Remote access", "From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end."),
 ]
 
-ERP_PAGES = [
-    ("team-server", "deploy/README.md", "Team server & Docker deployment", "Self-host Bomcad for a team with Docker Compose and Caddy automatic HTTPS or standalone server archives (prebuilt packages start with release 2.1.0)."),
-    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "Workspace architecture", "How company databases, event logs, multi-plant inventory, and regional tax rules are structured."),
-    ("sap-crosswalk", "docs/guides/sap-crosswalk.md", "SAP crosswalk", "Plain-English mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens."),
-    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "Accounting & storage layout", "Double-entry ledger accounts, append-only journal storage, approval queues, and portable .tar.gz backups."),
-    ("server-api", "contracts/README.md", "Local HTTP & OData API", "REST and OData endpoints, session auth, hosting flags, and OpenAPI schema."),
-]
+PAGES = SETUP_PAGES + CAD_PAGES + TOOL_PAGES
 
-PAGES = CAD_PAGES + TOOL_PAGES + ERP_PAGES
+# Hand-written pages that carry the shared header and footer: the page under docs/, the way back
+# to docs/, and the header link it sits under.
+HAND_WRITTEN_PAGES = [
+    ("index.html", "", None),
+    ("erp/index.html", "../", "erp"),
+    ("samples/index.html", "../", "samples"),
+    ("support/index.html", "../", "support"),
+    ("privacy/index.html", "../", None),
+    ("contributors/index.html", "../", None),
+    ("reference/remote/index.html", "../../", "reference"),
+]
 
 # The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the
 # sample's assembly beside it.
@@ -87,11 +99,11 @@ def header(prefix, current):
 
     return (
         '<header class="site">\n<div class="bar">\n'
-        f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
+        f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
         f'<a class="mobile-dl" href="{prefix}#get">Download</a>\n'
         '<nav aria-label="Site">'
         + item("erp/", "Workflows", "erp")
-        + item("personas/", "Examples", "personas")
+        + item("samples/", "Samples", "samples")
         + item("reference/", "Reference", "reference")
         + item("support/", "Support", "support")
         + f'<a href="{REPO}">GitHub</a>'
@@ -106,7 +118,7 @@ def footer(prefix):
         f'<p>Bomcad is free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
         '<nav aria-label="Footer">'
         + f'<a href="{prefix}erp/">Workflows</a>'
-        + f'<a href="{prefix}personas/">Examples</a>'
+        + f'<a href="{prefix}samples/">Samples</a>'
         + f'<a href="{prefix}reference/">Reference</a>'
         + f'<a href="{prefix}support/">Support</a>'
         + f'<a href="{prefix}privacy/">Privacy</a>'
@@ -396,7 +408,7 @@ def resolver(source):
     return resolve
 
 
-BUYER_GUIDES = {"team-server", "formats", "sap-crosswalk"}
+BUYER_GUIDES = {"team-server", "quickbooks-pcmars", "sap-crosswalk", "formats"}
 
 
 def reference_page(slug_name, source, label, summary):
@@ -407,7 +419,7 @@ def reference_page(slug_name, source, label, summary):
     source_footer = (
         ""
         if slug_name in BUYER_GUIDES
-        else f'<p class="source">This page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a>, rendered.</p>\n'
+        else f'<p class="source">The source of this page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a> on GitHub.</p>\n'
     )
     main = (
         '<main id="content" class="reference">\n'
@@ -421,94 +433,76 @@ def reference_page(slug_name, source, label, summary):
 
 
 def reference_index():
-    cad_items = [
-        (slug_name, label, summary) for slug_name, _, label, summary in CAD_PAGES
-    ]
-    tool_items = [
-        (slug_name, label, summary) for slug_name, _, label, summary in TOOL_PAGES
-    ] + [
-        (slug_name, label, summary)
-        for slug_name, label, summary in STATIC_TOOL_PAGES
-        if (DOCS / "reference" / slug_name / "index.html").is_file()
-    ]
-    erp_items = [
-        (slug_name, label, summary) for slug_name, _, label, summary in ERP_PAGES
-    ]
-
-    def render_list(items):
-        return "\n".join(
+    def section(ident, title, about, items, first=False):
+        rows = "\n".join(
             f'<li><a href="{slug_name}/">{html.escape(label)}</a><p>{html.escape(summary)}</p></li>'
             for slug_name, label, summary in items
         )
+        space = "" if first else ' style="margin-top:3rem"'
+        return (
+            f'<section aria-labelledby="{ident}"{space}>\n'
+            f'<h2 id="{ident}"><a class="anchor" href="#{ident}">{title}</a></h2>\n'
+            f'<p class="soft" style="margin-top:0.5rem">{about}</p>\n'
+            f'<ul class="index">\n{rows}\n</ul>\n'
+            "</section>"
+        )
 
+    def listed(pages):
+        return [(slug_name, label, summary) for slug_name, _, label, summary in pages]
+
+    remote = [item for item in STATIC_TOOL_PAGES if (DOCS / "reference" / item[0] / "index.html").is_file()]
+    sections = "\n".join([
+        section("setup", "Setting up and moving in",
+                "A server for your team, and where the screens you know from other software are in Bomcad.",
+                listed(SETUP_PAGES), first=True),
+        section("cad", "3D files &amp; geometry",
+                "The CAD and print files Bomcad opens, project folders, clearance checks, and the viewer you can put on your own site.",
+                listed(CAD_PAGES)),
+        section("tools", "Command line, API, AI assistants &amp; remote access",
+                "For scripting Bomcad, connecting another program or an AI assistant, and viewing projects from a phone.",
+                listed(TOOL_PAGES) + remote),
+    ])
     main = f"""<main id="content">
 <section class="page-head" aria-labelledby="ref-title">
 <div class="wrap">
 <p class="eyebrow">Documentation</p>
 <h1 id="ref-title">Reference</h1>
-<p class="lead">Manuals for team server deployment, accounting storage, 3D file formats, command-line tools, and optional AI assistant integrations.</p>
+<p class="lead">Guides for running a team server and moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.</p>
 </div>
 </section>
 <div class="ref-wrap">
 <div class="ref-body">
-<section aria-labelledby="workspace-server-docs">
-<h2 id="workspace-server-docs"><a class="anchor" href="#workspace-server-docs">Workspaces, accounting &amp; server</a></h2>
-<p class="soft" style="margin-top:0.5rem">How company SQLite files, journal storage, SAP mappings, and local team hosting work.</p>
-<ul class="index">
-{render_list(erp_items)}
-</ul>
-</section>
-<section aria-labelledby="hardware-cad-tools" style="margin-top:3rem">
-<h2 id="hardware-cad-tools"><a class="anchor" href="#hardware-cad-tools">3D files &amp; geometry</a></h2>
-<p class="soft" style="margin-top:0.5rem">Supported CAD and print file formats, project folder layout, clearance checks, and the embeddable viewer.</p>
-<ul class="index">
-{render_list(cad_items)}
-</ul>
-</section>
-<section aria-labelledby="cli-and-integrations" style="margin-top:3rem">
-<h2 id="cli-and-integrations"><a class="anchor" href="#cli-and-integrations">CLI, MCP &amp; remote access</a></h2>
-<p class="soft" style="margin-top:0.5rem">Command-line subcommands, opt-in AI assistant tools (Model Context Protocol), editor plugins, and encrypted phone viewing.</p>
-<ul class="index">
-{render_list(tool_items)}
-</ul>
-</section>
+{sections}
 </div>
 </div>
 </main>"""
     return page(
         "Reference · Bomcad",
-        "Technical documentation for Bomcad file formats, accounting storage, SAP transaction crosswalks, CLI commands, and local server APIs.",
+        "Guides for a Bomcad team server and for moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.",
         "../",
         "reference",
         main,
     )
 
 
-def sync_static_reference_pages(out):
-    """Keep the shared site header and footer synchronized on hand-authored reference pages such as remote/."""
-    site_header = header("../../", "reference")
-    site_footer = footer("../../")
-    for slug_name, _, _ in STATIC_TOOL_PAGES:
-        target = out / slug_name / "index.html"
-        if not target.is_file():
-            continue
-        original = target.read_text()
-        updated = re.sub(
-            r'<header class="site">.*?</header>',
-            lambda _: site_header,
-            original,
-            count=1,
-            flags=re.S,
-        )
-        updated = re.sub(
-            r'<footer class="site">.*?</footer>',
-            lambda _: site_footer,
-            updated,
-            count=1,
-            flags=re.S,
-        )
+def remove_unlisted_reference_pages(out):
+    """A page leaves the site when it leaves the lists above."""
+    listed = {slug_name for slug_name, *_ in PAGES} | {slug_name for slug_name, *_ in STATIC_TOOL_PAGES}
+    for folder in sorted(out.iterdir()):
+        if folder.is_dir() and folder.name not in listed:
+            shutil.rmtree(folder)
+            print(f"removed {folder.relative_to(ROOT)}/, which no list names")
+
+
+def sync_site_chrome():
+    """Give every hand-written page the shared header and footer."""
+    for rel, prefix, current in HAND_WRITTEN_PAGES:
+        path = DOCS / rel
+        original = path.read_text()
+        updated = re.sub(r'<header class="site">.*?</header>', lambda _: header(prefix, current), original, count=1, flags=re.S)
+        updated = re.sub(r'<footer class="site">.*?</footer>', lambda _: footer(prefix), updated, count=1, flags=re.S)
         if updated != original:
-            target.write_text(updated)
+            path.write_text(updated)
 
 
 SOURCE = [
@@ -594,15 +588,12 @@ def update_credits():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--credits-only", action="store_true", help="refresh only the homepage pie chart")
-    parser.add_argument(
-        "--reference-only",
-        action="store_true",
-        help="rebuild only docs/reference/* without modifying docs/index.html or copying assets",
-    )
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--credits-only", action="store_true", help="refresh only the contributors chart")
+    only.add_argument("--pages-only", action="store_true", help="rebuild the reference pages and the shared header and footer, nothing else")
     options = parser.parse_args()
-    if not options.reference_only:
+    if not options.pages_only:
         update_credits()
         if options.credits_only:
             return
@@ -614,9 +605,10 @@ def main():
         folder = out / slug_name
         folder.mkdir(exist_ok=True)
         (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
-    sync_static_reference_pages(out)
+    remove_unlisted_reference_pages(out)
+    sync_site_chrome()
     print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
-    if not options.reference_only:
+    if not options.pages_only:
         copy_brand()
         copy_viewer()
 
