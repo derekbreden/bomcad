@@ -46,6 +46,11 @@ pub struct LoopbackExchangeRequest {
     pub token: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateMeRequest {
+    pub display_name: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SessionReply {
     pub user: RegisteredUserView,
@@ -141,14 +146,7 @@ fn build_session_payload(app: &App, session: MintedSession) -> Result<(SessionRe
     );
     let (email, display_name) = match app.auth().store().get_user_by_id(&session.user_id)? {
         Some(u) => (u.email, u.display_name),
-        None => (
-            format!("{}@local.bomcad", session.user_id),
-            if is_local_owner {
-                "Local Owner".to_string()
-            } else {
-                session.user_id.clone()
-            },
-        ),
+        None => (format!("{}@local.bomcad", session.user_id), String::new()),
     };
     let tenants: Vec<String> = app
         .list_tenants_for_user(&session.user_id, is_local_owner, None)?
@@ -275,6 +273,17 @@ pub async fn me(session: Session) -> ApiResult<MeReply> {
         memberships,
         default_capabilities,
     }))
+}
+
+pub async fn update_me(
+    mut session: Session,
+    JsonBody(req): JsonBody<UpdateMeRequest>,
+) -> ApiResult<MeReply> {
+    session.user = session
+        .app
+        .auth()
+        .set_display_name(&session.user.user_id, &req.display_name)?;
+    me(session).await
 }
 
 pub async fn list_tokens(ctx: TenantContext) -> ApiResult<TokensListReply> {

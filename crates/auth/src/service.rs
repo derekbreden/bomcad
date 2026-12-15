@@ -27,6 +27,15 @@ use crate::store::{
 /// Name of the `HttpOnly; SameSite=Lax` session cookie.
 pub const SESSION_COOKIE_NAME: &str = "bomcad_session";
 
+/// The full name of the computer account this process runs as, when the account has one that
+/// says more than its login name (a container's `root` does not).
+pub fn computer_account_full_name() -> Option<String> {
+    let full = whoami::realname().ok()?;
+    let full = full.trim();
+    let login = whoami::username().unwrap_or_default();
+    (!full.is_empty() && !full.eq_ignore_ascii_case(login.trim())).then(|| full.to_string())
+}
+
 /// Default browser session lifetime (12 hours).
 pub const DEFAULT_SESSION_TTL_SECS: i64 = 60 * 60 * 12;
 
@@ -39,7 +48,6 @@ pub enum AuthMode {
     LocalSingleOwner {
         loopback_token_hash: String,
         owner_user_id: String,
-        owner_display_name: String,
     },
     /// Full multi-user mode with Argon2id passwords, per-tenant memberships, sessions, scoped
     /// API/agent tokens, and optional JWT/OIDC bearer verification.
@@ -49,15 +57,10 @@ pub enum AuthMode {
 impl fmt::Debug for AuthMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LocalSingleOwner {
-                owner_user_id,
-                owner_display_name,
-                ..
-            } => f
+            Self::LocalSingleOwner { owner_user_id, .. } => f
                 .debug_struct("LocalSingleOwner")
                 .field("loopback_token_hash", &"[REDACTED]")
                 .field("owner_user_id", owner_user_id)
-                .field("owner_display_name", owner_display_name)
                 .finish(),
             Self::MultiUser => f.write_str("MultiUser"),
         }
@@ -70,16 +73,12 @@ impl AuthMode {
     ///
     /// Only the SHA-256 hex hash is stored in the returned [`AuthMode`]; display or hand
     /// `raw_loopback_token` to the local launcher once.
-    pub fn generate_local_single_owner(
-        owner_user_id: impl Into<String>,
-        owner_display_name: impl Into<String>,
-    ) -> (Self, String) {
+    pub fn generate_local_single_owner(owner_user_id: impl Into<String>) -> (Self, String) {
         let raw_token = generate_random_token(TOKEN_PREFIX_LOOPBACK);
         let loopback_token_hash = sha256_hex(&raw_token);
         let mode = Self::LocalSingleOwner {
             loopback_token_hash,
             owner_user_id: owner_user_id.into(),
-            owner_display_name: owner_display_name.into(),
         };
         (mode, raw_token)
     }
@@ -223,12 +222,12 @@ impl AuthService {
     ///
     /// In [`AuthMode::LocalSingleOwner`], validates the loopback token hash and ensures the
     /// local owner record exists in `users` with a locked password hash so session and token
-    /// foreign keys remain intact.
+    /// foreign keys remain intact. A new owner record has no name until
+    /// [`AuthService::name_unnamed_owner`] or [`AuthService::set_display_name`] gives it one.
     pub fn new(store: AuthStore, mode: AuthMode) -> ErpResult<Self> {
         if let AuthMode::LocalSingleOwner {
             loopback_token_hash,
             owner_user_id,
-            owner_display_name,
         } = &mode
         {
             if loopback_token_hash.len() != 64
@@ -243,13 +242,8 @@ impl AuthService {
                     "owner_user_id must not be empty".into(),
                 ));
             }
-            if owner_display_name.trim().is_empty() {
-                return Err(ErpError::Validation(
-                    "owner_display_name must not be empty".into(),
-                ));
-            }
             let owner_email = local_owner_email(owner_user_id);
-            store.ensure_system_user(owner_user_id, &owner_email, owner_display_name)?;
+            store.ensure_system_user(owner_user_id, &owner_email)?;
         }
 
         Ok(Self {
@@ -265,12 +259,30 @@ impl AuthService {
     pub fn local_single_owner(
         store: AuthStore,
         owner_user_id: impl Into<String>,
-        owner_display_name: impl Into<String>,
     ) -> ErpResult<(Self, String)> {
-        let (mode, raw_token) =
-            AuthMode::generate_local_single_owner(owner_user_id, owner_display_name);
+        let (mode, raw_token) = AuthMode::generate_local_single_owner(owner_user_id);
         let service = Self::new(store, mode)?;
         Ok((service, raw_token))
+    }
+
+    /// Gives the single-owner owner `name` when the owner record has no name yet. A name the
+    /// person set stays.
+    pub fn name_unnamed_owner(&self, name: &str) -> ErpResult<()> {
+        let AuthMode::LocalSingleOwner { owner_user_id, .. } = &self.mode else {
+            return Ok(());
+        };
+        let Some(owner) = self.store.get_user_by_id(owner_user_id)? else {
+            return Ok(());
+        };
+        if owner.display_name.trim().is_empty() {
+            self.store.set_display_name(owner_user_id, name)?;
+        }
+        Ok(())
+    }
+
+    /// Sets the name `user_id` goes by everywhere a person reads it.
+    pub fn set_display_name(&self, user_id: &str, display_name: &str) -> ErpResult<UserRecord> {
+        self.store.set_display_name(user_id, display_name)
     }
 
     /// Convenience constructor for [`AuthMode::MultiUser`].

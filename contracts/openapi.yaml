@@ -5314,6 +5314,13 @@ components:
       required:
         - expected_version
       type: object
+    UpdateMeRequest:
+      properties:
+        display_name:
+          type: string
+      required:
+        - display_name
+      type: object
     UpdateMemberRequest:
       properties:
         allowed_companies:
@@ -6000,6 +6007,42 @@ paths:
       x-bomcad-access:
         allow_agent: true
         allow_pinned: true
+        kind: signed_in
+    patch:
+      operationId: update_me
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/UpdateMeRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "application/json":
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccessEnvelope"
+                  - properties:
+                      data:
+                        $ref: "#/components/schemas/MeReply"
+                    type: object
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Set the name the signed-in person goes by
+      tags:
+        - auth
+      x-bomcad-access:
+        allow_agent: false
+        allow_pinned: false
         kind: signed_in
   /api/auth/register:
     post:

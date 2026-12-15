@@ -415,14 +415,12 @@ impl TenantContext {
         {
             map.insert(self.principal.user_id.clone(), label);
         }
-        if let AuthMode::LocalSingleOwner {
-            owner_user_id,
-            owner_display_name,
-            ..
-        } = self.app.auth().mode()
-            && let Some(label) = pick_human_label(owner_display_name, "")
+        if let AuthMode::LocalSingleOwner { owner_user_id, .. } = self.app.auth().mode()
+            && !map.contains_key(owner_user_id)
+            && let Ok(Some(owner)) = self.app.auth().store().get_user_by_id(owner_user_id)
+            && let Some(label) = pick_human_label(&owner.display_name, "")
         {
-            map.entry(owner_user_id.clone()).or_insert(label);
+            map.insert(owner_user_id.clone(), label);
         }
         map
     }

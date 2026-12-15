@@ -46,6 +46,9 @@ const LOCKED_PASSWORD_HASH: &str = "!";
 /// Maximum accepted password length in bytes to prevent Argon2 hashing DoS.
 const MAX_PASSWORD_BYTES: usize = 4096;
 
+/// Longest name a user may go by.
+const MAX_DISPLAY_NAME_CHARS: usize = 120;
+
 /// Stored user identity record.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
@@ -395,35 +398,23 @@ impl AuthStore {
         }
     }
 
-    /// Ensures a synthetic system/local-owner account exists with a non-loginable locked password
-    /// hash (`"!"`) so foreign keys for sessions and tokens remain enforced.
-    pub fn ensure_system_user(
-        &self,
-        user_id: &str,
-        email: &str,
-        display_name: &str,
-    ) -> ErpResult<UserRecord> {
+    /// Ensures a synthetic local-owner account exists with a non-loginable locked password hash
+    /// (`"!"`) so foreign keys for sessions and tokens remain enforced. A new record has no name.
+    pub fn ensure_system_user(&self, user_id: &str, email: &str) -> ErpResult<UserRecord> {
         let uid = user_id.trim();
         if uid.is_empty() {
             return Err(ErpError::Validation("user_id must not be empty".into()));
         }
         let normalized_email = normalize_email(email)?;
-        let name = display_name.trim();
-        if name.is_empty() {
-            return Err(ErpError::Validation(
-                "display_name must not be empty".into(),
-            ));
-        }
         let created_at = Utc::now();
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO users \
              (user_id, email, display_name, password_hash, is_active, created_at) \
-             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+             VALUES (?1, ?2, '', ?3, 1, ?4)",
             params![
                 uid,
                 normalized_email,
-                name,
                 LOCKED_PASSWORD_HASH,
                 created_at.to_rfc3339(),
             ],
@@ -442,6 +433,37 @@ impl AuthStore {
                 "failed to load ensured system user '{uid}'"
             ))),
         }
+    }
+
+    /// Sets the name a user goes by: trimmed, 1 to 120 characters, no control characters.
+    pub fn set_display_name(&self, user_id: &str, display_name: &str) -> ErpResult<UserRecord> {
+        let name = display_name.trim();
+        if name.is_empty() {
+            return Err(ErpError::Validation("display_name must not be empty".into()));
+        }
+        if name.chars().count() > MAX_DISPLAY_NAME_CHARS {
+            return Err(ErpError::Validation(format!(
+                "display_name must be at most {MAX_DISPLAY_NAME_CHARS} characters"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(ErpError::Validation(
+                "display_name must not contain control characters".into(),
+            ));
+        }
+        {
+            let conn = self.lock_conn()?;
+            let changed = conn.execute(
+                "UPDATE users SET display_name = ?2 WHERE user_id = ?1",
+                params![user_id, name],
+            )?;
+            if changed == 0 {
+                return Err(ErpError::Validation(format!("unknown user '{user_id}'")));
+            }
+        }
+        self.get_user_by_id(user_id)?.ok_or_else(|| {
+            ErpError::Storage(format!("failed to load renamed user '{user_id}'"))
+        })
     }
 
     /// Looks up a user by `user_id`.

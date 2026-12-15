@@ -248,11 +248,7 @@ impl AuthService {
                 is_local_owner,
             }));
         }
-        if let AuthMode::LocalSingleOwner {
-            owner_user_id,
-            owner_display_name,
-            ..
-        } = self.mode()
+        if let AuthMode::LocalSingleOwner { owner_user_id, .. } = self.mode()
             && !seen.contains(owner_user_id)
         {
             let (email, display_name, is_active, created_at) =
@@ -260,7 +256,7 @@ impl AuthService {
                     Some(u) => (u.email, u.display_name, u.is_active, u.created_at.to_rfc3339()),
                     None => (
                         format!("{owner_user_id}@local.bomcad"),
-                        owner_display_name.clone(),
+                        String::new(),
                         true,
                         Utc::now().to_rfc3339(),
                     ),

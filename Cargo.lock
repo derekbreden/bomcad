@@ -454,6 +454,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
+ "whoami",
 ]
 
 [[package]]

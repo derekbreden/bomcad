@@ -669,6 +669,41 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(me["data"]["is_local_owner"], true);
     assert_eq!(me["data"]["memberships"][0]["tenant_slug"], "volttrack");
 
+    // The owner sets the name they go by, and every later read carries it.
+    let (st, _, renamed) = send_json(
+        &router,
+        json_req(
+            Method::PATCH,
+            "/api/auth/me",
+            None,
+            Some(&cookie_pair),
+            Some(json!({ "display_name": "  Dana Whitfield " })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_matches_openapi(&spec, "/api/auth/me", Method::PATCH, st, &renamed);
+    assert_eq!(renamed["data"]["display_name"], "Dana Whitfield");
+    assert_eq!(renamed["data"]["user"]["display_name"], "Dana Whitfield");
+    let (_, _, me) = send_json(
+        &router,
+        json_req(Method::GET, "/api/auth/me", None, Some(&cookie_pair), None),
+    )
+    .await;
+    assert_eq!(me["data"]["display_name"], "Dana Whitfield");
+    let (st, _, _) = send_json(
+        &router,
+        json_req(
+            Method::PATCH,
+            "/api/auth/me",
+            None,
+            Some(&cookie_pair),
+            Some(json!({ "display_name": "   " })),
+        ),
+    )
+    .await;
+    assert!(st.is_client_error(), "{st}");
+
     // Mint a draft-only agent token for volttrack.
     let (st, _, tok_body) = send_json(
         &router,

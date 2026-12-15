@@ -26,6 +26,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/auth/loopback-exchange", post(auth::loopback_exchange), gate::public(), doc("auth", "loopback_exchange", "Exchange per-launch loopback token for a session cookie"))
         .route("/api/auth/logout", post(auth::logout), gate::public(), doc("auth", "logout", "Revoke current session cookie"))
         .route("/api/auth/me", get(auth::me), gate::signed_in(), doc("auth", "me", "Signed-in user identity and memberships"))
+        .route("/api/auth/me", patch(auth::update_me), gate::signed_in_human(), doc("auth", "update_me", "Set the name the signed-in person goes by"))
         // Tenants, membership, backups, overview & live events
         .route("/api/tenants", get(tenants::list_tenants), gate::signed_in(), doc("tenants", "list_tenants", "List authorized tenant vaults"))
         .route("/api/tenants", post(tenants::create_tenant), gate::signed_in_human(), doc("tenants", "create_tenant", "Create a new tenant vault"))

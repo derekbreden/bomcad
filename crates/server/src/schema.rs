@@ -18,7 +18,7 @@ use crate::envelope::{
 use crate::handlers::auth::{
     DeletedReply, LoginRequest, LogoutReply, LoopbackExchangeRequest, MeReply, MembershipView,
     MintTokenRequest, MintedTokenReply, RegisterReply, RegisterRequest, RegisteredUserView,
-    SessionReply, TokensListReply,
+    SessionReply, TokensListReply, UpdateMeRequest,
 };
 use crate::handlers::system::{HealthStatus, OpenApiDocument};
 use crate::handlers::tenants::{
@@ -584,6 +584,10 @@ impl_object_schema!(LoginRequest, "LoginRequest", {
 
 impl_object_schema!(LoopbackExchangeRequest, "LoopbackExchangeRequest", {
     "token": String,
+});
+
+impl_object_schema!(UpdateMeRequest, "UpdateMeRequest", {
+    "display_name": String,
 });
 
 impl_object_schema!(SessionReply, "SessionReply", {

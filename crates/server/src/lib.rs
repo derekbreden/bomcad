@@ -29,7 +29,9 @@ use axum::http::header::{
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use bomcad_auth::{AuthMode, AuthService, AuthStore, CorsPolicy, sha256_hex};
+use bomcad_auth::{
+    AuthMode, AuthService, AuthStore, CorsPolicy, computer_account_full_name, sha256_hex,
+};
 use bomcad_erp_core::{ErpError, ErpResult};
 use bomcad_integrations::vault::MasterKey;
 use bomcad_platform_db::TenantRegistry;
@@ -265,17 +267,18 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
                 let mode = AuthMode::LocalSingleOwner {
                     loopback_token_hash: sha256_hex(&raw_token),
                     owner_user_id: "local-owner".to_string(),
-                    owner_display_name: "Local Owner".to_string(),
                 };
                 let svc = AuthService::new(auth_store, mode)?;
                 (svc, raw_token, true)
             } else {
-                let (svc, raw_token) =
-                    AuthService::local_single_owner(auth_store, "local-owner", "Local Owner")?;
+                let (svc, raw_token) = AuthService::local_single_owner(auth_store, "local-owner")?;
                 (svc, raw_token, false)
             }
         }
     };
+    if let Some(name) = computer_account_full_name() {
+        auth_service.name_unnamed_owner(&name)?;
+    }
 
     let tenants = TenantRegistry::open(&root)?;
     let vault_key = MasterKey::load_or_create_in_dir(&root)

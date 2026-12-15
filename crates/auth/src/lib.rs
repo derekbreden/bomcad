@@ -17,8 +17,9 @@ pub use members::{
 };
 pub use service::{
     AuthMethod, AuthMode, AuthService, AuthenticatedPrincipal, AuthenticatedSession,
-    DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, extract_bearer_token, extract_session_cookie,
-    format_clear_session_cookie, format_session_set_cookie,
+    DEFAULT_SESSION_TTL_SECS, SESSION_COOKIE_NAME, computer_account_full_name,
+    extract_bearer_token, extract_session_cookie, format_clear_session_cookie,
+    format_session_set_cookie,
 };
 pub use store::{
     AUTH_DB_FILENAME, ApiTokenRecord, AuthStore, MintedApiToken, MintedSession, SessionRecord,
@@ -412,8 +413,7 @@ mod tests {
     fn loopback_single_owner_exchange_works_and_anonymous_fails() {
         let store = AuthStore::open_in_memory().expect("store");
         let (svc, raw_loopback) =
-            AuthService::local_single_owner(store, "local-owner", "Derek Bredensteiner")
-                .expect("local single owner");
+            AuthService::local_single_owner(store, "local-owner").expect("local single owner");
 
         assert!(svc.mode().is_local_single_owner());
         assert!(raw_loopback.starts_with(TOKEN_PREFIX_LOOPBACK));
@@ -664,10 +664,41 @@ mod tests {
     }
 
     #[test]
+    fn the_local_owner_goes_by_the_name_given_first_until_renamed() {
+        let store = AuthStore::open_in_memory().expect("store");
+        let (svc, _) = AuthService::local_single_owner(store, "local-owner").expect("local");
+        let owner = |svc: &AuthService| {
+            svc.store()
+                .get_user_by_id("local-owner")
+                .expect("lookup")
+                .expect("owner")
+                .display_name
+        };
+        assert_eq!(owner(&svc), "");
+
+        svc.name_unnamed_owner("Dana Whitfield").expect("name");
+        assert_eq!(owner(&svc), "Dana Whitfield");
+        svc.name_unnamed_owner("root").expect("second name");
+        assert_eq!(owner(&svc), "Dana Whitfield");
+
+        let renamed = svc
+            .set_display_name("local-owner", "  Dana W. Whitfield ")
+            .expect("rename");
+        assert_eq!(renamed.display_name, "Dana W. Whitfield");
+        assert_eq!(owner(&svc), "Dana W. Whitfield");
+
+        for bad in ["", "   ", "Dana\nWhitfield", &"x".repeat(121)] {
+            assert!(svc.set_display_name("local-owner", bad).is_err(), "{bad:?}");
+        }
+        assert!(svc.set_display_name("nobody", "Dana").is_err());
+        assert_eq!(owner(&svc), "Dana W. Whitfield");
+    }
+
+    #[test]
     fn verify_user_credentials_and_tenant_scoped_token_revocation() {
         let store = AuthStore::open_in_memory().expect("store");
         let (svc, loopback) =
-            AuthService::local_single_owner(store, "local-owner", "Local Owner").expect("local");
+            AuthService::local_single_owner(store, "local-owner").expect("local");
 
         // Loopback bearer resolves to local owner without a tenant parameter.
         let lb_sess = svc
