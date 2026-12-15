@@ -1,10 +1,21 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, FileSpreadsheet, Upload } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { fileToBase64, formatMoney, parseDecimal } from "../../../lib/format";
+import { countOf, fileToBase64, formatMoney, parseDecimal } from "../../../lib/format";
+import { getProfileConfig, type BooksImportSource } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
+
+const IMPORT_SOURCE_NAMES: Record<BooksImportSource, string> = {
+  pcmars: "PcMars",
+  quickbooks: "QuickBooks",
+};
+
+/** The import sources by name, in order: "PcMars or QuickBooks". */
+export function importSourcesLabel(sources: BooksImportSource[]): string {
+  return sources.map((source) => IMPORT_SOURCE_NAMES[source]).join(" or ");
+}
 
 export interface QuickBooksImportModalProps {
   open: boolean;
@@ -13,7 +24,7 @@ export interface QuickBooksImportModalProps {
 }
 
 interface PendingQbPreview {
-  source: "quickbooks" | "pcmars";
+  source: BooksImportSource;
   fileNames: string[];
   requestBody: Record<string, unknown>;
   report: Record<string, unknown>;
@@ -26,21 +37,34 @@ export function QuickBooksImportModal({
   onClose,
   onImported,
 }: QuickBooksImportModalProps) {
-  const { activeTenant, activeTenantObj, isLiveServerConnected, navigate, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantObj,
+    activeTenantProfile,
+    isLiveServerConnected,
+    navigate,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const sources = booksDefaults.importSources;
 
-  const [sourceTab, setSourceTab] = useState<"quickbooks" | "pcmars">("quickbooks");
+  const [sourceTab, setSourceTab] = useState<BooksImportSource>(sources[0]);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<PendingQbPreview | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) setSourceTab(sources[0]);
+  }, [open, sources]);
 
   const resetState = () => {
     setPreview(null);
     setErrorMessage(null);
   };
 
-  const handleSwitchSource = (next: "quickbooks" | "pcmars") => {
+  const handleSwitchSource = (next: BooksImportSource) => {
     if (busy || next === sourceTab) return;
     setSourceTab(next);
     resetState();
@@ -118,7 +142,7 @@ export function QuickBooksImportModal({
             ? `PcMars preview balanced to $0.00 (${firstFile.name})`
             : `PcMars preview found an imbalance (${firstFile.name})`,
           detail: isBalanced
-            ? `Parsed ${res.rows_parsed} rows across ${res.enterprises_discovered?.length ?? 0} enterprise(s). Confirm Step 2 to import.`
+            ? `Parsed ${countOf(res.rows_parsed, "row")} across ${countOf(res.enterprises_discovered?.length ?? 0, "enterprise")}. Confirm Step 2 to import.`
             : "Review the issues below before importing.",
         });
         return;
@@ -254,7 +278,6 @@ export function QuickBooksImportModal({
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-overview-statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
@@ -303,7 +326,7 @@ export function QuickBooksImportModal({
     <DrawerModal
       open={open}
       onClose={handleClose}
-      title="Import from QuickBooks or PcMars"
+      title={`Import from ${importSourcesLabel(sources)}`}
       subtitle="Two-step safe import: preview and verify your $0.00 Trial Balance tie-out before anything changes in your books."
       variant="modal"
       width="lg"
@@ -329,7 +352,7 @@ export function QuickBooksImportModal({
                 navigate("books.reports");
               }}
             >
-              View Profit &amp; Loss
+              {booksDefaults.scheduleF ? "View Schedule F" : "View Profit & Loss"}
             </button>
           </>
         ) : (
@@ -354,29 +377,23 @@ export function QuickBooksImportModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        {/* Source Format Tabs: QuickBooks | PcMars CSV */}
-        <div className="subtabs" role="tablist" style={{ margin: 0 }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === "quickbooks"}
-            className={`subtab${sourceTab === "quickbooks" ? " active" : ""}`}
-            onClick={() => handleSwitchSource("quickbooks")}
-            data-testid="books-import-tab-qb"
-          >
-            QuickBooks (IIF / CSV / JSON / ZIP)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === "pcmars"}
-            className={`subtab${sourceTab === "pcmars" ? " active" : ""}`}
-            onClick={() => handleSwitchSource("pcmars")}
-            data-testid="books-import-tab-pcmars"
-          >
-            PcMars CSV (Farm Accounting)
-          </button>
-        </div>
+        {sources.length > 1 && (
+          <div className="subtabs" role="tablist" style={{ margin: 0 }}>
+            {sources.map((source) => (
+              <button
+                key={source}
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === source}
+                className={`subtab${sourceTab === source ? " active" : ""}`}
+                onClick={() => handleSwitchSource(source)}
+                data-testid={source === "pcmars" ? "books-import-tab-pcmars" : "books-import-tab-qb"}
+              >
+                {source === "pcmars" ? "PcMars CSV (Farm Accounting)" : "QuickBooks (IIF / CSV / JSON / ZIP)"}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Step 1: File Picker */}
         <div
@@ -490,8 +507,8 @@ export function QuickBooksImportModal({
                 <span className="kpi-value mono">{txCount}</span>
                 <span className="kpi-sub">
                   {preview.source === "pcmars"
-                    ? `${enterprisesList.length} enterprises · ${physicalQtyRows} qty rows`
-                    : `${customersCount} customers · ${vendorsCount} vendors`}
+                    ? `${countOf(enterprisesList.length, "enterprise")} · ${countOf(physicalQtyRows, "qty row")}`
+                    : `${countOf(customersCount, "customer")} · ${countOf(vendorsCount, "vendor")}`}
                 </span>
               </div>
               <div className="kpi-card">

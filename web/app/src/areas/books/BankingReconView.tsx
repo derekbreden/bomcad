@@ -23,6 +23,7 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_BANK_LINES, type DemoBankLine } from "../../data/demoWorkspace";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
+  countOf,
   formatMoney,
   formatShortDate,
   formatSignedMoney,
@@ -32,6 +33,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
 import {
@@ -54,6 +56,8 @@ import {
 } from "./components/CheckbookActionModals";
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
+import { JournalEntrySelect } from "./components/JournalEntrySelect";
+import { pickDefaultAccount } from "./components/SearchSelect";
 
 type RegisterEntryWithPayee = JournalEntryWithHumanDesc & {
   payee_name?: string | null;
@@ -339,7 +343,7 @@ function extractLiveBankLines(raw: unknown, fallbackAccount: string): BankFeedLi
       }));
     const firstSuggestion = suggestedMatches[0];
     const suggestedRule = firstSuggestion
-      ? `Suggested: ${firstSuggestion.journal_entry_id}${firstSuggestion.reason ? ` (${firstSuggestion.reason})` : ""}`
+      ? `Suggested: ${firstSuggestion.memo || firstSuggestion.reference || "a posted entry"}${firstSuggestion.reason ? ` (${firstSuggestion.reason})` : ""}`
       : undefined;
 
     return {
@@ -347,7 +351,7 @@ function extractLiveBankLines(raw: unknown, fallbackAccount: string): BankFeedLi
       date: String(l.date ?? ""),
       account: String(l.account_code ?? fallbackAccount),
       payee: String(l.description ?? l.payee ?? "Bank Transaction"),
-      memo: String(l.matched_journal_id ?? l.external_id ?? ""),
+      memo: typeof l.memo === "string" ? l.memo : "",
       amount: String(l.amount ?? "0.00"),
       status,
       suggestedRule,
@@ -413,6 +417,7 @@ export function BankingReconView() {
   } = useAppState();
   const caps = useCapabilities();
   const queryClient = useQueryClient();
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
 
   const [activeTab, setActiveTab] = useState<"register" | "paper" | "feed" | "checks">("register");
   const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
@@ -505,13 +510,10 @@ export function BankingReconView() {
   // Live Undeposited Funds (1120) batch modal state
   const [batchModalLine, setBatchModalLine] = useState<BankFeedLine | null>(null);
   const [selectedReceiptIds, setSelectedReceiptIds] = useState<string[]>([]);
-  const [manualReceiptIds, setManualReceiptIds] = useState("");
 
   // Create & Match (Categorize) drawer state
   const [createMatchLine, setCreateMatchLine] = useState<BankFeedLine | null>(null);
-  const [createMatchCategory, setCreateMatchCategory] = useState(() =>
-    activeTenantProfile === "ag_farm" ? "6280" : "6300",
-  );
+  const [createMatchCategory, setCreateMatchCategory] = useState(booksDefaults.expenseAccounts[0] ?? "");
   const [createMatchMemo, setCreateMatchMemo] = useState("");
   const [saveAsPayeeRule, setSaveAsPayeeRule] = useState(false);
 
@@ -519,9 +521,7 @@ export function BankingReconView() {
   const [rulesDrawerOpen, setRulesDrawerOpen] = useState(false);
   const [rulePattern, setRulePattern] = useState("");
   const [ruleMatchKind, setRuleMatchKind] = useState<"contains" | "regex">("contains");
-  const [ruleTargetAcct, setRuleTargetAcct] = useState(() =>
-    activeTenantProfile === "ag_farm" ? "6280" : "6300",
-  );
+  const [ruleTargetAcct, setRuleTargetAcct] = useState(booksDefaults.expenseAccounts[0] ?? "");
   const [ruleMemoTemplate, setRuleMemoTemplate] = useState("");
 
   // Statement Reconciliation Close / Lock state
@@ -549,37 +549,15 @@ export function BankingReconView() {
     return extractCoaAccounts(accountsQuery.data);
   }, [accountsQuery.data]);
 
-  const defaultExpenseCode = useMemo(() => {
-    const preferred =
-      activeTenantProfile === "ag_farm"
-        ? ["6280", "6170", "6300", "6100"]
-        : ["6300", "6100", "6280", "6200"];
-    for (const code of preferred) {
-      if (allCoaAccounts.some((a) => a.code === code)) return code;
-    }
-    const firstExp = allCoaAccounts.find(
-      (a) =>
-        a.accountType.toLowerCase().includes("expense") ||
-        a.role === "expense" ||
-        a.code.startsWith("6"),
-    );
-    return firstExp?.code ?? (activeTenantProfile === "ag_farm" ? "6280" : "6300");
-  }, [allCoaAccounts, activeTenantProfile]);
+  const defaultExpenseCode = useMemo(
+    () => pickDefaultAccount(booksDefaults.expenseAccounts, allCoaAccounts, "6"),
+    [allCoaAccounts, booksDefaults.expenseAccounts],
+  );
 
-  const defaultRevenueCode = useMemo(() => {
-    const preferred =
-      activeTenantProfile === "ag_farm" ? ["4120", "4000", "4125"] : ["4000", "4010", "4120"];
-    for (const code of preferred) {
-      if (allCoaAccounts.some((a) => a.code === code)) return code;
-    }
-    const firstRev = allCoaAccounts.find(
-      (a) =>
-        a.accountType.toLowerCase().includes("revenue") ||
-        a.role === "revenue" ||
-        a.code.startsWith("4"),
-    );
-    return firstRev?.code ?? "4000";
-  }, [allCoaAccounts, activeTenantProfile]);
+  const defaultRevenueCode = useMemo(
+    () => pickDefaultAccount(booksDefaults.revenueAccounts, allCoaAccounts, "4"),
+    [allCoaAccounts, booksDefaults.revenueAccounts],
+  );
 
   useEffect(() => {
     if (qeCategory && allCoaAccounts.length > 0 && !allCoaAccounts.some((a) => a.code === qeCategory)) {
@@ -1135,7 +1113,7 @@ export function BankingReconView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Preview batch print (${selectedCheckIds.length} checks)`,
+        title: `Preview batch print (${countOf(selectedCheckIds.length, "check")})`,
         detail: `Stock: ${batchCheckStock === "preprinted" ? "Pre-Printed" : "Blank Check Stock"}.`,
       });
       return;
@@ -1157,7 +1135,7 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Downloaded ${selectedCheckIds.length} check(s) PDF`,
+        title: `Downloaded ${countOf(selectedCheckIds.length, "check")} as PDF`,
         detail:
           batchCheckStock === "preprinted"
             ? "Pre-printed check stock layout (data-only)."
@@ -1342,7 +1320,7 @@ export function BankingReconView() {
     );
     pushToast({
       tone: "ok",
-      title: `Exported Checkbook CSV (${registerModel.entries.length} entries)`,
+      title: `Exported Checkbook CSV (${countOf(registerModel.entries.length, "entry", "entries")})`,
     });
   };
 
@@ -1633,14 +1611,16 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Categorized & Matched ${createMatchLine.id} -> GL ${cat}`,
+        title: `Categorized ${createMatchLine.payee} to ${
+          allCoaAccounts.find((a) => a.code === cat)?.name ?? cat
+        }`,
         detail: saveAsPayeeRule
           ? "Posted journal, matched statement line, and saved payee auto-rule."
           : "Posted journal and marked statement line matched.",
       });
       setCreateMatchLine(null);
     } catch (err) {
-      reportApiError(`Create & match ${createMatchLine.id}`, err);
+      reportApiError(`Categorize ${createMatchLine.payee}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -1732,7 +1712,7 @@ export function BankingReconView() {
       pushToast({
         tone: "ok",
         title: `Synced Plaid Bank Feed for GL ${activeAccountCode}`,
-        detail: `${Number(res.imported_count ?? res.synced_count ?? 0)} transaction(s) fetched.`,
+        detail: `${countOf(Number(res.imported_count ?? res.synced_count ?? 0), "transaction")} fetched.`,
       });
     } catch (err) {
       reportApiError("Plaid bank feed sync", err);
@@ -1766,7 +1746,7 @@ export function BankingReconView() {
         pushToast({
           tone: "ok",
           title: `Imported ${file.name} into account ${targetAccount}`,
-          detail: `${importedCount} transaction(s) imported from ${format.toUpperCase()} statement.`,
+          detail: `${countOf(importedCount, "transaction")} imported from the ${format.toUpperCase()} statement.`,
         });
       } catch (err) {
         reportApiError(`Import ${file.name}`, err);
@@ -1807,7 +1787,6 @@ export function BankingReconView() {
 
   const openUndepositedModal = (line: BankFeedLine) => {
     setBatchModalLine(line);
-    setManualReceiptIds("");
     // Auto-select receipts if exact total matches, otherwise let user check receipts
     const targetAmt = Math.abs(parseDecimal(line.amount));
     const totalAll = undepositedReceipts.reduce((s, r) => s + parseDecimal(r.amount), 0);
@@ -1822,11 +1801,7 @@ export function BankingReconView() {
     if (!matchModalLine) return;
     const jeId = matchJournalId.trim();
     if (!jeId) {
-      pushToast({
-        tone: "warn",
-        title: "Journal Entry ID required",
-        detail: "Select a suggested candidate or enter the posted journal entry ID to match.",
-      });
+      pushToast({ tone: "warn", title: "Choose the entry this bank transaction matches" });
       return;
     }
     setSubmitting(true);
@@ -1838,12 +1813,11 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Matched ${matchModalLine.id} to ${jeId}`,
-        detail: matchModalLine.payee,
+        title: `Matched ${matchModalLine.payee} (${formatMoney(matchModalLine.amount)})`,
       });
       setMatchModalLine(null);
     } catch (err) {
-      reportApiError(`Match ${matchModalLine.id}`, err);
+      reportApiError(`Match ${matchModalLine.payee}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -1878,12 +1852,12 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Split & Matched ${splitModalLine.id}`,
-        detail: `${cleanedSplits.length} split line(s) posted for ${splitModalLine.payee}.`,
+        title: `Split & matched ${splitModalLine.payee}`,
+        detail: `${countOf(cleanedSplits.length, "split line")} posted.`,
       });
       setSplitModalLine(null);
     } catch (err) {
-      reportApiError(`Split & match ${splitModalLine.id}`, err);
+      reportApiError(`Split & match ${splitModalLine.payee}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -1891,11 +1865,7 @@ export function BankingReconView() {
 
   const handleConfirmUndepositedBatch = async () => {
     if (!batchModalLine) return;
-    const manualList = manualReceiptIds
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const receiptIds = Array.from(new Set([...selectedReceiptIds, ...manualList]));
+    const receiptIds = selectedReceiptIds;
     if (receiptIds.length === 0) {
       pushToast({
         tone: "warn",
@@ -1914,12 +1884,12 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Cleared Undeposited Batch for ${batchModalLine.id}`,
-        detail: `Matched ${receiptIds.length} receipt(s) from GL 1120.`,
+        title: `Cleared the undeposited batch for ${batchModalLine.payee}`,
+        detail: `Matched ${countOf(receiptIds.length, "receipt")} from Undeposited Funds.`,
       });
       setBatchModalLine(null);
     } catch (err) {
-      reportApiError(`Undeposited batch clear ${batchModalLine.id}`, err);
+      reportApiError(`Clear the undeposited batch for ${batchModalLine.payee}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -1941,8 +1911,7 @@ export function BankingReconView() {
     );
     pushToast({
       tone: "ok",
-      title: `${mode === "undeposited" ? "Cleared Undeposited Batch" : mode === "split" ? "Split & Matched" : "Matched"} ${line.id}`,
-      detail: line.payee,
+      title: `${mode === "undeposited" ? "Cleared the undeposited batch for" : mode === "split" ? "Split & matched" : "Matched"} ${line.payee}`,
     });
   };
 
@@ -1953,9 +1922,9 @@ export function BankingReconView() {
           line_id: line.id,
         });
         await invalidateBankingQueries();
-        pushToast({ tone: "info", title: `Unmatched ${line.id} back to Bank Feed review` });
+        pushToast({ tone: "info", title: `Unmatched ${line.payee}` });
       } catch (err) {
-        reportApiError(`Unmatch ${line.id}`, err);
+        reportApiError(`Unmatch ${line.payee}`, err);
       }
       return;
     }
@@ -1963,7 +1932,7 @@ export function BankingReconView() {
     setPreviewLines((prev) =>
       prev.map((l) => (l.id === line.id ? { ...l, status: "Unmatched" } : l)),
     );
-    pushToast({ tone: "info", title: `Unmatched ${line.id} back to Bank Feed review` });
+    pushToast({ tone: "info", title: `Unmatched ${line.payee}` });
   };
 
   const columns = useMemo<ColumnDef<BankFeedLine, unknown>[]>(
@@ -2275,8 +2244,8 @@ export function BankingReconView() {
 
   return (
     <>
-      <div className="page-header" style={{ flexWrap: "nowrap" }}>
-        <div className="page-header-left" style={{ flexWrap: "nowrap", gap: 10 }}>
+      <div className="page-header">
+        <div className="page-header-left" style={{ gap: 10 }}>
           <h1 className="page-title">Checkbook</h1>
           <select
             className="select"
@@ -2337,7 +2306,7 @@ export function BankingReconView() {
             )}
           </div>
         </div>
-        <div className="page-actions" style={{ flexWrap: "nowrap" }}>
+        <div className="page-actions">
           {caps.can_post_journal && (
             <>
               <button
@@ -2694,7 +2663,7 @@ export function BankingReconView() {
           )}
 
           <div className="table-wrap" data-testid="checkbook-register-table">
-            <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+            <table className="data-table" style={{ width: "100%", minWidth: 940, tableLayout: "fixed" }}>
               <colgroup>
                 <col style={{ width: showQuickEntry ? 146 : registerIncludeYear ? 104 : 76 }} />
                 <col style={{ width: 86 }} />
@@ -3000,17 +2969,8 @@ export function BankingReconView() {
                             color: displayRef === "—" ? "var(--ink-faint)" : "var(--ink-secondary)",
                             fontSize: "var(--fs-sm)",
                           }}
-                          title={entry.reference || entry.id}
                         >
-                          <div
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {displayRef}
-                          </div>
+                          <div style={{ overflowWrap: "anywhere" }}>{displayRef}</div>
                           {entry.is_reversed && (
                             <span className="badge badge-orange" style={{ marginTop: 2, fontSize: 10 }}>
                               Reversed
@@ -3027,15 +2987,7 @@ export function BankingReconView() {
                           title={displayMemo ? `${rowPayee} — ${displayMemo}` : rowPayee}
                         >
                           <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
-                            <span
-                              className="cell-focal"
-                              style={{
-                                display: "block",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
+                            <span className="cell-focal" style={{ display: "block" }}>
                               {rowPayee}
                             </span>
                             {displayMemo && (
@@ -3044,9 +2996,6 @@ export function BankingReconView() {
                                   display: "block",
                                   fontSize: "var(--fs-xs)",
                                   color: "var(--ink-muted)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
                                 }}
                               >
                                 {displayMemo}
@@ -3055,26 +3004,9 @@ export function BankingReconView() {
                           </div>
                         </td>
                         <td style={{ minWidth: 0 }} title={offsetTooltip}>
-                          <div
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            {primaryOffset}
-                          </div>
+                          <div style={{ color: "var(--ink-secondary)" }}>{primaryOffset}</div>
                           {splitSummaryNames && (
-                            <div
-                              style={{
-                                fontSize: 11,
-                                color: "var(--ink-muted)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
+                            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                               {splitSummaryNames}
                             </div>
                           )}
@@ -3703,7 +3635,7 @@ export function BankingReconView() {
             {matchModalLine.suggestedMatches.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
-                  Suggested Posted Journal Entries ({matchModalLine.suggestedMatches.length})
+                  Suggested entries
                 </div>
                 {matchModalLine.suggestedMatches.map((cand) => {
                   const selected = matchJournalId === cand.journal_entry_id;
@@ -3722,11 +3654,11 @@ export function BankingReconView() {
                       onClick={() => setMatchJournalId(cand.journal_entry_id)}
                     >
                       <div>
-                        <div className="mono" style={{ fontWeight: 700 }}>
-                          {cand.journal_entry_id} · {cand.posting_date}
+                        <div style={{ fontWeight: 600 }}>
+                          {cand.memo || cand.reference || "Posted entry"}
                         </div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {cand.reference || cand.memo} · {cand.reason}
+                          {formatShortDate(cand.posting_date, true)} · {cand.reason}
                         </div>
                       </div>
                       <div style={{ textAlign: "right" }}>
@@ -3742,13 +3674,17 @@ export function BankingReconView() {
             )}
 
             <div className="field">
-              <label htmlFor="banking-match-je-id">Posted Journal Entry ID</label>
-              <input
+              <label htmlFor="banking-match-je-id">
+                {matchModalLine.suggestedMatches.length > 0 ? "Or choose another entry" : "Entry this transaction matches"}
+              </label>
+              <JournalEntrySelect
                 id="banking-match-je-id"
-                className="input mono"
-                placeholder="e.g. AR-REC-PAY-101 or AP-PAY-204"
                 value={matchJournalId}
-                onChange={(e) => setMatchJournalId(e.target.value)}
+                onChange={setMatchJournalId}
+                account={matchModalLine.account}
+                nearDate={matchModalLine.date}
+                nearAmount={Math.abs(parseDecimal(matchModalLine.amount))}
+                testId="banking-match-entry"
               />
             </div>
           </div>
@@ -3923,7 +3859,7 @@ export function BankingReconView() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={submitting || (selectedReceiptIds.length === 0 && !manualReceiptIds.trim())}
+              disabled={submitting || selectedReceiptIds.length === 0}
               onClick={() => void handleConfirmUndepositedBatch()}
               data-testid="banking-undeposited-confirm-btn"
             >
@@ -3937,7 +3873,7 @@ export function BankingReconView() {
             {undepositedReceipts.length > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
-                  Open Receipts in GL 1120 ({undepositedReceipts.length})
+                  Payments waiting in Undeposited Funds ({undepositedReceipts.length})
                 </div>
                 {undepositedReceipts.map((rec) => {
                   const checked = selectedReceiptIds.includes(rec.journal_entry_id);
@@ -3971,11 +3907,9 @@ export function BankingReconView() {
                           }}
                         />
                         <span>
-                          <span className="mono" style={{ fontWeight: 700 }}>
-                            {rec.journal_entry_id}
-                          </span>
+                          <span style={{ fontWeight: 600 }}>{rec.memo || rec.reference || "Customer payment"}</span>
                           <span style={{ display: "block", fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            {rec.posting_date} · {rec.reference || rec.memo}
+                            {formatShortDate(rec.posting_date, true)}
                           </span>
                         </span>
                       </span>
@@ -3997,20 +3931,9 @@ export function BankingReconView() {
               </div>
             ) : (
               <div className="banner banner-info">
-                No unmatched receipts currently sitting in GL 1120 Undeposited Funds.
+                No customer payments are waiting in Undeposited Funds.
               </div>
             )}
-
-            <div className="field">
-              <label htmlFor="banking-manual-receipt-ids">Receipt Journal IDs (optional comma-separated)</label>
-              <input
-                id="banking-manual-receipt-ids"
-                className="input mono"
-                placeholder="e.g. AR-REC-PAY-1, AR-REC-PAY-2"
-                value={manualReceiptIds}
-                onChange={(e) => setManualReceiptIds(e.target.value)}
-              />
-            </div>
           </div>
         )}
       </DrawerModal>

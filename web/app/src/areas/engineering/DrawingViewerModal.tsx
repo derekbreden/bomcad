@@ -21,6 +21,7 @@ import {
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
+import { countOf } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   DrawingBalloonDto,
@@ -671,7 +672,7 @@ export function DrawingViewerModal({
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", flexWrap: "wrap", gap: 8 }}>
           <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-            {balloons.length} balloon(s) · {openRedlineCount} open redline(s) ({redlines.length} total)
+            {countOf(balloons.length, "balloon")} · {countOf(openRedlineCount, "open redline")} ({redlines.length} total)
           </span>
           <div style={{ display: "flex", gap: 8 }}>
             {pdfBlobUrl && file && (
@@ -1616,7 +1617,7 @@ export function DrawingViewerModal({
                   {filteredRedlines.length === 0 ? (
                     <div style={{ padding: 12, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                       {redlines.length === 0
-                        ? "No persisted redlines on this drawing yet. Switch to Add Redline and click the sheet to annotate."
+                        ? "No redlines on this drawing yet."
                         : "No redlines match the selected status filter."}
                     </div>
                   ) : (
@@ -1803,7 +1804,7 @@ export function DrawingViewerModal({
                     }}
                   >
                     {drawingFiles.length < 2
-                      ? "Upload a second drawing revision to compare balloon dimensions, file digests, and redlines."
+                      ? "Upload another revision of this drawing to compare the two."
                       : "Select two distinct drawing files above to compare revisions."}
                   </div>
                 ) : compareQuery.isLoading ? (

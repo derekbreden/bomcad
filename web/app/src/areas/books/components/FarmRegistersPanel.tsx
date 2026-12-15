@@ -13,7 +13,8 @@ import {
 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../../lib/navHints";
 import { useAppState } from "../../../state/AppStateContext";
 import type {
   AgCccLoanRecord,
@@ -32,6 +33,7 @@ import type {
   AgPatronageDividendRecord,
 } from "../../../types/domain";
 import { defaultTaxYear, TaxYearSelect } from "./CompanyTaxInfoModal";
+import { SearchSelect } from "./SearchSelect";
 
 function asArray<T>(raw: unknown, fallbackKey?: string): T[] {
   if (Array.isArray(raw)) return raw as T[];
@@ -40,6 +42,16 @@ function asArray<T>(raw: unknown, fallbackKey?: string): T[] {
     if (Array.isArray(val)) return val as T[];
   }
   return [];
+}
+
+/** The landlord a crop-share lease is with, keyed by name so each landlord's leases group together. */
+function landlordIdForName(name: string): string {
+  const slug = name
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 18);
+  return `LL-${slug || Date.now().toString().slice(-4)}`;
 }
 
 function addMonthsIso(baseIso: string, months: number): string {
@@ -56,6 +68,15 @@ type FarmRegisterTab =
   | "patronage"
   | "ccc"
   | "crop_share";
+
+const FARM_REGISTER_TABS: FarmRegisterTab[] = [
+  "tickets",
+  "contracts",
+  "bins",
+  "patronage",
+  "ccc",
+  "crop_share",
+];
 
 const CONTRACT_KIND_LABELS: Record<string, string> = {
   deferred_payment_sec453: "Deferred Payment (IRC § 453)",
@@ -117,6 +138,11 @@ export function FarmRegistersPanel() {
   const companyCode = activeTenantObj?.companies?.[0];
 
   const [tab, setTab] = useState<FarmRegisterTab>("tickets");
+  useNavHintListener(() => {
+    const requested = consumeNavHint("bomcad.books.farmRegisterTab");
+    const next = FARM_REGISTER_TABS.find((t) => t === requested);
+    if (next) setTab(next);
+  });
   const [taxYear, setTaxYear] = useState<number>(() => defaultTaxYear());
   const [submitting, setSubmitting] = useState(false);
 
@@ -418,7 +444,6 @@ export function FarmRegistersPanel() {
 
   // 6. Crop-Share Lease & Split Draft State
   const [leaseId, setLeaseId] = useState(() => `CSL-${todayIsoDate().slice(0, 4)}-01`);
-  const [leaseLandlordId, setLeaseLandlordId] = useState("LL-01");
   const [leaseLandlordName, setLeaseLandlordName] = useState("");
   const [leaseTract, setLeaseTract] = useState("West Quarter (160 ac)");
   const [leaseAcres, setLeaseAcres] = useState("160");
@@ -871,7 +896,7 @@ export function FarmRegistersPanel() {
   const handleRecordPatronage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded 1099-PATR ${patrId} (preview)` });
+      pushToast({ tone: "ok", title: `Recorded the ${patrCoop.trim() || "co-op"} 1099-PATR (preview)` });
       setPatronageModalOpen(false);
       return;
     }
@@ -908,7 +933,7 @@ export function FarmRegistersPanel() {
   const handleRedeemEquity = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Redeemed Co-op Equity ${redId} (preview)` });
+      pushToast({ tone: "ok", title: `Redeemed ${redCoop.trim() || "co-op"} equity (preview)` });
       setRedeemModalOpen(false);
       return;
     }
@@ -1021,7 +1046,7 @@ export function FarmRegistersPanel() {
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Saved Crop-Share Lease ${leaseId} (preview)` });
+      pushToast({ tone: "ok", title: `Saved the ${leaseLandlordName.trim()} crop-share lease (preview)` });
       setLeaseModalOpen(false);
       return;
     }
@@ -1030,7 +1055,7 @@ export function FarmRegistersPanel() {
       await bomcadApi.upsertAgCropShareLease(activeTenant, {
         company: companyCode,
         lease_id: leaseId.trim(),
-        landlord_id: leaseLandlordId.trim() || `LL-${Date.now().toString().slice(-4)}`,
+        landlord_id: landlordIdForName(leaseLandlordName),
         landlord_name: leaseLandlordName.trim(),
         field_tract: leaseTract.trim(),
         acres: parseDecimal(leaseAcres).toFixed(2),
@@ -1044,7 +1069,7 @@ export function FarmRegistersPanel() {
       await invalidateAllFarm();
       pushToast({
         tone: "ok",
-        title: `Saved Crop-Share Lease ${leaseId}`,
+        title: `Saved the ${leaseLandlordName.trim()} crop-share lease`,
         detail: `${leaseLandlordName.trim()} (${leaseOpShare}/${leaseLlShare}) — 1099-MISC exempt (Form 4835).`,
       });
       setLeaseModalOpen(false);
@@ -1059,7 +1084,7 @@ export function FarmRegistersPanel() {
     e.preventDefault();
     if (!splitModalLease) return;
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded Crop-Share Split ${splitId} (preview)` });
+      pushToast({ tone: "ok", title: `Recorded the ${splitModalLease.landlord_name} crop-share split (preview)` });
       setSplitModalLease(null);
       return;
     }
@@ -1096,6 +1121,11 @@ export function FarmRegistersPanel() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid="farm-registers-panel">
+      <datalist id="farm-bin-names">
+        {bins.map((b) => (
+          <option key={b.bin_id} value={b.bin_id} />
+        ))}
+      </datalist>
       {/* Header & Section Selector */}
       <div className="card">
         <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -1438,7 +1468,7 @@ export function FarmRegistersPanel() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Bin ID</th>
+                  <th>Bin</th>
                   <th>Commodity</th>
                   <th>Crop Year</th>
                   <th className="align-right">Deposited Bu</th>
@@ -1577,7 +1607,6 @@ export function FarmRegistersPanel() {
                   <thead>
                     <tr>
                       <th style={{ whiteSpace: "nowrap" }}>Date</th>
-                      <th>ID</th>
                       <th>Cooperative</th>
                       <th className="align-right">Qualified Redeemed</th>
                       <th className="align-right">Nonqualified Redeemed</th>
@@ -1588,7 +1617,6 @@ export function FarmRegistersPanel() {
                     {redemptions.map((r) => (
                       <tr key={r.redemption_id}>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{r.date}</td>
-                        <td className="mono">{r.redemption_id}</td>
                         <td>{r.coop_name}</td>
                         <td className="align-right money">{formatMoney(r.qualified_redemption_amount)}</td>
                         <td className="align-right money">{formatMoney(r.nonqualified_redemption_amount)}</td>
@@ -1948,12 +1976,25 @@ export function FarmRegistersPanel() {
           </div>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="ft-ctr">Contract # (Optional)</label>
-              <input id="ft-ctr" className="input mono" placeholder="e.g. CTR-2026-01" value={tktContractId} onChange={(e) => setTktContractId(e.target.value)} />
+              <label htmlFor="ft-ctr">Delivered on contract (optional)</label>
+              <SearchSelect
+                id="ft-ctr"
+                value={tktContractId}
+                onChange={setTktContractId}
+                options={contracts.map((c) => ({
+                  value: c.contract_id,
+                  label: c.buyer_name,
+                  detail: `Contract ${c.contract_id} · ${c.commodity} ${c.crop_year}`,
+                  aside: `${parseDecimal(c.remaining_bushels || c.contracted_bushels).toLocaleString("en-US")} bu open`,
+                }))}
+                placeholder="Search by buyer or contract…"
+                emptyText="No grain contracts yet"
+                testId="ticket-contract-choice"
+              />
             </div>
             <div className="field">
-              <label htmlFor="ft-bin">Source Bin (Optional)</label>
-              <input id="ft-bin" className="input mono" placeholder="e.g. BIN-SOUTH-01" value={tktBinId} onChange={(e) => setTktBinId(e.target.value)} />
+              <label htmlFor="ft-bin">Hauled from bin (optional)</label>
+              <input id="ft-bin" className="input mono" list="farm-bin-names" placeholder="e.g. BIN-SOUTH-01" value={tktBinId} onChange={(e) => setTktBinId(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="ft-def">Deferred Payment Date (Optional)</label>
@@ -2103,16 +2144,12 @@ export function FarmRegistersPanel() {
         <form id="farm-bin-form" onSubmit={(e) => void handleDepositBin(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="fb-id">Deposit ID</label>
-              <input id="fb-id" className="input mono" value={binDepId} onChange={(e) => setBinDepId(e.target.value)} required />
-            </div>
-            <div className="field">
               <label htmlFor="fb-date">Harvest Date</label>
               <input id="fb-date" type="date" className="input mono" value={binDepDate} onChange={(e) => setBinDepDate(e.target.value)} required />
             </div>
             <div className="field">
-              <label htmlFor="fb-bin">Bin ID</label>
-              <input id="fb-bin" className="input mono" value={binDepBinId} onChange={(e) => setBinDepBinId(e.target.value)} required />
+              <label htmlFor="fb-bin">Bin</label>
+              <input id="fb-bin" className="input mono" list="farm-bin-names" value={binDepBinId} onChange={(e) => setBinDepBinId(e.target.value)} required />
             </div>
             <div className="field">
               <label htmlFor="fb-comm">Commodity</label>
@@ -2174,10 +2211,6 @@ export function FarmRegistersPanel() {
       >
         <form id="farm-patr-form" onSubmit={(e) => void handleRecordPatronage(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
-            <div className="field">
-              <label htmlFor="fp-id">Dividend ID</label>
-              <input id="fp-id" className="input mono" value={patrId} onChange={(e) => setPatrId(e.target.value)} required />
-            </div>
             <div className="field">
               <label htmlFor="fp-date">Date</label>
               <input id="fp-date" type="date" className="input mono" value={patrDate} onChange={(e) => setPatrDate(e.target.value)} required />
@@ -2244,10 +2277,6 @@ export function FarmRegistersPanel() {
       >
         <form id="farm-redeem-form" onSubmit={(e) => void handleRedeemEquity(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
-            <div className="field">
-              <label htmlFor="fr-id">Redemption ID</label>
-              <input id="fr-id" className="input mono" value={redId} onChange={(e) => setRedId(e.target.value)} required />
-            </div>
             <div className="field">
               <label htmlFor="fr-date">Date</label>
               <input id="fr-date" type="date" className="input mono" value={redDate} onChange={(e) => setRedDate(e.target.value)} required />
@@ -2384,10 +2413,6 @@ export function FarmRegistersPanel() {
         <form id="farm-ccc-settle-form" onSubmit={(e) => void handleSettleCccLoan(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="fcs-id">Settlement ID</label>
-              <input id="fcs-id" className="input mono" value={settleId} onChange={(e) => setSettleId(e.target.value)} required />
-            </div>
-            <div className="field">
               <label htmlFor="fcs-date">Date</label>
               <input id="fcs-date" type="date" className="input mono" value={settleDate} onChange={(e) => setSettleDate(e.target.value)} required />
             </div>
@@ -2447,14 +2472,6 @@ export function FarmRegistersPanel() {
       >
         <form id="farm-lease-form" onSubmit={(e) => void handleUpsertLease(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
-            <div className="field">
-              <label htmlFor="fl-id">Lease ID</label>
-              <input id="fl-id" className="input mono" value={leaseId} onChange={(e) => setLeaseId(e.target.value)} required />
-            </div>
-            <div className="field">
-              <label htmlFor="fl-llid">Landlord ID</label>
-              <input id="fl-llid" className="input mono" value={leaseLandlordId} onChange={(e) => setLeaseLandlordId(e.target.value)} required />
-            </div>
             <div className="field">
               <label htmlFor="fl-llname">Landlord Name</label>
               <input id="fl-llname" className="input" placeholder="e.g. Margaret Olson Estate" value={leaseLandlordName} onChange={(e) => setLeaseLandlordName(e.target.value)} required />
@@ -2531,10 +2548,6 @@ export function FarmRegistersPanel() {
       >
         <form id="farm-split-form" onSubmit={(e) => void handleRecordCropShareSplit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="form-grid">
-            <div className="field">
-              <label htmlFor="fsp-id">Split ID</label>
-              <input id="fsp-id" className="input mono" value={splitId} onChange={(e) => setSplitId(e.target.value)} required />
-            </div>
             <div className="field">
               <label htmlFor="fsp-date">Date</label>
               <input id="fsp-date" type="date" className="input mono" value={splitDate} onChange={(e) => setSplitDate(e.target.value)} required />
@@ -2675,12 +2688,11 @@ export function FarmRegistersPanel() {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="fdp-inv">Linked Deferred Invoice</label>
-              {activeDeferredCandidates.length > 0 && (
+              <label htmlFor="fdp-inv">Deferred delivery this pays</label>
+              {activeDeferredCandidates.length > 0 ? (
                 <select
-                  id="fdp-inv-select"
-                  className="select mono"
-                  style={{ marginBottom: 4 }}
+                  id="fdp-inv"
+                  className="select"
                   data-testid="farm-deferred-invoice-select"
                   value={
                     activeDeferredCandidates.some((c) => c.invoiceId === deferredPayInvoiceId)
@@ -2700,24 +2712,21 @@ export function FarmRegistersPanel() {
                 >
                   {activeDeferredCandidates.map((c) => (
                     <option key={c.invoiceId} value={c.invoiceId} disabled={c.isSettled}>
-                      {c.invoiceId} · {c.deliveryDate ?? c.dueDate ?? "prior delivery"} ·{" "}
+                      {c.customerName}
+                      {c.ticketId ? ` · ticket ${c.ticketId}` : ""} · delivered{" "}
+                      {c.deliveryDate ? formatShortDate(c.deliveryDate, true) : "earlier"} ·{" "}
                       {c.isSettled ? "Paid" : `${formatMoney(c.openAmount)} open`}
                     </option>
                   ))}
-                  <option value="">Unlinked manual journal entry (no invoice)</option>
+                  <option value="">Not tied to a delivery (manual journal entry)</option>
                 </select>
+              ) : (
+                !deferredLookupLoading && (
+                  <div id="fdp-inv" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                    No deliveries on this contract are waiting for payment.
+                  </div>
+                )
               )}
-              <input
-                id="fdp-inv"
-                className="input mono"
-                placeholder="Auto-filled from all-year delivered scale tickets"
-                value={deferredPayInvoiceId}
-                onChange={(e) => {
-                  setDeferredPayInvoiceTouched(true);
-                  setDeferredPayInvoiceId(e.target.value);
-                  if (e.target.value.trim()) setDeferredPayAllowManual(false);
-                }}
-              />
             </div>
           </div>
           {deferredLookupLoading && !deferredPayInvoiceId.trim() && (
@@ -2728,8 +2737,13 @@ export function FarmRegistersPanel() {
           {deferredPayInvoiceId.trim().length > 0 && (
             <div className="banner banner-info" data-testid="farm-deferred-invoice-banner">
               <span>
-                Settles deferred invoice <strong className="mono">{deferredPayInvoiceId.trim()}</strong> via AR
-                payment receipt (clears GL 1200 AR and preserves Cash-Basis gross-up and IRC § 77 basis relief).
+                Settles the deferred{" "}
+                <strong>
+                  {activeDeferredCandidates.find((c) => c.invoiceId === deferredPayInvoiceId.trim())
+                    ?.customerName ?? deferredPayContract?.buyer_name}
+                </strong>{" "}
+                delivery via AR payment receipt (clears GL 1200 AR and preserves Cash-Basis gross-up and IRC § 77
+                basis relief).
               </span>
             </div>
           )}
@@ -2743,8 +2757,7 @@ export function FarmRegistersPanel() {
                 <strong>Deferred AR invoice settlement bypassed:</strong>{" "}
                 {openDeferredCandidates.length > 0 ? (
                   <>
-                    Open deferred invoice{" "}
-                    <span className="mono">{openDeferredCandidates[0].invoiceId}</span> exists for this
+                    An open deferred delivery to {openDeferredCandidates[0].customerName} is waiting on this
                     contract. Posting a raw manual{" "}
                     <span className="mono">
                       Dr {deferredPayBank} / Cr {defaultCropRevenueAcct}

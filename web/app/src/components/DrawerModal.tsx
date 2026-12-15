@@ -25,7 +25,7 @@ const WIDTH_MAP: Record<NonNullable<DrawerModalProps["width"]>, string> = {
 
 /**
  * Accessible, theme-aware slide-over drawer / centered modal primitive shared across
- * transactional Wave 2 workbenches. Closes on Escape key or backdrop click.
+ * the workbenches. Closes on Escape key or backdrop click.
  */
 export function DrawerModal({
   open,

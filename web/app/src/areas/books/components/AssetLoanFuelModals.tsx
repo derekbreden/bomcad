@@ -266,7 +266,7 @@ export function RegisterFixedAssetModal({
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Registered Fixed Asset ${assetId} (${formatMoney(basisNum)})`,
+        title: `Registered ${name.trim() || "the asset"} (${formatMoney(basisNum)})`,
         detail: `${methodLabel} · Recorded in preview mode.`,
       });
       onClose();
@@ -283,12 +283,12 @@ export function RegisterFixedAssetModal({
       ]);
       pushToast({
         tone: "ok",
-        title: `Registered Fixed Asset ${assetId}`,
-        detail: `${name} · Basis ${formatMoney(basisNum)} (${methodLabel}).`,
+        title: `Registered ${name.trim() || "the asset"}`,
+        detail: `Basis ${formatMoney(basisNum)} (${methodLabel}).`,
       });
       onClose();
     } catch (err) {
-      reportApiError(`Register fixed asset ${assetId}`, err);
+      reportApiError(`Register ${name.trim() || "the asset"}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -337,16 +337,6 @@ export function RegisterFixedAssetModal({
         )}
 
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="fa-id">Asset ID</label>
-            <input
-              id="fa-id"
-              className="input mono"
-              value={assetId}
-              onChange={(e) => setAssetId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="fa-name">Asset Description</label>
             <input
@@ -662,7 +652,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Posted ${yr} MACRS Depreciation Run (${runId})`,
+        title: `Posted ${yr} MACRS depreciation`,
         detail: `${taxRegime === "obbba_2025" ? "OBBBA 2025 (100% Bonus)" : "TCJA Phase-Down"} · Recorded in preview mode.`,
       });
       onClose();
@@ -732,16 +722,6 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <div className="field">
-          <label htmlFor="depr-run-id">Depreciation Run ID</label>
-          <input
-            id="depr-run-id"
-            className="input mono"
-            value={runId}
-            onChange={(e) => setRunId(e.target.value)}
-            required
-          />
-        </div>
         <div className="field">
           <label htmlFor="depr-year">Tax Year</label>
           <input
@@ -862,7 +842,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Disposed ${asset.id} for Form 4797 (${formatMoney(saleProceeds)})`,
+        title: `Disposed of ${asset.name} for Form 4797 (${formatMoney(saleProceeds)})`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -888,7 +868,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
       });
       onClose();
     } catch (err) {
-      reportApiError(`Dispose asset ${asset.id}`, err);
+      reportApiError(`Dispose of ${asset.name}`, err);
     } finally {
       setSubmitting(false);
     }
@@ -901,7 +881,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
       title="Dispose / Cull Fixed Asset (Form 4797)"
       subtitle={
         asset
-          ? `${asset.id} · ${asset.name} · NBV ${formatMoney(asset.netBookValue)}`
+          ? `${asset.name} · NBV ${formatMoney(asset.netBookValue)}`
           : undefined
       }
       width="md"
@@ -928,16 +908,6 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="disp-id">Disposal ID</label>
-            <input
-              id="disp-id"
-              className="input mono"
-              value={disposalId}
-              onChange={(e) => setDisposalId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="disp-date">Sale / Trade-In Date</label>
             <input
@@ -1118,6 +1088,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    setLoanId(`LN-${todayIsoDate().replace(/-/g, "")}-${Date.now().toString().slice(-4)}`);
     setOriginalPrincipal("");
     setCreditLimit("");
     setAprPercent("");
@@ -1183,7 +1154,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Registered ${loanKind === "operating_loc" ? "Operating LOC" : "Term Loan"} ${loanId}`,
+        title: `Registered the ${lenderName.trim() || "new"} ${loanKind === "operating_loc" ? "operating line of credit" : "term loan"}`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -1201,12 +1172,12 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
       ]);
       pushToast({
         tone: "ok",
-        title: `Registered ${loanKind === "operating_loc" ? "Operating LOC" : "Term Loan"} ${loanId}`,
-        detail: `${lenderName} · GL ${liabilityAccount} · ${aprPercent}% APR.`,
+        title: `Registered the ${lenderName.trim() || "new"} ${loanKind === "operating_loc" ? "operating line of credit" : "term loan"}`,
+        detail: `GL ${liabilityAccount} · ${aprPercent}% APR.`,
       });
       onClose();
     } catch (err) {
-      reportApiError(`Register loan ${loanId}`, err);
+      reportApiError(`Register the ${lenderName.trim() || "new"} loan`, err);
     } finally {
       setSubmitting(false);
     }
@@ -1240,10 +1211,6 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
     >
       <form id="register-loan-form" onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="ln-id">Loan / LOC ID</label>
-            <input id="ln-id" className="input mono" value={loanId} onChange={(e) => setLoanId(e.target.value)} required />
-          </div>
           <div className="field">
             <label htmlFor="ln-kind">Facility Type</label>
             <select
@@ -1434,8 +1401,8 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         tone: "ok",
         title:
           tab === "pay"
-            ? `Posted Loan Payment on ${loan.id} (${formatMoney(totalPayment)})`
-            : `Posted LOC Draw on ${loan.id} (${formatMoney(drawAmount)})`,
+            ? `Posted the ${loan.lender} loan payment (${formatMoney(totalPayment)})`
+            : `Posted the ${loan.lender} line of credit draw (${formatMoney(drawAmount)})`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -1476,7 +1443,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         }
         pushToast({
           tone: "ok",
-          title: `Posted P+I Loan Payment on ${loan.id}`,
+          title: `Posted the ${loan.lender} loan payment`,
           detail: "Split principal and interest against your bank account.",
         });
       } else {
@@ -1490,7 +1457,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
         });
         pushToast({
           tone: "ok",
-          title: `Posted LOC Draw ${formatMoney(drawAmount)} on ${loan.id}`,
+          title: `Posted the ${loan.lender} line of credit draw (${formatMoney(drawAmount)})`,
           detail: "Recorded as financing activity (excluded from Cash P&L revenue).",
         });
       }
@@ -1519,7 +1486,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
       title="Loan & LOC Activity"
       subtitle={
         loan
-          ? `${loan.id} · ${loan.lender} · Principal ${formatMoney(loan.principalRemaining)}`
+          ? `${loan.lender} · Principal ${formatMoney(loan.principalRemaining)}`
           : undefined
       }
       width="lg"
@@ -1830,16 +1797,6 @@ export function RecordFuelPurchaseModal({
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="fuel-id">Purchase ID</label>
-            <input
-              id="fuel-id"
-              className="input mono"
-              value={purchaseId}
-              onChange={(e) => setPurchaseId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="fuel-date">Purchase Date</label>
             <input

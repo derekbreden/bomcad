@@ -35,7 +35,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
       expect(normalizeBusinessProfile(`  ${p.toUpperCase()}  `)).toBe(p);
     }
 
-    // Explicit Round 2 aliases
+    // Friendly aliases
     expect(normalizeBusinessProfile("general")).toBe("smb_general");
     expect(normalizeBusinessProfile("hardware_gizmo")).toBe("hardware_d2c");
     expect(normalizeBusinessProfile("enterprise_manufacturing")).toBe("enterprise_mfg");
@@ -66,7 +66,9 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(ag.defaultCpaProfile).toBe("farm");
     expect(ag.copy.taxScheduleLabel).toContain("Schedule F");
     expect(ag.showFuelTaxCredit).toBe(true);
-    expect(ag.showServiceCrmRoutes).toBe(false);
+    expect(ag.books.moneyInTabs[0]).toBe("farm");
+    expect(ag.books.importSources[0]).toBe("pcmars");
+    expect(ag.books.scheduleF).toBe(true);
     expect(ag.showMasterCountBadge).toBe(false);
     expect(ag.showHanaTabs).toBe(false);
     expect(ag.hiddenByDefaultRoutes).toContain("eng.cnc");
@@ -83,9 +85,8 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(svc.profile).toBe("local_service");
     expect(svc.defaultArea).toBe("books");
     expect(svc.defaultRoute).toBe("books.overview");
-    expect(svc.defaultMoneyInTab).toBe("routes");
-    expect(svc.defaultMoneyInSubtab).toBe("batch");
-    expect(svc.showServiceCrmRoutes).toBe(true);
+    expect(svc.books.moneyInTabs[0]).toBe("batch");
+    expect(svc.books.moneyInTabs).toContain("crm");
     expect(svc.showFuelTaxCredit).toBe(true);
     expect(svc.cpaZipProfileParam).toBe("local_service");
     expect(svc.defaultCpaProfile).toBe("service");
@@ -137,7 +138,7 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
     expect(smb.cpaZipProfileParam).toBe("smb_general");
     expect(smb.defaultCpaProfile).toBe("general");
     expect(smb.showFuelTaxCredit).toBe(false);
-    expect(smb.showServiceCrmRoutes).toBe(false);
+    expect(smb.books.moneyInTabs).not.toContain("crm");
     expect(smb.showHanaTabs).toBe(false);
   });
 

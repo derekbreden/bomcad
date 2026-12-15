@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { attemptLoopbackExchange, bomcadApi } from "./api/client";
+import {
+  attemptLoopbackExchange,
+  bomcadApi,
+  forgetLoopbackSession,
+  hadLoopbackSession,
+} from "./api/client";
 import { useTenantEventStream } from "./api/sse";
 import { useQueryErrorToast } from "./api/useQueryErrorToast";
 import { AgentConnectModal } from "./components/AgentConnectModal";
@@ -26,6 +31,7 @@ import { InventoryRemnantsView } from "./areas/operations/InventoryRemnantsView"
 import { ShopFloorMesView } from "./areas/operations/ShopFloorMesView";
 import { QualityCertsView } from "./areas/operations/QualityCertsView";
 import { SalesCpqView } from "./areas/operations/SalesCpqView";
+import { EscalationsView } from "./areas/operations/EscalationsView";
 import { IssuesView } from "./areas/issues/IssuesView";
 import { MasterDataView } from "./areas/operations/MasterDataView";
 import { IntegrationsImportView } from "./areas/operations/IntegrationsImportView";
@@ -35,7 +41,6 @@ import { MoneyOutView } from "./areas/books/MoneyOutView";
 import { BankingReconView } from "./areas/books/BankingReconView";
 import { ReportsCpaView } from "./areas/books/ReportsCpaView";
 import { AssetsLoansTaxView } from "./areas/books/AssetsLoansTaxView";
-import { DEMO_PROPOSALS, DEMO_QUALITY_CERTS } from "./data/demoWorkspace";
 import { getProfileConfig } from "./lib/profiles";
 import { useOfflineSync } from "./offline/useOfflineSync";
 import {
@@ -72,9 +77,6 @@ function WorkspaceShell() {
     pushToast,
   } = useAppState();
 
-  const [pendingReviewCount, setPendingReviewCount] = useState(
-    () => DEMO_PROPOSALS.filter((p) => p.status === "verified").length,
-  );
   const [backupRestoreOpen, setBackupRestoreOpen] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window === "undefined" ? 1280 : window.innerWidth,
@@ -86,20 +88,6 @@ function WorkspaceShell() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
-
-  const liveOverviewQuery = useQuery({
-    queryKey: ["shell-overview", activeTenant],
-    queryFn: () => bomcadApi.getOverview(activeTenant),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const liveProposalsCountQuery = useQuery({
-    queryKey: ["proposals-badge", activeTenant],
-    queryFn: () => bomcadApi.listProposals(activeTenant),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
 
   // Dynamic HANA detection probe (T8): skip spurious 404 probes on live tenants whose
   // GET /tenants summary reports `has_hana_sandbox: false`, while keeping probes active
@@ -140,44 +128,6 @@ function WorkspaceShell() {
     setLiveHanaMetaForTenant,
   ]);
 
-  useEffect(() => {
-    if (!isLiveServerConnected) return;
-    if (Array.isArray(liveProposalsCountQuery.data?.proposals)) {
-      const count = liveProposalsCountQuery.data.proposals.filter((p) => {
-        const st = String(p.status ?? "").toLowerCase();
-        return st === "verified" || st === "pending_approval";
-      }).length;
-      setPendingReviewCount(count);
-    } else if (liveOverviewQuery.data) {
-      const count = Number(
-        liveOverviewQuery.data.proposals?.pending_count ??
-          liveOverviewQuery.data.verified_proposals ??
-          liveOverviewQuery.data.pending_proposals ??
-          0,
-      );
-      setPendingReviewCount(Number.isFinite(count) ? count : 0);
-    }
-  }, [isLiveServerConnected, liveProposalsCountQuery.data, liveOverviewQuery.data]);
-
-  const effectivePendingReviewCount = isLiveServerConnected
-    ? Array.isArray(liveProposalsCountQuery.data?.proposals)
-      ? pendingReviewCount
-      : Number(
-          liveOverviewQuery.data?.proposals?.pending_count ??
-            liveOverviewQuery.data?.verified_proposals ??
-            liveOverviewQuery.data?.pending_proposals ??
-            0,
-        )
-    : pendingReviewCount;
-
-  const cocBlockedCount = isLiveServerConnected
-    ? Number(
-        liveOverviewQuery.data?.quality?.coc_blocked_count ??
-          liveOverviewQuery.data?.coc_blocked_count ??
-          0,
-      )
-    : DEMO_QUALITY_CERTS.filter((c) => c.cocStatus === "COC_EVIDENCE_MISSING").length;
-
   const offlineSync = useOfflineSync(activeTenant);
   const stream = useTenantEventStream(activeTenant, liveAuthenticated, {
     onEvent: ({ kind, payload }) => {
@@ -188,8 +138,8 @@ function WorkspaceShell() {
             : undefined;
         pushToast({
           tone: "info",
-          title: "New draft ready for review",
-          detail: title ?? "Open Pending Review to inspect and approve.",
+          title: "New request in Approvals",
+          detail: title,
         });
       }
     },
@@ -225,9 +175,9 @@ function WorkspaceShell() {
         return;
       }
 
-      // Skip unauthenticated /auth/me probe on brand-new 0-user servers when loopback didn't sign in,
-      // avoiding a spurious 401 console error during Minute-0 cold start.
-      if (serverNeedsSetup && !exchange.exchanged) {
+      // A server with no accounts yet is signed into only through its printed link; without that
+      // link, or a session it left in this browser, there is no one to ask the server about.
+      if (serverNeedsSetup && !exchange.exchanged && !hadLoopbackSession()) {
         setTenants([]);
         setActiveTenant("");
         hydrateAuthSession(null);
@@ -272,6 +222,7 @@ function WorkspaceShell() {
         setIsLiveServerConnected(true);
       } catch {
         // Server is live, but user is not signed in yet -> clear DEMO_TENANTS and open clean auth gate.
+        forgetLoopbackSession();
         if (cancelled) return;
         setTenants([]);
         setActiveTenant("");
@@ -302,17 +253,21 @@ function WorkspaceShell() {
       case "ops.overview":
         return <OpsOverviewView />;
       case "ops.review":
-        return <PendingReviewView onPendingCountChange={setPendingReviewCount} />;
+        return <PendingReviewView />;
       case "ops.planning":
         return <PlanningApsView />;
       case "ops.inventory":
-        return <InventoryRemnantsView />;
+        return <InventoryRemnantsView key="stock" section="stock" />;
+      case "ops.purchasing":
+        return <InventoryRemnantsView key="purchasing" section="purchasing" />;
       case "ops.mes":
         return <ShopFloorMesView />;
       case "ops.quality":
         return <QualityCertsView />;
       case "ops.sales":
         return <SalesCpqView />;
+      case "ops.escalations":
+        return <EscalationsView />;
       case "ops.issues":
         return <IssuesView />;
       case "ops.master":
@@ -358,11 +313,7 @@ function WorkspaceShell() {
     <div className={shellClass}>
       <div className={`app-body${isColdStartGate || !sidebarOpen ? " sidebar-collapsed" : ""}`}>
         {!isColdStartGate && sidebarOpen && (
-          <Sidebar
-            pendingReviewCount={effectivePendingReviewCount}
-            cocBlockedCount={cocBlockedCount}
-            offlineQueuedCount={offlineSync.queued.length}
-          />
+          <Sidebar />
         )}
         <div className="main-col">
           <Topbar

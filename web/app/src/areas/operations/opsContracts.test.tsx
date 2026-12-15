@@ -1,13 +1,5 @@
-import React, { useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  AppStateProvider,
-  buildHanaMetaFromCoverage,
-  useAppState,
-} from "../../state/AppStateContext";
-import { ToastStack } from "../../components/ToastStack";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { BOMCAD_NAV_HINT_EVENT } from "../../lib/navHints";
 import { PlanningApsView } from "./PlanningApsView";
@@ -22,146 +14,7 @@ import { PoNewRequisitionModal } from "./PoNewRequisitionModal";
 import { PendingReviewView } from "./PendingReviewView";
 import { IntegrationsImportView } from "./IntegrationsImportView";
 import { setShowSapCodes } from "../../lib/preferences";
-import type { BusinessProfile, CapabilityMap, TenantSummary } from "../../types/domain";
-
-interface CapturedRequest {
-  method: string;
-  path: string;
-  search: string;
-  body: unknown;
-}
-
-function jsonResp(data: unknown, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function makeTenant(slug: string, profile: BusinessProfile, companies = ["US01"]): TenantSummary {
-  return {
-    slug,
-    legal_name: `${slug} Industrial`,
-    business_profile: profile,
-    schema_version: 2,
-    last_seq: 42,
-    event_count: 42,
-    companies,
-    wal_mode: true,
-    reader_pool_size: 4,
-  };
-}
-
-function LiveOpsBoot({
-  tenant,
-  tenants,
-  hanaCoverage,
-  capabilities,
-  children,
-}: {
-  tenant: string;
-  tenants: TenantSummary[];
-  hanaCoverage?: Record<string, unknown>;
-  capabilities?: Partial<CapabilityMap>;
-  children: React.ReactNode;
-}) {
-  const {
-    setTenants,
-    setActiveTenant,
-    setIsLiveServerConnected,
-    setAuthUser,
-    hydrateAuthSession,
-    setLiveHanaMetaForTenant,
-  } = useAppState();
-  const [ready, setReady] = useState(false);
-
-  useEffect(() => {
-    setTenants(tenants);
-    setActiveTenant(tenant);
-    setIsLiveServerConnected(true);
-    if (capabilities) {
-      const resolvedCaps: Partial<CapabilityMap> = {
-        is_admin: false,
-        is_agent: false,
-        can_read_all: true,
-        can_write_draft: true,
-        ...capabilities,
-      };
-      hydrateAuthSession({
-        email: "ops@bomcad.test",
-        display_name: "Ops Manager",
-        default_capabilities: resolvedCaps,
-        memberships: [
-          {
-            tenant_slug: tenant,
-            roles: [],
-            capabilities: resolvedCaps,
-          },
-        ],
-      });
-    } else {
-      setAuthUser({ email: "ops@bomcad.test", display_name: "Ops Manager" });
-    }
-    if (hanaCoverage) {
-      setLiveHanaMetaForTenant(
-        tenant,
-        buildHanaMetaFromCoverage(hanaCoverage, tenant, tenants[0]?.companies ?? []),
-      );
-    } else {
-      setLiveHanaMetaForTenant(tenant, null);
-    }
-    setReady(true);
-  }, [
-    tenant,
-    tenants,
-    hanaCoverage,
-    capabilities,
-    setTenants,
-    setActiveTenant,
-    setIsLiveServerConnected,
-    setAuthUser,
-    hydrateAuthSession,
-    setLiveHanaMetaForTenant,
-  ]);
-
-  if (!ready) return null;
-  return (
-    <>
-      {children}
-      <ToastStack />
-    </>
-  );
-}
-
-function renderLiveOps(
-  tenant: string,
-  profile: BusinessProfile,
-  node: React.ReactNode,
-  opts?: {
-    companies?: string[];
-    hanaCoverage?: Record<string, unknown>;
-    capabilities?: Partial<CapabilityMap>;
-  },
-) {
-  const qc = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  const tenants = [makeTenant(tenant, profile, opts?.companies ?? ["US01"])];
-  return render(
-    <QueryClientProvider client={qc}>
-      <AppStateProvider>
-        <LiveOpsBoot
-          tenant={tenant}
-          tenants={tenants}
-          hanaCoverage={opts?.hanaCoverage}
-          capabilities={opts?.capabilities}
-        >
-          {node}
-        </LiveOpsBoot>
-      </AppStateProvider>
-    </QueryClientProvider>,
-  );
-}
+import { jsonResp, renderLive as renderLiveOps, type CapturedRequest } from "../../test/liveView";
 
 describe("Operations Area Live HTTP Wire-Contract Suite", () => {
   afterEach(() => {
@@ -469,7 +322,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView />);
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView section="stock" />);
 
     // Screen 1 is now plain "Parts & Stock on Shelf" with honest non-lying restricted bucket badges
     const shelfPanel = await screen.findByTestId("inv-shelf-panel");
@@ -811,16 +664,13 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("proposal-status-PROP-PEND")).toBeInTheDocument();
     });
 
-    // 4 honest lifecycle states — NEVER mislabel unexecuted `approved` as "Approved & Executed"!
-    expect(screen.getByTestId("proposal-status-PROP-PEND")).toHaveTextContent(
-      "Verified",
-    );
+    // Four states; an approved request that has not been applied never reads as applied.
+    expect(screen.getByTestId("proposal-status-PROP-PEND")).toHaveTextContent("Checks passed");
     const approvedBadge = screen.getByTestId("proposal-status-PROP-APPR");
-    expect(approvedBadge).toHaveTextContent("Approved — Ready to Execute");
-    expect(approvedBadge.textContent).not.toContain("Approved & Executed");
-    expect(screen.getByTestId("execute-now-btn-PROP-APPR")).toBeInTheDocument();
+    expect(approvedBadge).toHaveTextContent("Approved, not applied");
+    expect(screen.getByTestId("execute-now-btn-PROP-APPR")).toHaveTextContent("Apply");
 
-    expect(screen.getByTestId("proposal-status-PROP-EXEC")).toHaveTextContent("Executed");
+    expect(screen.getByTestId("proposal-status-PROP-EXEC")).toHaveTextContent("Applied");
     expect(screen.getByTestId("proposal-status-PROP-REJ")).toHaveTextContent("Rejected");
 
     // Zero chatbot / AI-crutch UI anywhere in DOM
@@ -1282,7 +1132,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
 
     // Planner capabilities: can_create_draft_po + can_release_production, but NOT can_approve_po / can_manage_procurement
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView />, {
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView section="stock" />, {
       capabilities: {
         can_create_draft_po: true,
         can_release_production: true,
@@ -1790,7 +1640,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: { items: [], positions: [], ecos: [] } });
     });
 
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView />, {
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView section="stock" />, {
       capabilities: {
         can_release_production: true,
         can_create_requisition: true,
@@ -1937,7 +1787,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(resolveBtn).toHaveTextContent(/^Resolve$/);
     fireEvent.click(resolveBtn);
     expect(await screen.findByTestId("so-escalations-section")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Sales Orders");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Sales & Orders");
     expect(screen.getByTestId("sales-tab-price-lists")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("sales-tab-configurator"));
     expect((await screen.findByTestId("cfg-opt-body")).tagName).toBe("DIV");
@@ -1947,15 +1797,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     const statusPill = await screen.findByTestId("configurator-viewer-status-pill");
     await waitFor(() => expect(statusPill.textContent).toContain("MHC-VLV-CFG-316 · Ready"));
     expect(statusPill.textContent).not.toContain("tris");
-    fireEvent.click(screen.getByTestId("sales-tab-escalations"));
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Escalations");
-    expect(screen.queryByText(/Open backlog/i)).not.toBeInTheDocument();
-    expect(screen.queryByTestId("sales-tab-price-lists")).not.toBeInTheDocument();
-    expect(screen.getByTestId("escalations-header-new-btn")).toHaveTextContent("New Escalation");
-    const logBtn = await screen.findByTestId("escalations-empty-create-btn");
-    expect(logBtn).toHaveTextContent(/Log escalation/i);
-    fireEvent.click(logBtn);
-    expect(await screen.findByTestId("create-escalation-modal")).toBeInTheDocument();
+    expect(screen.queryByTestId("sales-tab-escalations")).not.toBeInTheDocument();
   });
 
   it("SalesPriceListsDrawer shows read-only View sheet and short placeholder for SalesRep; OpenEscalationsChip emits escalations nav hint", async () => {
@@ -1976,6 +1818,6 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(sheet.textContent).toMatch(/MHC-VLV.*\$600\.00.*25\+ → \$540\.00.*10\.0%.*Gold Tier/s);
     fireEvent.click(await screen.findByTestId("open-escalations-chip"));
     window.removeEventListener(BOMCAD_NAV_HINT_EVENT, onHint);
-    expect(navEvents.some((d) => d["bomcad.sales.tab"] === "escalations" && d["bomcad.sales.escalationDept"] === "engineering")).toBe(true);
+    expect(navEvents.some((d) => d["bomcad.escalations.department"] === "engineering")).toBe(true);
   });
 });

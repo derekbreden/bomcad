@@ -14,7 +14,7 @@ import {
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
@@ -262,7 +262,7 @@ export function SalesPriceListsDrawer({
       onToast({
         tone: "ok",
         title: `Saved Price List ${listId.trim()}`,
-        detail: `${Object.keys(entriesMap).length} part price(s) and ${rulesPayload.length} discount rule(s).`,
+        detail: `${countOf(Object.keys(entriesMap).length, "part price")} and ${countOf(rulesPayload.length, "discount rule")}.`,
       });
       setEditingMode(false);
     } catch (err) {

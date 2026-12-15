@@ -6,19 +6,79 @@ import {
   Link2,
   Plus,
   RotateCcw,
-  Sprout,
   Trash2,
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi } from "../../../api/client";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
   US_STATES_TAX_TABLE,
   getUsStateInfo,
 } from "../../../lib/states";
+import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
-import { ContactPickerField } from "./ContactsBookPanel";
+import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
+import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
+
+/** Chooses an open invoice by customer, invoice number, due date and balance. */
+function OpenInvoiceSelect({
+  id,
+  value,
+  onChange,
+  customerId,
+  testId,
+}: {
+  id: string;
+  value: string;
+  onChange: (invoiceId: string) => void;
+  /** When set, only this customer's invoices are offered. */
+  customerId?: string;
+  testId?: string;
+}) {
+  const { activeTenant, liveAuthenticated } = useAppState();
+  const invoicesQuery = useQuery({
+    queryKey: ["books-invoices", activeTenant],
+    queryFn: () =>
+      bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", { as_of: todayIsoDate() }),
+    enabled: liveAuthenticated,
+    retry: false,
+  });
+  const options = useMemo<SearchSelectOption[]>(() => {
+    const raw: unknown = invoicesQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { invoices?: unknown }).invoices)
+        ? (raw as { invoices: unknown[] }).invoices
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((inv) => parseDecimal(String(inv.open_amount ?? inv.balance_due ?? "0")) > 0.004)
+      .filter((inv) => !customerId || inv.customer_id === customerId)
+      .map((inv) => {
+        const invoiceNumber = String(inv.invoice_id ?? inv.id ?? "");
+        const due = typeof inv.due_date === "string" && inv.due_date ? inv.due_date : null;
+        return {
+          value: invoiceNumber,
+          label: String(inv.customer_name ?? "Customer"),
+          detail: [`Invoice ${invoiceNumber}`, due ? `due ${formatShortDate(due, true)}` : null]
+            .filter(Boolean)
+            .join(" · "),
+          aside: formatMoney(String(inv.open_amount ?? inv.balance_due ?? "0")),
+        };
+      });
+  }, [invoicesQuery.data, customerId]);
+  return (
+    <SearchSelect
+      id={id}
+      value={value}
+      onChange={onChange}
+      options={options}
+      placeholder="Search by customer, invoice number or amount…"
+      emptyText="No open invoices"
+      testId={testId}
+    />
+  );
+}
 
 export interface InvoiceModalInvoiceSummary {
   id: string;
@@ -93,7 +153,8 @@ export function CreateInvoiceModal({
     reportApiError,
   } = useAppState();
   const queryClient = useQueryClient();
-  const isAgFarm = activeTenantProfile === "ag_farm";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isAgFarm = booksDefaults.scheduleF;
 
   const coaQuery = useQuery({
     queryKey: ["books-accounts", activeTenant],
@@ -119,26 +180,20 @@ export function CreateInvoiceModal({
       .map((a) => ({ code: String(a.code), name: String(a.name ?? `GL ${String(a.code)}`) }));
   }, [coaQuery.data]);
 
-  const resolvedDefaultRevenueAccount = useMemo(() => {
-    const preferred = isAgFarm ? ["4120", "4000", "4125"] : ["4000", "4010", "4120"];
-    if (liveRevenueAccounts.length > 0) {
-      for (const code of preferred) {
-        if (liveRevenueAccounts.some((a) => a.code === code)) return code;
-      }
-      return liveRevenueAccounts[0].code;
-    }
-    return isAgFarm ? "4120" : "4000";
-  }, [liveRevenueAccounts, isAgFarm]);
+  const resolvedDefaultRevenueAccount = useMemo(
+    () => pickDefaultAccount(booksDefaults.revenueAccounts, liveRevenueAccounts, "4"),
+    [liveRevenueAccounts, booksDefaults.revenueAccounts],
+  );
 
   const today = useMemo(() => todayIsoDate(), []);
   const [invoiceId, setInvoiceId] = useState(() => `INV-${today.replace(/-/g, "")}-01`);
   const [date, setDate] = useState(today);
   const [dueDate, setDueDate] = useState(() => addDaysIso(today, 30));
-  const [customerId, setCustomerId] = useState("CUST-001");
+  const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPo, setCustomerPo] = useState("");
   const [estimateId, setEstimateId] = useState("");
-  const [revenueAccount, setRevenueAccount] = useState(() => (isAgFarm ? "4120" : "4000"));
+  const [revenueAccount, setRevenueAccount] = useState(booksDefaults.revenueAccounts[0] ?? "");
   const [revenueAccountTouched, setRevenueAccountTouched] = useState(false);
   const [enterpriseTag, setEnterpriseTag] = useState("");
   const [shipToState, setShipToState] = useState("NE");
@@ -155,7 +210,7 @@ export function CreateInvoiceModal({
       description: "",
       quantity: "1",
       unit_price: "0.00",
-      is_service: activeTenantProfile === "local_service",
+      is_service: booksDefaults.invoiceLineIsService,
       revenue_account: "",
       deduction_expense_account: "",
     },
@@ -173,7 +228,7 @@ export function CreateInvoiceModal({
     setRevenueAccount(resolvedDefaultRevenueAccount);
     if (prefill) {
       setEstimateId(prefill.estimateId);
-      setCustomerId(prefill.customerId || "CUST-001");
+      setCustomerId(prefill.customerId || "");
       setCustomerName(prefill.customerName || "");
       setTaxAmount(prefill.estimatedTax ?? "0.00");
       setLines(
@@ -195,7 +250,7 @@ export function CreateInvoiceModal({
                 description: "",
                 quantity: "1",
                 unit_price: "0.00",
-                is_service: false,
+                is_service: booksDefaults.invoiceLineIsService,
                 revenue_account: "",
                 deduction_expense_account: "",
               },
@@ -253,12 +308,7 @@ export function CreateInvoiceModal({
           ship_to_postal_code: shipToPostal.trim() || preset?.zipPrefix || "",
           ship_to_country: "US",
           subtotal: Math.max(0, subtotal).toFixed(2),
-          item_category:
-            activeTenantProfile === "local_service"
-              ? "lawn_care_maintenance"
-              : activeTenantProfile === "ag_farm"
-                ? "agricultural_input"
-                : "tangible_goods",
+          item_category: booksDefaults.salesTaxCategory,
         },
       );
       const liveTax = String(res.tax_total ?? "0.00");
@@ -316,8 +366,8 @@ export function CreateInvoiceModal({
       invoice_id: invoiceId.trim() || `INV-${Date.now().toString().slice(-6)}`,
       date,
       due_date: dueDate || undefined,
-      customer_id: customerId.trim() || "CUST-001",
-      customer_name: customerName.trim() || customerId.trim() || "Customer",
+      customer_id: customerId.trim() || contactIdForName("customers", customerName),
+      customer_name: customerName.trim() || "Customer",
       revenue_account: revenueAccount.trim() || resolvedDefaultRevenueAccount,
       lines: cleanedLines,
       tax_amount: isAgFarm ? "0.00" : parseDecimal(taxAmount).toFixed(2),
@@ -494,16 +544,6 @@ export function CreateInvoiceModal({
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="inv-cust-id">Customer ID</label>
-            <input
-              id="inv-cust-id"
-              className="input mono"
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
             <label htmlFor="inv-cust-name">Customer Name</label>
             <input
               id="inv-cust-name"
@@ -550,7 +590,7 @@ export function CreateInvoiceModal({
                     description: "",
                     quantity: "1",
                     unit_price: "0.00",
-                    is_service: false,
+                    is_service: booksDefaults.invoiceLineIsService,
                     revenue_account: "",
                     deduction_expense_account: "",
                   },
@@ -577,11 +617,7 @@ export function CreateInvoiceModal({
                   <input
                     id={`inv-line-desc-${idx}`}
                     className="input"
-                    placeholder={
-                      activeTenantProfile === "ag_farm"
-                        ? "No. 2 Yellow Corn or Drying Deduction"
-                        : "Line item description"
-                    }
+                    placeholder={isAgFarm ? "No. 2 Yellow Corn or Drying Deduction" : "Line item description"}
                     value={line.description}
                     onChange={(e) =>
                       setLines((prev) =>
@@ -819,7 +855,7 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
   const [estimateId, setEstimateId] = useState(() => `EST-${today.replace(/-/g, "")}-01`);
   const [date, setDate] = useState(today);
   const [validUntil, setValidUntil] = useState(() => addDaysIso(today, 30));
-  const [customerId, setCustomerId] = useState("CUST-001");
+  const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [mode, setMode] = useState<"standard" | "qty_breaks">("standard");
   const [description, setDescription] = useState("");
@@ -834,7 +870,7 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
       estimate_id: estimateId.trim() || `EST-${Date.now().toString().slice(-5)}`,
       date,
       valid_until: validUntil || undefined,
-      customer_id: customerId.trim() || "CUST-001",
+      customer_id: customerId.trim() || contactIdForName("customers", customerName),
       customer_name: customerName.trim() || "Customer",
       mode,
       lines: [
@@ -951,26 +987,26 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
             />
           </div>
         </div>
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="est-cust-id">Customer ID</label>
-            <input
-              id="est-cust-id"
-              className="input mono"
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="est-cust-name">Customer Name</label>
-            <input
-              id="est-cust-name"
-              className="input"
-              value={customerName}
-              onChange={(e) => setCustomerName(e.target.value)}
-              required
-            />
-          </div>
+        <ContactPickerField
+          kind="customers"
+          label="Saved Customer (Optional)"
+          selectedId={customerId}
+          selectedName={customerName}
+          testId="estimate-customer-picker"
+          onSelect={(cust) => {
+            setCustomerId(cust.id);
+            setCustomerName(cust.name);
+          }}
+        />
+        <div className="field">
+          <label htmlFor="est-cust-name">Customer Name</label>
+          <input
+            id="est-cust-name"
+            className="input"
+            value={customerName}
+            onChange={(e) => setCustomerName(e.target.value)}
+            required
+          />
         </div>
         <div className="field">
           <label htmlFor="est-desc">Scope Description</label>
@@ -1207,16 +1243,6 @@ export function RecordPaymentModal({
           >
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="pay-id">Payment ID</label>
-                <input
-                  id="pay-id"
-                  className="input mono"
-                  value={paymentId}
-                  onChange={(e) => setPaymentId(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
                 <label htmlFor="pay-date">Payment Date</label>
                 <input
                   id="pay-date"
@@ -1345,20 +1371,68 @@ export interface CustomerDepositModalProps {
   onClose: () => void;
 }
 
+function newDepositId(): string {
+  return `DEP-${todayIsoDate().replace(/-/g, "")}-${Date.now().toString().slice(-4)}`;
+}
+
 export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const {
+    activeTenant,
+    activeTenantProfile,
+    isLiveServerConnected,
+    liveAuthenticated,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
   const [mode, setMode] = useState<"record" | "recognize">("record");
-  const [depositId, setDepositId] = useState(() => `DEP-${todayIsoDate().replace(/-/g, "")}-01`);
+  const [depositId, setDepositId] = useState(newDepositId);
   const [date, setDate] = useState(todayIsoDate);
-  const [customerId, setCustomerId] = useState("CUST-001");
+  const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [amount, setAmount] = useState("1500.00");
   const [depositAccount, setDepositAccount] = useState("1100");
   const [invoiceId, setInvoiceId] = useState("");
-  const [revenueAccount, setRevenueAccount] = useState("4000");
+  const [revenueAccount, setRevenueAccount] = useState(booksDefaults.revenueAccounts[0] ?? "");
   const [memo, setMemo] = useState("Customer progress retainer / seasonal prepay");
   const [submitting, setSubmitting] = useState(false);
+
+  const depositsQuery = useQuery({
+    queryKey: ["books-deposits", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.deposits.list", {}),
+    enabled: liveAuthenticated && open && mode === "recognize",
+    retry: false,
+  });
+  const openDeposits = useMemo(() => {
+    const raw: unknown = depositsQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { deposits?: unknown }).deposits)
+        ? (raw as { deposits: unknown[] }).deposits
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((d) => parseDecimal(String(d.remaining_amount ?? "0")) > 0.004)
+      .map((d) => ({
+        id: String(d.deposit_id ?? ""),
+        customerName: String(d.customer_name ?? "Customer"),
+        remaining: String(d.remaining_amount ?? "0"),
+        option: {
+          value: String(d.deposit_id ?? ""),
+          label: String(d.customer_name ?? "Customer"),
+          detail: `Deposit of ${formatShortDate(String(d.date ?? ""), true)}`,
+          aside: `${formatMoney(String(d.remaining_amount ?? "0"))} left`,
+        } satisfies SearchSelectOption,
+      }));
+  }, [depositsQuery.data]);
+  const chosenDeposit = openDeposits.find((d) => d.id === depositId);
+  const depositCustomer =
+    mode === "record" ? customerName.trim() || "customer" : chosenDeposit?.customerName ?? "customer";
+
+  const switchMode = (next: "record" | "recognize") => {
+    setMode(next);
+    setDepositId(next === "record" ? newDepositId() : "");
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1368,13 +1442,18 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
       return;
     }
 
+    if (mode === "recognize" && !depositId.trim()) {
+      pushToast({ tone: "warn", title: "Choose the deposit to recognize" });
+      return;
+    }
+
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
         title:
           mode === "record"
-            ? `Recorded Deposit ${depositId} (${formatMoney(amtNum)} -> Cr 2400)`
-            : `Recognized Deposit ${depositId} (${formatMoney(amtNum)} -> Dr 2400 / Cr ${revenueAccount})`,
+            ? `Recorded a ${formatMoney(amtNum)} deposit from ${depositCustomer}`
+            : `Recognized ${formatMoney(amtNum)} of the ${depositCustomer} deposit`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -1387,12 +1466,12 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         await bomcadApi.booksOp(activeTenant, "books.deposits.record", {
           deposit_id: depositId.trim(),
           date,
-          customer_id: customerId.trim() || "CUST-001",
-          customer_name: customerName.trim() || customerId.trim(),
+          customer_id: customerId.trim() || contactIdForName("customers", customerName),
+          customer_name: customerName.trim(),
           amount: amtNum.toFixed(2),
           deposit_account: depositAccount,
           deferred_revenue_account: "2400",
-          description: memo.trim() || `Customer deposit ${depositId.trim()}`,
+          description: memo.trim() || `Customer deposit from ${depositCustomer}`,
         });
       } else {
         const recognitionId = `REC-${depositId.trim()}-${date.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`;
@@ -1402,19 +1481,10 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           date,
           amount: amtNum.toFixed(2),
           ...(invoiceId.trim() ? { apply_to_invoice_id: invoiceId.trim() } : {}),
-          revenue_account: revenueAccount.trim() || "4000",
+          revenue_account: revenueAccount.trim() || booksDefaults.revenueAccounts[0],
           memo: memo.trim(),
         };
-        try {
-          await bomcadApi.booksOp(activeTenant, "books.deposits.recognize", recognizePayload);
-        } catch (primaryErr) {
-          const is404 =
-            primaryErr instanceof Error &&
-            "status" in primaryErr &&
-            (primaryErr as { status?: number }).status === 404;
-          if (!is404) throw primaryErr;
-          await bomcadApi.booksOp(activeTenant, "books.deposits.apply", recognizePayload);
-        }
+        await bomcadApi.booksOp(activeTenant, "books.deposits.recognize", recognizePayload);
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-deposits", activeTenant] }),
@@ -1426,8 +1496,8 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         tone: "ok",
         title:
           mode === "record"
-            ? `Posted Unearned Deposit ${depositId} (${formatMoney(amtNum)})`
-            : `Recognized Deposit ${depositId} (${formatMoney(amtNum)})`,
+            ? `Recorded a ${formatMoney(amtNum)} deposit from ${depositCustomer}`
+            : `Recognized ${formatMoney(amtNum)} of the ${depositCustomer} deposit`,
         detail:
           mode === "record"
             ? `Dr ${depositAccount} / Cr 2400 Customer Deposits.`
@@ -1473,14 +1543,14 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         <button
           type="button"
           className={`subtab${mode === "record" ? " active" : ""}`}
-          onClick={() => setMode("record")}
+          onClick={() => switchMode("record")}
         >
           Collect Deposit (Cr 2400)
         </button>
         <button
           type="button"
           className={`subtab${mode === "recognize" ? " active" : ""}`}
-          onClick={() => setMode("recognize")}
+          onClick={() => switchMode("recognize")}
         >
           Recognize / Apply Deposit (Dr 2400)
         </button>
@@ -1490,17 +1560,26 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <div className="form-grid">
+        {mode === "recognize" && (
           <div className="field">
-            <label htmlFor="dep-id">Deposit ID</label>
-            <input
+            <label htmlFor="dep-id">Deposit to recognize</label>
+            <SearchSelect
               id="dep-id"
-              className="input mono"
               value={depositId}
-              onChange={(e) => setDepositId(e.target.value)}
+              onChange={(next) => {
+                setDepositId(next);
+                const picked = openDeposits.find((d) => d.id === next);
+                if (picked) setAmount(parseDecimal(picked.remaining).toFixed(2));
+              }}
+              options={openDeposits.map((d) => d.option)}
+              placeholder="Search by customer, date or amount…"
+              emptyText="No deposits are waiting to be recognized"
               required
+              testId="deposit-recognize-choice"
             />
           </div>
+        )}
+        <div className="form-grid">
           <div className="field">
             <label htmlFor="dep-date">Date</label>
             <input
@@ -1562,37 +1641,25 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
                 setCustomerName(cust.name);
               }}
             />
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="dep-cust-id">Customer ID</label>
-                <input
-                  id="dep-cust-id"
-                  className="input mono"
-                  value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="dep-cust-name">Customer Name</label>
-                <input
-                  id="dep-cust-name"
-                  className="input"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  required
-                />
-              </div>
+            <div className="field">
+              <label htmlFor="dep-cust-name">Customer Name</label>
+              <input
+                id="dep-cust-name"
+                className="input"
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                required
+              />
             </div>
           </>
         ) : (
           <div className="field">
-            <label htmlFor="dep-inv-id">Apply to Invoice ID (Optional)</label>
-            <input
+            <label htmlFor="dep-inv-id">Apply to invoice (optional)</label>
+            <OpenInvoiceSelect
               id="dep-inv-id"
-              className="input mono"
-              placeholder="e.g. INV-2026-042"
               value={invoiceId}
-              onChange={(e) => setInvoiceId(e.target.value)}
+              onChange={setInvoiceId}
+              testId="deposit-apply-invoice"
             />
           </div>
         )}
@@ -1627,7 +1694,7 @@ export function CreditMemoRmaModal({
 
   const [creditId, setCreditId] = useState(() => `CM-${todayIsoDate().replace(/-/g, "")}-01`);
   const [date, setDate] = useState(todayIsoDate);
-  const [customerId, setCustomerId] = useState("CUST-001");
+  const [customerId, setCustomerId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [applyToInvoiceId, setApplyToInvoiceId] = useState("");
   const [isWarrantyExchange, setIsWarrantyExchange] = useState(false);
@@ -1648,7 +1715,7 @@ export function CreditMemoRmaModal({
     if (!open) return;
     setCreditId(`CM-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
     if (defaultInvoice) {
-      setCustomerId(defaultInvoice.customerId || "CUST-001");
+      setCustomerId(defaultInvoice.customerId || "");
       setCustomerName(defaultInvoice.customer);
       setApplyToInvoiceId(defaultInvoice.id);
     }
@@ -1660,8 +1727,8 @@ export function CreditMemoRmaModal({
     const payload: Record<string, unknown> = {
       credit_id: creditId.trim(),
       date,
-      customer_id: customerId.trim() || "CUST-001",
-      customer_name: customerName.trim() || customerId.trim(),
+      customer_id: customerId.trim() || contactIdForName("customers", customerName),
+      customer_name: customerName.trim(),
       amount: effectiveAmount,
       tax_amount: isWarrantyExchange ? "0.00" : parseDecimal(taxAmount).toFixed(2),
       description:
@@ -1799,9 +1866,21 @@ export function CreditMemoRmaModal({
           </span>
         </label>
 
+        <ContactPickerField
+          kind="customers"
+          label="Saved Customer (Optional)"
+          selectedId={customerId}
+          selectedName={customerName}
+          testId="credit-customer-picker"
+          onSelect={(cust) => {
+            setCustomerId(cust.id);
+            setCustomerName(cust.name);
+          }}
+        />
+
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="cm-id">Credit / RMA ID</label>
+            <label htmlFor="cm-id">Credit Memo #</label>
             <input
               id="cm-id"
               className="input mono"
@@ -1819,15 +1898,6 @@ export function CreditMemoRmaModal({
               value={date}
               onChange={(e) => setDate(e.target.value)}
               required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cm-cust-id">Customer ID</label>
-            <input
-              id="cm-cust-id"
-              className="input mono"
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
             />
           </div>
           <div className="field">
@@ -1864,13 +1934,13 @@ export function CreditMemoRmaModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="cm-apply-inv">Apply to Invoice ID</label>
-            <input
+            <label htmlFor="cm-apply-inv">Apply to invoice (optional)</label>
+            <OpenInvoiceSelect
               id="cm-apply-inv"
-              className="input mono"
-              placeholder="Optional"
               value={applyToInvoiceId}
-              onChange={(e) => setApplyToInvoiceId(e.target.value)}
+              onChange={setApplyToInvoiceId}
+              customerId={customerId || undefined}
+              testId="credit-apply-invoice"
             />
           </div>
           <div className="field">
@@ -1914,7 +1984,7 @@ export function CreditMemoRmaModal({
         {(includeRmaRestock || isWarrantyExchange) && (
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="cm-rma-part">Returned Part ID</label>
+              <label htmlFor="cm-rma-part">Returned Part #</label>
               <input
                 id="cm-rma-part"
                 className="input mono"
@@ -1960,668 +2030,5 @@ export function CreditMemoRmaModal({
         )}
       </form>
     </DrawerModal>
-  );
-}
-
-function addMonthsIsoDate(isoDate: string, months: number): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
-  if (!m) return isoDate;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1 + months, Number(m[3]));
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-/**
- * Agriculture / Schedule F Quick Panel (Grain Scale Ticket, Deferred Contract, 1099-PATR Patronage, CCC Loan).
- * Rendered in MoneyInView when `activeTenantProfile === "ag_farm"`.
- */
-export function AgDomainQuickPanel() {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
-  const queryClient = useQueryClient();
-  const [activeAction, setActiveAction] = useState<
-    null | "scale_ticket" | "deferred" | "patronage" | "ccc_loan"
-  >(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  // Grain Scale Ticket fields
-  const [ticketId, setTicketId] = useState(() => `TKT-${todayIsoDate().replace(/-/g, "")}-01`);
-  const [contractId, setContractId] = useState(() => `CTR-${todayIsoDate().replace(/-/g, "")}-01`);
-  const [date, setDate] = useState(todayIsoDate);
-  const [elevatorName, setElevatorName] = useState("Cargill Grain Elevator");
-  const [commodity, setCommodity] = useState("corn");
-  const [grossBushels, setGrossBushels] = useState("1050.00");
-  const [moisturePct, setMoisturePct] = useState("16.5");
-  const [shrinkPct, setShrinkPct] = useState("2.1");
-  const [pricePerBu, setPricePerBu] = useState("4.45");
-  const [dryingCharge, setDryingCharge] = useState("145.00");
-  const [checkoffAssessment, setCheckoffAssessment] = useState("10.28");
-  const [haulingDeduction, setHaulingDeduction] = useState("0.00");
-  const [binId, setBinId] = useState("BIN-SOUTH-01");
-  const [enterpriseTag, setEnterpriseTag] = useState("corn-2026");
-  const [notes, setNotes] = useState("");
-
-  // Deferred Contract
-  const [paymentYear, setPaymentYear] = useState(() => String(new Date().getFullYear() + 1));
-
-  // 1099-PATR Patronage
-  const [dividendId, setDividendId] = useState(() => `PATR-${todayIsoDate().replace(/-/g, "")}-01`);
-  const [coopName, setCoopName] = useState("Frontier Ag Co-op");
-  const [cashPatronage, setCashPatronage] = useState("4200.00");
-  const [qualifiedEquity, setQualifiedEquity] = useState("2800.00");
-  const [dpad199a, setDpad199a] = useState("650.00");
-
-  // CCC Loan
-  const [cccLoanId, setCccLoanId] = useState(() => `CCC-${todayIsoDate().replace(/-/g, "")}`);
-  const [cccMaturityDate, setCccMaturityDate] = useState(() => addMonthsIsoDate(todayIsoDate(), 9));
-  const [cccPledgedBushels, setCccPledgedBushels] = useState("20000.00");
-  const [cccLoanRate, setCccLoanRate] = useState("2.2000");
-  const [cccElection, setCccElection] = useState<"loan_liability" | "section77_income">(
-    "loan_liability",
-  );
-  const [cccPrincipal, setCccPrincipal] = useState("44000.00");
-
-  const shrinkBushels = useMemo(() => {
-    const gross = parseDecimal(grossBushels);
-    const shrink = parseDecimal(shrinkPct);
-    return Math.max(0, gross * (shrink / 100));
-  }, [grossBushels, shrinkPct]);
-
-  const netBushels = useMemo(() => {
-    const gross = parseDecimal(grossBushels);
-    return Math.max(0, gross - shrinkBushels);
-  }, [grossBushels, shrinkBushels]);
-
-  const grossSettlement = netBushels * parseDecimal(pricePerBu);
-  const netSettlement = Math.max(
-    0,
-    grossSettlement -
-      parseDecimal(dryingCharge) -
-      parseDecimal(checkoffAssessment) -
-      parseDecimal(haulingDeduction),
-  );
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeAction) return;
-
-    const cropYear = Number(date.slice(0, 4)) || new Date().getFullYear();
-    const resolvedPayYear = Number(paymentYear) || cropYear + 1;
-    const pledgedBuNum = Math.max(0.01, parseDecimal(cccPledgedBushels));
-    const principalNum = parseDecimal(cccPrincipal);
-    const rateNum =
-      parseDecimal(cccLoanRate) > 0
-        ? parseDecimal(cccLoanRate)
-        : principalNum > 0
-          ? principalNum / pledgedBuNum
-          : 2.2;
-
-    const opByAction: Record<NonNullable<typeof activeAction>, string> = {
-      scale_ticket: "books.ag.grain.ticket.record",
-      deferred: "books.ag.grain.contract.upsert",
-      patronage: "books.ag.patronage.record",
-      ccc_loan: "books.ag.ccc_loan.record",
-    };
-
-    const payloadByAction: Record<NonNullable<typeof activeAction>, Record<string, unknown>> = {
-      scale_ticket: {
-        ticket_id: ticketId.trim(),
-        date,
-        elevator_name: elevatorName.trim(),
-        commodity,
-        crop_year: cropYear,
-        gross_bushels: parseDecimal(grossBushels).toFixed(2),
-        moisture_pct: parseDecimal(moisturePct).toFixed(2),
-        shrink_bushels: shrinkBushels.toFixed(3),
-        net_bushels: netBushels.toFixed(3),
-        price_per_bushel: parseDecimal(pricePerBu).toFixed(4),
-        drying_charge: parseDecimal(dryingCharge).toFixed(2),
-        checkoff_assessment: parseDecimal(checkoffAssessment).toFixed(2),
-        hauling_deduction: parseDecimal(haulingDeduction).toFixed(2),
-        bin_id: binId.trim() || undefined,
-        enterprise_tag: enterpriseTag.trim() || undefined,
-        notes: notes.trim(),
-      },
-      deferred: {
-        contract_id: contractId.trim(),
-        buyer_name: elevatorName.trim(),
-        commodity,
-        crop_year: cropYear,
-        contract_kind: "deferred_payment_sec453",
-        contracted_bushels: parseDecimal(grossBushels).toFixed(2),
-        cash_price: parseDecimal(pricePerBu).toFixed(4),
-        delivery_start: date,
-        delivery_end: date,
-        deferred_payment_date: `${resolvedPayYear}-01-15`,
-        enterprise_tag: enterpriseTag.trim() || undefined,
-        notes: notes.trim(),
-      },
-      patronage: {
-        dividend_id: dividendId.trim() || `PATR-${date.replace(/-/g, "")}`,
-        date,
-        tax_year: cropYear,
-        coop_name: coopName.trim(),
-        cash_amount: parseDecimal(cashPatronage).toFixed(2),
-        qualified_retained_equity: parseDecimal(qualifiedEquity).toFixed(2),
-        section_199a_g_dpad: parseDecimal(dpad199a).toFixed(2),
-        notes: notes.trim(),
-      },
-      ccc_loan: {
-        loan_id: cccLoanId.trim(),
-        date,
-        maturity_date: cccMaturityDate || addMonthsIsoDate(date, 9),
-        commodity,
-        crop_year: cropYear,
-        pledged_bushels: pledgedBuNum.toFixed(2),
-        loan_rate_per_bushel: rateNum.toFixed(4),
-        principal_amount: (principalNum > 0 ? principalNum : pledgedBuNum * rateNum).toFixed(2),
-        tax_election: cccElection === "section77_income" ? "section77_income" : "loan_liability",
-        enterprise_tag: enterpriseTag.trim() || undefined,
-        notes: notes.trim(),
-      },
-    };
-
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Recorded Schedule F ${activeAction.replace("_", " ")} entry`,
-        detail: "Preview mode — connect to your workspace to post to your books.",
-      });
-      setActiveAction(null);
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await bomcadApi.booksOp(activeTenant, opByAction[activeAction], payloadByAction[activeAction]);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ag-grain-tickets", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ag-grain-contracts", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ag-grain-bins", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ag-patronage", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ag-ccc-loans", activeTenant] }),
-      ]);
-      const labelByAction: Record<NonNullable<typeof activeAction>, string> = {
-        scale_ticket: "Grain Scale Ticket",
-        deferred: "Deferred Payment Contract",
-        patronage: "Co-op Patronage Dividend",
-        ccc_loan: "CCC Commodity Loan",
-      };
-      pushToast({
-        tone: "ok",
-        title: `Posted ${labelByAction[activeAction]}`,
-        detail: "Recorded in your Schedule F books.",
-      });
-      setActiveAction(null);
-    } catch (err) {
-      reportApiError(`Schedule F ${activeAction}`, err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <>
-      <div className="card" data-testid="ag-domain-quick-panel">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Sprout size={14} />
-            <span>Schedule F Agriculture — Grain Settlements, Patronage & CCC Loans</span>
-          </h2>
-          <span className="badge badge-teal">Ag / Schedule F</span>
-        </div>
-        <div className="card-body" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setActiveAction("scale_ticket")}
-            data-testid="ag-scale-ticket-btn"
-          >
-            + Grain Scale Ticket
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setActiveAction("deferred")}
-            data-testid="ag-deferred-contract-btn"
-          >
-            + IRC § 453 Deferred Contract
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setActiveAction("patronage")}
-            data-testid="ag-patronage-btn"
-          >
-            + 1099-PATR Co-op Patronage
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setActiveAction("ccc_loan")}
-            data-testid="ag-ccc-loan-btn"
-          >
-            + USDA CCC Commodity Loan
-          </button>
-        </div>
-      </div>
-
-      <DrawerModal
-        open={Boolean(activeAction)}
-        onClose={() => setActiveAction(null)}
-        title={
-          activeAction === "scale_ticket"
-            ? "Record Grain Scale Ticket Settlement"
-            : activeAction === "deferred"
-              ? "Record IRC § 453 Deferred Grain Contract"
-              : activeAction === "patronage"
-                ? "Record 1099-PATR Co-op Patronage Dividend"
-                : "Record USDA FSA / CCC Commodity Loan"
-        }
-        width="md"
-        testId="ag-domain-drawer"
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setActiveAction(null)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="ag-domain-form"
-              className="btn btn-primary"
-              disabled={submitting}
-              data-testid="ag-domain-submit-btn"
-            >
-              {submitting ? "Posting…" : "Post Schedule F Entry"}
-            </button>
-          </>
-        }
-      >
-        <form
-          id="ag-domain-form"
-          onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: "flex", flexDirection: "column", gap: 10 }}
-        >
-          {(activeAction === "scale_ticket" || activeAction === "deferred") && (
-            <>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="ag-tkt-id">
-                    {activeAction === "deferred" ? "Contract ID" : "Scale Ticket #"}
-                  </label>
-                  <input
-                    id="ag-tkt-id"
-                    className="input mono"
-                    value={activeAction === "deferred" ? contractId : ticketId}
-                    onChange={(e) =>
-                      activeAction === "deferred"
-                        ? setContractId(e.target.value)
-                        : setTicketId(e.target.value)
-                    }
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="ag-date">Delivery Date</label>
-                  <input
-                    id="ag-date"
-                    type="date"
-                    className="input mono"
-                    value={date}
-                    onChange={(e) => setDate(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="ag-buyer">Elevator / Buyer</label>
-                  <input
-                    id="ag-buyer"
-                    className="input"
-                    value={elevatorName}
-                    onChange={(e) => setElevatorName(e.target.value)}
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="ag-commodity">Commodity</label>
-                  <select
-                    id="ag-commodity"
-                    className="select"
-                    value={commodity}
-                    onChange={(e) => setCommodity(e.target.value)}
-                  >
-                    <option value="corn">No. 2 Yellow Corn</option>
-                    <option value="soybeans">Soybeans</option>
-                    <option value="wheat">Winter Wheat</option>
-                    <option value="sorghum">Grain Sorghum</option>
-                  </select>
-                </div>
-              </div>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="ag-gross-bu">
-                    {activeAction === "deferred" ? "Contracted Bushels" : "Gross Bushels"}
-                  </label>
-                  <input
-                    id="ag-gross-bu"
-                    className="input mono num"
-                    value={grossBushels}
-                    onChange={(e) => setGrossBushels(e.target.value)}
-                  />
-                </div>
-                {activeAction === "scale_ticket" && (
-                  <>
-                    <div className="field">
-                      <label htmlFor="ag-moisture">Moisture %</label>
-                      <input
-                        id="ag-moisture"
-                        className="input mono num"
-                        value={moisturePct}
-                        onChange={(e) => setMoisturePct(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="ag-shrink">Shrink %</label>
-                      <input
-                        id="ag-shrink"
-                        className="input mono num"
-                        value={shrinkPct}
-                        onChange={(e) => setShrinkPct(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-                <div className="field">
-                  <label htmlFor="ag-price">
-                    {activeAction === "deferred" ? "Cash Price / Bu ($)" : "Price / Bu ($)"}
-                  </label>
-                  <input
-                    id="ag-price"
-                    className="input mono num"
-                    value={pricePerBu}
-                    onChange={(e) => setPricePerBu(e.target.value)}
-                  />
-                </div>
-              </div>
-              {activeAction === "scale_ticket" ? (
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="ag-dry">Drying Charge ($)</label>
-                    <input
-                      id="ag-dry"
-                      className="input mono num"
-                      value={dryingCharge}
-                      onChange={(e) => setDryingCharge(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ag-checkoff">Checkoff Assessment ($)</label>
-                    <input
-                      id="ag-checkoff"
-                      className="input mono num"
-                      value={checkoffAssessment}
-                      onChange={(e) => setCheckoffAssessment(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ag-hauling">Hauling Deduction ($)</label>
-                    <input
-                      id="ag-hauling"
-                      className="input mono num"
-                      value={haulingDeduction}
-                      onChange={(e) => setHaulingDeduction(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ag-bin">Source Grain Bin</label>
-                    <input
-                      id="ag-bin"
-                      className="input mono"
-                      value={binId}
-                      onChange={(e) => setBinId(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ag-ent">Enterprise Tag</label>
-                    <input
-                      id="ag-ent"
-                      className="input"
-                      value={enterpriseTag}
-                      onChange={(e) => setEnterpriseTag(e.target.value)}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="ag-pay-year">Deferred Payment Tax Year (IRC § 453)</label>
-                    <input
-                      id="ag-pay-year"
-                      type="number"
-                      className="input mono"
-                      value={paymentYear}
-                      onChange={(e) => setPaymentYear(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="ag-ent">Enterprise Tag</label>
-                    <input
-                      id="ag-ent"
-                      className="input"
-                      value={enterpriseTag}
-                      onChange={(e) => setEnterpriseTag(e.target.value)}
-                    />
-                  </div>
-                </div>
-              )}
-              <div className="banner banner-info" style={{ justifyContent: "space-between" }}>
-                {activeAction === "scale_ticket" ? (
-                  <>
-                    <span>
-                      Shrink: <strong>{shrinkBushels.toFixed(2)} bu</strong> · Net:{" "}
-                      <strong>{netBushels.toFixed(2)} bu</strong> · Gross{" "}
-                      {formatMoney(grossSettlement)}
-                    </span>
-                    <span className="money" style={{ fontWeight: 700 }}>
-                      Net Settlement {formatMoney(netSettlement)}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span>
-                      Deferred Payment Date: <strong className="mono">{Number(paymentYear) || new Date().getFullYear() + 1}-01-15</strong>
-                    </span>
-                    <span className="money" style={{ fontWeight: 700 }}>
-                      Contract Value {formatMoney(parseDecimal(grossBushels) * parseDecimal(pricePerBu))}
-                    </span>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-
-          {activeAction === "patronage" && (
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="patr-id">Dividend ID</label>
-                <input
-                  id="patr-id"
-                  className="input mono"
-                  value={dividendId}
-                  onChange={(e) => setDividendId(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="patr-coop">Cooperative Name</label>
-                <input
-                  id="patr-coop"
-                  className="input"
-                  value={coopName}
-                  onChange={(e) => setCoopName(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="patr-date">Statement Date</label>
-                <input
-                  id="patr-date"
-                  type="date"
-                  className="input mono"
-                  value={date}
-                  onChange={(e) => setDate(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="patr-cash">Cash Patronage (Checking 1100)</label>
-                <input
-                  id="patr-cash"
-                  className="input mono num"
-                  value={cashPatronage}
-                  onChange={(e) => setCashPatronage(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="patr-eq">Qualified Retained Equity (1820)</label>
-                <input
-                  id="patr-eq"
-                  className="input mono num"
-                  value={qualifiedEquity}
-                  onChange={(e) => setQualifiedEquity(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="patr-dpad">§199A(g) DPAD Memo ($)</label>
-                <input
-                  id="patr-dpad"
-                  className="input mono num"
-                  value={dpad199a}
-                  onChange={(e) => setDpad199a(e.target.value)}
-                />
-              </div>
-            </div>
-          )}
-
-          {activeAction === "ccc_loan" && (
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="ccc-id">CCC Loan ID</label>
-                <input
-                  id="ccc-id"
-                  className="input mono"
-                  value={cccLoanId}
-                  onChange={(e) => setCccLoanId(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-commodity">Commodity</label>
-                <select
-                  id="ccc-commodity"
-                  className="select"
-                  value={commodity}
-                  onChange={(e) => setCommodity(e.target.value)}
-                >
-                  <option value="corn">No. 2 Yellow Corn</option>
-                  <option value="soybeans">Soybeans</option>
-                  <option value="wheat">Winter Wheat</option>
-                  <option value="sorghum">Grain Sorghum</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-date">Origination Date</label>
-                <input
-                  id="ccc-date"
-                  type="date"
-                  className="input mono"
-                  value={date}
-                  onChange={(e) => {
-                    setDate(e.target.value);
-                    setCccMaturityDate(addMonthsIsoDate(e.target.value, 9));
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-maturity">Maturity Date (9 Months)</label>
-                <input
-                  id="ccc-maturity"
-                  type="date"
-                  className="input mono"
-                  value={cccMaturityDate}
-                  onChange={(e) => setCccMaturityDate(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-bu">Pledged Bushels</label>
-                <input
-                  id="ccc-bu"
-                  className="input mono num"
-                  value={cccPledgedBushels}
-                  onChange={(e) => {
-                    setCccPledgedBushels(e.target.value);
-                    const nextPrincipal = parseDecimal(e.target.value) * parseDecimal(cccLoanRate);
-                    if (nextPrincipal > 0) setCccPrincipal(nextPrincipal.toFixed(2));
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-rate">Loan Rate / Bu ($)</label>
-                <input
-                  id="ccc-rate"
-                  className="input mono num"
-                  value={cccLoanRate}
-                  onChange={(e) => {
-                    setCccLoanRate(e.target.value);
-                    const nextPrincipal = parseDecimal(cccPledgedBushels) * parseDecimal(e.target.value);
-                    if (nextPrincipal > 0) setCccPrincipal(nextPrincipal.toFixed(2));
-                  }}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-amt">Loan Principal ($)</label>
-                <input
-                  id="ccc-amt"
-                  className="input mono num"
-                  value={cccPrincipal}
-                  onChange={(e) => setCccPrincipal(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="ccc-election">Tax Election</label>
-                <select
-                  id="ccc-election"
-                  className="select"
-                  value={cccElection}
-                  onChange={(e) =>
-                    setCccElection(
-                      e.target.value === "section77_income"
-                        ? "section77_income"
-                        : "loan_liability",
-                    )
-                  }
-                >
-                  <option value="loan_liability">Balance Sheet Loan (2500)</option>
-                  <option value="section77_income">IRC §77 Income Election (4150)</option>
-                </select>
-              </div>
-            </div>
-          )}
-
-          <div className="field">
-            <label htmlFor="ag-notes">Notes (Optional)</label>
-            <input
-              id="ag-notes"
-              className="input"
-              placeholder="Optional ticket, contract, or loan note"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-            />
-          </div>
-        </form>
-      </DrawerModal>
-    </>
   );
 }

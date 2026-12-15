@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowDownLeft,
-  ArrowUpRight,
   BookOpen,
   FileUp,
   ListTree,
@@ -18,6 +17,7 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { DEMO_ACCOUNT_LINES, DEMO_BILLS, DEMO_INVOICES } from "../../data/demoWorkspace";
 import {
+  countOf,
   formatMoney,
   normalizeZero,
   parseDecimal,
@@ -28,7 +28,7 @@ import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navH
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
-import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
+import { QuickBooksImportModal, importSourcesLabel } from "./components/QuickBooksImportModal";
 
 interface BooksOverviewViewProps {
   offlineQueuedCount: number;
@@ -39,7 +39,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     navigate,
     inspect,
     activeTenant,
-    tenants,
+    activeTenantObj,
+    activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
     authUser,
@@ -75,18 +76,15 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     };
   }, [moreMenuOpen]);
 
-  const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
-  const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
-    isLive: isLiveServerConnected,
-    hasHanaSandbox: Boolean(activeTenantObj?.has_hana_sandbox),
-  });
-  const isAgFarm = profileConfig.profile === "ag_farm";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isFarm = booksDefaults.scheduleF;
+  const importLabel = `Import ${importSourcesLabel(booksDefaults.importSources)}`;
 
-  const [basis, setBasis] = useState<"cash" | "accrual">(() => (isAgFarm ? "cash" : "accrual"));
+  const [basis, setBasis] = useState<"cash" | "accrual">(booksDefaults.basis);
 
   useEffect(() => {
-    setBasis(isAgFarm ? "cash" : "accrual");
-  }, [activeTenant, isAgFarm]);
+    setBasis(booksDefaults.basis);
+  }, [activeTenant, booksDefaults.basis]);
 
   useNavHintListener(() => {
     if (consumeNavHint("bomcad.books.openQuickBooksImport") === "1") {
@@ -274,13 +272,6 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     openInvoices === 0 &&
     openBills === 0;
 
-  const secondaryActionLabel = isLiveServerConnected
-    ? profileConfig.copy.booksOverviewActionLabel
-    : "Friday batch billing";
-  const secondaryActionRoute = isLiveServerConnected
-    ? profileConfig.copy.booksOverviewActionRoute
-    : "books.money-in";
-
   const handleDownloadBackup = async () => {
     if (!isLiveServerConnected) {
       pushToast({
@@ -308,13 +299,6 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
 
   const openChartOfAccounts = () => {
     emitNavHints({ "bomcad.books.reportsTab": "chart-of-accounts" });
-    navigate("books.reports");
-  };
-
-  const openReportsDefault = () => {
-    if (isAgFarm) {
-      emitNavHints({ "bomcad.books.reportsTab": "schedule-f" });
-    }
     navigate("books.reports");
   };
 
@@ -386,10 +370,10 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={openReportsDefault}
+                onClick={() => navigate("books.reports")}
                 data-testid="books-overview-reports-btn"
               >
-                {isAgFarm ? "Schedule F & reports" : "Reports & P&L"}
+                {isFarm ? "Schedule F & reports" : "Reports & P&L"}
               </button>
               {hasOverflowActions && (
                 <div className="topbar-menu-wrap" ref={moreMenuRef}>
@@ -425,7 +409,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                             }}
                             data-testid="books-overview-tax-info-btn"
                           >
-                            <span>{isAgFarm ? "Farm tax info" : "Company tax info"}</span>
+                            <span>{isFarm ? "Farm tax info" : "Company tax info"}</span>
                           </button>
                           <button
                             type="button"
@@ -449,7 +433,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                             }}
                             data-testid="books-overview-qb-import-btn"
                           >
-                            <span>{isAgFarm ? "Import PcMars or QuickBooks" : "Import QuickBooks"}</span>
+                            <span>{importLabel}</span>
                           </button>
                         </>
                       )}
@@ -556,7 +540,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                 <h2 className="card-title">Setup guide</h2>
               </div>
               <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                {isAgFarm
+                {isFarm
                   ? "Your farm accounts are ready · 3 steps to get started"
                   : "Your chart of accounts is ready · 3 steps to get started"}
               </span>
@@ -600,9 +584,9 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       Enter opening balances or import prior books
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      {isAgFarm
-                        ? "Start with your bank, operating line, and loan balances, or bring in prior books from PcMars or QuickBooks."
-                        : "Start with your bank, credit card, and loan balances, or bring in prior books from QuickBooks."}
+                      {isFarm
+                        ? `Start with your bank, operating line, and loan balances, or bring in prior books from ${importSourcesLabel(booksDefaults.importSources)}.`
+                        : `Start with your bank, credit card, and loan balances, or bring in prior books from ${importSourcesLabel(booksDefaults.importSources)}.`}
                     </div>
                   </div>
                 </div>
@@ -622,7 +606,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       onClick={() => setQbImportOpen(true)}
                       data-testid="books-overview-qb-import-btn"
                     >
-                      {isAgFarm ? "Import PcMars or QuickBooks" : "Import from QuickBooks"}
+                      {importLabel}
                     </button>
                   </div>
                 )}
@@ -661,10 +645,10 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                   </span>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>
-                      {isAgFarm ? "Add farm tax details" : "Add company tax details"}
+                      {isFarm ? "Add farm tax details" : "Add company tax details"}
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      {isAgFarm
+                      {isFarm
                         ? "Add your EIN, entity type, tax year, and address so Schedule F and 1099s are ready."
                         : "Add your EIN, entity type, fiscal year, and address so tax reports and 1099s are ready."}
                     </div>
@@ -717,7 +701,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       Write your first check or deposit
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                      {isAgFarm
+                      {isFarm
                         ? "Record farm checks, grain deposits, and transfers in your checkbook register."
                         : "Record checks, deposits, and transfers in your checkbook register."}
                     </div>
@@ -814,13 +798,13 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               <div className="kpi-card" onClick={() => navigate("books.money-in")}>
                 <span className="kpi-label">Receivables</span>
                 <span className="kpi-value money">{formatMoney(ar)}</span>
-                <span className="kpi-sub">{openInvoices} open invoices</span>
+                <span className="kpi-sub">{countOf(openInvoices, "open invoice")}</span>
               </div>
               <div className="kpi-card" onClick={() => navigate("books.money-out")}>
                 <span className="kpi-label">Payables &amp; card</span>
                 <span className="kpi-value money">{formatMoney(ap + cc)}</span>
                 <span className="kpi-sub">
-                  {openBills} open bills · card {formatMoney(cc)}
+                  {countOf(openBills, "open bill")} · card {formatMoney(cc)}
                 </span>
               </div>
               <div className="kpi-card" onClick={() => navigate("books.reports")}>
@@ -844,14 +828,6 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
           <div className="card" data-testid="books-quick-actions">
             <div className="card-header">
               <h2 className="card-title">Everyday shortcuts</h2>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => navigate(secondaryActionRoute)}
-              >
-                <span>{secondaryActionLabel}</span>
-                <ArrowUpRight size={12} />
-              </button>
             </div>
             <div className="card-body books-shortcuts-grid">
               <button
@@ -933,9 +909,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
               >
                 <ArrowDownLeft size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
                 <div style={{ minWidth: 0, whiteSpace: "normal" }}>
-                  <div style={{ fontWeight: 600 }}>
-                    {isAgFarm ? "Grain sales & money in" : "Invoices & money in"}
-                  </div>
+                  <div style={{ fontWeight: 600 }}>{booksDefaults.moneyInShortcut.label}</div>
                   <div
                     style={{
                       fontSize: "var(--text-xs)",
@@ -945,9 +919,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                       marginTop: 2,
                     }}
                   >
-                    {isAgFarm
-                      ? "Scale tickets, grain sales & customer receipts"
-                      : "Invoices, estimates, batch billing & receipts"}
+                    {booksDefaults.moneyInShortcut.detail}
                   </div>
                 </div>
               </button>
@@ -991,7 +963,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         <div className="banner banner-warn">
           <WifiOff size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
           <div>
-            <strong>{offlineQueuedCount} offline field visit(s) saved locally</strong> — will sync automatically when you&apos;re back online.
+            <strong>{countOf(offlineQueuedCount, "offline field visit")} saved locally</strong> — will sync automatically when you&apos;re back online.
           </div>
         </div>
       )}
@@ -1001,11 +973,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
         onClose={() => setQbImportOpen(false)}
       />
 
-      <CompanyTaxInfoModal
-        open={taxInfoOpen}
-        onClose={() => setTaxInfoOpen(false)}
-        isFarm={isAgFarm}
-      />
+      <CompanyTaxInfoModal open={taxInfoOpen} onClose={() => setTaxInfoOpen(false)} />
 
       <OpeningBalancesModal
         open={openingBalOpen}

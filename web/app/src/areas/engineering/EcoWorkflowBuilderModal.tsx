@@ -17,6 +17,7 @@ import {
 import { BomcadApiError, apiRequest, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
+import { countOf } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadFitRuleDto,
@@ -824,14 +825,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           </span>
         </div>
       )}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(220px, 260px) 1fr",
-          gap: 16,
-          alignItems: "start",
-        }}
-      >
+      <div className="split-panes" style={{ ["--split-panes-cols" as string]: "minmax(220px, 260px) 1fr" }}>
         {/* Left: Configured Workflows List */}
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", letterSpacing: "0.04em" }}>
@@ -896,7 +890,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                     )}
                   </div>
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    {(wf.stages ?? []).length} stage(s) · {(wf.required_checklist ?? []).length} checklist item(s)
+                    {countOf((wf.stages ?? []).length, "stage")} · {countOf((wf.required_checklist ?? []).length, "checklist item")}
                   </div>
                 </div>
               );
@@ -913,7 +907,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             disabled={!canManageWorkflows}
             style={{ border: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 14 }}
           >
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 190px 120px", gap: 10 }}>
+          <div className="field-row" style={{ ["--field-row-cols" as string]: "1fr 190px 120px", gap: 10 }}>
             <label className="form-field">
               <span>Workflow Name</span>
               <input
@@ -1031,7 +1025,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
                   gap: 8,
                 }}
               >
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 108px 60px 58px 72px 136px auto", gap: 6, alignItems: "end" }}>
+                <div className="field-row" style={{ ["--field-row-cols" as string]: "1fr 108px 60px 58px 72px 136px auto", gap: 6, alignItems: "end" }}>
                   <label className="form-field">
                     <span>Stage Name</span>
                     <input
@@ -1234,9 +1228,9 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             {checklist.map((item, idx) => (
               <div
                 key={idx}
+                className="field-row"
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr minmax(175px, 230px) auto auto",
+                  ["--field-row-cols" as string]: "1fr minmax(175px, 230px) auto auto",
                   gap: 8,
                   alignItems: "center",
                 }}

@@ -17,6 +17,7 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RecordLink, useOpenRecord } from "../../components/RecordLink";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import { arrayBufferToBase64, formatShortDate } from "../../lib/format";
@@ -127,6 +128,8 @@ interface FileReferenceEntry {
 export interface PdmVaultPanelProps {
   files: TenantFileMeta[];
   selectedPartId: string;
+  /** The selected part's own files, matched the same way the Parts & 3D tab counts them. */
+  partFiles: TenantFileMeta[];
   active3dFileId: string | null;
   onLoad3dFile: (file: TenantFileMeta) => void;
   onDownloadFile: (file: TenantFileMeta) => void;
@@ -136,6 +139,7 @@ export interface PdmVaultPanelProps {
 export function PdmVaultPanel({
   files,
   selectedPartId,
+  partFiles,
   active3dFileId,
   onLoad3dFile,
   onDownloadFile,
@@ -153,6 +157,7 @@ export function PdmVaultPanel({
     reportApiError,
   } = useAppState();
   const caps = useCapabilities();
+  const openRecord = useOpenRecord();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
   const canEditEng = caps.can_edit_engineering_master;
@@ -164,7 +169,12 @@ export function PdmVaultPanel({
   );
 
   const [stateFilter, setStateFilter] = useState<string>("all");
-  const [partFilterOnly, setPartFilterOnly] = useState(false);
+  const [partFilterOnly, setPartFilterOnly] = useState(true);
+  const scopedToPart = partFilterOnly && Boolean(selectedPartId);
+  const scopeFiles = useMemo(
+    () => (scopedToPart ? partFiles.filter((f) => !isConfiguratorQuoteMesh(f)) : engineeringFiles),
+    [engineeringFiles, partFiles, scopedToPart],
+  );
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
 
   // Upload to PDM modal (direct upload into "released" is blocked)
@@ -334,18 +344,13 @@ export function PdmVaultPanel({
     return map;
   }, [membersQuery.data?.members]);
 
-  const filteredFiles = useMemo(() => {
-    return engineeringFiles.filter((f) => {
-      if (partFilterOnly && selectedPartId && f.linked_entity_id !== selectedPartId) {
-        return false;
-      }
-      if (stateFilter !== "all") {
-        const st = resolvePdmStateMeta(f.pdm_state).norm;
-        if (st !== stateFilter) return false;
-      }
-      return true;
-    });
-  }, [engineeringFiles, partFilterOnly, selectedPartId, stateFilter]);
+  const filteredFiles = useMemo(
+    () =>
+      stateFilter === "all"
+        ? scopeFiles
+        : scopeFiles.filter((f) => resolvePdmStateMeta(f.pdm_state).norm === stateFilter),
+    [scopeFiles, stateFilter],
+  );
 
   const refreshFiles = async () => {
     await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
@@ -614,7 +619,7 @@ export function PdmVaultPanel({
             <div className="chip-group" role="group" aria-label="Filter PDM files by state">
               {(
                 [
-                  { id: "all", label: `All (${engineeringFiles.length})` },
+                  { id: "all", label: `All (${scopeFiles.length})` },
                   { id: "in_work", label: "In work" },
                   { id: "pending_approval", label: "Pending review" },
                   { id: "released", label: "Released" },
@@ -665,8 +670,10 @@ export function PdmVaultPanel({
         {filteredFiles.length === 0 ? (
           <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
             {engineeringFiles.length === 0
-              ? "No CAD models or controlled 2D drawings in the PDM vault yet. Upload a 3D CAD model (STEP, 3MF, glTF/GLB, STL, or OBJ) or 2D PDF drawing to track revisions and release state."
-              : "No files match the active PDM state filter."}
+              ? "No CAD models or drawings in the vault yet. Upload a 3D model (STEP, 3MF, glTF/GLB, STL, or OBJ) or a PDF drawing to track its revisions and release."
+              : scopedToPart && scopeFiles.length === 0
+                ? `No files for ${selectedPartId} yet.`
+                : "No files in this state."}
           </div>
         ) : (
           <div className="table-wrap">
@@ -865,7 +872,7 @@ export function PdmVaultPanel({
                                 },
                                 { label: "Linked Part", value: f.linked_entity_id || "—", mono: true },
                                 { label: "Size", value: `${(f.size_bytes / 1024).toFixed(1)} KB`, mono: true },
-                                { label: "SHA-256", value: `${f.sha256.slice(0, 16)}…`, mono: true },
+                                { label: "Checksum", value: `${f.sha256.slice(0, 16)}…`, mono: true },
                                 ...(f.eco_id ? [{ label: "Linked ECO", value: f.eco_id, mono: true }] : []),
                               ],
                             },
@@ -881,14 +888,17 @@ export function PdmVaultPanel({
                             </span>
                           )}
                           <span className="cell-focal">{f.filename}</span>
-                          {f.linked_entity_id && (
-                            <span className="badge badge-neutral mono">{f.linked_entity_id}</span>
-                          )}
+                          {f.linked_entity_id && <RecordLink kind="part" id={f.linked_entity_id} />}
                         </div>
                         <div className="cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
                           {(f.size_bytes / 1024).toFixed(1)} KB
                           {f.uploaded_at ? ` · ${formatShortDate(f.uploaded_at)}` : ""}
-                          {f.eco_id ? ` · ${f.eco_id}` : ""}
+                          {f.eco_id && (
+                            <>
+                              {" · "}
+                              <RecordLink kind="eco" id={f.eco_id} />
+                            </>
+                          )}
                         </div>
                       </td>
                       <td className="mono nowrap" data-testid={`pdm-rev-${f.file_id}`}>
@@ -1160,11 +1170,12 @@ export function PdmVaultPanel({
                 data-testid="pdm-release-open-eco-btn"
                 onClick={() => {
                   setReleaseTarget(null);
-                  navigate("eng.eco");
+                  if (releaseLinkedEco) openRecord("eco", releaseLinkedEco.eco_id);
+                  else navigate("eng.eco");
                 }}
               >
                 <ExternalLink size={12} />
-                <span>Open Changes &amp; ECO</span>
+                <span>{releaseLinkedEco ? `Open ${releaseLinkedEco.eco_id}` : "Open Changes & ECO"}</span>
               </button>
             </div>
           ) : (
@@ -1189,11 +1200,12 @@ export function PdmVaultPanel({
                     data-testid="pdm-release-open-eco-btn"
                     onClick={() => {
                       setReleaseTarget(null);
-                      navigate("eng.eco");
+                      if (releaseLinkedEco) openRecord("eco", releaseLinkedEco.eco_id);
+                      else navigate("eng.eco");
                     }}
                   >
                     <ExternalLink size={11} />
-                    <span>Open Changes &amp; ECO</span>
+                    <span>{releaseLinkedEco ? `Open ${releaseLinkedEco.eco_id}` : "Open Changes & ECO"}</span>
                   </button>
                 </div>
               )}
@@ -1389,7 +1401,7 @@ export function PdmVaultPanel({
                               <div className="cell-focal">{ref.filename || ref.part_id || "—"}</div>
                               {ref.part_id && ref.filename && (
                                 <div className="mono cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
-                                  {ref.part_id}
+                                  <RecordLink kind="part" id={ref.part_id} onOpen={() => setReferencesFile(null)} />
                                   {ref.qty_per ? ` · ${ref.qty_per} ${ref.unit || "ea"}` : ""}
                                 </div>
                               )}
@@ -1440,7 +1452,7 @@ export function PdmVaultPanel({
                               <div className="cell-focal">{ref.filename || ref.part_id || "—"}</div>
                               {ref.part_id && ref.filename && (
                                 <div className="mono cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
-                                  {ref.part_id}
+                                  <RecordLink kind="part" id={ref.part_id} onOpen={() => setReferencesFile(null)} />
                                   {ref.qty_per ? ` · ${ref.qty_per} ${ref.unit || "ea"}` : ""}
                                 </div>
                               )}
@@ -1469,7 +1481,7 @@ export function PdmVaultPanel({
         open={Boolean(historyFile)}
         onClose={() => setHistoryFile(null)}
         title={historyFile ? `Revision History · ${historyFile.doc_number || historyFile.filename}` : "Revision History"}
-        subtitle="Supersession chain and verified SHA-256 fingerprints recorded in the PDM vault."
+        subtitle="Every revision of this file, newest first."
         variant="modal"
         width="md"
         testId="pdm-history-modal"

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, ChevronLeft, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
+import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import {
   issuesApi, type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
@@ -8,6 +8,7 @@ import {
   type ProjectMetrics, type StatusCategory,
 } from "../../api/issuesClient";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { IssueDetailDrawer } from "./IssueDetailDrawer";
@@ -40,17 +41,18 @@ const S: Record<string, CSSProperties> = {
   row: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 },
   between: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" },
   dot: { width: 6, height: 6, borderRadius: "50%", flexShrink: 0 },
-  sprintBar: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "nowrap", gap: 10, padding: "7px 12px", borderRadius: "var(--radius-md)", border: "1px solid var(--line-default)", background: "var(--bg-subtle)" },
+  sprintBar: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, padding: "7px 12px", borderRadius: "var(--radius-md)", border: "1px solid var(--line-default)", background: "var(--bg-subtle)" },
   boardWrap: { position: "relative", minWidth: 0 },
   boardRow: { display: "flex", gap: 10, overflowX: "auto", paddingBottom: 8, alignItems: "stretch", maxWidth: "100%" },
-  column: { minWidth: 196, flex: "1 1 196px", minHeight: 540, background: "var(--bg-subtle)", borderRadius: 8, padding: 10, display: "flex", flexDirection: "column", gap: 8, transition: "border-color 110ms ease" },
-  collapsedCol: { width: 38, flex: "0 0 38px", minHeight: 540, background: "var(--bg-subtle)", borderRadius: 8, padding: "12px 6px", display: "flex", flexDirection: "column", alignItems: "center", gap: 10, cursor: "pointer", transition: "border-color 110ms ease, background 110ms ease" },
+  column: { minWidth: 180, flex: "1 0 180px", minHeight: 540, background: "var(--bg-subtle)", borderRadius: 8, padding: 10, display: "flex", flexDirection: "column", gap: 8, transition: "border-color 110ms ease" },
   card: { background: "var(--bg-elevated)", border: "1px solid var(--line-default)", borderRadius: 6, padding: "10px 11px", display: "flex", flexDirection: "column", gap: 6, cursor: "pointer", boxShadow: "var(--shadow-btn)" },
+  // Key, type and priority wrap onto a second line rather than run into each other.
+  cardHead: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 2, minWidth: 0 },
   cardTitle: { fontSize: "var(--fs-sm)", fontWeight: 500, color: "var(--ink-primary)", lineHeight: 1.38, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" },
   pill: { fontSize: 11, color: "var(--ink-secondary)", background: "var(--bg-subtle)", border: "1px solid var(--line-default)", borderRadius: 4, padding: "1px 6px", whiteSpace: "nowrap" },
   avatar: { width: 20, height: 20, borderRadius: "50%", background: "var(--bg-subtle)", border: "1px solid var(--line-control)", color: "var(--ink-secondary)", fontSize: 9.5, fontWeight: 600, display: "inline-grid", placeItems: "center", flexShrink: 0 },
   groupBox: { border: "1px solid var(--line-default)", borderRadius: "var(--radius-md)", background: "var(--bg-ground)", overflow: "hidden", transition: "border-color 110ms ease" },
-  groupHead: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "nowrap", gap: 12, padding: "9px 14px", background: "var(--bg-subtle)" },
+  groupHead: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12, padding: "9px 14px", background: "var(--bg-subtle)" },
   metricStrip: { display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", border: "1px solid var(--line-default)", borderRadius: "var(--radius-md)", background: "var(--bg-ground)", overflow: "hidden" },
   barTrack: { height: 4, borderRadius: 999, background: "var(--bg-subtle)", overflow: "hidden" },
   emptyBox: { margin: "56px auto", maxWidth: 480, textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 12 },
@@ -138,13 +140,11 @@ function BoardTab({
 }) {
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [dragOverStatus, setDragOverStatus] = useState<string | null>(null);
-  const [expandedEmptyCols, setExpandedEmptyCols] = useState<Set<string>>(() => new Set());
   const [overflowRight, setOverflowRight] = useState(false);
   const draggingIssueRef = useRef<IssueRecord | null>(null);
   const boardRowRef = useRef<HTMLDivElement | null>(null);
 
   const columns = board?.columns ?? [];
-  const autoCollapseEmpty = columns.length > 4;
 
   const updateScrollCue = useCallback(() => {
     const el = boardRowRef.current;
@@ -159,7 +159,7 @@ function BoardTab({
     const obs = new ResizeObserver(updateScrollCue);
     obs.observe(el);
     return () => obs.disconnect();
-  }, [columns.length, expandedEmptyCols, updateScrollCue]);
+  }, [columns.length, updateScrollCue]);
 
   const issueByKey = useMemo(() => {
     const map = new Map<string, IssueRecord>();
@@ -168,15 +168,6 @@ function BoardTab({
   }, [columns]);
   const activeSprint = board?.active_sprint ?? sprints.find((s) => s.state === "active") ?? null;
   const plannedSprints = board?.planned_sprints ?? sprints.filter((s) => s.state === "planned");
-
-  const toggleEmptyCol = (statusKey: string) => {
-    setExpandedEmptyCols((prev) => {
-      const next = new Set(prev);
-      if (next.has(statusKey)) next.delete(statusKey);
-      else next.add(statusKey);
-      return next;
-    });
-  };
 
   const handleDrop = (col: BoardColumn, e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -195,12 +186,12 @@ function BoardTab({
         <div style={S.sprintBar}>
           {activeSprint ? (
             <>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                <span className="status-signal run" style={{ fontWeight: 600, color: "var(--ink-primary)", whiteSpace: "nowrap", flexShrink: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 8, rowGap: 2, minWidth: 0, flex: "1 1 240px" }}>
+                <span className="status-signal run" style={{ fontWeight: 600, color: "var(--ink-primary)", minWidth: 0 }}>
                   <span className="dot" />{activeSprint.name}
                 </span>
                 {activeSprint.goal && (
-                  <span title={activeSprint.goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                  <span title={activeSprint.goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: "1 1 120px" }}>
                     {cleanGoal(activeSprint.goal)}
                   </span>
                 )}
@@ -244,33 +235,8 @@ function BoardTab({
       <div style={S.boardWrap}>
         <div ref={boardRowRef} onScroll={updateScrollCue} style={S.boardRow}>
           {columns.map((col) => {
-            const isCollapsed = autoCollapseEmpty && col.issues.length === 0 && !expandedEmptyCols.has(col.status.key);
             const atWipLimit = col.status.wip_limit != null && !col.wip_exceeded && col.issues.length === col.status.wip_limit;
             const countLabel = col.status.wip_limit != null ? `WIP ${col.issues.length} / ${col.status.wip_limit}` : String(col.issues.length);
-
-            if (isCollapsed) {
-              return (
-                <div
-                  key={col.status.key}
-                  role="button"
-                  tabIndex={0}
-                  data-testid={`board-column-${col.status.key}`}
-                  title={`${col.status.name} (empty — click to expand or drop an issue here)`}
-                  onClick={() => toggleEmptyCol(col.status.key)}
-                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleEmptyCol(col.status.key); } }}
-                  onDragOver={(e) => { if (!canWrite) return; e.preventDefault(); if (dragOverStatus !== col.status.key) setDragOverStatus(col.status.key); }}
-                  onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOverStatus((cur) => (cur === col.status.key ? null : cur)); }}
-                  onDrop={(e) => handleDrop(col, e)}
-                  style={{ ...S.collapsedCol, border: dragOverStatus === col.status.key ? "1px solid var(--accent)" : "1px solid var(--line-subtle)" }}
-                >
-                  <span style={{ width: 7, height: 7, borderRadius: "50%", background: statusCategoryColor(col.status.category, col.status.key), flexShrink: 0 }} />
-                  <span className="num" data-testid={`board-column-count-${col.status.key}`} style={{ fontSize: 11, color: "var(--ink-faint)", fontWeight: 500 }}>0</span>
-                  <span style={{ writingMode: "vertical-rl", transform: "rotate(180deg)", fontSize: "var(--fs-xs)", fontWeight: 550, color: "var(--ink-muted)", whiteSpace: "nowrap", letterSpacing: "0.01em" }}>
-                    {col.status.name}
-                  </span>
-                </div>
-              );
-            }
 
             return (
               <div
@@ -300,11 +266,6 @@ function BoardTab({
                     >
                       {countLabel}
                     </span>
-                    {autoCollapseEmpty && col.issues.length === 0 && (
-                      <button type="button" className="btn btn-icon btn-ghost" style={{ width: 20, height: 20, padding: 0 }} title="Collapse empty lane" aria-label={`Collapse ${col.status.name}`} onClick={() => toggleEmptyCol(col.status.key)}>
-                        <ChevronLeft size={12} />
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -329,12 +290,10 @@ function BoardTab({
                         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectIssue(issue.key); } }}
                         style={{ ...S.card, opacity: draggingKey === issue.key ? 0.55 : 1 }}
                       >
-                        <div style={{ ...S.between, gap: 6, flexWrap: "nowrap" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                            <span className="mono" style={{ fontSize: "var(--fs-xs)", fontWeight: 550, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>{issue.key}</span>
-                            <span style={{ fontSize: 11, color: "var(--ink-faint)", whiteSpace: "nowrap" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</span>
-                          </div>
-                          <PriorityLabel priority={issue.priority} />
+                        <div style={S.cardHead}>
+                          <span className="mono" style={{ fontSize: "var(--fs-xs)", fontWeight: 550, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>{issue.key}</span>
+                          <span style={{ fontSize: 11, color: "var(--ink-faint)", whiteSpace: "nowrap" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</span>
+                          <span style={{ marginLeft: "auto" }}><PriorityLabel priority={issue.priority} /></span>
                         </div>
                         <div style={S.cardTitle}>{issue.title}</div>
                         {issue.labels.length > 0 && (
@@ -347,8 +306,8 @@ function BoardTab({
                             )}
                           </div>
                         )}
-                        <div style={{ ...S.between, gap: 6, marginTop: 2, flexWrap: "nowrap" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "nowrap", minWidth: 0 }}>
+                        <div style={{ ...S.between, gap: 6, marginTop: 2 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
                             {issue.story_points != null && <span className="num" style={{ ...S.pill, color: "var(--ink-muted)", borderColor: "var(--line-subtle)", flexShrink: 0 }}>{issue.story_points} pt</span>}
                             {issue.due_date && (
                               <span className="num" style={{ fontSize: 11, color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 450, whiteSpace: "nowrap", flexShrink: 0 }}>{formatShortIssueDate(issue.due_date)}</span>
@@ -423,14 +382,14 @@ function BacklogGroup({
       style={{ ...S.groupBox, borderColor: dragOver ? "var(--accent)" : "var(--line-default)" }}
     >
       <div style={{ ...S.groupHead, borderBottom: issues.length > 0 ? "1px solid var(--line-subtle)" : "none" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 8, rowGap: 2, minWidth: 0, flex: "1 1 240px" }}>
           {badge === "active" && <span className="status-signal run" style={{ fontSize: "var(--fs-xs)", fontWeight: 600, flexShrink: 0 }}><span className="dot" />Active</span>}
           {badge === "planned" && <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", fontWeight: 550, flexShrink: 0 }}>Planned</span>}
-          <span style={{ fontSize: "var(--fs-sm)", fontWeight: 600, color: "var(--ink-primary)", whiteSpace: "nowrap", flexShrink: 0 }}>{title}</span>
-          {goal && <span title={goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{goal}</span>}
+          <span style={{ fontSize: "var(--fs-sm)", fontWeight: 600, color: "var(--ink-primary)", minWidth: 0 }}>{title}</span>
+          {goal && <span title={goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: "1 1 120px" }}>{goal}</span>}
           {dateRange && <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", whiteSpace: "nowrap", flexShrink: 0 }}>{dateRange}</span>}
           <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
-            {issues.length} {issues.length === 1 ? "issue" : "issues"}{totalPts > 0 ? ` · ${totalPts} pts` : ""}
+            {countOf(issues.length, "issue")}{totalPts > 0 ? ` · ${totalPts} pts` : ""}
           </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -969,7 +928,7 @@ export function IssuesView() {
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
           {activeTab === "board" && board && (
-            <span className="num" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+            <span className="num" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", minWidth: 0 }}>
               {activeBoardSprint ? `${formatShortSprintName(activeBoardSprint.name)} · ` : ""}
               {boardCounts.open} open{boardCounts.done > 0 ? ` · ${boardCounts.done} done` : ""} · {board.total_story_points} pts
             </span>
@@ -1012,7 +971,7 @@ export function IssuesView() {
         <div style={S.stack}>
           <div className="filter-bar">
             <span style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>
-              {activeSprint ? "1 active sprint" : "No active sprint"} · {plannedSprints.length} {plannedSprints.length === 1 ? "planned sprint" : "planned sprints"} · {backlogIssues.length} {backlogIssues.length === 1 ? "backlog issue" : "backlog issues"}
+              {activeSprint ? "1 active sprint" : "No active sprint"} · {countOf(plannedSprints.length, "planned sprint")} · {countOf(backlogIssues.length, "backlog issue")}
             </span>
             {canWrite && <button type="button" className="btn" data-testid="issues-create-sprint-btn" onClick={() => setCreateSprintOpen(true)}><Plus size={14} />Create sprint</button>}
           </div>
@@ -1156,7 +1115,7 @@ export function IssuesView() {
             <span>
               {hasActiveListFilters
                 ? `${sortedListIssues.length} matching ${sortedListIssues.length === 1 ? "issue" : "issues"}`
-                : `Showing ${sortedListIssues.length} of ${issuesQuery.data?.total ?? sortedListIssues.length} issues`}
+                : `Showing ${sortedListIssues.length} of ${countOf(issuesQuery.data?.total ?? sortedListIssues.length, "issue")}`}
             </span>
           </div>
         </div>

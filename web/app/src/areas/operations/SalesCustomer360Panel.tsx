@@ -9,7 +9,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
@@ -421,7 +421,7 @@ export function SalesCustomer360Panel({
       );
       setSelectedCustomerId(payload.id);
       setEditorOpen(false);
-      onToast({ tone: "ok", title: editingEntry ? `Updated Customer ${payload.name}` : `Created Customer ${payload.name}`, detail: `${validContacts.length} contact(s) saved.` });
+      onToast({ tone: "ok", title: editingEntry ? `Updated Customer ${payload.name}` : `Created Customer ${payload.name}`, detail: `${countOf(validContacts.length, "contact")} saved.` });
     } catch (err) {
       onError(editingEntry ? `Save customer ${payload.id}` : "Create customer", err);
     } finally {
@@ -558,7 +558,7 @@ export function SalesCustomer360Panel({
       setBForm((p) => ({ ...p, poNum: "" }));
       setBLines([{ key: `bl-${Date.now()}`, itemId: "", desc: "", qty: "100", price: "50.00" }]);
       setNewBlanketOpen(false);
-      onToast({ tone: "ok", title: "Blanket PO created", detail: `${validLines.length} line(s) registered.` });
+      onToast({ tone: "ok", title: "Blanket PO created", detail: `${countOf(validLines.length, "line")} registered.` });
     } catch (err) { onError("Create blanket PO", err); } finally { setSavingBlanket(false); }
   };
 
@@ -617,7 +617,7 @@ export function SalesCustomer360Panel({
       onToast({
         tone: "ok",
         title: soId ? `Released Sales Order ${soId}` : "Blanket release created",
-        detail: `${linesToRelease.length} line(s) scheduled for ${releaseDate}.`,
+        detail: `${countOf(linesToRelease.length, "line")} scheduled for ${releaseDate}.`,
       });
     } catch (err) { onError("Release blanket PO", err); } finally { setReleasingBlanket(false); }
   };
@@ -1587,7 +1587,7 @@ export function SalesCustomer360Panel({
                         <tr key={b.id} style={{ cursor: "default" }}>
                           <td>
                             <div className="cell-focal mono">{b.blanket_po_number}</div>
-                            <div className="cell-muted" style={{ fontSize: "11.5px" }}>{b.id} · {b.release_count} release(s)</div>
+                            <div className="cell-muted" style={{ fontSize: "11.5px" }}>{b.id} · {countOf(b.release_count, "release")}</div>
                           </td>
                           <td className="mono date-cell">{b.valid_from} → {b.valid_until}</td>
                           <td className="r mono num">{b.released_qty} / {b.agreed_qty}</td>

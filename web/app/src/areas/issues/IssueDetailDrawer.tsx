@@ -5,10 +5,11 @@ import { formatApiError } from "../../api/client";
 import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRelation, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
 import { triggerBlobDownload } from "../../lib/format";
-import { emitNavHints } from "../../lib/navHints";
+import { recordRoute } from "../../lib/records";
+import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-import { ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, resolveLinkedEntityRoute, statusCategoryColor } from "./issueLabels";
+import { ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const BORDER = "1px solid var(--border-subtle, var(--line-default))";
@@ -73,7 +74,8 @@ export interface IssueDetailDrawerProps {
 
 export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members, canWrite, onClose, onSelectIssue, onMutated }: IssueDetailDrawerProps) {
   const queryClient = useQueryClient();
-  const { navigate, pushToast, reportApiError } = useAppState();
+  const { pushToast, reportApiError } = useAppState();
+  const openRecord = useOpenRecord();
   const caps = useCapabilities();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -206,11 +208,9 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
   };
 
   const handleOpenDomainLink = (kind: LinkedEntityKind, entityId: string) => {
-    const route = resolveLinkedEntityRoute(kind, entityId);
-    if (!route || route.externalUrl) return;
-    if (route.hints) emitNavHints(route.hints);
+    if (kind === "url") return;
     onClose();
-    navigate(route.destination);
+    openRecord(kind, entityId);
   };
 
   const handleCreateSubtask = (ev: React.FormEvent) => {
@@ -487,7 +487,14 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {detail.links.map((link: IssueLink) => {
                       const target = link.target;
-                      const domainRoute = target.kind === "domain_entity" ? resolveLinkedEntityRoute(target.entity_kind, target.entity_id) : null;
+                      const externalUrl =
+                        target.kind === "domain_entity" && target.entity_kind === "url" && /^https?:\/\//i.test(target.entity_id)
+                          ? target.entity_id
+                          : null;
+                      const domainRoute =
+                        target.kind === "domain_entity" && target.entity_kind !== "url"
+                          ? recordRoute(target.entity_kind, target.entity_id)
+                          : null;
                       return (
                         <div key={link.id} style={LIST_ROW}>
                           <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
@@ -500,9 +507,9 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                             ) : (
                               <>
                                 <span className="badge badge-neutral">{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
-                                {domainRoute?.externalUrl ? (
+                                {externalUrl ? (
                                   <a
-                                    href={domainRoute.externalUrl}
+                                    href={externalUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="btn-link mono"

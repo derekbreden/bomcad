@@ -4,15 +4,17 @@ import { Plus, Printer, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import {
+  countOf,
   formatMoney,
   normalizeZero,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
 } from "../../../lib/format";
+import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
-import { AccountSearchSelect } from "./AccountSearchSelect";
+import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
 import { ContactPickerField } from "./ContactsBookPanel";
 
 export interface CheckbookAccountOption {
@@ -154,30 +156,6 @@ export const PREVIEW_CHECKBOOK_ENTRIES: Record<string, JournalEntryView[]> = {
   ],
 };
 
-function defaultExpenseAccount(accounts: CheckbookAccountOption[], excludeCode: string): string {
-  for (const preferred of ["6280", "6300", "6100", "6170"]) {
-    if (preferred !== excludeCode && accounts.some((a) => a.code === preferred)) {
-      return preferred;
-    }
-  }
-  return (
-    accounts.find(
-      (a) =>
-        a.code !== excludeCode &&
-        (a.accountType.toLowerCase().includes("expense") || a.code.startsWith("6") || a.code.startsWith("5")),
-    )?.code ?? "6280"
-  );
-}
-
-function defaultRevenueAccount(accounts: CheckbookAccountOption[], excludeCode: string): string {
-  return (
-    accounts.find(
-      (a) =>
-        a.code !== excludeCode &&
-        (a.accountType.toLowerCase().includes("revenue") || a.code.startsWith("4")),
-    )?.code ?? "4000"
-  );
-}
 
 function readStoredCheckOffsets(): { offsetX: number; offsetY: number; hasOffset: boolean } {
   let rawX: string | null = null;
@@ -229,7 +207,14 @@ export function CheckbookWriteCheckModal({
     reportApiError,
   } = useAppState();
   const queryClient = useQueryClient();
-  const isAgFarm = activeTenantProfile === "ag_farm";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isAgFarm = booksDefaults.scheduleF;
+  const defaultExpenseAccount = (accounts: CheckbookAccountOption[], excludeCode: string) =>
+    pickDefaultAccount(
+      booksDefaults.expenseAccounts,
+      accounts.filter((a) => a.code !== excludeCode),
+      "6",
+    );
 
   const [bankAccount, setBankAccount] = useState(defaultBankAccount || "1100");
   const [checkNumber, setCheckNumber] = useState("");
@@ -463,7 +448,7 @@ export function CheckbookWriteCheckModal({
       pushToast({
         tone: "ok",
         title: `${printPdf ? "Recorded & Downloaded" : "Recorded"} Check #${writtenCheckNum} (${formatMoney(netTotal)})`,
-        detail: `Paid ${payeeName.trim()} across ${cleanedLines.length} line(s) from account ${bankAccount}.`,
+        detail: `Paid ${payeeName.trim()} across ${countOf(cleanedLines.length, "line")} from account ${bankAccount}.`,
       });
       onClose();
     } catch (err) {
@@ -608,7 +593,7 @@ export function CheckbookWriteCheckModal({
             <input
               id="cb-chk-payee"
               className="input"
-              placeholder={isAgFarm ? "e.g. Frontier Ag Co-op" : "e.g. Supplier or Payee Name"}
+              placeholder={getProfileConfig(activeTenantProfile).copy.moneyOutDefaultPayeePlaceholder}
               value={payeeName}
               onChange={(e) => setPayeeName(e.target.value)}
               required
@@ -796,7 +781,14 @@ export function CheckbookRecordDepositModal({
   const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
-  const isAgFarm = activeTenantProfile === "ag_farm";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isAgFarm = booksDefaults.scheduleF;
+  const defaultRevenueAccount = (accounts: CheckbookAccountOption[], excludeCode: string) =>
+    pickDefaultAccount(
+      booksDefaults.revenueAccounts,
+      accounts.filter((a) => a.code !== excludeCode),
+      "4",
+    );
 
   const [depositKind, setDepositKind] = useState<"direct" | "undeposited" | "customer_retainer">(
     "direct",
@@ -1033,7 +1025,7 @@ export function CheckbookRecordDepositModal({
         detail:
           depositKind === "undeposited"
             ? "Held in Undeposited Funds (1120) until your bank deposit batch."
-            : `Deposited into account ${effectiveBankAccount} across ${cleanedSplits.length} line(s).`,
+            : `Deposited into account ${effectiveBankAccount} across ${countOf(cleanedSplits.length, "line")}.`,
       });
       onClose();
     } catch (err) {

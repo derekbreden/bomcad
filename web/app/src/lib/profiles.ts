@@ -26,13 +26,52 @@ export type CpaProfileShortKey =
   | "enterprise";
 
 export interface ProfileCopyHints {
-  moneyInPrimaryActionLabel: string;
-  moneyInSummarySubtitle: string;
   moneyOutDefaultPayeePlaceholder: string;
-  booksOverviewActionLabel: string;
-  booksOverviewActionRoute: DestinationId;
-  enterpriseDimensionLabel: string;
   taxScheduleLabel: string;
+}
+
+/** A Money In tab: farm registers, batch billing, invoices, customers, field visits, service CRM. */
+export type BooksMoneyInTab = "farm" | "batch" | "invoices" | "customers" | "visits" | "crm";
+
+/** Prior bookkeeping a company brings into Books. */
+export type BooksImportSource = "pcmars" | "quickbooks";
+
+export type BooksEntityType = "sole_prop" | "llc" | "partnership" | "s_corp" | "c_corp";
+
+/**
+ * Where a company's Books open and what new records start with, by the kind of company.
+ * Books views read these rather than deciding by company kind themselves.
+ */
+export interface ProfileBooksDefaults {
+  /** Accounting basis the overview and reports open on. */
+  basis: "cash" | "accrual";
+  /** Money In tabs in the order shown. Money In opens on the first. */
+  moneyInTabs: BooksMoneyInTab[];
+  /** The Books overview shortcut into Money In. */
+  moneyInShortcut: { label: string; detail: string };
+  /** True when the company files Schedule F: Reports & CPA carry it and open on it. */
+  scheduleF: boolean;
+  /** Prior books the import reads, in the order offered. The first is selected. */
+  importSources: BooksImportSource[];
+  /** Accounts a new expense line is coded to. The first one in the chart is used. */
+  expenseAccounts: string[];
+  /** Accounts a new income line is coded to. The first one in the chart is used. */
+  revenueAccounts: string[];
+  /** True when the CPA package includes the extended schedules unless unticked. */
+  cpaExtendedSchedules: boolean;
+  /** True when Money Out carries landed cost (freight and duty onto received inventory). */
+  landedCost: boolean;
+  /** Federal payroll return and cost center a payroll import starts with. */
+  payrollForm: "941" | "943";
+  payrollCostCenter: string;
+  /** Entity type the company tax details start with. */
+  entityType: BooksEntityType;
+  /** True when a new customer starts tax-exempt. */
+  customerTaxExempt: boolean;
+  /** True when a new invoice line starts as a service line. */
+  invoiceLineIsService: boolean;
+  /** Item category a destination sales tax quote uses. */
+  salesTaxCategory: "agricultural_input" | "lawn_care_maintenance" | "tangible_goods";
 }
 
 export interface ProfileWorkspaceConfig {
@@ -59,14 +98,9 @@ export interface ProfileWorkspaceConfig {
   showMasterCountBadge: boolean;
   /** True when Form 4136 off-road fuel tax credit panel should be shown. */
   showFuelTaxCredit: boolean;
-  /** True when recurring lawn/field service CRM route tools should be emphasized. */
-  showServiceCrmRoutes: boolean;
   /** True when Additive / 3D-Print FFF mode tab is relevant in Engineering -> CNC/Additive. */
   showAdditive3dPrintTab: boolean;
-  /** Default Money In tab key (`"routes"` for `local_service`, `"invoices"` otherwise). */
-  defaultMoneyInTab: "invoices" | "routes";
-  /** Compat alias matching `MoneyInView` subtab ids (`"batch"` vs `"invoices"`). */
-  defaultMoneyInSubtab: "batch" | "invoices";
+  books: ProfileBooksDefaults;
   /** Short CPA profile key (`ag_farm` -> `"farm"`, etc.). */
   defaultCpaProfile: CpaProfileShortKey;
   /** Canonical backend query value sent to `/exports/accountant/download?profile=...`. */
@@ -96,9 +130,11 @@ const ALL_OPS_DESTINATIONS: DestinationId[] = [
   "ops.review",
   "ops.planning",
   "ops.inventory",
+  "ops.purchasing",
   "ops.mes",
   "ops.quality",
   "ops.sales",
+  "ops.escalations",
   "ops.issues",
   "ops.master",
   "ops.integrations",
@@ -177,15 +213,13 @@ interface StaticProfileSpec {
   defaultArea: BomcadArea;
   defaultRoute: DestinationId;
   recommendedRoutes: DestinationId[];
-  defaultMoneyInTab: "invoices" | "routes";
-  defaultMoneyInSubtab: "batch" | "invoices";
   defaultCpaProfile: CpaProfileShortKey;
   showMasterCountBadge: boolean;
   showFuelTaxCredit: boolean;
-  showServiceCrmRoutes: boolean;
   showAdditive3dPrintTab: boolean;
   destinationLabelOverrides: Partial<Record<DestinationId, string>>;
   copy: ProfileCopyHints;
+  books: ProfileBooksDefaults;
 }
 
 const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
@@ -202,25 +236,37 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "books.reports",
       "books.assets-tax",
     ],
-    defaultMoneyInTab: "invoices",
-    defaultMoneyInSubtab: "invoices",
     defaultCpaProfile: "farm",
     showMasterCountBadge: false,
     showFuelTaxCredit: true,
-    showServiceCrmRoutes: false,
     showAdditive3dPrintTab: false,
     destinationLabelOverrides: {
       "books.assets-tax": "Equipment, Loans & Tax",
       "ops.master": "Contacts & Accounts",
     },
     copy: {
-      moneyInPrimaryActionLabel: "Record Grain / Livestock Sale",
-      moneyInSummarySubtitle: "Elevator grain settlements, livestock sales, and customer invoices",
       moneyOutDefaultPayeePlaceholder: "e.g. Frontier Ag Co-op",
-      booksOverviewActionLabel: "Open Schedule F Reports",
-      booksOverviewActionRoute: "books.reports",
-      enterpriseDimensionLabel: "Crop / Livestock Enterprise",
       taxScheduleLabel: "Schedule F (Form 1040)",
+    },
+    books: {
+      basis: "cash",
+      moneyInTabs: ["farm", "invoices", "customers"],
+      moneyInShortcut: {
+        label: "Grain sales & money in",
+        detail: "Scale tickets, grain contracts, co-op patronage & CCC loans",
+      },
+      scheduleF: true,
+      importSources: ["pcmars", "quickbooks"],
+      expenseAccounts: ["6280", "6329"],
+      revenueAccounts: ["4120", "4000"],
+      cpaExtendedSchedules: true,
+      landedCost: false,
+      payrollForm: "943",
+      payrollCostCenter: "FARM-OPS",
+      entityType: "sole_prop",
+      customerTaxExempt: true,
+      invoiceLineIsService: false,
+      salesTaxCategory: "agricultural_input",
     },
   },
   local_service: {
@@ -236,24 +282,36 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "books.reports",
       "books.assets-tax",
     ],
-    defaultMoneyInTab: "routes",
-    defaultMoneyInSubtab: "batch",
     defaultCpaProfile: "service",
     showMasterCountBadge: false,
     showFuelTaxCredit: true,
-    showServiceCrmRoutes: true,
     showAdditive3dPrintTab: false,
     destinationLabelOverrides: {
       "ops.master": "Customers, Vendors & Catalog",
     },
     copy: {
-      moneyInPrimaryActionLabel: "Run Friday Batch Invoicing",
-      moneyInSummarySubtitle: "Recurring routes, mobile field visits, estimates, and customer invoices",
       moneyOutDefaultPayeePlaceholder: "e.g. SiteOne Landscape Supply",
-      booksOverviewActionLabel: "Friday Batch Billing",
-      booksOverviewActionRoute: "books.money-in",
-      enterpriseDimensionLabel: "Crew / Service Line",
       taxScheduleLabel: "Schedule C / Form 1120-S",
+    },
+    books: {
+      basis: "cash",
+      moneyInTabs: ["batch", "invoices", "customers", "visits", "crm"],
+      moneyInShortcut: {
+        label: "Friday batch billing",
+        detail: "Recurring routes, field visits & customer invoices",
+      },
+      scheduleF: false,
+      importSources: ["quickbooks"],
+      expenseAccounts: ["6320"],
+      revenueAccounts: ["4000"],
+      cpaExtendedSchedules: true,
+      landedCost: false,
+      payrollForm: "941",
+      payrollCostCenter: "OPS-MAIN",
+      entityType: "llc",
+      customerTaxExempt: false,
+      invoiceLineIsService: true,
+      salesTaxCategory: "lawn_care_maintenance",
     },
   },
   smb_general: {
@@ -271,29 +329,43 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.overview",
       "ops.review",
       "ops.inventory",
+      "ops.purchasing",
       "ops.sales",
+      "ops.escalations",
       "ops.issues",
       "ops.master",
       "ops.integrations",
     ],
-    defaultMoneyInTab: "invoices",
-    defaultMoneyInSubtab: "invoices",
     defaultCpaProfile: "general",
     showMasterCountBadge: false,
     showFuelTaxCredit: false,
-    showServiceCrmRoutes: false,
     showAdditive3dPrintTab: false,
     destinationLabelOverrides: {
       "ops.master": "Master Records",
     },
     copy: {
-      moneyInPrimaryActionLabel: "New Customer Invoice",
-      moneyInSummarySubtitle: "Estimates, invoices, customer payments, and credit memos",
       moneyOutDefaultPayeePlaceholder: "e.g. Office & Operating Vendor",
-      booksOverviewActionLabel: "Open Financial Statements",
-      booksOverviewActionRoute: "books.reports",
-      enterpriseDimensionLabel: "Department / Project",
       taxScheduleLabel: "General SMB (Schedule C / 1120-S)",
+    },
+    books: {
+      basis: "accrual",
+      moneyInTabs: ["invoices", "customers"],
+      moneyInShortcut: {
+        label: "Invoices & money in",
+        detail: "Estimates, invoices, deposits & customer payments",
+      },
+      scheduleF: false,
+      importSources: ["quickbooks"],
+      expenseAccounts: ["6320"],
+      revenueAccounts: ["4000"],
+      cpaExtendedSchedules: false,
+      landedCost: true,
+      payrollForm: "941",
+      payrollCostCenter: "OPS-MAIN",
+      entityType: "llc",
+      customerTaxExempt: false,
+      invoiceLineIsService: false,
+      salesTaxCategory: "tangible_goods",
     },
   },
   hardware_d2c: {
@@ -311,9 +383,11 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.review",
       "ops.planning",
       "ops.inventory",
+      "ops.purchasing",
       "ops.mes",
       "ops.quality",
       "ops.sales",
+      "ops.escalations",
       "ops.issues",
       "ops.master",
       "ops.integrations",
@@ -324,24 +398,36 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "books.reports",
       "books.assets-tax",
     ],
-    defaultMoneyInTab: "invoices",
-    defaultMoneyInSubtab: "invoices",
     defaultCpaProfile: "hardware",
     showMasterCountBadge: true,
     showFuelTaxCredit: false,
-    showServiceCrmRoutes: false,
     showAdditive3dPrintTab: true,
     destinationLabelOverrides: {
       "eng.cnc": "CNC & 3D Print",
     },
     copy: {
-      moneyInPrimaryActionLabel: "New Sales Invoice / Pre-Order",
-      moneyInSummarySubtitle: "D2C payouts, wholesale invoices, deposits, and warranty RMAs",
       moneyOutDefaultPayeePlaceholder: "e.g. Shenzhen PCB & Enclosure Co.",
-      booksOverviewActionLabel: "Open Hardware P&L & COGS",
-      booksOverviewActionRoute: "books.reports",
-      enterpriseDimensionLabel: "Product Line / Batch",
       taxScheduleLabel: "Hardware Inventory & COGS (Form 1125-A)",
+    },
+    books: {
+      basis: "accrual",
+      moneyInTabs: ["invoices", "customers"],
+      moneyInShortcut: {
+        label: "Invoices & money in",
+        detail: "Wholesale invoices, pre-order deposits & customer payments",
+      },
+      scheduleF: false,
+      importSources: ["quickbooks"],
+      expenseAccounts: ["6320"],
+      revenueAccounts: ["4000"],
+      cpaExtendedSchedules: false,
+      landedCost: true,
+      payrollForm: "941",
+      payrollCostCenter: "OPS-MAIN",
+      entityType: "c_corp",
+      customerTaxExempt: false,
+      invoiceLineIsService: false,
+      salesTaxCategory: "tangible_goods",
     },
   },
   cnc_job_shop: {
@@ -359,9 +445,11 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.review",
       "ops.planning",
       "ops.inventory",
+      "ops.purchasing",
       "ops.mes",
       "ops.quality",
       "ops.sales",
+      "ops.escalations",
       "ops.issues",
       "ops.master",
       "ops.integrations",
@@ -372,22 +460,34 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "books.reports",
       "books.assets-tax",
     ],
-    defaultMoneyInTab: "invoices",
-    defaultMoneyInSubtab: "invoices",
     defaultCpaProfile: "cnc",
     showMasterCountBadge: true,
     showFuelTaxCredit: false,
-    showServiceCrmRoutes: false,
     showAdditive3dPrintTab: true,
     destinationLabelOverrides: {},
     copy: {
-      moneyInPrimaryActionLabel: "New Job Invoice",
-      moneyInSummarySubtitle: "Progress billing, finished job invoices, and customer payments",
       moneyOutDefaultPayeePlaceholder: "e.g. Midwest Bar Stock & Anodizing",
-      booksOverviewActionLabel: "Open Job-Shop P&L",
-      booksOverviewActionRoute: "books.reports",
-      enterpriseDimensionLabel: "Work Order / Customer Job",
       taxScheduleLabel: "Manufacturing / Job-Shop CPA Pack",
+    },
+    books: {
+      basis: "accrual",
+      moneyInTabs: ["invoices", "customers"],
+      moneyInShortcut: {
+        label: "Invoices & money in",
+        detail: "Job invoices, progress billing & customer payments",
+      },
+      scheduleF: false,
+      importSources: ["quickbooks"],
+      expenseAccounts: ["6420"],
+      revenueAccounts: ["4000"],
+      cpaExtendedSchedules: false,
+      landedCost: true,
+      payrollForm: "941",
+      payrollCostCenter: "OPS-MAIN",
+      entityType: "s_corp",
+      customerTaxExempt: false,
+      invoiceLineIsService: false,
+      salesTaxCategory: "tangible_goods",
     },
   },
   enterprise_mfg: {
@@ -396,22 +496,34 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
     defaultArea: "operations",
     defaultRoute: "ops.overview",
     recommendedRoutes: [...ALL_DESTINATIONS],
-    defaultMoneyInTab: "invoices",
-    defaultMoneyInSubtab: "invoices",
     defaultCpaProfile: "enterprise",
     showMasterCountBadge: true,
     showFuelTaxCredit: false,
-    showServiceCrmRoutes: false,
     showAdditive3dPrintTab: true,
     destinationLabelOverrides: {},
     copy: {
-      moneyInPrimaryActionLabel: "New Customer Invoice",
-      moneyInSummarySubtitle: "AR billing, intercompany settlements, and milestone invoicing",
       moneyOutDefaultPayeePlaceholder: "e.g. Tier-1 Component Supplier",
-      booksOverviewActionLabel: "Consolidated Statements",
-      booksOverviewActionRoute: "books.reports",
-      enterpriseDimensionLabel: "Plant / Profit Center / WBS",
       taxScheduleLabel: "Multi-Entity GAAP / IFRS Pack",
+    },
+    books: {
+      basis: "accrual",
+      moneyInTabs: ["invoices", "customers"],
+      moneyInShortcut: {
+        label: "Invoices & money in",
+        detail: "Customer invoices, milestone billing & intercompany settlements",
+      },
+      scheduleF: false,
+      importSources: ["quickbooks"],
+      expenseAccounts: ["6150"],
+      revenueAccounts: ["4000"],
+      cpaExtendedSchedules: false,
+      landedCost: true,
+      payrollForm: "941",
+      payrollCostCenter: "OPS-MAIN",
+      entityType: "c_corp",
+      customerTaxExempt: false,
+      invoiceLineIsService: false,
+      salesTaxCategory: "tangible_goods",
     },
   },
 };
@@ -466,10 +578,6 @@ export function getProfileConfig(
     profile === "cnc_job_shop" ||
     profile === "enterprise_mfg";
 
-  // Preserve offline preview default `"batch"` / `"routes"` on Money In for existing tests.
-  const defaultMoneyInTab = !isLive ? "routes" : spec.defaultMoneyInTab;
-  const defaultMoneyInSubtab = !isLive ? "batch" : spec.defaultMoneyInSubtab;
-
   return {
     profile,
     label: spec.label,
@@ -495,10 +603,8 @@ export function getProfileConfig(
     showHanaTabs,
     showMasterCountBadge: !isLive || spec.showMasterCountBadge,
     showFuelTaxCredit: !isLive || spec.showFuelTaxCredit,
-    showServiceCrmRoutes: !isLive || spec.showServiceCrmRoutes,
     showAdditive3dPrintTab: spec.showAdditive3dPrintTab,
-    defaultMoneyInTab,
-    defaultMoneyInSubtab,
+    books: spec.books,
     defaultCpaProfile: spec.defaultCpaProfile,
     cpaZipProfileParam: profile,
     destinationLabelOverrides: spec.destinationLabelOverrides,

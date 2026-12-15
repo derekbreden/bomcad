@@ -20,8 +20,10 @@ import { bomcadApi } from "../../api/client";
 import { DEMO_BILLS, type DemoVendorBill } from "../../data/demoWorkspace";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
+  countOf,
   fileToBase64,
   formatMoney,
+  formatShortDate,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -46,11 +48,16 @@ import {
   defaultTaxYear,
   TaxYearSelect,
 } from "./components/CompanyTaxInfoModal";
-import { ContactsBookPanel, extractMasterContacts } from "./components/ContactsBookPanel";
+import {
+  ContactPickerField,
+  ContactsBookPanel,
+  extractMasterContacts,
+} from "./components/ContactsBookPanel";
 import {
   ReceiptInboxPanel,
   type StagedPreviewReceipt,
 } from "./components/ReceiptInboxPanel";
+import { SearchSelect, pickDefaultAccount } from "./components/SearchSelect";
 import {
   NachaAchModal,
   NewVendorBillModal,
@@ -135,7 +142,7 @@ function extractLiveBills(raw: unknown): RichBillRow[] | null {
       amount,
       openAmount: String(b.open_amount ?? (st.includes("paid") ? "0.00" : amount)),
       status: st.includes("paid") ? "Paid" : "Open",
-      poRef: String(b.receipt_id ?? b.printed_reference ?? "—"),
+      poRef: String(b.printed_reference || b.po_id || "—"),
       category: String(b.offset_account ?? "5000"),
       is1099: Boolean(b.is_1099 ?? false),
       form1099Type: typeof b.form_1099_type === "string" ? b.form_1099_type : undefined,
@@ -306,8 +313,9 @@ export function MoneyOutView() {
       }),
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
   );
-  const isAgFarm = profileCfg.profile === "ag_farm";
-  const showLandedCostTab = !(isAgFarm && !showAllWorkspaces);
+  const booksDefaults = profileCfg.books;
+  const isAgFarm = booksDefaults.scheduleF;
+  const showLandedCostTab = booksDefaults.landedCost || showAllWorkspaces;
 
   const [subtab, setSubtab] = useState<"bills" | "checks" | "vendors" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -359,9 +367,7 @@ export function MoneyOutView() {
   );
   const [checkNumber, setCheckNumber] = useState("1048");
   const [checkDate, setCheckDate] = useState(todayIsoDate);
-  const [checkExpenseAccount, setCheckExpenseAccount] = useState(() =>
-    isAgFarm ? "6280" : "6300",
-  );
+  const [checkExpenseAccount, setCheckExpenseAccount] = useState(booksDefaults.expenseAccounts[0] ?? "");
   const [checkAmount, setCheckAmount] = useState(() => (isLiveServerConnected ? "" : "3850.00"));
   const [checkMemo, setCheckMemo] = useState(() =>
     isLiveServerConnected ? "" : "PO-4415 Type III Hard Anodize",
@@ -493,12 +499,9 @@ export function MoneyOutView() {
   const openBills = useMemo(() => bills.filter((b) => b.status !== "Paid"), [bills]);
   const liveChecks = useMemo(() => extractLiveChecks(checksQuery.data), [checksQuery.data]);
   const coaOptions = useMemo(() => extractCoaOptions(accountsQuery.data), [accountsQuery.data]);
-  const defaultCheckExpenseAcct =
-    isAgFarm || coaOptions.some((a) => a.code === "6280") ? "6280" : "6300";
+  const defaultCheckExpenseAcct = pickDefaultAccount(booksDefaults.expenseAccounts, coaOptions, "6");
   useEffect(() => {
-    setCheckExpenseAccount((prev) =>
-      prev === "6300" || prev === "6320" || prev === "6280" ? defaultCheckExpenseAcct : prev,
-    );
+    setCheckExpenseAccount(defaultCheckExpenseAcct);
   }, [activeTenant, defaultCheckExpenseAcct]);
   const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
   const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
@@ -689,7 +692,7 @@ export function MoneyOutView() {
         title:
           uploadedCount === 1
             ? `Uploaded receipt ${files[0].name}`
-            : `Uploaded ${uploadedCount} receipts to Shoebox Inbox`,
+            : `Uploaded ${countOf(uploadedCount, "receipt")} to Shoebox Inbox`,
         detail: isLiveServerConnected
           ? "Saved locally with side-by-side preview ready for review."
           : "Staged in Shoebox Receipt Inbox (preview mode).",
@@ -832,7 +835,7 @@ export function MoneyOutView() {
       );
       pushToast({
         tone: "ok",
-        title: `Downloaded ${ids.length} check(s) PDF`,
+        title: `Downloaded ${countOf(ids.length, "check")} as PDF`,
         detail: checkStock === "preprinted" ? "Pre-printed check stock layout." : "Blank check stock layout.",
       });
     } catch (err) {
@@ -938,7 +941,7 @@ export function MoneyOutView() {
           title: `Posted & Downloaded Check #${writtenCheckNum} (${formatMoney(totalAmt)})`,
           detail:
             selectedBillsForCheck.length > 0
-              ? `Settled ${selectedBillsForCheck.length} AP bill(s) via Dr 2100 / Cr ${checkBankAccount}.`
+              ? `Settled ${countOf(selectedBillsForCheck.length, "AP bill")} via Dr 2100 / Cr ${checkBankAccount}.`
               : `Posted Dr ${checkExpenseAccount.trim() || defaultCheckExpenseAcct} / Cr ${checkBankAccount} and downloaded check PDF.`,
         });
       } catch (err) {
@@ -1028,7 +1031,7 @@ export function MoneyOutView() {
         pushToast({
           tone: "ok",
           title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
-          detail: `Allocated ${allocationBasis.replace("_", " ")} across GR ${landedGrId} inventory layers (Dr 1300 / Cr 2110).`,
+          detail: `Allocated ${allocationBasis.replace("_", " ")} across the received inventory (Dr 1300 / Cr 2110).`,
         });
       } catch (err) {
         reportApiError(`Landed cost on ${landedPo}`, err);
@@ -1085,17 +1088,21 @@ export function MoneyOutView() {
       const missingW9Ids = Array.isArray(res.missing_w9_vendor_ids)
         ? (res.missing_w9_vendor_ids as unknown[]).map((id) => String(id)).filter(Boolean)
         : [];
+      const vendorNameById = new Map(
+        extractMasterContacts(vendorsQuery.data).map((v) => [v.id, v.name] as const),
+      );
+      const missingW9Names = missingW9Ids.map((id) => vendorNameById.get(id) ?? id);
       if (missingW9Ids.length > 0) {
         pushToast({
           tone: "warn",
-          title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear}) — ${missingW9Ids.length} vendor(s) missing W-9`,
-          detail: `${reportableCount} reportable vendor(s) included. Missing W-9 on file for: ${missingW9Ids.join(", ")}.`,
+          title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear}) — ${countOf(missingW9Ids.length, "vendor")} missing a W-9`,
+          detail: `${countOf(reportableCount, "reportable vendor")} included. Missing W-9 on file for: ${missingW9Names.join(", ")}.`,
         });
       } else {
         pushToast({
           tone: "ok",
           title: `Downloaded IRS 1099 IRIS ${format.toUpperCase()} (${taxYear})`,
-          detail: `${reportableCount} reportable vendor(s) exported from your company records.`,
+          detail: `${countOf(reportableCount, "reportable vendor")} exported from your company records.`,
         });
       }
     } catch (err) {
@@ -1108,15 +1115,10 @@ export function MoneyOutView() {
   const billColumns = useMemo<ColumnDef<RichBillRow, unknown>[]>(
     () => [
       {
-        accessorKey: "id",
-        header: "Bill ID",
-        cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {row.original.id}
-          </span>
-        ),
+        accessorKey: "vendor",
+        header: "Vendor",
+        cell: ({ row }) => <span className="cell-focal">{row.original.vendor}</span>,
       },
-      { accessorKey: "vendor", header: "Vendor" },
       {
         accessorKey: "poRef",
         header: "PO / Ref",
@@ -1180,7 +1182,7 @@ export function MoneyOutView() {
           if (b.status === "Paid") return null;
           return (
             <RowActionMenu
-              menuLabel={`Actions for bill ${b.id}`}
+              menuLabel={`Actions for the ${b.vendor} bill`}
               primary={{
                 label: "Pay Bill",
                 disabled: !caps.can_post_journal,
@@ -1258,7 +1260,7 @@ export function MoneyOutView() {
           type="button"
           className={`subtab${subtab === "bills" ? " active" : ""}`}
           onClick={() => setSubtab("bills")}
-          title={`${bills.length} bill${bills.length === 1 ? "" : "s"} · ${receiptCount} receipt${receiptCount === 1 ? "" : "s"}`}
+          title={`${countOf(bills.length, "bill")} · ${countOf(receiptCount, "receipt")}`}
         >
           <Receipt size={13} />
           <span>Bills & Receipts ({bills.length + receiptCount})</span>
@@ -1475,8 +1477,9 @@ export function MoneyOutView() {
                               }
                             }}
                           />
-                          <span className="mono" style={{ fontWeight: 600 }}>{b.id}</span>
-                          <span>{b.vendor}</span>
+                          <span style={{ fontWeight: 600 }}>{b.vendor}</span>
+                          {b.poRef && b.poRef !== "—" && <span className="mono">{b.poRef}</span>}
+                          {b.dueDate && <span>due {formatShortDate(b.dueDate)}</span>}
                           <span className="money">{formatMoney(b.openAmount)}</span>
                         </label>
                       );
@@ -1593,7 +1596,7 @@ export function MoneyOutView() {
       )}
 
       {subtab === "vendors" && (
-        <ContactsBookPanel kind="vendors" title="Vendors & Payees" isFarm={isAgFarm} />
+        <ContactsBookPanel kind="vendors" title="Vendors & Payees" />
       )}
 
       {subtab === "landed" && showLandedCostTab && (
@@ -1630,21 +1633,30 @@ export function MoneyOutView() {
                   </option>
                 ))}
               </datalist>
-              <datalist id="live-gr-list">
-                {liveGrs.map((g) => (
-                  <option key={g.receipt_id} value={g.receipt_id}>
-                    {g.receipt_id} ({g.po_id})
-                  </option>
-                ))}
-              </datalist>
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="lc-po">Purchase Order</label>
                   <input id="lc-po" list="live-po-list" className="input mono" value={landedPo} onChange={(e) => setLandedPo(e.target.value)} required />
                 </div>
                 <div className="field">
-                  <label htmlFor="lc-gr">Goods Receipt ID</label>
-                  <input id="lc-gr" list="live-gr-list" className="input mono" value={landedGrId} onChange={(e) => setLandedGrId(e.target.value)} required />
+                  <label htmlFor="lc-gr">Goods received</label>
+                  <SearchSelect
+                    id="lc-gr"
+                    value={landedGrId}
+                    onChange={setLandedGrId}
+                    options={liveGrs
+                      .filter((g) => !landedPo.trim() || g.po_id === landedPo.trim())
+                      .map((g) => ({
+                        value: g.receipt_id,
+                        label: g.part_id ? `${g.part_id} × ${g.quantity}` : "Goods received",
+                        detail: [`PO ${g.po_id}`, formatShortDate(g.date, true)].join(" · "),
+                        aside: formatMoney(g.total_cost),
+                      }))}
+                    placeholder="Search by part or date…"
+                    emptyText="Nothing received on this PO yet"
+                    required
+                    testId="landed-goods-receipt"
+                  />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-freight">Freight & Brokerage ($)</label>
@@ -1669,11 +1681,14 @@ export function MoneyOutView() {
                     <option value="by_weight">Proportional by Weight (kg)</option>
                   </select>
                 </div>
-                <div className="field">
-                  <label htmlFor="lc-vendor">Carrier / Broker Vendor ID (Optional)</label>
-                  <input id="lc-vendor" className="input mono" placeholder="e.g. V-DHL" value={freightVendorId} onChange={(e) => setFreightVendorId(e.target.value)} />
-                </div>
               </div>
+              <ContactPickerField
+                kind="vendors"
+                label="Carrier / broker (optional)"
+                selectedId={freightVendorId}
+                testId="landed-carrier-picker"
+                onSelect={(vendor) => setFreightVendorId(vendor.id)}
+              />
               <div>
                 <button type="submit" className="btn btn-primary" disabled={postingLanded || !(caps.can_manage_procurement || caps.can_post_journal)} data-testid="capitalize-landed-cost-btn">
                   {postingLanded ? "Allocating…" : "Capitalize onto Inventory Layers"}
@@ -1693,9 +1708,8 @@ export function MoneyOutView() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>GR ID</th>
-                      <th>PO ID</th>
                       <th>Date</th>
+                      <th>PO #</th>
                       <th>Part</th>
                       <th className="align-right">Qty</th>
                       <th className="align-right">Total Cost</th>
@@ -1711,11 +1725,8 @@ export function MoneyOutView() {
                           setLandedGrId(g.receipt_id);
                         }}
                       >
-                        <td className="mono" style={{ fontWeight: 700 }}>
-                          {g.receipt_id}
-                        </td>
+                        <td className="mono date-cell">{g.date}</td>
                         <td className="mono">{g.po_id}</td>
-                        <td className="mono">{g.date}</td>
                         <td className="mono">{g.part_id}</td>
                         <td className="align-right mono num">{g.quantity}</td>
                         <td className="align-right money">{formatMoney(g.total_cost)}</td>
@@ -1751,7 +1762,7 @@ export function MoneyOutView() {
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
                 <div>
-                  <strong>{missingW9Count} payee{missingW9Count === 1 ? "" : "s"} missing W-9</strong> — collect TIN/EIN and entity type for payees at or above {threshold1099Label} before filing {taxYear1099} 1099s.
+                  <strong>{countOf(missingW9Count, "payee")} missing a W-9</strong> — collect TIN/EIN and entity type for payees at or above {threshold1099Label} before filing {taxYear1099} 1099s.
                 </div>
               </div>
               {(caps.can_manage_finance_master || caps.can_post_journal) && (
@@ -1943,7 +1954,6 @@ export function MoneyOutView() {
           setCompanyTaxModalOpen(false);
           void queryClient.invalidateQueries({ queryKey: ["finance-1099-iris-preview", activeTenant] });
         }}
-        isFarm={isAgFarm}
       />
       <CheckbookWriteCheckModal open={writeCheckModalOpen} onClose={() => setWriteCheckModalOpen(false)} defaultBankAccount={checkBankAccount} bankAccounts={bankAccountOptions} allAccounts={checkbookCoaOptions} />
       <VoidCheckConfirmModal target={voidCheckTarget} onClose={() => setVoidCheckTarget(null)} />

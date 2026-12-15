@@ -3,14 +3,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Building2, CheckCircle2, Plus, Scale, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { countOf, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { getProfileConfig, type BooksEntityType } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { CompanyRecord } from "../../../types/domain";
-import { AccountSearchSelect } from "./AccountSearchSelect";
+import { AccountSearchSelect } from "./SearchSelect";
 
-export type CompanyEntityType = "sole_prop" | "llc" | "partnership" | "s_corp" | "c_corp";
-
-const VALID_ENTITY_TYPES = new Set<CompanyEntityType>([
+const VALID_ENTITY_TYPES = new Set<BooksEntityType>([
   "sole_prop",
   "llc",
   "partnership",
@@ -40,15 +39,15 @@ function taxProfileStorageKey(tenant: string, company?: string): string {
 function readStoredTaxProfile(
   tenant: string,
   company?: string,
-): { entityType?: CompanyEntityType; fiscalYearStartMonth?: number } {
+): { entityType?: BooksEntityType; fiscalYearStartMonth?: number } {
   try {
     const raw = localStorage.getItem(taxProfileStorageKey(tenant, company));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const entityType =
       typeof parsed.entityType === "string" &&
-      VALID_ENTITY_TYPES.has(parsed.entityType as CompanyEntityType)
-        ? (parsed.entityType as CompanyEntityType)
+      VALID_ENTITY_TYPES.has(parsed.entityType as BooksEntityType)
+        ? (parsed.entityType as BooksEntityType)
         : undefined;
     const month = Number(parsed.fiscalYearStartMonth);
     const fiscalYearStartMonth =
@@ -62,7 +61,7 @@ function readStoredTaxProfile(
 function writeStoredTaxProfile(
   tenant: string,
   company: string | undefined,
-  profile: { entityType: CompanyEntityType; fiscalYearStartMonth: number },
+  profile: { entityType: BooksEntityType; fiscalYearStartMonth: number },
 ): void {
   try {
     localStorage.setItem(taxProfileStorageKey(tenant, company), JSON.stringify(profile));
@@ -124,19 +123,14 @@ export function TaxYearSelect({
 export interface CompanyTaxInfoModalProps {
   open: boolean;
   onClose: () => void;
-  isFarm?: boolean;
   onSaved?: () => void;
 }
 
-export function CompanyTaxInfoModal({
-  open,
-  onClose,
-  isFarm = false,
-  onSaved,
-}: CompanyTaxInfoModalProps) {
+export function CompanyTaxInfoModal({ open, onClose, onSaved }: CompanyTaxInfoModalProps) {
   const {
     activeTenant,
     activeTenantObj,
+    activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
     pushToast,
@@ -144,6 +138,8 @@ export function CompanyTaxInfoModal({
   } = useAppState();
   const queryClient = useQueryClient();
   const companyCode = activeTenantObj?.companies?.[0];
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isFarm = booksDefaults.scheduleF;
 
   const brandingQuery = useQuery({
     queryKey: ["company-branding", activeTenant, companyCode],
@@ -172,7 +168,7 @@ export function CompanyTaxInfoModal({
 
   const [legalName, setLegalName] = useState("");
   const [taxId, setTaxId] = useState("");
-  const [entityType, setEntityType] = useState<CompanyEntityType>(isFarm ? "sole_prop" : "llc");
+  const [entityType, setEntityType] = useState<BooksEntityType>(booksDefaults.entityType);
   const [fiscalYearStartMonth, setFiscalYearStartMonth] = useState<number>(1);
   const [street, setStreet] = useState("");
   const [city, setCity] = useState("");
@@ -191,7 +187,7 @@ export function CompanyTaxInfoModal({
       typeof serverMonth === "number" && serverMonth >= 1 && serverMonth <= 12
         ? serverMonth
         : (stored.fiscalYearStartMonth ?? 1);
-    setEntityType(stored.entityType ?? (isFarm ? "sole_prop" : "llc"));
+    setEntityType(stored.entityType ?? booksDefaults.entityType);
     setFiscalYearStartMonth(resolvedMonth);
     if (b) {
       setLegalName(b.legal_name ?? activeTenantObj?.legal_name ?? "");
@@ -219,7 +215,7 @@ export function CompanyTaxInfoModal({
     activeTenant,
     companyCode,
     activeTenantObj?.legal_name,
-    isFarm,
+    booksDefaults.entityType,
   ]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -370,7 +366,7 @@ export function CompanyTaxInfoModal({
               className="select"
               data-testid="company-tax-entity-type"
               value={entityType}
-              onChange={(e) => setEntityType(e.target.value as CompanyEntityType)}
+              onChange={(e) => setEntityType(e.target.value as BooksEntityType)}
             >
               <option value="sole_prop">
                 {isFarm ? "Sole Proprietorship (Schedule F)" : "Sole Proprietorship (Schedule C)"}
@@ -648,7 +644,7 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
       pushToast({
         tone: "ok",
         title: `Posted Opening Balances (${formatMoney(totals.debits)})`,
-        detail: `${cleaned.length} Balance Sheet account(s) initialized as of ${date}.`,
+        detail: `${countOf(cleaned.length, "Balance Sheet account")} initialized as of ${date}.`,
       });
       onClose();
     } catch (err) {
@@ -691,16 +687,6 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="ob-entry-id">Reference ID</label>
-            <input
-              id="ob-entry-id"
-              className="input mono"
-              value={entryId}
-              onChange={(e) => setEntryId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="ob-date">Opening Date</label>
             <input

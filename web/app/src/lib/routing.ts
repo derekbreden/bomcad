@@ -86,18 +86,19 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "ops.inventory": "ops.inventory",
   "operations/inventory": "ops.inventory",
   "operations/remnants": "ops.inventory",
-  "operations/purchasing": "ops.inventory",
-  "operations/purchase-orders": "ops.inventory",
   "operations/stock": "ops.inventory",
   "inventory": "ops.inventory",
   "remnants": "ops.inventory",
-  "purchasing": "ops.inventory",
-  "purchase-orders": "ops.inventory",
   "stock": "ops.inventory",
   "wms": "ops.inventory",
   "wms-pm": "ops.inventory",
   "operations/wms-pm": "ops.inventory",
   "warehouse": "ops.inventory",
+  "ops.purchasing": "ops.purchasing",
+  "operations/purchasing": "ops.purchasing",
+  "operations/purchase-orders": "ops.purchasing",
+  "purchasing": "ops.purchasing",
+  "purchase-orders": "ops.purchasing",
   "ops.mes": "ops.mes",
   "operations/mes": "ops.mes",
   "mes": "ops.mes",
@@ -132,6 +133,9 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "operations/sap-atp": "ops.sales",
   "cpq": "ops.sales",
   "configurator": "ops.sales",
+  "ops.escalations": "ops.escalations",
+  "operations/escalations": "ops.escalations",
+  "escalations": "ops.escalations",
   "ops.master": "ops.master",
   "operations/master": "ops.master",
   "operations/master-data": "ops.master",
@@ -202,10 +206,14 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
 };
 
 const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
-  "operations/purchasing": { "bomcad.inventory.tab": "purchasing" },
-  "operations/purchase-orders": { "bomcad.inventory.tab": "purchasing" },
-  "purchasing": { "bomcad.inventory.tab": "purchasing" },
-  "purchase-orders": { "bomcad.inventory.tab": "purchasing" },
+  "ops.purchasing": {},
+  "operations/purchasing": {},
+  "operations/purchase-orders": {},
+  "purchasing": {},
+  "purchase-orders": {},
+  "ops.escalations": {},
+  "operations/escalations": {},
+  "escalations": {},
   "operations/issues": {},
   "engineering/issues": {},
   "issues": {},
@@ -245,8 +253,12 @@ const ECO_FOCUS_ALIASES = new Set([
 function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
   const base = ROUTE_NAV_HINTS[aliasKey];
   if (!base) return undefined;
-  if (recordId && base["bomcad.inventory.tab"] === "purchasing") {
-    return { ...base, "bomcad.inventory.focusPoId": recordId };
+  const destination = ROUTE_ALIAS_MAP[aliasKey];
+  if (recordId && destination === "ops.purchasing") {
+    return { "bomcad.purchasing.focusPoId": recordId };
+  }
+  if (recordId && destination === "ops.escalations") {
+    return { "bomcad.escalations.focusId": recordId };
   }
   if (recordId && (aliasKey === "issues" || aliasKey === "operations/issues" || aliasKey === "engineering/issues")) {
     return { "bomcad.issues.focusIssueKey": recordId };

@@ -919,8 +919,7 @@ export function IntegrationsImportView() {
           queryClient.invalidateQueries({ queryKey: ["hana-sales-orders", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["hana-finance-ledgers", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
-        ]);
+            ]);
         const sc = (res.scorecard ?? {}) as Record<string, unknown>;
         const imported = Number(sc.tables_imported ?? 0);
         const discovered = Number(sc.tables_discovered ?? imported);
@@ -1133,8 +1132,7 @@ export function IntegrationsImportView() {
         queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["master", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
@@ -2422,7 +2420,7 @@ export function IntegrationsImportView() {
               <label>Upload SAP CSV Tables (T001.csv, MARA.csv, ACDOCA.csv, ...)</label>
               <label className="btn" style={{ cursor: "pointer", width: "fit-content" }}>
                 <Upload size={13} />
-                <span>Select CSV Files ({Object.keys(hanaCsvTables).length} staged)</span>
+                <span>Select CSV Files ({Object.keys(hanaCsvTables).length} selected)</span>
                 <input
                   type="file"
                   accept=".csv"

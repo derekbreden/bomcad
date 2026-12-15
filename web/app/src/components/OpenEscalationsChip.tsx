@@ -62,20 +62,10 @@ export function OpenEscalationsChip({
       className={className ?? "btn btn-ghost btn-sm"}
       data-testid="open-escalations-chip"
       onClick={() => {
-        if (!defaultFilterDepartment) {
-          try {
-            sessionStorage.removeItem("bomcad.sales.escalationDept");
-          } catch {
-            // ignore storage access issues
-          }
+        if (defaultFilterDepartment) {
+          emitNavHints({ "bomcad.escalations.department": defaultFilterDepartment });
         }
-        emitNavHints({
-          "bomcad.sales.tab": "escalations",
-          ...(defaultFilterDepartment
-            ? { "bomcad.sales.escalationDept": defaultFilterDepartment }
-            : {}),
-        });
-        navigate("ops.sales");
+        navigate("ops.escalations");
       }}
       style={{
         display: "inline-flex",
@@ -87,7 +77,7 @@ export function OpenEscalationsChip({
         borderColor: "color-mix(in srgb, var(--warning, #d97706) 28%, var(--border-subtle))",
         background: "color-mix(in srgb, var(--warning, #d97706) 8%, var(--bg-surface))",
       }}
-      title="Open Escalations Hub"
+      title="Open Escalations"
     >
       <span
         aria-hidden="true"

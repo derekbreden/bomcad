@@ -28,14 +28,16 @@ import {
 } from "../../data/demoWorkspace";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
+  countOf,
   fileToBase64,
   formatMoney,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../lib/nativeBridge";
-import { getProfileConfig } from "../../lib/profiles";
+import { getProfileConfig, type BooksMoneyInTab } from "../../lib/profiles";
 import {
   loadOfflineRouteCache,
   saveOfflineRouteCache,
@@ -48,7 +50,6 @@ import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
 import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
 import {
-  AgDomainQuickPanel,
   CreateEstimateModal,
   CreateInvoiceModal,
   CreditMemoRmaModal,
@@ -404,7 +405,6 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     activeTenant,
     activeTenantObj,
     activeTenantProfile,
-    hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -420,22 +420,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const canWriteEstimates = caps.can_write_sales || canPostAr;
   const queryClient = useQueryClient();
 
-  const profileCfg = useMemo(
-    () =>
-      getProfileConfig(activeTenantProfile, {
-        isLive: isLiveServerConnected,
-        hasHanaSandbox: hanaMeta.active,
-      }),
-    [activeTenantProfile, isLiveServerConnected, hanaMeta.active],
-  );
+  const moneyInTabs = getProfileConfig(activeTenantProfile).books.moneyInTabs;
+  const isAgFarm = moneyInTabs.includes("farm");
+  const showServiceTabs = moneyInTabs.includes("batch");
 
-  const isAgFarm = activeTenantProfile === "ag_farm";
-  const defaultTab: "batch" | "invoices" | "customers" | "farm" | "visits" | "crm" =
-    profileCfg.defaultMoneyInTab === "routes" ? "batch" : "invoices";
-
-  const [subtab, setSubtab] = useState<
-    "batch" | "invoices" | "customers" | "farm" | "visits" | "crm"
-  >(defaultTab);
+  const [subtab, setSubtab] = useState<BooksMoneyInTab>(moneyInTabs[0]);
   const [convertingEstId, setConvertingEstId] = useState<string | null>(null);
   const [convertedSoByEstimateId, setConvertedSoByEstimateId] = useState<Record<string, string>>(
     {},
@@ -446,10 +435,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [cachedOfflineCustomers, setCachedOfflineCustomers] = useState<LiveServiceCustomer[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  // Sync default Money In tab cleanly when switching tenant/profile/live connectivity
   useEffect(() => {
-    setSubtab(profileCfg.defaultMoneyInTab === "routes" ? "batch" : "invoices");
-  }, [activeTenant, profileCfg.defaultMoneyInTab]);
+    setSubtab(moneyInTabs[0]);
+  }, [activeTenant, moneyInTabs]);
+
+  useNavHintListener(() => {
+    const requested = consumeNavHint("bomcad.books.moneyInTab");
+    const tab = moneyInTabs.find((t) => t === requested);
+    if (tab) setSubtab(tab);
+  });
 
   // Transactional drawers
   const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
@@ -707,7 +701,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         setBatchConfirmOpen(false);
         pushToast({
           tone: "ok",
-          title: `Batched ${filterIds.length} completed visit(s) (${formatMoney(batchTotal)})`,
+          title: `Batched ${countOf(filterIds.length, "completed visit")} (${formatMoney(batchTotal)})`,
           detail: `Batch ${batchId} posted to customer invoices.`,
         });
       } catch (err) {
@@ -722,13 +716,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     const total = batchTotal;
     const newInvoice: RichInvoiceRow = {
       id: `INV-BATCH-${todayIsoDate().replace(/-/g, "")}`,
-      customer: `Friday Batch (${count} recurring properties)`,
+      customer: `Friday Batch (${countOf(count, "recurring property", "recurring properties")})`,
       issueDate: todayIsoDate(),
       dueDate: todayIsoDate(),
       total: total.toFixed(2),
       balanceDue: total.toFixed(2),
       status: "Open",
-      source: `Friday Batch (${count} routes)`,
+      source: `Friday Batch (${countOf(count, "route")})`,
     };
     setPreviewInvoices((prev) => [newInvoice, ...prev]);
     setPreviewRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
@@ -736,8 +730,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     setBatching(false);
     pushToast({
       tone: "ok",
-      title: `Batched ${count} properties (${formatMoney(total)})`,
-      detail: `Created ${count} customer invoices in preview mode.`,
+      title: `Batched ${countOf(count, "property", "properties")} (${formatMoney(total)})`,
+      detail: `Created ${countOf(count, "customer invoice")} in preview mode.`,
     });
   };
 
@@ -780,7 +774,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       pushToast({
         tone: "ok",
         title: `Created Sales Order ${fallbackSoId} from Estimate ${est.estimate_id}`,
-        detail: `${conversionLines.length} line(s) on plant ${plantId} (${currency}) — preview mode.`,
+        detail: `${countOf(conversionLines.length, "line")} on plant ${plantId} (${currency}) — preview mode.`,
       });
       return;
     }
@@ -811,7 +805,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       pushToast({
         tone: "ok",
         title: `Created Sales Order ${createdSoId}`,
-        detail: `Converted ${est.estimate_id} (${conversionLines.length} line${conversionLines.length === 1 ? "" : "s"}, plant ${resolvedPlant}, ${currency}) to a confirmed Sales Order.`,
+        detail: `Converted ${est.estimate_id} (${countOf(conversionLines.length, "line")}, plant ${resolvedPlant}, ${currency}) to a confirmed Sales Order.`,
       });
     } catch (err) {
       reportApiError(`Convert estimate ${est.estimate_id} to Sales Order`, err);
@@ -954,8 +948,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         accessorKey: "id",
         header: "Invoice",
         cell: ({ row }) => (
-          <div style={{ whiteSpace: "nowrap" }}>
-            <div className="mono" style={{ fontWeight: 700 }}>
+          <div>
+            <div className="mono nowrap" style={{ fontWeight: 700 }}>
               {row.original.id}
             </div>
             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -967,21 +961,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       {
         accessorKey: "customer",
         header: "Customer",
-        cell: ({ row }) => (
-          <span
-            style={{
-              display: "inline-block",
-              maxWidth: 155,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              verticalAlign: "bottom",
-            }}
-            title={row.original.customer}
-          >
-            {row.original.customer}
-          </span>
-        ),
+        cell: ({ row }) => <span>{row.original.customer}</span>,
       },
       {
         accessorKey: "dueDate",
@@ -1164,7 +1144,6 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     [],
   );
 
-  const showServiceTabs = profileCfg.showServiceCrmRoutes;
   const nativeCameraAvailable = hasNativeReceiptCamera();
 
   return (
@@ -1172,9 +1151,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">
-            {isLiveServerConnected && !showServiceTabs
-              ? "Money In — Invoices, Estimates, Deposits & Settlements"
-              : "Money In — Billing, Invoices & Field Visits"}
+            {isAgFarm
+              ? "Money In — Grain Sales, Invoices & Deposits"
+              : showServiceTabs
+                ? "Money In — Billing, Invoices & Field Visits"
+                : "Money In — Invoices, Estimates, Deposits & Settlements"}
           </h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
@@ -1252,70 +1233,38 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         </div>
       </div>
 
-      {isAgFarm && subtab !== "farm" && <AgDomainQuickPanel />}
-
       <div className="subtabs" role="tablist">
-        {showServiceTabs && (
+        {moneyInTabs.map((tab) => (
           <button
+            key={tab}
             type="button"
-            className={`subtab${subtab === "batch" ? " active" : ""}`}
-            onClick={() => setSubtab("batch")}
+            className={`subtab${subtab === tab ? " active" : ""}`}
+            onClick={() => setSubtab(tab)}
+            data-testid={`tab-money-in-${tab}`}
           >
-            <CheckCheck size={13} />
-            <span>Friday Batch Billing ({batchReadyCount})</span>
+            {tab === "batch" && <CheckCheck size={13} />}
+            {tab === "invoices" && <FileText size={13} />}
+            {tab === "farm" && <Sprout size={13} />}
+            {(tab === "customers" || tab === "crm") && <Users size={13} />}
+            {tab === "visits" && <Truck size={13} />}
+            <span>
+              {tab === "batch"
+                ? `Friday Batch Billing (${batchReadyCount})`
+                : tab === "invoices"
+                  ? `Invoices & Credit Memos (${invoices.length})`
+                  : tab === "farm"
+                    ? "Farm Registers"
+                    : tab === "customers"
+                      ? "Customers"
+                      : tab === "visits"
+                        ? `Offline Field Visits (${offlineSync.queued.length} queued)`
+                        : "Service CRM & Profitability"}
+            </span>
           </button>
-        )}
-        <button
-          type="button"
-          className={`subtab${subtab === "invoices" ? " active" : ""}`}
-          onClick={() => setSubtab("invoices")}
-        >
-          <FileText size={13} />
-          <span>Invoices & Credit Memos ({invoices.length})</span>
-        </button>
-        {isAgFarm && (
-          <button
-            type="button"
-            className={`subtab${subtab === "farm" ? " active" : ""}`}
-            onClick={() => setSubtab("farm")}
-            data-testid="tab-farm-registers"
-          >
-            <Sprout size={13} />
-            <span>Farm Registers</span>
-          </button>
-        )}
-        <button
-          type="button"
-          className={`subtab${subtab === "customers" ? " active" : ""}`}
-          onClick={() => setSubtab("customers")}
-          data-testid="tab-customers"
-        >
-          <Users size={13} />
-          <span>Customers</span>
-        </button>
-        {showServiceTabs && (
-          <>
-            <button
-              type="button"
-              className={`subtab${subtab === "visits" ? " active" : ""}`}
-              onClick={() => setSubtab("visits")}
-            >
-              <Truck size={13} />
-              <span>Offline Field Visits ({offlineSync.queued.length} queued)</span>
-            </button>
-            <button
-              type="button"
-              className={`subtab${subtab === "crm" ? " active" : ""}`}
-              onClick={() => setSubtab("crm")}
-            >
-              <Users size={13} />
-              <span>Service CRM & Profitability</span>
-            </button>
-          </>
-        )}
+        ))}
       </div>
 
-      {subtab === "batch" && showServiceTabs && (
+      {subtab === "batch" && (
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">Recurring Service Routes Ready for Friday Batch</h2>
@@ -1490,13 +1439,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         </div>
       )}
 
-      {subtab === "farm" && isAgFarm && <FarmRegistersPanel />}
+      {subtab === "farm" && <FarmRegistersPanel />}
 
       {subtab === "customers" && (
-        <ContactsBookPanel kind="customers" title="Customers & Buyers" isFarm={isAgFarm} />
+        <ContactsBookPanel kind="customers" title="Customers & Buyers" />
       )}
 
-      {subtab === "visits" && showServiceTabs && (
+      {subtab === "visits" && (
         <div className="grid-2">
           <form className="card" onSubmit={(e) => void handleRecordVisit(e)}>
             <div className="card-header">
@@ -1549,13 +1498,19 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="visit-crew">Crew ID</label>
+                  <label htmlFor="visit-crew">Crew</label>
                   <input
                     id="visit-crew"
                     className="input mono"
+                    list="money-in-crews"
                     value={visitCrew}
                     onChange={(e) => setVisitCrew(e.target.value)}
                   />
+                  <datalist id="money-in-crews">
+                    {[...new Set(effectiveRawRoutes.map((r) => r.assigned_crew_id).filter(Boolean))].map((crew) => (
+                      <option key={crew} value={crew} />
+                    ))}
+                  </datalist>
                 </div>
                 <div className="field">
                   <label htmlFor="visit-mins">Duration (min) / Mileage</label>
@@ -1846,7 +1801,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         </div>
       )}
 
-      {subtab === "crm" && showServiceTabs && (
+      {subtab === "crm" && (
         <ServiceCrmPanel
           customers={effectiveCustomers}
           routes={effectiveRawRoutes}
@@ -1881,17 +1836,20 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             <div className="modal-body">
               <div className="banner banner-info">
                 Generates and posts invoices for all{" "}
-                <strong>{batchReadyCount} completed recurring properties</strong> in one batch.
+                <strong>
+                  {countOf(batchReadyCount, "completed recurring property", "completed recurring properties")}
+                </strong>{" "}
+                in one batch.
               </div>
               <div className="inspector-kv">
                 <span className="inspector-k">Properties Selected</span>
-                <span className="inspector-v mono num">{batchReadyCount} routes</span>
+                <span className="inspector-v mono num">{countOf(batchReadyCount, "route")}</span>
                 <span className="inspector-k">Total Batch Revenue</span>
                 <span className="inspector-v money" style={{ fontWeight: 700 }}>
                   {formatMoney(batchTotal)}
                 </span>
                 <span className="inspector-k">GL Posting</span>
-                <span className="inspector-v mono">Dr 1200 AR / Cr 4050 Service Rev</span>
+                <span className="inspector-v mono">Dr 1200 AR / Cr Service Revenue</span>
               </div>
             </div>
             <div className="modal-footer">
@@ -1905,7 +1863,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 disabled={batching}
                 data-testid="confirm-friday-batch-btn"
               >
-                {batching ? "Posting Batch…" : `Post All ${batchReadyCount} Invoices`}
+                {batching
+                  ? "Posting Batch…"
+                  : batchReadyCount === 1
+                    ? "Post 1 Invoice"
+                    : `Post All ${countOf(batchReadyCount, "Invoice")}`}
               </button>
             </div>
           </div>

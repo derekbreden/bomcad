@@ -339,7 +339,7 @@ export function AgentConnectModal() {
             <div className="banner banner-info" style={{ padding: "8px 10px" }}>
               <ShieldCheck size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
               <span style={{ fontSize: "var(--text-xs)" }}>
-                Connected tools receive a draft-only token (<code className="mono">bca_</code>). They can read workspace records and stage drafts in Pending Review, while posting transactions and closing periods always require your approval.
+                Connected tools receive a draft-only token (<code className="mono">bca_</code>). They can read workspace records and stage drafts in Approvals, while posting transactions and closing periods always require your approval.
               </span>
             </div>
 

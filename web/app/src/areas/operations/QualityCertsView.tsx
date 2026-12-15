@@ -17,7 +17,9 @@ import {
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
+import { LinkedIssues } from "../issues/LinkedIssues";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
+import { RecordLink, useOpenRecord } from "../../components/RecordLink";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { BomcadApiError, bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -33,9 +35,10 @@ import {
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
+  countOf,
 } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -288,12 +291,12 @@ export function QualityCertsView() {
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
-    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
   const [showSapCodes] = useShowSapCodes();
   const caps = useCapabilities();
+  const openRecord = useOpenRecord();
   const canManageQuality = !isLiveServerConnected || caps.can_manage_quality;
   const canVerifyCloseCapa = useMemo(() => {
     if (!isLiveServerConnected) return true;
@@ -1801,7 +1804,7 @@ export function QualityCertsView() {
         title: `Downloaded Merged Cert Packet (${res.filename})`,
         detail:
           cert.mtrCount > 0
-            ? `Includes signed CoC, AS9102 FAI, and ${cert.mtrCount} persisted MTR PDF(s).`
+            ? `Includes the signed CoC, the AS9102 FAI, and ${countOf(cert.mtrCount, "mill test report")}.`
             : "Includes signed CoC and AS9102 FAI.",
       });
     } catch (err) {
@@ -2661,8 +2664,7 @@ export function QualityCertsView() {
                               label: `Open Linked ${linkedEco}`,
                               testId: `ncr-linked-eco-${ncrId}`,
                               onClick: () => {
-                                emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
-                                navigate("eng.eco");
+                                openRecord("eco", linkedEco);
                               },
                             },
                           ]
@@ -2955,9 +2957,7 @@ export function QualityCertsView() {
                           8D: {completed8d}/8
                         </span>
                         {linkedNcrs.map((nid) => (
-                          <span key={nid} className="badge badge-orange mono">
-                            {nid}
-                          </span>
+                          <RecordLink key={nid} kind="ncr" id={nid} />
                         ))}
                         {linkedEco && (
                           <button
@@ -2965,8 +2965,7 @@ export function QualityCertsView() {
                             className="badge badge-teal mono"
                             style={{ cursor: "pointer", border: "none" }}
                             onClick={() => {
-                              emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
-                              navigate("eng.eco");
+                              openRecord("eco", linkedEco);
                             }}
                           >
                             {linkedEco} ↗
@@ -3000,8 +2999,7 @@ export function QualityCertsView() {
                             style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
                             data-testid={`capa-linked-eco-${capaId}`}
                             onClick={() => {
-                              emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
-                              navigate("eng.eco");
+                              openRecord("eco", linkedEco);
                             }}
                           >
                             Open Linked {linkedEco}
@@ -3275,7 +3273,7 @@ export function QualityCertsView() {
                         },
                         { label: "AS9102 FAI", value: cert.faiStatus },
                         {
-                          label: "Persisted MTR PDFs",
+                          label: "Mill test reports",
                           value: cert.mtrCount > 0 ? `${cert.mtrCount} linked in vault` : "None uploaded",
                           tone: cert.mtrCount > 0 ? "green" : "neutral",
                         },
@@ -3357,7 +3355,7 @@ export function QualityCertsView() {
 
           <div className="card">
             <div className="card-header">
-              <h2 className="card-title">ISO 17025 Gauge Calibration Registry</h2>
+              <h2 className="card-title">Gauge calibration</h2>
               <span className={`badge ${overdueGaugeCount > 0 ? "badge-red" : dueSoonGaugeCount > 0 ? "badge-orange" : "badge-green"}`}>
                 {overdueGaugeCount} Overdue · {dueSoonGaugeCount} Due Soon
               </span>
@@ -3592,7 +3590,7 @@ export function QualityCertsView() {
             {planImportDrawingFileId && (
               <div style={{ fontSize: "var(--text-xs)", color: "var(--accent)", marginTop: 4 }}>
                 {selectedDrawingBalloonsQuery.isLoading
-                  ? "Checking persisted balloons on selected drawing…"
+                  ? "Reading the drawing's balloons…"
                   : `${selectedDrawingBalloonsQuery.data?.balloons?.length ?? 0} balloon(s) will be imported automatically into this inspection plan and AS9102 Form 3.`}
               </div>
             )}
@@ -4537,8 +4535,7 @@ export function QualityCertsView() {
                       const ecoId = verifyCapaTarget.linked_eco_id!;
                       setVerifyCapaTarget(null);
                       setVerifyCapaError(null);
-                      emitNavHints({ "bomcad.eco.focusEcoId": ecoId });
-                      navigate("eng.eco");
+                      openRecord("eco", ecoId);
                     }}
                   >
                     Open {verifyCapaTarget.linked_eco_id} in Engineering
@@ -4609,6 +4606,17 @@ export function QualityCertsView() {
           </div>
         }
       >
+        {capa8dTarget && (
+          <div style={{ marginBottom: 14 }}>
+            <LinkedIssues
+              kind="capa"
+              id={capa8dTarget.capa_id || capa8dTarget.id || ""}
+              label={capa8dTarget.root_cause}
+              onOpenIssue={() => setCapa8dTarget(null)}
+              testId="capa-linked-issues"
+            />
+          </div>
+        )}
         <form id="capa-8d-form" onSubmit={(e) => void handleSaveCapa8d(e)} className="form-grid">
           {capa8dTarget && readRecordPlant(capa8dTarget) && (
             <div style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 6 }}>
@@ -4868,11 +4876,19 @@ export function QualityCertsView() {
               >
                 <div>
                   <div style={{ color: "var(--text-muted)" }}>Part ID</div>
-                  <div className="mono" style={{ fontWeight: 650 }}>{detailNcr.part_id}</div>
+                  <RecordLink kind="part" id={detailNcr.part_id} onOpen={() => setDetailNcrId(null)} />
                 </div>
                 <div>
                   <div style={{ color: "var(--text-muted)" }}>Work Order</div>
-                  <div className="mono">{detailNcr.work_order_id || "—"}</div>
+                  {detailNcr.work_order_id ? (
+                    <RecordLink
+                      kind="work_order"
+                      id={detailNcr.work_order_id}
+                      onOpen={() => setDetailNcrId(null)}
+                    />
+                  ) : (
+                    <div className="mono">—</div>
+                  )}
                 </div>
                 {detailNcrPlant && (
                   <div>
@@ -4945,19 +4961,9 @@ export function QualityCertsView() {
                 <strong style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                   ENGINEERING &amp; CAPA LINKS
                 </strong>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
                   {linkedEco ? (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setDetailNcrId(null);
-                        emitNavHints({ "bomcad.eco.focusEcoId": linkedEco });
-                        navigate("eng.eco");
-                      }}
-                    >
-                      <span className="mono">Open {linkedEco} ↗</span>
-                    </button>
+                    <RecordLink kind="eco" id={linkedEco} onOpen={() => setDetailNcrId(null)} />
                   ) : canManageQuality ? (
                     <button
                       type="button"
@@ -4970,21 +4976,7 @@ export function QualityCertsView() {
                   ) : null}
                   {linkedCapas.map((c) => {
                     const cid = c.capa_id || c.id || "";
-                    return (
-                      <button
-                        key={cid}
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          setDetailNcrId(null);
-                          hasExplicitSubtabRef.current = true;
-                          setSubtab("capas");
-                          setFocusedCapaId(cid);
-                        }}
-                      >
-                        <span className="mono">{cid}</span>
-                      </button>
-                    );
+                    return <RecordLink key={cid} kind="capa" id={cid} onOpen={() => setDetailNcrId(null)} />;
                   })}
                   {canManageQuality && (
                     <button
@@ -5001,6 +4993,14 @@ export function QualityCertsView() {
                   )}
                 </div>
               </div>
+
+              <LinkedIssues
+                kind="ncr"
+                id={ncrId}
+                label={detailNcr.description}
+                onOpenIssue={() => setDetailNcrId(null)}
+                testId="ncr-linked-issues"
+              />
             </div>
           );
         })()}

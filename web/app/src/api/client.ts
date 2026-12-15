@@ -50,7 +50,6 @@ import type {
   CadFitRequest,
   CadFitRuleDto,
   CadFitRunsListResponse,
-  CadMaterialsOverlayResponse,
   CadPrintRequest,
   CancelOrderRequest,
   ClockAction,
@@ -633,6 +632,28 @@ export async function apiDownloadBinary(
  * (`#loopback_token=...`), exchanges it for an HttpOnly session cookie via
  * `/api/auth/loopback-exchange`, and scrubs the token from the browser URL bar.
  */
+const LOOPBACK_SESSION_KEY = "bomcad.loopbackSession";
+
+/**
+ * Whether this browser was signed in by the one-time link the server prints. The link's token is
+ * scrubbed from the address after it is exchanged, so a reload carries only the session cookie.
+ */
+export function hadLoopbackSession(): boolean {
+  try {
+    return localStorage.getItem(LOOPBACK_SESSION_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function forgetLoopbackSession(): void {
+  try {
+    localStorage.removeItem(LOOPBACK_SESSION_KEY);
+  } catch {
+    // Storage may be unavailable; the server's cookie still decides.
+  }
+}
+
 export async function attemptLoopbackExchange(): Promise<{
   exchanged: boolean;
   user?: { user_id: string; email: string; display_name: string };
@@ -667,6 +688,11 @@ export async function attemptLoopbackExchange(): Promise<{
       body: { token },
     });
 
+    try {
+      localStorage.setItem(LOOPBACK_SESSION_KEY, "1");
+    } catch {
+      // Storage may be unavailable; this load is still signed in.
+    }
     // Scrub sensitive loopback token from the address bar immediately.
     if (url.searchParams.has("loopback_token")) {
       url.searchParams.delete("loopback_token");
@@ -869,7 +895,10 @@ export const bomcadApi = {
       method: "POST",
       body: { email, display_name: displayName, password },
     }),
-  logout: () => apiRequest<{ logged_out: boolean }>("/auth/logout", { method: "POST" }),
+  logout: () => {
+    forgetLoopbackSession();
+    return apiRequest<{ logged_out: boolean }>("/auth/logout", { method: "POST" });
+  },
 
   // Tenants & Overview (Scope Level 2)
   listTenants: () => apiRequest<{ tenants: TenantSummary[] }>("/tenants"),
@@ -2267,11 +2296,6 @@ export const bomcadApi = {
       method: "POST",
       body: payload,
     }),
-  getCadMaterialsOverlay: (tenant: string, query?: { file_id?: string; company?: string }) =>
-    apiRequest<CadMaterialsOverlayResponse>(
-      `/tenants/${encodeURIComponent(tenant)}/cad/materials-stock-overlay`,
-      { query },
-    ),
   cadCncAnalyze: (tenant: string, payload: Record<string, unknown>) =>
     apiRequest<Record<string, unknown>>(`/tenants/${encodeURIComponent(tenant)}/cad/cnc-analyze`, {
       method: "POST",
@@ -2409,7 +2433,7 @@ export const bomcadApi = {
       { method: "POST", body },
     ),
 
-  // Wave 3 ProposalBus, Deterministic Analyzers, External Integrations & Migrations
+  // Approval requests, analyzers that add to them, external integrations and migrations
   listProposals: (tenant: string, query?: { area?: string; status?: string; company?: string }) =>
     apiRequest<{
       count?: number;

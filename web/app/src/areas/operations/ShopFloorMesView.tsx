@@ -35,6 +35,7 @@ import {
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
+  countOf,
 } from "../../lib/format";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
@@ -1084,7 +1085,7 @@ export function ShopFloorMesView() {
       if (releasedCount > 0) {
         pushToast({
           tone: "ok",
-          title: `Released ${releasedCount} work order(s)`,
+          title: `Released ${countOf(releasedCount, "work order")}`,
           detail: firstBlockedJob
             ? `Opened missing-parts check for ${firstBlockedJob.workOrderId} which is short of stock.`
             : "Selected planned orders are now released to the shop floor.",
@@ -1105,7 +1106,7 @@ export function ShopFloorMesView() {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Traveler PDF preview for ${selectedJobs.length} work order(s)`,
+        title: `Traveler PDF preview for ${countOf(selectedJobs.length, "work order")}`,
         detail: "Connect to your workspace to download signed QR shop traveler PDFs.",
       });
       return;
@@ -1131,7 +1132,7 @@ export function ShopFloorMesView() {
       if (downloaded > 0) {
         pushToast({
           tone: "ok",
-          title: `Downloaded ${downloaded} QR Traveler PDF(s)`,
+          title: `Downloaded ${countOf(downloaded, "QR Traveler PDF")}`,
         });
       }
     } finally {
@@ -1641,7 +1642,7 @@ export function ShopFloorMesView() {
         title: `Issued material kit to ${job.workOrderId}`,
         detail:
           unissuedLines.length > 0
-            ? `${unissuedLines.length} component line(s) issued ${fromLabel} to WIP.`
+            ? `${countOf(unissuedLines.length, "component line")} issued ${fromLabel} to WIP.`
             : `BOM reservations issued ${fromLabel} to WIP.`,
       });
     } catch (err) {
@@ -1715,7 +1716,7 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "ok",
         title: `Updated components & priority for ${editingCompJob.workOrderId}`,
-        detail: `${cleaned.length} component line(s)${effectiveRush ? " · Marked RUSH" : ""}.`,
+        detail: `${countOf(cleaned.length, "component line")}${effectiveRush ? " · Marked RUSH" : ""}.`,
       });
       setEditingCompJob(null);
     } catch (err) {
@@ -2223,7 +2224,7 @@ export function ShopFloorMesView() {
             ...(job.salesOrderId ? [{ label: "Sales Order", value: job.salesOrderId, mono: true }] : []),
             { label: "Due Date", value: job.dueDate || "—", mono: true },
             { label: "Start Date", value: job.startDate || "—", mono: true },
-            { label: "Components", value: `${job.components.length} line(s)`, mono: true },
+            { label: "Components", value: `${countOf(job.components.length, "line")}`, mono: true },
           ],
         },
         {
@@ -3056,7 +3057,7 @@ export function ShopFloorMesView() {
                         {job.dueDate ? formatShortDate(job.dueDate) : "Not scheduled"}
                       </div>
                       <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        {job.components.length} component(s) · {job.isRush ? "Rush" : formatStatusLabel(job.priority)}
+                        {countOf(job.components.length, "component")} · {job.isRush ? "Rush" : formatStatusLabel(job.priority)}
                       </div>
                     </div>
                     <div>

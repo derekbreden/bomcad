@@ -14,7 +14,7 @@ import {
   type EngineeringPart,
 } from "../../data/demoWorkspace";
 import { formatEnumLabel } from "../../lib/enumLabels";
-import { arrayBufferToBase64, formatDualLength, formatMoney } from "../../lib/format";
+import { arrayBufferToBase64, countOf, formatDualLength, formatMoney } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 
@@ -274,7 +274,7 @@ function parseLivePrintResponse(
       : Number((filamentGrams / (FFF_MATERIALS[fallbackParams.material].densityGcm3 * 2.405)).toFixed(1));
 
   // Read material_cost and machine_cost directly from the server when provided; fall back to exact rate formulas.
-  // Round sub-components to exact cents and sum them so Mat + Machine ALWAYS equals Per-Unit Print Cost to the penny.
+  // Material and machine cost are each rounded to the cent, and their sum is the per-unit print cost.
   const serverMatCost = parseFiniteNonNegative(summaryObj.material_cost ?? res.material_cost);
   const serverMachineCost = parseFiniteNonNegative(summaryObj.machine_cost ?? res.machine_cost);
   const materialCostPerUnit = roundCents(
@@ -373,8 +373,7 @@ function parseDfmResponse(res: Record<string, unknown>): DfmSolidSummary | null 
 }
 
 /**
- * Honest local G-code block parser (zero fabricated `2.2 + idx * 1.4` cycle times!).
- * Cycle time stays `null` until computed by Rust `/cad/nc-analyze`.
+ * Reads tool changes from G-code blocks. Cycle time stays `null` until `/cad/nc-analyze` computes it.
  */
 function parseLocalNcHonest(source: string): {
   tools: NcToolRow[];
@@ -781,7 +780,7 @@ export function CncGcodeView() {
       pushToast({
         tone: "ok",
         title: "Haas / Fanuc NC program analyzed",
-        detail: `${mappedTools.length} tools extracted${
+        detail: `${countOf(mappedTools.length, "tool")} found${
           typeof analysis.estimated_cycle_time_min === "number"
             ? ` · ${analysis.estimated_cycle_time_min.toFixed(2)} min estimated cycle`
             : ""
@@ -929,8 +928,8 @@ export function CncGcodeView() {
       tone: "ok",
       title: `Loaded ${file.name}`,
       detail: isLiveServerConnected
-        ? "Click Analyze Program to compute exact cycle time and CAD SHA-256 staleness on the server."
-        : `${local.tools.length} tool changes detected.`,
+        ? "Analyze the program for its cycle time and to check it against the current CAD model."
+        : `${countOf(local.tools.length, "tool change")} found.`,
     });
   };
 
@@ -1057,8 +1056,8 @@ export function CncGcodeView() {
   const displayedHoles = dfmResult?.holeCount ?? part?.holeCount ?? null;
   const displayedSetups = dfmResult?.setupCount ?? part?.setupCount ?? null;
 
-  // Keep displayed Mat + Machine ALWAYS equal to Per-Unit Print Cost to the exact penny,
-  // updating immediately whenever Filament Cost ($/kg), Printer + Energy ($/hr), or Parts / Build Plate change.
+  // Material plus machine cost equals the per-unit print cost to the cent, and follows the filament
+  // cost, printer rate and parts per plate as they change.
   const displayedPrintEstimate = useMemo<FffPrintEstimate | null>(() => {
     if (!printEstimate) return null;
     const ratesUnchanged =
@@ -1183,7 +1182,7 @@ export function CncGcodeView() {
             items: [
               { label: "Filament", value: FFF_MATERIALS[parsed.material].name },
               { label: "Nozzle / Layer", value: `${parsed.nozzleMm.toFixed(2)} mm / ${parsed.layerHeightMm.toFixed(2)} mm`, mono: true },
-              { label: "Infill / Layers", value: `${parsed.infillPct}% · ${parsed.layerCount} layers`, mono: true },
+              { label: "Infill / Layers", value: `${parsed.infillPct}% · ${countOf(parsed.layerCount, "layer")}`, mono: true },
               { label: "Filament Mass", value: `${parsed.filamentGrams.toFixed(1)} g (${parsed.filamentMeters.toFixed(1)} m)`, mono: true },
               { label: "Print Time / Unit", value: formatDurationMinutes(parsed.printTimeMinutes), mono: true },
               { label: "Material Cost", value: formatMoney(parsed.materialCostPerUnit), mono: true },
@@ -1415,8 +1414,8 @@ export function CncGcodeView() {
             {displayedHoles !== null ? `${displayedHoles} holes` : "—"}
           </span>
           <span className="kpi-sub">
-            {dfmResult ? `${dfmResult.pocketCount} pockets · ` : "Drilled & tapped · "}
-            {tools.length} tools
+            {dfmResult ? `${countOf(dfmResult.pocketCount, "pocket")} · ` : "Drilled & tapped · "}
+            {countOf(tools.length, "tool")}
           </span>
         </div>
         <div className="kpi-card">
@@ -1461,7 +1460,7 @@ export function CncGcodeView() {
         </div>
       )}
 
-      {/* CAM-vs-CAD SHA-256 Staleness Verification */}
+      {/* Whether the program was posted from the current CAD model */}
       <div
         data-testid="nc-staleness-banner"
         className={`banner ${
@@ -1488,20 +1487,18 @@ export function CncGcodeView() {
         <div>
           <strong>
             {staleness.status === "stale"
-              ? "CAM Program Stale vs Current CAD Revision — Repost Required"
+              ? "Program was posted from an older CAD model — repost it"
               : staleness.status === "missing_embedded_digest"
-                ? "Missing Embedded CAD SHA-256 Digest in NC Header"
+                ? "Program doesn't record which CAD model it was posted from"
                 : staleness.status === "unverified"
-                  ? "Run Analyze Program to Verify NC Toolpath Against CAD SHA-256"
-                  : "CAM Toolpath Verified Against Current CAD Revision"}
+                  ? "Analyze the program to check it against the current CAD model"
+                  : "Program matches the current CAD model"}
           </strong>
-          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-            {staleness.status === "stale" && staleness.embedded
-              ? `Embedded: ${staleness.embedded.slice(0, 16)}… · Expected: ${(staleness.expected ?? part?.cadSha256 ?? "").slice(0, 24)}…`
-              : part?.cadSha256
-                ? `Expected CAD digest: ${part.cadSha256.slice(0, 24)}…`
-                : "No CAD SHA-256 digest stored on selected item."}
-          </div>
+          {!part?.cadSha256 && (
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              This part has no CAD model on record.
+            </div>
+          )}
         </div>
       </div>
 
@@ -1512,7 +1509,7 @@ export function CncGcodeView() {
               <Cpu size={14} />
               <span>Toolpath Breakdown</span>
             </h2>
-            <span className="badge badge-teal mono">{tools.length} ops</span>
+            <span className="badge badge-teal mono">{countOf(tools.length, "op")}</span>
           </div>
           <DataTable
             data={tools}
@@ -1744,7 +1741,7 @@ export function CncGcodeView() {
                 </div>
                 <div className="kpi-card">
                   <span className="kpi-label">Slicing Profile</span>
-                  <span className="kpi-value mono num">{displayedPrintEstimate.layerCount} layers</span>
+                  <span className="kpi-value mono num">{countOf(displayedPrintEstimate.layerCount, "layer")}</span>
                   <span className="kpi-sub mono">
                     {displayedPrintEstimate.material} · {displayedPrintEstimate.nozzleMm.toFixed(2)}mm / {displayedPrintEstimate.layerHeightMm.toFixed(2)}mm · {displayedPrintEstimate.infillPct}%
                   </span>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -21,24 +21,10 @@ import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { triggerBlobDownload } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { canRaiseEscalation } from "../../lib/permissions";
+import { RECORD_KIND_LABELS, type RecordKind } from "../../lib/records";
+import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { InspectedRecord } from "../../types/domain";
-
-export interface SalesEscalationsPanelProps {
-  tenant: string;
-  company: string;
-  isLiveServerConnected: boolean;
-  focusEscalationId?: string | null;
-  onFocusConsumed?: () => void;
-  autoOpenCreate?: boolean;
-  initialCreateDepartment?: string | null;
-  onAutoOpenCreateConsumed?: () => void;
-  onOpenOrder: (orderId: string) => void;
-  onOpenProposal: (proposalId: string) => void;
-  onInspect: (rec: InspectedRecord) => void;
-  onToast: (toast: { tone: "ok" | "warn" | "error" | "info"; title: string; detail?: string }) => void;
-  onError: (context: string, err: unknown) => void;
-}
 
 interface HubAssignee {
   user_id: string;
@@ -153,15 +139,6 @@ function resolveDepartmentFilterKey(raw: string | null): DepartmentKey | null {
   return null;
 }
 
-function normalizeRoleKey(raw: string): string {
-  return raw
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
 const ENTITY_KINDS = [
   { value: "pre_order", label: "Pre-order" },
   { value: "sales_order", label: "Sales Order" },
@@ -175,6 +152,27 @@ const ENTITY_KINDS = [
 ] as const;
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+const OPENABLE_ENTITY_KINDS: ReadonlySet<string> = new Set<RecordKind>([
+  "sales_order",
+  "quote",
+  "customer",
+  "purchase_order",
+  "work_order",
+  "eco",
+  "ncr",
+]);
+
+/** The record an escalation is about, when it is one a person can open. */
+function linkedRecord(item: { entity_kind?: string; entity_id?: string | null }): {
+  kind: RecordKind;
+  id: string;
+} | null {
+  const kind = (item.entity_kind ?? "").trim();
+  const id = (item.entity_id ?? "").trim();
+  if (!id || !OPENABLE_ENTITY_KINDS.has(kind)) return null;
+  return { kind: kind as RecordKind, id };
+}
 
 function deptLabel(dept?: string | null): string {
   switch ((dept ?? "").toLowerCase()) {
@@ -292,43 +290,20 @@ function isTerminalEscalationStatus(status?: string): boolean {
   return normalized === "resolved" || normalized === "closed";
 }
 
-export function SalesEscalationsPanel({
-  tenant,
-  company,
-  isLiveServerConnected,
-  focusEscalationId,
-  onFocusConsumed,
-  autoOpenCreate,
-  initialCreateDepartment,
-  onAutoOpenCreateConsumed,
-  onOpenOrder,
-  onInspect,
-  onToast,
-  onError,
-}: SalesEscalationsPanelProps) {
-  const { activeRoles } = useAppState();
+export function EscalationsView() {
+  const {
+    activeTenant: tenant,
+    activeTenantObj,
+    activeRoles,
+    isLiveServerConnected,
+    inspect: onInspect,
+    pushToast: onToast,
+    reportApiError: onError,
+  } = useAppState();
+  const company = activeTenantObj?.companies?.[0] ?? "US01";
   const caps = useCapabilities();
-  const normalizedRoles = useMemo(
-    () => activeRoles.map(normalizeRoleKey).filter(Boolean),
-    [activeRoles],
-  );
-  const isAuditor =
-    !caps.is_admin &&
-    ((normalizedRoles.length > 0 && normalizedRoles.every((r) => r === "auditor")) ||
-      (!caps.is_agent && !caps.can_write_draft));
-  const canMutateEscalations =
-    !caps.is_agent &&
-    !isAuditor &&
-    (caps.can_write_draft ||
-      caps.can_write_sales ||
-      caps.can_edit_engineering_master ||
-      caps.can_edit_planning_params ||
-      caps.can_manage_procurement ||
-      caps.can_post_stock ||
-      caps.can_release_production ||
-      caps.can_manage_quality ||
-      caps.can_manage_finance_master ||
-      caps.is_admin);
+  const openRecord = useOpenRecord();
+  const canMutateEscalations = canRaiseEscalation(caps, activeRoles);
   const queryClient = useQueryClient();
 
   const [department, setDepartment] = useState<DepartmentKey>("All");
@@ -370,30 +345,17 @@ export function SalesEscalationsPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useNavHintListener(() => {
-    const deptHint = consumeNavHint("bomcad.sales.escalationDept");
-    const resolved = resolveDepartmentFilterKey(deptHint);
-    if (resolved) {
-      setDepartment(resolved);
-    }
-  });
-
-  useEffect(() => {
-    if (!focusEscalationId) return;
-    setSelectedId(focusEscalationId);
-    onFocusConsumed?.();
-  }, [focusEscalationId, onFocusConsumed]);
-
-  useEffect(() => {
-    if (!autoOpenCreate) return;
-    if (canMutateEscalations) {
-      const resolved = resolveDepartmentFilterKey(initialCreateDepartment ?? null);
-      if (resolved && resolved !== "All") {
-        setNewDept(resolved);
-      }
+    const deptHint = resolveDepartmentFilterKey(consumeNavHint("bomcad.escalations.department"));
+    if (deptHint) setDepartment(deptHint);
+    const focusId = consumeNavHint("bomcad.escalations.focusId");
+    if (focusId) setSelectedId(focusId);
+    const createHint = consumeNavHint("bomcad.escalations.create");
+    if (createHint !== null && canMutateEscalations) {
+      const createDept = resolveDepartmentFilterKey(createHint);
+      if (createDept && createDept !== "All") setNewDept(createDept);
       setCreateOpen(true);
     }
-    onAutoOpenCreateConsumed?.();
-  }, [autoOpenCreate, initialCreateDepartment, canMutateEscalations, onAutoOpenCreateConsumed]);
+  });
 
   const handleDownloadAttachment = async (att: HubAttachment) => {
     setDownloadingAttachmentId(att.id);
@@ -791,8 +753,31 @@ export function SalesEscalationsPanel({
   const isTerminal = isTerminalEscalationStatus(detail?.status);
 
   return (
+    <>
+      <div className="page-header">
+        <div className="page-header-left">
+          <h1 className="page-title">Escalations</h1>
+        </div>
+        {canMutateEscalations && (
+          <div className="page-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="escalations-new-btn"
+              disabled={!isLiveServerConnected}
+              onClick={() => {
+                if (department !== "All") setNewDept(department);
+                setCreateOpen(true);
+              }}
+            >
+              <Plus size={14} />
+              <span>New Escalation</span>
+            </button>
+          </div>
+        )}
+      </div>
     <div
-      data-testid="sales-escalations-panel"
+      data-testid="escalations-view"
       style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
     >
       {/* Department, Overdue, Pre-order, and Status Filter Bar */}
@@ -888,18 +873,6 @@ export function SalesEscalationsPanel({
           >
             <RefreshCw size={13} />
           </button>
-          {canMutateEscalations && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="escalations-new-btn"
-              disabled={!isLiveServerConnected}
-              onClick={() => setCreateOpen(true)}
-            >
-              <Plus size={13} />
-              <span>New Escalation</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -957,28 +930,11 @@ export function SalesEscalationsPanel({
                   Clear filters
                 </button>
               )}
-              {canMutateEscalations && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="escalations-empty-create-btn"
-                  disabled={!isLiveServerConnected}
-                  onClick={() => {
-                    if (department !== "All") {
-                      setNewDept(department);
-                    }
-                    setCreateOpen(true);
-                  }}
-                >
-                  <Plus size={13} />
-                  <span>Log escalation</span>
-                </button>
-              )}
             </div>
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table" data-testid="hub-escalations-table">
+            <table className="data-table stack-on-phone" data-testid="hub-escalations-table">
               <thead>
                 <tr>
                   <th>Ticket &amp; Subject</th>
@@ -1069,14 +1025,15 @@ export function SalesEscalationsPanel({
                             onClick: () => setSelectedId(item.id),
                           }}
                           overflow={[
-                            ...(item.entity_kind === "sales_order" && item.entity_id
-                              ? [
-                                  {
-                                    label: `Open Order ${item.entity_id}`,
-                                    onClick: () => onOpenOrder(item.entity_id!),
-                                  },
-                                ]
-                              : []),
+                            ...((record) =>
+                              record
+                                ? [
+                                    {
+                                      label: `Open ${RECORD_KIND_LABELS[record.kind].toLowerCase()} ${record.id}`,
+                                      onClick: () => openRecord(record.kind, record.id),
+                                    },
+                                  ]
+                                : [])(linkedRecord(item)),
                             {
                               label: "Inspect in Side Panel",
                               onClick: () => inspectTicket(item),
@@ -1346,18 +1303,23 @@ export function SalesEscalationsPanel({
                 <span className="cell-muted" style={{ fontSize: "11.5px" }}>
                   Opened by {detail.created_by_name} · {formatTs(detail.created_at)}
                 </span>
-                {detail.entity_kind === "sales_order" && detail.entity_id && (
-                  <button
-                    type="button"
-                    className="btn-link"
-                    onClick={() => {
-                      setSelectedId(null);
-                      onOpenOrder(detail.entity_id!);
-                    }}
-                  >
-                    Open Sales Order {detail.entity_id} <ArrowRight size={11} style={{ verticalAlign: "-1px" }} />
-                  </button>
-                )}
+                {(() => {
+                  const record = linkedRecord(detail);
+                  if (!record) return null;
+                  return (
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => {
+                        setSelectedId(null);
+                        openRecord(record.kind, record.id);
+                      }}
+                    >
+                      Open {RECORD_KIND_LABELS[record.kind].toLowerCase()} {record.id}{" "}
+                      <ArrowRight size={11} style={{ verticalAlign: "-1px" }} />
+                    </button>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1836,5 +1798,6 @@ export function SalesEscalationsPanel({
         )}
       </DrawerModal>
     </div>
+    </>
   );
 }

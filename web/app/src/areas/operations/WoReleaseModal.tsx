@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Play, ShoppingCart } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { parseDecimal, todayIsoDate, countOf } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -120,8 +120,7 @@ export function WoReleaseModal({
   const handleOrderMissingParts = () => {
     if (!report || report.missing_parts.length === 0) return;
     emitNavHints({
-      "bomcad.inventory.tab": "purchasing",
-      "bomcad.inventory.orderMissingParts": JSON.stringify(
+      "bomcad.purchasing.orderMissingParts": JSON.stringify(
         report.missing_parts.map((mp) => ({
           part_id: mp.part_id,
           description: mp.description,
@@ -131,7 +130,7 @@ export function WoReleaseModal({
       ),
     });
     onClose();
-    navigate("ops.inventory");
+    navigate("ops.purchasing");
   };
 
   const handleConfirmRelease = async (e: React.FormEvent) => {
@@ -154,7 +153,7 @@ export function WoReleaseModal({
         tone: hasMissingParts ? "warn" : "ok",
         title: `Released Work Order ${job.workOrderId}`,
         detail: hasMissingParts
-          ? `Released with missing-parts override (${missingCount} component(s) still short).`
+          ? `Released with missing-parts override (${countOf(missingCount, "component")} still short).`
           : `All components verified available — ready for shop-floor kitting and execution.`,
       });
       onClose();
@@ -247,7 +246,7 @@ export function WoReleaseModal({
                     <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
                     <div>
                       <strong>
-                        {missingCount} component(s) short of available stock
+                        {countOf(missingCount, "component")} short of available stock
                       </strong>
                       <div style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
                         Missing:{" "}
@@ -266,7 +265,7 @@ export function WoReleaseModal({
                   <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                     <CheckCircle2 size={15} />
                     <span>
-                      <strong>All {report.total_components} component(s) available.</strong> Ready to release to the shop floor.
+                      <strong>All {countOf(report.total_components, "component")} available.</strong> Ready to release to the shop floor.
                     </span>
                   </div>
                 </div>

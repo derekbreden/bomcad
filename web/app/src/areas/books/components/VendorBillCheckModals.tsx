@@ -1,16 +1,20 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Plus, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi } from "../../../api/client";
 import {
+  countOf,
   formatMoney,
+  formatShortDate,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
 } from "../../../lib/format";
+import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
-import { ContactPickerField } from "./ContactsBookPanel";
+import { ContactPickerField, contactIdForName } from "./ContactsBookPanel";
+import { SearchSelect, pickDefaultAccount, type SearchSelectOption } from "./SearchSelect";
 
 interface BillDraftLine {
   id: string;
@@ -41,34 +45,61 @@ export function NewVendorBillModal({
   coaAccounts,
   defaultPayeePlaceholder,
 }: NewVendorBillModalProps) {
-  const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantProfile,
+    isLiveServerConnected,
+    liveAuthenticated,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const queryClient = useQueryClient();
-  const isAgFarm = activeTenantProfile === "ag_farm";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isAgFarm = booksDefaults.scheduleF;
 
-  const defaultExpenseAccount = useMemo(() => {
-    const preferred = isAgFarm
-      ? ["6280", "6170", "6300", "6100"]
-      : ["6300", "6100", "6280", "6200"];
-    for (const code of preferred) {
-      if (coaAccounts.some((a) => a.code === code)) return code;
-    }
-    const firstExp = coaAccounts.find((a) => a.code.startsWith("6") || a.code.startsWith("5"));
-    return firstExp?.code ?? (isAgFarm ? "6280" : "6300");
-  }, [coaAccounts, isAgFarm]);
+  const goodsReceiptsQuery = useQuery({
+    queryKey: ["books-po-receipts", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts_po.list", {}),
+    enabled: liveAuthenticated && open && !isAgFarm,
+    retry: false,
+  });
+  const goodsReceiptOptions = useMemo<SearchSelectOption[]>(() => {
+    const raw: unknown = goodsReceiptsQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { receipts?: unknown }).receipts)
+        ? (raw as { receipts: unknown[] }).receipts
+        : [];
+    return (list as Array<Record<string, unknown>>).map((g) => {
+      const id = String(g.receipt_id ?? g.gr_id ?? "");
+      return {
+        value: id,
+        label: g.part_id ? `${String(g.part_id)} × ${String(g.quantity ?? "")}` : "Goods received",
+        detail: [g.po_id ? `PO ${String(g.po_id)}` : null, g.date ? formatShortDate(String(g.date), true) : null]
+          .filter(Boolean)
+          .join(" · "),
+        aside: formatMoney(String(g.total_cost ?? "0")),
+      };
+    });
+  }, [goodsReceiptsQuery.data]);
+
+  const defaultExpenseAccount = useMemo(
+    () => pickDefaultAccount(booksDefaults.expenseAccounts, coaAccounts, "6"),
+    [coaAccounts, booksDefaults.expenseAccounts],
+  );
 
   const today = useMemo(() => todayIsoDate(), []);
   const [billId, setBillId] = useState(() => `BILL-${today.replace(/-/g, "")}-01`);
   const [date, setDate] = useState(today);
   const [dueDate, setDueDate] = useState(() => addDaysIso(today, 30));
-  const [vendorId, setVendorId] = useState("V-001");
+  const [vendorId, setVendorId] = useState("");
   const [vendorName, setVendorName] = useState("");
   const [printedRef, setPrintedRef] = useState("");
   const [receiptId, setReceiptId] = useState("");
   const [description, setDescription] = useState("");
   const [finalReceiptMatch, setFinalReceiptMatch] = useState(false);
   const [lines, setLines] = useState<BillDraftLine[]>([
-    { id: "bl-1", account_code: isAgFarm ? "6280" : "6300", amount: "0.00", memo: "", enterprise: "" },
+    { id: "bl-1", account_code: defaultExpenseAccount, amount: "0.00", memo: "", enterprise: "" },
   ]);
   const [submitting, setSubmitting] = useState(false);
 
@@ -114,11 +145,11 @@ export function NewVendorBillModal({
       bill_id: billId.trim(),
       date,
       due_date: dueDate || undefined,
-      vendor_id: vendorId.trim() || "V-001",
-      vendor_name: vendorName.trim() || vendorId.trim(),
+      vendor_id: vendorId.trim() || contactIdForName("vendors", vendorName),
+      vendor_name: vendorName.trim(),
       printed_reference: printedRef.trim() || billId.trim(),
       ...(receiptId.trim() ? { receipt_id: receiptId.trim() } : {}),
-      description: description.trim() || `Vendor Bill ${billId.trim()}`,
+      description: description.trim() || `Vendor bill from ${vendorName.trim() || "vendor"}`,
       lines: cleanedLines,
       final_receipt_match: finalReceiptMatch,
     };
@@ -126,7 +157,7 @@ export function NewVendorBillModal({
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Recorded Vendor Bill ${billId} (${formatMoney(totalAmount)})`,
+        title: `Recorded the ${vendorName.trim() || "vendor"} bill (${formatMoney(totalAmount)})`,
         detail: "Cr 2100 Accounts Payable — Preview mode.",
       });
       onClose();
@@ -143,12 +174,12 @@ export function NewVendorBillModal({
       ]);
       pushToast({
         tone: "ok",
-        title: `Posted Vendor Bill ${billId} (${formatMoney(totalAmount)})`,
-        detail: `Credited GL 2100 AP across ${cleanedLines.length} line(s).`,
+        title: `Posted the ${vendorName.trim() || "vendor"} bill (${formatMoney(totalAmount)})`,
+        detail: `Credited GL 2100 AP across ${countOf(cleanedLines.length, "line")}.`,
       });
       onClose();
     } catch (err) {
-      reportApiError(`Record vendor bill ${billId}`, err);
+      reportApiError(`Record the ${vendorName.trim() || "vendor"} bill`, err);
     } finally {
       setSubmitting(false);
     }
@@ -197,16 +228,6 @@ export function NewVendorBillModal({
         </datalist>
 
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="vb-id">Bill ID</label>
-            <input
-              id="vb-id"
-              className="input mono"
-              value={billId}
-              onChange={(e) => setBillId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="vb-ref">Vendor Invoice #</label>
             <input
@@ -261,16 +282,6 @@ export function NewVendorBillModal({
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="vb-vendor-id">Vendor ID</label>
-            <input
-              id="vb-vendor-id"
-              className="input mono"
-              value={vendorId}
-              onChange={(e) => setVendorId(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
             <label htmlFor="vb-vendor-name">Vendor Name</label>
             <input
               id="vb-vendor-name"
@@ -283,13 +294,15 @@ export function NewVendorBillModal({
           </div>
           {!isAgFarm && (
             <div className="field">
-              <label htmlFor="vb-gr-id">Goods Receipt ID (Clears 2110, Optional)</label>
-              <input
+              <label htmlFor="vb-gr-id">Goods received on this bill (optional)</label>
+              <SearchSelect
                 id="vb-gr-id"
-                className="input mono"
-                placeholder="e.g. GR-2026-01"
                 value={receiptId}
-                onChange={(e) => setReceiptId(e.target.value)}
+                onChange={setReceiptId}
+                options={goodsReceiptOptions}
+                placeholder="Search by PO, part or date…"
+                emptyText="No goods receipts waiting for a bill"
+                testId="vendor-bill-goods-receipt"
               />
             </div>
           )}
@@ -446,7 +459,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
     setPaymentId(`APPAY-${bill.id}-${Date.now().toString().slice(-4)}`);
     setDate(todayIsoDate());
     setAmount(parseDecimal(bill.amount).toFixed(2));
-    setReference(`Bill payment ${bill.id}`);
+    setReference(`Bill payment ${bill.vendor}`);
   }, [open, bill]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -461,7 +474,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
+        title: `Paid the ${bill.vendor} bill (${formatMoney(amtNum)})`,
         detail: `Dr 2100 AP / Cr ${payFromAccount} — Preview mode.`,
       });
       onClose();
@@ -487,12 +500,12 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       ]);
       pushToast({
         tone: "ok",
-        title: `Paid Vendor Bill ${bill.id} (${formatMoney(amtNum)})`,
+        title: `Paid the ${bill.vendor} bill (${formatMoney(amtNum)})`,
         detail: `Dr 2100 Accounts Payable / Cr ${payFromAccount}.`,
       });
       onClose();
     } catch (err) {
-      reportApiError(`Pay bill ${bill.id}`, err);
+      reportApiError(`Pay the ${bill.vendor} bill`, err);
     } finally {
       setSubmitting(false);
     }
@@ -503,7 +516,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       open={open && Boolean(bill)}
       onClose={onClose}
       title="Pay Vendor Bill (Dr 2100 AP)"
-      subtitle={bill ? `${bill.id} · ${bill.vendor}` : undefined}
+      subtitle={bill ? `${bill.vendor} · ${formatMoney(bill.amount)}` : undefined}
       width="sm"
       testId="pay-bill-drawer"
       footer={
@@ -527,16 +540,6 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <div className="field">
-          <label htmlFor="pb-id">Payment ID</label>
-          <input
-            id="pb-id"
-            className="input mono"
-            value={paymentId}
-            onChange={(e) => setPaymentId(e.target.value)}
-            required
-          />
-        </div>
         <div className="field">
           <label htmlFor="pb-date">Payment Date</label>
           <input
@@ -599,16 +602,50 @@ export function PurchaseOrderModal({
   mode,
   defaultPoId,
 }: PurchaseOrderModalProps) {
-  const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
-    useAppState();
-  const isAgFarm = activeTenantProfile === "ag_farm";
+  const {
+    activeTenant,
+    activeTenantProfile,
+    isLiveServerConnected,
+    liveAuthenticated,
+    pushToast,
+    reportApiError,
+  } = useAppState();
+  const isAgFarm = getProfileConfig(activeTenantProfile).books.scheduleF;
   const queryClient = useQueryClient();
+
+  const posQuery = useQuery({
+    queryKey: ["books-pos", activeTenant],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.po.list", {}),
+    enabled: liveAuthenticated && open && mode === "receive",
+    retry: false,
+  });
+  const openPoOptions = useMemo<SearchSelectOption[]>(() => {
+    const raw: unknown = posQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { purchase_orders?: unknown }).purchase_orders)
+        ? (raw as { purchase_orders: unknown[] }).purchase_orders
+        : [];
+    return (list as Array<Record<string, unknown>>)
+      .filter((po) => !String(po.status ?? "").toLowerCase().includes("closed"))
+      .map((po) => {
+        const id = String(po.po_id ?? po.id ?? "");
+        return {
+          value: id,
+          label: String(po.vendor_name ?? "Supplier"),
+          detail: [`PO ${id}`, po.date ? formatShortDate(String(po.date), true) : null, po.part_id ? String(po.part_id) : null]
+            .filter(Boolean)
+            .join(" · "),
+          aside: formatMoney(String(po.total_amount ?? "0")),
+        };
+      });
+  }, [posQuery.data]);
 
   const [poId, setPoId] = useState(() => defaultPoId || `PO-${todayIsoDate().replace(/-/g, "")}`);
   const [receiptId, setReceiptId] = useState(() => `GR-${todayIsoDate().replace(/-/g, "")}-01`);
   const [date, setDate] = useState(todayIsoDate);
-  const [vendorId, setVendorId] = useState("V-SUPPLIER");
-  const [vendorName, setVendorName] = useState("Primary Supplier");
+  const [vendorId, setVendorId] = useState("");
+  const [vendorName, setVendorName] = useState("");
   const [partId, setPartId] = useState("PART-001");
   const [description, setDescription] = useState("Production Components");
   const [lotId, setLotId] = useState(() => `LOT-${todayIsoDate().replace(/-/g, "")}`);
@@ -627,7 +664,7 @@ export function PurchaseOrderModal({
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: mode === "create" ? `Created PO ${poId}` : `Received PO ${poId} (${receiptId})`,
+        title: mode === "create" ? `Created PO ${poId}` : `Received PO ${poId}`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -640,7 +677,7 @@ export function PurchaseOrderModal({
         await bomcadApi.booksOp(activeTenant, "books.po.create", {
           po_id: poId.trim(),
           date,
-          vendor_id: vendorId.trim(),
+          vendor_id: vendorId.trim() || contactIdForName("vendors", vendorName),
           vendor_name: vendorName.trim(),
           lines: [
             {
@@ -678,7 +715,7 @@ export function PurchaseOrderModal({
         title:
           mode === "create"
             ? `Created Purchase Order ${poId}`
-            : `Posted Goods Receipt ${receiptId} for ${poId}`,
+            : `Received the goods on PO ${poId}`,
         detail:
           mode === "create"
             ? "Purchase order saved and ready for receiving."
@@ -735,27 +772,28 @@ export function PurchaseOrderModal({
       >
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="po-m-id">Purchase Order ID</label>
-            <input
-              id="po-m-id"
-              className="input mono"
-              value={poId}
-              onChange={(e) => setPoId(e.target.value)}
-              required
-            />
-          </div>
-          {mode === "receive" && (
-            <div className="field">
-              <label htmlFor="po-m-gr">Goods Receipt ID</label>
+            <label htmlFor="po-m-id">{mode === "create" ? "PO #" : "Purchase order"}</label>
+            {mode === "create" ? (
               <input
-                id="po-m-gr"
+                id="po-m-id"
                 className="input mono"
-                value={receiptId}
-                onChange={(e) => setReceiptId(e.target.value)}
+                value={poId}
+                onChange={(e) => setPoId(e.target.value)}
                 required
               />
-            </div>
-          )}
+            ) : (
+              <SearchSelect
+                id="po-m-id"
+                value={poId}
+                onChange={setPoId}
+                options={openPoOptions}
+                placeholder="Search by vendor, PO or part…"
+                emptyText="No open purchase orders"
+                required
+                testId="receive-po-choice"
+              />
+            )}
+          </div>
           <div className="field">
             <label htmlFor="po-m-date">Date</label>
             <input
@@ -769,16 +807,18 @@ export function PurchaseOrderModal({
         </div>
 
         {mode === "create" && (
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="po-m-vid">Vendor ID</label>
-              <input
-                id="po-m-vid"
-                className="input mono"
-                value={vendorId}
-                onChange={(e) => setVendorId(e.target.value)}
-              />
-            </div>
+          <>
+            <ContactPickerField
+              kind="vendors"
+              label="Saved Vendor (Optional)"
+              selectedId={vendorId}
+              selectedName={vendorName}
+              testId="po-vendor-picker"
+              onSelect={(vendor) => {
+                setVendorId(vendor.id);
+                setVendorName(vendor.name);
+              }}
+            />
             <div className="field">
               <label htmlFor="po-m-vname">Vendor Name</label>
               <input
@@ -786,14 +826,15 @@ export function PurchaseOrderModal({
                 className="input"
                 value={vendorName}
                 onChange={(e) => setVendorName(e.target.value)}
+                required
               />
             </div>
-          </div>
+          </>
         )}
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="po-m-part">Part / SKU ID</label>
+            <label htmlFor="po-m-part">Part / SKU</label>
             <input
               id="po-m-part"
               className="input mono"
@@ -859,7 +900,7 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
   const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
   const queryClient = useQueryClient();
 
-  const [vendorId, setVendorId] = useState("V-CONTRACTOR-01");
+  const [vendorId, setVendorId] = useState("");
   const [legalName, setLegalName] = useState("");
   const [tinOrEin, setTinOrEin] = useState("");
   const [entityType, setEntityType] = useState("sole_prop");
@@ -872,7 +913,7 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const payload = {
-      vendor_id: vendorId.trim(),
+      vendor_id: vendorId.trim() || contactIdForName("vendors", legalName),
       legal_name: legalName.trim(),
       tin_or_ein: tinOrEin.trim(),
       entity_type: entityType,
@@ -886,7 +927,7 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Saved W-9 / 1099 Profile for ${legalName || vendorId}`,
+        title: `Saved W-9 / 1099 Profile for ${legalName.trim() || "the vendor"}`,
         detail: "Recorded in preview mode.",
       });
       onClose();
@@ -955,16 +996,6 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
           }}
         />
         <div className="form-grid">
-          <div className="field">
-            <label htmlFor="w9-vid">Vendor ID</label>
-            <input
-              id="w9-vid"
-              className="input mono"
-              value={vendorId}
-              onChange={(e) => setVendorId(e.target.value)}
-              required
-            />
-          </div>
           <div className="field">
             <label htmlFor="w9-name">Legal Name (per W-9)</label>
             <input

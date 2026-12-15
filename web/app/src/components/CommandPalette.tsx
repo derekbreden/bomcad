@@ -11,6 +11,7 @@ import { ArrowRight, HardDrive, Plus, Search, SlidersHorizontal, SunMoon, Termin
 import { bomcadApi } from "../api/client";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
+import { recordRoute, type RecordKind } from "../lib/records";
 import { DEMO_ENGINEERING_PARTS, DEMO_INVOICES, DEMO_PROPOSALS } from "../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
 import { emitNavHints } from "../lib/navHints";
@@ -28,6 +29,7 @@ const DEST_SAP_TCODE: Partial<Record<DestinationId, string>> = {
   "ops.review": "VKM3",
   "ops.planning": "MD04",
   "ops.inventory": "MMBE",
+  "ops.purchasing": "ME21N",
   "ops.mes": "CO01",
   "ops.quality": "QA32",
   "ops.sales": "VA01",
@@ -210,10 +212,9 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     code: "ME21N",
     aliases: ["ME51N"],
     group: "PURCHASING",
-    label: "Purchasing & Purchase Orders",
+    label: "Purchasing",
     detail: "Create, issue, expedite, and receive supplier purchase orders and requisitions",
-    destination: "ops.inventory",
-    sessionHints: { "bomcad.inventory.tab": "purchasing" },
+    destination: "ops.purchasing",
     extraKeywords: "me21n me51n purchase order po requisition procurement vendor expedite",
   },
   {
@@ -517,6 +518,14 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     ],
   );
 
+  const openRecordFromPalette = useCallback(
+    (kind: RecordKind, id: string) => {
+      const route = recordRoute(kind, id);
+      if (route) navigateClean(route.destination, route.hints);
+    },
+    [navigateClean],
+  );
+
   const entries = useMemo<CommandEntry[]>(() => {
     const allowedRouteSet = new Set<DestinationId>(profileConfig.recommendedRoutes);
 
@@ -549,25 +558,6 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
         run: () => navigateClean(d.id),
       };
     });
-
-    const opsShortcutEntries: CommandEntry[] = [
-      {
-        id: "dest-ops-escalations",
-        group: "OPERATIONS",
-        label: "Escalations Hub",
-        detail: "Review and resolve cross-department holds, credit issues, and exceptions",
-        keywords: "operations escalations hub holds alerts exceptions sales credit engineering finance",
-        showWhenEmpty: false,
-        run: () => {
-          try {
-            sessionStorage.removeItem("bomcad.sales.escalationDept");
-          } catch {
-            // Ignore restricted storage contexts.
-          }
-          navigateClean("ops.sales", { "bomcad.sales.tab": "escalations" });
-        },
-      },
-    ];
 
     const tcodeEntries: CommandEntry[] = SAP_TCODE_SHORTCUTS.map((sc) => {
       const allCodes = [sc.code, ...(sc.aliases ?? [])];
@@ -706,10 +696,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("ops.sales", {
-              "bomcad.sales.tab": "customer360",
-              "bomcad.sales.focusCustomerId": id,
-            });
+            openRecordFromPalette("customer", id);
           },
         };
       });
@@ -759,10 +746,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("ops.sales", {
-              "bomcad.sales.tab": "quotes",
-              "bomcad.sales.focusQuoteId": id,
-            });
+            openRecordFromPalette("quote", id);
           },
         };
       });
@@ -815,10 +799,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("ops.sales", {
-              "bomcad.sales.tab": "orders",
-              "bomcad.sales.focusOrderId": id,
-            });
+            openRecordFromPalette("sales_order", id);
           },
         };
       });
@@ -868,7 +849,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("ops.mes", { "bomcad.mes.focusWorkOrderId": id });
+            openRecordFromPalette("work_order", id);
           },
         };
       });
@@ -906,7 +887,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                       : "teal",
               },
               version: entry.version,
-              deepLink: `bomcad://${activeTenant}/operations/inventory/purchase-orders/${id}`,
+              deepLink: `bomcad://${activeTenant}/operations/purchasing/${id}`,
               sections: [
                 {
                   title: "Purchase Order",
@@ -919,10 +900,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("ops.inventory", {
-              "bomcad.inventory.tab": "purchasing",
-              "bomcad.inventory.focusPoId": id,
-            });
+            openRecordFromPalette("purchase_order", id);
           },
         };
       });
@@ -971,7 +949,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
                 },
               ],
             });
-            navigateClean("eng.eco", { "bomcad.eco.focusEcoId": id });
+            openRecordFromPalette("eco", id);
           },
         };
       });
@@ -1260,7 +1238,6 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
 
     return [
       ...destEntries,
-      ...opsShortcutEntries,
       ...tcodeEntries,
       ...actions,
       ...salesOrderEntries,

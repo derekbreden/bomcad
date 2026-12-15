@@ -11,7 +11,7 @@
  *    and Sensitive Master-Data Change Audit (CDHDR/CDPOS with PII masking badges).
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -44,6 +44,8 @@ import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { CompanyTaxInfoModal } from "./components/CompanyTaxInfoModal";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
+import { JournalEntrySelect } from "./components/JournalEntrySelect";
+import { pickDefaultAccount } from "./components/SearchSelect";
 import {
   DEMO_ACCOUNT_LINES,
   DEMO_DIMENSION_PNL,
@@ -61,6 +63,7 @@ import {
   isHanaSandboxTenant,
 } from "../../data/hanaSandboxData";
 import {
+  countOf,
   formatMoney,
   formatShortDate,
   normalizeZero,
@@ -839,7 +842,7 @@ function defaultPeriodYm(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function makeEmptyJeLines(defaultDebitAccount = "6320"): ManualJeLineDraft[] {
+function makeEmptyJeLines(defaultDebitAccount: string): ManualJeLineDraft[] {
   return [
     { id: "l-1", account: defaultDebitAccount, debit: "", credit: "", memo: "", costCenter: "", dimKey: "enterprise", dimVal: "" },
     { id: "l-2", account: "1100", debit: "", credit: "", memo: "", costCenter: "", dimKey: "enterprise", dimVal: "" },
@@ -858,11 +861,11 @@ function summarizeDynamicCellValue(key: string, value: unknown): string {
       if (first && typeof first === "object" && first.amount !== undefined) {
         const ccy = first.currency ? `${String(first.currency)} ` : "";
         const dir = first.direction ? ` (${String(first.direction)})` : "";
-        return `${value.length} line${value.length === 1 ? "" : "s"} · ${ccy}${String(first.amount)}${dir}`;
+        return `${countOf(value.length, "line")} · ${ccy}${String(first.amount)}${dir}`;
       }
-      return `${value.length} line${value.length === 1 ? "" : "s"}`;
+      return countOf(value.length, "line");
     }
-    return `${value.length} item${value.length === 1 ? "" : "s"}`;
+    return countOf(value.length, "item");
   }
   if (typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>);
@@ -925,6 +928,67 @@ function renderDynamicRecordTable(
   );
 }
 
+/** One step of the year-end close, numbered in the order the work is done. */
+function YearEndStep({
+  step,
+  title,
+  detail,
+  below,
+  last = false,
+  children,
+}: {
+  step: number;
+  title: string;
+  detail: ReactNode;
+  below?: ReactNode;
+  last?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={`year-end-step-${step}`}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 16,
+        padding: "14px var(--card-pad)",
+        borderBottom: last ? undefined : "1px solid var(--line-subtle)",
+        flexWrap: "wrap",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+        <span
+          className="num"
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: "50%",
+            border: "1px solid var(--line-control)",
+            color: "var(--ink-secondary)",
+            fontSize: 11.5,
+            fontWeight: 600,
+            display: "grid",
+            placeItems: "center",
+            flexShrink: 0,
+            marginTop: 1,
+          }}
+        >
+          {step}
+        </span>
+        <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div>
+            <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>{title}</div>
+            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>{detail}</div>
+          </div>
+          {below}
+        </div>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>{children}</div>
+    </div>
+  );
+}
+
 export function ReportsCpaView() {
   const appState = useAppState();
   const {
@@ -962,10 +1026,12 @@ export function ReportsCpaView() {
     hasHanaSandbox: liveHanaActive,
     isOfflineHanaTenant: isBkqTenant,
   });
-  const isAgFarm = profileConfig.profile === "ag_farm";
+  const booksDefaults = profileConfig.books;
+  const isAgFarm = booksDefaults.scheduleF;
   const showHanaTab = profileConfig.showHanaTabs;
+  const landingReportTab = booksDefaults.scheduleF ? "schedule-f" : "pnl";
 
-  const [basis, setBasis] = useState<"accrual" | "cash">(() => (isAgFarm ? "cash" : "accrual"));
+  const [basis, setBasis] = useState<"accrual" | "cash">(booksDefaults.basis);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   type ReportTabId =
     | "pnl"
@@ -985,7 +1051,9 @@ export function ReportsCpaView() {
     if (norm === "coa" || norm === "chart-of-accounts" || norm === "fs00") {
       return "chart-of-accounts";
     }
-    if (norm === "schedule-f" || norm === "schedule_f" || norm === "schedf") return "schedule-f";
+    if (norm === "schedule-f" || norm === "schedule_f" || norm === "schedf") {
+      return booksDefaults.scheduleF ? "schedule-f" : "pnl";
+    }
     if (norm === "gl" || norm === "general-ledger") return "general-ledger";
     if (norm === "cpa-close" || norm === "close" || norm === "ob52" || norm === "fb50") {
       return "cpa-close";
@@ -1002,7 +1070,7 @@ export function ReportsCpaView() {
   const [reportTab, setReportTab] = useState<ReportTabId>(() => {
     const requested = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
     if (requested) return requested;
-    return isBkqTenant && showHanaTab ? "hana-finance" : "pnl";
+    return isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab;
   });
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
@@ -1014,7 +1082,7 @@ export function ReportsCpaView() {
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState(false);
-  const [extendedZip, setExtendedZip] = useState<boolean>(() => isAgFarm);
+  const [extendedZip, setExtendedZip] = useState<boolean>(booksDefaults.cpaExtendedSchedules);
   const [cpaImportPeriod13, setCpaImportPeriod13] = useState(false);
 
   const handleSelectTaxYear = (choice: TaxYearChoice) => {
@@ -1054,9 +1122,9 @@ export function ReportsCpaView() {
   const [restoringBackup, setRestoringBackup] = useState(false);
 
   useEffect(() => {
-    setBasis(isAgFarm ? "cash" : "accrual");
-    setExtendedZip(isAgFarm);
-  }, [activeTenant, isAgFarm]);
+    setBasis(booksDefaults.basis);
+    setExtendedZip(booksDefaults.cpaExtendedSchedules);
+  }, [activeTenant, booksDefaults]);
 
   // Bookkeeper & Controller Close Drawers
   const [manualJeOpen, setManualJeOpen] = useState(false);
@@ -1065,7 +1133,7 @@ export function ReportsCpaView() {
   const [jeMemo, setJeMemo] = useState("");
   const [jePeriod13, setJePeriod13] = useState(false);
   const [jeLines, setJeLines] = useState<ManualJeLineDraft[]>(() =>
-    makeEmptyJeLines(isAgFarm ? "6280" : "6320"),
+    makeEmptyJeLines(booksDefaults.expenseAccounts[0] ?? ""),
   );
   const [submittingJe, setSubmittingJe] = useState(false);
 
@@ -1122,7 +1190,7 @@ export function ReportsCpaView() {
     if (prevTenantRef.current === activeTenant) return;
     prevTenantRef.current = activeTenant;
     const requestedTab = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
-    setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : "pnl"));
+    setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : landingReportTab));
     setGlAccountFilter("");
     setConsolSlugs([activeTenant]);
     setConsolResult(null);
@@ -1168,12 +1236,15 @@ export function ReportsCpaView() {
     retry: false,
   });
 
-  const defaultJeDebitAccount = useMemo(() => {
-    const has6280 = (accountsQuery.data?.accounts ?? []).some(
-      (acct) => String(acct.code ?? "") === "6280",
-    );
-    return isAgFarm || has6280 ? "6280" : "6320";
-  }, [accountsQuery.data, isAgFarm]);
+  const defaultJeDebitAccount = useMemo(
+    () =>
+      pickDefaultAccount(
+        booksDefaults.expenseAccounts,
+        (accountsQuery.data?.accounts ?? []).map((acct) => ({ code: String(acct.code ?? "") })),
+        "6",
+      ),
+    [accountsQuery.data, booksDefaults.expenseAccounts],
+  );
 
   useEffect(() => {
     setJeLines((prev) => {
@@ -1184,14 +1255,14 @@ export function ReportsCpaView() {
         prev[0].credit === "" &&
         prev[1].debit === "" &&
         prev[1].credit === "" &&
-        (prev[0].account === "6320" || prev[0].account === "6280") &&
+        prev[0].account === (booksDefaults.expenseAccounts[0] ?? "") &&
         prev[0].account !== defaultJeDebitAccount
       ) {
         return [{ ...prev[0], account: defaultJeDebitAccount }, prev[1]];
       }
       return prev;
     });
-  }, [activeTenant, defaultJeDebitAccount]);
+  }, [activeTenant, defaultJeDebitAccount, booksDefaults.expenseAccounts]);
 
   const statementsQuery = useQuery({
     queryKey: ["statements", activeTenant, basis, fromDate, toDate],
@@ -1987,7 +2058,6 @@ export function ReportsCpaView() {
       queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
     ]);
   };
 
@@ -2046,7 +2116,7 @@ export function ReportsCpaView() {
       pushToast({
         tone: "ok",
         title: `Locked Tax Year ${res.year}`,
-        detail: `Closed ${res.locked_periods.length} month(s) (${res.already_closed_periods.length} already closed).`,
+        detail: `Closed ${countOf(res.locked_periods.length, "month")} (${res.already_closed_periods.length} already closed).`,
       });
     } catch (err) {
       reportApiError(`Lock tax year ${priorTaxYear}`, err);
@@ -2074,7 +2144,7 @@ export function ReportsCpaView() {
       pushToast({
         tone: "ok",
         title: `Restored Backup Successfully`,
-        detail: `${res.event_count} ledger events & ${res.restored_attachments} attachment(s) restored. Pre-restore safety backup saved (${res.pre_restore_snapshot.filename}).`,
+        detail: `${countOf(res.event_count, "ledger event")} & ${countOf(res.restored_attachments, "attachment")} restored. Pre-restore safety backup saved (${res.pre_restore_snapshot.filename}).`,
       });
     } catch (err) {
       reportApiError("Restore local backup", err);
@@ -2479,8 +2549,7 @@ export function ReportsCpaView() {
       await invalidateFinanceQueries();
       pushToast({
         tone: "ok",
-        title: `Posted ${res.posted_count} CPA adjusting journal entries${cpaImportPeriod13 ? " (Period 13)" : ""}`,
-        detail: res.entry_ids.join(", "),
+        title: `Posted ${countOf(res.posted_count, "CPA adjusting entry", "CPA adjusting entries")}${cpaImportPeriod13 ? " to Period 13" : ""}`,
       });
     } catch (err) {
       if (isLiveServerConnected) {
@@ -2489,7 +2558,7 @@ export function ReportsCpaView() {
         const lineCount = Math.max(1, csvText.trim().split(/\r?\n/).length - 1);
         pushToast({
           tone: "info",
-          title: `Parsed ${lineCount} CPA adjusting lines from ${file.name}${cpaImportPeriod13 ? " (Period 13)" : ""}`,
+          title: `Parsed ${countOf(lineCount, "CPA adjusting line")} from ${file.name}${cpaImportPeriod13 ? " for Period 13" : ""}`,
           detail: "Preview mode — connect to your workspace to post adjusting entries.",
         });
       }
@@ -2608,28 +2677,27 @@ export function ReportsCpaView() {
         setReverseJeOpen(false);
         pushToast({
           tone: "info",
-          title: `Reversal validated for ${reverseEntryId}`,
+          title: "Reversal checked",
           detail: "Preview mode — connect to your workspace to post.",
         });
         return;
       }
-      const res = await bomcadApi.reverseJournal(activeTenant, reverseEntryId.trim(), {
+      await bomcadApi.reverseJournal(activeTenant, reverseEntryId.trim(), {
         date: reverseDate,
         reason: reverseReason.trim(),
         ...(activeCompany ? { company: activeCompany } : {}),
       });
       await invalidateFinanceQueries();
-      const revEntry = (res.entry ?? res) as Record<string, unknown>;
       pushToast({
         tone: "ok",
-        title: `Reversed ${reverseEntryId.trim()} → ${String(revEntry.id ?? "Reversal Posted")}`,
+        title: "Posted the reversing entry",
         detail: reverseReason.trim(),
       });
       setReverseJeOpen(false);
       setReverseEntryId("");
       setReverseReason("");
     } catch (err) {
-      reportApiError(`Reverse JE ${reverseEntryId}`, err);
+      reportApiError("Reverse the entry", err);
     } finally {
       setSubmittingReverse(false);
     }
@@ -2708,7 +2776,7 @@ export function ReportsCpaView() {
       setConsolResult(res);
       pushToast({
         tone: "ok",
-        title: `Group Consolidation computed across ${consolSlugs.length} ${consolSlugs.length === 1 ? "company" : "companies"}`,
+        title: `Group Consolidation computed across ${countOf(consolSlugs.length, "company", "companies")}`,
         detail: `Reporting currency: ${consolCurrency} · As of ${consolAsOf}`,
       });
     } catch (err) {
@@ -2866,6 +2934,19 @@ export function ReportsCpaView() {
         role="tablist"
         style={{ flexWrap: "nowrap", gap: 14, overflowX: "auto" }}
       >
+        {booksDefaults.scheduleF && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={reportTab === "schedule-f"}
+            className={`subtab${reportTab === "schedule-f" ? " active" : ""}`}
+            style={{ fontSize: 12.5 }}
+            onClick={() => setReportTab("schedule-f")}
+            data-testid="tab-schedule-f"
+          >
+            Schedule F
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -2876,17 +2957,6 @@ export function ReportsCpaView() {
           data-testid="tab-pnl"
         >
           Profit &amp; Loss
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "schedule-f"}
-          className={`subtab${reportTab === "schedule-f" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("schedule-f")}
-          data-testid="tab-schedule-f"
-        >
-          Schedule F
         </button>
         <button
           type="button"
@@ -2979,7 +3049,7 @@ export function ReportsCpaView() {
       {/* Chart of Accounts */}
       {reportTab === "chart-of-accounts" && (
         <ChartOfAccountsPanel
-          isAgProfile={activeTenantObj?.business_profile === "ag_farm"}
+          isAgProfile={booksDefaults.scheduleF}
           onViewRegister={(accountCode) => {
             setGlAccountFilter(accountCode);
             setReportTab("general-ledger");
@@ -3005,19 +3075,15 @@ export function ReportsCpaView() {
             <div className="card-header">
               <h2 className="card-title">
                 <Lock size={14} />
-                <span>Accountant &amp; Period Close Tools</span>
+                <span>Close the year</span>
               </h2>
-              <span className="badge badge-neutral mono">
-                Tax Pack: {profileConfig.copy.taxScheduleLabel}
-              </span>
+              <span className="badge badge-neutral">{profileConfig.copy.taxScheduleLabel}</span>
             </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                Post adjusting journal entries, reverse mistakes without erasing audit history, lock closed accounting periods, or run multi-company consolidation.
-              </p>
-              <div
-                style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
-                data-testid="books-close-actions-bar"
+            <div style={{ display: "flex", flexDirection: "column" }} data-testid="books-close-actions-bar">
+              <YearEndStep
+                step={1}
+                title="Adjust the year"
+                detail="Post adjusting entries, reverse mistakes without erasing them, and close each month."
               >
                 {caps.can_post_journal && (
                   <>
@@ -3042,36 +3108,20 @@ export function ReportsCpaView() {
                   </>
                 )}
                 {caps.can_close_period && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setPeriodResult(null);
-                        setPeriodCloseOpen(true);
-                      }}
-                      data-testid="open-period-close-btn"
-                    >
-                      <Lock size={13} />
-                      <span>Close / Reopen Period</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={lockingTaxYear}
-                      onClick={() => void handleLockPriorTaxYear()}
-                      data-testid="lock-prior-tax-year-btn"
-                    >
-                      <ShieldCheck size={13} />
-                      <span>
-                        {lockingTaxYear
-                          ? `Locking ${priorTaxYear}…`
-                          : `Lock Prior Tax Year (${priorTaxYear})`}
-                      </span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setPeriodResult(null);
+                      setPeriodCloseOpen(true);
+                    }}
+                    data-testid="open-period-close-btn"
+                  >
+                    <Lock size={13} />
+                    <span>Close / Reopen Period</span>
+                  </button>
                 )}
-                {caps.can_export_financials && (
+                {caps.can_export_financials && tenants.length > 1 && (
                   <button
                     type="button"
                     className="btn"
@@ -3082,6 +3132,31 @@ export function ReportsCpaView() {
                     <span>Group Consolidation</span>
                   </button>
                 )}
+              </YearEndStep>
+              <YearEndStep
+                step={2}
+                title="Send the year to your CPA"
+                detail={
+                  <>
+                    A balanced tax package covering <span className="num">{formatShortDate(fromDate)}</span> to{" "}
+                    <span className="num">{formatShortDate(toDate, true)}</span>.
+                  </>
+                }
+                below={
+                  <label
+                    style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}
+                    title="Supplemental CPA schedules: Cash-to-Accrual Bridge, Form 4136 Fuel Credit, payroll, and loan and line of credit interest"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={extendedZip}
+                      onChange={(e) => setExtendedZip(e.target.checked)}
+                      data-testid="cpa-zip-extended-toggle"
+                    />
+                    <span>Include extended schedules (cash-accrual bridge, fuel, payroll &amp; interest)</span>
+                  </label>
+                }
+              >
                 {(caps.can_manage_finance_master || caps.can_post_journal) && (
                   <button
                     type="button"
@@ -3093,190 +3168,157 @@ export function ReportsCpaView() {
                     <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
                   </button>
                 )}
-              </div>
-
-              {/* Live Closed Periods List */}
-              <div
-                style={{
-                  borderTop: "1px solid var(--border-hairline)",
-                  paddingTop: 10,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  flexWrap: "wrap",
-                }}
-                data-testid="closed-periods-list"
-              >
-                <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
-                  Closed Periods ({closedPeriods.length}):
-                </span>
-                {closedPeriods.length === 0 ? (
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    No periods locked yet — close a month or click Lock Prior Tax Year ({priorTaxYear}) once your CPA signs off.
-                  </span>
-                ) : (
-                  closedPeriods.map((period) => (
-                    <span key={period} className="badge badge-green mono" data-testid={`closed-period-${period}`}>
-                      <Lock size={10} style={{ marginRight: 3 }} />
-                      {period}
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <Download size={14} />
-                  <span>CPA Year-End Tax Package &amp; Adjustments</span>
-                </h2>
-              </div>
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  Export a balanced tax package for your CPA ({profileConfig.copy.taxScheduleLabel}) covering{" "}
-                  <span className="mono">{fromDate}</span> to <span className="mono">{toDate}</span>, or import year-end adjusting entries back from your CPA&apos;s CSV.
-                </p>
-                <label
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: "var(--text-sm)",
-                    cursor: "pointer",
-                  }}
-                  title="Include supplemental CPA schedules (Cash-to-Accrual Bridge, Form 4136 Fuel Credit, Form 943 Payroll, Loan/LOC Interest)"
-                >
-                  <input
-                    type="checkbox"
-                    checked={extendedZip}
-                    onChange={(e) => setExtendedZip(e.target.checked)}
-                    data-testid="cpa-zip-extended-toggle"
-                  />
-                  <span>Include Extended Schedules (Cash-Accrual Bridge, Fuel, Payroll &amp; Interest)</span>
-                </label>
-                {caps.can_post_journal && (
-                  <label
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: "var(--text-sm)",
-                      cursor: "pointer",
-                    }}
-                    title="Post imported CPA CSV entries into fiscal Period 13 for year-end audit adjustments even when periods 01-12 are closed"
+                <button type="button" className="btn" onClick={() => setReportTab("cash-accrual-bridge")}>
+                  Compare Cash vs Accrual
+                </button>
+                {caps.can_export_financials && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleDownloadCpaZip()}
+                    disabled={downloadingZip}
+                    data-testid="books-download-cpa-zip-btn"
                   >
-                    <input
-                      type="checkbox"
-                      checked={cpaImportPeriod13}
-                      onChange={(e) => setCpaImportPeriod13(e.target.checked)}
-                      data-testid="cpa-import-period-13-toggle"
-                    />
-                    <span>Post as Period 13 (year-end CPA audit adjustment)</span>
-                  </label>
+                    <Download size={13} />
+                    <span>{downloadingZip ? "Preparing package…" : "Send to CPA"}</span>
+                  </button>
                 )}
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {caps.can_export_financials && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void handleDownloadCpaZip()}
-                      disabled={downloadingZip}
-                      data-testid="books-download-cpa-zip-btn"
+              </YearEndStep>
+              {caps.can_post_journal && (
+                <YearEndStep
+                  step={3}
+                  title="Post your CPA's adjustments"
+                  detail="Import the adjusting entries your CPA sends back as a CSV file."
+                  below={
+                    <label
+                      style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}
+                      title="Post the imported entries into fiscal Period 13 so months 01–12 stay closed"
                     >
-                      <Download size={13} />
-                      <span>{downloadingZip ? "Preparing package…" : "Send to CPA"}</span>
-                    </button>
-                  )}
-                  {caps.can_post_journal && (
-                    <label className="btn" style={{ cursor: "pointer" }}>
-                      <Upload size={13} />
-                      <span>Import CPA CSV</span>
                       <input
-                        type="file"
-                        accept=".csv,text/csv"
-                        hidden
-                        data-testid="cpa-import-csv-input"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0] ?? null;
-                          e.target.value = "";
-                          void handleImportCpaCsv(file);
-                        }}
+                        type="checkbox"
+                        checked={cpaImportPeriod13}
+                        onChange={(e) => setCpaImportPeriod13(e.target.checked)}
+                        data-testid="cpa-import-period-13-toggle"
                       />
+                      <span>Post as Period 13 (year-end CPA audit adjustment)</span>
                     </label>
-                  )}
+                  }
+                >
+                  <label className="btn" style={{ cursor: "pointer" }}>
+                    <Upload size={13} />
+                    <span>Import CPA CSV</span>
+                    <input
+                      type="file"
+                      accept=".csv,text/csv"
+                      hidden
+                      data-testid="cpa-import-csv-input"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.target.value = "";
+                        void handleImportCpaCsv(file);
+                      }}
+                    />
+                  </label>
+                </YearEndStep>
+              )}
+              <YearEndStep
+                step={caps.can_post_journal ? 4 : 3}
+                title="Lock the tax year"
+                detail={`Once your CPA signs off on ${priorTaxYear}, lock it so nothing more posts into it.`}
+                below={
+                  <div
+                    style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                    data-testid="closed-periods-list"
+                  >
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                      {closedPeriods.length === 0 ? "No months closed yet" : "Closed:"}
+                    </span>
+                    {closedPeriods.map((period) => (
+                      <span key={period} className="badge badge-green mono" data-testid={`closed-period-${period}`}>
+                        <Lock size={10} style={{ marginRight: 3 }} />
+                        {period}
+                      </span>
+                    ))}
+                  </div>
+                }
+                last
+              >
+                {caps.can_close_period && (
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => setReportTab("cash-accrual-bridge")}
+                    disabled={lockingTaxYear}
+                    onClick={() => void handleLockPriorTaxYear()}
+                    data-testid="lock-prior-tax-year-btn"
                   >
-                    Compare Cash vs Accrual
+                    <ShieldCheck size={13} />
+                    <span>
+                      {lockingTaxYear ? `Locking ${priorTaxYear}…` : `Lock ${priorTaxYear}`}
+                    </span>
                   </button>
-                </div>
-              </div>
+                )}
+              </YearEndStep>
             </div>
+          </div>
 
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <Archive size={14} />
-                  <span>
-                    {caps.can_restore_backup ? "Complete Local Backup & Restore" : "Complete Local Backup"}
-                  </span>
-                </h2>
-              </div>
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  {caps.can_restore_backup ? (
-                    <>
-                      Download a complete <span className="mono">.tar.gz</span> backup archive
-                      of your company ledger and attached receipts, or restore a saved backup archive (a
-                      safety snapshot is saved automatically before restoring).
-                    </>
-                  ) : (
-                    <>
-                      Download a complete <span className="mono">.tar.gz</span> backup archive
-                      of your company ledger and attached receipts for offline safekeeping.
-                    </>
-                  )}
-                </p>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {caps.can_download_backup && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleDownloadBackup()}
-                      disabled={downloadingBackup}
-                      data-testid="cpa-download-backup-btn"
-                    >
-                      <Archive size={13} />
-                      <span>{downloadingBackup ? "Saving backup…" : "Download backup"}</span>
-                    </button>
-                  )}
-                  {caps.can_restore_backup && (
-                    <label
-                      className="btn"
-                      style={{ cursor: "pointer" }}
-                      data-testid="restore-backup-btn"
-                    >
-                      <Upload size={13} />
-                      <span>Restore backup</span>
-                      <input
-                        type="file"
-                        accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
-                        hidden
-                        data-testid="restore-backup-file-input"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0] ?? null;
-                          e.currentTarget.value = "";
-                          if (file) setPendingRestoreFile(file);
-                        }}
-                      />
-                    </label>
-                  )}
-                </div>
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">
+                <Archive size={14} />
+                <span>
+                  {caps.can_restore_backup ? "Complete Local Backup & Restore" : "Complete Local Backup"}
+                </span>
+              </h2>
+            </div>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+                {caps.can_restore_backup ? (
+                  <>
+                    Download a complete <span className="mono">.tar.gz</span> backup archive
+                    of your company ledger and attached receipts, or restore a saved backup archive (a
+                    safety snapshot is saved automatically before restoring).
+                  </>
+                ) : (
+                  <>
+                    Download a complete <span className="mono">.tar.gz</span> backup archive
+                    of your company ledger and attached receipts for offline safekeeping.
+                  </>
+                )}
+              </p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {caps.can_download_backup && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleDownloadBackup()}
+                    disabled={downloadingBackup}
+                    data-testid="cpa-download-backup-btn"
+                  >
+                    <Archive size={13} />
+                    <span>{downloadingBackup ? "Saving backup…" : "Download backup"}</span>
+                  </button>
+                )}
+                {caps.can_restore_backup && (
+                  <label
+                    className="btn"
+                    style={{ cursor: "pointer" }}
+                    data-testid="restore-backup-btn"
+                  >
+                    <Upload size={13} />
+                    <span>Restore backup</span>
+                    <input
+                      type="file"
+                      accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
+                      hidden
+                      data-testid="restore-backup-file-input"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        e.currentTarget.value = "";
+                        if (file) setPendingRestoreFile(file);
+                      }}
+                    />
+                  </label>
+                )}
               </div>
             </div>
           </div>
@@ -3458,10 +3500,6 @@ export function ReportsCpaView() {
                             style={{
                               fontSize: 12,
                               color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                              maxWidth: 190,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
                             }}
                             title={accountTitle || undefined}
                           >
@@ -3544,10 +3582,6 @@ export function ReportsCpaView() {
                             style={{
                               fontSize: 12,
                               color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                              maxWidth: 190,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
                             }}
                             title={accountTitle || undefined}
                           >
@@ -4041,37 +4075,34 @@ export function ReportsCpaView() {
             const colCount = 4 + (hasPhysicalMetrics ? 1 : 0) + (showAcreageCols ? 2 : 0);
             return (
               <div className="table-wrap">
-                <table
-                  className="data-table"
-                  style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}
-                >
+                <table className="data-table">
                   <thead>
                     <tr>
-                      <th style={{ padding: "5px 5px", fontSize: "11px" }}>
+                      <th>
                         {dimensionKey === "enterprise" ? "Enterprise" : "Profit Center"}
                       </th>
                       {showAcreageCols && (
-                        <th className="align-right" style={{ width: 92, padding: "5px 5px", fontSize: "11px" }}>
+                        <th className="align-right">
                           Acres
                         </th>
                       )}
                       {showAcreageCols && (
-                        <th className="align-right" style={{ width: 102, padding: "5px 5px", fontSize: "11px" }}>
+                        <th className="align-right">
                           $/Acre
                         </th>
                       )}
                       {hasPhysicalMetrics && (
-                        <th className="align-right" style={{ width: 102, padding: "5px 5px", fontSize: "11px" }}>
+                        <th className="align-right">
                           Qty / $/Unit
                         </th>
                       )}
-                      <th className="align-right" style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>
+                      <th className="align-right">
                         Rev
                       </th>
-                      <th className="align-right" style={{ width: 94, padding: "5px 5px", fontSize: "11px" }}>
+                      <th className="align-right">
                         Exp
                       </th>
-                      <th className="align-right" style={{ width: 96, padding: "5px 5px", fontSize: "11px" }}>
+                      <th className="align-right">
                         Net
                       </th>
                     </tr>
@@ -4145,11 +4176,7 @@ export function ReportsCpaView() {
                           >
                             <td
                               style={{
-                                padding: "5px 5px",
                                 fontWeight: 600,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
                               }}
                               title={row.dimension}
                             >
@@ -4158,11 +4185,10 @@ export function ReportsCpaView() {
                             {showAcreageCols && (
                               <td
                                 className="align-right"
-                                style={{ padding: "5px 5px", overflow: "hidden" }}
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 {isEditingAcres ? (
-                                  <div style={{ display: "inline-flex", gap: 3, alignItems: "center", maxWidth: "100%" }}>
+                                  <div style={{ display: "inline-flex", gap: 3, alignItems: "center" }}>
                                     <input
                                       type="number"
                                       step="any"
@@ -4222,14 +4248,10 @@ export function ReportsCpaView() {
                             {showAcreageCols && (
                               <td
                                 className="align-right money"
-                                style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
                                 data-testid={`enterprise-per-acre-${row.dimension}`}
                                 title={revPerAcreLabel ? `${netPerAcreLabel} (${revPerAcreLabel})` : netPerAcreLabel}
                               >
-                                <div
-                                  className={row.netPerAcre != null ? (row.netPerAcre >= 0 ? "money-pos" : "money-neg") : ""}
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                                >
+                                <div className={row.netPerAcre != null ? (row.netPerAcre >= 0 ? "money-pos" : "money-neg") : ""}>
                                   {netPerAcreLabel}
                                 </div>
                                 {revPerAcreLabel && (
@@ -4237,9 +4259,6 @@ export function ReportsCpaView() {
                                     style={{
                                       fontSize: "10px",
                                       color: "var(--text-muted)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
                                     }}
                                   >
                                     {revPerAcreLabel}
@@ -4249,14 +4268,10 @@ export function ReportsCpaView() {
                             )}
                             {hasPhysicalMetrics && (
                               <td
-                                className="align-right"
-                                style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
+                                className="align-right nowrap"
                                 title={qtyLabel !== "—" || avgLabel !== "—" ? `${qtyLabel} · ${avgLabel}` : undefined}
                               >
-                                <div
-                                  className="mono num"
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                                >
+                                <div className="mono num">
                                   {qtyLabel}
                                 </div>
                                 {avgLabel !== "—" && (
@@ -4265,9 +4280,6 @@ export function ReportsCpaView() {
                                     style={{
                                       fontSize: "10.5px",
                                       color: "var(--text-muted)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
                                     }}
                                   >
                                     {avgLabel}
@@ -4277,22 +4289,15 @@ export function ReportsCpaView() {
                             )}
                             <td
                               className="align-right money"
-                              style={{
-                                padding: "5px 5px",
-                                fontSize: "11.5px",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
                               title={formatMoney(row.revenue)}
                             >
                               {formatMoney(row.revenue)}
                             </td>
                             <td
                               className="align-right money"
-                              style={{ padding: "5px 5px", fontSize: "11.5px", overflow: "hidden" }}
                               title={`COGS ${formatMoney(row.cogs)} + OpEx ${formatMoney(row.opex)}`}
                             >
-                              <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <div>
                                 {formatMoney(totalExpenses)}
                               </div>
                               {row.cogs !== 0 && (
@@ -4300,9 +4305,6 @@ export function ReportsCpaView() {
                                   style={{
                                     fontSize: "10px",
                                     color: "var(--text-muted)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
                                   }}
                                 >
                                   COGS {formatMoney(row.cogs)}
@@ -4312,11 +4314,7 @@ export function ReportsCpaView() {
                             <td
                               className={`align-right money ${row.netIncome >= 0 ? "money-pos" : "money-neg"}`}
                               style={{
-                                padding: "5px 5px",
-                                fontSize: "11.5px",
                                 fontWeight: 700,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
                               }}
                               title={`Gross Margin ${formatMoney(row.grossMargin)} · Net Income ${formatMoney(row.netIncome)}`}
                             >
@@ -4933,7 +4931,7 @@ export function ReportsCpaView() {
                           {formatMoney(liveHanaConsolidation.icRevElim, liveHanaConsolidation.reportingCurrency)}
                         </span>
                         <span className="kpi-sub mono">
-                          IC AR/AP: {formatMoney(liveHanaConsolidation.icArApElim, liveHanaConsolidation.reportingCurrency)} · {liveHanaConsolidation.eliminationsCount} pairs
+                          IC AR/AP: {formatMoney(liveHanaConsolidation.icArApElim, liveHanaConsolidation.reportingCurrency)} · {countOf(liveHanaConsolidation.eliminationsCount, "pair")}
                         </span>
                       </div>
                       <div className="kpi-card">
@@ -4942,7 +4940,7 @@ export function ReportsCpaView() {
                           {formatMoney(liveHanaConsolidation.icProfitTotal, liveHanaConsolidation.reportingCurrency)}
                         </span>
                         <span className="kpi-sub mono">
-                          {liveHanaConsolidation.icProfitElims.length} unsold inventory elimination(s)
+                          {countOf(liveHanaConsolidation.icProfitElims.length, "unsold inventory elimination")}
                         </span>
                       </div>
                       <div className="kpi-card">
@@ -5323,7 +5321,7 @@ export function ReportsCpaView() {
                         <span>MRBR Blocked Logistics Invoices — {activeHanaCompanyLabel}</span>
                       </h2>
                       <span className="badge badge-neutral mono">
-                        {liveMrbrAndWrx.invoices.length} blocked invoice(s)
+                        {countOf(liveMrbrAndWrx.invoices.length, "blocked invoice")}
                       </span>
                     </div>
                     {liveMrbrAndWrx.invoices.length === 0 ? (
@@ -5681,7 +5679,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">Dual-Book Fixed Assets (ANLA / ANLC)</h2>
                         <span className="badge badge-teal mono">
-                          {liveDualBookAssets ? `${liveDualBookAssets.assets.length} asset(s)` : "—"}
+                          {liveDualBookAssets ? countOf(liveDualBookAssets.assets.length, "asset") : "—"}
                         </span>
                       </div>
                       {!liveDualBookAssets || liveDualBookAssets.assets.length === 0 ? (
@@ -5873,7 +5871,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">Electronic Bank Statements (FEBKO / FEBEP)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.bank_statements?.length ?? 0} rows
+                          {countOf(hanaTreasuryQuery.data.bank_statements?.length ?? 0, "row")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -5886,7 +5884,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">Payment Runs (REGUH)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.payment_runs?.length ?? 0} rows
+                          {countOf(hanaTreasuryQuery.data.payment_runs?.length ?? 0, "row")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -5901,7 +5899,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">Cash Liquidity Forecast (FQM_FLOW)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.cash_flows?.length ?? 0} rows
+                          {countOf(hanaTreasuryQuery.data.cash_flows?.length ?? 0, "row")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -5914,7 +5912,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">VAT / Tax Codes (T007A)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.vat_codes?.length ?? 0} codes
+                          {countOf(hanaTreasuryQuery.data.vat_codes?.length ?? 0, "code")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -5929,7 +5927,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">OB52 Posting Period Locks (T001B)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.ob52_periods?.length ?? 0} rules
+                          {countOf(hanaTreasuryQuery.data.ob52_periods?.length ?? 0, "rule")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -5942,7 +5940,7 @@ export function ReportsCpaView() {
                       <div className="card-header">
                         <h2 className="card-title">Fiscal Year Variant Rules (T009 / T009B · FYV V3 / K4)</h2>
                         <span className="badge badge-teal mono">
-                          {hanaTreasuryQuery.data.fyv_rules?.length ?? 0} rules
+                          {countOf(hanaTreasuryQuery.data.fyv_rules?.length ?? 0, "rule")}
                         </span>
                       </div>
                       {renderDynamicRecordTable(
@@ -6318,7 +6316,7 @@ export function ReportsCpaView() {
         open={reverseJeOpen}
         onClose={() => setReverseJeOpen(false)}
         title="Reverse Journal Entry"
-        subtitle="Posts a balanced reversing entry referencing the original journal ID while preserving audit history."
+        subtitle="Posts a balanced reversing entry and keeps the original in the audit history."
         variant="modal"
         width="sm"
         testId="reverse-je-drawer"
@@ -6342,14 +6340,12 @@ export function ReportsCpaView() {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="field">
-            <label htmlFor="rev-entry-id">Original Journal Entry ID</label>
-            <input
+            <label htmlFor="rev-entry-id">Entry to reverse</label>
+            <JournalEntrySelect
               id="rev-entry-id"
-              type="text"
-              className="input mono"
-              placeholder="e.g. JE-000014"
               value={reverseEntryId}
-              onChange={(e) => setReverseEntryId(e.target.value)}
+              onChange={setReverseEntryId}
+              testId="reverse-je-entry"
             />
           </div>
           <div className="field">
@@ -6658,11 +6654,7 @@ export function ReportsCpaView() {
         </div>
       </DrawerModal>
 
-      <CompanyTaxInfoModal
-        open={taxInfoOpen}
-        onClose={() => setTaxInfoOpen(false)}
-        isFarm={isAgFarm}
-      />
+      <CompanyTaxInfoModal open={taxInfoOpen} onClose={() => setTaxInfoOpen(false)} />
 
       <DrawerModal
         open={Boolean(pendingRestoreFile)}

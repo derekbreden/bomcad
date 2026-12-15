@@ -181,9 +181,11 @@ export type DestinationId =
   | "ops.review"
   | "ops.planning"
   | "ops.inventory"
+  | "ops.purchasing"
   | "ops.mes"
   | "ops.quality"
   | "ops.sales"
+  | "ops.escalations"
   | "ops.issues"
   | "ops.master"
   | "ops.integrations"
@@ -252,7 +254,7 @@ export const DESTINATIONS: DestinationDef[] = [
     description: "3D revision comparison and engineering change impact across work in progress and stock",
     shortcut: "⌥⌘5",
   },
-  // Operations (10)
+  // Operations (12)
   {
     id: "ops.overview",
     area: "operations",
@@ -264,10 +266,10 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.review",
     area: "operations",
-    label: "Pending Review",
-    shortLabel: "Pending Review",
+    label: "Approvals",
+    shortLabel: "Approvals",
     route: "/operations/review",
-    description: "Review, verify, and approve staged changes before they post to your workspace",
+    description: "Requests waiting for approval before they post",
   },
   {
     id: "ops.planning",
@@ -284,6 +286,14 @@ export const DESTINATIONS: DestinationDef[] = [
     shortLabel: "Parts & Inventory",
     route: "/operations/inventory",
     description: "On-hand, project, and subcontracted stock plus heat-tracked bar-stock remnants",
+  },
+  {
+    id: "ops.purchasing",
+    area: "operations",
+    label: "Purchasing",
+    shortLabel: "Purchasing",
+    route: "/operations/purchasing",
+    description: "Purchase orders, requisitions, and the buyer queue",
   },
   {
     id: "ops.mes",
@@ -308,6 +318,14 @@ export const DESTINATIONS: DestinationDef[] = [
     shortLabel: "Sales & Orders",
     route: "/operations/sales",
     description: "Quantity-break quoting, branded PDF quotes, sales orders, and delivery availability",
+  },
+  {
+    id: "ops.escalations",
+    area: "operations",
+    label: "Escalations",
+    shortLabel: "Escalations",
+    route: "/operations/escalations",
+    description: "Holds and questions routed between finance, engineering, operations, quality, and sales",
   },
   {
     id: "ops.issues",
@@ -1672,12 +1690,6 @@ export interface CadPrintRequest {
   filament_cost_per_kg?: number;
   machine_rate_per_hr?: number;
   parts_per_bed?: number;
-}
-
-export interface CadMaterialsOverlayResponse {
-  parts?: Array<Record<string, unknown>>;
-  stock?: Record<string, unknown>;
-  [key: string]: unknown;
 }
 
 export interface EcoBomChangeDto {

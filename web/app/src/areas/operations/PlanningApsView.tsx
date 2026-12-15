@@ -44,7 +44,7 @@ import {
   isHanaSandboxTenant,
   type HanaMrpExplosionRow,
 } from "../../data/hanaSandboxData";
-import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
@@ -2469,7 +2469,7 @@ export function PlanningApsView() {
       pushToast({
         tone: "ok",
         title: `MRP (${runMode === "netch" ? "net-change" : "regenerative"}) completed`,
-        detail: `${plannedCount} planned order(s) · ${excCount} exception(s) evaluated.`,
+        detail: `${countOf(plannedCount, "planned order")} · ${countOf(excCount, "exception")} evaluated.`,
       });
     } catch (err) {
       reportApiError("Run MRP", err);
@@ -2667,7 +2667,7 @@ export function PlanningApsView() {
         return next;
       });
       setSelectedPloIds(new Set());
-      pushToast({ tone: "ok", title: `Batch converted ${rowsToConvert.length} planned order(s)` });
+      pushToast({ tone: "ok", title: `Batch converted ${countOf(rowsToConvert.length, "planned order")}` });
       return;
     }
 
@@ -2839,7 +2839,7 @@ export function PlanningApsView() {
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Maintenance breakdown staged on ${wcId}` });
+      pushToast({ tone: "info", title: `Recorded a breakdown on ${wcId}` });
       setBreakdownDrawerOpen(false);
       return;
     }
@@ -3071,7 +3071,7 @@ export function PlanningApsView() {
         pushToast({
           tone: "ok",
           title: "What-If simulation completed",
-          detail: `Evaluated ${deltas.length} scenario change(s) in an isolated planning copy.`,
+          detail: `Evaluated ${countOf(deltas.length, "scenario change")} in an isolated planning copy.`,
         });
       } catch (err) {
         reportApiError("What-if simulation", err);
@@ -3986,7 +3986,7 @@ export function PlanningApsView() {
                             ...(bar.dueDate ? [{ label: "Finish Date", value: bar.dueDate, mono: true }] : []),
                             ...(bar.ctpDate ? [{ label: "CTP Date", value: bar.ctpDate, mono: true }] : []),
                             ...(bar.delayDays !== undefined && bar.delayDays > 0
-                              ? [{ label: "Delay", value: `+${bar.delayDays} day(s)`, mono: true, tone: "red" as const }]
+                              ? [{ label: "Delay", value: `+${countOf(bar.delayDays, "day")}`, mono: true, tone: "red" as const }]
                               : []),
                             { label: "Detail", value: bar.detail },
                           ],
@@ -4307,10 +4307,10 @@ export function PlanningApsView() {
                 </h2>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge badge-teal num">
-                    {filteredMd04OtherPlants.filter((r) => parseDecimal(r.recommended_expedite_qty) > 0).length} rescue recommendation(s)
+                    {countOf(filteredMd04OtherPlants.filter((r) => parseDecimal(r.recommended_expedite_qty) > 0).length, "rescue recommendation")}
                   </span>
                   <span className="badge badge-blue num">
-                    {filteredMd04InboundTransfers.length} active inbound STO(s)
+                    {countOf(filteredMd04InboundTransfers.length, "active inbound STO")}
                   </span>
                 </div>
               </div>
@@ -5206,7 +5206,7 @@ export function PlanningApsView() {
                       {whatIfResult.newShortages}
                     </span>
                     <span className="kpi-sub num">
-                      Baseline: {whatIfResult.baselineExceptions} · {whatIfResult.deltasApplied} delta(s)
+                      Baseline: {whatIfResult.baselineExceptions} · {countOf(whatIfResult.deltasApplied, "delta")}
                     </span>
                   </div>
                   <div className="kpi-card">
@@ -5296,7 +5296,7 @@ export function PlanningApsView() {
               <div className="kpi-card">
                 <span className="kpi-label">ALPGR Alternate Item Splits</span>
                 <span className="kpi-value mono num">
-                  {liveHanaMrpStats.alpgrAllocs.length} Split Line(s)
+                  {countOf(liveHanaMrpStats.alpgrAllocs.length, "Split Line")}
                 </span>
                 <span className="kpi-sub">
                   {liveHanaMrpStats.alpgrAllocs.length > 0
@@ -5310,7 +5310,7 @@ export function PlanningApsView() {
               <div className="kpi-card">
                 <span className="kpi-label">EQUK / EQUP Quota Splits</span>
                 <span className="kpi-value mono num">
-                  {liveHanaMrpStats.quotaAllocs.length} Quota Arrangement(s)
+                  {countOf(liveHanaMrpStats.quotaAllocs.length, "Quota Arrangement")}
                 </span>
                 <span className="kpi-sub">
                   {liveHanaMrpStats.quotaAllocs.length > 0
@@ -5324,10 +5324,10 @@ export function PlanningApsView() {
               <div className="kpi-card">
                 <span className="kpi-label">Date-Effective BOM Explosions</span>
                 <span className="kpi-value mono num">
-                  {hanaMrpRows.length} Requirement Row(s)
+                  {countOf(hanaMrpRows.length, "Requirement Row")}
                 </span>
                 <span className="kpi-sub">
-                  {liveHanaMrpStats.dateExplosions.length} parent demand explosion(s) evaluated
+                  {countOf(liveHanaMrpStats.dateExplosions.length, "parent demand explosion")} evaluated
                 </span>
               </div>
             </div>
@@ -5489,7 +5489,7 @@ export function PlanningApsView() {
                   </span>
                 ) : (
                   <span className="badge badge-green mono">
-                    {hanaProcureOrders.length} PO(s) · GR/IR Balanced
+                    {countOf(hanaProcureOrders.length, "PO")} · GR/IR Balanced
                   </span>
                 )
               ) : (
@@ -5646,7 +5646,7 @@ export function PlanningApsView() {
               <div className="card">
                 <div className="card-header">
                   <h2 className="card-title">WM Warehouse Bins (LQUA)</h2>
-                  <span className="badge badge-teal mono">{hanaWmPmQm.warehouseBins.length} bin(s)</span>
+                  <span className="badge badge-teal mono">{countOf(hanaWmPmQm.warehouseBins.length, "bin")}</span>
                 </div>
                 {hanaWmPmQm.warehouseBins.length === 0 ? (
                   <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>

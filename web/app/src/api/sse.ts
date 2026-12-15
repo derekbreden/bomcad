@@ -121,7 +121,7 @@ const HANA_KEY_ROOTS = [
   "hana-search-extensions",
 ] as const;
 
-const OVERVIEW_KEY_ROOTS = ["overview", "shell-overview"] as const;
+const OVERVIEW_KEY_ROOTS = ["overview"] as const;
 
 /**
  * Computes the exact set of TanStack Query key prefixes to invalidate for a given

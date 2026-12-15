@@ -9,7 +9,6 @@ import type {
   StatusCategory,
   WorkflowPreset,
 } from "../../api/issuesClient";
-import type { DestinationId } from "../../types/domain";
 
 export const ISSUE_TYPE_LABELS: Record<IssueType, string> = {
   epic: "Epic",
@@ -342,67 +341,6 @@ export function memberInitials(name: string): string {
   if (words.length === 0) return "?";
   if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
   return `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase();
-}
-
-export interface BomcadEntityNavigationTarget {
-  destination: DestinationId;
-  hints?: Record<string, string>;
-  externalUrl?: string;
-}
-
-export function resolveLinkedEntityRoute(
-  kind: LinkedEntityKind,
-  entityId: string,
-): BomcadEntityNavigationTarget | null {
-  const id = entityId.trim();
-  if (!id) return null;
-  switch (kind) {
-    case "part":
-    case "cad_file":
-    case "drawing":
-      return { destination: "eng.parts", hints: { "bomcad.parts.focusPartId": id } };
-    case "eco":
-      return { destination: "eng.eco", hints: { "bomcad.eco.focusEcoId": id } };
-    case "ncr":
-      return {
-        destination: "ops.quality",
-        hints: { "bomcad.quality.tab": "ncrs", "bomcad.quality.focusNcrId": id },
-      };
-    case "capa":
-      return {
-        destination: "ops.quality",
-        hints: { "bomcad.quality.tab": "capas", "bomcad.quality.focusCapaId": id },
-      };
-    case "work_order":
-      return {
-        destination: "ops.mes",
-        hints: { "bomcad.mes.focusWorkOrderId": id, "bomcad.mes.viewMode": "table" },
-      };
-    case "sales_order":
-      return {
-        destination: "ops.sales",
-        hints: { "bomcad.sales.tab": "orders", "bomcad.sales.focusOrderId": id },
-      };
-    case "customer":
-      return {
-        destination: "ops.sales",
-        hints: { "bomcad.sales.tab": "customers" },
-      };
-    case "purchase_order":
-      return {
-        destination: "ops.inventory",
-        hints: { "bomcad.inventory.tab": "purchasing", "bomcad.inventory.focusPoId": id },
-      };
-    case "journal_entry":
-      return { destination: "books.reports" };
-    case "url":
-      if (/^https?:\/\//i.test(id)) {
-        return { destination: "ops.issues", externalUrl: id };
-      }
-      return null;
-    default:
-      return null;
-  }
 }
 
 export function formatActivityAction(

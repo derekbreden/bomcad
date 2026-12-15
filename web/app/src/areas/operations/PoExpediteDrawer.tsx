@@ -9,6 +9,7 @@ import type {
   PurchaseOrderRecord,
   StatusTone,
 } from "../../types/domain";
+import { countOf } from "../../lib/format";
 
 export type VendorAckStatus =
   | "unconfirmed"
@@ -296,37 +297,6 @@ export function PoExpediteDrawer({
     >
       {po && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Required vs Vendor Confirmed Summary Strip */}
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-label">Required Date</span>
-              <span className="kpi-value mono date-cell" style={{ fontSize: "var(--text-md)" }}>
-                {requiredDate || "Not set"}
-              </span>
-              <span className="kpi-sub">MRP / Shop need date</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Vendor Confirmed</span>
-              <span className="kpi-value mono date-cell" style={{ fontSize: "var(--text-md)" }}>
-                {effectiveConfirmedDate || "Pending"}
-              </span>
-              <span className="kpi-sub">
-                <span className={`badge ${liveDelta.badgeClass}`} data-testid="po-expedite-delta-badge">
-                  {liveDelta.label}
-                </span>
-              </span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Vendor Ack Status</span>
-              <div style={{ marginTop: 4 }}>
-                <span className={`badge ${ackMeta.badgeClass}`}>{ackMeta.label}</span>
-              </div>
-              <span className="kpi-sub mono">
-                {carrier || trackingNumber ? `${carrier || "Carrier"} ${trackingNumber || ""}`.trim() : "No shipment yet"}
-              </span>
-            </div>
-          </div>
-
           <form
             id="po-expedite-form"
             onSubmit={(e) => void handleSubmit(e)}
@@ -362,14 +332,11 @@ export function PoExpediteDrawer({
                     if (canSetConfirmedDate) setConfirmedDate(e.target.value);
                   }}
                 />
-                {!canSetConfirmedDate && (
-                  <span
-                    data-testid="po-expedite-confirmed-date-hint"
-                    style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-                  >
-                    Available once supplier confirms or ships
+                <span>
+                  <span className={`badge ${liveDelta.badgeClass}`} data-testid="po-expedite-delta-badge">
+                    {liveDelta.label}
                   </span>
-                )}
+                </span>
               </div>
               <div className="field">
                 <label htmlFor="po-exp-ack">Vendor Ack Status</label>
@@ -387,6 +354,8 @@ export function PoExpediteDrawer({
                   ))}
                 </select>
               </div>
+            </div>
+            <div className="form-grid">
               <div className="field">
                 <label htmlFor="po-exp-carrier">Carrier</label>
                 <input
@@ -398,7 +367,7 @@ export function PoExpediteDrawer({
                   onChange={(e) => setCarrier(e.target.value)}
                 />
               </div>
-              <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <div className="field">
                 <label htmlFor="po-exp-tracking">Tracking Number</label>
                 <input
                   id="po-exp-tracking"
@@ -409,6 +378,8 @@ export function PoExpediteDrawer({
                   onChange={(e) => setTrackingNumber(e.target.value)}
                 />
               </div>
+            </div>
+            <div className="form-grid">
               <div className="field" style={{ gridColumn: "1 / -1" }}>
                 <label htmlFor="po-exp-note">Expedite / Follow-Up Note</label>
                 <textarea
@@ -431,7 +402,7 @@ export function PoExpediteDrawer({
                 <Clock size={14} />
                 <span>Expedite &amp; Delivery History</span>
               </h3>
-              <span className="badge badge-neutral mono">{historyNotes.length} update(s)</span>
+              <span className="badge badge-neutral mono">{countOf(historyNotes.length, "update")}</span>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {historyNotes.length === 0 ? (

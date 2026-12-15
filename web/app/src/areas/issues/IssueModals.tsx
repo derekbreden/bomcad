@@ -322,12 +322,14 @@ export interface CreateIssueModalProps {
   sprints: IssueSprint[];
   defaultSprintId?: string | null;
   defaultParentKey?: string | null;
+  /** A record the new issue starts linked to, e.g. the ECO it was raised from. */
+  defaultLink?: { kind: LinkedEntityKind; id: string; label?: string };
   members: TenantMemberDto[];
   onClose: () => void;
   onCreated: (detail: IssueDetail) => void;
 }
 
-export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sprints, defaultSprintId, defaultParentKey, members, onClose, onCreated }: CreateIssueModalProps) {
+export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sprints, defaultSprintId, defaultParentKey, defaultLink, members, onClose, onCreated }: CreateIssueModalProps) {
   const { pushToast } = useAppState();
   const [form, setForm] = useState({
     projectKey: defaultProjectKey, issueType: "task" as IssueType, title: "", description: "", priority: "medium" as IssuePriority,
@@ -336,15 +338,18 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   });
   const { busy, error, setError, run } = useModalSubmit("Create issue");
 
+  const defaultLinkKind = defaultLink?.kind ?? "part";
+  const defaultLinkId = defaultLink?.id ?? "";
+  const defaultLinkLabel = defaultLink?.label ?? "";
   useEffect(() => {
     if (!open) return;
     setForm({
       projectKey: defaultProjectKey || projects[0]?.key || "", issueType: defaultParentKey ? "subtask" : "task", title: "", description: "", priority: "medium",
       assigneeId: "", sprintId: defaultSprintId ?? "", parentKey: defaultParentKey ?? "", storyPoints: "", dueDate: "", labelsInput: "",
-      linkKind: "part", linkEntityId: "", linkLabel: "",
+      linkKind: defaultLinkKind, linkEntityId: defaultLinkId, linkLabel: defaultLinkLabel,
     });
     setError(null);
-  }, [open, defaultProjectKey, defaultSprintId, defaultParentKey, projects, setError]);
+  }, [open, defaultProjectKey, defaultSprintId, defaultParentKey, defaultLinkKind, defaultLinkId, defaultLinkLabel, projects, setError]);
 
   const activeSprints = useMemo(() => sprints.filter((s) => s.project_key === form.projectKey && s.state !== "completed"), [sprints, form.projectKey]);
   const canSubmit = !busy && Boolean(form.projectKey) && form.title.trim().length > 0;

@@ -33,6 +33,8 @@ test.describe("Voss Family Farm — Hierarchy, Dynamic P&L/BS, Inspector & 2x2 M
 
     // Navigate to Books -> Reports & CPA
     await booksNav.getByRole("button", { name: /Reports & CPA/i }).click();
+    // A farm's reports open on Schedule F; the profit and loss is the next tab
+    await page.getByTestId("tab-pnl").click();
     const pnlCard = page.getByTestId("pnl-statement");
     await expect(pnlCard).toBeVisible();
 

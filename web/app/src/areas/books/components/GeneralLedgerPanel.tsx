@@ -14,11 +14,12 @@ import {
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { countOf, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
 import {
   exportRowsToCsv,
+  formatCheckbookRef,
   getHumanEntryDescription,
   printLedgerTable,
   type JournalEntryWithHumanDesc,
@@ -224,7 +225,7 @@ export function GeneralLedgerPanel({
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Reversed entry ${entry.id} (preview)`,
+        title: `Reversed ${getHumanEntryDescription(entry)} (preview)`,
         detail: "Sign in to your live workspace to post reversing entries.",
       });
       return;
@@ -244,11 +245,11 @@ export function GeneralLedgerPanel({
       ]);
       pushToast({
         tone: "warn",
-        title: `Reversed Journal Entry ${entry.id}`,
+        title: `Reversed ${getHumanEntryDescription(entry)}`,
         detail: "Posted a balanced reversing entry while preserving full audit history.",
       });
     } catch (err) {
-      reportApiError(`Reverse journal ${entry.id}`, err);
+      reportApiError(`Reverse ${getHumanEntryDescription(entry)}`, err);
     } finally {
       setReversingId(null);
     }
@@ -283,18 +284,18 @@ export function GeneralLedgerPanel({
     );
     pushToast({
       tone: "ok",
-      title: `Exported General Ledger CSV (${glModel.entries.length} entries)`,
+      title: `Exported General Ledger CSV (${countOf(glModel.entries.length, "entry", "entries")})`,
     });
   };
 
   const handlePrint = () => {
     const headers = selectedAccount
-      ? ["Date", "Entry / Ref", "Description", "Debits", "Credits", "Running Bal"]
-      : ["Date", "Entry / Ref", "Description", "Debits", "Credits"];
+      ? ["Date", "Ref", "Description", "Debits", "Credits", "Running Bal"]
+      : ["Date", "Ref", "Description", "Debits", "Credits"];
     const rows = glModel.entries.map((entry) => {
       const base = [
         entry.date,
-        entry.reference && entry.reference !== entry.id ? `${entry.id} (${entry.reference})` : entry.id,
+        formatCheckbookRef(entry.reference),
         getHumanEntryDescription(entry),
         formatMoney(entry.total_debit),
         formatMoney(entry.total_credit),
@@ -306,7 +307,7 @@ export function GeneralLedgerPanel({
     });
     printLedgerTable({
       title: `General Ledger — ${selectedAccount || "All Accounts"}`,
-      subtitle: `${activeTenant} · ${glModel.entries.length} of ${glModel.total} entries`,
+      subtitle: `${glModel.entries.length} of ${countOf(glModel.total, "entry", "entries")}`,
       headers,
       rows,
       rightAlignCols: selectedAccount ? [3, 4, 5] : [3, 4],
@@ -568,16 +569,14 @@ export function GeneralLedgerPanel({
             <thead>
               <tr>
                 <th style={{ width: 34 }} />
-                <th style={{ width: 108, whiteSpace: "nowrap" }}>Date</th>
-                <th style={{ width: 148 }}>Entry ID &amp; Ref</th>
+                <th>Date</th>
+                <th>Ref</th>
                 <th>Description</th>
-                <th style={{ width: 92 }}>Status</th>
-                <th className="align-right" style={{ width: 114 }}>Debits</th>
-                <th className="align-right" style={{ width: 114 }}>Credits</th>
-                {selectedAccount && (
-                  <th className="align-right" style={{ width: 126 }}>Running Bal</th>
-                )}
-                <th className="align-right" style={{ width: 92 }}>Action</th>
+                <th>Status</th>
+                <th className="align-right">Debits</th>
+                <th className="align-right">Credits</th>
+                {selectedAccount && <th className="align-right">Running Bal</th>}
+                <th className="align-right" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
@@ -622,19 +621,14 @@ export function GeneralLedgerPanel({
                             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
                         </td>
-                        <td className="mono" style={{ whiteSpace: "nowrap" }}>{entry.date}</td>
-                        <td className="mono">
-                          <div style={{ fontWeight: 650 }}>{entry.id}</div>
-                          {entry.reference && entry.reference !== entry.id && (
-                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              {entry.reference}
-                            </div>
-                          )}
+                        <td className="mono date-cell">{entry.date}</td>
+                        <td className="mono nowrap" style={{ color: "var(--text-secondary)" }}>
+                          {formatCheckbookRef(entry.reference)}
                         </td>
                         <td>
                           <div style={{ fontWeight: 550 }}>{getHumanEntryDescription(entry)}</div>
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            {entry.lines.length} line{entry.lines.length === 1 ? "" : "s"}
+                            {countOf(entry.lines.length, "line")}
                           </div>
                         </td>
                         <td>

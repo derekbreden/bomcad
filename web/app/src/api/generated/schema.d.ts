@@ -7221,7 +7221,6 @@ export type components = {
             context?: unknown;
             facility_name?: string;
             material_spec?: string;
-            mes_base_url?: string;
             page_size_a4?: boolean;
             part_description?: string;
             part_dimensions?: unknown;

@@ -35,6 +35,7 @@ import {
   type BomcadViewerPickDetail,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
@@ -49,6 +50,7 @@ import {
 import { formatEnumLabel, formatPdmState } from "../../lib/enumLabels";
 import {
   arrayBufferToBase64,
+  countOf,
   formatDualLength,
   formatMoney,
   parseDecimal,
@@ -60,7 +62,6 @@ import type {
   BomRecord,
   ItemKind,
   ItemRecord,
-  PurchaseOrderRecord,
   SapSourceLineage,
   TenantFileMeta,
 } from "../../types/domain";
@@ -84,6 +85,8 @@ interface StagePart {
   stockOnHand: number;
   stockReserved: number;
   stockOnOrder: number;
+  /** On hand at each plant that holds the part; empty in the offline preview. */
+  stockByPlant?: Array<{ plant: string; onHand: number }>;
   unitCost: string;
   fitStatus: "in_range" | "tight" | "interference" | "unverified";
   minGapMm: number | null;
@@ -94,6 +97,21 @@ interface StagePart {
 
 function fromDemoPart(p: EngineeringPart): StagePart {
   return { ...p };
+}
+
+/** Phones get the part list as a sheet over the viewer instead of a rail beside it. */
+function isPhoneWidth(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") return window.matchMedia("(max-width: 780px)").matches;
+  return window.innerWidth <= 780;
+}
+
+/** On hand in total, and at each plant when more than one holds it. */
+function formatOnHand(part: StagePart): string {
+  const plants = part.stockByPlant ?? [];
+  const total = `${part.stockOnHand} EA`;
+  if (plants.length < 2) return plants.length === 1 ? `${total} at ${plants[0].plant}` : total;
+  return `${total} · ${plants.map((p) => `${p.plant} ${p.onHand}`).join(" · ")}`;
 }
 
 const SOLID_OFFSETS_MM: Array<[number, number, number]> = [
@@ -761,7 +779,8 @@ export function PartsStageView() {
 
   // Studio navigation & rail state
   const [studioSubView, setStudioSubView] = useState<"3d" | "bom" | "vault" | "fit">("3d");
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [railOpen, setRailOpen] = useState<boolean | null>(null);
+  const railShown = railOpen ?? !isPhoneWidth();
   const [partSearch, setPartSearch] = useState("");
 
   // Live Master Data queries
@@ -794,12 +813,9 @@ export function PartsStageView() {
     retry: false,
   });
 
-  const purchaseOrdersQuery = useQuery({
-    queryKey: ["master", activeTenant, "purchase-orders"],
-    queryFn: () =>
-      bomcadApi.listMaster<PurchaseOrderRecord>(activeTenant, "purchase-orders", {
-        include_archived: false,
-      }),
+  const multiPlantQuery = useQuery({
+    queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.getMultiPlantStock(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
   });
@@ -819,43 +835,48 @@ export function PartsStageView() {
   });
   useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, liveAuthenticated && showHanaPlm);
 
-  // Stock summary map keyed by part_id
-  const stockByPart = useMemo(() => {
-    const map = new Map<string, { onHand: number; reserved: number; lotId?: string }>();
+  // The lot on the shelf, read from the stock ledger
+  const lotByPart = useMemo(() => {
+    const map = new Map<string, string>();
     const raw = stockQuery.data;
     if (!raw || !Array.isArray(raw.positions)) return map;
     for (const pos of raw.positions as Array<Record<string, unknown>>) {
       const partId = String(pos.part_id ?? "").trim();
-      if (!partId) continue;
-      const cur = map.get(partId) ?? { onHand: 0, reserved: 0 };
-      cur.onHand += parseDecimal(String(pos.on_hand ?? "0"));
-      cur.reserved += parseDecimal(String(pos.reserved ?? "0"));
-      if (!cur.lotId && pos.lot_id) cur.lotId = String(pos.lot_id);
-      map.set(partId, cur);
+      if (partId && pos.lot_id && !map.has(partId)) map.set(partId, String(pos.lot_id));
     }
     return map;
   }, [stockQuery.data]);
 
-  const onOrderByPart = useMemo(() => {
-    const map = new Map<string, number>();
-    const poItems = purchaseOrdersQuery.data?.items ?? [];
-    for (const entry of poItems) {
-      if (entry.archived) continue;
-      const po = entry.data;
-      if (!po) continue;
-      const status = String(po.status ?? "draft").toLowerCase();
-      if (status === "received" || status === "closed" || status === "cancelled") continue;
-      for (const line of po.lines ?? []) {
-        const partId = String(line.item_id ?? "").trim();
-        if (!partId) continue;
-        const ordered = parseDecimal(String(line.qty_ordered ?? "0"));
-        const received = parseDecimal(String(line.qty_received ?? "0"));
-        const openQty = Math.max(0, ordered - received);
-        if (openQty > 0) map.set(partId, (map.get(partId) ?? 0) + openQty);
+  // On hand, reserved and on order per part, summed from the per-plant figures the
+  // Inventory and BOM screens read
+  const stockByPart = useMemo(() => {
+    const map = new Map<
+      string,
+      { onHand: number; reserved: number; onOrder: number; byPlant: Array<{ plant: string; onHand: number }> }
+    >();
+    const parts = Array.isArray(multiPlantQuery.data?.parts)
+      ? (multiPlantQuery.data.parts as Array<Record<string, unknown>>)
+      : [];
+    for (const part of parts) {
+      const partId = String(part.part_id ?? "").trim();
+      if (!partId) continue;
+      const entry = { onHand: 0, reserved: 0, onOrder: 0, byPlant: [] as Array<{ plant: string; onHand: number }> };
+      const rows = Array.isArray(part.by_plant) ? (part.by_plant as Array<Record<string, unknown>>) : [];
+      for (const row of rows) {
+        const onHand =
+          parseDecimal(String(row.unrestricted ?? "0")) + parseDecimal(String(row.quarantined ?? "0"));
+        entry.onHand += onHand;
+        entry.reserved += parseDecimal(String(row.reserved ?? "0"));
+        entry.onOrder +=
+          parseDecimal(String(row.open_po_qty ?? "0")) +
+          parseDecimal(String(row.open_wo_qty ?? "0")) +
+          parseDecimal(String(row.in_transit_in ?? "0"));
+        if (onHand > 0) entry.byPlant.push({ plant: String(row.plant_id ?? ""), onHand: Math.round(onHand * 100) / 100 });
       }
+      map.set(partId, entry);
     }
     return map;
-  }, [purchaseOrdersQuery.data]);
+  }, [multiPlantQuery.data]);
 
   const fitRunByPart = useMemo(() => {
     const map = new Map<string, { status: StagePart["fitStatus"]; minGapMm: number | null }>();
@@ -941,7 +962,6 @@ export function PartsStageView() {
         const d = (it.data ?? {}) as Record<string, unknown>;
         const id = String(d.id ?? it.id);
         const stock = stockByPart.get(id);
-        const onOrder = onOrderByPart.get(id) ?? 0;
         const fitRun = fitRunByPart.get(id);
         const rawRev = typeof d.revision === "string" ? d.revision.trim() : "";
         const rev = rawRev || revMap.get(id) || null;
@@ -965,12 +985,13 @@ export function PartsStageView() {
           cadFileName: typeof d.cad_file === "string" && d.cad_file.trim() ? d.cad_file.trim() : undefined,
           stockOnHand: stock ? Math.round(stock.onHand * 100) / 100 : 0,
           stockReserved: stock ? Math.round(stock.reserved * 100) / 100 : 0,
-          stockOnOrder: Math.round(onOrder * 100) / 100,
+          stockOnOrder: stock ? Math.round(stock.onOrder * 100) / 100 : 0,
+          stockByPlant: stock?.byPlant ?? [],
           unitCost: String(d.standard_unit_cost_6dp ?? d.default_sell_price ?? "0.00"),
           fitStatus: isBlocked ? "interference" : (fitRun?.status ?? "unverified"),
           minGapMm: fitRun ? fitRun.minGapMm : null,
           targetGapRangeMm: null,
-          heatLot: stock?.lotId ?? "—",
+          heatLot: lotByPart.get(id) ?? "—",
           colorHex: LIVE_PALETTE[idx % LIVE_PALETTE.length],
           itemStatus: String(d.material_status ?? d.status ?? "").trim().toLowerCase(),
         };
@@ -983,8 +1004,8 @@ export function PartsStageView() {
     itemsQuery.data,
     liveBoms,
     livePlmPlantStatuses,
+    lotByPart,
     measuredObbByPart,
-    onOrderByPart,
     stockByPart,
   ]);
 
@@ -1082,11 +1103,51 @@ export function PartsStageView() {
 
   const pdmVaultRef = useRef<HTMLDivElement | null>(null);
 
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
+
   useNavHintListener(() => {
     if (consumeNavHint("bomcad.parts.focusPdm") === "1") {
       setStudioSubView("vault");
     }
+    const focusId =
+      consumeNavHint("bomcad.parts.focusPartId")?.trim() ||
+      consumeNavHint("bomcad.parts.focusFileId")?.trim();
+    if (focusId) setPendingFocusId(focusId);
   });
+
+  // A record opened from elsewhere: a part selects itself; a drawing or model file selects
+  // the part it belongs to and opens the vault.
+  useEffect(() => {
+    if (!pendingFocusId) return;
+    const wanted = pendingFocusId.toLowerCase();
+    const part = activeParts.find((p) => p.id.toLowerCase() === wanted);
+    if (part) {
+      setPendingFocusId(null);
+      setSelectedPartId(part.id);
+      setCtxSelectedPartId(part.id);
+      return;
+    }
+    const file = engineeringFiles.find((f) =>
+      [f.file_id, f.doc_number, f.filename].some((v) => (v ?? "").trim().toLowerCase() === wanted),
+    );
+    const ownerId = (file?.linked_entity_id ?? "").trim().toLowerCase();
+    const owner = ownerId ? activeParts.find((p) => p.id.toLowerCase() === ownerId) : undefined;
+    if (owner) {
+      setPendingFocusId(null);
+      setSelectedPartId(owner.id);
+      setCtxSelectedPartId(owner.id);
+      setStudioSubView("vault");
+      return;
+    }
+    if (!itemsQuery.isLoading && !filesQuery.isLoading) setPendingFocusId(null);
+  }, [
+    activeParts,
+    engineeringFiles,
+    filesQuery.isLoading,
+    itemsQuery.isLoading,
+    pendingFocusId,
+    setCtxSelectedPartId,
+  ]);
 
   // Keep selectedPartId synced with activeParts and AppStateContext
   useEffect(() => {
@@ -1435,8 +1496,9 @@ export function PartsStageView() {
               { label: "Revision", value: formatRevDisplay(part.revision), mono: true },
               { label: "Material Alloy", value: part.material },
               { label: "Heat / MTR Lot", value: part.heatLot, mono: true },
-              { label: "On Hand / Reserved", value: `${part.stockOnHand} / ${part.stockReserved} EA`, mono: true },
-              { label: "On Order (Open POs)", value: `${part.stockOnOrder} EA`, mono: true },
+              { label: "On Hand", value: formatOnHand(part), mono: true },
+              { label: "Reserved", value: `${part.stockReserved} EA`, mono: true },
+              { label: "On Order", value: `${part.stockOnOrder} EA`, mono: true },
               { label: "Standard Cost", value: formatMoney(part.unitCost), mono: true },
             ],
           },
@@ -1461,6 +1523,7 @@ export function PartsStageView() {
   const selectPart = (part: StagePart, openSlideInspector = false) => {
     setSelectedPartId(part.id);
     setCtxSelectedPartId(part.id);
+    if (isPhoneWidth()) setRailOpen(false);
     setSelectedWebglSolid(null);
     setSelectedSolidBounds(null);
     setLastPick(null);
@@ -2526,7 +2589,7 @@ export function PartsStageView() {
               <AlertTriangle size={14} style={{ color: "var(--warn-ink)" }} />
               <span>SAP Quality Notifications (QMEL / QMFE)</span>
             </h2>
-            <span className="badge badge-orange mono">{livePlmQmel.length} notifications</span>
+            <span className="badge badge-orange mono">{countOf(livePlmQmel.length, "notification")}</span>
           </div>
           <div className="table-wrap">
             <table className="data-table">
@@ -2564,71 +2627,51 @@ export function PartsStageView() {
 
   return (
     <div className="studio-workspace" data-testid="parts-3d-studio">
-      {/* Two-row studio header: part identity and actions on top, view tabs below */}
-      <header
-        className="studio-bar"
-        style={{
-          height: "auto",
-          padding: 0,
-          flexDirection: "column",
-          alignItems: "stretch",
-          gap: 0,
-        }}
-      >
-        <div
-          style={{
-            minHeight: 44,
-            padding: "6px 16px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 16,
-          }}
-        >
-          <div className="studio-bar-left" style={{ flex: 1, minWidth: 0, gap: 10 }}>
+      {/* Part identity and actions on top, view tabs below */}
+      <header className="studio-bar">
+        <div className="studio-bar-row">
+          <div className="studio-bar-left">
             <button
               type="button"
               className="icon-btn"
-              title={railCollapsed ? "Show part tree" : "Hide part tree"}
-              aria-label="Toggle part rail"
-              aria-pressed={!railCollapsed}
+              title={railShown ? "Hide part list" : "Show part list"}
+              aria-label={railShown ? "Hide part list" : "Show part list"}
+              aria-expanded={railShown}
               data-testid="studio-toggle-rail-btn"
-              onClick={() => setRailCollapsed((v) => !v)}
+              onClick={() => setRailOpen(!railShown)}
             >
               <ListTree size={15} />
             </button>
 
-            <h1 className="studio-part-title" style={{ margin: 0, flexShrink: 0 }} title="Parts & 3D">
-              {selectedPart ? selectedPart.id : "Parts & 3D"}
-            </h1>
-
-            {selectedPart && (
-              <>
-                <span
-                  className="studio-part-caption"
-                  title={selectedPart.name}
-                  style={{ color: "var(--ink-secondary)" }}
-                >
-                  {selectedPart.name}
-                  {selectedPart.revision ? ` · Rev ${selectedPart.revision}` : ""}
-                </span>
-                <span className={`status-signal ${selectedPartSignal.cls}`} style={{ flexShrink: 0 }}>
-                  <span className="dot" />
-                  <span>{selectedPartSignal.label}</span>
-                </span>
-              </>
-            )}
+            <div className="studio-identity">
+              <h1 className="studio-part-title" title={selectedPart ? selectedPart.id : "Parts & 3D"}>
+                {selectedPart ? selectedPart.id : "Parts & 3D"}
+              </h1>
+              {selectedPart && (
+                <>
+                  <span className={`status-signal studio-part-status ${selectedPartSignal.cls}`}>
+                    <span className="dot" />
+                    <span>{selectedPartSignal.label}</span>
+                  </span>
+                  <span className="studio-part-caption" title={selectedPart.name}>
+                    {selectedPart.name}
+                    {selectedPart.revision ? ` · Rev ${selectedPart.revision}` : ""}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
           <div className="studio-bar-right">
             {(!isLiveServerConnected || canEditEng) && (
               <label
-                className="btn"
+                className="btn studio-action"
                 style={{ cursor: uploadingCad ? "wait" : "pointer" }}
                 title="Upload 3D file (STEP, 3MF, glTF/GLB, STL, or OBJ) or 2D PDF"
+                aria-label="Upload 3D file"
               >
                 <Upload size={13} />
-                <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
+                <span className="studio-action-label">{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
                 <input
                   type="file"
                   data-testid="cad-file-upload-input"
@@ -2646,15 +2689,17 @@ export function PartsStageView() {
             {canEditEng && (
               <button
                 type="button"
-                className="btn"
+                className="btn studio-action"
                 data-testid="studio-new-part-btn"
+                title="New part"
+                aria-label="New part"
                 onClick={() => {
                   setNewPartVaultFileId("");
                   setNewPartOpen(true);
                 }}
               >
                 <Plus size={13} />
-                <span>New Part</span>
+                <span className="studio-action-label">New Part</span>
               </button>
             )}
             <RowActionMenu
@@ -2686,7 +2731,7 @@ export function PartsStageView() {
                   onClick: () => handleHandoff("eng.eco"),
                 },
                 {
-                  label: viewportMode === "schematic" ? "Switch to 3D WebGL" : "Switch to schematic view",
+                  label: viewportMode === "schematic" ? "Show 3D view" : "Show schematic view",
                   dividerBefore: true,
                   onClick: () => setViewportMode((m) => (m === "webgl" ? "schematic" : "webgl")),
                 },
@@ -2703,27 +2748,13 @@ export function PartsStageView() {
           </div>
         </div>
 
-        <div
-          style={{
-            height: 36,
-            padding: "0 16px",
-            borderTop: "1px solid var(--line-subtle)",
-            display: "flex",
-            alignItems: "center",
-          }}
-        >
-          <div
-            className="studio-tabs-inline"
-            role="tablist"
-            aria-label="Parts & 3D views"
-            style={{ height: 36, marginLeft: 0, gap: 20 }}
-          >
+        <div className="studio-tabs-row">
+          <div className="studio-tabs-inline" role="tablist" aria-label="Parts & 3D views">
             <button
               type="button"
               role="tab"
               aria-selected={studioSubView === "3d"}
               className={`studio-tab${studioSubView === "3d" ? " active" : ""}`}
-              style={{ height: 36 }}
               data-testid="studio-tab-3d"
               onClick={() => setStudioSubView("3d")}
             >
@@ -2734,7 +2765,6 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "bom"}
               className={`studio-tab${studioSubView === "bom" ? " active" : ""}`}
-              style={{ height: 36 }}
               data-testid="studio-tab-bom"
               onClick={() => setStudioSubView("bom")}
             >
@@ -2748,7 +2778,6 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "vault"}
               className={`studio-tab${studioSubView === "vault" ? " active" : ""}`}
-              style={{ height: 36 }}
               data-testid="studio-tab-vault"
               onClick={() => setStudioSubView("vault")}
             >
@@ -2762,7 +2791,6 @@ export function PartsStageView() {
               role="tab"
               aria-selected={studioSubView === "fit"}
               className={`studio-tab${studioSubView === "fit" ? " active" : ""}`}
-              style={{ height: 36 }}
               data-testid="studio-tab-fit"
               onClick={() => setStudioSubView("fit")}
             >
@@ -2777,8 +2805,16 @@ export function PartsStageView() {
 
       {/* Main Split: Collapsible Left Part Rail + Edge-to-Edge Studio Viewport */}
       <div className="studio-split">
+        {railShown && (
+          <button
+            type="button"
+            className="part-rail-scrim"
+            aria-label="Close part list"
+            onClick={() => setRailOpen(false)}
+          />
+        )}
         <aside
-          className={`part-rail${railCollapsed ? " collapsed" : ""}`}
+          className={`part-rail${railShown ? "" : " collapsed"}`}
           aria-label="Parts and solids tree"
           data-testid="studio-part-rail"
         >
@@ -3027,16 +3063,7 @@ export function PartsStageView() {
               )}
 
               {viewerError && (
-                <div
-                  className="banner banner-error"
-                  style={{
-                    position: "absolute",
-                    top: 52,
-                    left: 16,
-                    right: floatingInspectorOpen ? 316 : 16,
-                    zIndex: 14,
-                  }}
-                >
+                <div className={`banner banner-error stage-banner${floatingInspectorOpen ? " shifted" : ""}`}>
                   <AlertTriangle size={14} style={{ color: "var(--err-ink)", flexShrink: 0 }} />
                   <span>{viewerError}</span>
                 </div>
@@ -3049,18 +3076,9 @@ export function PartsStageView() {
                 hasLoaded3dModel &&
                 canEditEng && (
                   <div
-                    className="banner banner-info"
+                    className="banner banner-info stage-banner"
                     data-testid="create-part-from-vault-banner"
-                    style={{
-                      position: "absolute",
-                      top: 52,
-                      left: 16,
-                      zIndex: 14,
-                      maxWidth: 460,
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 10,
-                    }}
+                    style={{ maxWidth: 460, display: "flex", alignItems: "center", gap: 10 }}
                   >
                     <span style={{ fontSize: "var(--fs-xs)" }}>
                       Vault model <strong className="mono">{(cadFiles[0] ?? engineeringFiles[0]).filename}</strong> uploaded with no parts yet.
@@ -3244,7 +3262,7 @@ export function PartsStageView() {
                     onClick={() => setViewerPickMode("select")}
                   >
                     <MousePointerClick size={14} />
-                    <span>Select</span>
+                    <span className="canvas-tool-label">Select</span>
                   </button>
                   <button
                     type="button"
@@ -3253,7 +3271,7 @@ export function PartsStageView() {
                     onClick={() => setViewerPickMode("pick")}
                   >
                     <Crosshair size={14} />
-                    <span>Pick Face</span>
+                    <span className="canvas-tool-label">Pick Face</span>
                   </button>
                   <span className="canvas-tool-sep" />
                   <button
@@ -3263,7 +3281,9 @@ export function PartsStageView() {
                     onClick={() => setXray((v) => !v)}
                   >
                     <Eye size={14} />
-                    <span>{selectedWebglSolid ? (xray ? "Isolated" : "Isolate") : "X-Ray"}</span>
+                    <span className="canvas-tool-label">
+                      {selectedWebglSolid ? (xray ? "Isolated" : "Isolate") : "X-Ray"}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -3279,7 +3299,7 @@ export function PartsStageView() {
                     }}
                   >
                     {viewportMode === "webgl" ? <Maximize2 size={14} /> : <RotateCw size={14} />}
-                    <span>Fit</span>
+                    <span className="canvas-tool-label">Fit</span>
                   </button>
                   {floatingInspectorOpen && (
                     <>
@@ -3440,10 +3460,10 @@ export function PartsStageView() {
                     <div>
                       <h3 className="drawer-section-title">Inventory &amp; vault</h3>
                       <div className="kv-list">
-                        <span className="kv-k">On hand / rsv</span>
-                        <span className="kv-v num mono">
-                          {selectedPart ? `${selectedPart.stockOnHand} / ${selectedPart.stockReserved} EA` : "—"}
-                        </span>
+                        <span className="kv-k">On hand</span>
+                        <span className="kv-v num mono">{selectedPart ? formatOnHand(selectedPart) : "—"}</span>
+                        <span className="kv-k">Reserved</span>
+                        <span className="kv-v num mono">{selectedPart ? `${selectedPart.stockReserved} EA` : "—"}</span>
                         <span className="kv-k">On order</span>
                         <span className="kv-v num mono">
                           {selectedPart ? `${selectedPart.stockOnOrder} EA` : "—"}
@@ -3497,7 +3517,7 @@ export function PartsStageView() {
                 </h3>
                 <span className="badge badge-neutral mono">
                   {selectedPartBom
-                    ? `${selectedPartActiveBomLines.length} lines · ${formatRevDisplay(selectedPartBom.revision)}`
+                    ? `${countOf(selectedPartActiveBomLines.length, "line")} · ${formatRevDisplay(selectedPartBom.revision)}`
                     : "No BOM"}
                 </span>
               </div>
@@ -3520,7 +3540,9 @@ export function PartsStageView() {
                     <tbody>
                       {selectedPartActiveBomLines.map((line, idx) => (
                         <tr key={`${line.component_item_id}-${idx}`}>
-                          <td className="mono cell-focal">{line.component_item_id}</td>
+                          <td>
+                            <RecordLink kind="part" id={line.component_item_id} />
+                          </td>
                           <td className="align-right mono num">{line.qty_per}</td>
                           <td className="mono">{line.unit}</td>
                           <td className="mono">{line.operation_seq ?? "—"}</td>
@@ -3554,7 +3576,7 @@ export function PartsStageView() {
                     <span>{showHanaPlm ? "Where Used (CS15)" : "Where Used"} · <span className="mono">{selectedPart.id}</span></span>
                   </h3>
                   <span className="badge badge-neutral mono">
-                    {whereUsedQuery.isLoading ? "Checking…" : `${whereUsedQuery.data?.total_parents ?? 0} parents`}
+                    {whereUsedQuery.isLoading ? "Checking…" : countOf(whereUsedQuery.data?.total_parents ?? 0, "parent")}
                   </span>
                 </div>
                 {whereUsedQuery.isLoading ? (
@@ -3587,8 +3609,8 @@ export function PartsStageView() {
                             }}
                           >
                             <td>
-                              <div className="mono cell-focal">
-                                {p.parent_part_id} · {formatRevDisplay(p.parent_rev)}
+                              <div className="mono">
+                                <RecordLink kind="part" id={p.parent_part_id} /> · {formatRevDisplay(p.parent_rev)}
                               </div>
                               <div className="cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
                                 {p.parent_name}
@@ -3620,6 +3642,7 @@ export function PartsStageView() {
             <PdmVaultPanel
               files={engineeringFiles}
               selectedPartId={selectedPart?.id ?? ""}
+              partFiles={selectedPartFiles}
               active3dFileId={remoteModelFileId}
               onLoad3dFile={handleLoadVaultFile}
               onDownloadFile={(f) => void handleDownloadVaultFile(f)}
@@ -3642,7 +3665,7 @@ export function PartsStageView() {
             <div className="card">
               <div className="card-header">
                 <h3 className="card-title">Recorded Fit &amp; Clash Runs</h3>
-                <span className="badge badge-neutral mono">{selectedPartFitRuns.length} runs</span>
+                <span className="badge badge-neutral mono">{countOf(selectedPartFitRuns.length, "run")}</span>
               </div>
               {selectedPartFitRuns.length === 0 ? (
                 <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>

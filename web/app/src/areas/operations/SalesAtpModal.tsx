@@ -287,7 +287,7 @@ export function SalesAtpModal({
       onToast({
         tone: "info",
         title: `Rescue Transfer Proposal ${res.proposal_id} staged`,
-        detail: res.message || `Transfer ${stoQty} of ${result.part_id} from ${stoFromPlant} to ${result.requested_plant} is ready in Pending Review.`,
+        detail: res.message || `Transfer ${stoQty} of ${result.part_id} from ${stoFromPlant} to ${result.requested_plant} is ready in Approvals.`,
       });
     } catch (err) {
       onError("Stage rescue transfer proposal", err);
@@ -603,7 +603,7 @@ export function SalesAtpModal({
                             onOpenApprovals(stagedSto.proposal_id);
                           }}
                         >
-                          <span>Open in Pending Review</span>
+                          <span>Open in Approvals</span>
                           <ArrowRight size={13} />
                         </button>
                       </div>

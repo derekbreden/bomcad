@@ -4385,10 +4385,8 @@ export function MasterDataView() {
       >
         {editingRow && (
           <form id="md-edit-form" onSubmit={handleSaveEdit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="badge badge-neutral mono" title="Optimistic concurrency record lock">
-                Lock #{editingRow.version}
-              </span>
+            {caps.is_admin && (
+            <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center" }}>
               <div className="segmented" role="group" aria-label="Edit mode">
                 <button
                   type="button"
@@ -4411,10 +4409,11 @@ export function MasterDataView() {
                     setEditJsonMode(true);
                   }}
                 >
-                  Advanced JSON
+                  Full record
                 </button>
               </div>
             </div>
+            )}
 
             {!editJsonMode ? (
               <div className="form-grid" style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
@@ -4544,7 +4543,7 @@ export function MasterDataView() {
                   ...(rawItems.length > 0
                     ? [
                         {
-                          title: "Persisted Attributes",
+                          title: "Other fields",
                           items: rawItems,
                         },
                       ]

@@ -9,7 +9,14 @@ import {
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { RowActionMenu } from "../../../components/RowActionMenu";
-import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../../lib/format";
+import {
+  countOf,
+  formatMoney,
+  formatShortDate,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import type {
   PaperReconcileEntryDto,
@@ -676,19 +683,15 @@ export function PaperReconcilePanel({
         )}
 
         <div className="table-wrap">
-          <table className="data-table" style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}>
+          <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 42, padding: "5px 6px" }}>Clr</th>
-                <th style={{ width: 96, padding: "5px 6px" }}>Date</th>
-                <th style={{ width: 108, padding: "5px 6px" }}>Ref / Check #</th>
-                <th style={{ padding: "5px 6px" }}>Payee / Description</th>
-                <th className="align-right" style={{ width: 102, padding: "5px 6px" }}>
-                  {isLiability ? "Charge (+)" : "Payment (-)"}
-                </th>
-                <th className="align-right" style={{ width: 102, padding: "5px 6px" }}>
-                  {isLiability ? "Payment (-)" : "Deposit (+)"}
-                </th>
+                <th>Clr</th>
+                <th>Date</th>
+                <th>Ref / Check #</th>
+                <th>Payee / Description</th>
+                <th className="align-right">{isLiability ? "Charge (+)" : "Payment (-)"}</th>
+                <th className="align-right">{isLiability ? "Payment (-)" : "Deposit (+)"}</th>
               </tr>
             </thead>
             <tbody>
@@ -717,7 +720,6 @@ export function PaperReconcilePanel({
                   const subtitleText = explicitPayee
                     ? stripRedundantReconcilePayee(humanDesc, explicitPayee) || undefined
                     : undefined;
-                  const rawRefText = entry.reference || entry.journal_entry_id;
                   const displayRef = formatReconcileRef(entry.reference, entry.journal_entry_id);
                   return (
                     <tr
@@ -731,7 +733,7 @@ export function PaperReconcilePanel({
                         if (canMutateRecon && !busy && !report?.is_completed) void handleToggle(entry);
                       }}
                     >
-                      <td style={{ padding: "4px 6px" }} onClick={(e) => e.stopPropagation()}>
+                      <td onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={entry.cleared}
@@ -741,37 +743,21 @@ export function PaperReconcilePanel({
                           onChange={() => void handleToggle(entry)}
                         />
                       </td>
-                      <td className="mono date-cell" style={{ padding: "4px 6px" }}>
+                      <td className="mono date-cell">
                         {entry.date}
                       </td>
                       <td
-                        className="mono"
-                        style={{
-                          padding: "4px 6px",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          color: displayRef === "—" ? "var(--ink-faint)" : undefined,
-                        }}
-                        title={rawRefText}
+                        className="mono nowrap"
+                        style={{ color: displayRef === "—" ? "var(--ink-faint)" : undefined }}
                       >
                         {displayRef}
                       </td>
-                      <td
-                        style={{
-                          padding: "4px 6px",
-                          minWidth: 0,
-                        }}
-                        title={subtitleText ? `${primaryText} — ${subtitleText}` : primaryText}
-                      >
+                      <td>
                         <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
                           <span
                             style={{
                               display: "block",
                               fontWeight: explicitPayee || entry.cleared ? 600 : 450,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
                             }}
                           >
                             {primaryText}
@@ -783,9 +769,6 @@ export function PaperReconcilePanel({
                                 fontSize: "11px",
                                 color: "var(--ink-muted)",
                                 fontWeight: 400,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
                               }}
                             >
                               {subtitleText}
@@ -793,7 +776,7 @@ export function PaperReconcilePanel({
                           )}
                         </div>
                       </td>
-                      <td className="align-right money money-neg" style={{ padding: "4px 6px" }}>
+                      <td className="align-right money money-neg">
                         {isLiability
                           ? amt > 0
                             ? formatMoney(amt)
@@ -802,7 +785,7 @@ export function PaperReconcilePanel({
                             ? formatMoney(Math.abs(amt))
                             : "—"}
                       </td>
-                      <td className="align-right money money-pos" style={{ padding: "4px 6px" }}>
+                      <td className="align-right money money-pos">
                         {isLiability
                           ? amt < 0
                             ? formatMoney(Math.abs(amt))
@@ -828,19 +811,19 @@ export function PaperReconcilePanel({
             <span>Reconciliation History — {accountCode}</span>
           </h2>
           <span className="badge badge-neutral mono">
-            {historyItems.length} {historyItems.length === 1 ? "statement" : "statements"}
+            {countOf(historyItems.length, "statement")}
           </span>
         </div>
         <div className="table-wrap">
-          <table className="data-table" style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}>
+          <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 96, padding: "6px 6px" }}>Stmt Date</th>
-                <th style={{ padding: "6px 6px" }}>Reconciliation</th>
-                <th className="align-right" style={{ width: 98, padding: "6px 6px" }}>Ending Bal</th>
-                <th className="align-right" style={{ width: 72, padding: "6px 6px" }}>Cleared</th>
-                <th style={{ width: 96, padding: "6px 6px" }}>Status</th>
-                <th className="align-right" style={{ width: 142, padding: "6px 6px" }}>Action</th>
+                <th>Stmt Date</th>
+                <th>Reconciled by</th>
+                <th className="align-right">Ending Bal</th>
+                <th className="align-right">Cleared</th>
+                <th>Status</th>
+                <th className="align-right" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
@@ -856,33 +839,31 @@ export function PaperReconcilePanel({
                   const busy = reopeningId === item.reconciliation_id;
                   return (
                     <tr key={item.reconciliation_id} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
-                      <td className="mono date-cell" style={{ padding: "6px 6px" }}>
+                      <td className="mono date-cell">
                         {item.statement_date}
                       </td>
-                      <td
-                        className="mono"
-                        style={{
-                          padding: "6px 6px",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                        title={item.reconciliation_id}
-                      >
-                        {item.reconciliation_id}
+                      <td>
+                        <div>{item.completed_by || "—"}</div>
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          {item.status === "reopened" && item.reopened_at
+                            ? `Reopened ${formatShortDate(item.reopened_at, true)}${item.reopen_reason ? ` · ${item.reopen_reason}` : ""}`
+                            : item.completed_at
+                              ? formatShortDate(item.completed_at, true)
+                              : null}
+                        </div>
                       </td>
-                      <td className="align-right money" style={{ padding: "6px 6px" }}>
+                      <td className="align-right money">
                         {formatMoney(item.ending_balance)}
                       </td>
-                      <td className="align-right mono" style={{ padding: "6px 6px" }}>
+                      <td className="align-right mono">
                         {item.cleared_count}
                       </td>
-                      <td style={{ padding: "6px 6px" }}>
+                      <td>
                         <span className={`badge ${isCompleted ? "badge-green" : "badge-amber"}`}>
                           {isCompleted ? "Completed" : "Reopened"}
                         </span>
                       </td>
-                      <td className="align-right" style={{ padding: "6px 6px" }}>
+                      <td className="align-right">
                         <RowActionMenu
                           primary={{
                             label: "PDF",

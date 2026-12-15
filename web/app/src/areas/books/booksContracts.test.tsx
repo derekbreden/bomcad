@@ -24,12 +24,12 @@ import {
 } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
-import { AgDomainQuickPanel, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
+import { CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
 import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal } from "./components/AssetLoanFuelModals";
 import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
-import { formatReceiptMimeType, ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
+import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import type { BusinessProfile, TenantSummary } from "../../types/domain";
 
@@ -351,24 +351,47 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/procure/landed-cost")) {
         return jsonResp({ ok: true, data: { capitalized_total: "695.50" } });
       }
+      if (url.pathname.endsWith("/books/op/books.receipts_po.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            receipts: [
+              { receipt_id: "GR-901", po_id: "PO-901", date: "2026-06-02", part_id: "BRKT-22", quantity: "40", total_cost: "3200.00" },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/vendors")) {
+        return jsonResp({
+          ok: true,
+          data: { items: [{ id: "V-DHL", version: 1, archived: false, data: { id: "V-DHL", code: "V-DHL", name: "DHL Global Forwarding" } }], total: 1 },
+        });
+      }
       return jsonResp({ ok: true, data: {} });
     });
 
     renderLiveView("toby-gizmo", "hardware_d2c", <MoneyOutView />);
 
-    await waitFor(() => {
-      expect(screen.getByText("BILL-701")).toBeInTheDocument();
-    });
+    // Bills lead with the vendor, never the internal bill id
+    expect((await screen.findAllByText("Frontier Ag Co-op")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("BILL-701")).toBeNull();
 
-    // 1. Landed Cost C1 Contract
+    // 1. Landed Cost C1 Contract: goods received are chosen by part, PO and date
     fireEvent.click(screen.getByRole("button", { name: /POs & Landed Cost/i }));
     fireEvent.change(screen.getByLabelText(/^Purchase Order$/i), { target: { value: "PO-901" } });
-    fireEvent.change(screen.getByLabelText(/^Goods Receipt ID$/i), { target: { value: "GR-901" } });
+    const grInput = await screen.findByTestId("landed-goods-receipt");
+    fireEvent.focus(grInput);
+    fireEvent.click(
+      within(await screen.findByTestId("landed-goods-receipt-listbox")).getByRole("option", {
+        name: /BRKT-22/,
+      }),
+    );
     fireEvent.change(screen.getByLabelText(/Freight & Brokerage/i), { target: { value: "480.00" } });
     fireEvent.change(screen.getByLabelText(/Customs Duty \/ Tariff/i), { target: { value: "215.50" } });
     fireEvent.change(screen.getByLabelText(/Duty Classification/i), { target: { value: "customs_duty" } });
     fireEvent.change(screen.getByLabelText(/Allocation Basis/i), { target: { value: "by_weight" } });
-    fireEvent.change(screen.getByLabelText(/Carrier \/ Broker Vendor ID/i), { target: { value: "V-DHL" } });
+    await screen.findByRole("option", { name: /DHL Global Forwarding/ });
+    fireEvent.change(screen.getByLabelText(/Carrier \/ broker/i), { target: { value: "V-DHL" } });
     fireEvent.click(screen.getByTestId("capitalize-landed-cost-btn"));
 
     await waitFor(() => {
@@ -408,10 +431,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     // 2. Check Writer C6 Contract (`payee_name` + `apply_to_bill_ids`)
     fireEvent.click(screen.getByRole("button", { name: /Checks & Laser PDF/i }));
-    const bill701Label = await screen.findByText("BILL-701");
-    const bill702Label = screen.getByText("BILL-702");
-    fireEvent.click(bill701Label.closest("label")!.querySelector("input")!);
-    fireEvent.click(bill702Label.closest("label")!.querySelector("input")!);
+    fireEvent.click(await screen.findByTestId("check-bill-checkbox-BILL-701"));
+    fireEvent.click(screen.getByTestId("check-bill-checkbox-BILL-702"));
     fireEvent.click(screen.getByTestId("write-print-check-btn"));
 
     await waitFor(() => {
@@ -532,7 +553,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("AssetsLoansTaxView sends exact C2 PayrollRegisterImportV2Request and displays current_principal_balance", async () => {
+  it("AssetsLoansTaxView sends exact C2 PayrollRegisterImportV2Request, displays current_principal_balance and lists a farm's open CCC loans with its loans", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -567,15 +588,47 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/books/op/books.payroll.import")) {
         return jsonResp({ ok: true, data: { journal_entry_id: "JE-PR-943" } });
       }
+      if (url.pathname.endsWith("/books/op/books.ag.ccc_loan.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            {
+              loan_id: "CCC-77-1",
+              date: "2026-10-15",
+              maturity_date: "2027-07-31",
+              commodity: "corn",
+              crop_year: 2026,
+              pledged_bushels: "20000.00",
+              loan_rate_per_bushel: "2.2000",
+              principal_amount: "44000.00",
+              remaining_principal: "44000.00",
+              apr_percent: "5.125",
+              tax_election: "loan_liability",
+              credit_account: "2500",
+              origination_journal_id: "JE-CCC-1",
+              total_marketing_loan_gain: "0.00",
+              notes: "",
+              status: "active",
+            },
+          ],
+        });
+      }
       return jsonResp({ ok: true, data: {} });
     });
 
     renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
 
-    // Displays `current_principal_balance` ($184,250.75), NOT stale `original_principal` ($320,000.00)
+    // A farm's open CCC loans sit with its other loans
+    const cccRow = await screen.findByTestId("ccc-loan-row-CCC-77-1");
+    expect(cccRow).toHaveTextContent("USDA Commodity Credit Corporation");
+    expect(cccRow).toHaveTextContent("$44,000.00");
+    expect(within(cccRow).getByTestId("ccc-loan-settle-CCC-77-1")).toHaveTextContent("Repay / settle");
+
+    // Loans lead with the lender and show `current_principal_balance` ($184,250.75), NOT stale `original_principal` ($320,000.00)
     await waitFor(() => {
-      expect(screen.getByText("LN-COMBINE-26")).toBeInTheDocument();
+      expect(screen.getByText("Farm Credit Services of America")).toBeInTheDocument();
     });
+    expect(screen.queryByText("LN-COMBINE-26")).not.toBeInTheDocument();
     expect(screen.getByText("$184,250.75")).toBeInTheDocument();
     expect(screen.queryByText("$320,000.00")).not.toBeInTheDocument();
 
@@ -630,6 +683,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
 
     const first = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByTestId("tab-pnl"));
     await waitFor(() => {
       expect(screen.getByTestId("reports-error-banner")).toHaveTextContent("500 INTERNAL_ERROR");
     });
@@ -650,6 +704,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
 
     renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByTestId("tab-pnl"));
     await waitFor(() => {
       expect(screen.getByTestId("reports-error-banner")).toHaveTextContent("401 UNAUTHORIZED");
     });
@@ -729,6 +784,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
 
+    // A farm's Reports & CPA opens on Schedule F; the P&L is one tab over
+    expect(screen.getByTestId("tab-schedule-f")).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("tab-pnl"));
     await waitFor(() => {
       expect(screen.getByTestId("pnl-total-opex")).toHaveTextContent("$30,000.00");
     });
@@ -989,10 +1047,20 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(screen.getByTestId("gl-account-select")).toHaveValue("6400");
 
-    // Controller Close actions live cleanly inside CPA & Close subtab
+    // Year-end close runs in the order the work does: adjust, send to the CPA, post the CPA's
+    // adjustments (with Period 13 beside that import), then lock the year
     fireEvent.click(screen.getByTestId("tab-cpa-close"));
-    expect(screen.getByTestId("open-manual-je-btn")).toBeInTheDocument();
-    expect(screen.getByTestId("open-period-close-btn")).toBeInTheDocument();
+    const adjustStep = screen.getByTestId("year-end-step-1");
+    expect(within(adjustStep).getByTestId("open-manual-je-btn")).toBeInTheDocument();
+    expect(within(adjustStep).getByTestId("open-period-close-btn")).toBeInTheDocument();
+    const sendStep = screen.getByTestId("year-end-step-2");
+    expect(within(sendStep).getByTestId("books-download-cpa-zip-btn")).toBeInTheDocument();
+    expect(within(sendStep).getByTestId("cpa-zip-extended-toggle")).toBeChecked();
+    expect(within(sendStep).queryByTestId("cpa-import-period-13-toggle")).toBeNull();
+    const importStep = screen.getByTestId("year-end-step-3");
+    expect(within(importStep).getByTestId("cpa-import-csv-input")).toBeInTheDocument();
+    expect(within(importStep).getByTestId("cpa-import-period-13-toggle")).toBeInTheDocument();
+    expect(within(screen.getByTestId("year-end-step-4")).getByTestId("lock-prior-tax-year-btn")).toBeInTheDocument();
   });
 
   it("BooksOverviewView triggers local backup download and inline 2-step QuickBooks import", async () => {
@@ -1061,10 +1129,11 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(requests.some((r) => r.path.endsWith("/tenants/callahan-farm/backup"))).toBe(true);
     });
 
-    // Inline 2-step QuickBooks import modal
+    // Inline 2-step QuickBooks import modal: a farm switches from PcMars to QuickBooks
     fireEvent.click(screen.getByTestId("books-overview-more-btn"));
     fireEvent.click(screen.getByTestId("books-overview-qb-import-btn"));
     const modal = await screen.findByTestId("books-qb-import-modal");
+    fireEvent.click(within(modal).getByTestId("books-import-tab-qb"));
     const fileInput = within(modal).getByTestId("books-qb-file-input") as HTMLInputElement;
     const qbCsv = "Date,Account,Debit,Credit\n2026-01-01,1100,1000.00,0.00\n2026-01-01,3000,0.00,1000.00\n";
     const qbFile = new File([qbCsv], "Callahan_QB.csv", { type: "text/csv" });
@@ -1085,7 +1154,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect((commitReq.body as Record<string, unknown>).commit).toBe(true);
   });
 
-  it("Fixes Jerry's 3 live UI landmines: AgDomainQuickPanel 4 ops, DisposeAssetModal culled_head_count, and MoneyOutView 1099 IRIS Mode 2", async () => {
+  it("a farm's Money In opens on Farm Registers and records tickets, contracts, patronage and CCC loans; DisposeAssetModal sends culled_head_count; MoneyOutView 1099 IRIS", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1123,12 +1192,20 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    // 1. AgDomainQuickPanel — all 4 exact Rust op names & fields
-    const agView = renderLiveView("callahan-farm", "ag_farm", <AgDomainQuickPanel />);
+    // 1. Money In opens on Farm Registers for a farm and posts each register's record
+    const agView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <MoneyInView offlineSync={makeMockOfflineSync()} />,
+    );
+    expect(await screen.findByTestId("farm-registers-panel")).toBeInTheDocument();
+    const farmTab = screen.getByTestId("tab-money-in-farm");
+    expect(farmTab.parentElement?.firstElementChild).toBe(farmTab);
+    expect(farmTab).toHaveClass("active");
 
     // 1a. Grain Scale Ticket -> books.ag.grain.ticket.record
-    fireEvent.click(screen.getByTestId("ag-scale-ticket-btn"));
-    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    fireEvent.click(screen.getByTestId("farm-add-ticket-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "Post Scale Ticket" }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.grain.ticket.record"))).toBe(true);
     });
@@ -1144,8 +1221,9 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(ticketReq.body as Record<string, unknown>).toHaveProperty("crop_year");
 
     // 1b. IRC § 453 Deferred Contract -> books.ag.grain.contract.upsert
-    fireEvent.click(screen.getByTestId("ag-deferred-contract-btn"));
-    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    fireEvent.click(screen.getByTestId("farm-tab-contracts"));
+    fireEvent.click(screen.getByTestId("farm-add-contract-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "Save Contract" }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.grain.contract.upsert"))).toBe(true);
     });
@@ -1153,14 +1231,15 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(contractReq.body).toMatchObject({
       buyer_name: "Cargill Grain Elevator",
       contract_kind: "deferred_payment_sec453",
-      contracted_bushels: "1050.00",
-      cash_price: "4.4500",
+      contracted_bushels: "10000.00",
+      cash_price: "4.5500",
     });
     expect(String((contractReq.body as Record<string, unknown>).deferred_payment_date)).toMatch(/-01-15$/);
 
     // 1c. 1099-PATR Co-op Patronage -> books.ag.patronage.record
-    fireEvent.click(screen.getByTestId("ag-patronage-btn"));
-    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    fireEvent.click(screen.getByTestId("farm-tab-patronage"));
+    fireEvent.click(screen.getByTestId("farm-add-patronage-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "Post 1099-PATR" }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.patronage.record"))).toBe(true);
     });
@@ -1174,9 +1253,10 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(patrReq.body as Record<string, unknown>).toHaveProperty("dividend_id");
 
     // 1d. USDA CCC Loan -> books.ag.ccc_loan.record
-    fireEvent.click(screen.getByTestId("ag-ccc-loan-btn"));
-    fireEvent.change(screen.getByLabelText(/Tax Election/i), { target: { value: "section77_income" } });
-    fireEvent.click(screen.getByTestId("ag-domain-submit-btn"));
+    fireEvent.click(screen.getByTestId("farm-tab-ccc"));
+    fireEvent.click(screen.getByTestId("farm-add-ccc-btn"));
+    fireEvent.change(await screen.findByLabelText(/^Tax Election$/i), { target: { value: "section77_income" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post CCC Loan" }));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.ag.ccc_loan.record"))).toBe(true);
     });
@@ -1244,7 +1324,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("Round 2 Track 1: ag_farm Cash default, sessionStorage QB auto-open, PcMars 2-step migration, Company Tax Info & Opening Balances", async () => {
+  it("a farm's Books open on cash basis and its import opens on PcMars; two-step PcMars migration, Company Tax Info & Opening Balances", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1315,8 +1395,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     // Removes "multi-state sales tax tracking" copy on ag_farm
     expect(document.body.textContent).not.toContain("multi-state sales tax tracking");
 
-    // PcMars CSV tab dry-run -> commit
-    fireEvent.click(within(modal).getByTestId("books-import-tab-pcmars"));
+    // A farm's import opens on PcMars, its first source; dry-run -> commit
+    expect(within(modal).getByTestId("books-import-tab-pcmars")).toHaveAttribute("aria-selected", "true");
+    expect(within(modal).getAllByRole("tab").map((t) => t.textContent)).toEqual([
+      "PcMars CSV (Farm Accounting)",
+      "QuickBooks (IIF / CSV / JSON / ZIP)",
+    ]);
     const pcInput = within(modal).getByTestId("books-pcmars-file-input") as HTMLInputElement;
     const pcCsv = "Date,Account,Description,Amount,Enterprise\n2026-04-01,5110,Seed Corn,-5000.00,Corn\n";
     const pcFile = new File([pcCsv], "callahan-pcmars.csv", { type: "text/csv" });
@@ -1365,7 +1449,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("Round 2 Track 1: Checkbook humanized description, Quick-Entry, Void/Reverse, Load More, Paper Reconcile & COA tax_line_hint", async () => {
+  it("checkbook reads plain descriptions, with quick entry, void and reverse, more rows on request, paper reconcile, and tax lines on accounts", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1562,7 +1646,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("Round 2 Track 1: Deposit 422 fix, Estimate -> Sales Order, ag_farm de-clutter, Herd/Loan history, Physical Enterprise P&L & Receipt Preview", async () => {
+  it("deposits post, estimates become sales orders, farm screens stay uncluttered, herd and loan history show, enterprise P&L shows quantities, and receipts preview", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1769,12 +1853,13 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     depView.unmount();
 
-    // 2. QuickBooksImportModal multi-file upload uses format: "auto"
+    // 2. QuickBooksImportModal multi-file upload uses format: "auto"; a general company is offered QuickBooks alone
     const qbView = renderLiveView(
-      "callahan-farm",
-      "ag_farm",
+      "midwest-mfg",
+      "smb_general",
       <QuickBooksImportModal open={true} onClose={() => {}} />,
     );
+    expect(screen.queryByTestId("books-import-tab-pcmars")).toBeNull();
     const qbInput = screen.getByTestId("books-qb-file-input") as HTMLInputElement;
     const f1 = new File(["a,b\n1,2"], "coa.csv", { type: "text/csv" });
     const f2 = new File(["!TRNS"], "tx.iif", { type: "text/plain" });
@@ -1793,6 +1878,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       "ag_farm",
       <MoneyInView offlineSync={makeMockOfflineSync()} />,
     );
+    fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
     const convertSoBtn = await screen.findByTestId("convert-est-so-EST-99");
     expect(screen.getByTestId("convert-est-so-EST-EXP")).toBeDisabled();
     fireEvent.click(convertSoBtn);
@@ -1804,7 +1890,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         ),
       ).toBe(true);
     });
-    fireEvent.click(screen.getByTestId("tab-farm-registers"));
+    fireEvent.click(screen.getByTestId("tab-money-in-farm"));
     fireEvent.click(screen.getByTestId("farm-tab-crop-share"));
     await waitFor(() => {
       expect(screen.getByTestId("crop-share-exempt-badge-CSL-1")).toHaveTextContent("1099-MISC Exempt");
@@ -1863,7 +1949,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByLabelText(/Enterprise \/ Field/i)).toBeInTheDocument();
   });
 
-  it("Round 3 Track 1 & Track 3 #6: Checkbook liability quick-entry & opening balance, Paper Reconcile PDF/history/reopen, Form 943 keys + H-2A + reverse, CoA roles, Farm/Invoice/Bill defaults, 1099 EIN fail-closed, Estimate->SO real plant, Reports $/Acre + year-lock + backup restore + live nav hints", async () => {
+  it("checkbook liability entry and opening balance, paper reconcile PDF, history and reopen, Form 943 with H-2A and reversal, account roles, defaults by kind of company, the 1099 EIN check, the estimate's plant, reports per acre, year lock, backup restore and navigation hints", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -2260,7 +2346,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     );
     await waitFor(() => {
       expect(screen.getByTestId("paper-reconcile-panel")).toHaveTextContent("Prairie Co-op Bill Payment");
-      expect(screen.getByTestId("paper-reconcile-history-card")).toHaveTextContent("PAPER-1100-20261130");
+      expect(screen.getByTestId("paper-reconcile-history-card")).toHaveTextContent(/2026-11-30.*jerry/);
     });
     fireEvent.click(screen.getByTestId("paper-reconcile-pdf-btn"));
     await waitFor(() => {
@@ -2354,7 +2440,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         defaultPayeePlaceholder="Prairie Co-op"
       />,
     );
-    expect(screen.queryByLabelText(/Goods Receipt ID/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Goods received/i)).not.toBeInTheDocument();
     expect((screen.getByLabelText(/GL Account/i) as HTMLInputElement).value).toBe("6280");
     billModal.unmount();
 
@@ -2377,6 +2463,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       "ag_farm",
       <MoneyInView offlineSync={makeMockOfflineSync()} />,
     );
+    fireEvent.click(await screen.findByTestId("tab-money-in-invoices"));
     const estBtn = await screen.findByTestId("convert-est-so-EST-R3");
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/master/plants"))).toBe(true);
@@ -2399,7 +2486,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("estimate-status-EST-R3")).toHaveTextContent("Converted");
     });
 
-    fireEvent.click(screen.getByTestId("tab-farm-registers"));
+    fireEvent.click(screen.getByTestId("tab-money-in-farm"));
     fireEvent.click(screen.getByTestId("farm-tab-ccc"));
     await waitFor(() => {
       expect(screen.getByTestId("settle-ccc-CCC-77-1")).toBeInTheDocument();
@@ -2419,6 +2506,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     // 7. ReportsCpaView: live nav hints, Export CSV/Print, Acres + $/Acre, Closed Periods + Lock Prior Tax Year + Restore Backup confirmation modal
     const repView = renderLiveView("callahan-farm", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(screen.getByTestId("tab-pnl"));
     expect(screen.getByTestId("pnl-export-csv-btn")).toBeInTheDocument();
     expect(screen.getByTestId("pnl-print-btn")).toBeInTheDocument();
 
@@ -2455,15 +2543,15 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     repView.unmount();
 
-    // BooksOverviewView reacts live to bomcad.books.openQuickBooksImport
+    // BooksOverviewView reacts live to bomcad.books.openQuickBooksImport; a farm's import opens on PcMars
     renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
     emitNavHints({ "bomcad.books.openQuickBooksImport": "1" });
     await waitFor(() => {
-      expect(screen.getByTestId("books-qb-file-input")).toBeInTheDocument();
+      expect(screen.getByTestId("books-pcmars-file-input")).toBeInTheDocument();
     });
   });
 
-  it("Wave 1 Books UX & Farm Tax Contracts: Mercury Checkbook stock/batch print, Schedule F + Form 4797, 2510 Current Liab, negative Net Income color, Receipt payment sources, and 150% DB MACRS", async () => {
+  it("check stock and batch printing, Schedule F with Form 4797, current loan liability, negative net income, receipt payment sources, and 150% DB MACRS", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -3191,7 +3279,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const sideView = renderLiveView(
       "midwest-mfg",
       "enterprise_mfg",
-      <Sidebar pendingReviewCount={0} cocBlockedCount={0} offlineQueuedCount={0} />,
+      <Sidebar />,
     );
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     await waitFor(() => {
@@ -3237,7 +3325,11 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const moView = renderLiveView("callahan-farm", "ag_farm", <MoneyOutView />);
     await waitFor(() => {
       expect(screen.getByTestId("receipt-suggested-gl-RCP-COOP-1")).toHaveTextContent("6260 — Seeds & Plants");
-      expect(screen.getByText("BILL-SEED-1").closest("tr")).toHaveTextContent("6260 — Seeds & Plants");
+      const billRow = screen
+        .getAllByText("Heartland Co-op")
+        .map((el) => el.closest("tr"))
+        .find((tr) => tr?.textContent?.includes("Open"));
+      expect(billRow).toHaveTextContent("6260 — Seeds & Plants");
     });
     fireEvent.click(screen.getByTestId("approve-receipt-btn-RCP-COOP-1"));
     const paidFrom = await screen.findByTestId("receipt-paid-from-select");
@@ -3283,12 +3375,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
     moView.unmount();
 
-    // 7. AssetsLoansTaxView formats Macrs5_150Db and shows 2520 in Loans header
+    // 7. AssetsLoansTaxView formats Macrs5_150Db and keeps a farm's CCC loans with its loans
     const assetsView = renderLiveView("callahan-farm", "ag_farm", <AssetsLoansTaxView />);
     await waitFor(() => {
       expect(screen.getByTestId("asset-macrs-label-FA-5YR")).toHaveTextContent("MACRS 5-Yr (150% DB)");
     });
-    expect(assetsView.container.textContent).toContain("2310 / 2500 / 2510 / 2520");
+    expect(assetsView.container.textContent).toContain("Equipment Loans, CCC Loans & Lines of Credit");
     assetsView.unmount();
 
     // 8. Active BooksOverviewView declutters header & clicking Schedule F & reports opens Schedule F tab in ReportsCpaView
@@ -3662,7 +3754,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("ReceiptInboxPanel provides View receipt preview on approved receipts and embeds the receipt image above collapsed OCR text in View entry", async () => {
+  it("ReceiptInboxPanel lists receipts by date, vendor and total, previews approved receipts and embeds the image above collapsed OCR text in View entry", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -3743,12 +3835,13 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveView("callahan-farm", "ag_farm", <ReceiptInboxPanel stagedPreviewReceipts={[]} coaAccounts={coa} />);
 
-    // Approved receipt exposes View receipt preview and short MIME label
-    expect(await screen.findByTestId("receipt-mime-RCP-APP-1")).toHaveTextContent("JPG");
-    expect(screen.getByTestId("receipt-mime-RCP-PEND-2")).toHaveTextContent("PNG");
-    expect(formatReceiptMimeType("application/pdf")).toBe("PDF");
-    expect(formatReceiptMimeType("image/webp")).toBe("WEBP");
-    expect(formatReceiptMimeType("image/tiff")).toBe("TIFF");
+    // Rows lead with what a person recognizes, never the receipt id or file name
+    expect(await screen.findByTestId("receipt-vendor-RCP-APP-1")).toHaveTextContent("Midwest Implement");
+    expect(screen.getByTestId("receipt-vendor-RCP-PEND-2")).toHaveTextContent("Tractor Supply");
+    const inbox = screen.getByTestId("receipt-inbox-panel");
+    expect(inbox).toHaveTextContent("Jun 14, 2026");
+    expect(inbox).not.toHaveTextContent("RCP-APP-1");
+    expect(inbox).not.toHaveTextContent("tractor-parts.jpg");
     const viewReceiptBtn = await screen.findByTestId("view-receipt-file-RCP-APP-1");
     fireEvent.click(viewReceiptBtn);
     const previewModal = await screen.findByTestId("receipt-file-preview-modal");
@@ -3770,7 +3863,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(within(entryDrawer).getByAltText("tractor-parts.jpg")).toBeInTheDocument();
     });
-    expect(entryDrawer).toHaveTextContent("JE-RCP-1");
+    expect(entryDrawer).not.toHaveTextContent("JE-RCP-1");
+    expect(entryDrawer).toHaveTextContent("$315.40");
     expect(entryDrawer).toHaveTextContent("6280 — Farm Supplies");
     const ocrDetails = within(entryDrawer).getByTestId("receipt-entry-ocr-details") as HTMLDetailsElement;
     expect(ocrDetails.open).toBe(false);
@@ -3784,7 +3878,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(splitAcct.value).toBe("6280 — Farm Supplies");
   });
 
-  it("BooksOverviewView labels the setup menu Setup & import and MoneyInView uses farm labels while hiding duplicate quick panel on Farm Registers", async () => {
+  it("BooksOverviewView labels the setup menu Setup & import and a farm's Money In uses farm labels and opens on Farm Registers", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/overview")) {
@@ -3830,10 +3924,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     expect(await screen.findByTestId("record-deposit-btn")).toHaveTextContent("Customer Deposit");
     expect(screen.getByTestId("credit-memo-btn")).toHaveTextContent("Credit Memo");
-    expect(screen.getByTestId("ag-domain-quick-panel")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("tab-farm-registers"));
-    expect(screen.queryByTestId("ag-domain-quick-panel")).toBeNull();
+    expect(screen.getByTestId("tab-money-in-farm")).toHaveClass("active");
     const farmTablist = await screen.findByTestId("farm-registers-tablist");
     expect(farmTablist.style.flexWrap).toBe("nowrap");
     expect(within(farmTablist).getAllByRole("tab")).toHaveLength(6);

@@ -1371,6 +1371,233 @@ textarea {
   text-decoration: underline;
 }
 
+.record-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: var(--accent-ink);
+  cursor: pointer;
+  text-align: left;
+  text-underline-offset: 2px;
+}
+
+.record-link:hover,
+.record-link:focus-visible {
+  text-decoration: underline;
+}
+
+.setup-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.setup-step {
+  display: flex;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 14px var(--card-pad);
+  border-top: 1px solid var(--line-subtle);
+  flex-wrap: wrap;
+}
+
+.setup-step:first-child {
+  border-top: 0;
+}
+
+.setup-step-number {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--line-control);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.setup-step:first-child .setup-step-number {
+  background: var(--accent-tint);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+
+.setup-step-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.setup-step-title {
+  font-weight: 560;
+  color: var(--ink-primary);
+}
+
+.setup-step-detail {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.setup-step-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.attention-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.attention-item {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 12px var(--card-pad);
+  border-top: 1px solid var(--line-subtle);
+  cursor: pointer;
+}
+
+.attention-item:first-child {
+  border-top: 0;
+}
+
+.attention-item:hover {
+  background: var(--bg-hover);
+}
+
+.attention-title {
+  font-weight: 560;
+  color: var(--ink-primary);
+}
+
+.attention-detail {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+@media (max-width: 640px) {
+  /* A list of records reads top to bottom on a phone: one record per block, its cells as lines. */
+  .data-table.stack-on-phone thead {
+    display: none;
+  }
+
+  .data-table.stack-on-phone,
+  .data-table.stack-on-phone tbody,
+  .data-table.stack-on-phone tr,
+  .data-table.stack-on-phone td {
+    display: block;
+    width: 100%;
+  }
+
+  .data-table.stack-on-phone tr {
+    height: auto;
+    padding: 10px var(--card-pad);
+    border-top: 1px solid var(--line-subtle);
+    border-bottom: 0;
+  }
+
+  .data-table.stack-on-phone tr:first-child {
+    border-top: 0;
+  }
+
+  .data-table.stack-on-phone td {
+    padding: 2px 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .data-table.stack-on-phone td:empty {
+    display: none;
+  }
+
+  .attention-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .attention-item .status-signal {
+    grid-column: 1 / -1;
+  }
+}
+
+.linked-issues-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.linked-issues-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px var(--card-pad);
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.linked-issues-form .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.linked-issues-empty {
+  padding: 12px var(--card-pad);
+  font-size: var(--fs-sm);
+  color: var(--ink-muted);
+}
+
+.linked-issue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.linked-issue-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px var(--card-pad);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.linked-issue-row + .linked-issue-row {
+  border-top: 1px solid var(--line-subtle);
+}
+
+.linked-issue-row:hover {
+  background: var(--bg-hover);
+}
+
+.linked-issue-title {
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.linked-issue-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.linked-issue-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
 .btn-icon {
   padding: 5px;
   width: 28px;
@@ -1934,6 +2161,93 @@ textarea {
   border-top: 1px solid var(--line-control);
 }
 
+/* Change orders: the ones waiting on Engineering grouped first */
+.eco-queue-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.eco-queue-table tbody td {
+  vertical-align: top;
+}
+
+.eco-queue-table tbody tr.eco-queue-group {
+  height: auto;
+  cursor: default;
+  background: var(--bg-subtle);
+}
+
+.eco-queue-table tbody tr.eco-queue-group:hover {
+  background: var(--bg-subtle);
+}
+
+.eco-queue-group th {
+  padding: 6px var(--cell-px);
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.eco-queue-group-count {
+  margin-left: 8px;
+  font-weight: 450;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.eco-queue-from {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.eco-queue-sub {
+  margin-top: 2px;
+  font-size: var(--fs-xs);
+  color: var(--ink-muted);
+}
+
+.eco-queue-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.eco-queue-empty {
+  font-size: var(--fs-sm);
+  color: var(--ink-secondary);
+}
+
+/* BOM explosion: stock where the component is consumed, other plants as transfers */
+.bom-stock-plant {
+  font-size: var(--fs-xs);
+  font-weight: 450;
+  color: var(--ink-muted);
+}
+
+.bom-stock-note {
+  font-size: var(--fs-xs);
+  line-height: 1.25;
+  color: var(--ink-muted);
+}
+
+.bom-stock-note.err {
+  color: var(--err-ink);
+}
+
+.bom-stock-note.warn {
+  color: var(--warn-ink);
+}
+
+.bom-stock-note.accent {
+  color: var(--accent-ink);
+}
+
 .cell-focal {
   font-weight: 500;
   color: var(--ink-primary);
@@ -2116,6 +2430,31 @@ textarea {
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: var(--gap-xs);
   align-items: end;
+}
+
+/* A line of fields whose columns the screen sets in --field-row-cols; a phone gives them two
+   columns. */
+.field-row {
+  display: grid;
+  grid-template-columns: var(--field-row-cols, repeat(auto-fit, minmax(120px, 1fr)));
+  gap: 6px;
+}
+
+/* A list beside its detail, set in --split-panes-cols; a phone stacks them. */
+.split-panes {
+  display: grid;
+  grid-template-columns: var(--split-panes-cols, minmax(220px, 260px) minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 780px) {
+  .field-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .split-panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .field {
@@ -2306,18 +2645,31 @@ textarea {
 }
 
 .studio-bar {
-  height: 44px;
-  padding: 0 16px;
   border-bottom: 1px solid var(--line-default);
   background: var(--bg-ground);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  flex-direction: column;
   flex-shrink: 0;
 }
 
+.studio-bar-row {
+  min-height: 44px;
+  padding: 6px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
 .studio-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.studio-identity {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2325,32 +2677,48 @@ textarea {
 }
 
 .studio-part-title {
+  margin: 0;
   font-size: 14.5px;
   font-weight: 620;
   color: var(--ink-primary);
   letter-spacing: -0.015em;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .studio-part-caption {
+  order: 1;
+  min-width: 0;
   font-size: 12.5px;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.studio-part-status {
+  order: 2;
+  flex-shrink: 0;
+}
+
+.studio-tabs-row {
+  height: 36px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line-subtle);
+  display: flex;
+  align-items: center;
+}
+
 .studio-tabs-inline {
   display: inline-flex;
   align-items: center;
-  gap: 18px;
-  height: 44px;
-  margin-left: 12px;
+  gap: 20px;
+  height: 36px;
 }
 
 .studio-tab {
   position: relative;
-  height: 44px;
+  height: 36px;
   padding: 0 2px;
   border: none;
   background: transparent;
@@ -2412,6 +2780,10 @@ textarea {
   width: 0;
   border-right: none;
   overflow: hidden;
+}
+
+.part-rail-scrim {
+  display: none;
 }
 
 .part-rail-head {
@@ -2586,6 +2958,7 @@ textarea {
   gap: 7px;
   height: 28px;
   padding: 0 10px;
+  white-space: nowrap;
   border-radius: 7px;
   border: 1px solid var(--line-default);
   background: var(--bg-glass);
@@ -2727,6 +3100,124 @@ textarea {
 .floating-inspector .kv-list {
   grid-template-columns: 110px minmax(0, 1fr);
   font-size: 12.5px;
+}
+
+.stage-banner {
+  position: absolute;
+  top: 52px;
+  left: 16px;
+  right: 16px;
+  z-index: 14;
+}
+
+.stage-banner.shifted {
+  right: 316px;
+}
+
+/* On a phone the part list is a sheet over the viewer, actions keep their icons, and the
+   viewer's pill, tools and inspector stay inside the screen. */
+@media (max-width: 780px) {
+  .studio-bar-row {
+    padding: 6px 10px;
+    gap: 8px;
+  }
+  .studio-identity {
+    flex-wrap: wrap;
+    row-gap: 1px;
+    column-gap: 8px;
+  }
+  .studio-part-title {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .studio-part-status {
+    order: 1;
+  }
+  .studio-part-caption {
+    order: 2;
+    flex-basis: 100%;
+    font-size: 12px;
+  }
+  .studio-action {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .studio-action-label {
+    display: none;
+  }
+  .studio-tabs-row {
+    padding: 0 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .studio-tabs-row::-webkit-scrollbar {
+    display: none;
+  }
+  .studio-tabs-inline {
+    gap: 16px;
+  }
+  .part-rail,
+  .part-rail.collapsed {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    width: min(300px, 86vw);
+    border-right: 1px solid var(--line-default);
+    box-shadow: var(--shadow-float);
+    transition: transform 160ms ease;
+  }
+  .part-rail.collapsed {
+    transform: translateX(-102%);
+    box-shadow: none;
+  }
+  .part-rail-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 29;
+    border: none;
+    padding: 0;
+    background: rgba(15, 23, 42, 0.22);
+  }
+  .canvas-top-right,
+  .canvas-top-right.shifted {
+    top: 10px;
+    right: 10px;
+  }
+  .canvas-tool-label {
+    display: none;
+  }
+  .canvas-floating-dock {
+    bottom: 10px;
+  }
+  .canvas-floating-dock.shifted {
+    top: 10px;
+    bottom: auto;
+    left: 10px;
+    transform: none;
+  }
+  .axis-triad {
+    left: 10px;
+    bottom: 10px;
+  }
+  .floating-inspector {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: 55%;
+  }
+  .stage-banner,
+  .stage-banner.shifted {
+    left: 10px;
+    right: 10px;
+  }
 }
 
 /* Studio stage surface */

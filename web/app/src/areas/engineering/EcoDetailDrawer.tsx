@@ -39,16 +39,18 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RecordLink } from "../../components/RecordLink";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import {
   arrayBufferToBase64,
+  countOf,
   formatMoney,
   formatSignedMoney,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
 } from "../../lib/format";
-import { emitNavHints } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -65,7 +67,16 @@ import type {
   TenantFileMeta,
   TenantMemberDto,
 } from "../../types/domain";
+import { LinkedIssues } from "../issues/LinkedIssues";
 import { DrawingViewerModal } from "./DrawingViewerModal";
+import {
+  ecoRequestSource,
+  ecoStatusBadgeClass,
+  formatBomChangeBadge,
+  formatEcoStatus,
+  formatLaneLabel,
+  formatRoutingChangeBadge,
+} from "./ecoLabels";
 
 const ECO_ARTIFACT_FILE_ACCEPT = ".step,.stp,.3mf,.glb,.gltf,.stl,.obj,.pdf";
 
@@ -243,7 +254,7 @@ function summarizeAuditEvent(ev: EcoAuditEvent): string {
   if (Array.isArray(p.updated_work_order_ids) && p.updated_work_order_ids.length > 0) {
     parts.push(`WOs: ${(p.updated_work_order_ids as unknown[]).map(String).join(", ")}`);
   } else if (typeof p.updated_count === "number") {
-    parts.push(`${p.updated_count} work order(s) updated`);
+    parts.push(`${countOf(p.updated_count, "work order")} updated`);
   }
   if (typeof p.title === "string" && p.title.trim() && parts.length === 0) {
     parts.push(p.title.trim());
@@ -254,13 +265,6 @@ function summarizeAuditEvent(ev: EcoAuditEvent): string {
 function csvCell(val: unknown): string {
   const s = val === null || val === undefined ? "" : String(val);
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-function formatEcoStatus(raw?: string): string {
-  const k = (raw ?? "draft").trim().toLowerCase();
-  if (k === "in_review") return "In Review";
-  if (k === "changes_requested") return "Changes Requested";
-  return formatStatusLabel(k);
 }
 
 function formatRevDisplay(rev?: string | null): string {
@@ -288,44 +292,6 @@ function formatWipWarningText(w: Record<string, unknown>): string {
   if (w.status) parts.push(formatStatusLabel(String(w.status)));
   if (w.warning || w.code) parts.push(String(w.warning ?? w.code));
   return parts.join(" · ") || "Active WIP cutover review required";
-}
-
-function statusBadgeClass(raw?: string): string {
-  const k = (raw ?? "draft").trim().toLowerCase();
-  if (k === "implemented") return "badge-green";
-  if (k === "approved") return "badge-teal";
-  if (k === "in_review") return "badge-blue";
-  if (k === "changes_requested") return "badge-orange";
-  if (k === "rejected") return "badge-red";
-  return "badge-amber";
-}
-
-function formatLaneLabel(raw?: string | null): string {
-  const k = (raw ?? "").trim().toLowerCase();
-  if (k.includes("fast")) return "Special-Order Fast-Track";
-  if (k.includes("capa") || k.includes("quality")) return "Quality / CAPA";
-  return "Standard CCB";
-}
-
-function formatBomBadge(ch: EcoBomChangeDto): { label: string; cls: string } {
-  const act = String(ch.action ?? "add").toLowerCase();
-  const qty = ch.qty_per !== undefined && ch.qty_per !== null ? ` (${ch.qty_per} ${ch.unit ?? "ea"})` : "";
-  if (act === "remove") return { label: `Remove ${ch.part_id}`, cls: "badge-red" };
-  if (act === "change_qty" || act === "update_qty") {
-    return { label: `Qty ${ch.part_id} → ${ch.qty_per ?? "1"} ${ch.unit ?? "ea"}`, cls: "badge-amber" };
-  }
-  if (act === "replace_part" || act === "replace") {
-    return { label: `Replace ${ch.part_id} → ${ch.replacement_part_id ?? "?"}${qty}`, cls: "badge-blue" };
-  }
-  return { label: `+ Add ${ch.part_id}${qty}`, cls: "badge-green" };
-}
-
-function formatRoutingBadge(rc: EcoRoutingChangeDto): { label: string; cls: string } {
-  const act = String(rc.action ?? "update").toLowerCase();
-  const base = `Op ${rc.seq}${rc.op_name ? ` · ${rc.op_name}` : ""}${rc.work_center ? ` @ ${rc.work_center}` : ""}`;
-  if (act === "remove") return { label: `Remove ${base}`, cls: "badge-red" };
-  if (act === "add") return { label: `+ Add ${base}`, cls: "badge-green" };
-  return { label: `Update ${base}`, cls: "badge-blue" };
 }
 
 function isSelfApprovalError(err: unknown): boolean {
@@ -607,7 +573,6 @@ export function EcoDetailDrawer({
     activeTenantObj,
     liveAuthenticated,
     theme,
-    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -863,7 +828,7 @@ export function EcoDetailDrawer({
         title: `Linked ${eco.eco_id} to Sales Order ${trimmedSo}`,
         detail:
           slipDays > 0
-            ? `Projected schedule slip: +${slipDays} day(s) across impacted orders.`
+            ? `Projected schedule slip: +${countOf(slipDays, "day")} across impacted orders.`
             : "Special-order cost and delivery impact updated.",
       });
     } catch (err) {
@@ -983,7 +948,7 @@ export function EcoDetailDrawer({
       pushToast({
         tone: "ok",
         title: `Submitted ${eco.eco_id} for CCB review`,
-        detail: res.workflow ? `Routed to "${res.workflow.name}" (${res.checklist.length} checklist items).` : undefined,
+        detail: res.workflow ? `Routed to "${res.workflow.name}" (${countOf(res.checklist.length, "checklist item")}).` : undefined,
       });
     } catch (err) {
       reportApiError(`Submit ${eco.eco_id}`, err);
@@ -1101,7 +1066,7 @@ export function EcoDetailDrawer({
         detail: res.auto_approved
           ? `All required CCB stages and checklist items complete — ${eco.eco_id} is now approved.`
           : res.remaining_stages.length > 0
-            ? `${res.remaining_stages.length} stage(s) remaining.`
+            ? `${countOf(res.remaining_stages.length, "stage")} remaining.`
             : undefined,
       });
     } catch (err) {
@@ -1179,7 +1144,7 @@ export function EcoDetailDrawer({
       ]);
       const warnings = Array.isArray(res.wip_cutover_warnings) ? res.wip_cutover_warnings : [];
       setPushWoWarnings(warnings);
-      const summary = `Updated ${res.updated_count} work order(s)${
+      const summary = `Updated ${countOf(res.updated_count, "work order")}${
         res.updated_work_order_ids.length > 0 ? `: ${res.updated_work_order_ids.join(", ")}` : ""
       }${res.skipped_work_order_ids.length > 0 ? ` (${res.skipped_work_order_ids.length} skipped)` : ""}.`;
       setPushWoSummary(summary);
@@ -1188,7 +1153,7 @@ export function EcoDetailDrawer({
         title: "Pushed BOM redlines to open work orders",
         detail:
           warnings.length > 0
-            ? `${summary} ${warnings.length} WIP cutover warning(s) flagged.`
+            ? `${summary} ${countOf(warnings.length, "WIP cutover warning")} flagged.`
             : summary,
       });
     } catch (err) {
@@ -1207,7 +1172,7 @@ export function EcoDetailDrawer({
         tone: "warn",
         title: "Enter a Jira issue key or webhook URL",
         detail:
-          "Provide an existing external Jira issue key to link, or a webhook URL to deliver the ECO payload.",
+          "Link an existing Jira issue by its key, or give a webhook URL to send this ECO to.",
       });
       return;
     }
@@ -1244,7 +1209,7 @@ export function EcoDetailDrawer({
           title: `Webhook delivery failed${
             res.webhook_http_status ? ` (HTTP ${res.webhook_http_status})` : ""
           }`,
-          detail: detailParts.join(" · ") || "The remote webhook endpoint did not accept the payload.",
+          detail: detailParts.join(" · ") || "The webhook did not accept this ECO.",
         });
       } else if (webhookSent) {
         pushToast({
@@ -1252,7 +1217,7 @@ export function EcoDetailDrawer({
           title: `Webhook delivered${
             res.webhook_http_status ? ` (HTTP ${res.webhook_http_status})` : ""
           }`,
-          detail: detailParts.join(" · ") || `Delivered ${eco.eco_id} payload.`,
+          detail: detailParts.join(" · ") || `Sent ${eco.eco_id}.`,
         });
       } else if (linkedKey) {
         pushToast({
@@ -1370,7 +1335,7 @@ export function EcoDetailDrawer({
     const text = JSON.stringify(buildJiraPayload(), null, 2);
     try {
       await navigator.clipboard.writeText(text);
-      pushToast({ tone: "ok", title: "Copied JIRA payload JSON to clipboard" });
+      pushToast({ tone: "ok", title: "Copied the ECO as Jira JSON" });
     } catch {
       pushToast({ tone: "warn", title: "Clipboard unavailable — use Download JIRA JSON instead" });
     }
@@ -2064,7 +2029,7 @@ export function EcoDetailDrawer({
             style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}
             data-testid="eco-detail-sla-strip"
           >
-            <span className={`badge ${statusBadgeClass(eco.status)}`} data-testid="eco-detail-status">
+            <span className={`badge ${ecoStatusBadgeClass(eco.status)}`} data-testid="eco-detail-status">
               {formatEcoStatus(eco.status)}
             </span>
             <span className="badge badge-teal">{formatLaneLabel(eco.lane)}</span>
@@ -2133,64 +2098,53 @@ export function EcoDetailDrawer({
                 JIRA {eco.external_issue_key}
               </span>
             )}
-            {eco.source_ncr_id && (
-              <span className="badge badge-orange mono">From {eco.source_ncr_id}</span>
-            )}
-            {eco.source_capa_id && (
-              <span className="badge badge-orange mono">From {eco.source_capa_id}</span>
-            )}
           </div>
 
-          {(eco.sales_order_id || eco.customer_id || eco.wbs_id) && (
-            <div
-              className="banner banner-info"
-              data-testid="eco-detail-sales-context"
-              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <strong>Linked Commercial / ETO Context:</strong>
-                {eco.sales_order_id && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                    data-testid="eco-detail-sales-order-link"
-                    onClick={() => {
-                      emitNavHints({
-                        "bomcad.sales.tab": "orders",
-                        "bomcad.sales.focusOrderId": eco.sales_order_id!,
-                      });
-                      onClose();
-                      navigate("ops.sales");
-                    }}
-                  >
-                    <span className="mono">Sales Order {eco.sales_order_id}</span>
-                    <ExternalLink size={11} />
-                  </button>
-                )}
-                {eco.customer_id && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                    data-testid="eco-detail-customer-link"
-                    onClick={() => {
-                      emitNavHints({
-                        "bomcad.sales.tab": "customer360",
-                        "bomcad.sales.focusCustomerId": eco.customer_id!,
-                      });
-                      onClose();
-                      navigate("ops.sales");
-                    }}
-                  >
-                    <span className="mono">Customer {eco.customer_id}</span>
-                    <ExternalLink size={11} />
-                  </button>
-                )}
-                {eco.wbs_id && (
-                  <span className="badge badge-teal mono">WBS {eco.wbs_id}</span>
-                )}
-              </div>
+          {(ecoRequestSource(eco) || eco.customer_id || eco.wbs_id) && (
+            <div className="kv-list" data-testid="eco-detail-origin">
+              {eco.source_ncr_id && (
+                <>
+                  <span className="kv-k">NCR</span>
+                  <span className="kv-v">
+                    <RecordLink kind="ncr" id={eco.source_ncr_id} onOpen={onClose} testId="eco-detail-ncr-link" />
+                  </span>
+                </>
+              )}
+              {eco.source_capa_id && (
+                <>
+                  <span className="kv-k">CAPA</span>
+                  <span className="kv-v">
+                    <RecordLink kind="capa" id={eco.source_capa_id} onOpen={onClose} testId="eco-detail-capa-link" />
+                  </span>
+                </>
+              )}
+              {eco.sales_order_id && (
+                <>
+                  <span className="kv-k">Sales order</span>
+                  <span className="kv-v">
+                    <RecordLink
+                      kind="sales_order"
+                      id={eco.sales_order_id}
+                      onOpen={onClose}
+                      testId="eco-detail-sales-order-link"
+                    />
+                  </span>
+                </>
+              )}
+              {eco.customer_id && (
+                <>
+                  <span className="kv-k">Customer</span>
+                  <span className="kv-v">
+                    <RecordLink kind="customer" id={eco.customer_id} onOpen={onClose} testId="eco-detail-customer-link" />
+                  </span>
+                </>
+              )}
+              {eco.wbs_id && (
+                <>
+                  <span className="kv-k">WBS</span>
+                  <span className="kv-v mono">{eco.wbs_id}</span>
+                </>
+              )}
             </div>
           )}
 
@@ -2269,16 +2223,16 @@ export function EcoDetailDrawer({
                   approvalProgress?.ready_to_approve === false
                     ? [
                         approvalProgress.remaining_stages.length > 0
-                          ? `${approvalProgress.remaining_stages.length} review stage(s) remaining`
+                          ? `${countOf(approvalProgress.remaining_stages.length, "review stage")} remaining`
                           : "",
                         approvalProgress.incomplete_required_checklist_count > 0
-                          ? `${approvalProgress.incomplete_required_checklist_count} required checklist item(s) incomplete`
+                          ? `${countOf(approvalProgress.incomplete_required_checklist_count, "required checklist item")} incomplete`
                           : "",
                         missingArtifacts.length > 0
-                          ? `${missingArtifacts.length} required artifact(s) missing`
+                          ? `${countOf(missingArtifacts.length, "required artifact")} missing`
                           : "",
                         fitGateFailures.length > 0
-                          ? `${fitGateFailures.length} fit check failure(s)`
+                          ? countOf(fitGateFailures.length, "fit check failure")
                           : "",
                       ]
                         .filter(Boolean)
@@ -2357,23 +2311,24 @@ export function EcoDetailDrawer({
               <span>{busyAction === "packet-pdf" ? "Generating PDF…" : "ECO Packet PDF"}</span>
             </button>
             {canLinkJira && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setShowJiraPanel((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      setJiraExternalIssueKey(eco.external_issue_key || "");
-                    }
-                    return next;
-                  });
-                }}
-                data-testid="eco-detail-export-jira-btn"
-              >
-                <ExternalLink size={12} />
-                <span>Link Jira / Webhook</span>
-              </button>
+              <div style={{ marginLeft: "auto" }}>
+                <RowActionMenu
+                  menuLabel={`More actions for ${eco.eco_id}`}
+                  overflow={[
+                    {
+                      label: showJiraPanel ? "Hide Jira link" : "Link Jira issue or webhook",
+                      testId: "eco-detail-export-jira-btn",
+                      onClick: () => {
+                        setShowJiraPanel((prev) => {
+                          const next = !prev;
+                          if (next) setJiraExternalIssueKey(eco.external_issue_key || "");
+                          return next;
+                        });
+                      },
+                    },
+                  ]}
+                />
+              </div>
             )}
           </div>
 
@@ -2593,7 +2548,7 @@ export function EcoDetailDrawer({
               </div>
               <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  Link an existing external Jira issue key onto this ECO, send this ECO payload via HTTP POST to a webhook URL, or export JSON/CSV locally.
+                  Link an existing Jira issue, send this ECO to a webhook, or download it as JSON or CSV.
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 8 }}>
                   <label className="form-field">
@@ -2607,7 +2562,7 @@ export function EcoDetailDrawer({
                     />
                   </label>
                   <label className="form-field">
-                    <span>Webhook URL (HTTP POST)</span>
+                    <span>Webhook URL</span>
                     <input
                       className="input mono"
                       placeholder="https://hooks.example.com/jira-eco"
@@ -2619,7 +2574,7 @@ export function EcoDetailDrawer({
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <label className="form-field">
-                    <span>Payload Project Key</span>
+                    <span>Jira Project Key</span>
                     <input
                       className="input mono"
                       value={jiraProjectKey}
@@ -2628,7 +2583,7 @@ export function EcoDetailDrawer({
                     />
                   </label>
                   <label className="form-field">
-                    <span>Payload Issue Type</span>
+                    <span>Jira Issue Type</span>
                     <input
                       className="input"
                       value={jiraIssueType}
@@ -2666,7 +2621,7 @@ export function EcoDetailDrawer({
                       data-testid="eco-jira-copy-payload-btn"
                     >
                       <Copy size={12} />
-                      <span>Copy Payload</span>
+                      <span>Copy JSON</span>
                     </button>
                   </div>
                   <div style={{ display: "flex", gap: 6 }}>
@@ -2940,7 +2895,7 @@ export function EcoDetailDrawer({
                     </button>
                   </div>
                   {editBomChanges.map((ch, idx) => (
-                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "105px 1fr 1fr 66px 72px auto", gap: 6, alignItems: "center" }}>
+                    <div key={idx} className="field-row" style={{ ["--field-row-cols" as string]: "105px 1fr 1fr 66px 72px auto", gap: 6, alignItems: "center" }}>
                       <select
                         className="select"
                         value={ch.action}
@@ -3068,7 +3023,7 @@ export function EcoDetailDrawer({
                         background: "var(--bg-panel)",
                       }}
                     >
-                      <div style={{ display: "grid", gridTemplateColumns: "92px 62px 1fr 110px 68px 68px auto", gap: 6, alignItems: "center" }}>
+                      <div className="field-row" style={{ ["--field-row-cols" as string]: "92px 62px 1fr 110px 68px 68px auto", gap: 6, alignItems: "center" }}>
                         <select
                           className="select"
                           value={rc.action}
@@ -3319,6 +3274,14 @@ export function EcoDetailDrawer({
             </div>
           )}
 
+          <LinkedIssues
+            kind="eco"
+            id={eco.eco_id}
+            label={eco.title}
+            onOpenIssue={onClose}
+            testId="eco-linked-issues"
+          />
+
           {/* CCB Stage Sign-Off Matrix */}
           <div className="card" data-testid="eco-ccb-signoff-matrix">
             <div className="card-header">
@@ -3348,7 +3311,7 @@ export function EcoDetailDrawer({
                     ? "Draft — awaiting submission"
                     : approvalProgress.ready_to_approve
                       ? "All Stages Satisfied"
-                      : `${approvalProgress.remaining_stages.length} stage(s) pending`}
+                      : `${countOf(approvalProgress.remaining_stages.length, "stage")} pending`}
                 </span>
               </div>
             </div>
@@ -4431,7 +4394,9 @@ export function EcoDetailDrawer({
                       <tbody>
                         {currentBomLines.map((line, i) => (
                           <tr key={`${line.component_item_id}-${i}`}>
-                            <td className="mono" style={{ fontWeight: 650 }}>{line.component_item_id}</td>
+                            <td>
+                              <RecordLink kind="part" id={line.component_item_id} onOpen={onClose} />
+                            </td>
                             <td className="align-right mono num">{line.qty_per}</td>
                             <td className="mono">{line.unit}</td>
                             <td className="mono">{line.operation_seq ?? "—"}</td>
@@ -4485,7 +4450,9 @@ export function EcoDetailDrawer({
                                       : "Same"}
                               </span>
                             </td>
-                            <td className="mono" style={{ fontWeight: 650 }}>{row.partId}</td>
+                            <td>
+                              <RecordLink kind="part" id={row.partId} onOpen={onClose} />
+                            </td>
                             <td className="align-right mono num">
                               {row.before ? `${row.before.qtyText} ${row.before.unit}` : "—"}
                             </td>
@@ -4524,9 +4491,9 @@ export function EcoDetailDrawer({
                 ) : (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                     {eco.bom_changes.map((ch, idx) => {
-                      const b = formatBomBadge(ch);
+                      const b = formatBomChangeBadge(ch);
                       return (
-                        <span key={idx} className={`badge ${b.cls} mono`}>
+                        <span key={idx} className={`badge ${b.badgeClass} mono`}>
                           {b.label}
                           {ch.note ? ` · ${ch.note}` : ""}
                         </span>
@@ -4547,7 +4514,7 @@ export function EcoDetailDrawer({
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {eco.routing_changes.map((rc, idx) => {
-                      const b = formatRoutingBadge(rc);
+                      const b = formatRoutingChangeBadge(rc);
                       return (
                         <div
                           key={idx}
@@ -4563,7 +4530,7 @@ export function EcoDetailDrawer({
                             fontSize: "var(--text-xs)",
                           }}
                         >
-                          <span className={`badge ${b.cls} mono`}>{b.label}</span>
+                          <span className={`badge ${b.badgeClass} mono`}>{b.label}</span>
                           <span className="mono" style={{ color: "var(--text-secondary)" }}>
                             {rc.setup_min !== undefined ? `Setup ${rc.setup_min}m` : ""}
                             {rc.run_min_per_unit !== undefined ? ` · Run ${rc.run_min_per_unit}m/ea` : ""}
@@ -4836,21 +4803,7 @@ export function EcoDetailDrawer({
                               <tr key={so.sales_order_id} data-testid={`eco-impact-so-row-${so.sales_order_id}`}>
                                 <td>
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost mono"
-                                      style={{ padding: "1px 5px", fontSize: "var(--text-xs)", fontWeight: 700 }}
-                                      onClick={() => {
-                                        emitNavHints({
-                                          "bomcad.sales.tab": "orders",
-                                          "bomcad.sales.focusOrderId": so.sales_order_id,
-                                        });
-                                        onClose();
-                                        navigate("ops.sales");
-                                      }}
-                                    >
-                                      {so.sales_order_id} ↗
-                                    </button>
+                                    <RecordLink kind="sales_order" id={so.sales_order_id} onOpen={onClose} />
                                     <span className="badge badge-neutral" style={{ fontSize: 10 }}>
                                       {formatLinkSourceLabel(so.link_source)}
                                     </span>
@@ -4960,7 +4913,7 @@ export function EcoDetailDrawer({
                           ? "Pushing…"
                           : !hasDirectWos
                             ? "No Direct-Build WOs to Push"
-                            : `Push BOM Redlines to ${selectedDirectWoIds.length} Work Order(s)`}
+                            : `Push BOM Redlines to ${countOf(selectedDirectWoIds.length, "Work Order")}`}
                       </span>
                     </button>
                   )}
@@ -5030,7 +4983,7 @@ export function EcoDetailDrawer({
                                       )
                                     }
                                   />
-                                  <strong className="mono">{wo.id}</strong>
+                                  <RecordLink kind="work_order" id={wo.id} onOpen={onClose} />
                                   <span className="mono">
                                     {wo.item_id} ({formatRevDisplay(wo.revision)})
                                   </span>
@@ -5086,7 +5039,7 @@ export function EcoDetailDrawer({
                                 }}
                               >
                                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                                  <strong className="mono">{wo.id}</strong>
+                                  <RecordLink kind="work_order" id={wo.id} onOpen={onClose} />
                                   <span className="mono">
                                     {wo.item_id} ({formatRevDisplay(wo.revision)})
                                   </span>
@@ -5147,9 +5100,17 @@ export function EcoDetailDrawer({
                     <tbody>
                       {openPoExposure.map((po, idx) => (
                         <tr key={`${String(po.po_id ?? idx)}-${String(po.line_no ?? idx)}`}>
-                          <td className="mono" style={{ fontWeight: 650 }}>{String(po.po_id ?? "—")}</td>
+                          <td>
+                            {po.po_id ? (
+                              <RecordLink kind="purchase_order" id={String(po.po_id)} onOpen={onClose} />
+                            ) : (
+                              "—"
+                            )}
+                          </td>
                           <td className="mono">{String(po.vendor_id ?? "—")}</td>
-                          <td className="mono">{String(po.part_id ?? "—")}</td>
+                          <td>
+                            {po.part_id ? <RecordLink kind="part" id={String(po.part_id)} onOpen={onClose} /> : "—"}
+                          </td>
                           <td className="align-right mono num">
                             {String(po.open_qty ?? "0")} {String(po.unit ?? "ea")}
                           </td>
@@ -5202,8 +5163,8 @@ export function EcoDetailDrawer({
                       {whereUsedParents.map((p, idx) => (
                         <tr key={`${p.parent_part_id}-${idx}`}>
                           <td>
-                            <div className="mono" style={{ fontWeight: 650 }}>
-                              {p.parent_part_id}{" "}
+                            <div>
+                              <RecordLink kind="part" id={p.parent_part_id} onOpen={onClose} />{" "}
                               <span className="badge badge-neutral">
                                 {formatRevDisplay(p.parent_rev)}
                               </span>

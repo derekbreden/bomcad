@@ -18,7 +18,7 @@ import {
   supportsWebGL2,
 } from "../components/BomcadViewer3D";
 
-describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
+describe("API client, desktop bridge and route contracts", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setStoredBearerToken(null);
@@ -307,7 +307,6 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     expect(bomcadApi.getCadModelUrl(t, "FIL-1")).toBe(`/api/tenants/${t}/cad/models/FIL-1`);
     await bomcadApi.postCadFit(t, { file_id: "FIL-1", part_a: "A", part_b: "B", min_clearance_mm: 0.25 });
     await bomcadApi.postCadPrint(t, { file_id: "FIL-1", material: "PETG", nozzle_mm: 0.4, layer_height_mm: 0.2 });
-    await bomcadApi.getCadMaterialsOverlay(t, { file_id: "FIL-1", company: "US01" });
     await bomcadApi.listEcos(t);
     await bomcadApi.createEco(t, {
       part_id: "PRT-1",
@@ -438,7 +437,6 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
       `GET /api/tenants/${t}/files?linked_entity_id=PRT-1`,
       `POST /api/tenants/${t}/cad/fit`,
       `POST /api/tenants/${t}/cad/print`,
-      `GET /api/tenants/${t}/cad/materials-stock-overlay?file_id=FIL-1&company=US01`,
       `GET /api/tenants/${t}/ecm/ecos`,
       `POST /api/tenants/${t}/ecm/ecos`,
       `POST /api/tenants/${t}/ecm/ecos/ECO-1/approve`,
@@ -506,7 +504,7 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     ]);
   });
 
-  it("validates Wave 0 foundation modules: 50 states + DC, 6 business profiles + T8 HANA guard, SSE invalidation + parser, nativeBridge fallbacks, and C15 CAD format routing", async () => {
+  it("covers the shared modules: 50 states + DC, the six company kinds and the HANA guard, event invalidation and parsing, native bridge fallbacks, and CAD format routing", async () => {
     // 50 states + DC
     expect(US_STATES_TAX_TABLE).toHaveLength(51);
     expect(getUsStateInfo("NE")?.defaultRatePct).toBe(5.5);
@@ -524,13 +522,13 @@ describe("Bomcad v2 API Client, Tauri v2 Bridge & Route Contracts", () => {
     expect(farmCfg.defaultArea).toBe("books");
     expect(farmCfg.defaultRoute).toBe("books.overview");
     expect(farmCfg.defaultCpaProfile).toBe("farm");
-    expect(farmCfg.defaultMoneyInTab).toBe("invoices");
+    expect(farmCfg.books.moneyInTabs[0]).toBe("farm");
     expect(farmCfg.showHanaTabs).toBe(false);
     expect(farmCfg.hiddenByDefaultRoutes).toContain("eng.cnc");
     expect(farmCfg.hiddenByDefaultRoutes).toContain("ops.planning");
 
     const lawnCfg = getProfileConfig("local_service", { isLive: true, hasHanaSandbox: false });
-    expect(lawnCfg.defaultMoneyInTab).toBe("routes");
+    expect(lawnCfg.books.moneyInTabs[0]).toBe("batch");
     expect(lawnCfg.showHanaTabs).toBe(false);
 
     const farmWithAll = getProfileConfig("ag_farm", {

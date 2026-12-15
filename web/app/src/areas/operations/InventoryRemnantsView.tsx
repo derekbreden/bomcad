@@ -46,7 +46,7 @@ import {
   isHanaSandboxTenant,
   type HanaSpecialStockRow,
 } from "../../data/hanaSandboxData";
-import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload, countOf } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
@@ -82,6 +82,14 @@ type InvSubtab =
   | "movements"
   | "reconcile"
   | "hana-mmbe";
+
+/** Parts & Inventory and Purchasing are two destinations drawn from one stock and supply model. */
+export type InventorySection = "stock" | "purchasing";
+
+const SECTION_TABS: Record<InventorySection, readonly InvSubtab[]> = {
+  stock: ["shelf", "remnants", "movements", "reconcile", "hana-mmbe"],
+  purchasing: ["purchasing", "buyer-queue"],
+};
 type ShelfQuickFilter = "all" | "low_or_out" | "on_order";
 type PoItemCategory = "stock" | "non_stock" | "service";
 
@@ -751,7 +759,7 @@ function createEmptyPoLine(expectedDate: string): NewPoLineDraft {
   };
 }
 
-export function InventoryRemnantsView() {
+export function InventoryRemnantsView({ section }: { section: InventorySection }) {
   const {
     activeTenant,
     activeTenantObj,
@@ -816,7 +824,9 @@ export function InventoryRemnantsView() {
 
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
-  const [subtab, setSubtab] = useState<InvSubtab>(shouldDefaultHana ? "hana-mmbe" : "shelf");
+  const sectionDefaultTab: InvSubtab =
+    section === "purchasing" ? "purchasing" : shouldDefaultHana ? "hana-mmbe" : "shelf";
+  const [subtab, setSubtab] = useState<InvSubtab>(sectionDefaultTab);
   const [shelfSearch, setShelfSearch] = useState("");
   const [shelfFilter, setShelfFilter] = useState<ShelfQuickFilter>("all");
   const [shelfPlantFilter, setShelfPlantFilter] = useState("");
@@ -979,14 +989,15 @@ export function InventoryRemnantsView() {
 
   const applyInventoryNavHints = (): boolean => {
     let hintedTab: InvSubtab | null = null;
-    const rawTab = consumeNavHint("bomcad.inventory.tab");
+    if (section === "purchasing") {
+      const rawPurchasingTab = consumeNavHint("bomcad.purchasing.tab")?.trim().toLowerCase();
+      if (rawPurchasingTab === "buyer-queue") hintedTab = "buyer-queue";
+      else if (rawPurchasingTab === "orders") hintedTab = "purchasing";
+    }
+    const rawTab = section === "stock" ? consumeNavHint("bomcad.inventory.tab") : null;
     if (rawTab) {
       const normalized = rawTab.trim().toLowerCase();
-      if (normalized === "purchasing" || normalized === "purchase-orders" || normalized === "pos") {
-        hintedTab = "purchasing";
-      } else if (normalized === "buyer-queue" || normalized === "buyer_queue") {
-        hintedTab = "buyer-queue";
-      } else if (normalized === "shelf") {
+      if (normalized === "shelf") {
         hintedTab = "shelf";
       } else if (normalized === "stock" || normalized === "movements") {
         hintedTab = "movements";
@@ -998,12 +1009,13 @@ export function InventoryRemnantsView() {
         hintedTab = "hana-mmbe";
       }
     }
-    const focusPo = consumeNavHint("bomcad.inventory.focusPoId");
+    const focusPo = section === "purchasing" ? consumeNavHint("bomcad.purchasing.focusPoId") : null;
     if (focusPo) {
       setSelectedId(focusPo);
       if (!hintedTab) hintedTab = "purchasing";
     }
-    const rawMissing = consumeNavHint("bomcad.inventory.orderMissingParts");
+    const rawMissing =
+      section === "purchasing" ? consumeNavHint("bomcad.purchasing.orderMissingParts") : null;
     if (rawMissing) {
       try {
         const parsed = JSON.parse(rawMissing) as Array<{
@@ -1078,7 +1090,7 @@ export function InventoryRemnantsView() {
 
     const consumed = applyInventoryNavHints();
     if (!consumed && Date.now() - lastAppliedNavHintAtRef.current > 2000) {
-      setSubtab(wantHana ? "hana-mmbe" : "shelf");
+      setSubtab(section === "purchasing" ? "purchasing" : wantHana ? "hana-mmbe" : "shelf");
     }
     setMmbeFilter("all");
     setShelfSearch("");
@@ -1087,7 +1099,7 @@ export function InventoryRemnantsView() {
 
   useEffect(() => {
     if (subtab === "hana-mmbe" && !profileConfig.showHanaTabs) {
-      setSubtab("shelf");
+      setSubtab(section === "purchasing" ? "purchasing" : "shelf");
     }
   }, [subtab, profileConfig.showHanaTabs]);
 
@@ -1663,7 +1675,9 @@ export function InventoryRemnantsView() {
     }
 
     for (const po of purchaseOrders) {
-      if (!isOpenPoStatus(po.status)) continue;
+      // A draft has not been sent to the supplier, so nothing is on order yet; the BOM and
+      // Planning read on-order stock the same way.
+      if (!isOpenPoStatus(po.status) || (po.status ?? "").trim().toLowerCase() === "draft") continue;
       if (activePlant && po.plant_id && po.plant_id !== activePlant) continue;
       const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
       for (const line of po.lines ?? []) {
@@ -2581,7 +2595,7 @@ export function InventoryRemnantsView() {
       pushToast({
         tone: "ok",
         title: `Updated lines on Purchase Order ${editingPoLinesPo.id}`,
-        detail: `${editPoLineDrafts.length} line(s) saved.`,
+        detail: `${countOf(editPoLineDrafts.length, "line")} saved.`,
       });
       setEditingPoLinesPo(null);
     } catch (err) {
@@ -2673,7 +2687,7 @@ export function InventoryRemnantsView() {
           resolvedStatus === "draft"
             ? `Created Draft Purchase Order ${poId}`
             : `Issued Purchase Order ${poId}`,
-        detail: `${builtLines.length} line(s) for ${vendorNameById.get(vendorId) ?? vendorId} (${formatStatusLabel(resolvedStatus)}).`,
+        detail: `${countOf(builtLines.length, "line")} for ${vendorNameById.get(vendorId) ?? vendorId} (${formatStatusLabel(resolvedStatus)}).`,
       });
       setNewPoOpen(false);
     } catch (err) {
@@ -2737,7 +2751,7 @@ export function InventoryRemnantsView() {
           title: `Created ${isCreatedReleased ? "Released" : "Planned"} Work Order ${createdId || buildWoPart.partId}`,
           detail: isCreatedReleased
             ? `Released ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId}.`
-            : `Staged ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId} as Planned; release from Shop Floor after checking parts.`,
+            : `Planned ${qtyNum} ${buildWoPart.unit} of ${buildWoPart.partId} at ${buildWoPlantId || defaultPlantId}. Release it from Work Orders & Shop once the parts are in.`,
         });
       } else {
         pushToast({
@@ -2770,7 +2784,7 @@ export function InventoryRemnantsView() {
         if (shortageWoId) {
           pushToast({
             tone: "warn",
-            title: `Work Order ${shortageWoId} staged as Planned`,
+            title: `Planned work order ${shortageWoId}`,
             detail:
               err.message ||
               "Component shortages blocked immediate release. Open Shop Floor to review missing parts and release.",
@@ -2858,7 +2872,7 @@ export function InventoryRemnantsView() {
               ? `Direct material/service cost charged to Work Order ${wipWoIds.join(", ")} WIP (1310)${glIds.length > 0 ? ` (${glIds.join(", ")})` : ""} with no shelf inventory added.`
               : nonStockExpensed
                 ? `Expense posted directly to books${glIds.length > 0 ? ` (${glIds.join(", ")})` : ""} with no shelf inventory added.`
-                : `${linesToReceive.length} line(s) added to available inventory.`,
+                : `${countOf(linesToReceive.length, "line")} added to available inventory.`,
         });
       } else {
         const receivedLineNos = new Set(linesToReceive.map((l) => l.po_line_no));
@@ -3614,55 +3628,11 @@ export function InventoryRemnantsView() {
 
   const reconcileData = reconcileQuery.data;
 
-  const headerCopy: Record<InvSubtab, { title: string; subtitle: string }> = {
-    shelf: {
-      title: "Parts & Stock on Shelf",
-      subtitle:
-        "Track on-hand stock, purchase orders, requisitions, and inter-plant transfers from one workbench.",
-    },
-    purchasing: {
-      title: "Purchasing & Purchase Orders",
-      subtitle:
-        "Order stock parts, shop supplies, or outside services from suppliers and receive deliveries.",
-    },
-    "buyer-queue": {
-      title: "Buyer Queue & One-Time Vendors",
-      subtitle:
-        "Approve one-time vendors, convert requisitions, and review full procurement history.",
-    },
-    remnants: {
-      title: "Bar Stock & 6-dp Remnants",
-      subtitle: "Track mill heat lots and MTR certificates, cut blanks with kerf, and restock usable drops.",
-    },
-    movements: {
-      title: "Stock Movements",
-      subtitle:
-        "Audit trail of goods receipts, work-order issues, plant transfers, subcontract shipments, and adjustments.",
-    },
-    reconcile: {
-      title: "Inventory GL Proof",
-      subtitle: "Verify that physical stock and work-in-process values tie out to General Ledger accounts 1300–1390.",
-    },
-    "hana-mmbe": {
-      title: "SAP HANA 5-Way Special Stock (MMBE)",
-      subtitle: "Isolation across plant stock, subcontracting (O), sales orders (E), consignment (K), and batch shelf life.",
-    },
-  };
-
   return (
     <>
       <div className="page-header">
-        <div
-          className="page-header-left"
-          style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}
-        >
-          <h1 className="page-title">{headerCopy[subtab].title}</h1>
-          <p
-            data-testid="inv-page-subtitle"
-            style={{ margin: 0, fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-          >
-            {headerCopy[subtab].subtitle}
-          </p>
+        <div className="page-header-left">
+          <h1 className="page-title">{section === "purchasing" ? "Purchasing" : "Parts & Inventory"}</h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && (
@@ -3805,102 +3775,58 @@ export function InventoryRemnantsView() {
         </div>
       </div>
 
-      {/* 5 Front-Line-First Subtabs (+ conditional HANA MMBE tab) */}
-      <div className="subtabs" role="tablist" aria-label="Inventory sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "shelf"}
-          className={`subtab${subtab === "shelf" ? " active" : ""}`}
-          data-testid="inv-tab-shelf"
-          onClick={() => setSubtab("shelf")}
-        >
-          <Boxes size={13} />
-          <span>Stock on Shelf</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "purchasing"}
-          className={`subtab${subtab === "purchasing" ? " active" : ""}`}
-          data-testid="inv-tab-purchasing"
-          onClick={() => setSubtab("purchasing")}
-        >
-          <ShoppingCart size={13} />
-          <span>Purchasing &amp; POs</span>
-          {shelfStats.openPoCount > 0 && (
-            <span className="badge badge-teal mono">{shelfStats.openPoCount}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "buyer-queue"}
-          className={`subtab${subtab === "buyer-queue" ? " active" : ""}`}
-          data-testid="inv-tab-buyer-queue"
-          onClick={() => setSubtab("buyer-queue")}
-        >
-          <UserCheck size={13} />
-          <span>Buyer Queue</span>
-          {pendingOtvCount + buyerQueueSummary.openPrCount > 0 && (
-            <span
-              className={`badge ${pendingOtvCount > 0 ? "badge-amber" : "badge-teal"} mono`}
-            >
-              {pendingOtvCount + buyerQueueSummary.openPrCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "remnants"}
-          className={`subtab${subtab === "remnants" ? " active" : ""}`}
-          data-testid="inv-tab-remnants"
-          onClick={() => setSubtab("remnants")}
-        >
-          <Scissors size={13} />
-          <span>Bar Remnants</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "movements"}
-          className={`subtab${subtab === "movements" ? " active" : ""}`}
-          data-testid="inv-tab-movements"
-          onClick={() => setSubtab("movements")}
-        >
-          <History size={13} />
-          <span>
-            Stock Movements
-            {profileConfig.showHanaTabs && (
-              <span style={{ opacity: 0.65, fontWeight: 500 }}> (MIGO)</span>
-            )}
-          </span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subtab === "reconcile"}
-          className={`subtab${subtab === "reconcile" ? " active" : ""}`}
-          data-testid="inv-tab-reconcile"
-          onClick={() => setSubtab("reconcile")}
-        >
-          <ClipboardCheck size={13} />
-          <span>GL Proof</span>
-        </button>
-        {profileConfig.showHanaTabs && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "hana-mmbe"}
-            className={`subtab${subtab === "hana-mmbe" ? " active" : ""}`}
-            data-testid="hana-mmbe-tab"
-            onClick={() => setSubtab("hana-mmbe")}
-          >
-            <Layers size={13} />
-            <span>HANA Stock (MMBE)</span>
-          </button>
-        )}
+      <div
+        className="subtabs"
+        role="tablist"
+        aria-label={section === "purchasing" ? "Purchasing sections" : "Inventory sections"}
+      >
+        {SECTION_TABS[section]
+          .filter((tab) => tab !== "hana-mmbe" || profileConfig.showHanaTabs)
+          .map((tab) => {
+            const spec = {
+              shelf: { icon: <Boxes size={13} />, label: "Stock on Shelf", count: 0, warn: false },
+              remnants: { icon: <Scissors size={13} />, label: "Bar Remnants", count: 0, warn: false },
+              movements: {
+                icon: <History size={13} />,
+                label: profileConfig.showHanaTabs ? "Stock Movements (MIGO)" : "Stock Movements",
+                count: 0,
+                warn: false,
+              },
+              reconcile: { icon: <ClipboardCheck size={13} />, label: "GL Proof", count: 0, warn: false },
+              "hana-mmbe": { icon: <Layers size={13} />, label: "HANA Stock (MMBE)", count: 0, warn: false },
+              purchasing: {
+                icon: <ShoppingCart size={13} />,
+                label: "Purchase Orders",
+                count: shelfStats.openPoCount,
+                warn: false,
+              },
+              "buyer-queue": {
+                icon: <UserCheck size={13} />,
+                label: "Buyer Queue",
+                count: pendingOtvCount + buyerQueueSummary.openPrCount,
+                warn: pendingOtvCount > 0,
+              },
+            }[tab];
+            return (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={subtab === tab}
+                className={`subtab${subtab === tab ? " active" : ""}`}
+                data-testid={tab === "hana-mmbe" ? "hana-mmbe-tab" : `inv-tab-${tab}`}
+                onClick={() => setSubtab(tab)}
+              >
+                {spec.icon}
+                <span>{spec.label}</span>
+                {spec.count > 0 && (
+                  <span className={`badge ${spec.warn ? "badge-amber" : "badge-teal"} mono`}>
+                    {spec.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
       </div>
 
       {/* ===================================================================== */}
@@ -3931,7 +3857,7 @@ export function InventoryRemnantsView() {
               </span>
               <span className="kpi-sub">Needs reorder or restock</span>
             </div>
-            <div className="kpi-card" onClick={() => setSubtab("purchasing")} style={{ cursor: "pointer" }}>
+            <div className="kpi-card" onClick={() => navigate("ops.purchasing")} style={{ cursor: "pointer" }}>
               <span className="kpi-label">Open Purchase Orders</span>
               <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
                 {shelfStats.openPoCount}
@@ -4357,7 +4283,7 @@ export function InventoryRemnantsView() {
                     </span>
                     {multiPlantActiveTransfers.length > 0 && (
                       <span className="badge badge-blue mono">
-                        {multiPlantActiveTransfers.length} active transfer(s)
+                        {countOf(multiPlantActiveTransfers.length, "active transfer")}
                       </span>
                     )}
                     {canExpediteTransfer && multiPlantPlants.length >= 2 && (
@@ -4607,7 +4533,7 @@ export function InventoryRemnantsView() {
             <div className="kpi-card">
               <span className="kpi-label">Open Purchase Orders</span>
               <span className="kpi-value mono num">{shelfStats.openPoCount}</span>
-              <span className="kpi-sub">{purchaseOrders.length} total POs tracked</span>
+              <span className="kpi-sub">{countOf(purchaseOrders.length, "purchase order")} in all</span>
             </div>
             <div className="kpi-card">
               <span className="kpi-label">Open PO Spend</span>
@@ -4648,7 +4574,7 @@ export function InventoryRemnantsView() {
                 <ShoppingCart size={14} />
                 <span>Purchase Orders</span>
               </h2>
-              <span className="badge badge-neutral mono">{purchaseOrders.length} POs</span>
+              <span className="badge badge-neutral mono">{countOf(purchaseOrders.length, "PO")}</span>
             </div>
             {purchaseOrders.length === 0 ? (
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
@@ -4658,7 +4584,7 @@ export function InventoryRemnantsView() {
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>PO #</th>
@@ -4919,7 +4845,7 @@ export function InventoryRemnantsView() {
                 {canCreateReq && (
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className="btn"
                     data-testid="new-requisition-btn"
                     onClick={() => {
                       setNewReqInitialMode("stock");
@@ -4934,7 +4860,7 @@ export function InventoryRemnantsView() {
             </div>
             {openRequisitions.length === 0 ? (
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                No open purchase requisitions. Create a requisition to request stock parts, shop supplies, or services for buyer conversion.
+                No open requisitions.
               </div>
             ) : (
               <div className="table-wrap">
@@ -5890,12 +5816,12 @@ export function InventoryRemnantsView() {
               <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mslbRows[0])}>
                 <span className="kpi-label">MSLB Subcontract (O)</span>
                 <span className="kpi-value mono num">{liveMmbeStats.mslbQty} EA</span>
-                <span className="kpi-sub">{liveMmbeStats.mslbRows.length} vendor-held pool(s)</span>
+                <span className="kpi-sub">{countOf(liveMmbeStats.mslbRows.length, "vendor-held pool")}</span>
               </div>
               <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mskaRows[0])}>
                 <span className="kpi-label">MSKA MTO Stock (E)</span>
                 <span className="kpi-value mono num">{liveMmbeStats.mskaQty} EA</span>
-                <span className="kpi-sub">{liveMmbeStats.mskaRows.length} sales-order pegged pool(s)</span>
+                <span className="kpi-sub">{countOf(liveMmbeStats.mskaRows.length, "sales-order pegged pool")}</span>
               </div>
               <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mkolRows[0])}>
                 <span className="kpi-label">MKOL Consignment (K)</span>
@@ -6094,7 +6020,7 @@ export function InventoryRemnantsView() {
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">WM Storage Bin Quants (LQUA)</h2>
-                <span className="badge badge-teal mono">{lquaBins.length} bin quant(s)</span>
+                <span className="badge badge-teal mono">{countOf(lquaBins.length, "bin quant")}</span>
               </div>
               <div className="table-wrap">
                 <table className="data-table">
@@ -6853,13 +6779,13 @@ export function InventoryRemnantsView() {
                 },
                 {
                   step: "5. GR",
-                  id: `${nonStockTraceData.receipts?.length ?? 0} receipt(s)`,
+                  id: `${countOf(nonStockTraceData.receipts?.length ?? 0, "receipt")}`,
                   active: (nonStockTraceData.receipts?.length ?? 0) > 0,
                   sub: `Qty ${nonStockTraceData.status_summary?.qty_received ?? "0"}`,
                 },
                 {
                   step: "6. GL",
-                  id: `${nonStockTraceData.journal_entries?.length ?? 0} JE(s)`,
+                  id: `${countOf(nonStockTraceData.journal_entries?.length ?? 0, "JE")}`,
                   active: (nonStockTraceData.journal_entries?.length ?? 0) > 0,
                   sub: formatMoney(nonStockTraceData.status_summary?.total_gl_posted ?? "0", companyCurrency),
                 },

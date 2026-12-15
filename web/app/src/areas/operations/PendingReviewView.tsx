@@ -23,12 +23,9 @@ import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
+import { holdsRole, isReadOnlyMember, normalizeRoleKey } from "../../lib/permissions";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { BomcadArea, EcoRecordDto, StatusTone } from "../../types/domain";
-
-interface PendingReviewViewProps {
-  onPendingCountChange?: (count: number) => void;
-}
 
 type ProposalLifecycleStatus =
   | "pending_approval"
@@ -415,10 +412,10 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): No
 function statusMeta(p: NormalizedProposal): { label: string; tone: StatusTone; badgeClass: string } {
   switch (p.status) {
     case "executed":
-      return { label: "Executed", tone: "green", badgeClass: "badge-green" };
+      return { label: "Applied", tone: "green", badgeClass: "badge-green" };
     case "approved":
       return {
-        label: "Approved — Ready to Execute",
+        label: "Approved, not applied",
         tone: "amber",
         badgeClass: "badge-amber",
       };
@@ -429,8 +426,8 @@ function statusMeta(p: NormalizedProposal): { label: string; tone: StatusTone; b
     case "pending_approval":
     default:
       return p.verified
-        ? { label: "Verified", tone: "teal", badgeClass: "badge-teal" }
-        : { label: "Pending", tone: "amber", badgeClass: "badge-amber" };
+        ? { label: "Checks passed", tone: "teal", badgeClass: "badge-teal" }
+        : { label: "Waiting", tone: "amber", badgeClass: "badge-amber" };
   }
 }
 
@@ -485,7 +482,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
       {(p.status === "approved" || p.status === "executed") && (p.approvedBy || p.executedAt || p.rejectionReason) && (
         <div className="banner banner-ok" style={{ fontSize: "var(--text-xs)" }}>
           <strong>
-            {p.status === "executed" ? "Approved & Executed" : "Approved"}
+            {p.status === "executed" ? "Approved and applied" : "Approved"}
             {p.approvedBy ? ` by ${p.approvedBy}` : ""}
           </strong>
           {p.executedAt ? <>&nbsp;· {p.executedAt}</> : null}
@@ -493,7 +490,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
         </div>
       )}
 
-      {/* Pre-Flight Verification Checks */}
+      {/* Checks run before the request reached this list */}
       <div>
         <div
           style={{
@@ -505,11 +502,11 @@ function renderPayloadPreview(p: NormalizedProposal) {
             marginBottom: 6,
           }}
         >
-          Pre-Flight Verification Checks ({p.checksPassed}/{p.checksTotal})
+          Checks ({p.checksPassed}/{p.checksTotal} passed)
         </div>
         {p.checks.length === 0 ? (
           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-            All automated validation checks passed.
+            Every check passed.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -705,16 +702,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
   );
 }
 
-function normalizeProposalRoleKey(raw: string): string {
-  return raw
-    .trim()
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
-export function PendingReviewView({ onPendingCountChange }: PendingReviewViewProps) {
+export function PendingReviewView() {
   const {
     activeTenant,
     activeTenantObj,
@@ -742,13 +730,10 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
   const auditAnalyzerLabel = showHanaTabs ? "SAP Shadow Audit" : "Data Audit";
 
   const normalizedUserRoles = useMemo(
-    () => activeRoles.map(normalizeProposalRoleKey).filter(Boolean),
+    () => activeRoles.map(normalizeRoleKey).filter(Boolean),
     [activeRoles],
   );
-  const isAuditor =
-    !caps.is_admin &&
-    ((normalizedUserRoles.length > 0 && normalizedUserRoles.every((r) => r === "auditor")) ||
-      (!caps.is_agent && !caps.can_write_draft));
+  const isAuditor = isReadOnlyMember(caps, activeRoles);
   const explicitSimulationCap = (caps as { can_run_simulation?: boolean }).can_run_simulation;
   const hasSimulationCapability =
     typeof explicitSimulationCap === "boolean"
@@ -783,33 +768,16 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         return { allowed: true };
       }
       if (!caps.can_write_draft) {
-        return { allowed: false, reason: "Write-capable role required" };
+        return { allowed: false, reason: "Read-only role" };
       }
-      const reqRoles = (p.requiredRoles ?? []).map(normalizeProposalRoleKey).filter(Boolean);
-      if (reqRoles.length === 0) {
-        return { allowed: true };
-      }
-      const hasExplicitRoles = normalizedUserRoles.length > 0;
-      const matchesRole = reqRoles.some((req) => {
-        if (normalizedUserRoles.includes(req)) return true;
-        if (hasExplicitRoles) return false;
-        if (req === "accountant") return caps.can_post_journal || caps.can_manage_finance_master;
-        if (req === "engineer") return caps.can_approve_eco || caps.can_edit_engineering_master;
-        if (req === "buyer") return caps.can_approve_po || caps.can_manage_procurement;
-        if (req === "planner") return caps.can_edit_planning_params || caps.can_release_production;
-        if (req === "quality_inspector") return caps.can_manage_quality;
-        if (req === "warehouse_operator") return caps.can_post_stock;
-        if (req === "shop_floor_operator") return caps.can_release_production && caps.can_post_stock;
-        if (req === "sales_rep") return caps.can_write_sales;
-        return false;
-      });
-      if (matchesRole) {
+      const reqRoles = (p.requiredRoles ?? []).map(normalizeRoleKey).filter(Boolean);
+      if (reqRoles.length === 0 || reqRoles.some((req) => holdsRole(req, caps, activeRoles))) {
         return { allowed: true };
       }
       const formatted = reqRoles.map((r) => formatEnumLabel(r)).join(" or ");
-      return { allowed: false, reason: `Requires ${formatted}` };
+      return { allowed: false, reason: `For ${formatted}` };
     },
-    [caps, isAuditor, normalizedUserRoles],
+    [activeRoles, caps, isAuditor, normalizedUserRoles],
   );
 
   const [previewProposals, setPreviewProposals] = useState<NormalizedProposal[]>(() =>
@@ -875,7 +843,9 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       return st === "in_review" || st === "pending_review" || st === "pending_approval";
     });
   }, [liveAuthenticated, pendingEcosQuery.data]);
+  const canSignEcos = caps.is_admin || caps.can_review_eco || caps.can_approve_eco;
   const showPendingEcosSection =
+    canSignEcos &&
     pendingEcos.length > 0 &&
     (areaFilter === "all" || areaFilter === "engineering") &&
     (statusFilter === "all" || statusFilter === "pending_approval");
@@ -916,12 +886,6 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     }
   }, [liveProposals, proposalDecisionAccess]);
 
-  useEffect(() => {
-    onPendingCountChange?.(
-      proposals.filter((x) => x.status === "pending_approval" && x.verified).length,
-    );
-  }, [proposals, onPendingCountChange]);
-
   const visible = useMemo(
     () =>
       proposals.filter((p) => {
@@ -932,6 +896,12 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     [proposals, areaFilter, statusFilter],
   );
 
+  const canApproveAny =
+    !caps.is_agent &&
+    !isAuditor &&
+    proposals.some(
+      (p) => p.status === "pending_approval" && p.verified && proposalDecisionAccess(p).allowed,
+    );
   const approvableSelected = visible.filter(
     (p) =>
       p.status === "pending_approval" &&
@@ -955,7 +925,6 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["proposals-badge", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      queryClient.invalidateQueries({ queryKey: ["shell-overview", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["dimension-pnl", activeTenant] }),
@@ -998,7 +967,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                   {
                     label: "Required Roles",
                     value: p.requiredRoles
-                      .map((r) => formatEnumLabel(normalizeProposalRoleKey(r)))
+                      .map((r) => formatEnumLabel(normalizeRoleKey(r)))
                       .join(", "),
                   },
                 ]
@@ -1013,7 +982,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                   },
                 ]
               : []),
-            ...(p.executedAt ? [{ label: "Executed At", value: p.executedAt, mono: true }] : []),
+            ...(p.executedAt ? [{ label: "Applied", value: p.executedAt, mono: true }] : []),
             ...(p.rejectionReason
               ? [
                   {
@@ -1032,7 +1001,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         ...(p.checks.length > 0
           ? [
               {
-                title: "Pre-Flight Checks",
+                title: "Checks",
                 items: p.checks.map((c) => ({
                   label: c.label,
                   value: c.message,
@@ -1124,20 +1093,20 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         if (failedExecutions.length === 0) {
           pushToast({
             tone: "ok",
-            title: `Approved & Executed ${executedIds.length} verified drafts`,
+            title: `Approved and applied ${executedIds.length} ${executedIds.length === 1 ? "request" : "requests"}`,
             detail: "Posted to your books and orders.",
           });
         } else if (executedIds.length > 0) {
           pushToast({
             tone: "warn",
-            title: `Approved ${approvedIds.length}, executed ${executedIds.length}, ${failedExecutions.length} awaiting retry`,
+            title: `Approved ${approvedIds.length}, applied ${executedIds.length}, ${failedExecutions.length} not applied yet`,
             detail: failedExecutions.map((f) => `${f.id} (${f.message})`).join(" · "),
           });
         } else {
           pushToast({
             tone: "error",
-            title: `Approved ${approvedIds.length} proposals, but execution failed`,
-            detail: `${failedExecutions[0]?.id}: ${failedExecutions[0]?.message} (status remains Approved — Ready to Execute)`,
+            title: `Approved ${approvedIds.length}, but could not apply ${failedExecutions[0]?.id}`,
+            detail: failedExecutions[0]?.message,
           });
         }
       } catch (err) {
@@ -1161,8 +1130,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     setBusy(false);
     pushToast({
       tone: "ok",
-      title: `Batch Approved ${proposalIds.length} verified proposals`,
-      detail: "Status set to Approved — Ready to Execute. Click Execute Now per row to commit.",
+      title: `Approved ${proposalIds.length} ${proposalIds.length === 1 ? "request" : "requests"}`,
     });
   };
 
@@ -1176,12 +1144,12 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           await invalidateAfterProposalMutation();
           pushToast({
             tone: "ok",
-            title: `Approved & Executed ${p.id}`,
+            title: `Approved and applied ${p.id}`,
             detail: p.title,
           });
         } catch (execErr) {
           await invalidateAfterProposalMutation();
-          reportApiError(`Execute ${p.id} (approved, not yet executed)`, execErr);
+          reportApiError(`Apply ${p.id} (approved, not applied yet)`, execErr);
         }
       } else {
         setPreviewProposals((prev) =>
@@ -1197,7 +1165,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               : item,
           ),
         );
-        pushToast({ tone: "ok", title: `Approved & Executed ${p.id} (Preview)` });
+        pushToast({ tone: "ok", title: `Approved and applied ${p.id}` });
       }
     } catch (err) {
       reportApiError(`Approve ${p.id}`, err);
@@ -1214,7 +1182,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         await invalidateAfterProposalMutation();
         pushToast({
           tone: "ok",
-          title: `Executed ${p.id}`,
+          title: `Applied ${p.id}`,
           detail: "Posted to workspace records.",
         });
       } else {
@@ -1230,10 +1198,10 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               : item,
           ),
         );
-        pushToast({ tone: "ok", title: `Executed ${p.id} (Preview)` });
+        pushToast({ tone: "ok", title: `Applied ${p.id}` });
       }
     } catch (err) {
-      reportApiError(`Execute ${p.id}`, err);
+      reportApiError(`Apply ${p.id}`, err);
     } finally {
       setRowBusyId(null);
     }
@@ -1300,12 +1268,11 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           : recs;
       setAnalyzerBanner({
         tone: "ok",
-        text: `Shortage Check finished: ${recs} recommendations evaluated · ${staged} drafts staged for review.`,
+        text: `Shortage check: ${recs} ${recs === 1 ? "recommendation" : "recommendations"}, ${staged} added below for approval.`,
       });
       pushToast({
         tone: "ok",
         title: `Shortage Check complete (${recs} recommendations)`,
-        detail: "Approval queue refreshed.",
       });
     } catch (err) {
       reportApiError("Shortage Check", err);
@@ -1372,12 +1339,11 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       setInvoiceMatchOpen(false);
       setAnalyzerBanner({
         tone: blocked > 0 ? "warn" : "ok",
-        text: `3-Way Invoice Match analyzed ${analyzed} invoice(s): ${matched} matched, ${blocked} blocked · ${staged} proposal(s) staged.`,
+        text: `3-way match: ${analyzed} ${analyzed === 1 ? "bill" : "bills"} checked, ${matched} matched, ${blocked} held, ${staged} added below for approval.`,
       });
       pushToast({
         tone: blocked > 0 ? "warn" : "ok",
         title: `3-Way Invoice Match complete (${matched} matched, ${blocked} blocked)`,
-        detail: `${staged} draft(s) staged to Approvals.`,
       });
     } catch (err) {
       reportApiError("3-Way Invoice Match", err);
@@ -1407,12 +1373,11 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
       const staged = Array.isArray(res.staged_proposals) ? res.staged_proposals.length : 0;
       setAnalyzerBanner({
         tone: anomaliesCount > 0 ? "warn" : "ok",
-        text: `${auditAnalyzerLabel} complete: ${anomaliesCount} anomalies detected · ${staged} repair draft(s) staged.`,
+        text: `${auditAnalyzerLabel}: ${anomaliesCount} ${anomaliesCount === 1 ? "problem" : "problems"} found, ${staged} ${staged === 1 ? "fix" : "fixes"} added below for approval.`,
       });
       pushToast({
         tone: "ok",
         title: `${auditAnalyzerLabel} complete (${anomaliesCount} anomalies)`,
-        detail: `${staged} repair draft(s) staged.`,
       });
     } catch (err) {
       reportApiError(auditAnalyzerLabel, err);
@@ -1428,43 +1393,35 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           <h1 className="page-title">Approvals</h1>
         </div>
         <div className="page-actions">
-          <div className="inline-metric">
-            <span>
-              {statusCounts.pending} pending · {statusCounts.approved} ready to execute
-              {pendingEcos.length > 0
-                ? ` · ${pendingEcos.length} ECO ${pendingEcos.length === 1 ? "CCB sign-off" : "CCB sign-offs"}`
-                : ""}
-            </span>
-          </div>
+
           {caps.can_manage_agents && (
             <button
               type="button"
               className="btn"
               onClick={() => setAgentConnectOpen(true)}
               data-testid="approvals-connect-agent-btn"
-              title="Connect Claude, Codex, Antigravity, or OpenCode to stage drafts here"
+              title="Connect an AI assistant that prepares requests for your approval"
             >
               <Plug size={13} />
               <span>Connect Agent</span>
             </button>
           )}
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={caps.is_agent || isAuditor || busy || approvableSelected.length === 0}
-            title={
-              caps.is_agent
-                ? "Agent tokens cannot approve proposals; human review is required."
-                : isAuditor
-                  ? "Read-only Auditor role cannot approve proposals."
-                  : "Approve and execute selected verified drafts"
-            }
-            onClick={() => void handleBatchApprove()}
-            data-testid="batch-approve-btn"
-          >
-            <CheckCheck size={14} />
-            <span>Batch Approve ({approvableSelected.length})</span>
-          </button>
+          {canApproveAny && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || approvableSelected.length === 0}
+              onClick={() => void handleBatchApprove()}
+              data-testid="batch-approve-btn"
+            >
+              <CheckCheck size={14} />
+              <span>
+                {approvableSelected.length > 0
+                  ? `Approve ${approvableSelected.length} selected`
+                  : "Approve selected"}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1476,7 +1433,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               ["all", "All", proposals.length],
               ["pending_approval", "Pending", statusCounts.pending],
               ["approved", "Approved", statusCounts.approved],
-              ["executed", "Executed", statusCounts.executed],
+              ["executed", "Applied", statusCounts.executed],
               ["rejected", "Rejected", statusCounts.rejected],
             ] as const
           ).map(([key, label, count]) => (
@@ -1633,7 +1590,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
               <tr>
                 <th style={{ width: 28 }} aria-label="Expand" />
                 <th style={{ width: 28 }} aria-label="Select" />
-                <th style={{ width: 148 }}>Draft</th>
+                <th style={{ width: 148 }}>Request</th>
                 <th>Action &amp; Summary</th>
                 <th style={{ width: 72, whiteSpace: "nowrap" }}>Checks</th>
                 <th className="r" style={{ width: 108, whiteSpace: "nowrap" }}>Impact</th>
@@ -1646,8 +1603,10 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                 <tr>
                   <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
                     {proposalsQuery.isLoading
-                      ? "Loading pending drafts…"
-                      : "No drafts match the selected filters."}
+                      ? "Loading…"
+                      : statusFilter === "all" && areaFilter === "all"
+                        ? "Nothing is waiting for approval."
+                        : "Nothing matches these filters."}
                   </td>
                 </tr>
               ) : (
@@ -1764,15 +1723,15 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                                     label: "Approve",
                                     disabled: isRowBusy,
                                     onClick: () => void handleApproveAndExecuteSingle(p),
-                                    title: "Approve and immediately execute this draft",
+                                    title: "Approve and apply",
                                     testId: `approve-execute-btn-${p.id}`,
                                   }
                                 : canDecideRow && canExecute
                                   ? {
-                                      label: "Execute Now",
+                                      label: "Apply",
                                       disabled: isRowBusy,
                                       onClick: () => void handleExecuteApproved(p),
-                                      title: "Execute approved draft",
+                                      title: "Apply this approved request",
                                       testId: `execute-now-btn-${p.id}`,
                                     }
                                   : undefined
@@ -1784,7 +1743,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                                     tone: "danger",
                                     disabled: isRowBusy,
                                     onClick: () => openRejectModal(p),
-                                    title: "Reject draft with reason",
+                                    title: "Reject with a reason",
                                     testId: `reject-btn-${p.id}`,
                                   }
                                 : undefined
@@ -1865,7 +1824,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         }
       >
         <div className="field">
-          <label htmlFor="proposal-reject-reason">Audit Rejection Reason (required)</label>
+          <label htmlFor="proposal-reject-reason">Reason</label>
           <textarea
             id="proposal-reject-reason"
             className="textarea"
@@ -1976,7 +1935,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
                 checked={invStageProposals}
                 onChange={(e) => setInvStageProposals(e.target.checked)}
               />
-              <span>Stage verified AP bill / block drafts directly into Approvals</span>
+              <span>Add matched bills and holds to Approvals</span>
             </label>
           )}
         </div>

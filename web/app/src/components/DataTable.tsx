@@ -98,7 +98,7 @@ export function DataTable<T extends object>({
       )}
 
       <div className="table-wrap">
-        <table className="data-table">
+        <table className="data-table stack-on-phone">
           <thead>
             {table.getHeaderGroups().map((headerGroup) => (
               <tr key={headerGroup.id}>

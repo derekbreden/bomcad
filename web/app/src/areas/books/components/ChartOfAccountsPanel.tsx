@@ -747,7 +747,6 @@ export function ChartOfAccountsPanel({
                           fontSize: "var(--text-xs)",
                           padding: "3px 6px",
                           minWidth: 175,
-                          maxWidth: 240,
                         }}
                         disabled={isBusy || !canManageCoa}
                         value={acct.taxLineHint}

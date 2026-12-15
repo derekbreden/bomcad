@@ -169,7 +169,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     localStorage.clear();
   });
 
-  it("CncGcodeView reads res.analysis.tools and res.staleness (NEVER top-level res.tools)", async () => {
+  it("CncGcodeView reads res.analysis.tools and res.staleness, not top-level res.tools", async () => {
     let callCount = 0;
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -259,8 +259,8 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(document.body.textContent).not.toContain("DECOY_TOP_LEVEL_TOOL_NEVER_RENDER");
 
     const banner = screen.getByTestId("nc-staleness-banner");
-    expect(banner.textContent).toContain("CAM Program Stale vs Current CAD Revision");
-    expect(banner.textContent).toContain("0000111122223333");
+    expect(banner.textContent).toContain("Program was posted from an older CAD model");
+    expect(banner.textContent).not.toMatch(/SHA-256|digest/i);
 
     const ncReq = requests.find((r) => r.path.endsWith("/cad/nc-analyze"))!;
     expect(ncReq.body).toMatchObject({
@@ -271,12 +271,12 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(screen.getByRole("button", { name: /Analyze Program/i }));
     await waitFor(() => {
       expect(screen.getByTestId("nc-staleness-banner").textContent).toContain(
-        "CAM Toolpath Verified Against Current CAD Revision",
+        "Program matches the current CAD model",
       );
     });
   });
 
-  it("ChangesEcoView sends process_kind (NEVER process) to /cad/compare-eco and renders returned blast radius", async () => {
+  it("ChangesEcoView sends process_kind to /cad/compare-eco and renders the returned change impact", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -358,7 +358,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
     renderLiveEng("ridgeway-cnc", "cnc_job_shop", <ChangesEcoView />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Compute ECO Blast-Radius/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Change impact/i }));
 
     const resultCard = await screen.findByTestId("live-eco-blast-radius-result");
     expect(resultCard.textContent).toContain("$640.00");
@@ -775,6 +775,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       <PdmVaultPanel
         files={mockVaultFiles}
         selectedPartId=""
+        partFiles={[]}
         active3dFileId={null}
         downloadingFileId={null}
         onLoad3dFile={vi.fn()}
@@ -1441,7 +1442,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("studio-tab-vault").textContent).not.toContain("1");
   });
 
-  it("FitChecksView verifies cad_digest against actual tenant vault SHA-256 instead of claiming Digest verified on arbitrary strings", async () => {
+  it("FitChecksView shows a part's model on file only when the vault holds a file matching the part's recorded model", async () => {
     const verifiedSha = "abcdef1234567890abcdef1234567890abcdef12";
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
@@ -1510,14 +1511,15 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
     const registry = await screen.findByTestId("cad-digest-registry");
     await waitFor(() => {
-      expect(registry.textContent).toContain("2 / 4 Verified");
+      expect(registry.textContent).toContain("1 of 3 parts");
     });
-    expect(screen.getByTestId("cad-digest-row-PRT-VERIFIED").textContent).toContain("Digest verified");
-    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).toContain("Unverified");
-    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).not.toContain(
-      "Digest verified",
-    );
-    expect(screen.getByTestId("cad-digest-row-PRT-NONE").textContent).toContain("No CAD digest");
+    const verifiedRow = screen.getByTestId("cad-digest-row-PRT-VERIFIED");
+    expect(verifiedRow.textContent).toContain("On file");
+    expect(verifiedRow.textContent).toContain("prt-verified.step");
+    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).toContain("Not in vault");
+    expect(screen.getByTestId("cad-digest-row-PRT-UNVERIFIED").textContent).not.toContain("On file");
+    expect(screen.getByTestId("cad-digest-row-PRT-NONE").textContent).toContain("No model");
+    expect(screen.queryByTestId("cad-model-unlinked-FILE-REAL-1")).toBeNull();
   });
 
   it("PartsStageView and PdmVaultPanel accept .obj and .gltf, hide internal .MESH, unify Upload 3D File label, and hide toolbar and No CAD bounds on empty 3D stage", async () => {
@@ -1600,6 +1602,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       <PdmVaultPanel
         files={pdmFiles}
         selectedPartId=""
+        partFiles={[]}
         active3dFileId={null}
         downloadingFileId={null}
         onLoad3dFile={vi.fn()}
@@ -1709,7 +1712,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     const first = renderLiveEng(
       "ridgeway-cnc",
       "cnc_job_shop",
-      <PdmVaultPanel files={[pendingPdf]} selectedPartId="PRT-VLV-10" active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
+      <PdmVaultPanel files={[pendingPdf]} selectedPartId="PRT-VLV-10" partFiles={[pendingPdf]} active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
     );
     await screen.findByTestId("pdm-file-row-FILE-DRW-1");
 
@@ -1747,7 +1750,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     renderLiveEng(
       "ridgeway-cnc",
       "cnc_job_shop",
-      <PdmVaultPanel files={[{ ...pendingPdf, eco_id: "ECO-DRAFT-1" }]} selectedPartId="PRT-VLV-10" active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
+      <PdmVaultPanel files={[{ ...pendingPdf, eco_id: "ECO-DRAFT-1" }]} selectedPartId="PRT-VLV-10" partFiles={[{ ...pendingPdf, eco_id: "ECO-DRAFT-1" }]} active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
     );
     fireEvent.click(await screen.findByRole("button", { name: /Actions for valve-body\.pdf/i }));
     fireEvent.click(screen.getByTestId("pdm-transition-released-FILE-DRW-1"));

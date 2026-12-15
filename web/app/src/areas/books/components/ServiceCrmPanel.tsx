@@ -13,6 +13,7 @@ import {
 import { DrawerModal } from "../../../components/DrawerModal";
 import { bomcadApi } from "../../../api/client";
 import {
+  countOf,
   fileToBase64,
   formatMoney,
   parseDecimal,
@@ -21,6 +22,7 @@ import {
 } from "../../../lib/format";
 import { LOCAL_JURISDICTION_PRESETS, US_STATES_TAX_TABLE } from "../../../lib/states";
 import { useAppState } from "../../../state/AppStateContext";
+import { SearchSelect } from "./SearchSelect";
 
 export interface LiveServiceCustomer {
   customer_id: string;
@@ -111,7 +113,6 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   const [custEmail, setCustEmail] = useState("");
   const [custPhone, setCustPhone] = useState("");
   const [custTaxZone, setCustTaxZone] = useState("KS-OVERLAND-PARK");
-  const [propId, setPropId] = useState("PROP-01");
   const [propLabel, setPropLabel] = useState("Primary Residence");
   const [propStreet, setPropStreet] = useState("");
   const [propCity, setPropCity] = useState("Overland Park");
@@ -175,7 +176,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       default_tax_zone: custTaxZone.trim() || undefined,
       properties: [
         {
-          property_id: propId.trim() || "PROP-01",
+          property_id: "PROP-01",
           label: propLabel.trim() || "Primary Property",
           street: propStreet.trim(),
           city: propCity.trim(),
@@ -211,7 +212,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Saved Service Customer ${payload.name}`,
-        detail: `Property ${payload.properties[0].property_id} · Tax Zone ${custTaxZone}`,
+        detail: `${payload.properties[0].label} · Tax Zone ${custTaxZone}`,
       });
       setCustomerDrawerOpen(false);
     } catch (err) {
@@ -242,7 +243,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     if (!isLiveServerConnected) {
       pushToast({
         tone: "ok",
-        title: `Saved Recurring Route ${payload.route_id}`,
+        title: `Saved the ${payload.name} route`,
         detail: "Recorded in preview mode.",
       });
       setRouteDrawerOpen(false);
@@ -255,7 +256,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       await invalidateCrm();
       pushToast({
         tone: "ok",
-        title: `Saved Recurring Route ${payload.route_id}`,
+        title: `Saved the ${payload.name} route`,
         detail: `${payload.cadence} · ${formatMoney(payload.price)} · Crew ${payload.assigned_crew_id}`,
       });
       setRouteDrawerOpen(false);
@@ -274,7 +275,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
-        title: `Shifted ${routes.length} routes forward +1 day for rainout`,
+        title: `Shifted ${countOf(routes.length, "route")} forward +1 day for rainout`,
         detail: "Recorded in preview mode.",
       });
       return;
@@ -300,7 +301,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       await invalidateCrm();
       pushToast({
         tone: "ok",
-        title: `Rainout Shift Day: moved ${routes.length} route(s) forward +1 day`,
+        title: `Rainout Shift Day: moved ${countOf(routes.length, "route")} forward +1 day`,
         detail: "Rescheduled upcoming route dates forward by one day.",
       });
     } catch (err) {
@@ -344,7 +345,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         <div className="card-header">
           <h2 className="card-title">
             <Users size={14} />
-            <span>Service Customers, Properties & Recurring Routes ({customers.length} customers)</span>
+            <span>Service Customers, Properties & Recurring Routes ({countOf(customers.length, "customer")})</span>
           </h2>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
@@ -467,9 +468,8 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           <table className="data-table">
             <thead>
               <tr>
-                <th>Visit ID</th>
-                <th>Route</th>
                 <th>Date</th>
+                <th>Route</th>
                 <th>Status</th>
                 <th className="align-right">Add-Ons</th>
                 <th>Invoice</th>
@@ -491,9 +491,8 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                   );
                   return (
                     <tr key={v.visit_id}>
-                      <td className="mono" style={{ fontWeight: 600 }}>{v.visit_id}</td>
-                      <td className="mono">{v.route_id}</td>
-                      <td className="mono">{v.visit_date}</td>
+                      <td className="mono date-cell">{v.visit_date}</td>
+                      <td>{routes.find((r) => r.route_id === v.route_id)?.name ?? "Route"}</td>
                       <td>
                         <span
                           className={`badge ${
@@ -667,16 +666,6 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         >
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="crm-cust-id">Customer ID</label>
-              <input
-                id="crm-cust-id"
-                className="input mono"
-                value={custId}
-                onChange={(e) => setCustId(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
               <label htmlFor="crm-cust-name">Customer Name</label>
               <input
                 id="crm-cust-name"
@@ -709,15 +698,6 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           </div>
 
           <div className="form-grid">
-            <div className="field">
-              <label htmlFor="crm-prop-id">Property ID</label>
-              <input
-                id="crm-prop-id"
-                className="input mono"
-                value={propId}
-                onChange={(e) => setPropId(e.target.value)}
-              />
-            </div>
             <div className="field">
               <label htmlFor="crm-prop-label">Property Label</label>
               <input
@@ -879,16 +859,6 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         >
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="rt-id">Route ID</label>
-              <input
-                id="rt-id"
-                className="input mono"
-                value={routeId}
-                onChange={(e) => setRouteId(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field">
               <label htmlFor="rt-name">Route Name</label>
               <input
                 id="rt-name"
@@ -899,24 +869,26 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               />
             </div>
             <div className="field">
-              <label htmlFor="rt-cust">Customer ID</label>
-              <input
+              <label htmlFor="rt-cust">Customer &amp; property</label>
+              <SearchSelect
                 id="rt-cust"
-                className="input mono"
-                value={routeCustId}
-                onChange={(e) => setRouteCustId(e.target.value)}
-                placeholder={customers[0]?.customer_id ?? "CUST-001"}
+                value={routeCustId && routePropId ? `${routeCustId}::${routePropId}` : ""}
+                onChange={(next) => {
+                  const [cust, prop] = next.split("::");
+                  setRouteCustId(cust ?? "");
+                  setRoutePropId(prop ?? "");
+                }}
+                options={customers.flatMap((c) =>
+                  c.properties.map((p) => ({
+                    value: `${c.customer_id}::${p.property_id}`,
+                    label: c.name,
+                    detail: [p.label, p.street, p.city].filter(Boolean).join(" · "),
+                  })),
+                )}
+                placeholder="Search by customer or address…"
+                emptyText="Add a customer and property first"
                 required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="rt-prop">Property ID</label>
-              <input
-                id="rt-prop"
-                className="input mono"
-                value={routePropId}
-                onChange={(e) => setRoutePropId(e.target.value)}
-                required
+                testId="route-customer-property"
               />
             </div>
           </div>

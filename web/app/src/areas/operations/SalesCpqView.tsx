@@ -49,11 +49,13 @@ import {
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
+  countOf,
 } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
+import { useOpenRecord } from "../../components/RecordLink";
 import type {
   ConfiguratorFamilyInfo,
   ConfigureVariantResponse,
@@ -81,10 +83,9 @@ import {
 import { SalesAtpModal, type SalesAtpInitialContext } from "./SalesAtpModal";
 import { SalesCustomer360Panel } from "./SalesCustomer360Panel";
 import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
-import { SalesEscalationsPanel } from "./SalesEscalationsPanel";
 import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
-type SalesSubtab = "orders" | "escalations" | "customers" | "quotes" | "configurator" | "hana-sd";
+type SalesSubtab = "orders" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
 type OrdersFilter = "all" | "blocked" | "needs_review" | "ready" | "open" | "closed";
 type OrderSortColumn = "default" | "order" | "customer" | "po" | "plant" | "ship_date" | "status" | "total";
@@ -1403,7 +1404,7 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
         docType: auart === "RE" ? "Return Order" : "Sales Order",
         table: "VBAK/VBAP",
         status: creditBlocked && !creditReleased ? "Credit Blocked" : "Open",
-        detail: `${lines.length} line(s) · ${fmtCcy(o.active_backlog_total ?? netTotalRaw, ccy)}`,
+        detail: `${countOf(lines.length, "line")} · ${fmtCcy(o.active_backlog_total ?? netTotalRaw, ccy)}`,
       });
     }
 
@@ -1641,6 +1642,7 @@ export function SalesCpqView() {
     simulateHanaOrderReleasePreview,
   } = useAppState();
   const caps = useCapabilities();
+  const openRecord = useOpenRecord();
   const [showSapCodes] = useShowSapCodes();
   const normalizedUserRoles = useMemo(
     () => activeRoles.map(normalizeSalesRoleKey).filter(Boolean),
@@ -1709,7 +1711,6 @@ export function SalesCpqView() {
     try {
       const hint = sessionStorage.getItem("bomcad.sales.tab");
       if (hint === "orders") return "orders";
-      if (hint === "escalations") return "escalations";
       if (hint === "customers" || hint === "customer360") return "customers";
       if (hint === "quotes" || hint === "price-lists") return "quotes";
       if (hint === "configurator") return "configurator";
@@ -1786,9 +1787,6 @@ export function SalesCpqView() {
   const [escSummary, setEscSummary] = useState("");
   const [submittingEscalation, setSubmittingEscalation] = useState(false);
   const [patchingEscId, setPatchingEscId] = useState<string | null>(null);
-  const [focusEscalationId, setFocusEscalationId] = useState<string | null>(null);
-  const [autoOpenEscalationCreate, setAutoOpenEscalationCreate] = useState(false);
-  const [initialEscalationDept, setInitialEscalationDept] = useState<string | null>(null);
   const escFormRef = useRef<HTMLFormElement | null>(null);
   const selectSubtab = useCallback((next: SalesSubtab) => {
     setSubtab(next);
@@ -1796,12 +1794,18 @@ export function SalesCpqView() {
   }, []);
   const openNewEscalationInHub = useCallback(
     (dept?: string | null) => {
-      setInitialEscalationDept(dept ?? null);
-      setAutoOpenEscalationCreate(true);
       setOrderDrawerOpen(false);
-      selectSubtab("escalations");
+      emitNavHints({ "bomcad.escalations.create": dept ?? "" });
+      navigate("ops.escalations");
     },
-    [selectSubtab],
+    [navigate],
+  );
+  const openEscalation = useCallback(
+    (ticketId: string) => {
+      setOrderDrawerOpen(false);
+      openRecord("escalation", ticketId);
+    },
+    [openRecord],
   );
 
   // Staged Approval Banner (VKM3 / PricingApproval 202 Accepted), MTO WO Banner & Request Engineering ECO Drawer
@@ -1877,6 +1881,7 @@ export function SalesCpqView() {
   // --------------------------------------------------------------------------
   // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
   // --------------------------------------------------------------------------
+  const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
   const [quoteMode, setQuoteMode] = useState<QuoteBuilderMode>(
     activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard",
   );
@@ -2007,7 +2012,6 @@ export function SalesCpqView() {
 
     if (hintTab) {
       if (hintTab === "orders") setSubtab("orders");
-      else if (hintTab === "escalations") setSubtab("escalations");
       else if (hintTab === "customers" || hintTab === "customer360") setSubtab("customers");
       else if (hintTab === "quotes") setSubtab("quotes");
       else if (hintTab === "price-lists") {
@@ -2559,17 +2563,6 @@ export function SalesCpqView() {
       : [];
     return list;
   }, [openEscalationsBadgeQuery.data]);
-  const openEscalationsCount = useMemo(
-    () => allHubEscalations.filter((t) => t.status !== "resolved" && t.status !== "closed").length,
-    [allHubEscalations],
-  );
-  const overdueEscalationsCount = useMemo(() => {
-    const raw = openEscalationsBadgeQuery.data as Record<string, unknown> | undefined;
-    if (typeof raw?.overdue_count === "number") return raw.overdue_count;
-    return allHubEscalations.filter(
-      (t) => t.status !== "resolved" && t.status !== "closed" && Boolean(t.is_overdue),
-    ).length;
-  }, [openEscalationsBadgeQuery.data, allHubEscalations]);
   const openHubEscCountByOrder = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of allHubEscalations) {
@@ -3206,7 +3199,7 @@ export function SalesCpqView() {
       pushToast({
         tone: "ok",
         title: `Shipped order ${shipOrderTarget.id}`,
-        detail: `${linesToShip.length} line(s) shipped in preview.`,
+        detail: `${countOf(linesToShip.length, "line")} shipped in preview.`,
       });
       setShipOrderTarget(null);
       return;
@@ -3235,7 +3228,7 @@ export function SalesCpqView() {
       pushToast({
         tone: "ok",
         title: `Shipped order ${shipOrderTarget.id}`,
-        detail: `${linesToShip.length} line(s) delivered and inventory updated.`,
+        detail: `${countOf(linesToShip.length, "line")} delivered and inventory updated.`,
       });
       setShipOrderTarget(null);
     } catch (err) {
@@ -3423,7 +3416,7 @@ export function SalesCpqView() {
         const targetQueueLabel = blockDepartment === "Engineering" ? "Engineering" : "Finance";
         const previewMsg = isFinanceApprover
           ? "Approval request staged in preview."
-          : `Submitted to ${targetQueueLabel} in Pending Review.`;
+          : `Submitted to ${targetQueueLabel} in Approvals.`;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
           proposalId: fakeProp,
@@ -3433,8 +3426,8 @@ export function SalesCpqView() {
           tone: "info",
           title: `Staged Approval Request ${fakeProp}`,
           detail: isFinanceApprover
-            ? "Routed to Pending Review for Finance / Engineering sign-off."
-            : `Submitted to ${targetQueueLabel} in Pending Review.`,
+            ? "Sent to Approvals for Finance and Engineering sign-off."
+            : `Submitted to ${targetQueueLabel} in Approvals.`,
         });
         setBlocksTarget(null);
         return;
@@ -3499,10 +3492,10 @@ export function SalesCpqView() {
         const rawMsg = String(resObj.message ?? "").trim();
         const isEngineeringOnly = rawMsg.toLowerCase().includes("engineering");
         const nonFinanceMsg = isEngineeringOnly
-          ? "Submitted to Engineering in Pending Review."
-          : "Submitted to Finance in Pending Review.";
+          ? "Submitted to Engineering in Approvals."
+          : "Submitted to Finance in Approvals.";
         const msg = isFinanceApprover
-          ? rawMsg || "Release request routed to Operations → Pending Review for sign-off."
+          ? rawMsg || "Release request routed to Approvals for sign-off."
           : nonFinanceMsg;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
@@ -3517,7 +3510,7 @@ export function SalesCpqView() {
               ? `${allProposalIds.length} Approval Requests Staged (${allProposalIds.join(", ")})`
               : `Approval Request ${proposalId} Staged`,
           detail: isFinanceApprover
-            ? `${msg} Open Pending Review to approve and execute.`
+            ? `${msg} It is waiting in Approvals.`
             : nonFinanceMsg,
         });
         setBlocksTarget(null);
@@ -3525,10 +3518,10 @@ export function SalesCpqView() {
         const rawMsg = String(resObj.message ?? "").trim();
         const isEngineeringOnly = rawMsg.toLowerCase().includes("engineering");
         const nonFinanceMsg = isEngineeringOnly
-          ? "Submitted to Engineering in Pending Review."
-          : "Submitted to Finance in Pending Review.";
+          ? "Submitted to Engineering in Approvals."
+          : "Submitted to Finance in Approvals.";
         const msg = isFinanceApprover
-          ? rawMsg || "Release request routed to Operations → Pending Review for sign-off."
+          ? rawMsg || "Release request routed to Approvals for sign-off."
           : nonFinanceMsg;
         setStagedApprovalBanner({
           orderId: blocksTarget.id,
@@ -3826,14 +3819,14 @@ export function SalesCpqView() {
         proposalId: fakeProp,
         message: isFinanceApprover
           ? "Margin approval request staged in preview."
-          : "Submitted to Finance in Pending Review.",
+          : "Submitted to Finance in Approvals.",
       });
       pushToast({
         tone: "info",
         title: `Margin Approval Request ${fakeProp} Staged`,
         detail: isFinanceApprover
-          ? "Routed to Pending Review for Finance sign-off."
-          : "Submitted to Finance in Pending Review.",
+          ? "Sent to Approvals for Finance sign-off."
+          : "Submitted to Finance in Approvals.",
       });
       return;
     }
@@ -3866,8 +3859,8 @@ export function SalesCpqView() {
       );
       const message = isFinanceApprover
         ? res.message ||
-          "Margin-floor approval request routed to Operations → Pending Review for Finance sign-off."
-        : "Submitted to Finance in Pending Review.";
+          "Margin-floor approval request routed to Approvals for Finance sign-off."
+        : "Submitted to Finance in Approvals.";
       setStagedApprovalBanner({
         orderId: order.id,
         proposalId,
@@ -3879,8 +3872,8 @@ export function SalesCpqView() {
           ? `Margin Approval ${proposalId} Staged`
           : `Margin Approval Requested for ${order.id}`,
         detail: isFinanceApprover
-          ? `${message} Open Pending Review to approve and execute.`
-          : "Submitted to Finance in Pending Review.",
+          ? `${message} It is waiting in Approvals.`
+          : "Submitted to Finance in Approvals.",
       });
     } catch (err) {
       reportApiError(`Request margin approval for ${order.id}`, err);
@@ -4452,8 +4445,9 @@ export function SalesCpqView() {
       pushToast({
         tone: "ok",
         title: `Saved Quote ${savedId}`,
-        detail: `${validLines.length} line(s) totaling ${formatMoney(stdQuoteGrandTotal)}.`,
+        detail: `${countOf(validLines.length, "line")} totaling ${formatMoney(stdQuoteGrandTotal)}.`,
       });
+      setQuoteBuilderOpen(false);
     } catch (err) {
       reportApiError("Save standard quote", err);
     } finally {
@@ -5753,132 +5747,38 @@ export function SalesCpqView() {
   // ==========================================================================
   return (
     <>
-      {subtab === "escalations" ? (
-        <div className="page-header" data-testid="escalations-page-header">
-          <div
-            className="page-header-left"
-            style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
-          >
-            <h1 className="page-title">Escalations</h1>
-            <p
-              style={{
-                margin: 0,
-                fontSize: "var(--fs-sm, 12.5px)",
-                color: "var(--ink-secondary, var(--text-muted))",
-              }}
-            >
-              Cross-department holds, exceptions, and approval requests
-            </p>
+        <div className="page-header">
+          <div className="page-header-left">
+            <h1 className="page-title">Sales &amp; Orders</h1>
           </div>
           <div className="page-actions">
-            <div className="inline-metric" data-testid="escalations-open-metric">
-              <span>Open escalations</span>
-              <strong className="num">{openEscalationsCount}</strong>
-              {overdueEscalationsCount > 0 && (
-                <span style={{ color: "var(--err-ink)" }}>
-                  · {overdueEscalationsCount} overdue
-                </span>
-              )}
-            </div>
-            {canLogEscalation && (
+            {subtab === "orders" && (
+              <div className="inline-metric">
+                <span>Open backlog ({orderKpis.openCount})</span>
+                <strong className="num">
+                  {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
+                </strong>
+                {orderKpis.blockedCount > 0 && (
+                  <span style={{ color: "var(--err-ink)" }}>
+                    · {orderKpis.blockedCount} blocked
+                  </span>
+                )}
+              </div>
+            )}
+
+            {subtab === "quotes" && caps.can_write_sales && (
               <button
                 type="button"
                 className="btn btn-primary"
-                data-testid="escalations-header-new-btn"
-                disabled={!isLiveServerConnected}
-                onClick={() => openNewEscalationInHub(null)}
+                data-testid="new-quote-btn"
+                onClick={() => setQuoteBuilderOpen(true)}
               >
                 <Plus size={14} />
-                <span>New Escalation</span>
+                <span>New Quote</span>
               </button>
             )}
-          </div>
-        </div>
-      ) : (
-        <div className="page-header">
-          <div className="page-header-left">
-            <h1 className="page-title">Sales Orders</h1>
-          </div>
-          <div className="page-actions">
-            <div className="inline-metric">
-              <span>Open backlog ({orderKpis.openCount})</span>
-              <strong className="num">
-                {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
-              </strong>
-              {orderKpis.blockedCount > 0 && (
-                <span style={{ color: "var(--err-ink)" }}>
-                  · {orderKpis.blockedCount} blocked
-                </span>
-              )}
-            </div>
 
-            {subtab === "quotes" && quoteMode === "cnc" && (
-              <>
-                {isLiveServerConnected && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn"
-                      data-testid="evaluate-quote-matrix-btn"
-                      disabled={evaluatingMatrix}
-                      onClick={() => void handleEvaluateLiveMatrix()}
-                    >
-                      <Calculator size={13} />
-                      <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
-                    </button>
-                    {caps.can_write_sales && (
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="save-quote-btn"
-                        disabled={savingQuote}
-                        onClick={() => void handleSaveCncQuote()}
-                      >
-                        <Save size={13} />
-                        <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
-                      </button>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="download-quote-pdf-btn"
-                  onClick={() => void handleDownloadCncQuotePdf()}
-                >
-                  <Download size={13} />
-                  <span>Quote PDF</span>
-                </button>
-              </>
-            )}
-
-            {subtab === "quotes" && quoteMode === "standard" && (
-              <>
-                {caps.can_write_sales && (
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="save-standard-quote-btn"
-                    disabled={savingStdQuote}
-                    onClick={() => void handleSaveStandardQuote()}
-                  >
-                    <Save size={13} />
-                    <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="download-standard-quote-pdf-btn"
-                  onClick={() => void handleDownloadStandardQuotePdf()}
-                >
-                  <Download size={13} />
-                  <span>Quote PDF</span>
-                </button>
-              </>
-            )}
-
-            {caps.can_write_sales && (
+            {subtab !== "quotes" && caps.can_write_sales && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -5895,7 +5795,6 @@ export function SalesCpqView() {
             )}
           </div>
         </div>
-      )}
 
       {/* Hairline Subtabs + Secondary Modal Actions */}
       <div className="subtabs sales-subtabs-bar">
@@ -5926,18 +5825,6 @@ export function SalesCpqView() {
           >
             <span>Quotes</span>
             {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "escalations"}
-            className={`subtab${subtab === "escalations" ? " active" : ""}`}
-            data-testid="sales-tab-escalations"
-            onClick={() => selectSubtab("escalations")}
-          >
-            <span>Escalations</span>
-            {openEscalationsCount > 0 && <span className="tab-count">{openEscalationsCount}</span>}
           </button>
 
           <button
@@ -5977,7 +5864,6 @@ export function SalesCpqView() {
           )}
         </div>
 
-        {subtab !== "escalations" && (
           <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, paddingBottom: 6 }}>
             <button
               type="button"
@@ -6018,7 +5904,6 @@ export function SalesCpqView() {
               <span>Price Lists</span>
             </button>
           </div>
-        )}
       </div>
 
       {/* =====================================================================
@@ -6421,11 +6306,9 @@ export function SalesCpqView() {
                                     title={blockerSubline}
                                     style={{
                                       fontSize: "11px",
-                                      lineHeight: 1.25,
+                                      lineHeight: 1.3,
                                       marginTop: 1,
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
+                                      overflowWrap: "anywhere",
                                     }}
                                   >
                                     {blockerSubline}
@@ -6462,11 +6345,9 @@ export function SalesCpqView() {
                                     title={topBlocker || rowReviewTip}
                                     style={{
                                       fontSize: "11px",
-                                      lineHeight: 1.25,
+                                      lineHeight: 1.3,
                                       marginTop: 1,
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
+                                      overflowWrap: "anywhere",
                                     }}
                                   >
                                     {topBlocker || "Requested ship precedes order date"}
@@ -7561,7 +7442,7 @@ export function SalesCpqView() {
                                   ? `${stagedIds.length} Approval Requests Staged · ${stagedIds.join(", ")}`
                                   : `Approval Request Staged${stagedIds[0] ? ` · ${stagedIds[0]}` : ""}`}
                               </span>
-                              <span className="issue-tag">Pending Review</span>
+                              <span className="issue-tag">In Approvals</span>
                             </div>
                             <div className="issue-desc">{stagedApprovalBanner.message}</div>
                             <div className="issue-acts">
@@ -7578,7 +7459,7 @@ export function SalesCpqView() {
                               >
                                 {stagedIds.length > 1
                                   ? `Open ${stagedIds[0]} →`
-                                  : "Open Pending Review →"}
+                                  : "Open Approvals →"}
                               </button>
                               {stagedIds.slice(1).map((pid) => (
                                 <button
@@ -8568,10 +8449,10 @@ export function SalesCpqView() {
                           style={{ fontSize: "11.5px" }}
                           onClick={() => {
                             setOrderDrawerOpen(false);
-                            selectSubtab("escalations");
+                            navigate("ops.escalations");
                           }}
                         >
-                          Open Escalations Hub →
+                          Open Escalations →
                         </button>
                       </div>
 
@@ -8718,11 +8599,7 @@ export function SalesCpqView() {
                                     className="btn-link"
                                     style={{ fontSize: "11.5px" }}
                                     data-testid={`so-esc-open-hub-${ticket.id}`}
-                                    onClick={() => {
-                                      setFocusEscalationId(ticket.id);
-                                      setOrderDrawerOpen(false);
-                                      selectSubtab("escalations");
-                                    }}
+                                    onClick={() => openEscalation(ticket.id)}
                                   >
                                     Open thread →
                                   </button>
@@ -8943,37 +8820,6 @@ export function SalesCpqView() {
       )}
 
       {/* =====================================================================
-       * TAB 1B: CENTRAL ESCALATIONS & WORKAROUNDS QUEUE
-       * ===================================================================== */}
-      {subtab === "escalations" && (
-        <SalesEscalationsPanel
-          tenant={activeTenant}
-          company={activeCompany}
-          isLiveServerConnected={isLiveServerConnected}
-          focusEscalationId={focusEscalationId}
-          onFocusConsumed={() => setFocusEscalationId(null)}
-          autoOpenCreate={autoOpenEscalationCreate}
-          initialCreateDepartment={initialEscalationDept}
-          onAutoOpenCreateConsumed={() => {
-            setAutoOpenEscalationCreate(false);
-            setInitialEscalationDept(null);
-          }}
-          onOpenOrder={(orderId) => {
-            setSelectedSoId(orderId);
-            setOrderDrawerOpen(true);
-            selectSubtab("orders");
-          }}
-          onOpenProposal={(proposalId) => {
-            setFocusedProposalId(proposalId);
-            navigate("ops.review");
-          }}
-          onInspect={inspect}
-          onToast={pushToast}
-          onError={reportApiError}
-        />
-      )}
-
-      {/* =====================================================================
        * TAB 1C: B2B CUSTOMERS (360)
        * ===================================================================== */}
       {subtab === "customers" && (
@@ -9053,10 +8899,7 @@ export function SalesCpqView() {
                       : `Created Finance escalation for ${custName}`,
                     detail: "Logged in Escalations Hub for Finance account review.",
                   });
-                  if (ticketId) {
-                    setFocusEscalationId(ticketId);
-                    selectSubtab("escalations");
-                  }
+                  if (ticketId) openEscalation(ticketId);
                 } catch (err) {
                   reportApiError(`Request Finance release for ${custName}`, err);
                 }
@@ -9077,6 +8920,59 @@ export function SalesCpqView() {
           data-testid="sales-quotes-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
         >
+          <DrawerModal
+            open={quoteBuilderOpen}
+            onClose={() => setQuoteBuilderOpen(false)}
+            title="New quote"
+            subtitle={quoteMode === "cnc" ? quoteNumber : stdQuoteNumber}
+            variant="drawer"
+            width="xl"
+            testId="quote-builder-drawer"
+            footer={
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                {quoteMode === "cnc" && isLiveServerConnected && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="evaluate-quote-matrix-btn"
+                    disabled={evaluatingMatrix}
+                    onClick={() => void handleEvaluateLiveMatrix()}
+                  >
+                    <Calculator size={13} />
+                    <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid={quoteMode === "cnc" ? "download-quote-pdf-btn" : "download-standard-quote-pdf-btn"}
+                  onClick={() =>
+                    void (quoteMode === "cnc" ? handleDownloadCncQuotePdf() : handleDownloadStandardQuotePdf())
+                  }
+                >
+                  <Download size={13} />
+                  <span>Quote PDF</span>
+                </button>
+                {caps.can_write_sales && (quoteMode === "standard" || isLiveServerConnected) && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid={quoteMode === "cnc" ? "save-quote-btn" : "save-standard-quote-btn"}
+                    disabled={quoteMode === "cnc" ? savingQuote : savingStdQuote}
+                    onClick={() =>
+                      void (quoteMode === "cnc" ? handleSaveCncQuote() : handleSaveStandardQuote())
+                    }
+                  >
+                    <Save size={13} />
+                    <span>
+                      {(quoteMode === "cnc" ? savingQuote : savingStdQuote) ? "Saving…" : "Save Quote"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            }
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           {/* Quote Mode Toggle */}
           <div
             style={{
@@ -9107,29 +9003,12 @@ export function SalesCpqView() {
                 <span>CNC Quantity-Break Quote</span>
               </button>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                {quoteMode === "standard"
-                  ? "Build a multi-line customer quote and convert it directly into a Sales Order."
-                  : "Amortize setup, NRE, and outside processing across mutually exclusive quantity tiers."}
-              </span>
-            </div>
           </div>
 
           {/* Standard Multi-Line Quote Builder */}
           {quoteMode === "standard" && (
-            <div className="card" data-testid="standard-quote-builder">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <FileText size={14} />
-                  <span>New Standard Quote</span>
-                </h2>
-                <span className="badge badge-teal mono">{stdQuoteNumber}</span>
-              </div>
-              <div
-                className="card-body"
-                style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
-              >
+            <div data-testid="standard-quote-builder">
+              <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
                 <div className="form-grid">
                   <div className="field">
                     <label htmlFor="std-quote-no">Quote Number</label>
@@ -9903,6 +9782,9 @@ export function SalesCpqView() {
             </>
           )}
 
+            </div>
+          </DrawerModal>
+
           {/* Unified Quotes & Mirrored Books Estimates Table */}
           <div className="card" data-testid="unified-quotes-card">
             <div className="card-header">
@@ -9924,38 +9806,12 @@ export function SalesCpqView() {
                 }}
               >
                 <span style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  No quotes or estimates saved yet. Save a quote above or create an estimate in Books → Money In.
+                  No quotes yet. Estimates written in Books → Money In show here too.
                 </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setPriceListsOpen(true)}
-                  >
-                    <Tag size={12} />
-                    <span>Price Lists</span>
-                  </button>
-                  {caps.can_write_sales && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="quotes-empty-focus-builder-btn"
-                      onClick={() => {
-                        setQuoteMode("standard");
-                        window.setTimeout(() => {
-                          document.getElementById("std-quote-no")?.focus();
-                        }, 20);
-                      }}
-                    >
-                      <Plus size={13} />
-                      <span>New Quote</span>
-                    </button>
-                  )}
-                </div>
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Quote #</th>
@@ -12341,7 +12197,7 @@ export function SalesCpqView() {
             title: isEdit
               ? `Updated Sales Order ${savedOrder.id}`
               : `Created Sales Order ${savedOrder.id}`,
-            detail: `${savedOrder.lines.length} line(s) · ${formatMoney(
+            detail: `${countOf(savedOrder.lines.length, "line")} · ${formatMoney(
               computeOrderTotal(savedOrder),
               savedOrder.currency,
             )}`,

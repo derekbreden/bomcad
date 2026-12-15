@@ -229,6 +229,8 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await page.getByRole("button", { name: /Sales & CPQ|Quotes & Sales/i }).click();
     await expect(page.getByRole("heading", { name: /Sales|CPQ|Quotes/i }).first()).toBeVisible();
 
+    await page.getByTestId("sales-tab-quotes").click();
+    await page.getByTestId("new-quote-btn").click();
     await page.locator("#cpq-quote-no").fill("QT-2026-0088");
     await page.locator("#cpq-customer").fill("Helios Robotics Inc.");
     await page.locator("#cpq-part").fill("ACT-HSG-204");

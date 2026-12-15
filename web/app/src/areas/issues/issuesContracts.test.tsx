@@ -498,4 +498,48 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
     expect(screen.queryByRole("button", { name: "Resolve" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("issue-comment-submit-btn")).not.toBeInTheDocument();
   });
+  it("keeps every workflow status on the board as a full column, empty or not", async () => {
+    const project: IssueProject = {
+      ...PROJECT_ENG,
+      board_kind: "kanban",
+      workflow: {
+        statuses: [
+          { key: "triage", name: "Triage", category: "todo", is_initial: true },
+          { key: "investigating", name: "Investigating", category: "in_progress" },
+          { key: "in_design", name: "In Design", category: "in_progress" },
+          { key: "verification", name: "Verification", category: "in_progress" },
+          { key: "mrb_review", name: "MRB / CCB Review", category: "in_progress" },
+          { key: "closed", name: "Closed", category: "done" },
+        ],
+        transitions: [],
+      },
+    };
+    const issue = makeIssue({ key: "ENG-1", title: "Update chamfer drawing", status: "triage", status_category: "todo" });
+    const board: BoardView = {
+      project,
+      active_sprint: null,
+      planned_sprints: [],
+      columns: project.workflow.statuses.map((status) => ({
+        status,
+        wip_exceeded: false,
+        issues: status.key === "triage" ? [issue] : [],
+      })),
+      backlog_count: 0,
+      total_story_points: 5,
+    };
+    mockIssuesFetch((req) => {
+      if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([project]);
+      if (req.path.endsWith("/board")) return jsonResp(board);
+      if (req.path.endsWith("/sprints")) return jsonResp([]);
+      return jsonResp({});
+    });
+
+    renderLiveIssues();
+    await screen.findByTestId("issue-card-ENG-1");
+    for (const status of project.workflow.statuses) {
+      const column = screen.getByTestId(`board-column-${status.key}`);
+      expect(within(column).getByText(status.name)).toBeInTheDocument();
+    }
+    expect(within(screen.getByTestId("board-column-closed")).getByText("No issues")).toBeInTheDocument();
+  });
 });

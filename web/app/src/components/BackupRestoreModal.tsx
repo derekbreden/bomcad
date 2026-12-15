@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Download, HardDrive, Upload } from "lucide-react";
 import { bomcadApi, formatApiError } from "../api/client";
-import { triggerBlobDownload } from "../lib/format";
+import { triggerBlobDownload, countOf } from "../lib/format";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { DrawerModal } from "./DrawerModal";
 
@@ -95,7 +95,7 @@ export function BackupRestoreModal({ open, onClose }: BackupRestoreModalProps) {
       pushToast({
         tone: "ok",
         title: "Backup restored",
-        detail: `${res.event_count} ledger events & ${res.restored_attachments} attachment(s) restored. Pre-restore safety snapshot saved (${res.pre_restore_snapshot.filename}).`,
+        detail: `${res.event_count} ledger events & ${countOf(res.restored_attachments, "attachment")} restored. Pre-restore safety snapshot saved (${res.pre_restore_snapshot.filename}).`,
       });
       onClose();
     } catch (err) {

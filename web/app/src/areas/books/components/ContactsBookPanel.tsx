@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit3, Plus, Search, UserCheck, Users } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
+import { countOf } from "../../../lib/format";
+import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { CustomerRecord, Form1099Type, VendorRecord } from "../../../types/domain";
 
@@ -134,16 +136,21 @@ function makeSlugId(prefix: string, name: string): string {
   return `${prefix}-${slug || Date.now().toString().slice(-5)}`;
 }
 
+/** The id a customer or vendor entered by name gets: the same one Add New gives it. */
+export function contactIdForName(kind: "customers" | "vendors", name: string): string {
+  return makeSlugId(kind === "vendors" ? "V" : "CUST", name.trim());
+}
+
 export interface ContactsBookPanelProps {
   kind: "customers" | "vendors";
   title?: string;
-  isFarm?: boolean;
 }
 
-export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookPanelProps) {
+export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
   const {
     activeTenant,
     activeTenantObj,
+    activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -154,6 +161,8 @@ export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookP
   const companyCode = activeTenantObj?.companies?.[0] ?? "US01";
   const isVendors = kind === "vendors";
   const singular = isVendors ? "Vendor" : "Customer";
+  const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const isFarm = booksDefaults.scheduleF;
 
   const [search, setSearch] = useState("");
   const [previewItems, setPreviewItems] = useState<MasterContactItem[]>(() =>
@@ -211,7 +220,7 @@ export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookP
     setEmail("");
     setPhone("");
     setTermsDays("30");
-    setTaxExempt(isFarm && !isVendors);
+    setTaxExempt(booksDefaults.customerTaxExempt && !isVendors);
     setTrack1099(false);
     setForm1099Type("nec");
     setTaxIdTin("");
@@ -425,7 +434,6 @@ export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookP
         <table className="data-table">
           <thead>
             <tr>
-              <th>Code / ID</th>
               <th>Name</th>
               <th>Email / Phone</th>
               <th>Terms</th>
@@ -436,13 +444,13 @@ export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookP
           <tbody>
             {liveAuthenticated && listQuery.isLoading && filtered.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
                   Loading {isVendors ? "vendors & payees" : "customers"}…
                 </td>
               </tr>
             ) : filtered.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
+                <td colSpan={5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 18 }}>
                   No {isVendors ? "vendors" : "customers"} yet — click{" "}
                   <strong>Add {singular}</strong> to save your first contact.
                 </td>
@@ -500,9 +508,6 @@ export function ContactsBookPanel({ kind, title, isFarm = false }: ContactsBookP
                     })
                   }
                 >
-                  <td className="mono" style={{ fontWeight: 650 }}>
-                    {c.code}
-                  </td>
                   <td>
                     <div style={{ fontWeight: 550 }}>{c.name}</div>
                     {(c.city || c.state) && (
@@ -951,12 +956,13 @@ export function ContactPickerField({
           >
             <option value="">
               {contacts.length > 0
-                ? `— Pick from ${contacts.length} saved ${kind} —`
+                ? `— Pick from ${countOf(contacts.length, `saved ${singular.toLowerCase()}`)} —`
                 : `— No saved ${kind} yet —`}
             </option>
             {contacts.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.name} ({c.code})
+                {c.name}
+                {c.city ? ` · ${c.city}` : ""}
                 {isVendors && c.track1099 ? " · 1099" : ""}
               </option>
             ))}

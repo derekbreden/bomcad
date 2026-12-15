@@ -117,7 +117,7 @@ test.describe("Live Visual Audit — Desktop & Mobile across Light/Dark x Comfor
     await page.setViewportSize({ width: 1440, height: 900 });
     await server.authenticatePage(page, `#${TENANT_SLUG}/operations/ops.overview`);
 
-    await expect(page.getByRole("heading", { name: "Operations Overview" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Operations overview" })).toBeVisible();
     await expect(page.getByText(/Apex Fluid & Turbine Co\./i).first()).toBeVisible();
     await expect(page.getByText("Live SSE")).toBeVisible({ timeout: 10_000 });
     await expect(page.locator(".kpi-card").filter({ hasText: "6-dp Bar Remnants" })).toContainText("1");

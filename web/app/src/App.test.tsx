@@ -91,6 +91,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
+    fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "greenline-lawn" } });
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     fireEvent.click(within(booksNav).getByRole("button", { name: /Money In/i }));
     const batchBtn = screen.getByTestId("friday-batch-invoice-btn");
@@ -101,6 +102,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       expect(screen.getByTestId("friday-batch-invoice-btn")).toBeDisabled();
     });
 
+    fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "apex-precision" } });
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
@@ -111,12 +113,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       "COC_EVIDENCE_MISSING",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /Pending Review/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Approvals/i }));
     const approveBtn = screen.getByTestId("batch-approve-btn");
-    expect(approveBtn.textContent).toContain("Batch Approve (3)");
+    expect(approveBtn.textContent).toContain("Approve 3 selected");
     fireEvent.click(approveBtn);
+    // With nothing left to approve, the approve action leaves the page.
     await waitFor(() => {
-      expect(screen.getByTestId("batch-approve-btn")).toBeDisabled();
+      expect(screen.queryByTestId("batch-approve-btn")).not.toBeInTheDocument();
     });
   });
 
@@ -125,6 +128,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
     renderApp();
 
+    fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "greenline-lawn" } });
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     fireEvent.click(within(booksNav).getByRole("button", { name: /Money In/i }));
     fireEvent.click(screen.getByRole("button", { name: /Offline Field Visits/i }));
@@ -383,9 +387,9 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       expect(screen.getByTestId("trial-balance-statement")).toHaveTextContent("Live Operating Checking");
     });
 
-    // Switch to Operations -> Pending Review -> trigger real 403 FORBIDDEN on Batch Approve
+    // Switch to Operations -> Approvals -> trigger real 403 FORBIDDEN on Batch Approve
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
-    fireEvent.click(screen.getByRole("button", { name: /Pending Review/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Approvals/i }));
     await waitFor(() => {
       expect(screen.getByText("PROP-LIVE-42")).toBeInTheDocument();
     });
@@ -519,7 +523,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(document.body.textContent).not.toMatch(/Revision requests/i);
   });
 
-  it("enforces T8 in live mode: empty {} /hana/coverage NEVER activates bogus HANA badges or tabs on non-HANA tenants", async () => {
+  it("keeps HANA badges and tabs off a company whose /hana/coverage answer is empty", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       const path = url.pathname;
@@ -596,10 +600,14 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Saved locally/i);
+      expect(screen.getByTestId("tab-schedule-f")).toHaveAttribute("aria-selected", "true");
+    });
+    fireEvent.click(screen.getByTestId("tab-pnl"));
+    await waitFor(() => {
       expect(screen.getByTestId("pnl-net-income")).toHaveTextContent("$25,000.00");
     });
 
-    // T8: MUST NOT show HANA MANDT badge or HANA Finance tab when /hana/coverage returns {}
+    // No HANA badge or HANA Finance tab when /hana/coverage answers with an empty object
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
@@ -1029,7 +1037,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
   });
 
-  it("surfaces Operations Purchasing & Escalations nav items and live pending ECO CCB badge on Changes & ECO", async () => {
+  it("opens Purchasing and Escalations as destinations and counts what waits on engineering", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname === "/api/status") {
@@ -1094,6 +1102,23 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
                 title: "Completed release",
                 status: "implemented",
               },
+              {
+                eco_id: "ECO-104",
+                part_id: "PART-04",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Customer special: longer stroke",
+                status: "draft",
+                sales_order_id: "SO-2026-201",
+              },
+              {
+                eco_id: "ECO-105",
+                part_id: "PART-05",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Engineer's own draft",
+                status: "draft",
+              },
             ],
           },
         });
@@ -1144,19 +1169,22 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("sidebar-ops-purchasing")).toBeInTheDocument();
-      expect(screen.getByTestId("sidebar-ops-escalations")).toBeInTheDocument();
-      expect(screen.getByTestId("sidebar-escalations-badge")).toHaveTextContent("2");
-      expect(screen.getByTestId("sidebar-module-badge-engineering")).toHaveTextContent("2");
+      expect(screen.getByTestId("sidebar-ops.purchasing")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-ops.escalations")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-count-ops.escalations")).toHaveTextContent("2");
+      // In review, sent back, and the draft a sales order raised; not the engineer's own draft.
+      expect(screen.getByTestId("sidebar-module-count-engineering")).toHaveTextContent("3");
     });
 
-    fireEvent.click(screen.getByTestId("sidebar-ops-purchasing"));
-    expect(screen.getByTestId("sidebar-ops-purchasing")).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByTestId("sidebar-ops.purchasing"));
+    expect(screen.getByTestId("sidebar-ops.purchasing")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Purchasing");
 
-    fireEvent.click(screen.getByTestId("sidebar-ops-escalations"));
-    expect(screen.getByTestId("sidebar-ops-escalations")).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByTestId("sidebar-ops.escalations"));
+    expect(screen.getByTestId("sidebar-ops.escalations")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Escalations");
 
     fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
-    expect(screen.getByTestId("sidebar-eco-badge")).toHaveTextContent("2");
+    expect(screen.getByTestId("sidebar-count-eng.eco")).toHaveTextContent("3");
   });
 });

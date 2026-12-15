@@ -22,10 +22,10 @@ const DEFAULT_ROLES = [
 ];
 
 /**
- * Maps canonical Rust `Role` enum names AND friendly aliases onto a single canonical role ID
- * accepted by `POST/PUT /tenants/{tenant}/members`, so editing a member NEVER drops or corrupts
- * existing roles (e.g. `quality_inspector` <-> `quality`, `shop_floor_operator` <-> `operator`,
- * `auditor` <-> `viewer`, `warehouse_clerk` <-> `warehouse_operator`, `manufacturing` <-> `planner`).
+ * Maps `Role` names and their aliases onto the one role ID `POST/PUT /tenants/{tenant}/members`
+ * accepts, so editing a member keeps their existing roles (`quality_inspector` and `quality`,
+ * `shop_floor_operator` and `operator`, `auditor` and `viewer`, `warehouse_clerk` and
+ * `warehouse_operator`, `manufacturing` and `planner`).
  */
 function canonicalRoleKey(role: string): string {
   switch (role.trim().toLowerCase()) {

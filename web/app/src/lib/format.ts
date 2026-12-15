@@ -111,6 +111,11 @@ export function formatDualLength(mm: number, mode: "dual" | "mm" | "in" = "dual"
   return `${inches.toFixed(4)} in (${mm.toFixed(2)} mm)`;
 }
 
+/** A count and the noun it counts, singular for exactly one: `countOf(1, "line")` reads "1 line". */
+export function countOf(n: number, singular: string, plural = `${singular}s`): string {
+  return `${n.toLocaleString("en-US")} ${n === 1 ? singular : plural}`;
+}
+
 export function formatPercent(value: number | string | null | undefined, decimals = 1): string {
   return `${parseDecimal(value).toFixed(decimals)}%`;
 }

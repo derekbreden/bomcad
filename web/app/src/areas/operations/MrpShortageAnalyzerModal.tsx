@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { emitNavHints } from "../../lib/navHints";
 import { useCapabilities } from "../../state/AppStateContext";
@@ -365,14 +365,14 @@ export function MrpShortageAnalyzerModal({
         title: "Shortage analysis complete",
         detail:
           stagedCount > 0
-            ? `Evaluated ${shortagesAnalyzed} shortage(s), staged ${stagedCount} proposal(s)${
+            ? `Checked ${countOf(shortagesAnalyzed, "shortage")}; sent ${countOf(stagedCount, "replenishment")} to Approvals${
                 unsourcedShortages.length > 0
-                  ? `, and flagged ${unsourcedShortages.length} unsourced shortage(s)`
+                  ? `; ${countOf(unsourcedShortages.length, "shortage")} without a supplier`
                   : ""
               }.`
             : unsourcedShortages.length > 0
-              ? `Found ${unsourcedShortages.length} unsourced shortage(s) needing manual expedite POs.`
-              : `Evaluated ${shortagesAnalyzed} shortage(s) across live plant inventory and open supply.`,
+              ? `${countOf(unsourcedShortages.length, "shortage")} without a supplier need an expedite PO.`
+              : `Checked ${countOf(shortagesAnalyzed, "shortage")} against stock and open supply in every plant.`,
       });
     } catch (err) {
       reportApiError("Shortage Analyzer", err);
@@ -385,8 +385,8 @@ export function MrpShortageAnalyzerModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Shortage & Expedite Analyzer"
-      subtitle="Evaluate live multi-plant shortages, optional rush demand, and vendor expedite quotes — with optional proposal staging."
+      title="Shortages & expediting"
+      subtitle="Shortages across plants, rush demand, and supplier expedite quotes."
       variant="drawer"
       width="lg"
       testId="planning-shortage-analyzer-modal"
@@ -413,7 +413,7 @@ export function MrpShortageAnalyzerModal({
                 }}
               >
                 <ArrowUpRight size={13} />
-                <span>Review Staged Proposals ({result.stagedCount})</span>
+                <span>Open Approvals ({result.stagedCount})</span>
               </button>
             )}
           </div>
@@ -642,7 +642,7 @@ export function MrpShortageAnalyzerModal({
               checked={stageProposals}
               onChange={(e) => setStageProposals(e.target.checked)}
             />
-            <span>Stage actionable shortage recommendations in Pending Review for human approval</span>
+            <span>Send replenishments to Approvals</span>
           </label>
         </form>
 
@@ -650,11 +650,11 @@ export function MrpShortageAnalyzerModal({
           <div data-testid="planning-shortage-results" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="kpi-grid">
               <div className="kpi-card">
-                <span className="kpi-label">Shortages Evaluated</span>
+                <span className="kpi-label">Shortages checked</span>
                 <span className="kpi-value mono num">{result.shortagesAnalyzed}</span>
               </div>
               <div className="kpi-card">
-                <span className="kpi-label">Proposals Staged</span>
+                <span className="kpi-label">Sent to Approvals</span>
                 <span
                   className="kpi-value mono num"
                   style={{ color: result.stagedCount > 0 ? "var(--accent)" : undefined }}
@@ -699,9 +699,9 @@ export function MrpShortageAnalyzerModal({
                   <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                     <AlertTriangle size={15} style={{ flexShrink: 0 }} />
                     <span>
-                      <strong>{result.shortagesAnalyzed} material shortage(s) detected</strong>, but no
-                      automated replenishment option could be staged. Review vendor sourcing in Material
-                      Master (MM02) or check MD04 pegging.
+                      <strong>{countOf(result.shortagesAnalyzed, "material shortage")}</strong> with no
+                      supplier to reorder from. Add a source in the material master, or check pegging in
+                      Planning &amp; MRP.
                     </span>
                   </div>
                 </div>
@@ -760,7 +760,7 @@ export function MrpShortageAnalyzerModal({
                     <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
                     <div>
                       <strong>
-                        {result.unsourcedShortages.length} unsourced material shortage(s) require action
+                        {countOf(result.unsourcedShortages.length, "unsourced material shortage")} require action
                       </strong>
                       <div style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
                         These shortages have no configured preferred vendor price break, approved
@@ -801,8 +801,7 @@ export function MrpShortageAnalyzerModal({
                               data-testid={`sa-create-expedite-po-${u.partId}`}
                               onClick={() => {
                                 emitNavHints({
-                                  "bomcad.inventory.tab": "purchasing",
-                                  "bomcad.inventory.orderMissingParts": JSON.stringify([
+                                  "bomcad.purchasing.orderMissingParts": JSON.stringify([
                                     {
                                       part_id: u.partId,
                                       description: u.partId,
@@ -813,7 +812,7 @@ export function MrpShortageAnalyzerModal({
                                   ]),
                                 });
                                 onClose();
-                                  navigate("ops.inventory");
+                                  navigate("ops.purchasing");
                                 }}
                               >
                                 <ShoppingCart size={12} />

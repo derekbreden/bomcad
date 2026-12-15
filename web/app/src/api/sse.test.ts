@@ -46,7 +46,6 @@ describe("SSE Invalidator, Parser & Bearer Fetch Stream Fallback", () => {
     for (const ev of ["books.invoice.created", "books.statements.imported", "journal.posted"]) {
       const roots = rootNames(tenant, ev);
       expect(roots.has("overview")).toBe(true);
-      expect(roots.has("shell-overview")).toBe(true);
       expect(roots.has("statements")).toBe(true);
       expect(roots.has("trial-balance")).toBe(true);
       expect(roots.has("dimension-pnl")).toBe(true);

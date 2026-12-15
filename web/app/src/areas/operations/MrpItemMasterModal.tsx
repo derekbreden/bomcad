@@ -284,6 +284,8 @@ export function MrpItemMasterModal({
   const lockEngineeringFields = !canEditEngineering;
   const lockFinanceFields = !canEditFinance;
   const isPlannerOnly = !canEditEngineering && caps.can_edit_planning_params;
+  // The raw record reaches every view's fields, so it is offered only to whoever may change them all.
+  const canEditRawRecord = canEditEngineering && canEditFinance && caps.can_edit_planning_params;
 
   const [activeTab, setActiveTab] = useState<Mm02Tab>(() =>
     mode === "edit" && isPlannerOnly ? "mrp1" : "basic",
@@ -632,8 +634,8 @@ export function MrpItemMasterModal({
       }
       subtitle={
         mode === "edit" && existingRow
-          ? `Version ${existingRow.version} · Company ${activeCompany} · Full multi-plant MRP 1–4 & Purchasing`
-          : `Company ${activeCompany} · Define Basic, Multi-Plant MRP 1–4, and Purchasing views`
+          ? [existingRow.name, `Company ${activeCompany}`].filter(Boolean).join(" · ")
+          : `Company ${activeCompany}`
       }
       variant="drawer"
       width="xl"
@@ -689,9 +691,10 @@ export function MrpItemMasterModal({
               ))}
             </div>
           ) : (
-            <span className="badge badge-neutral">Raw JSON Mode</span>
+            <span className="badge badge-neutral">Full record</span>
           )}
 
+          {canEditRawRecord && (
           <div className="segmented" role="group" aria-label="Editor view">
             <button
               type="button"
@@ -708,14 +711,15 @@ export function MrpItemMasterModal({
                 setJsonMode(true);
               }}
             >
-              Advanced JSON
+              Full record
             </button>
           </div>
+          )}
         </div>
 
         {jsonMode ? (
           <div className="field">
-            <label htmlFor="mm02-raw-json">Full Material Record JSON</label>
+            <label htmlFor="mm02-raw-json">Material record</label>
             <textarea
               id="mm02-raw-json"
               className="textarea mono"
@@ -1130,6 +1134,7 @@ export function MrpItemMasterModal({
                     <option value="PK">PK — Pack / Period Lot</option>
                   </select>
                 </div>
+                {(currentPlantDraft.lot_sizing === "FX" || currentPlantDraft.fixed_lot_size.trim() !== "") && (
                 <div className="field">
                   <label htmlFor="mm02-fixed-lot" title={showSapCodes ? "SAP field: BSTFE" : undefined}>
                     Fixed Lot Size{showSapCodes ? " (BSTFE)" : ""}
@@ -1138,11 +1143,11 @@ export function MrpItemMasterModal({
                     id="mm02-fixed-lot"
                     className="input mono num"
                     data-testid="mm02-fixed-lot-size"
-                    placeholder="Optional"
                     value={currentPlantDraft.fixed_lot_size}
                     onChange={(e) => updateCurrentPlant({ fixed_lot_size: e.target.value })}
                   />
                 </div>
+                )}
                 <div className="field">
                   <label htmlFor="mm02-min-lot" title={showSapCodes ? "SAP field: BSTMI" : undefined}>
                     Minimum Lot Size{showSapCodes ? " (BSTMI)" : ""}
@@ -1169,6 +1174,7 @@ export function MrpItemMasterModal({
                     onChange={(e) => updateCurrentPlant({ max_lot_size: e.target.value })}
                   />
                 </div>
+                {(currentPlantDraft.lot_sizing === "HB" || currentPlantDraft.max_stock_level.trim() !== "") && (
                 <div className="field">
                   <label htmlFor="mm02-max-stock" title={showSapCodes ? "SAP field: MABST" : undefined}>
                     Max Stock Level{showSapCodes ? " (MABST)" : ""}
@@ -1177,11 +1183,11 @@ export function MrpItemMasterModal({
                     id="mm02-max-stock"
                     className="input mono num"
                     data-testid="mm02-max-stock-level"
-                    placeholder="Used with HB lot sizing"
                     value={currentPlantDraft.max_stock_level}
                     onChange={(e) => updateCurrentPlant({ max_stock_level: e.target.value })}
                   />
                 </div>
+                )}
                 <div className="field">
                   <label htmlFor="mm02-rounding" title={showSapCodes ? "SAP field: BSTRF" : undefined}>
                     Rounding Value{showSapCodes ? " (BSTRF)" : ""}
@@ -1190,11 +1196,12 @@ export function MrpItemMasterModal({
                     id="mm02-rounding"
                     className="input mono num"
                     data-testid="mm02-rounding-value"
-                    placeholder="Pack multiple"
+                    placeholder="Optional"
                     value={currentPlantDraft.rounding_value}
                     onChange={(e) => updateCurrentPlant({ rounding_value: e.target.value })}
                   />
                 </div>
+                {(currentPlantDraft.mrp_type === "VB" || currentPlantDraft.reorder_point.trim() !== "") && (
                 <div className="field">
                   <label htmlFor="mm02-rop" title={showSapCodes ? "SAP field: MINBE" : undefined}>
                     Reorder Point{showSapCodes ? " (MINBE)" : ""}
@@ -1203,11 +1210,11 @@ export function MrpItemMasterModal({
                     id="mm02-rop"
                     className="input mono num"
                     data-testid="mm02-reorder-point"
-                    placeholder="Used with VB reorder point"
                     value={currentPlantDraft.reorder_point}
                     onChange={(e) => updateCurrentPlant({ reorder_point: e.target.value })}
                   />
                 </div>
+                )}
               </div>
             )}
 

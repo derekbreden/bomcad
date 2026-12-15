@@ -26,6 +26,7 @@ import {
 } from "../../data/demoWorkspace";
 import { formatFuelKind, formatMacrsClass } from "../../lib/enumLabels";
 import { formatMoney, normalizeZero, parseDecimal, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { getProfileConfig, normalizeBusinessProfile } from "../../lib/profiles";
 import {
   LOCAL_JURISDICTION_PRESETS,
@@ -34,7 +35,7 @@ import {
   type UsStateTaxInfo,
 } from "../../lib/states";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { PayrollRegisterImportV2Request } from "../../types/domain";
+import type { AgCccLoanRecord, PayrollRegisterImportV2Request } from "../../types/domain";
 import {
   DisposeAssetModal,
   LoanActivityModal,
@@ -285,7 +286,12 @@ function extractLiveAssets(raw: unknown): RichFixedAsset[] | null {
   });
 }
 
-function extractLiveLoans(raw: unknown): DemoLoan[] | null {
+interface LoanRow extends DemoLoan {
+  /** What the loan is for, as the person wrote it when registering it. */
+  notes: string;
+}
+
+function extractLiveLoans(raw: unknown): LoanRow[] | null {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).loans)
@@ -314,6 +320,7 @@ function extractLiveLoans(raw: unknown): DemoLoan[] | null {
       aprPct: String(l.apr_percent ?? l.apr ?? "0.00"),
       monthlyPayment,
       nextDueDate: String(l.next_due_date ?? l.maturity_date ?? ""),
+      notes: typeof l.notes === "string" ? l.notes.trim() : "",
     };
   });
 }
@@ -329,6 +336,7 @@ export function AssetsLoansTaxView() {
     authUser,
     setAuthModalOpen,
     inspect,
+    navigate,
     pushToast,
     reportApiError,
   } = useAppState();
@@ -374,8 +382,8 @@ export function AssetsLoansTaxView() {
   const [taxRemittanceDate, setTaxRemittanceDate] = useState("");
   const [payrollEnterpriseTag, setPayrollEnterpriseTag] = useState("");
   const [payrollBankAccount, setPayrollBankAccount] = useState("1100");
-  const [costCenter, setCostCenter] = useState(() => (isAgFarm ? "FARM-OPS" : "OPS-MAIN"));
-  const [payrollForm, setPayrollForm] = useState<"941" | "943">(() => (isAgFarm ? "943" : "941"));
+  const [costCenter, setCostCenter] = useState(profileCfg.books.payrollCostCenter);
+  const [payrollForm, setPayrollForm] = useState<"941" | "943">(profileCfg.books.payrollForm);
   const [grossWages, setGrossWages] = useState("14800.00");
   const [h2aExemptWages, setH2aExemptWages] = useState("0.00");
   const [employerTax2230, setEmployerTax2230] = useState("1132.20");
@@ -387,11 +395,9 @@ export function AssetsLoansTaxView() {
   const [nexusSummary, setNexusSummary] = useState<string | null>(null);
 
   useEffect(() => {
-    setPayrollForm(isAgFarm ? "943" : "941");
-    setCostCenter((prev) =>
-      prev === "FARM-OPS" || prev === "OPS-MAIN" ? (isAgFarm ? "FARM-OPS" : "OPS-MAIN") : prev,
-    );
-  }, [isAgFarm, activeTenant]);
+    setPayrollForm(profileCfg.books.payrollForm);
+    setCostCenter(profileCfg.books.payrollCostCenter);
+  }, [profileCfg.books, activeTenant]);
 
   const assetsQuery = useQuery({
     queryKey: ["books-assets", activeTenant],
@@ -569,12 +575,36 @@ export function AssetsLoansTaxView() {
     return DEMO_FIXED_ASSETS.map((a) => ({ ...a, headCount: null, remainingHeadCount: null, cullHistory: [] }));
   }, [assetsQuery.data, isLiveServerConnected]);
 
-  const loans = useMemo<DemoLoan[]>(() => {
+  const loans = useMemo<LoanRow[]>(() => {
     if (isLiveServerConnected) {
       return extractLiveLoans(loansQuery.data) ?? [];
     }
-    return DEMO_LOANS;
+    return DEMO_LOANS.map((l) => ({ ...l, notes: "" }));
   }, [loansQuery.data, isLiveServerConnected]);
+
+  const keepsFarmRegisters = profileCfg.books.moneyInTabs.includes("farm");
+  const cccLoansQuery = useQuery({
+    queryKey: ["ag-ccc-loans", activeTenant],
+    queryFn: () => bomcadApi.listAgCccLoans(activeTenant, activeTenantObj?.companies?.[0]),
+    enabled: liveAuthenticated && keepsFarmRegisters,
+    retry: false,
+  });
+  const openCccLoans = useMemo<AgCccLoanRecord[]>(() => {
+    const raw: unknown = cccLoansQuery.data;
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { loans?: unknown }).loans)
+        ? ((raw as { loans: unknown[] }).loans)
+        : [];
+    return (list as AgCccLoanRecord[]).filter(
+      (l) => l.status === "active" || (!l.status && parseDecimal(l.remaining_principal) > 0),
+    );
+  }, [cccLoansQuery.data]);
+
+  const openCccLoanInFarmRegisters = () => {
+    emitNavHints({ "bomcad.books.moneyInTab": "farm", "bomcad.books.farmRegisterTab": "ccc" });
+    navigate("books.money-in");
+  };
 
   const stateInfo = getUsStateInfo(taxState) ?? US_STATES_TAX_TABLE[0];
   const stateLocalPresets = useMemo(
@@ -858,8 +888,7 @@ export function AssetsLoansTaxView() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Asset ID</th>
-                <th>Description</th>
+                <th>Asset</th>
                 <th>In Service</th>
                 <th>MACRS</th>
                 <th className="align-right">Cost Basis</th>
@@ -871,7 +900,7 @@ export function AssetsLoansTaxView() {
             <tbody>
               {assets.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
                     {liveAuthenticated && assetsQuery.isLoading
                       ? "Loading fixed assets register…"
                       : "No fixed assets registered yet."}
@@ -920,10 +949,9 @@ export function AssetsLoansTaxView() {
                       })
                     }
                   >
-                    <td className="mono" style={{ fontWeight: 700 }}>{fa.id}</td>
                     <td>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span>{fa.name}</span>
+                        <span className="cell-focal">{fa.name}</span>
                         {hasHerd && (
                           <span className="badge badge-teal mono" data-testid={`asset-head-count-${fa.id}`}>
                             {fa.remainingHeadCount ?? fa.headCount} / {fa.headCount} head
@@ -982,14 +1010,13 @@ export function AssetsLoansTaxView() {
                   </tr>
                   {hasCulls && isExpanded && (
                     <tr style={{ background: "var(--bg-panel)" }} data-testid={`asset-cull-history-${fa.id}`}>
-                      <td colSpan={8} style={{ padding: "8px 16px" }}>
+                      <td colSpan={7} style={{ padding: "8px 16px" }}>
                         <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, marginBottom: 6 }}>
                           Form 4797 Cull &amp; Disposal History ({fa.cullHistory.length})
                         </div>
                         <table className="data-table" style={{ margin: 0 }}>
                           <thead>
                             <tr>
-                              <th>Disposal ID</th>
                               <th style={{ whiteSpace: "nowrap" }}>Date</th>
                               <th>Head Culled</th>
                               <th>Holding</th>
@@ -1000,7 +1027,6 @@ export function AssetsLoansTaxView() {
                           <tbody>
                             {fa.cullHistory.map((d) => (
                               <tr key={d.disposal_id}>
-                                <td className="mono">{d.disposal_id}</td>
                                 <td className="mono" style={{ whiteSpace: "nowrap" }}>{d.disposal_date}</td>
                                 <td className="mono">{d.culled_head_count != null ? `${d.culled_head_count} head` : "Full asset"}</td>
                                 <td>
@@ -1033,7 +1059,11 @@ export function AssetsLoansTaxView() {
         <div className="card-header">
           <h2 className="card-title">
             <Landmark size={14} />
-            <span>Equipment Loans &amp; Revolving Line of Credit (2310 / 2500 / 2510 / 2520)</span>
+            <span>
+              {keepsFarmRegisters
+                ? "Equipment Loans, CCC Loans & Lines of Credit"
+                : "Equipment Loans & Lines of Credit"}
+            </span>
           </h2>
           {caps.can_post_journal && (
             <button
@@ -1048,26 +1078,22 @@ export function AssetsLoansTaxView() {
           )}
         </div>
         <div className="table-wrap">
-          <table
-            className="data-table"
-            style={{ tableLayout: "fixed", width: "100%", fontSize: "12px" }}
-          >
+          <table className="data-table">
             <thead>
               <tr>
-                <th style={{ width: 152, padding: "5px 5px", fontSize: "11px" }}>Loan ID</th>
-                <th style={{ padding: "5px 5px", fontSize: "11px" }}>Lender</th>
-                <th style={{ width: 46, padding: "5px 5px", fontSize: "11px" }}>GL</th>
-                <th style={{ width: 82, padding: "5px 5px", fontSize: "11px" }}>Type</th>
-                <th className="align-right" style={{ width: 52, padding: "5px 5px", fontSize: "11px" }}>APR</th>
-                <th className="align-right" style={{ width: 92, padding: "5px 5px", fontSize: "11px" }}>Principal</th>
-                <th className="align-right" style={{ width: 84, padding: "5px 5px", fontSize: "11px" }}>Mo. Pmt</th>
-                <th className="align-right" style={{ width: 158, padding: "5px 5px", fontSize: "11px" }}>Actions</th>
+                <th>Lender</th>
+                <th>Type</th>
+                <th>GL</th>
+                <th className="align-right">APR</th>
+                <th className="align-right">Principal</th>
+                <th className="align-right">Payment</th>
+                <th className="align-right" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
-              {loans.length === 0 ? (
+              {loans.length === 0 && openCccLoans.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
+                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
                     {liveAuthenticated && loansQuery.isLoading
                       ? "Loading loans and lines of credit…"
                       : "No loans or lines of credit registered yet."}
@@ -1101,77 +1127,29 @@ export function AssetsLoansTaxView() {
                       })
                     }
                   >
-                    <td
-                      className="mono"
-                      style={{
-                        padding: "5px 5px",
-                        fontSize: "11.5px",
-                        fontWeight: 700,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                      title={l.id}
-                    >
-                      {l.id}
+                    <td>
+                      <div className="cell-focal">{l.lender}</div>
+                      {l.notes && (
+                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                          {l.notes}
+                        </div>
+                      )}
                     </td>
-                    <td
-                      style={{
-                        padding: "5px 5px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                      title={l.lender}
-                    >
-                      {l.lender}
+                    <td className="nowrap">
+                      <span className="badge badge-neutral">{l.kind}</span>
                     </td>
-                    <td className="mono" style={{ padding: "5px 5px", fontSize: "11.5px" }}>
-                      {l.glAccount}
-                    </td>
-                    <td style={{ padding: "5px 5px", overflow: "hidden" }} title={l.kind}>
-                      <span
-                        className="badge badge-neutral"
-                        style={{ fontSize: "10.5px", padding: "1px 5px", whiteSpace: "nowrap" }}
-                      >
-                        {l.kind === "Line of Credit" ? "LOC" : l.kind}
-                      </span>
-                    </td>
-                    <td className="align-right mono num" style={{ padding: "5px 5px", fontSize: "11.5px" }}>
-                      {l.aprPct}%
-                    </td>
-                    <td
-                      className="align-right money"
-                      style={{
-                        padding: "5px 5px",
-                        fontSize: "11.5px",
-                        fontWeight: 700,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                      title={formatMoney(l.principalRemaining)}
-                    >
+                    <td className="mono">{l.glAccount}</td>
+                    <td className="align-right mono num nowrap">{l.aprPct}%</td>
+                    <td className="align-right money" style={{ fontWeight: 700 }}>
                       {formatMoney(l.principalRemaining)}
                     </td>
-                    <td
-                      className="align-right money"
-                      style={{
-                        padding: "5px 5px",
-                        fontSize: "11.5px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                      title={formatMoney(l.monthlyPayment)}
-                    >
+                    <td className="align-right money">
                       {formatMoney(l.monthlyPayment)}
+                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>monthly</div>
                     </td>
-                    <td
-                      className="align-right"
-                      style={{ padding: "5px 4px", overflow: "hidden" }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
+                    <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
                       <RowActionMenu
-                        menuLabel={`Actions for loan ${l.id}`}
+                        menuLabel={`Actions for ${l.lender} loan`}
                         primary={{
                           label: "Pay / Draw",
                           disabled: !caps.can_post_journal,
@@ -1187,7 +1165,7 @@ export function AssetsLoansTaxView() {
                   </tr>
                   {isHistoryOpen && (
                     <tr style={{ background: "var(--bg-panel)" }} data-testid={`loan-history-panel-${l.id}`}>
-                      <td colSpan={8} style={{ padding: "10px 14px" }}>
+                      <td colSpan={7} style={{ padding: "10px 14px" }}>
                         <div className="grid-2" style={{ gap: 12 }}>
                           <div>
                             <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, marginBottom: 6 }}>
@@ -1252,7 +1230,7 @@ export function AssetsLoansTaxView() {
                                   {expandedLoanDraws.map((drw) => (
                                     <tr key={drw.draw_id}>
                                       <td className="mono" style={{ whiteSpace: "nowrap" }}>{drw.date}</td>
-                                      <td>{drw.memo || drw.draw_id}</td>
+                                      <td>{drw.memo || "Line of credit draw"}</td>
                                       <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(drw.amount)}</td>
                                       <td className="align-right money">{formatMoney(drw.resulting_principal_balance)}</td>
                                     </tr>
@@ -1269,6 +1247,44 @@ export function AssetsLoansTaxView() {
                   );
                 })
               )}
+              {openCccLoans.map((ccc) => (
+                <tr
+                  key={`ccc-${ccc.loan_id}`}
+                  onClick={openCccLoanInFarmRegisters}
+                  data-testid={`ccc-loan-row-${ccc.loan_id}`}
+                >
+                  <td>
+                    <div className="cell-focal">USDA Commodity Credit Corporation</div>
+                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      {ccc.commodity.charAt(0).toUpperCase() + ccc.commodity.slice(1)} {ccc.crop_year} ·{" "}
+                      {parseDecimal(ccc.pledged_bushels).toLocaleString("en-US")} bu pledged · matures{" "}
+                      {ccc.maturity_date}
+                    </div>
+                  </td>
+                  <td className="nowrap">
+                    <span className="badge badge-neutral">CCC loan</span>
+                  </td>
+                  <td className="mono">{ccc.credit_account}</td>
+                  <td className="align-right mono num nowrap">{ccc.apr_percent}%</td>
+                  <td className="align-right money" style={{ fontWeight: 700 }}>
+                    {formatMoney(ccc.remaining_principal)}
+                  </td>
+                  <td className="align-right nowrap" style={{ color: "var(--text-muted)" }}>
+                    At maturity
+                  </td>
+                  <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                    <RowActionMenu
+                      menuLabel="Actions for CCC loan"
+                      primary={{
+                        label: "Repay / settle",
+                        disabled: !caps.can_post_journal,
+                        onClick: openCccLoanInFarmRegisters,
+                        testId: `ccc-loan-settle-${ccc.loan_id}`,
+                      }}
+                    />
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -1329,7 +1345,6 @@ export function AssetsLoansTaxView() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>ID</th>
                       <th>Date</th>
                       <th>Vendor</th>
                       <th>Fuel Class</th>
@@ -1340,8 +1355,7 @@ export function AssetsLoansTaxView() {
                   <tbody>
                     {fuelPurchases.map((fp, idx) => (
                       <tr key={String(fp.purchase_id ?? idx)}>
-                        <td className="mono">{String(fp.purchase_id ?? "")}</td>
-                        <td className="mono">{String(fp.date ?? "")}</td>
+                        <td className="mono date-cell">{String(fp.date ?? "")}</td>
                         <td>{String(fp.vendor_name ?? "")}</td>
                         <td data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
                           {formatFuelKind(String(fp.fuel_kind ?? ""))}
@@ -1358,326 +1372,197 @@ export function AssetsLoansTaxView() {
         </div>
       )}
 
-      <div className={showSalesTaxNexus ? "grid-2" : undefined}>
-        {/* Payroll 2230 Import (C2: PayrollRegisterImportV2Request) */}
-        <form className="card" onSubmit={handlePostPayroll}>
-          <div className="card-header">
-            <h2 className="card-title">
-              <Users size={14} />
-              <span>Payroll Register Import (GL 2230 · Form {payrollForm})</span>
-            </h2>
-            <span className="badge badge-teal mono">
-              {payrollForm === "943" ? "Form 943 Ag" : "Form 941"}
+      {/* Payroll register import */}
+      <form className="card" onSubmit={handlePostPayroll}>
+        <div className="card-header">
+          <h2 className="card-title">
+            <Users size={14} />
+            <span>Payroll Register Import (GL 2230 · Form {payrollForm})</span>
+          </h2>
+          <span className="badge badge-teal mono">
+            {payrollForm === "943" ? "Form 943 Ag" : "Form 941"}
+          </span>
+        </div>
+        <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="pr-batch-id">Batch ID</label>
+              <input
+                id="pr-batch-id"
+                className="input mono"
+                value={batchId}
+                onChange={(e) => setBatchId(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-provider">Payroll Provider</label>
+              <input
+                id="pr-provider"
+                className="input"
+                value={providerName}
+                onChange={(e) => setProviderName(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-cost-center">Cost Center</label>
+              <input
+                id="pr-cost-center"
+                className="input mono"
+                value={costCenter}
+                onChange={(e) => setCostCenter(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-form">IRS Payroll Form</label>
+              <select
+                id="pr-form"
+                className="select mono"
+                value={payrollForm}
+                onChange={(e) => setPayrollForm(e.target.value === "943" ? "943" : "941")}
+              >
+                <option value="941">Form 941 (Quarterly General)</option>
+                <option value="943">Form 943 (Agricultural Payroll)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="pr-start">Pay Period Start</label>
+              <input
+                id="pr-start"
+                type="date"
+                className="input mono"
+                value={payPeriodStart}
+                onChange={(e) => setPayPeriodStart(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-end">Pay Period End</label>
+              <input
+                id="pr-end"
+                type="date"
+                className="input mono"
+                value={payPeriodEnd}
+                onChange={(e) => setPayPeriodEnd(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-post-date">Posting Date</label>
+              <input
+                id="pr-post-date"
+                type="date"
+                className="input mono"
+                value={postingDate}
+                onChange={(e) => setPostingDate(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-tax-remit-date">Tax Remittance Date</label>
+              <input
+                id="pr-tax-remit-date"
+                type="date"
+                className="input mono"
+                value={taxRemittanceDate}
+                onChange={(e) => setTaxRemittanceDate(e.target.value)}
+                data-testid="payroll-tax-remittance-date-input"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-bank-account">Bank Account</label>
+              <select
+                id="pr-bank-account"
+                className="select mono"
+                value={payrollBankAccount}
+                onChange={(e) => setPayrollBankAccount(e.target.value)}
+                data-testid="payroll-bank-account-select"
+              >
+                {payrollBankAccounts.map((acct) => (
+                  <option key={acct.code} value={acct.code}>
+                    {acct.code} — {acct.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="pr-enterprise-tag">Enterprise Tag</label>
+              <input
+                id="pr-enterprise-tag"
+                className="input"
+                placeholder={isAgFarm ? "e.g. orchard-2026" : "Optional"}
+                value={payrollEnterpriseTag}
+                onChange={(e) => setPayrollEnterpriseTag(e.target.value)}
+                data-testid="payroll-enterprise-tag-input"
+              />
+            </div>
+          </div>
+
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="pr-gross">
+                {isAgFarm ? "Gross Wages (6220 Labor Hired)" : "Gross Wages (5300 / 6010)"}
+              </label>
+              <input
+                id="pr-gross"
+                className="input mono num"
+                value={grossWages}
+                onChange={(e) => setGrossWages(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-h2a-exempt">H-2A Exempt Wages (IRC §3121)</label>
+              <input
+                id="pr-h2a-exempt"
+                className="input mono num"
+                placeholder="0.00"
+                value={h2aExemptWages}
+                onChange={(e) => setH2aExemptWages(e.target.value)}
+                data-testid="payroll-h2a-exempt-input"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-withholdings">Employee Withholdings (2220)</label>
+              <input
+                id="pr-withholdings"
+                className="input mono num"
+                value={employeeWithholdings}
+                onChange={(e) => setEmployeeWithholdings(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-2230">Employer Payroll Tax (2230)</label>
+              <input
+                id="pr-2230"
+                className="input mono num"
+                value={employerTax2230}
+                onChange={(e) => setEmployerTax2230(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="pr-net">Net Pay (Cr {payrollBankAccount})</label>
+              <input
+                id="pr-net"
+                className="input mono num"
+                value={computedNetPay}
+                readOnly
+              />
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={submittingPayroll || netPayCents < 0 || !caps.can_post_journal}
+            >
+              {submittingPayroll ? "Posting Payroll…" : "Post Payroll Journal (Cr 2230)"}
+            </button>
+            <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              Cr {payrollBankAccount} {formatMoney(Math.max(0, netPayCents) / 100)} · Cr 2220 {formatMoney(withholdingsCents / 100)} · Cr 2230 {formatMoney(empTaxCents / 100)}
             </span>
           </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="pr-batch-id">Batch ID</label>
-                <input
-                  id="pr-batch-id"
-                  className="input mono"
-                  value={batchId}
-                  onChange={(e) => setBatchId(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-provider">Payroll Provider</label>
-                <input
-                  id="pr-provider"
-                  className="input"
-                  value={providerName}
-                  onChange={(e) => setProviderName(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-cost-center">Cost Center</label>
-                <input
-                  id="pr-cost-center"
-                  className="input mono"
-                  value={costCenter}
-                  onChange={(e) => setCostCenter(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-form">IRS Payroll Form</label>
-                <select
-                  id="pr-form"
-                  className="select mono"
-                  value={payrollForm}
-                  onChange={(e) => setPayrollForm(e.target.value === "943" ? "943" : "941")}
-                >
-                  <option value="941">Form 941 (Quarterly General)</option>
-                  <option value="943">Form 943 (Agricultural Payroll)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="pr-start">Pay Period Start</label>
-                <input
-                  id="pr-start"
-                  type="date"
-                  className="input mono"
-                  value={payPeriodStart}
-                  onChange={(e) => setPayPeriodStart(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-end">Pay Period End</label>
-                <input
-                  id="pr-end"
-                  type="date"
-                  className="input mono"
-                  value={payPeriodEnd}
-                  onChange={(e) => setPayPeriodEnd(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-post-date">Posting Date</label>
-                <input
-                  id="pr-post-date"
-                  type="date"
-                  className="input mono"
-                  value={postingDate}
-                  onChange={(e) => setPostingDate(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-tax-remit-date">Tax Remittance Date</label>
-                <input
-                  id="pr-tax-remit-date"
-                  type="date"
-                  className="input mono"
-                  value={taxRemittanceDate}
-                  onChange={(e) => setTaxRemittanceDate(e.target.value)}
-                  data-testid="payroll-tax-remittance-date-input"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-bank-account">Bank Account</label>
-                <select
-                  id="pr-bank-account"
-                  className="select mono"
-                  value={payrollBankAccount}
-                  onChange={(e) => setPayrollBankAccount(e.target.value)}
-                  data-testid="payroll-bank-account-select"
-                >
-                  {payrollBankAccounts.map((acct) => (
-                    <option key={acct.code} value={acct.code}>
-                      {acct.code} — {acct.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="pr-enterprise-tag">Enterprise Tag</label>
-                <input
-                  id="pr-enterprise-tag"
-                  className="input"
-                  placeholder={isAgFarm ? "e.g. orchard-2026" : "Optional"}
-                  value={payrollEnterpriseTag}
-                  onChange={(e) => setPayrollEnterpriseTag(e.target.value)}
-                  data-testid="payroll-enterprise-tag-input"
-                />
-              </div>
-            </div>
-
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="pr-gross">
-                  {isAgFarm ? "Gross Wages (6220 Labor Hired)" : "Gross Wages (5300 / 6010)"}
-                </label>
-                <input
-                  id="pr-gross"
-                  className="input mono num"
-                  value={grossWages}
-                  onChange={(e) => setGrossWages(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-h2a-exempt">H-2A Exempt Wages (IRC §3121)</label>
-                <input
-                  id="pr-h2a-exempt"
-                  className="input mono num"
-                  placeholder="0.00"
-                  value={h2aExemptWages}
-                  onChange={(e) => setH2aExemptWages(e.target.value)}
-                  data-testid="payroll-h2a-exempt-input"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-withholdings">Employee Withholdings (2220)</label>
-                <input
-                  id="pr-withholdings"
-                  className="input mono num"
-                  value={employeeWithholdings}
-                  onChange={(e) => setEmployeeWithholdings(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-2230">Employer Payroll Tax (2230)</label>
-                <input
-                  id="pr-2230"
-                  className="input mono num"
-                  value={employerTax2230}
-                  onChange={(e) => setEmployerTax2230(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="pr-net">Net Pay (Cr {payrollBankAccount})</label>
-                <input
-                  id="pr-net"
-                  className="input mono num"
-                  value={computedNetPay}
-                  readOnly
-                />
-              </div>
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={submittingPayroll || netPayCents < 0 || !caps.can_post_journal}
-              >
-                {submittingPayroll ? "Posting Payroll…" : "Post Payroll Journal (Cr 2230)"}
-              </button>
-              <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Cr {payrollBankAccount} {formatMoney(Math.max(0, netPayCents) / 100)} · Cr 2220 {formatMoney(withholdingsCents / 100)} · Cr 2230 {formatMoney(empTaxCents / 100)}
-              </span>
-            </div>
-          </div>
-        </form>
-
-        {/* 50-State + DC Sales Tax & Nexus Quoter (hidden on ag_farm unless Show All Workspaces) */}
-        {showSalesTaxNexus && (
-        <div className="card" data-testid="sales-tax-nexus-card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Calculator size={14} />
-              <span>50-State Sales Tax & Economic Nexus Quoter</span>
-            </h2>
-            <span className="badge badge-neutral mono">{US_STATES_TAX_TABLE.length} jurisdictions</span>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="tax-state">Destination State (50 States + DC)</label>
-                <select
-                  id="tax-state"
-                  className="select"
-                  data-testid="tax-state-select"
-                  value={taxState}
-                  onChange={(e) => {
-                    setTaxState(e.target.value);
-                    setLocalPresetId("");
-                  }}
-                >
-                  {US_STATES_TAX_TABLE.map((info) => (
-                    <option key={info.code} value={info.code}>
-                      {info.code} — {info.name} ({info.defaultRatePct.toFixed(2)}% base /{" "}
-                      {info.typicalCombinedRatePct.toFixed(2)}% avg)
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="tax-amt">Taxable Subtotal ($)</label>
-                <input
-                  id="tax-amt"
-                  className="input mono num"
-                  value={taxAmount}
-                  onChange={(e) => setTaxAmount(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {stateLocalPresets.length > 0 && (
-              <div className="field">
-                <label htmlFor="tax-local-preset">Local Jurisdiction Preset ({stateInfo.code})</label>
-                <select
-                  id="tax-local-preset"
-                  className="select"
-                  value={localPresetId}
-                  onChange={(e) => setLocalPresetId(e.target.value)}
-                >
-                  <option value="">
-                    Statewide Average Combined ({stateInfo.typicalCombinedRatePct.toFixed(3)}%)
-                  </option>
-                  {stateLocalPresets.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.city}
-                      {preset.county ? ` (${preset.county} Co.)` : ""} — {preset.combinedRatePct.toFixed(3)}%
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            <div className="banner banner-info" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <strong>
-                  {stateInfo.code}
-                  {activeLocalPreset ? ` · ${activeLocalPreset.city}` : ""} Rate: {effectiveRatePct.toFixed(3)}%
-                </strong>
-                <div style={{ fontSize: "var(--text-xs)" }}>
-                  State Base: {stateInfo.defaultRatePct.toFixed(3)}% · Economic Nexus: {nexusThresholdLabel}
-                </div>
-                {(activeLocalPreset?.notes ?? stateInfo.notes) && (
-                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                    {activeLocalPreset?.notes ?? stateInfo.notes}
-                  </div>
-                )}
-              </div>
-              <div className="money" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
-                {formatMoney(taxDue)}
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <button type="button" className="btn" onClick={() => void handleEvaluateNexus()}>
-                Evaluate 50-State Nexus
-              </button>
-              {nexusSummary && (
-                <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  {nexusSummary}
-                </span>
-              )}
-            </div>
-
-            {liveNexusRows.length > 0 && (
-              <div className="table-wrap" data-testid="live-nexus-summary-table">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>State</th>
-                      <th className="align-right">YTD Sales</th>
-                      <th className="align-right">Tx</th>
-                      <th>Nexus Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {liveNexusRows.map((row) => (
-                      <tr key={row.state}>
-                        <td className="mono" style={{ fontWeight: 700 }}>{row.state}</td>
-                        <td className="align-right money">{formatMoney(row.gross_sales)}</td>
-                        <td className="align-right mono num">{row.tx_count}</td>
-                        <td>
-                          <span className={`badge ${row.nexus_triggered ? "badge-red" : "badge-green"}`}>
-                            {row.nexus_triggered ? "Nexus Triggered" : "Below Threshold"}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
         </div>
-        )}
-      </div>
+      </form>
 
       {/* Live Form 941 / 943 Payroll Annual Filing Summary */}
       {liveAuthenticated && payrollSummaryQuery.data && (
@@ -1817,6 +1702,133 @@ export function AssetsLoansTaxView() {
             )}
           </div>
         </div>
+      )}
+
+      {/* 50-state sales tax and nexus quoter */}
+      {showSalesTaxNexus && (
+      <div className="card" data-testid="sales-tax-nexus-card">
+        <div className="card-header">
+          <h2 className="card-title">
+            <Calculator size={14} />
+            <span>50-State Sales Tax & Economic Nexus Quoter</span>
+          </h2>
+          <span className="badge badge-neutral mono">{US_STATES_TAX_TABLE.length} jurisdictions</span>
+        </div>
+        <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="tax-state">Destination State (50 States + DC)</label>
+              <select
+                id="tax-state"
+                className="select"
+                data-testid="tax-state-select"
+                value={taxState}
+                onChange={(e) => {
+                  setTaxState(e.target.value);
+                  setLocalPresetId("");
+                }}
+              >
+                {US_STATES_TAX_TABLE.map((info) => (
+                  <option key={info.code} value={info.code}>
+                    {info.code} — {info.name} ({info.defaultRatePct.toFixed(2)}% base /{" "}
+                    {info.typicalCombinedRatePct.toFixed(2)}% avg)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="tax-amt">Taxable Subtotal ($)</label>
+              <input
+                id="tax-amt"
+                className="input mono num"
+                value={taxAmount}
+                onChange={(e) => setTaxAmount(e.target.value)}
+              />
+            </div>
+          </div>
+
+          {stateLocalPresets.length > 0 && (
+            <div className="field">
+              <label htmlFor="tax-local-preset">Local Jurisdiction Preset ({stateInfo.code})</label>
+              <select
+                id="tax-local-preset"
+                className="select"
+                value={localPresetId}
+                onChange={(e) => setLocalPresetId(e.target.value)}
+              >
+                <option value="">
+                  Statewide Average Combined ({stateInfo.typicalCombinedRatePct.toFixed(3)}%)
+                </option>
+                {stateLocalPresets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.city}
+                    {preset.county ? ` (${preset.county} Co.)` : ""} — {preset.combinedRatePct.toFixed(3)}%
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="banner banner-info" style={{ justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <strong>
+                {stateInfo.code}
+                {activeLocalPreset ? ` · ${activeLocalPreset.city}` : ""} Rate: {effectiveRatePct.toFixed(3)}%
+              </strong>
+              <div style={{ fontSize: "var(--text-xs)" }}>
+                State Base: {stateInfo.defaultRatePct.toFixed(3)}% · Economic Nexus: {nexusThresholdLabel}
+              </div>
+              {(activeLocalPreset?.notes ?? stateInfo.notes) && (
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                  {activeLocalPreset?.notes ?? stateInfo.notes}
+                </div>
+              )}
+            </div>
+            <div className="money" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
+              {formatMoney(taxDue)}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => void handleEvaluateNexus()}>
+              Evaluate 50-State Nexus
+            </button>
+            {nexusSummary && (
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                {nexusSummary}
+              </span>
+            )}
+          </div>
+
+          {liveNexusRows.length > 0 && (
+            <div className="table-wrap" data-testid="live-nexus-summary-table">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>State</th>
+                    <th className="align-right">YTD Sales</th>
+                    <th className="align-right">Tx</th>
+                    <th>Nexus Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveNexusRows.map((row) => (
+                    <tr key={row.state}>
+                      <td className="mono" style={{ fontWeight: 700 }}>{row.state}</td>
+                      <td className="align-right money">{formatMoney(row.gross_sales)}</td>
+                      <td className="align-right mono num">{row.tx_count}</td>
+                      <td>
+                        <span className={`badge ${row.nexus_triggered ? "badge-red" : "badge-green"}`}>
+                          {row.nexus_triggered ? "Nexus Triggered" : "Below Threshold"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
       )}
 
       {/* Transactional Drawers */}

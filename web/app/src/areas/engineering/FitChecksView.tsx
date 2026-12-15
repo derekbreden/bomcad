@@ -15,9 +15,10 @@ import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
+import { RecordLink } from "../../components/RecordLink";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { arrayBufferToBase64, formatDualLength } from "../../lib/format";
+import { arrayBufferToBase64, countOf, formatDualLength } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CadClashPairDto,
@@ -80,7 +81,7 @@ const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
     apartGapMm: 0.42,
     interferenceMm3: 14.2,
     targetRangeMm: [0.05, 0.15],
-    sentence: "Shaft shoulder interferes with housing bore by 0.04 mm when seated (ECO-2026-09 staged).",
+    sentence: "Shaft shoulder interferes with housing bore by 0.04 mm when seated (ECO-2026-09 pending).",
   },
   {
     id: "FIT-002",
@@ -646,15 +647,15 @@ export function FitChecksView() {
       pushToast({
         tone: res.clash_count > 0 ? "error" : res.tight_count > 0 ? "warn" : "ok",
         title: `All-Pairs Clash Scan: ${res.verdict.toUpperCase()}`,
-        detail: `Checked ${res.pairs_checked} pair(s) across ${res.solid_count} solid(s) · ${res.clash_count} clash(es), ${res.tight_count} tight.`,
+        detail: `Checked ${countOf(res.pairs_checked, "pair")} across ${countOf(res.solid_count, "solid")} · ${countOf(res.clash_count, "clash", "clashes")}, ${res.tight_count} tight.`,
       });
       inspect({
         id: res.run_id,
         kind: "All-Pairs Clash Scan",
         area: "engineering",
-        title: `${res.part_id || selectedFileId} (${res.solid_count} solids)`,
+        title: `${res.part_id || selectedFileId} (${countOf(res.solid_count, "solid")})`,
         status: {
-          label: res.clash_count > 0 ? `${res.clash_count} Clashes` : res.tight_count > 0 ? `${res.tight_count} Tight` : "All Clear",
+          label: res.clash_count > 0 ? countOf(res.clash_count, "Clash", "Clashes") : res.tight_count > 0 ? `${res.tight_count} Tight` : "All Clear",
           tone: res.clash_count > 0 ? "red" : res.tight_count > 0 ? "orange" : "green",
         },
         deepLink: `bomcad://${activeTenant}/engineering/fit/clash/${res.run_id}`,
@@ -792,8 +793,10 @@ export function FitChecksView() {
         title: `Fit Rules Run: ${res.passed_count}/${res.rules_evaluated} Passed`,
         detail:
           res.failed_count > 0
-            ? `${res.failed_count} rule(s) failed clearance checks.`
-            : `All ${res.rules_evaluated} saved fit rule(s) passed.`,
+            ? `${countOf(res.failed_count, "rule")} failed.`
+            : res.rules_evaluated === 1
+              ? "The saved fit rule passed."
+              : `All ${countOf(res.rules_evaluated, "saved fit rule")} passed.`,
       });
     } catch (err) {
       reportApiError("Run saved fit rules", err);
@@ -843,18 +846,24 @@ export function FitChecksView() {
     });
   };
 
-  const liveDigestVerifiedCount = liveItems.filter(
-    (it) => findVerifiedVaultFileForItem(it) !== null,
-  ).length;
-  const liveCadTrackedCount = liveCadFiles.filter((f) => Boolean(f.sha256)).length;
-  const totalRegistryRows = liveItems.length + liveCadFiles.length;
-  const totalRegistryVerified = liveDigestVerifiedCount + liveCadTrackedCount;
+  // Each part's model is the vault file whose contents match the part's recorded model.
+  const modelByPart = new Map<string, TenantFileMeta | null>();
+  for (const it of liveItems) modelByPart.set(it.id, findVerifiedVaultFileForItem(it));
+  const partsWithModel = liveItems.filter((it) => modelByPart.get(it.id)).length;
+  const claimedFileIds = new Set(
+    Array.from(modelByPart.values()).flatMap((f) => (f ? [f.file_id] : [])),
+  );
+  const unclaimedModels = liveCadFiles.filter((f) => {
+    if (claimedFileIds.has(f.file_id)) return false;
+    const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+    return !linked || !liveItems.some((it) => it.id.trim().toLowerCase() === linked);
+  });
 
   return (
     <>
       <div className="view-header">
         <div>
-          <h1 className="view-title">Fit &amp; Verification Checks</h1>
+          <h1 className="view-title">Fit &amp; Checks</h1>
         </div>
         <div className="view-actions">
           {isLiveServerConnected && canRunChecks && (
@@ -865,7 +874,7 @@ export function FitChecksView() {
               onClick={() => setRunnerOpen((v) => !v)}
             >
               <Ruler size={13} />
-              <span>{runnerOpen ? "Hide Runner" : "Run Clearance Check"}</span>
+              <span>{runnerOpen ? "Hide Clearance Check" : "Run Clearance Check"}</span>
             </button>
           )}
           {isLiveServerConnected && canEditEng && (
@@ -907,7 +916,7 @@ export function FitChecksView() {
           >
             <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
               <Ruler size={14} style={{ color: "var(--text-muted)" }} />
-              <strong style={{ color: "var(--text-primary)" }}>Clearance &amp; Clash Runner</strong>
+              <strong style={{ color: "var(--text-primary)" }}>Clearance &amp; clash checks</strong>
               <span className="badge badge-teal mono">
                 {solidsQuery.isLoading
                   ? "Reading solids…"
@@ -980,7 +989,7 @@ export function FitChecksView() {
             className="card-body"
             style={{
               display: "grid",
-              gridTemplateColumns: "minmax(210px, 1fr) minmax(240px, 1.25fr) minmax(240px, 1.25fr) 128px",
+              gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
               gap: 8,
               padding: "10px 12px",
               alignItems: "end",
@@ -1146,7 +1155,7 @@ export function FitChecksView() {
             <h2 className="card-title">
               <ScanSearch size={14} />
               <span>
-                All-Pairs Clash Scan Results · {clashScanResult.solid_count} solids ({clashScanResult.pairs_checked} pairs)
+                All-Pairs Clash Scan · {countOf(clashScanResult.solid_count, "solid")} ({countOf(clashScanResult.pairs_checked, "pair")})
               </span>
             </h2>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1161,7 +1170,7 @@ export function FitChecksView() {
                 data-testid="clash-scan-verdict-badge"
               >
                 {clashScanResult.clash_count > 0
-                  ? `${clashScanResult.clash_count} Clash(es)`
+                  ? countOf(clashScanResult.clash_count, "Clash", "Clashes")
                   : clashScanResult.tight_count > 0
                     ? `${clashScanResult.tight_count} Tight`
                     : "All Pairs Clear"}
@@ -1334,8 +1343,8 @@ export function FitChecksView() {
                 <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
               )}
               <span>
-                Latest Run ({rulesRunResult.run_id}): <strong>{rulesRunResult.passed_count} passed</strong>,{" "}
-                <strong>{rulesRunResult.failed_count} failed</strong> across {rulesRunResult.rules_evaluated} rule(s).
+                Latest run ({rulesRunResult.run_id}): <strong>{rulesRunResult.passed_count} passed</strong>,{" "}
+                <strong>{rulesRunResult.failed_count} failed</strong> of {countOf(rulesRunResult.rules_evaluated, "rule")}.
               </span>
             </div>
           )}
@@ -1383,7 +1392,9 @@ export function FitChecksView() {
                     return (
                       <tr key={rule.rule_id} data-testid={`fit-rule-row-${rule.rule_id}`}>
                         <td style={{ fontWeight: 650 }}>{rule.name}</td>
-                        <td className="mono">{rule.part_id}</td>
+                        <td>
+                          <RecordLink kind="part" id={rule.part_id} />
+                        </td>
                         <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
                           {rule.solid_a} ↔ {rule.solid_b}
                         </td>
@@ -1565,29 +1576,23 @@ export function FitChecksView() {
       </div>
       )}
 
-      {/* CAD Digest Integrity Registry */}
+      {/* Each part's 3D model on file */}
       <div className="card" data-testid="cad-digest-registry">
         <div className="card-header">
-          <h2 className="card-title">CAD Digest Integrity Registry</h2>
-          {isLiveServerConnected ? (
-            <span
-              className={`badge ${
-                totalRegistryRows > 0 && totalRegistryVerified === totalRegistryRows
+          <h2 className="card-title">Models on file</h2>
+          <span
+            className={`badge ${
+              isLiveServerConnected
+                ? liveItems.length > 0 && partsWithModel === liveItems.length
                   ? "badge-green"
-                  : totalRegistryVerified > 0
-                    ? "badge-teal"
-                    : "badge-neutral"
-              }`}
-            >
-              {totalRegistryRows > 0
-                ? `${totalRegistryVerified} / ${totalRegistryRows} Verified`
-                : "0 / 0 Verified"}
-            </span>
-          ) : (
-            <span className="badge badge-green">
-              {DEMO_ENGINEERING_PARTS.length} / {DEMO_ENGINEERING_PARTS.length} Verified
-            </span>
-          )}
+                  : "badge-neutral"
+                : "badge-green"
+            }`}
+          >
+            {isLiveServerConnected
+              ? `${partsWithModel} of ${countOf(liveItems.length, "part")}`
+              : `${DEMO_ENGINEERING_PARTS.length} of ${countOf(DEMO_ENGINEERING_PARTS.length, "part")}`}
+          </span>
         </div>
         {!isLiveServerConnected ? (
           <div className="table-wrap">
@@ -1596,7 +1601,7 @@ export function FitChecksView() {
                 <tr>
                   <th>Part</th>
                   <th>Revision</th>
-                  <th>Integrity</th>
+                  <th>Model</th>
                 </tr>
               </thead>
               <tbody>
@@ -1606,10 +1611,10 @@ export function FitChecksView() {
                       <span className="mono" style={{ fontWeight: 650 }}>{p.id}</span> · {p.name}
                     </td>
                     <td className="mono">Rev {p.revision}</td>
-                    <td title={`SHA-256: ${p.cadSha256}`}>
+                    <td>
                       <span className="status-signal ok">
                         <span className="dot" />
-                        <span>Digest verified</span>
+                        <span>On file</span>
                       </span>
                     </td>
                   </tr>
@@ -1619,77 +1624,68 @@ export function FitChecksView() {
           </div>
         ) : liveItems.length === 0 && liveCadFiles.length === 0 ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            No CAD items or uploaded 3D files found in <strong className="mono">{activeTenant}</strong> yet.
+            No parts or 3D models yet.
           </div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Part / Vault File</th>
-                  <th>Kind</th>
-                  <th>Integrity</th>
+                  <th>Part</th>
+                  <th>Model</th>
+                  <th>Status</th>
                 </tr>
               </thead>
               <tbody>
                 {liveItems.map((it) => {
                   const digest = it.cad_digest?.trim() ?? "";
-                  const matchedFile = findVerifiedVaultFileForItem(it);
+                  const model = modelByPart.get(it.id) ?? null;
                   return (
                     <tr key={it.id} data-testid={`cad-digest-row-${it.id}`}>
                       <td>
-                        <span className="mono" style={{ fontWeight: 650 }}>{it.id}</span> · {it.name}
+                        <RecordLink kind="part" id={it.id} /> · {it.name}
                       </td>
-                      <td>
-                        <span className="badge badge-neutral">Part</span>
+                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                        {model ? model.filename : "—"}
                       </td>
                       <td
                         title={
-                          matchedFile
-                            ? `Verified against ${matchedFile.filename} (SHA-256: ${matchedFile.sha256})`
+                          model
+                            ? `Matches ${model.filename}`
                             : digest
-                              ? `Unverified digest (${digest}) — no matching tenant vault SHA-256`
-                              : "No CAD digest linked"
+                              ? "The model this part was released with is not in the vault"
+                              : undefined
                         }
                       >
-                        {matchedFile ? (
+                        {model ? (
                           <span className="status-signal ok">
                             <span className="dot" />
-                            <span>Digest verified</span>
+                            <span>On file</span>
                           </span>
                         ) : digest ? (
                           <span className="status-signal warn">
                             <span className="dot" />
-                            <span>Unverified</span>
+                            <span>Not in vault</span>
                           </span>
                         ) : (
                           <span className="status-signal neutral">
                             <span className="dot" />
-                            <span>No CAD digest</span>
+                            <span>No model</span>
                           </span>
                         )}
                       </td>
                     </tr>
                   );
                 })}
-                {liveCadFiles.map((f) => (
-                  <tr key={f.file_id}>
-                    <td className="mono" style={{ fontWeight: 650 }}>{f.filename}</td>
+                {unclaimedModels.map((f) => (
+                  <tr key={f.file_id} data-testid={`cad-model-unlinked-${f.file_id}`}>
+                    <td style={{ color: "var(--text-muted)" }}>—</td>
+                    <td className="mono" style={{ fontSize: "var(--text-xs)" }}>{f.filename}</td>
                     <td>
-                      <span className="badge badge-teal">Vault File</span>
-                    </td>
-                    <td title={f.sha256 ? `SHA-256: ${f.sha256}` : "Missing file SHA-256"}>
-                      {f.sha256 ? (
-                        <span className="status-signal ok">
-                          <span className="dot" />
-                          <span>SHA-256 tracked</span>
-                        </span>
-                      ) : (
-                        <span className="status-signal warn">
-                          <span className="dot" />
-                          <span>Unverified</span>
-                        </span>
-                      )}
+                      <span className="status-signal neutral">
+                        <span className="dot" />
+                        <span>Not linked to a part</span>
+                      </span>
                     </td>
                   </tr>
                 ))}
@@ -1779,11 +1775,11 @@ export function FitChecksView() {
               <History size={14} />
               <span>Fit &amp; Clash Run History</span>
             </h2>
-            <span className="badge badge-neutral mono">{fitRunHistory.length} runs</span>
+            <span className="badge badge-neutral mono">{countOf(fitRunHistory.length, "run")}</span>
           </div>
           {fitRunHistory.length === 0 ? (
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No persisted clash scans or fit-rule runs recorded yet. Run an all-pairs clash scan or saved fit rules above.
+              No clash scans or fit-rule runs yet.
             </div>
           ) : (
             <div className="table-wrap">
@@ -1810,7 +1806,7 @@ export function FitChecksView() {
                     const inspectRun = () =>
                       inspect({
                         id: run.run_id,
-                        kind: "Persisted Fit Run",
+                        kind: "Fit Run",
                         area: "engineering",
                         title: `${run.part_id || run.file_id} · ${run.verdict.toUpperCase()}`,
                         status: {
@@ -1834,7 +1830,7 @@ export function FitChecksView() {
                     return (
                       <tr key={run.run_id} style={{ cursor: "pointer" }} onClick={inspectRun}>
                         <td className="mono" style={{ fontWeight: 650 }}>{run.run_id}</td>
-                        <td className="mono">{run.part_id || "—"}</td>
+                        <td>{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "—"}</td>
                         <td>
                           <span className={`status-signal ${signalClass}`}>
                             <span className="dot" />
@@ -1869,7 +1865,7 @@ export function FitChecksView() {
         open={ruleDrawerOpen}
         onClose={() => setRuleDrawerOpen(false)}
         title={editingRuleId ? "Edit Saved Fit Rule" : "Save Clearance Fit Rule"}
-        subtitle="Persist a reusable solid-to-solid clearance requirement that can automatically gate ECO approval."
+        subtitle="A clearance two solids must keep. It can hold an ECO's approval while it fails."
         variant="drawer"
         width="sm"
         testId="fit-rule-drawer"

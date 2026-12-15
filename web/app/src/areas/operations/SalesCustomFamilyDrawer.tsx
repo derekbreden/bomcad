@@ -4,7 +4,7 @@ import { Box, GitBranch, Layers, Plus, Save, ShieldAlert, Sliders, Trash2 } from
 import { apiRequest, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
-import { parseDecimal } from "../../lib/format";
+import { parseDecimal, countOf } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import type { CustomConfiguratorFamilyDto, PlantRecord } from "../../types/domain";
 
@@ -754,7 +754,7 @@ export function SalesCustomFamilyDrawer({
         title: editingCode
           ? `Updated Custom Product Family ${savedCode}`
           : `Saved Custom Product Family ${savedCode}`,
-        detail: `${builtChars.length} option(s), ${builtCompatRules.length} rule(s), ${builtSuperBom.length} BOM line(s), ${builtSuperRouting.length} routing op(s).`,
+        detail: `${countOf(builtChars.length, "option")}, ${countOf(builtCompatRules.length, "rule")}, ${countOf(builtSuperBom.length, "BOM line")}, ${countOf(builtSuperRouting.length, "routing op")}.`,
       });
       setEditingCode(null);
       onSavedFamily(savedCode);

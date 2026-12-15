@@ -11,8 +11,8 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { formatMoney, todayIsoDate } from "../../lib/format";
-import { emitNavHints } from "../../lib/navHints";
+import { countOf, formatMoney, todayIsoDate } from "../../lib/format";
+import { RecordLink } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CompanyRecord,
@@ -32,13 +32,13 @@ function addDays(iso: string, days: number): string {
 export interface EcoEtoProjectsTabProps {
   liveItems: ItemRecord[];
   ecos?: EcoRecordDto[];
-  onOpenEco?: (ecoId: string) => void;
+  onOpenEco: (ecoId: string) => void;
 }
 
 export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjectsTabProps) {
   const queryClient = useQueryClient();
   const caps = useCapabilities();
-  const { activeTenant, activeTenantObj, liveAuthenticated, inspect, navigate, pushToast, reportApiError } =
+  const { activeTenant, activeTenantObj, liveAuthenticated, inspect, pushToast, reportApiError } =
     useAppState();
   const canEditEng = caps.can_edit_engineering_master;
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
@@ -212,7 +212,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
       pushToast({
         tone: "ok",
         title: `Created ETO Project ${res.project.project_id}`,
-        detail: `${res.project.name} (${res.project.currency}) · ${res.project.bom_maturity_summary.total_lines} progressive BOM line(s).`,
+        detail: `${res.project.name} (${res.project.currency}) · ${countOf(res.project.bom_maturity_summary.total_lines, "progressive BOM line")}.`,
       });
     } catch (err) {
       reportApiError("Create ETO project", err);
@@ -285,12 +285,12 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
             <span>Sales-Requested Special Orders / ETO Queue</span>
           </h2>
           <span className="badge badge-teal mono">
-            {specialOrderEcos.length} special-order request(s)
+            {countOf(specialOrderEcos.length, "special-order request")}
           </span>
         </div>
         {specialOrderEcos.length === 0 ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            No customer special-order ECO requests from Sales yet. Fast-track ECOs and Sales-Order-linked engineering requests appear here automatically for ETO triage.
+            No special-order requests from Sales yet.
           </div>
         ) : (
           <div className="table-wrap">
@@ -318,44 +318,22 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                       <td>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                           {eco.sales_order_id ? (
-                            <button
-                              type="button"
-                              className="badge badge-blue mono"
-                              style={{ cursor: "pointer", border: "none" }}
-                              data-testid={`eto-req-so-link-${eco.eco_id}`}
-                              onClick={() => {
-                                emitNavHints({
-                                  "bomcad.sales.tab": "orders",
-                                  "bomcad.sales.focusOrderId": eco.sales_order_id!,
-                                });
-                                navigate("ops.sales");
-                              }}
-                            >
-                              SO {eco.sales_order_id} ↗
-                            </button>
+                            <RecordLink
+                              kind="sales_order"
+                              id={eco.sales_order_id}
+                              testId={`eto-req-so-link-${eco.eco_id}`}
+                            />
                           ) : (
                             <span className="badge badge-neutral">Fast-Track Lane</span>
                           )}
-                          {eco.customer_id && (
-                            <button
-                              type="button"
-                              className="badge badge-neutral mono"
-                              style={{ cursor: "pointer", border: "none" }}
-                              onClick={() => {
-                                emitNavHints({
-                                  "bomcad.sales.tab": "customer360",
-                                  "bomcad.sales.focusCustomerId": eco.customer_id!,
-                                });
-                                navigate("ops.sales");
-                              }}
-                            >
-                              {eco.customer_id} ↗
-                            </button>
-                          )}
+                          {eco.customer_id && <RecordLink kind="customer" id={eco.customer_id} />}
                         </div>
                       </td>
-                      <td className="mono">
-                        {eco.part_id} · {eco.from_rev ? `Rev ${eco.from_rev}` : "—"} → {eco.to_rev || "—"}
+                      <td className="nowrap">
+                        <RecordLink kind="part" id={eco.part_id} />{" "}
+                        <span className="mono">
+                          · {eco.from_rev ? `Rev ${eco.from_rev}` : "—"} → {eco.to_rev || "—"}
+                        </span>
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -384,16 +362,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           primary={{
                             label: "Open ECO",
                             testId: `eto-open-eco-btn-${eco.eco_id}`,
-                            onClick: () => {
-                              if (onOpenEco) {
-                                onOpenEco(eco.eco_id);
-                              } else {
-                                emitNavHints({
-                                  "bomcad.eco.tab": "queue",
-                                  "bomcad.eco.focusEcoId": eco.eco_id,
-                                });
-                              }
-                            },
+                            onClick: () => onOpenEco(eco.eco_id),
                           }}
                           secondary={
                             canEditEng
@@ -508,7 +477,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
                           {proj.name} · <span className="mono">{proj.root_wbs}</span>
                         </div>
                       </td>
-                      <td className="mono">{proj.customer_id}</td>
+                      <td>{proj.customer_id ? <RecordLink kind="customer" id={proj.customer_id} /> : "—"}</td>
                       <td className="align-right money">{formatMoney(proj.contract_value, proj.currency)}</td>
                       <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
                         {proj.planned_start} → {proj.planned_finish}
@@ -804,7 +773,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
               </button>
             </div>
             {wbsDrafts.map((w, idx) => (
-              <div key={idx} style={{ display: "grid", gridTemplateColumns: "110px 1fr 120px auto", gap: 6 }}>
+              <div key={idx} className="field-row" style={{ ["--field-row-cols" as string]: "110px 1fr 120px auto", gap: 6 }}>
                 <input
                   className="input mono"
                   value={w.id}
@@ -858,7 +827,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
               </button>
             </div>
             {bomDrafts.map((b, idx) => (
-              <div key={idx} style={{ display: "grid", gridTemplateColumns: "130px 1fr 64px 150px auto", gap: 6 }}>
+              <div key={idx} className="field-row" style={{ ["--field-row-cols" as string]: "130px 1fr 64px 150px auto", gap: 6 }}>
                 <input
                   className="input mono"
                   list="eto-item-options"
