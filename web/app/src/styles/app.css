@@ -2881,6 +2881,28 @@ textarea {
   color: var(--err-ink);
 }
 
+.eco-impact-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.eco-impact-summary .status-signal {
+  white-space: normal;
+}
+
+.eco-ship-dates {
+  font-size: var(--text-xs);
+}
+
+.eco-ship-dates strong {
+  white-space: nowrap;
+}
+
+.eco-revised-label {
+  display: none;
+}
+
 @media (max-width: 640px) {
   .eco-facts {
     column-gap: 12px;
@@ -2888,6 +2910,56 @@ textarea {
 
   .eco-facts > * + *::before {
     display: none;
+  }
+
+  .eco-detail {
+    overflow-wrap: anywhere;
+  }
+
+  .eco-detail .card-body .stack-on-phone tr {
+    padding-inline: 0;
+  }
+
+  .eco-detail .stack-on-phone td.money {
+    white-space: normal;
+  }
+
+  .eco-ship-dates {
+    display: grid;
+    grid-template-columns: 38% minmax(0, 1fr);
+    row-gap: 4px;
+    width: 100%;
+    font-size: inherit;
+  }
+
+  .eco-ship-dates > span {
+    padding-right: 8px;
+    font: var(--fs-xs) var(--font-sans);
+    color: var(--ink-muted);
+  }
+
+  .eco-inline-divider {
+    display: none;
+  }
+
+  .eco-customer {
+    display: block;
+    font-size: var(--fs-sm);
+    color: var(--ink-primary);
+  }
+
+  .eco-revised-label {
+    display: block;
+  }
+
+  .eco-detail .eco-work-order {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+
+  .eco-build-part {
+    order: 1;
+    flex-basis: 100%;
   }
 }
 

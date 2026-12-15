@@ -2042,7 +2042,7 @@ export function EcoDetailDrawer({
           Loading the change order…
         </div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <div className="eco-detail" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div className="eco-facts" data-testid="eco-detail-sla-strip">
             <span className={`status-signal ${ecoStatusSignalClass(eco.status)}`} data-testid="eco-detail-status">
               <span className="dot" />
@@ -3959,7 +3959,7 @@ export function EcoDetailDrawer({
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Component</th>
@@ -3971,12 +3971,12 @@ export function EcoDetailDrawer({
                       <tbody>
                         {currentBomLines.map((line, i) => (
                           <tr key={`${line.component_item_id}-${i}`}>
-                            <td>
+                            <td className="lead-on-phone">
                               <RecordLink kind="part" id={line.component_item_id} onOpen={onClose} />
                             </td>
-                            <td className="align-right mono num">{line.qty_per}</td>
-                            <td className="mono">{line.unit}</td>
-                            <td className="mono">{line.operation_seq ?? "—"}</td>
+                            <td className="align-right mono num" data-label="Qty per">{line.qty_per}</td>
+                            <td className="mono" data-label="Unit">{line.unit}</td>
+                            <td className="mono" data-label="Operation">{line.operation_seq ?? "—"}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -3992,7 +3992,7 @@ export function EcoDetailDrawer({
                     {eco.status === "implemented" ? "BOM" : "Proposed BOM"} · Rev {eco.from_rev} to Rev {eco.to_rev}
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Change</th>
@@ -4006,7 +4006,7 @@ export function EcoDetailDrawer({
                       <tbody>
                         {bomDiffRows.map((row) => (
                           <tr key={row.partId}>
-                            <td>
+                            <td data-label="Change">
                               <span
                                 className={`status-signal ${
                                   row.kind === "added" ? "ok" : row.kind === "removed" ? "err" : row.kind === "changed" ? "warn" : "neutral"
@@ -4021,18 +4021,19 @@ export function EcoDetailDrawer({
                                       : "Same"}
                               </span>
                             </td>
-                            <td>
+                            <td className="lead-on-phone">
                               <RecordLink kind="part" id={row.partId} onOpen={onClose} />
                             </td>
-                            <td className="align-right mono num">
+                            <td className="align-right mono num" data-label="Before qty">
                               {row.before ? `${row.before.qtyText} ${row.before.unit}` : "—"}
                             </td>
-                            <td className="align-right mono num">
+                            <td className="align-right mono num" data-label="After qty">
                               {row.after ? `${row.after.qtyText} ${row.after.unit}` : "—"}
                             </td>
-                            <td className="align-right money">{row.unitCost == null ? "Not priced" : formatMoney(row.unitCost)}</td>
+                            <td className="align-right money" data-label="Unit cost">{row.unitCost == null ? "Not priced" : formatMoney(row.unitCost)}</td>
                             <td
                               className="align-right money"
+                              data-label="Cost change"
                               style={{
                                 color:
                                   row.deltaExt != null && row.deltaExt > 0.001
@@ -4214,7 +4215,7 @@ export function EcoDetailDrawer({
                   )}
 
                   {specialOrderImpact && (
-                    <div data-testid="eco-special-order-summary" style={{ display: "grid", gap: 6 }}>
+                    <div className="eco-impact-summary" data-testid="eco-special-order-summary">
                       {missingCosts.length > 0 && (
                         <div className="status-signal warn">
                           Enter the standard cost for {missingCosts.join(", ")} to calculate cost and margin.
@@ -4255,7 +4256,7 @@ export function EcoDetailDrawer({
                     </div>
                   ) : (
                     <div className="table-wrap">
-                      <table className="data-table">
+                      <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
                             <th>Sales Order</th>
@@ -4272,27 +4273,32 @@ export function EcoDetailDrawer({
                             const shortComps = Array.isArray(so.slip_breakdown?.short_components)
                               ? so.slip_breakdown.short_components
                               : [];
+                            const orderDetails = [
+                              so.status && formatStatusLabel(so.status),
+                              so.is_special_order && "special order",
+                              so.link_source && formatLinkSourceLabel(so.link_source),
+                              so.customer_notified && "customer told",
+                              so.linked_reason,
+                            ].filter(Boolean);
                             return (
                               <tr key={so.sales_order_id} data-testid={`eco-impact-so-row-${so.sales_order_id}`}>
-                                <td>
+                                <td className="lead-on-phone">
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                     <RecordLink kind="sales_order" id={so.sales_order_id} onOpen={onClose} />
                                   </div>
                                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                                    {so.customer_name || so.customer_id || "Customer"}
-                                    {so.status ? ` · ${formatStatusLabel(so.status)}` : ""}
-                                    {so.is_special_order ? " · special order" : ""}
-                                    {` · ${formatLinkSourceLabel(so.link_source)}`}
-                                    {so.customer_notified ? " · customer told" : ""}
-                                    {so.linked_reason ? ` · ${so.linked_reason}` : ""}
+                                    <span className="eco-customer">{so.customer_name || so.customer_id || "Customer"}</span>
+                                    {orderDetails.length > 0 && <span className="eco-inline-divider"> · </span>}
+                                    {orderDetails.map((text, i) => i === 0 ? text : ` · ${text}`)}
                                   </div>
                                 </td>
-                                <td className="align-right mono num">{so.impacted_qty ?? "0"}</td>
-                                <td className="align-right money">
+                                <td className="align-right mono num" data-label="Qty">{so.impacted_qty ?? "0"}</td>
+                                <td className="align-right money" data-label="Cost change">
                                   {change(so.total_cost_delta)}
                                 </td>
                                 <td
                                   className="align-right money"
+                                  data-label="Margin change"
                                   style={{
                                     fontWeight: 650,
                                     color:
@@ -4307,9 +4313,16 @@ export function EcoDetailDrawer({
                                 </td>
                                 <td>
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                    <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                                      {so.requested_date && <>Requested {so.requested_date} · </>}
-                                      <strong style={{ whiteSpace: "nowrap" }}>{so.revised_projected_ship_date || "Estimate pending"}</strong>
+                                    <span className="mono eco-ship-dates">
+                                      {so.requested_date && (
+                                        <>
+                                          <span>Requested </span>
+                                          <time>{so.requested_date}</time>
+                                          <span className="eco-inline-divider"> · </span>
+                                        </>
+                                      )}
+                                      <span className="eco-revised-label">Revised ship date</span>
+                                      <strong>{so.revised_projected_ship_date || "Estimate pending"}</strong>
                                     </span>
                                     {slip != null && slip > 0 && <span className="mono" style={{ color: "var(--warn-ink)" }}>{countOf(slip, "day")} later</span>}
                                   </div>
@@ -4379,7 +4392,7 @@ export function EcoDetailDrawer({
                   {directBuildWorkOrders.length > 0 && (
                     <div className="eco-checklist" data-testid="eco-direct-build-wos">
                       {directBuildWorkOrders.map((wo) => (
-                        <label key={wo.id} className="eco-check">
+                        <label key={wo.id} className="eco-check eco-work-order">
                           {canPushNow && (
                             <input
                               type="checkbox"
@@ -4390,7 +4403,7 @@ export function EcoDetailDrawer({
                             />
                           )}
                           <RecordLink kind="work_order" id={wo.id} onOpen={onClose} />
-                          <span className="mono">
+                          <span className="mono eco-build-part">
                             {wo.item_id} {formatRevDisplay(wo.revision)} · {wo.qty_ordered}
                           </span>
                           <span className="eco-check-by">{formatStatusLabel(wo.status || "open")}</span>
