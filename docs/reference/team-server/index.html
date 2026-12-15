@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-Hosted Team Server Deployment · bomcad reference</title>
+<meta name="description" content="Self-host Bomcad for a team with Docker Compose and Caddy automatic HTTPS or standalone server archives (prebuilt packages start with release 2.1.0).">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="../../brand/favicon-180.png">
+<link rel="stylesheet" href="../../site.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site">
+<div class="bar">
+<a class="brand" href="../../"><img src="../../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">Bomcad home</span></a>
+<a class="mobile-dl" href="../../#get">Download</a>
+<nav aria-label="Site"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/" aria-current="page">Reference</a><a href="../../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a class="nav-cta" href="../../#get">Download</a></nav>
+</div>
+</header>
+<main id="content" class="reference">
+<p class="crumbs"><a href="../">Reference</a></p>
+<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#option-1-docker-compose--caddy-automatic-https-recommended">Option 1: Docker Compose + Caddy Automatic HTTPS (Recommended)</a></li><li><a href="#option-2-prebuilt-standalone-server-archive-starting-with-release-210">Option 2: Prebuilt Standalone Server Archive (Starting with Release 2.1.0)</a></li><li><a href="#building-ahead-of-release-210">Building Ahead of Release 2.1.0</a></li></ol></nav>
+<article>
+<h1 id="self-hosted-team-server-deployment">Self-Hosted Team Server Deployment</h1>
+<p>Run a shared Bomcad workspace for your team: use Docker Compose with Caddy for automatic HTTPS, or run a standalone server archive behind your existing reverse proxy.</p>
+<p><strong>Release availability:</strong> Prebuilt multi-arch Docker images (<code>ghcr.io/derekbreden/bomcad</code>) and standalone server archives (<code>bomcad-server-*</code> with <code>SHA256SUMS.txt</code>) publish automatically starting with release <strong>2.1.0</strong>. Until <strong>2.1.0</strong> is tagged, teams testing the server ahead of release can build the binary from source (<code>cargo build --release -p bomcad --bin bomcad</code>). Once <strong>2.1.0</strong> publishes, both options below pull ready-made artifacts with no local compiler.</p>
+<h2 id="option-1-docker-compose--caddy-automatic-https-recommended"><a class="anchor" href="#option-1-docker-compose--caddy-automatic-https-recommended">Option 1: Docker Compose + Caddy Automatic HTTPS (Recommended)</a></h2>
+<p><code>bomcad</code> runs on an internal Docker network (not exposed on plain HTTP), fronted by Caddy on ports 80 and 443 with automatic TLS certificates and persistent SQLite storage in the <code>bomcad_data</code> volume. No Git clone is required — download the three Compose files into a new folder:</p>
+<pre><code class="language-sh"># macOS / Linux (pulls ghcr.io/derekbreden/bomcad once release 2.1.0 publishes)
+mkdir -p bomcad-server &amp;&amp; cd bomcad-server
+BASE="https://raw.githubusercontent.com"
+DIR="derekbreden/bomcad/main/deploy"
+for f in docker-compose.yml Caddyfile .env.example; do
+  curl -fsSLO "$BASE/$DIR/$f"
+done
+cp .env.example .env
+# Edit .env and set BOMCAD_DOMAIN=erp.yourcompany.com (or keep localhost for local testing)
+docker compose up -d</code></pre>
+<p>Open <code>https://&lt;BOMCAD_DOMAIN&gt;</code> in your browser and register the first Administrator account.</p>
+<ul><li><strong>Public domain:</strong> Point an <code>A</code> / <code>AAAA</code> DNS record for <code>BOMCAD_DOMAIN</code> to your host with ports <code>80</code> and <code>443</code> reachable; Caddy provisions and renews Let's Encrypt HTTPS automatically.</li>
+<li><strong>Private LAN hostname without public DNS:</strong> Uncomment <code>tls internal</code> in <code>Caddyfile</code> and restart Caddy (<code>docker compose restart caddy</code>). Because internal certificates are issued by Caddy's local certificate authority, each teammate's browser will show a certificate prompt on a private LAN until you trust Caddy's root certificate on their machine (or use a public domain for automatic Let's Encrypt HTTPS).</li>
+<li><strong>Backups &amp; restore:</strong> All company workspaces (<code>workspace.sqlite</code>) and user accounts (<code>auth.sqlite</code>) live under <code>/data/.bomcad/</code> inside the <code>bomcad_data</code> volume. Admins and Accountants can export any company as a <code>.tar.gz</code> archive from <strong>Download backup</strong> in the bottom status bar or <strong>Backup &amp; Restore</strong> in the top-right user menu, and Admins can restore an archive from the same menu (Bomcad saves an automatic safety snapshot before restoring).</li>
+<li><strong>Upgrades (2.1.0+):</strong> Pull the newer image and recreate the service:</li></ul>
+<pre><code class="language-sh">docker compose pull &amp;&amp; docker compose up -d</code></pre>
+<h2 id="option-2-prebuilt-standalone-server-archive-starting-with-release-210"><a class="anchor" href="#option-2-prebuilt-standalone-server-archive-starting-with-release-210">Option 2: Prebuilt Standalone Server Archive (Starting with Release 2.1.0)</a></h2>
+<p>Starting with release <strong>2.1.0</strong>, download the archive for your host from <a href="https://github.com/derekbreden/bomcad/releases">GitHub Releases</a> and verify its checksum with <code>SHA256SUMS.txt</code>:</p>
+<ul><li>macOS (Apple Silicon): <code>bomcad-server-macos-aarch64.tar.gz</code></li>
+<li>macOS (Intel): <code>bomcad-server-macos-x86_64.tar.gz</code></li>
+<li>Linux (x86_64): <code>bomcad-server-linux-x86_64.tar.gz</code></li>
+<li>Linux (ARM64): <code>bomcad-server-linux-aarch64.tar.gz</code></li>
+<li>Windows (x86_64): <code>bomcad-server-windows-x86_64.zip</code></li></ul>
+<p>Each archive bundles the standalone <code>bomcad</code> binary (with the web app embedded) alongside the replaceable LGPL-2.1 <code>step/</code> assets. Start it behind your reverse proxy with multi-user auth enabled:</p>
+<pre><code class="language-sh">tar -xzf bomcad-server-linux-x86_64.tar.gz
+cd bomcad-server-linux-x86_64
+BOMCAD_AUTH_MODE=multi_user \
+BOMCAD_SECURE_COOKIES=true \
+BOMCAD_CORS_ORIGINS="https://erp.yourcompany.com" \
+  ./bomcad serve --workspace /var/lib/bomcad --host 127.0.0.1 --port 3480</code></pre>
+<h2 id="building-ahead-of-release-210"><a class="anchor" href="#building-ahead-of-release-210">Building Ahead of Release 2.1.0</a></h2>
+<p>Before release <strong>2.1.0</strong> publishes prebuilt images and archives, teams testing the multi-user server can build from source (requires Git, Rust, a C/C++ build toolchain, and Node.js 22):</p>
+<pre><code class="language-sh">git clone https://github.com/derekbreden/bomcad.git &amp;&amp; cd bomcad
+(cd web/app &amp;&amp; npm ci &amp;&amp; npm run build)
+cargo build --release --locked -p bomcad --bin bomcad
+BOMCAD_AUTH_MODE=multi_user \
+BOMCAD_SECURE_COOKIES=true \
+BOMCAD_CORS_ORIGINS="https://erp.yourcompany.com" \
+  ./target/release/bomcad serve --workspace /var/lib/bomcad --host 127.0.0.1 --port 3480</code></pre>
+<p class="source">This page is <a href="https://github.com/derekbreden/bomcad/blob/main/deploy/README.md"><code>deploy/README.md</code></a>, rendered.</p>
+</article>
+</main>
+<footer class="site">
+<div class="bar">
+<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../personas/">Examples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
+</div>
+</footer>
+</body>
+</html>

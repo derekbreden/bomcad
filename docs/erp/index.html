@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workflows · Bomcad</title>
-<meta name="description" content="How Books, Operations, and Engineering connect inside Bomcad: checkbook and tax reports, MRP planning, sales orders, 3D parts, and issues.">
+<meta name="description" content="Explore how Engineering, Operations, Sales, Issues, and Books work together inside Bomcad: 3D PDM & ECO CCB, MRP & Purchasing, 3D Configurator & CRM, and PcMars/QuickBooks accounting.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -31,27 +31,115 @@
   <section class="page-head" aria-labelledby="wf-title">
     <div class="wrap">
       <p class="eyebrow">Workflows</p>
-      <h1 id="wf-title">Inside Books, Operations, and Engineering.</h1>
-      <p class="lead">One ledger, one part catalog, and one order history. Start with the area you need today and enable the rest later with no migration.</p>
+      <h1 id="wf-title">Inside Engineering, Operations, Sales, and Books.</h1>
+      <p class="lead">One ledger, one part catalog, and one order history. Turn Engineering, Operations, or Books on as you need them with no migration.</p>
       <nav class="page-nav" aria-label="Workflow sections">
-        <a class="pill-link" href="#books">Books</a>
-        <a class="pill-link" href="#planning">Planning</a>
-        <a class="pill-link" href="#sales">Sales &amp; Orders</a>
-        <a class="pill-link" href="#cad">Parts &amp; 3D</a>
+        <a class="pill-link" href="#cad">Engineering &amp; 3D</a>
+        <a class="pill-link" href="#planning">Operations &amp; Purchasing</a>
+        <a class="pill-link" href="#sales">Sales &amp; 3D CPQ</a>
+        <a class="pill-link" href="#books">Books &amp; Tax</a>
         <a class="pill-link" href="#issues">Issues</a>
-        <a class="pill-link" href="#sap">Coming from SAP</a>
+        <a class="pill-link" href="#migrate">SAP, PcMars &amp; QuickBooks</a>
       </nav>
     </div>
   </section>
 
-  <section id="books" class="band" aria-labelledby="books-title">
+  <section id="cad" class="band" aria-labelledby="cad-title">
     <div class="wrap">
       <div class="chapter-top">
         <div>
-          <p class="eyebrow">Books</p>
+          <p class="eyebrow">Engineering &amp; 3D</p>
+          <h2 id="cad-title">Inspect 3D assemblies beside BOMs, PDM Vault, and ECO sign-offs.</h2>
+        </div>
+        <p class="soft">Upload SolidWorks STEP, 3MF, glTF, STL, and OBJ models alongside multi-level BOMs, fit checks, and a PDM Vault that enforces approved ECOs and Change Control Board (CCB) sign-offs before controlled drawings release. Track Quality NCRs, 8D CAPAs, FAI plans, and calibrated gauges in the same workspace.</p>
+      </div>
+      <figure style="margin:0">
+        <div class="frame">
+          <picture>
+            <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/example-sunpulse-mobile-dark.webp">
+            <source media="(max-width: 40rem)" srcset="../images/app/example-sunpulse-mobile-light.webp">
+            <source media="(prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-dark.webp">
+            <img src="../images/app/eng-3d-studio-light.webp" width="1600" height="1000" loading="lazy"
+                 alt="Parts and 3D viewport showing the Ranch Water Monitor assembly with component tree, inch or millimeter dimensions, BOM, and Drawings Vault.">
+          </picture>
+        </div>
+        <figcaption class="shot-caption">Inspect bounding dimensions, sub-parts, and revision state next to BOMs, drawings, and clearance checks.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="planning" class="band band--sunk" aria-labelledby="planning-title">
+    <div class="wrap">
+      <div class="chapter-top">
+        <div>
+          <p class="eyebrow">Operations &amp; Purchasing</p>
+          <h2 id="planning-title">Spot shortages across plants, expedite POs, and track quarantined stock.</h2>
+        </div>
+        <p class="soft">Triage past-due supply and safety-stock breaches across plants, convert planned orders into builds, purchase orders, or stock transfers, submit Non-Stock requisitions, route cross-department Escalations, and see unrestricted stock separated from quality quarantine before issuing work orders.</p>
+      </div>
+
+      <div class="chapter-bar">
+        <div class="sub-tabs" role="tablist" aria-label="Operations views">
+          <button type="button" role="tab" aria-selected="true" data-ops-view="planning">Planning &amp; MRP</button>
+          <button type="button" role="tab" aria-selected="false" data-ops-view="inventory">Purchasing &amp; Inventory</button>
+        </div>
+      </div>
+
+      <figure style="margin:0">
+        <div class="frame">
+          <picture id="ops-picture">
+            <source id="ops-src-mobile-dark" media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/ops-planning-mobile-dark.webp">
+            <source id="ops-src-mobile-light" media="(max-width: 40rem)" srcset="../images/app/ops-planning-mobile-light.webp">
+            <source id="ops-src-dark" media="(prefers-color-scheme: dark)" srcset="../images/app/ops-planning-dark.webp">
+            <img id="ops-img" src="../images/app/ops-planning-light.webp" width="1600" height="1000" loading="lazy"
+                 alt="Planning and MRP exceptions view showing critical shortages across two plants with rescheduling and conversion actions.">
+          </picture>
+        </div>
+        <figcaption class="shot-caption" id="ops-caption">Filter exceptions by plant or planner to reschedule late supply and convert planned orders before assembly starts.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="sales" class="band" aria-labelledby="sales-title">
+    <div class="wrap">
+      <div class="chapter-top">
+        <div>
+          <p class="eyebrow">Sales &amp; 3D CPQ (in Operations)</p>
+          <h2 id="sales-title">Configure 3D products live, quote from price lists, and run route billing.</h2>
+        </div>
+        <p class="soft">Keep contacts in Customer 360 CRM, price quotes from multi-tier Price Lists with margin floors, configure engineered assemblies in 3D with automatic rule checks, inspect cross-plant stock, clear blocked orders, or queue completed service visits for weekly batch route billing straight into Books.</p>
+      </div>
+
+      <div class="chapter-bar">
+        <div class="sub-tabs" role="tablist" aria-label="Sales views">
+          <button type="button" role="tab" aria-selected="true" data-sales-view="orders">Sales Orders &amp; Blockers</button>
+          <button type="button" role="tab" aria-selected="false" data-sales-view="configurator">3D Configurator (CPQ)</button>
+        </div>
+      </div>
+
+      <figure style="margin:0">
+        <div class="frame">
+          <picture id="sales-picture">
+            <source id="sales-src-mobile-dark" media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/sales-mobile-dark.webp">
+            <source id="sales-src-mobile-light" media="(max-width: 40rem)" srcset="../images/app/sales-mobile-light.webp">
+            <source id="sales-src-dark" media="(prefers-color-scheme: dark)" srcset="../images/app/sales-orders-dark.webp">
+            <img id="sales-img" src="../images/app/sales-orders-light.webp" width="1600" height="1000" loading="lazy"
+                 alt="Sales Orders workbench showing open backlog, blocked status filter, Quotes, Escalations, Configurator, Customer 360 CRM, Check availability, and Price Lists.">
+          </picture>
+        </div>
+        <figcaption class="shot-caption" id="sales-caption">Flag missing shipping details or partial stock on every order, check multi-plant availability, and clear blockers before shipping.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="books" class="band band--sunk" aria-labelledby="books-title">
+    <div class="wrap">
+      <div class="chapter-top">
+        <div>
+          <p class="eyebrow">Books &amp; Tax</p>
           <h2 id="books-title">Double-entry accounting built for daily cash flow and tax time.</h2>
         </div>
-        <p class="soft">Record checks, bank CSV imports, split loan payments, invoices, and bills in one register. Toggle Profit &amp; Loss, Schedule F, and Balance Sheet reports between cash and accrual for year-end review.</p>
+        <p class="soft">Record checks, bank CSV imports, receipt photos, split loan payments, customer invoices, and vendor bills in one register. Import prior ledgers from PcMars CSV or QuickBooks (IIF, CSV, JSON, or ZIP) with automatic $0.00 balance tie-out, toggle Profit &amp; Loss, Schedule F, and Balance Sheet reports between cash and accrual, and back up or restore anytime from the bottom bar or top-right user menu.</p>
       </div>
 
       <div class="chapter-bar">
@@ -68,80 +156,10 @@
             <source id="books-src-mobile-light" media="(max-width: 40rem)" srcset="../images/app/books-mobile-light.webp">
             <source id="books-src-dark" media="(prefers-color-scheme: dark)" srcset="../images/app/books-reports-dark.webp">
             <img id="books-img" src="../images/app/books-reports-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Reports and CPA view showing Cash Basis Income Statement with CSV export, Print, and Send to CPA.">
+                 alt="Reports and CPA view showing Cash Basis Income Statement with Schedule F, Balance Sheet, CSV export, Print, and Send to CPA.">
           </picture>
         </div>
         <figcaption class="shot-caption" id="books-caption">Switch any statement between cash and accrual basis, then print or export a CPA packet.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section id="planning" class="band band--sunk" aria-labelledby="planning-title">
-    <div class="wrap">
-      <div class="chapter-top">
-        <div>
-          <p class="eyebrow">Operations · Planning</p>
-          <h2 id="planning-title">Spot shortages across plants and convert planned orders.</h2>
-        </div>
-        <p class="soft">Triage past-due supply, shortages, and safety-stock breaches by plant or planner. Convert planned orders into work orders, purchase orders, or stock transfers while keeping the customer order link intact.</p>
-      </div>
-      <figure style="margin:0">
-        <div class="frame">
-          <picture>
-            <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/ops-planning-mobile-dark.webp">
-            <source media="(max-width: 40rem)" srcset="../images/app/ops-planning-mobile-light.webp">
-            <source media="(prefers-color-scheme: dark)" srcset="../images/app/ops-planning-dark.webp">
-            <img src="../images/app/ops-planning-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Planning and MRP exceptions view showing critical shortages across two plants with rescheduling actions.">
-          </picture>
-        </div>
-        <figcaption class="shot-caption">Filter exceptions by plant or planner to reschedule late supply before assembly starts.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section id="sales" class="band" aria-labelledby="sales-title">
-    <div class="wrap">
-      <div class="chapter-top">
-        <div>
-          <p class="eyebrow">Operations · Sales &amp; Orders</p>
-          <h2 id="sales-title">Check availability while quoting and clear order blockers.</h2>
-        </div>
-        <p class="soft">Build quotes from customer price lists and multi-plant stock. When an order is missing a shipping address, billing info, or full inventory, the order panel shows each blocker next to the action that clears it.</p>
-      </div>
-      <figure style="margin:0">
-        <div class="frame">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="../images/app/sales-drawer-dark.webp">
-            <img src="../images/app/sales-drawer-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Sales Orders workspace with the side detail panel listing missing addresses and a partial stock shortfall.">
-          </picture>
-        </div>
-        <figcaption class="shot-caption">Missing addresses and partial stock shortfalls appear next to the order with options to update, split lines, or check another plant.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section id="cad" class="band band--sunk" aria-labelledby="cad-title">
-    <div class="wrap">
-      <div class="chapter-top">
-        <div>
-          <p class="eyebrow">Engineering · Parts &amp; 3D</p>
-          <h2 id="cad-title">Inspect 3D assemblies next to BOMs and revision changes.</h2>
-        </div>
-        <p class="soft">Open STEP, 3MF, glTF, STL, and OBJ models in the same catalog that tracks part revisions, multi-level bills of materials, drawings, fit clearances, and formal engineering change orders.</p>
-      </div>
-      <figure style="margin:0">
-        <div class="frame">
-          <picture>
-            <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/example-sunpulse-mobile-dark.webp">
-            <source media="(max-width: 40rem)" srcset="../images/app/example-sunpulse-mobile-light.webp">
-            <source media="(prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-dark.webp">
-            <img src="../images/app/eng-3d-studio-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Parts and 3D viewport showing the Ranch Water Monitor assembly with component tree and inch or millimeter dimensions.">
-          </picture>
-        </div>
-        <figcaption class="shot-caption">Engineers inspect bounding dimensions, sub-parts, and revision status in the same view as the BOM and drawing vault.</figcaption>
       </figure>
     </div>
   </section>
@@ -150,7 +168,7 @@
     <div class="wrap">
       <div class="chapter-top">
         <div>
-          <p class="eyebrow">Operations · Issues</p>
+          <p class="eyebrow">Issues (in Operations)</p>
           <h2 id="issues-title">Track shop, quality, and revision work on one sprint board.</h2>
         </div>
         <p class="soft">Organize tolerance investigations, design updates, and qualification tests across workflow columns with WIP limits, due dates, and links straight to the parts, ECOs, and work orders they affect.</p>
@@ -163,17 +181,17 @@
                  alt="Issues sprint Kanban board with eight cards across Triage, Investigating, In Design, and Verification columns.">
           </picture>
         </div>
-        <figcaption class="shot-caption">Drag work across sprint columns with WIP limits and click any card to jump to its linked part or work order.</figcaption>
+        <figcaption class="shot-caption">Drag work across workflow columns with WIP limits and click any card to jump to its linked part, ECO, or work order.</figcaption>
       </figure>
     </div>
   </section>
 
-  <section id="sap" class="band band--sunk" aria-labelledby="sap-title">
+  <section id="migrate" class="band band--sunk" aria-labelledby="migrate-title">
     <div class="wrap">
       <div class="band-head">
-        <p class="eyebrow">Coming from SAP</p>
-        <h2 id="sap-title">Where familiar SAP tasks live in Bomcad.</h2>
-        <p>Bomcad uses plain English screen names by default. If your team already works in SAP S/4HANA, this table maps common tasks to their Bomcad screens, and you can show transaction codes next to screen names in Settings.</p>
+        <p class="eyebrow">Migrating existing records</p>
+        <h2 id="migrate-title">Moving from PcMars, QuickBooks, or SAP.</h2>
+        <p>Import farm and small-business books directly from <strong>PcMars CSV</strong> or <strong>QuickBooks (IIF, CSV, JSON, or ZIP)</strong> inside <strong>Books → Overview</strong> with automatic trial-balance verification. For teams coming from SAP S/4HANA, Bomcad uses plain English screen names by default, and you can turn on <strong>Show SAP transaction codes</strong> anytime from the <strong>top-right user menu</strong>.</p>
       </div>
       <div class="table-scroll">
         <table class="clean-table">
@@ -196,12 +214,17 @@
               <td><code>MD04</code>, <code>MD07</code>, <code>MD01N</code></td>
             </tr>
             <tr>
-              <td>Work orders, capacity &amp; job costing</td>
+              <td>Purchasing, PO expediting &amp; Non-Stock PRs</td>
+              <td>Operations → Purchasing, Parts &amp; Inventory</td>
+              <td><code>ME51N</code>, <code>ME21N</code>, <code>MIGO</code></td>
+            </tr>
+            <tr>
+              <td>Work orders, capacity &amp; shop floor</td>
               <td>Operations → Work Orders &amp; Shop</td>
               <td><code>CO01</code>, <code>COHV</code>, <code>CM25</code></td>
             </tr>
             <tr>
-              <td>Customer orders, pricing &amp; availability</td>
+              <td>Customer orders, price lists &amp; availability</td>
               <td>Operations → Sales &amp; Orders</td>
               <td><code>VA01</code>, <code>CO09</code>, <code>VK11</code></td>
             </tr>
@@ -229,8 +252,8 @@
     <div class="wrap">
       <div class="band-head" style="margin-bottom:1.4rem">
         <p class="eyebrow">Try Bomcad</p>
-        <h2 id="wf-try-title">Download the desktop app or explore the sample companies.</h2>
-        <p>Every installer includes five editable sample companies so you can test these screens locally before adding your own business.</p>
+        <h2 id="wf-try-title">Install the desktop app, deploy a team server, or try a sample.</h2>
+        <p>Five editable sample companies are built in so you can test every workbench locally before importing your own records.</p>
       </div>
       <div class="actions" style="margin-top:0">
         <a class="button" href="../#get">Download Bomcad</a>
@@ -257,42 +280,85 @@
 </footer>
 
 <script type="module">
-const BOOKS_VIEWS = {
+function bindSwitcher(btnAttr, views, ids) {
+  const btns = [...document.querySelectorAll(`[${btnAttr}]`)];
+  const srcMobDark = document.getElementById(ids.mobDark);
+  const srcMobLight = document.getElementById(ids.mobLight);
+  const srcDark = document.getElementById(ids.dark);
+  const img = document.getElementById(ids.img);
+  const cap = document.getElementById(ids.cap);
+  btns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute(btnAttr);
+      const item = views[key];
+      if (!item) return;
+      btns.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+      if (srcMobDark) srcMobDark.srcset = item.mobileDark || item.dark;
+      if (srcMobLight) srcMobLight.srcset = item.mobileLight || item.light;
+      srcDark.srcset = item.dark;
+      img.src = item.light;
+      img.alt = item.alt;
+      cap.textContent = item.caption;
+    });
+  });
+}
+
+bindSwitcher("data-ops-view", {
+  planning: {
+    light: "../images/app/ops-planning-light.webp",
+    dark: "../images/app/ops-planning-dark.webp",
+    mobileLight: "../images/app/ops-planning-mobile-light.webp",
+    mobileDark: "../images/app/ops-planning-mobile-dark.webp",
+    alt: "Planning and MRP exceptions view showing critical shortages across two plants with rescheduling and conversion actions.",
+    caption: "Filter exceptions by plant or planner to reschedule late supply and convert planned orders before assembly starts.",
+  },
+  inventory: {
+    light: "../images/app/ops-inventory-light.webp",
+    dark: "../images/app/ops-inventory-dark.webp",
+    mobileLight: "../images/app/ops-inventory-light.webp",
+    mobileDark: "../images/app/ops-inventory-dark.webp",
+    alt: "Parts and Stock on Shelf view showing Purchasing and POs, Non-Stock PRs, multi-plant stock levels, and inter-plant expedite transfer recommendations.",
+    caption: "Track unrestricted shelf stock separately from quarantined lots, issue Non-Stock PRs, and expedite inter-plant transfers.",
+  },
+}, { mobDark: "ops-src-mobile-dark", mobLight: "ops-src-mobile-light", dark: "ops-src-dark", img: "ops-img", cap: "ops-caption" });
+
+bindSwitcher("data-sales-view", {
+  orders: {
+    light: "../images/app/sales-orders-light.webp",
+    dark: "../images/app/sales-orders-dark.webp",
+    mobileLight: "../images/app/sales-mobile-light.webp",
+    mobileDark: "../images/app/sales-mobile-dark.webp",
+    alt: "Sales Orders workbench showing open backlog, blocked status filter, Quotes, Escalations, Configurator, Customer 360 CRM, Check availability, and Price Lists.",
+    caption: "Flag missing shipping info or partial stock on every order with one-click resolution, availability checks, and escalations.",
+  },
+  configurator: {
+    light: "../images/app/sales-configurator-light.webp",
+    dark: "../images/app/sales-configurator-dark.webp",
+    mobileLight: "../images/app/sales-mobile-light.webp",
+    mobileDark: "../images/app/sales-mobile-dark.webp",
+    alt: "3D Product Configurator showing live proportional hydraulic valve options, fit rule validation, $590 unit price, 27.9% gross margin, and 3D assembly preview.",
+    caption: "Validate engineering rules and gross margin live in 3D, then save straight to a customer quote or sales order.",
+  },
+}, { mobDark: "sales-src-mobile-dark", mobLight: "sales-src-mobile-light", dark: "sales-src-dark", img: "sales-img", cap: "sales-caption" });
+
+bindSwitcher("data-books-view", {
   reports: {
     light: "../images/app/books-reports-light.webp",
     dark: "../images/app/books-reports-dark.webp",
     mobileLight: "../images/app/books-mobile-light.webp",
     mobileDark: "../images/app/books-mobile-dark.webp",
-    alt: "Reports and CPA view showing Cash Basis Income Statement with CSV export, Print, and Send to CPA.",
+    alt: "Reports and CPA view showing Cash Basis Income Statement with Schedule F, Balance Sheet, CSV export, Print, and Send to CPA.",
     caption: "Switch any statement between cash and accrual basis, then print or export a CPA packet.",
   },
   checkbook: {
     light: "../images/app/books-checkbook-light.webp",
     dark: "../images/app/books-checkbook-dark.webp",
-    mobileLight: "../images/app/books-checkbook-light.webp",
-    mobileDark: "../images/app/books-checkbook-dark.webp",
+    mobileLight: "../images/app/books-mobile-light.webp",
+    mobileDark: "../images/app/books-mobile-dark.webp",
     alt: "Checkbook register showing Farm Checking balance, quick entry row, and split loan and settlement entries.",
     caption: "Everyday cash flow stays in one register while debits, credits, and split lines balance underneath.",
   },
-};
-const btns = [...document.querySelectorAll("[data-books-view]")];
-const srcMobDark = document.getElementById("books-src-mobile-dark");
-const srcMobLight = document.getElementById("books-src-mobile-light");
-const srcDark = document.getElementById("books-src-dark");
-const img = document.getElementById("books-img");
-const cap = document.getElementById("books-caption");
-btns.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const item = BOOKS_VIEWS[btn.dataset.booksView];
-    btns.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-    srcMobDark.srcset = item.mobileDark;
-    srcMobLight.srcset = item.mobileLight;
-    srcDark.srcset = item.dark;
-    img.src = item.light;
-    img.alt = item.alt;
-    cap.textContent = item.caption;
-  });
-});
+}, { mobDark: "books-src-mobile-dark", mobLight: "books-src-mobile-light", dark: "books-src-dark", img: "books-img", cap: "books-caption" });
 </script>
 </body>
 </html>

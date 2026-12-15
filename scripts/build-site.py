@@ -47,10 +47,11 @@ STATIC_TOOL_PAGES = [
 ]
 
 ERP_PAGES = [
-    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "Workspace architecture", "How company SQLite files, event logs, multi-plant inventory, and regional tax rules are structured."),
+    ("team-server", "deploy/README.md", "Team server & Docker deployment", "Self-host Bomcad for a team with Docker Compose and Caddy automatic HTTPS or standalone server archives (prebuilt packages start with release 2.1.0)."),
+    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "Workspace architecture", "How company databases, event logs, multi-plant inventory, and regional tax rules are structured."),
     ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP crosswalk", "Mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens."),
-    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "Accounting & storage layout", "Double-entry ledger accounts, append-only journal storage, approval queues, and SQLite backup files."),
-    ("server-api", "contracts/README.md", "Local HTTP & OData API", "Hosting bomcad serve behind TLS or a VPN, REST and OData endpoints, session auth, and OpenAPI schema."),
+    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "Accounting & storage layout", "Double-entry ledger accounts, append-only journal storage, approval queues, and portable .tar.gz backups."),
+    ("server-api", "contracts/README.md", "Local HTTP & OData API", "REST and OData endpoints, session auth, hosting flags, and OpenAPI schema."),
 ]
 
 PAGES = CAD_PAGES + TOOL_PAGES + ERP_PAGES
@@ -437,7 +438,7 @@ def reference_index():
 <div class="wrap">
 <p class="eyebrow">Documentation</p>
 <h1 id="ref-title">Reference</h1>
-<p class="lead">Technical manuals for Bomcad file formats, accounting storage, command-line usage, and network hosting on macOS, Windows, and Linux.</p>
+<p class="lead">Manuals for team server deployment, accounting storage, 3D file formats, command-line tools, and optional AI assistant integrations.</p>
 </div>
 </section>
 <div class="ref-wrap">

@@ -322,6 +322,40 @@ footer.site a:hover { color: var(--ink); text-decoration: underline; }
 /* Cards & Grids */
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.2rem; }
+.grid-4 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.2rem; }
+.guide-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1.5rem 0 2.5rem; }
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 1.1rem 1.25rem;
+  border: 1px solid var(--rule);
+  border-radius: 0.65rem;
+  background: var(--panel);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.guide-card:hover { border-color: var(--accent-border); background: var(--sunk); text-decoration: none; }
+.guide-card strong { font-size: 0.96rem; font-weight: 580; color: var(--ink); }
+.guide-card span { font-size: 0.87rem; color: var(--soft); line-height: 1.48; }
+.role-list { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.25rem; }
+.role-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid var(--rule);
+  background: var(--sunk);
+  font-size: 0.77rem;
+  font-weight: 500;
+  color: var(--soft);
+}
+.dev-footnote {
+  margin-top: 1.25rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
 .split { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr); gap: clamp(1.5rem, 4vw, 3rem); align-items: center; }
 
 .card {
@@ -508,6 +542,7 @@ footer.site a:hover { color: var(--ink); text-decoration: underline; }
   font-weight: 540;
 }
 .cmd-block pre { border: 0; border-radius: 0; background: transparent; padding: 0.8rem 0.95rem; }
+.cmd-block pre code { font-size: 0.79rem; }
 .copy-btn {
   border: 1px solid var(--rule-strong);
   background: var(--panel);
@@ -768,13 +803,14 @@ footer.site a:hover { color: var(--ink); text-decoration: underline; }
   .checksum-cmd code { white-space: pre-wrap; overflow-wrap: break-word; font-size: 0.68rem; }
   .checksum-hash { white-space: normal; word-break: break-all; font-size: 0.7rem; }
   .showcase-bar { flex-direction: column; align-items: stretch; gap: 0.45rem; border-bottom: 0; margin-bottom: 0.7rem; }
-  .showcase-tabs { width: 100%; justify-content: space-between; border-bottom: 1px solid var(--rule); gap: 0; }
-  .showcase-tab { padding: 0.5rem 0.25rem; font-size: 0.76rem; }
+  .showcase-tabs { width: 100%; justify-content: space-between; border-bottom: 1px solid var(--rule); gap: 0.35rem; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .showcase-tabs::-webkit-scrollbar { display: none; }
+  .showcase-tab { padding: 0.5rem 0.25rem; font-size: 0.76rem; flex-shrink: 0; }
   .showcase-tab[aria-selected="true"]::after,
   .showcase-tab:first-child[aria-selected="true"]::after { left: 0.25rem; right: 0.25rem; }
   .showcase-tab:first-child[aria-selected="true"]::after { left: 0; }
   .theme-toggle { align-self: flex-end; margin-bottom: 0; }
-  .grid-2, .module-grid { grid-template-columns: minmax(0, 1fr); }
+  .grid-2, .grid-4, .guide-grid, .module-grid { grid-template-columns: minmax(0, 1fr); }
   .clean-table thead { display: none; }
   .clean-table tr { display: block; padding: 0.85rem 1rem; border-bottom: 1px solid var(--rule); }
   .clean-table tr:last-child { border-bottom: 0; }

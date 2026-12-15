@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bomcad · Books, operations, and 3D assemblies in one local app</title>
-<meta name="description" content="Built for small manufacturers, farms, machine shops, and service trades. Keep accounting, orders, production, and 3D CAD assemblies in local files on your computer. Free under the MIT license.">
-<meta property="og:title" content="Bomcad · Books, operations, and 3D assemblies in one local app">
-<meta property="og:description" content="Accounting, production planning, customer orders, issue tracking, and 3D assembly inspection for macOS, Windows, and self-hosted teams.">
-<meta property="og:image" content="https://bomcad.com/images/app/books-checkbook-light.webp">
+<title>Bomcad · Accounting, operations, sales, and 3D engineering in one local workspace</title>
+<meta name="description" content="Built for manufacturers, machine shops, farms, and field trades. Run books, material planning, purchasing, 3D quoting, CAD PDM, and quality on your own computer or office server. Free under the MIT license.">
+<meta property="og:title" content="Bomcad · Accounting, operations, sales, and 3D engineering in one local workspace">
+<meta property="og:description" content="Double-entry books, MRP & purchasing, CRM & 3D configurator, SolidWorks STEP PDM, ECO change control, and quality records on your desktop or self-hosted office server.">
+<meta property="og:image" content="https://bomcad.com/images/app/eng-3d-studio-light.webp">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
 <link rel="stylesheet" href="site.css">
@@ -34,40 +34,39 @@
   <section class="hero" aria-labelledby="hero-title">
     <div class="wrap">
       <div class="hero-copy">
-        <p class="eyebrow">Open source · Works offline</p>
-        <h1 id="hero-title">Books, operations, and 3D&nbsp;assemblies<br class="desktop-br"> in one local app.</h1>
-        <p class="lead">Built for small manufacturers, farms, machine shops, and service trades. Keep accounting, orders, production, and 3D CAD files on your own computer with no cloud subscription. Start with one area and enable the rest when you need them.</p>
+        <p class="eyebrow">Open source · Runs locally · MIT license</p>
+        <h1 id="hero-title">Engineering, operations, sales, and books<br class="desktop-br"> in one local workspace.</h1>
+        <p class="lead">Built for manufacturers, machine shops, farms, and service trades. Keep 3D assemblies, BOMs, MRP planning, purchasing, customer quotes, and double-entry accounting on your own computer or office server with no cloud subscription.</p>
         <div class="hero-actions">
           <a class="button" href="#get">Download Bomcad</a>
           <a class="button quiet" href="erp/">Explore workflows</a>
         </div>
-        <p class="hero-note">Free under the MIT license · macOS (Apple Silicon), Windows 64-bit, or self-hosted from source.</p>
+        <p class="hero-note">Desktop installers for macOS (Apple Silicon) &amp; Windows 64-bit available now · Prebuilt team server packages arrive with release 2.1.0.</p>
       </div>
 
-      <div class="showcase" aria-label="Product screenshots">
+      <div class="showcase" aria-label="Workspace switcher">
         <div class="showcase-bar">
-          <div class="showcase-tabs" role="tablist" aria-label="Choose a screen">
-            <button type="button" class="showcase-tab" role="tab" id="tab-books" aria-selected="true" data-shot="books">Books</button>
-            <button type="button" class="showcase-tab" role="tab" id="tab-planning" aria-selected="false" tabindex="-1" data-shot="planning">Planning</button>
-            <button type="button" class="showcase-tab" role="tab" id="tab-sales" aria-selected="false" tabindex="-1" data-shot="sales">Sales &amp; Orders</button>
-            <button type="button" class="showcase-tab" role="tab" id="tab-cad" aria-selected="false" tabindex="-1" data-shot="cad">Parts &amp; 3D</button>
-            <button type="button" class="showcase-tab" role="tab" id="tab-issues" aria-selected="false" tabindex="-1" data-shot="issues">Issues</button>
+          <div class="showcase-tabs" role="tablist" aria-label="Choose a workspace view">
+            <button type="button" class="showcase-tab" role="tab" id="tab-eng" aria-selected="true" data-shot="eng">Engineering &amp; 3D</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-ops" aria-selected="false" tabindex="-1" data-shot="ops">Operations</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-sales" aria-selected="false" tabindex="-1" data-shot="sales">Sales &amp; CPQ</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-books" aria-selected="false" tabindex="-1" data-shot="books">Books &amp; Tax</button>
           </div>
         </div>
 
         <figure style="margin:0">
           <div class="frame">
             <picture id="showcase-picture">
-              <source id="showcase-src-mobile-dark" media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/books-mobile-dark.webp">
-              <source id="showcase-src-mobile-light" media="(max-width: 40rem)" srcset="images/app/books-mobile-light.webp">
-              <source id="showcase-src-dark" media="(prefers-color-scheme: dark)" srcset="images/app/books-checkbook-dark.webp">
-              <img id="showcase-img" src="images/app/books-checkbook-light.webp" width="1600" height="1000" fetchpriority="high"
-                   alt="Bomcad Books workspace for Cedar Ridge Orchard showing double-entry accounts, running balances, and cash-basis CPA reports.">
+              <source id="showcase-src-mobile-dark" media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/example-sunpulse-mobile-dark.webp">
+              <source id="showcase-src-mobile-light" media="(max-width: 40rem)" srcset="images/app/example-sunpulse-mobile-light.webp">
+              <source id="showcase-src-dark" media="(prefers-color-scheme: dark)" srcset="images/app/eng-3d-studio-dark.webp">
+              <img id="showcase-img" src="images/app/eng-3d-studio-light.webp" width="1600" height="1000" fetchpriority="high"
+                   alt="Bomcad Engineering Parts and 3D view showing the SP-UNIT-01 Ranch Water Monitor 3D assembly, sub-part tree, inch/mm dimensions, and BOM and Drawings Vault tabs.">
             </picture>
           </div>
           <figcaption class="showcase-caption">
-            <span id="showcase-desc">Everyday cash flow, split settlements, and cash or accrual CPA reports in one double-entry ledger.</span>
-            <a class="text-link" id="showcase-link" href="erp/#books">Books workflows →</a>
+            <span id="showcase-desc">Inspect SolidWorks STEP, 3MF, glTF, STL, and OBJ assemblies beside multi-level BOMs, ECO-gated drawings, and quality records.</span>
+            <a class="text-link" id="showcase-link" href="erp/#cad">Engineering &amp; 3D →</a>
           </figcaption>
         </figure>
       </div>
@@ -77,25 +76,30 @@
   <section class="band band--rule" aria-labelledby="areas-title">
     <div class="wrap">
       <div class="band-head">
-        <p class="eyebrow">One shared database</p>
-        <h2 id="areas-title">Three workspace areas built on the same company records.</h2>
-        <p>Every part, customer order, shop job, and journal entry shares one database file. Turn on only the areas your business uses so unused menus stay out of the way.</p>
+        <p class="eyebrow">One shared workspace</p>
+        <h2 id="areas-title">Start with the work you do today, add the rest anytime.</h2>
+        <p>Every part, quote, purchase order, shop job, and journal entry shares one company database. Enable Engineering, Operations (including Purchasing, Sales, and Issues), or Books independently so unused modules stay out of sight.</p>
       </div>
-      <div class="grid-3">
+      <div class="grid-4">
         <article class="card">
-          <h3>Books</h3>
-          <p>Run daily bookkeeping from a checkbook register, import bank CSV statements, track invoices, bills, and equipment loans, and switch statements between cash and accrual for your CPA.</p>
-          <div class="card-foot"><a class="text-link" href="erp/#books">Books workflows →</a></div>
+          <h3>Engineering &amp; 3D</h3>
+          <p>Inspect SolidWorks STEP, 3MF, glTF, STL, and OBJ assemblies right beside multi-level BOMs and clearance checks. Controlled drawings live in a revisioned PDM Vault that requires approved ECO sign-off (CCB) before release, alongside quality NCRs, 8D CAPAs, and calibrated gauges.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#cad">Engineering &amp; 3D →</a></div>
         </article>
         <article class="card">
-          <h3>Operations</h3>
-          <p>Tie inventory, material planning, customer orders, shop work orders, quality holds, and team issues together so shortages and shipment blockers surface before delivery slips.</p>
-          <div class="card-foot"><a class="text-link" href="erp/#planning">Operations workflows →</a></div>
+          <h3>Operations &amp; Purchasing</h3>
+          <p>Spot shortages across multiple plants early and turn planned orders into builds, purchase orders, or stock transfers. Buyers run PO expediting and Non-Stock requisitions beside quarantine-aware inventory, shop work orders, cross-department Escalations, and Issues boards.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#planning">Operations &amp; Purchasing →</a></div>
         </article>
         <article class="card">
-          <h3>Engineering</h3>
-          <p>Inspect STEP, 3MF, glTF, STL, and OBJ assemblies next to multi-level bills of materials, fit clearances, G-code print estimates, and formal revision changes.</p>
-          <div class="card-foot"><a class="text-link" href="erp/#cad">Engineering workflows →</a></div>
+          <h3>Sales &amp; 3D CPQ</h3>
+          <p>Manage accounts in Customer 360 CRM, price quotes from multi-tier Price Lists with margin floors, and configure engineered products live in 3D with automatic fit rules. Check stock across plants while quoting, clear blocked orders, or run batch route billing for service crews.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#sales">Sales &amp; 3D CPQ →</a></div>
+        </article>
+        <article class="card">
+          <h3>Books &amp; Tax</h3>
+          <p>Run daily bookkeeping from a checkbook register with bank CSV imports, receipt photo capture, invoices, vendor bills, and equipment loans. Import prior books from PcMars CSV or QuickBooks (IIF, CSV, JSON, or ZIP) with automatic $0.00 balance tie-out, then export cash or accrual Schedule F and CPA packets.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#books">Books &amp; Tax →</a></div>
         </article>
       </div>
     </div>
@@ -104,28 +108,41 @@
   <section class="band band--sunk" aria-labelledby="deployment-title">
     <div class="wrap">
       <div class="band-head">
-        <p class="eyebrow">Single computer or office team</p>
-        <h2 id="deployment-title">Use the desktop app solo, or host one server for a team.</h2>
-        <p>Both store each company in its own local workspace folder on disk, with no cloud subscription.</p>
+        <p class="eyebrow">Solo desktop or shared office server</p>
+        <h2 id="deployment-title">Run offline on one computer, or host one private server for your team.</h2>
+        <p>Both keep every company on hardware you control, with portable backups and no per-seat cloud fees.</p>
       </div>
       <div class="grid-2">
         <article class="card">
           <h3>Desktop app (one person)</h3>
           <ul class="card-list">
-            <li><strong>No sign-in required:</strong> install the Mac or Windows app and open your company workspaces directly on your computer (stored in your standard app-data folder, outside iCloud Drive or OneDrive).</li>
-            <li><strong>Portable backups &amp; restore:</strong> click <strong>Download backup</strong> in the status bar to save a <code>.tar.gz</code> archive (SQLite database, uploaded CAD files, Drawings &amp; Vault records, and attachments). Restore anytime under <strong>Books → Reports &amp; CPA → Year-end close → Restore backup</strong> (a safety snapshot is saved automatically first).</li>
-            <li><strong>Standalone CAD folders:</strong> back up any separate 3D project folders on your drive with your usual Mac or Windows backup.</li>
+            <li><strong>No account needed:</strong> install on macOS (Apple Silicon) or 64-bit Windows and work offline right away.</li>
+            <li><strong>Portable backups &amp; restore:</strong> export a <code>.tar.gz</code> archive (database, CAD files, Drawings &amp; Vault records, and receipts) from <strong>Download backup</strong> in the bottom status bar or <strong>Backup &amp; Restore</strong> in the top-right user menu. Restoring saves a safety snapshot first.</li>
+            <li><strong>Safe local storage:</strong> company records live in your standard OS app-data folder outside iCloud Drive and OneDrive; keep any separate CAD project folders in your regular computer backups.</li>
           </ul>
           <div class="card-foot"><a class="text-link" href="#get">Desktop installers →</a></div>
         </article>
         <article class="card">
-          <h3>Shared office server (small teams)</h3>
+          <h3>Shared office server (teams)</h3>
           <ul class="card-list">
-            <li><strong>Role-based browser access:</strong> build the <code>bomcad</code> CLI from source on one host so teammates sign in from a browser as Admin, Accountant (Books), Operations, Sales, or Engineer.</li>
-            <li><strong>Backups &amp; restore:</strong> Admins and Accountants can export per-company <code>.tar.gz</code> archives, and Admins can restore them under <strong>Books → Reports &amp; CPA → Year-end close</strong>. Stop <code>bomcad serve</code> before copying the server workspace directory directly so the SQLite database stays consistent.</li>
-            <li><strong>Network safety:</strong> the built-in server speaks plain HTTP on port <code>3480</code>. Keep it bound to <code>127.0.0.1</code> behind a TLS reverse proxy (such as Caddy or nginx), or bind it to a WireGuard/Tailscale VPN address (<code>--host &lt;vpn-ip&gt;</code>) rather than exposing plain HTTP on your office network or the internet. Best set up by someone comfortable with a terminal and proxy or VPN.</li>
+            <li><strong>Browser access with automatic HTTPS:</strong> launch one shared office server with Docker Compose and Caddy, or run a standalone server archive for macOS, Linux, or Windows (prebuilt images and archives publish starting with release 2.1.0). Teammates sign in from any web browser.</li>
+            <li><strong>Role-based permissions &amp; separation of duties:</strong> assign built-in roles so accounting, buying, sales, quality, and engineering keep clear approval boundaries:
+              <div class="role-list" aria-label="Built-in team roles">
+                <span class="role-chip">Admin</span>
+                <span class="role-chip">Accountant</span>
+                <span class="role-chip">Planner</span>
+                <span class="role-chip">Buyer</span>
+                <span class="role-chip">Warehouse</span>
+                <span class="role-chip">Shop Floor</span>
+                <span class="role-chip">Sales</span>
+                <span class="role-chip">Engineer</span>
+                <span class="role-chip">Quality</span>
+                <span class="role-chip">Auditor</span>
+              </div>
+            </li>
+            <li><strong>Team backups &amp; restore:</strong> Admins and Accountants export per-company <code>.tar.gz</code> archives from <strong>Download backup</strong> in the bottom status bar or <strong>Backup &amp; Restore</strong> in the top-right user menu, and Admins restore with an automatic safety snapshot.</li>
           </ul>
-          <div class="card-foot"><a class="text-link" href="reference/server-api/">Local HTTP &amp; OData API →</a></div>
+          <div class="card-foot"><a class="text-link" href="reference/team-server/">Team server guide →</a></div>
         </article>
       </div>
     </div>
@@ -136,20 +153,20 @@
       <div class="band-head">
         <p class="eyebrow">First launch</p>
         <h2 id="onboarding-title">Pick a sample company or start fresh.</h2>
-        <p>Open Bomcad to explore one of five editable sample companies or create a clean workspace for your own business.</p>
+        <p>Open Bomcad to explore one of five editable sample companies or set up a clean workspace for your own business.</p>
       </div>
       <div class="facts-row">
         <div>
-          <strong>One folder per company</strong>
-          <p>Keep separate businesses isolated on disk so each can be backed up, archived, or moved independently.</p>
+          <strong>Tailored to your business</strong>
+          <p>Farm workspaces highlight PcMars and QuickBooks import; manufacturing workspaces open with 3D CAD upload and Parts, BOM, and Stock CSV import.</p>
         </div>
         <div>
-          <strong>Editable sample data</strong>
-          <p>Test farm bookkeeping, hardware 3D and BOMs, CNC quality, route billing, or multi-plant planning before importing your own records.</p>
+          <strong>Five realistic samples included</strong>
+          <p>Test multi-plant MRP and 3D quoting, hardware BOMs, CNC quality plans, route billing, or farm Schedule F books before entering your own data.</p>
         </div>
         <div>
-          <strong>Grow into more areas</strong>
-          <p>Start with Books or Engineering alone, then turn on Operations tools from the sidebar whenever your team needs them.</p>
+          <strong>Isolated company records</strong>
+          <p>Keep multiple entities completely separate so each company can be backed up, archived, or restored independently.</p>
         </div>
       </div>
       <figure id="onboarding-shot" style="margin:0">
@@ -158,13 +175,13 @@
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/onboarding-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="images/app/onboarding-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="images/app/onboarding-dark.webp">
-            <img src="images/app/onboarding-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Bomcad Start Your Workspace screen showing blank business templates and five built-in sample companies.">
+            <img src="images/app/onboarding-light.webp" width="1600" height="1125" loading="lazy"
+                 alt="Bomcad Start Your Workspace screen showing blank business templates, profile-tailored import shortcuts, and five built-in sample companies.">
           </picture>
         </div>
         <figcaption class="showcase-caption">
           <span>Switch between sample companies and your own business anytime from the workspace switcher.</span>
-          <a class="text-link" href="personas/">Preview the sample companies →</a>
+          <a class="text-link" href="personas/">Preview the five sample companies →</a>
         </figcaption>
       </figure>
     </div>
@@ -176,8 +193,8 @@
         <p class="eyebrow">3D inspection</p>
         <h2 id="viewer-title">Inspect 3D assemblies in your browser or desktop app.</h2>
         <p class="soft" style="margin-top:0.75rem">Bomcad imports solid STEP files and loads 3MF, glTF, STL, and OBJ models locally, measures dimensions in inches or millimeters, checks clearance between mating parts, and reads print time and filament usage from G-code and 3MF files.</p>
-        <p class="soft">Click <strong>Explore 3D assembly</strong> to orbit the sample SP&#8209;UNIT&#8209;01 Ranch Water Monitor (pump, bracket, base, and cover) right in your browser, or pick any face or edge to inspect its measurements.</p>
-        <p style="margin-top:1.2rem"><a class="text-link" href="reference/viewer/">Web viewer documentation →</a></p>
+        <p class="soft">Orbit the sample SP&#8209;UNIT&#8209;01 Ranch Water Monitor (pump, bracket, base, and cover) right in your browser, or select any face or edge to read its coordinates and dimensions.</p>
+        <p style="margin-top:1.2rem"><a class="text-link" href="erp/#cad">Engineering &amp; 3D →</a></p>
       </div>
       <div>
         <div class="viewer-box" id="viewer-box">
@@ -198,46 +215,25 @@
     </div>
   </section>
 
-  <section class="band" aria-labelledby="extensible-title">
+  <section id="get" class="band" aria-labelledby="get-title">
     <div class="wrap">
       <div class="band-head">
-        <p class="eyebrow">Automation &amp; opt-in connections</p>
-        <h2 id="extensible-title">Optional command-line tools, remote viewing, and AI assistants.</h2>
-        <p>Bomcad works offline by default. Network features (the local HTTP server, encrypted phone viewing through <code>relay.bomcad.com</code>, and AI assistant tools) stay off until you turn them on.</p>
-      </div>
-      <div class="grid-2">
-        <article class="card">
-          <h3>CLI &amp; HTTP API</h3>
-          <p>Run <code>bomcad serve</code> behind TLS or a VPN to host the web workspace for a team, script BOM rollups and part checks from the terminal, or integrate with the OpenAPI and OData endpoints.</p>
-          <div class="card-foot"><a class="text-link" href="reference/commands/">Command-line reference →</a></div>
-        </article>
-        <article class="card">
-          <h3>Opt-in AI assistant connection</h3>
-          <p>Turn on <strong>Connect Agent</strong> (in Operations or Engineering workspaces) or run <code>bomcad mcp</code> so Claude Code, Codex, or Antigravity can inspect open models and draft purchase orders or journal entries for your approval. Enabling an external assistant sends the open workspace data it reads to that model provider.</p>
-          <div class="card-foot"><a class="text-link" href="reference/agent-tools/">MCP tools reference →</a></div>
-        </article>
-      </div>
-    </div>
-  </section>
-
-  <section id="get" class="band band--sunk" aria-labelledby="get-title">
-    <div class="wrap">
-      <div class="band-head">
-        <p class="eyebrow">Download · MIT License</p>
-        <h2 id="get-title">Download Bomcad or build from source.</h2>
-        <p>Bomcad is under active development: test it alongside your existing accounting records before moving live books over, and export regular backups.</p>
+        <p class="eyebrow">Download &amp; deploy</p>
+        <h2 id="get-title">Install the desktop app or deploy a team server.</h2>
+        <p>Bomcad is free open-source software under active development. Test it alongside your existing accounting records before moving live books over, and export regular backups.</p>
       </div>
       <div class="download-grid">
         <article class="download-card">
-          <h3>Desktop installers (v2.0.1)</h3>
-          <p>Single-user desktop apps for Apple Silicon macOS (45.2&nbsp;MB&nbsp;<code>.dmg</code>) and 64-bit Windows (29.6&nbsp;MB&nbsp;<code>.exe</code>). Runs offline on your machine; command-line tools are built separately from source.</p>
+          <h3>Desktop app (release 2.0.1)</h3>
+          <p>Single-user desktop apps for Apple Silicon macOS (45.2&nbsp;MB&nbsp;<code>.dmg</code>) and 64-bit Windows (29.6&nbsp;MB&nbsp;<code>.exe</code>). Runs completely offline with no sign-in account.</p>
           <div class="download-pills">
             <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_aarch64.dmg">Mac (Apple Silicon .dmg)</a>
             <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_x64-setup.exe">Windows (64-bit .exe)</a>
           </div>
+          <p class="meta-note">Release 2.0.1 desktop installers are unsigned; signed macOS and Windows installers start with release 2.1.0. See <a href="https://github.com/derekbreden/bomcad/releases">all files on GitHub Releases</a> (including <code>.msi</code>).</p>
           <details class="checksums">
-            <summary>Verify SHA-256 checksums before opening</summary>
-            <p class="checksum-note">Run the command for your platform in Terminal (Mac) or PowerShell (Windows) after downloading, and compare the result with the expected hash. <strong>If the hash does not match, delete the file and do not open it.</strong></p>
+            <summary>First-open steps &amp; SHA-256 verification (2.0.1)</summary>
+            <p class="checksum-note">Because 2.0.1 is unsigned, verify your download is intact before opening. <strong>If the hash does not match, delete the file and do not open it.</strong></p>
             <div class="checksum-list">
               <div class="checksum-item">
                 <div class="checksum-row">
@@ -268,32 +264,36 @@
                 </div>
               </div>
             </div>
-          </details>
-          <div class="first-launch">
-            <p class="meta-note"><strong>Allowing the unsigned installer:</strong></p>
-            <ul class="install-steps">
-              <li><strong>macOS:</strong> Open the <code>.dmg</code>, drag <strong>Bomcad</strong> to <strong>Applications</strong>, and try opening it once. Click <strong>Done</strong> on the warning (not Move to Trash), then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</li>
-              <li><strong>Windows:</strong> If your browser warns about the unsigned <code>.exe</code> (Edge: <strong>Keep → Show more → Keep anyway</strong>; Chrome: open <strong>Downloads → Keep dangerous file → Keep anyway</strong>), verify its hash, then run the installer and choose <strong>More info → Run anyway</strong> on SmartScreen.</li>
+            <ul class="install-steps" style="margin-top:0.65rem">
+              <li><strong>macOS:</strong> Open the <code>.dmg</code>, drag <strong>Bomcad</strong> to <strong>Applications</strong>, open it once, click <strong>Done</strong> on the dialog, then click <strong>Open Anyway</strong> under <strong>System Settings → Privacy &amp; Security</strong>.</li>
+              <li><strong>Windows:</strong> Confirm the browser download prompt if shown, verify the SHA-256 hash above, then choose <strong>More info → Run anyway</strong> in Windows SmartScreen.</li>
             </ul>
-            <p class="meta-note">See <a href="support/">Support</a> or <a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1">all release files on GitHub</a> (including <code>.msi</code>).</p>
-          </div>
+          </details>
         </article>
         <article class="download-card">
-          <h3>Build from source (CLI &amp; team server)</h3>
-          <p>Use this path for Linux, Intel Macs, Windows servers, or any shared team server. It builds the <code>bomcad</code> CLI, local web server, and browser interface. Install <strong>Git</strong>, <a href="https://rustup.rs">Rust and Cargo</a>, and your C toolchain (Xcode Command Line Tools on Mac, <code>build-essential</code> on Linux, or Visual Studio Build Tools on Windows), then run:</p>
+          <h3>Shared team server (starting with release 2.1.0)</h3>
+          <p>Host one multi-user workspace with automatic HTTPS using Docker Compose and Caddy. Download the three Compose files into a new folder and start the stack once release 2.1.0 publishes:</p>
           <div class="cmd-block">
             <div class="cmd-head">
-              <span>Terminal</span>
-              <button type="button" class="copy-btn" data-copy-target="cli-install-cmd">Copy</button>
+              <span>Docker Compose + Caddy</span>
+              <button type="button" class="copy-btn" data-copy-target="docker-deploy-cmd">Copy</button>
             </div>
-            <pre><code id="cli-install-cmd">git clone https://github.com/derekbreden/bomcad.git
-cd bomcad
-cargo install --path crates/cli
-bomcad serve --workspace ./my-workspace</code></pre>
+            <pre><code id="docker-deploy-cmd"># macOS / Linux (pulls 2.1.0 image once published)
+mkdir -p bomcad-server &amp;&amp; cd bomcad-server
+BASE="https://raw.githubusercontent.com"
+DIR="derekbreden/bomcad/main/deploy"
+for f in docker-compose.yml Caddyfile .env.example; do
+  curl -fsSLO "$BASE/$DIR/$f"
+done
+cp .env.example .env
+# Set BOMCAD_DOMAIN=erp.yourcompany.com in .env
+docker compose up -d</code></pre>
           </div>
-          <p class="meta-note">Open the local URL printed in your terminal (default <code>http://127.0.0.1:3480</code>). For team access, keep it on <code>127.0.0.1</code> behind a TLS reverse proxy, or pass <code>--host &lt;vpn-ip&gt;</code> on a WireGuard/Tailscale VPN. On first run, create your Admin account to sign in and land on <strong>Start Your Workspace</strong>. See <a href="reference/server-api/">Local HTTP &amp; OData API</a>.</p>
+          <p class="meta-note">Open <code>https://&lt;BOMCAD_DOMAIN&gt;</code> to create your first Admin account. Both the prebuilt Docker image and standalone macOS, Linux, and Windows server archives (with <code>SHA256SUMS.txt</code>) publish starting with release 2.1.0; see the guide for LAN setup or building ahead of 2.1.0.</p>
+          <div class="card-foot" style="padding-top:0.2rem"><a class="text-link" href="reference/team-server/">Team server guide →</a> · <a class="text-link" href="https://github.com/derekbreden/bomcad/releases">GitHub Releases →</a></div>
         </article>
       </div>
+      <p class="dev-footnote">Looking for API documentation, command-line tools, remote phone viewing, or building from source? See <a href="reference/">Reference</a>.</p>
     </div>
   </section>
 </main>
@@ -316,47 +316,45 @@ bomcad serve --workspace ./my-workspace</code></pre>
 
 <script type="module">
 const SHOTS = {
+  eng: {
+    light: "images/app/eng-3d-studio-light.webp",
+    dark: "images/app/eng-3d-studio-dark.webp",
+    mobileLight: "images/app/example-sunpulse-mobile-light.webp",
+    mobileDark: "images/app/example-sunpulse-mobile-dark.webp",
+    alt: "Bomcad Engineering Parts and 3D view showing the SP-UNIT-01 Ranch Water Monitor 3D assembly, sub-part tree, inch/mm dimensions, and BOM and Drawings Vault tabs.",
+    desc: "Inspect SolidWorks STEP, 3MF, glTF, STL, and OBJ assemblies beside multi-level BOMs, ECO-gated drawings, and quality records.",
+    href: "erp/#cad",
+    linkLabel: "Engineering & 3D →",
+  },
+  ops: {
+    light: "images/app/ops-planning-light.webp",
+    dark: "images/app/ops-planning-dark.webp",
+    mobileLight: "images/app/ops-planning-mobile-light.webp",
+    mobileDark: "images/app/ops-planning-mobile-dark.webp",
+    alt: "Bomcad Operations Planning and MRP view showing multi-plant shortage exceptions across Milwaukee and Phoenix plants, Purchasing, Escalations, and suggested build, buy, and transfer orders.",
+    desc: "Spot multi-plant shortages early, run purchasing and expediting, and manage quarantine-aware stock and shop work orders.",
+    href: "erp/#planning",
+    linkLabel: "Operations & Purchasing →",
+  },
+  sales: {
+    light: "images/app/sales-configurator-light.webp",
+    dark: "images/app/sales-configurator-dark.webp",
+    mobileLight: "images/app/sales-mobile-light.webp",
+    mobileDark: "images/app/sales-mobile-dark.webp",
+    alt: "Bomcad Sales and 3D Configurator showing the Proportional Hydraulic Control Valve Series configured live with $590 unit price, 27.9% gross margin, live 3D assembly, and one-click Quote and Order buttons.",
+    desc: "Configure 3D assemblies with live fit rules and margin floors, quote from customer price lists, and clear blocked orders.",
+    href: "erp/#sales",
+    linkLabel: "Sales & 3D CPQ →",
+  },
   books: {
     light: "images/app/books-checkbook-light.webp",
     dark: "images/app/books-checkbook-dark.webp",
     mobileLight: "images/app/books-mobile-light.webp",
     mobileDark: "images/app/books-mobile-dark.webp",
-    alt: "Bomcad Books workspace for Cedar Ridge Orchard showing double-entry accounts, running balances, and cash-basis CPA reports.",
-    desc: "Everyday cash flow, split settlements, and cash or accrual CPA reports in one double-entry ledger.",
+    alt: "Bomcad Books workspace for Cedar Ridge Orchard showing double-entry accounts, running checkbook balance, and cash or accrual CPA reports.",
+    desc: "Run a daily checkbook, import PcMars or QuickBooks records with $0.00 balance tie-out, and export cash or accrual CPA packets.",
     href: "erp/#books",
-    linkLabel: "Books workflows →",
-  },
-  planning: {
-    light: "images/app/ops-planning-light.webp",
-    dark: "images/app/ops-planning-dark.webp",
-    alt: "Bomcad Planning and MRP view showing part shortages across plants and suggested work orders, purchase orders, and stock transfers.",
-    desc: "Spot material shortages across plants early and convert planned orders into builds, buys, or transfers.",
-    href: "erp/#planning",
-    linkLabel: "Planning workflow →",
-  },
-  sales: {
-    light: "images/app/sales-drawer-light.webp",
-    dark: "images/app/sales-drawer-dark.webp",
-    alt: "Bomcad Sales Orders with an open order detail panel showing missing addresses and partial stock resolution links.",
-    desc: "Catch missing shipping addresses and short stock next to the order before a shipment stalls.",
-    href: "erp/#sales",
-    linkLabel: "Sales workflow →",
-  },
-  cad: {
-    light: "images/app/eng-3d-studio-light.webp",
-    dark: "images/app/eng-3d-studio-dark.webp",
-    alt: "Bomcad Engineering Parts and 3D workspace showing the Ranch Water Monitor assembly with sub-part tree and inch or millimeter dimensions.",
-    desc: "Inspect 3D assemblies in inches or millimeters right next to BOMs, drawings, and fit checks.",
-    href: "erp/#cad",
-    linkLabel: "Parts & 3D workflow →",
-  },
-  issues: {
-    light: "images/app/issues-board-light.webp",
-    dark: "images/app/issues-board-dark.webp",
-    alt: "Bomcad Issues sprint Kanban board organizing eight engineering bugs, design changes, and qualification tasks across four workflow columns.",
-    desc: "Move design changes and quality investigations from triage to verification alongside the parts they affect.",
-    href: "erp/#issues",
-    linkLabel: "Issues workflow →",
+    linkLabel: "Books & Tax →",
   },
 };
 

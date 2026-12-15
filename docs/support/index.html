@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Support · Bomcad</title>
-<meta name="description" content="Get help with Bomcad: starting a workspace, backing up local company files, hosting for a team, opening 3D folders, and reporting issues safely.">
+<meta name="description" content="Self-service documentation, setup guides, backup and restore instructions, team server deployment, and troubleshooting for Bomcad.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -30,65 +30,89 @@
 <main id="content">
   <section class="page-head" aria-labelledby="support-title">
     <div class="wrap">
-      <p class="eyebrow">Help &amp; Questions</p>
+      <p class="eyebrow">Documentation &amp; Help</p>
       <h1 id="support-title">Support</h1>
-      <p class="lead">Bomcad is developed in the open on GitHub. Browse common answers below, open a public issue to report a bug, or submit a private security report if you find a vulnerability.</p>
+      <p class="lead">Browse setup guides and troubleshooting answers right here without needing an account. When you run into a bug or want to report a security issue, you can reach the project on GitHub below.</p>
       <div class="actions" style="margin-bottom:0">
-        <a class="button" href="https://github.com/derekbreden/bomcad/issues/new">Open a GitHub issue</a>
-        <a class="button quiet" href="https://github.com/derekbreden/bomcad/security/advisories/new">Report a security issue privately</a>
+        <a class="button" href="#faq">Browse common questions</a>
+        <a class="button quiet" href="../reference/">Documentation &amp; guides</a>
       </div>
     </div>
   </section>
 
   <div class="prose-wrap">
     <div class="prose-body">
-      <h2>Common questions</h2>
+      <h2>Guides</h2>
+      <div class="guide-grid">
+        <a class="guide-card" href="../reference/team-server/">
+          <strong>Team server guide →</strong>
+          <span>Deploy a shared workspace with Docker Compose + Caddy automatic HTTPS or a standalone server archive (starting with release 2.1.0).</span>
+        </a>
+        <a class="guide-card" href="../erp/">
+          <strong>Workflows &amp; migration →</strong>
+          <span>See how Engineering &amp; 3D, Operations &amp; Purchasing, Sales &amp; 3D CPQ, and Books &amp; Tax connect, including PcMars, QuickBooks, and SAP mappings.</span>
+        </a>
+        <a class="guide-card" href="../reference/formats/">
+          <strong>3D file formats &amp; STEP import →</strong>
+          <span>Supported STEP, 3MF, glTF, STL, and OBJ rules plus tips if a CAD export does not triangulate cleanly.</span>
+        </a>
+        <a class="guide-card" href="../personas/">
+          <strong>Sample companies →</strong>
+          <span>Explore the five built-in fictional companies before entering or importing your own business data.</span>
+        </a>
+      </div>
+
+      <h2 id="faq">Common questions</h2>
 
       <details>
-        <summary>Why does macOS or Windows warn on first launch?</summary>
-        <p>Bomcad desktop releases are not yet signed with Apple or Microsoft developer certificates. Check the SHA-256 hash on the <a href="../#get">Download section</a> (using Terminal on Mac or PowerShell on Windows); if the hash does not match, delete the file and do not open it.</p>
+        <summary>Where are my books and records stored, and how do I back them up or restore?</summary>
+        <p>The desktop app saves each company inside your standard OS app-data directory (<code>~/Library/Application Support/com.bomcad.desktop/workspace</code> on macOS; <code>%APPDATA%\com.bomcad.desktop\workspace</code> on Windows), safely outside iCloud Drive and OneDrive.</p>
+        <p>Click <strong>Download backup</strong> in the bottom status bar (or open <strong>Backup &amp; Restore</strong> from the top-right user menu in any area) to export a single <code>.tar.gz</code> archive containing the company database, uploaded CAD files, Drawings &amp; Vault records, and receipt attachments. To restore a saved archive on desktop or as a team server Admin, click <strong>Restore</strong> in the bottom status bar or open <strong>Backup &amp; Restore</strong> from the top-right user menu and select your <code>.tar.gz</code> file; Bomcad automatically saves a pre-restore safety snapshot first. Back up any separate standalone CAD project folders on your drive with your usual Mac or Windows backup.</p>
+      </details>
+
+      <details>
+        <summary>Can multiple people on my team share one workspace?</summary>
+        <p>The Mac and Windows desktop installers are single-user apps. Do <strong>not</strong> place a live company folder inside Dropbox, OneDrive, iCloud Drive, or a shared network drive: concurrent database writes across synced folders can corrupt your records.</p>
+        <p>To share one workspace across a team, deploy the self-hosted server using <strong>Docker Compose + Caddy automatic HTTPS</strong> or a <strong>standalone server archive</strong> for macOS, Linux, or Windows (prebuilt Docker images and standalone server archives publish starting with release 2.1.0). Teammates sign in from any web browser using built-in role accounts (<code>Admin</code>, <code>Accountant</code>, <code>Planner</code>, <code>Buyer</code>, <code>Warehouse</code>, <code>Shop Floor</code>, <code>Sales</code>, <code>Engineer</code>, <code>Quality</code>, or <code>Auditor</code>). See the <a href="../reference/team-server/">Team server guide</a>.</p>
+      </details>
+
+      <details>
+        <summary>How do I import records from PcMars, QuickBooks, or CSV files?</summary>
+        <p>Open <strong>Books → Overview</strong> and choose <strong>Import PcMars or QuickBooks</strong> (also available on the first-launch Setup Guide for Farm workspaces) to import PcMars CSV exports or QuickBooks IIF, CSV, JSON, and ZIP archives with automatic trial-balance verification. For manufacturing parts, bills of materials, and opening stock, open <strong>Operations → Integrations &amp; Import</strong>.</p>
+      </details>
+
+      <details>
+        <summary>How do I show SAP transaction codes next to screen names?</summary>
+        <p>Bomcad uses plain English screen names by default. Click your initials in the <strong>top-right user menu</strong> and turn on <strong>Show SAP transaction codes</strong> to display familiar S/4HANA codes across navigation, quick search, pricing, and quality screens.</p>
+      </details>
+
+      <details>
+        <summary>Why does macOS or Windows warn on first launch (release 2.0.1)?</summary>
+        <p>Release 2.0.1 desktop installers are unsigned; signed macOS and Windows installers start with release 2.1.0. For 2.0.1, open <em>First-open steps &amp; SHA-256 verification</em> in the <a href="../#get">Download section</a> to confirm your download is intact (if the hash does not match, delete the file and do not open it):</p>
         <ul>
-          <li><strong>macOS:</strong> Open the <code>.dmg</code>, drag <strong>Bomcad</strong> to <strong>Applications</strong>, and open it once. Click <strong>Done</strong> on the warning (not Move to Trash), then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</li>
-          <li><strong>Windows:</strong> If your browser warns about the unsigned <code>.exe</code> (Edge: <strong>Keep → Show more → Keep anyway</strong>; Chrome: open <strong>Downloads → Keep dangerous file → Keep anyway</strong>), verify its hash, then run the installer and choose <strong>More info → Run anyway</strong> on SmartScreen.</li>
+          <li><strong>macOS:</strong> Open the <code>.dmg</code>, drag <strong>Bomcad</strong> to <strong>Applications</strong>, open it once, click <strong>Done</strong> on the warning (not Move to Trash), then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</li>
+          <li><strong>Windows:</strong> Confirm the browser download prompt if shown, verify the SHA-256 hash, then run the installer and choose <strong>More info → Run anyway</strong> on SmartScreen.</li>
         </ul>
       </details>
 
       <details>
         <summary>How do I start a new company or try a sample?</summary>
-        <p>When you open Bomcad, you land on <strong>Start Your Workspace</strong>. Pick a business template on the left to start with an empty workspace, or open any built-in sample company on the right to explore populated accounts, parts, and orders. You can switch companies or add another one anytime from the top-left workspace switcher.</p>
-      </details>
-
-      <details>
-        <summary>Where are my books and records stored, and how do I back them up or restore?</summary>
-        <p>The desktop app saves each company in its own local workspace folder inside your standard app-data directory (<code>~/Library/Application Support/com.bomcad.desktop/workspace</code> on macOS; <code>%APPDATA%\com.bomcad.desktop\workspace</code> on Windows), safely outside iCloud Drive and OneDrive.</p>
-        <p>Click <strong>Download backup</strong> in the bottom status bar to export a single <code>.tar.gz</code> archive containing the company SQLite database, uploaded CAD files, Drawings &amp; Vault records, and receipt attachments. To restore a saved archive on desktop (or as a team server Admin), open <strong>Books → Reports &amp; CPA → Year-end close</strong>, click <strong>Restore backup</strong>, and select your <code>.tar.gz</code> file; Bomcad saves a pre-restore safety snapshot automatically before restoring. Back up any separate standalone CAD project folders on your drive with your usual Mac or Windows backup.</p>
-      </details>
-
-      <details>
-        <summary>Can multiple people on my team share one workspace?</summary>
-        <p>The Mac and Windows desktop installers are single-user apps. Do <strong>not</strong> place a live company workspace folder inside Dropbox, OneDrive, iCloud Drive, or a shared network drive: concurrent SQLite writes across synced folders can corrupt your database. To share one workspace across an office team, install Git, Rust, and Cargo on a shared Mac, Windows PC, or Linux host, build the <code>bomcad</code> CLI, and run <code>bomcad serve --workspace ./my-workspace</code>. Keep it bound to <code>127.0.0.1</code> behind a TLS reverse proxy (such as Caddy or nginx), or bind it to a WireGuard/Tailscale VPN address (<code>--host &lt;vpn-ip&gt;</code>) rather than exposing plain HTTP on your office network or the internet. Teammates sign in from a browser as Admin, Accountant (Books), Operations, Sales, or Engineer. See <a href="../reference/server-api/">Local HTTP &amp; OData API</a>.</p>
-      </details>
-
-      <details>
-        <summary>How do I open a folder of 3D CAD files?</summary>
-        <p>Upload STEP, 3MF, glTF, STL, or OBJ files directly into any part under <strong>Engineering → Parts &amp; 3D</strong>, or open a local project folder from the desktop app (<strong>File › Open Folder…</strong>). See <a href="../reference/projects/">Project folders</a> for how <code>bomcad.toml</code> and CAD subfolders work.</p>
-      </details>
-
-      <details>
-        <summary>How do I connect an AI assistant?</summary>
-        <p>Click <strong>Connect Agent</strong> in the bottom bar of Bomcad, or run <code>bomcad mcp</code> from your terminal, to generate the local setup command for Claude Code, Codex, Antigravity, or OpenCode. Connected assistants can read open projects and draft purchase orders or journal entries for your review; they cannot finalize transactions on their own. Data an assistant reads is sent to your chosen model provider. See <a href="../reference/agent-tools/">MCP tools</a>.</p>
+        <p>When you open Bomcad, you land on <strong>Start Your Workspace</strong>. Pick a business template on the left to start with an empty workspace, or open any built-in sample company on the right to explore populated accounts, 3D assemblies, quotes, and orders. You can switch companies or add another one anytime from the top-left workspace switcher.</p>
       </details>
 
       <details>
         <summary>What if a STEP file does not open or looks incomplete?</summary>
-        <p>Bomcad reads AP203, AP214, and AP242 solid models (B-rep geometry). Wireframe-only or surface-only exports without closed solids may not triangulate cleanly. Re-export the file as a solid STEP or 3MF from your CAD package, or check <a href="../reference/formats/">3D file formats</a> for current support notes.</p>
+        <p>Bomcad imports AP203, AP214, and AP242 solid models (B-rep geometry) alongside 3MF, glTF, STL, and OBJ files. Wireframe-only or surface-only exports without closed solids may not triangulate cleanly. Re-export the file as a solid STEP or 3MF from your CAD package, or check <a href="../reference/formats/">3D file formats</a> for current support notes.</p>
       </details>
 
-      <h2>What to include in a bug report</h2>
+      <h2>Report a bug or security issue</h2>
+      <p>If the guides above do not solve your problem, file a public bug report on GitHub or submit a private vulnerability report:</p>
+      <div class="actions">
+        <a class="button" href="https://github.com/derekbreden/bomcad/issues/new">Open a GitHub issue</a>
+        <a class="button quiet" href="https://github.com/derekbreden/bomcad/security/advisories/new">Report a security issue privately</a>
+      </div>
       <ul>
-        <li>What you did, what you expected to happen, and what happened instead.</li>
-        <li>Your operating system (macOS, Windows, or Linux) and Bomcad version (such as 2.0.1).</li>
-        <li>A cropped screenshot of the error message if it contains no personal or financial data.</li>
+        <li>Include what you did, what you expected to happen, and what happened instead, along with your operating system and Bomcad version (such as 2.0.1).</li>
         <li><strong>GitHub issues are public:</strong> never upload real bank statements, account numbers, customer names, tax returns, or private company files. For a bank CSV or 3D import bug, share only the error message and a small anonymized example with fictional rows or test geometry.</li>
       </ul>
     </div>
