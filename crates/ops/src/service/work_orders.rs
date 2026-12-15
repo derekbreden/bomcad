@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::costing::compute_job_costing_sheet_with_quote;
+use crate::service::materials::MaterialPlan;
+use bomcad_ledger::inventory_service::build_tenant_ledger_policy;
 use crate::engine::{CreateWorkOrderInput, OpsEngine};
 use crate::routing::RoutingId;
 use crate::service::hydration::{
@@ -202,6 +204,9 @@ pub fn list_work_orders(
         .filter(|s| !s.is_empty());
 
     let ops = hydrate_ops_engine(db, &company, "ops-list")?;
+    let policy = build_tenant_ledger_policy(db, &company, "ops-list")?;
+    let ledger = StockLedger::project(db, &company)?;
+    let materials = MaterialPlan::new(Some(&ops), &ledger, &policy);
     let master_wos = list_all_master::<WorkOrderRecord>(db, &company)?;
     let mut merged: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -235,7 +240,9 @@ pub fn list_work_orders(
             obj.insert("due_date".to_string(), json!(rec.due_date.to_string()));
             obj.insert("priority".to_string(), json!(rec.priority));
             obj.insert("is_rush".to_string(), json!(rec.is_rush));
-            obj.insert("components".to_string(), json!(rec.components));
+            obj.insert("components".to_string(), materials.components(
+                &policy, &company, &rec.id, &rec.plant_id, rec.wbs_id.as_ref(), &rec.components,
+            ));
             if let Some(o) = ops_opt {
                 obj.insert(
                     "qty_completed".to_string(),
@@ -317,7 +324,9 @@ pub fn list_work_orders(
             "status": st,
             "priority": "normal",
             "is_rush": false,
-            "components": ops_components,
+            "components": materials.components(
+                &policy, &company, wo.id.as_str(), &wo.plant, wo.wbs_id.as_ref(), &ops_components,
+            ),
             "actual_material_cost": wo.wip_material_cost.to_string(),
             "actual_labor_cost": wo.wip_labor_cost.to_string(),
             "actual_overhead_cost": wo.wip_machine_cost.to_string(),
@@ -1049,6 +1058,8 @@ pub fn evaluate_work_order_availability(
 
     let ledger = StockLedger::project(db, company)?;
 
+    let policy = build_tenant_ledger_policy(db, company, "ops-availability")?;
+    let materials = MaterialPlan::new(ops, &ledger, &policy);
     let master_pos = list_all_master::<PurchaseOrderRecord>(db, company)?;
     let mut incoming_qty_by_part: BTreeMap<String, Decimal> = BTreeMap::new();
     let mut earliest_po_by_part: BTreeMap<String, (Option<NaiveDate>, String)> = BTreeMap::new();
@@ -1120,13 +1131,10 @@ pub fn evaluate_work_order_availability(
             .get(comp.part_id.as_str())
             .is_some_and(|it| matches!(it.kind, ItemKind::Service | ItemKind::NonInventory));
         let summary = ledger.summary_filtered(&comp.part_id, Some(&wo.plant_id), None);
-        let wbs_avail = wo
-            .wbs_id
-            .as_ref()
-            .and_then(|wbs| summary.q_stock_by_wbs.get(wbs).copied())
-            .unwrap_or(Decimal::ZERO);
         let on_hand = summary.total_on_hand;
-        let available = (summary.available + wbs_avail).max(Decimal::ZERO);
+        let (available, _, _) = materials.in_unit(
+            &policy, company, &wo.id, &wo.plant_id, &comp.part_id, wo.wbs_id.as_ref(), comp.unit,
+        );
         let shortfall = if is_non_inv || remaining <= Decimal::ZERO {
             Decimal::ZERO
         } else {

@@ -59,6 +59,12 @@ type WoViewMode = "cards" | "table";
 type WoFilterPill = "all" | "rush" | "missing_parts" | "running" | "paused" | "released" | "planned" | "overdue" | "on_hold";
 type WoSortMode = "due_asc" | "due_desc" | "priority";
 
+interface KitComponent extends WorkOrderComponentRecord {
+  available?: number;
+  reservedAhead?: number;
+  firstOrder?: string;
+}
+
 interface MesJob {
   workOrderId: string;
   partId: string;
@@ -70,7 +76,7 @@ interface MesJob {
   rawStatus: string;
   priority: WoPriority;
   isRush: boolean;
-  components: WorkOrderComponentRecord[];
+  components: KitComponent[];
   opSeq: string;
   routingStepSeq: number;
   station: string;
@@ -301,7 +307,7 @@ function normalizePriority(rawPriority: unknown, rawRush: unknown): { priority: 
   return { priority: "normal", isRush: false };
 }
 
-function normalizeComponents(raw: unknown): WorkOrderComponentRecord[] {
+function normalizeComponents(raw: unknown): KitComponent[] {
   if (!Array.isArray(raw)) return [];
   return (raw as Array<Record<string, unknown>>)
     .filter((c) => c && typeof c === "object" && String(c.part_id ?? c.item_id ?? "").trim().length > 0)
@@ -311,6 +317,9 @@ function normalizeComponents(raw: unknown): WorkOrderComponentRecord[] {
       qty_required: String(c.qty_required ?? c.qty ?? "1"),
       qty_issued: String(c.qty_issued ?? "0"),
       unit: String(c.unit ?? "ea"),
+      available: c.available == null ? undefined : parseDecimal(String(c.available)),
+      reservedAhead: parseDecimal(String(c.reserved_ahead ?? "0")),
+      firstOrder: c.first_order ? String(c.first_order) : undefined,
     }));
 }
 
@@ -884,6 +893,7 @@ export function ShopFloorMesView() {
     }
   }, [kittingJob, kitWarehouse, kitWarehouseTouched, kitWarehouseMeta.defaultLocation]);
 
+  const stockKey = (plant: string, part: string) => JSON.stringify([plant, part]);
   const stockFallbackByPart = useMemo(() => {
     const map = new Map<string, { onHand: number; available: number }>();
     for (const pos of stockLedgerPositions) {
@@ -893,8 +903,9 @@ export function ShopFloorMesView() {
       const oh = parseDecimal(String(pos.on_hand ?? "0"));
       const res = parseDecimal(String(pos.reserved ?? "0"));
       const av = pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
-      const prev = map.get(pid) ?? { onHand: 0, available: 0 };
-      map.set(pid, { onHand: prev.onHand + oh, available: prev.available + Math.max(0, av) });
+      const key = stockKey(String(pos.plant ?? pos.plant_id ?? "").trim(), pid);
+      const prev = map.get(key) ?? { onHand: 0, available: 0 };
+      map.set(key, { onHand: prev.onHand + oh, available: prev.available + Math.max(0, av) });
     }
     return map;
   }, [stockLedgerPositions]);
@@ -932,13 +943,14 @@ export function ShopFloorMesView() {
     if (job.components.length === 0 || isJobClosedOrCancelled(job) || isJobFullyKitted(job)) {
       return 0;
     }
-    if (!isLiveServerConnected || !stockLedgerQuery.data) return 0;
+    if (!isLiveServerConnected) return 0;
     let missing = 0;
     for (const c of job.components) {
       if (nonInventoryItemIds.has(c.part_id)) continue;
       const remaining = Math.max(0, parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0"));
       if (remaining <= 0) continue;
-      const avail = stockFallbackByPart.get(c.part_id)?.available ?? 0;
+      if (c.available == null && !stockLedgerQuery.data) continue;
+      const avail = c.available ?? stockFallbackByPart.get(stockKey(job.plantId, c.part_id))?.available ?? 0;
       if (avail < remaining) missing += 1;
     }
     return missing;
@@ -1049,7 +1061,7 @@ export function ShopFloorMesView() {
     if (missingCount > 0) {
       return { label: `${missingCount} missing`, badgeClass: "badge-red" };
     }
-    if (isLiveServerConnected && stockLedgerQuery.data) {
+    if (isLiveServerConnected && job.components.every((c) => c.available != null)) {
       return { label: "In stock", badgeClass: "badge-green" };
     }
     const fullyIssued = job.components.filter(
@@ -1276,13 +1288,13 @@ export function ShopFloorMesView() {
       queryClient.invalidateQueries({ queryKey: ["mrp-md04", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["mrp-md07", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ...(woId
         ? [
             queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] }),
-            queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant, woId] }),
           ]
-        : [queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] })]),
+        : []),
     ]);
   };
 
@@ -3365,7 +3377,7 @@ export function ShopFloorMesView() {
               form="wo-kit-form"
               className="btn btn-primary"
               data-testid="wo-kit-confirm-btn"
-              disabled={Boolean(kittingJob && busyActionWoId === kittingJob.workOrderId)}
+              disabled={Boolean(kittingJob && (busyActionWoId === kittingJob.workOrderId || getJobMissingComponentsCount(kittingJob) > 0))}
             >
               <PackageCheck size={13} />
               <span>
@@ -3380,6 +3392,9 @@ export function ShopFloorMesView() {
             .map((c) => ({
               partId: c.part_id,
               description: c.description || c.part_id,
+              available: c.available,
+              firstOrder: c.firstOrder,
+              reservedAhead: c.reservedAhead,
               remaining: Math.max(0, parseDecimal(c.qty_required) - parseDecimal(c.qty_issued ?? "0")),
               unit: c.unit || "ea",
             }))
@@ -3443,12 +3458,18 @@ export function ShopFloorMesView() {
                           fontSize: "var(--text-xs)",
                         }}
                       >
-                        <span className="mono" style={{ fontWeight: 600 }}>
-                          {comp.partId}
-                        </span>
-                        <span className="mono num" style={{ color: "var(--text-secondary)" }}>
-                          {comp.remaining} {comp.unit}
-                        </span>
+                        <div>
+                          <strong className="mono">{comp.partId}</strong>
+                          {comp.firstOrder && <div>{comp.reservedAhead} reserved · {comp.firstOrder} first</div>}
+                        </div>
+                        <div style={{ textAlign: "right" }}>
+                          <div>{comp.remaining} {comp.unit} needed</div>
+                          {comp.available != null && <div>
+                            {comp.available} free at {kittingJob.plantId}
+                            {comp.available < comp.remaining &&
+                              <strong className="text-danger"> · Short {comp.remaining - comp.available}</strong>}
+                          </div>}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -3574,7 +3595,7 @@ export function ShopFloorMesView() {
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {compDrafts.map((row, idx) => {
                   const availEntry = editCompAvailByPart.get(row.part_id.trim());
-                  const fallbackStock = stockFallbackByPart.get(row.part_id.trim());
+                  const fallbackStock = stockFallbackByPart.get(stockKey(editingCompJob.plantId, row.part_id.trim()));
                   const onHandNum = availEntry
                     ? parseDecimal(availEntry.on_hand)
                     : fallbackStock

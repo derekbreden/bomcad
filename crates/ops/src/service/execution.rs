@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::CompleteOrderInput;
+use super::materials::{KitStock, MaterialPlan};
 use crate::service::hydration::{
     ensure_wo_in_ops, hydrate_ops_engine, lookup_wo_scope_readonly, sync_wo_to_master,
 };
@@ -320,6 +321,7 @@ fn best_stocked_sloc_for_part(
 #[allow(clippy::too_many_arguments)]
 fn plan_kit_line_slices(
     remaining_avail: &mut BTreeMap<StockKey, Decimal>,
+    stock: &KitStock,
     plant: &PlantId,
     wbs_id: Option<&WbsId>,
     part_id: &PartId,
@@ -335,6 +337,9 @@ fn plan_kit_line_slices(
     candidate_buckets.push(StockBucket::Unrestricted);
 
     for bucket in &candidate_buckets {
+        if !stock.can_take(bucket, qty_base) {
+            continue;
+        }
         if let Some(slices) = try_take_kit_slices_at_sloc(
             remaining_avail,
             plant,
@@ -364,6 +369,14 @@ fn plan_kit_line_slices(
         }
     }
 
+    if let Some(first) = stock.first()
+        && stock.available() < qty_base
+    {
+        return Err(OpsServiceError::Validation(format!(
+            "{} has {} free at {}. Earlier work orders starting with {} have first claim. This kit needs {}.",
+            part_id.as_str(), stock.available().normalize(), plant.as_str(), first, qty_base.normalize()
+        )));
+    }
     let avail_at_requested: Decimal = candidate_buckets
         .iter()
         .map(|b| {
@@ -509,6 +522,7 @@ fn collect_remaining_wo_issue_targets(
 #[allow(clippy::too_many_arguments)]
 fn post_wo_issue_movements(
     db: &TenantDb,
+    ops: &crate::engine::OpsEngine,
     caller: OpsCaller<'_>,
     policy: &LedgerPolicy,
     order: &WorkOrder,
@@ -519,6 +533,8 @@ fn post_wo_issue_movements(
     targets: &[PlannedIssueTarget],
 ) -> OpsServiceResult<PostedIssueBatch> {
     let ledger = StockLedger::project(db, &order.company)?;
+    let materials = MaterialPlan::new(Some(ops), &ledger, policy);
+    let mut budgets = BTreeMap::new();
     let mut remaining_avail: BTreeMap<StockKey, Decimal> = ledger
         .positions()
         .filter(|pos| pos.key.plant == order.plant && pos.available() > Decimal::ZERO)
@@ -530,8 +546,12 @@ fn post_wo_issue_movements(
     for (idx, t) in targets.iter().enumerate() {
         let part_cfg = policy.part_config_for(&order.company, &t.part_id);
         let qty_base = part_cfg.to_base_qty(Qty::new(t.qty, t.unit))?;
+        let stock = budgets.entry(t.part_id.clone()).or_insert_with(|| {
+            materials.for_job(wo_id_str, &order.plant, &t.part_id, order.wbs_id.as_ref())
+        });
         let slices = plan_kit_line_slices(
             &mut remaining_avail,
+            stock,
             &order.plant,
             order.wbs_id.as_ref(),
             &t.part_id,
@@ -540,6 +560,9 @@ fn post_wo_issue_movements(
             &t.preferred_sloc,
             t.allow_auto_sloc,
         )?;
+        for slice in &slices {
+            stock.take(&slice.bucket, slice.qty_base);
+        }
         planned_movements.push((idx, part_cfg.base_unit, slices));
     }
 
@@ -772,6 +795,7 @@ pub fn kit_work_order(
 
     let batch = post_wo_issue_movements(
         db,
+        &ops,
         caller,
         &policy,
         &order,
@@ -1362,6 +1386,7 @@ pub fn complete_work_order(
         if !targets.is_empty() {
             let batch = post_wo_issue_movements(
                 db,
+                &ops,
                 caller,
                 &policy,
                 &order,

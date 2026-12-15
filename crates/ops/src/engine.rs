@@ -269,6 +269,7 @@ pub struct OpsEngine {
     routings: BTreeMap<RoutingId, Routing>,
     subcontract_ops: BTreeMap<(RoutingId, u32), SubcontractOperation>,
     orders: BTreeMap<WorkOrderId, WorkOrder>,
+    release_order: Vec<WorkOrderId>,
     cancelled_orders: BTreeMap<WorkOrderId, WorkOrderCancellation>,
     reschedule_history: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>>,
     eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
@@ -292,6 +293,7 @@ impl OpsEngine {
             routings: BTreeMap::new(),
             subcontract_ops: BTreeMap::new(),
             orders: BTreeMap::new(),
+            release_order: Vec::new(),
             cancelled_orders: BTreeMap::new(),
             reschedule_history: BTreeMap::new(),
             eco_holds: BTreeMap::new(),
@@ -618,6 +620,14 @@ impl OpsEngine {
 
     pub fn work_orders(&self) -> &BTreeMap<WorkOrderId, WorkOrder> {
         &self.orders
+    }
+
+    pub(crate) fn released_orders(&self) -> impl Iterator<Item = &WorkOrder> {
+        self.release_order.iter().filter_map(|id| self.orders.get(id)).filter(|order| {
+            order.status != WorkOrderStatus::Planned
+                && order.status.is_open_for_scheduling()
+                && !self.is_order_cancelled(&order.id)
+        })
     }
 
     fn allocate_journal_id(
@@ -1031,6 +1041,7 @@ impl OpsEngine {
             })?,
         );
         let appended = store.append(&[ev])?;
+        self.release_order.push(updated.id.clone());
         self.orders.insert(updated.id.clone(), updated.clone());
 
         Ok(WorkOrderOutcome {
@@ -3142,6 +3153,7 @@ impl OpsEngine {
             events.sort_by_key(|ev| (ev.seq.unwrap_or(u64::MAX), ev.recorded_at));
         }
         let mut replayed_orders: BTreeMap<WorkOrderId, WorkOrder> = BTreeMap::new();
+        let mut release_order = Vec::new();
         let mut replayed_cancelled: BTreeMap<WorkOrderId, WorkOrderCancellation> = BTreeMap::new();
         let mut replayed_reschedules: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>> =
             BTreeMap::new();
@@ -3202,7 +3214,10 @@ impl OpsEngine {
                         if ev.company != o.company || ev.plant.as_ref() != Some(&o.plant) {
                             continue;
                         }
-                        o.status = WorkOrderStatus::Released;
+                        if o.status == WorkOrderStatus::Planned {
+                            release_order.push(o.id.clone());
+                            o.status = WorkOrderStatus::Released;
+                        }
                     }
                 }
                 "wo.kitted" => {
@@ -3879,6 +3894,7 @@ impl OpsEngine {
             }
         }
         self.orders = replayed_orders;
+        self.release_order = release_order;
         self.cancelled_orders = replayed_cancelled;
         self.reschedule_history = replayed_reschedules;
         self.eco_holds = replayed_eco_holds;

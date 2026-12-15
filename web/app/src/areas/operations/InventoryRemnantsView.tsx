@@ -2085,6 +2085,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const invalidateInventoryQueries = async () => {
     await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["wo-availability", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-movements", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-reconcile", activeTenant] }),
