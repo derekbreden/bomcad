@@ -6126,6 +6126,7 @@ export type components = {
             revision?: string;
         };
         FileTransitionRequest: {
+            admin_override?: boolean;
             company?: string;
             doc_kind?: string;
             eco_id?: string;

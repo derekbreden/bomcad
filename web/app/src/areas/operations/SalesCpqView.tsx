@@ -10603,8 +10603,9 @@ export function SalesCpqView() {
                                     </span>
                                   </div>
                                   <div className="blocker-banner-detail">
-                                    {(configResult.fit_results ?? []).length} clearance check
-                                    {(configResult.fit_results ?? []).length === 1 ? "" : "s"} passed. Ready to quote or order.
+                                    {(configResult.fit_results ?? []).length > 0
+                                      ? `${(configResult.fit_results ?? []).length} clearance check${(configResult.fit_results ?? []).length === 1 ? "" : "s"} passed. Ready to quote or order.`
+                                      : "All configuration rules passed. Ready to quote or order."}
                                   </div>
                                 </div>
                               </div>
@@ -10750,12 +10751,11 @@ export function SalesCpqView() {
                               <span>3D Configured Assembly</span>
                             </h3>
                             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                              {configResult?.solid_count != null && (
+                              {(configResult?.solid_count ?? 0) > 0 ? (
                                 <span className="badge badge-neutral mono">
-                                  {configResult.solid_count} solids · {configResult.triangle_count ?? 0} tris
+                                  {configResult?.solid_count} solids · {configResult?.triangle_count ?? 0} tris
                                 </span>
-                              )}
-                              {!configResult && (
+                              ) : (
                                 <span className="badge badge-teal mono">{activeFamily.family_id}</span>
                               )}
                             </div>
