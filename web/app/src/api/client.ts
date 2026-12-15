@@ -2093,6 +2093,12 @@ export const bomcadApi = {
         accept: "application/pdf",
       },
     ),
+  /** An estimate as the customer receives it, from its record in Books. */
+  downloadBooksEstimatePdf: (tenant: string, estimateId: string, query?: { company?: string }) =>
+    apiDownloadBinary(
+      `/tenants/${encodeURIComponent(tenant)}/books/estimates/${encodeURIComponent(estimateId)}/pdf`,
+      { method: "GET", query, accept: "application/pdf" },
+    ),
   /** A VOID specimen to hold over check stock and set the printer's offsets. */
   downloadCheckAlignmentTestPdf: (
     tenant: string,

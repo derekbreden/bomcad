@@ -260,6 +260,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tenants/{tenant}/books/estimates/{id}/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Render a Books estimate PDF from its record */
+        get: operations["get_books_estimate_pdf"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tenants/{tenant}/books/op/{op}": {
         parameters: {
             query?: never;
@@ -986,23 +1003,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/tenants/{tenant}/docs/check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render a single voucher check PDF */
-        post: operations["render_check_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/tenants/{tenant}/docs/checks/alignment-test": {
         parameters: {
             query?: never;
@@ -1048,23 +1048,6 @@ export type paths = {
         put?: never;
         /** Render a vendor purchase order PDF with optional released PDM drawings */
         post: operations["render_purchase_order_pdf"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/tenants/{tenant}/docs/quote": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Render a white-label sales quotation PDF */
-        post: operations["render_quote_pdf"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7996,6 +7979,47 @@ export interface operations {
             };
         };
     };
+    get_books_estimate_pdf: {
+        parameters: {
+            query?: {
+                company?: string;
+                draw_form_guides?: boolean;
+                include_drawings?: boolean;
+                internal_draft_preview?: boolean;
+                offset_x_mm?: number;
+                offset_y_mm?: number;
+                preprinted_stock?: boolean;
+                stock?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                tenant: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": string;
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     execute_books_op: {
         parameters: {
             query?: never;
@@ -9988,41 +10012,6 @@ export interface operations {
             };
         };
     };
-    render_check_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": unknown;
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
     render_check_alignment_test_pdf: {
         parameters: {
             query?: never;
@@ -10105,41 +10094,6 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["PurchaseOrderPdfRequest"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "*/*": string;
-                };
-            };
-            /** @description Canonical error envelope */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
-    render_quote_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                tenant: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": unknown;
             };
         };
         responses: {

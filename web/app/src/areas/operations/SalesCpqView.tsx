@@ -4615,9 +4615,12 @@ export function SalesCpqView() {
   };
 
   /** A quote prints from its saved record: the customer's terms, address and options as recorded. */
-  const downloadSavedQuotePdf = async (quoteId: string) => {
+  const downloadSavedQuotePdf = async (quoteId: string, source: UnifiedQuoteRow["source"] = "sales_quote") => {
     try {
-      const pdf = await bomcadApi.downloadSalesQuotePdf(activeTenant, quoteId, { company: activeCompany });
+      const pdf =
+        source === "books_estimate"
+          ? await bomcadApi.downloadBooksEstimatePdf(activeTenant, quoteId, { company: activeCompany })
+          : await bomcadApi.downloadSalesQuotePdf(activeTenant, quoteId, { company: activeCompany });
       triggerBlobDownload(pdf.blob, pdf.filename);
       pushToast({ tone: "ok", title: `Downloaded ${pdf.filename}` });
     } catch (err) {
@@ -9814,11 +9817,7 @@ export function SalesCpqView() {
                                     }
                                   : undefined
                               }
-                              secondary={
-                                (quotesQuery.data?.quotes ?? []).some((mq) => String(mq.id ?? "") === q.id)
-                                  ? { label: "PDF", onClick: () => void downloadSavedQuotePdf(q.id) }
-                                  : undefined
-                              }
+                              secondary={{ label: "PDF", onClick: () => void downloadSavedQuotePdf(q.id, q.source) }}
                               overflow={
                                 q.source === "sales_quote" && isLiveServerConnected
                                   ? [

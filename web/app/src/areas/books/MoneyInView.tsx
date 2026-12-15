@@ -735,6 +735,17 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     });
   };
 
+  const handleDownloadEstimatePdf = async (estimateId: string) => {
+    try {
+      const pdf = await bomcadApi.downloadBooksEstimatePdf(activeTenant, estimateId, {
+        company: activeTenantObj?.companies?.[0],
+      });
+      triggerBlobDownload(pdf.blob, pdf.filename || `${estimateId}.pdf`);
+    } catch (err) {
+      reportApiError(`Download estimate ${estimateId}`, err);
+    }
+  };
+
   const handleConvertEstimateToSalesOrder = async (est: LiveEstimateRow) => {
     const { blockReason, requestedShipDate } = resolveEstimateConversionState(
       est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
@@ -1426,6 +1437,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                                 },
                                 testId: `convert-est-inv-${est.estimate_id}`,
                               }}
+                              overflow={[
+                                {
+                                  label: "Download PDF",
+                                  testId: `estimate-pdf-${est.estimate_id}`,
+                                  onClick: () => void handleDownloadEstimatePdf(est.estimate_id),
+                                },
+                              ]}
                             />
                           </td>
                         </tr>

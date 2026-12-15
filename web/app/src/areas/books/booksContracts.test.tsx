@@ -3162,7 +3162,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           },
         });
       }
-      if (url.pathname.endsWith("/docs/check") || url.pathname.endsWith("/docs/checks/batch")) {
+      if (url.pathname.endsWith("/docs/checks/alignment-test") || url.pathname.endsWith("/docs/checks/batch")) {
         return new Response("%PDF-1.4\n%%EOF", {
           status: 200,
           headers: { "Content-Type": "application/pdf", "Content-Disposition": 'attachment; filename="check.pdf"' },

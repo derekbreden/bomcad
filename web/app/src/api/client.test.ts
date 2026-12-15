@@ -361,6 +361,7 @@ describe("API client, desktop bridge and route contracts", () => {
     await bomcadApi.downloadWorkOrderCertPacketPdf(t, "WO-1");
     await bomcadApi.downloadCheckPdf(t, "CHK-1001", { stock: "preprinted", offset_x_mm: 1.5, offset_y_mm: -0.5 });
     await bomcadApi.downloadCheckAlignmentTestPdf(t, { preprinted_stock: true, offset_x_mm: 1.5, offset_y_mm: -0.5 });
+    await bomcadApi.downloadBooksEstimatePdf(t, "EST-7", { company: "US01" });
 
     // Ops / Procure / Sales
     await bomcadApi.listMesExecutions(t, { work_order_id: "WO-1" });
@@ -456,6 +457,7 @@ describe("API client, desktop bridge and route contracts", () => {
       `GET /api/tenants/${t}/ops/work-orders/WO-1/cert-packet.pdf`,
       `GET /api/tenants/${t}/books/checks/CHK-1001/pdf?stock=preprinted&offset_x_mm=1.5&offset_y_mm=-0.5`,
       `POST /api/tenants/${t}/docs/checks/alignment-test`,
+      `GET /api/tenants/${t}/books/estimates/EST-7/pdf?company=US01`,
       `GET /api/tenants/${t}/mes/executions?work_order_id=WO-1`,
       `GET /api/tenants/${t}/ops/work-orders`,
       `POST /api/tenants/${t}/ops/work-orders`,
