@@ -7,13 +7,14 @@
 
 use bomcad_docs_pdf::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    format_amount, format_unit_price,
 };
 use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::builds_sales::{BooksInvoice, BooksShipment, list_customer_invoices, list_shipments};
-use crate::types::{fmt_money_2, round_ccy};
+use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
 
 /// Returns `true` ONLY for genuine public HTTPS live payment URLs.
@@ -283,7 +284,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     }
     kv.extend([
         ("Currency", ccy.to_string()),
-        ("Balance Due", format!("{} {}", fmt_money_2(inv.open_amount), ccy)),
+        ("Balance Due", format!("{} {}", format_amount(inv.open_amount, ccy), ccy)),
     ]);
     if let Some(ref ship) = linked_shipment {
         kv.push(("Shipment", ship.shipment_id.clone()));
@@ -358,8 +359,8 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
                 CellContent::Monospace(item_label),
                 CellContent::Text(desc),
                 CellContent::Monospace(l.quantity.normalize().to_string()),
-                CellContent::Monospace(fmt_money_2(l.unit_price)),
-                CellContent::Monospace(fmt_money_2(line_total)),
+                CellContent::Monospace(format_unit_price(l.unit_price, ccy)),
+                CellContent::Monospace(format_amount(line_total, ccy)),
             ])
         })
         .collect();
@@ -367,11 +368,11 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     let paid = (inv.grand_total - inv.open_amount).max(Decimal::ZERO);
     doc.draw_totals_box(&[
-        ("Subtotal", format!("{} {}", fmt_money_2(inv.subtotal), ccy), false),
-        ("Sales Tax", format!("{} {}", fmt_money_2(inv.tax_amount), ccy), false),
-        ("Invoice Total", format!("{} {}", fmt_money_2(inv.grand_total), ccy), true),
-        ("Payments Applied", format!("{} {}", fmt_money_2(paid), ccy), false),
-        ("Balance Due", format!("{} {}", fmt_money_2(inv.open_amount), ccy), true),
+        ("Subtotal", format!("{} {}", format_amount(inv.subtotal, ccy), ccy), false),
+        ("Sales Tax", format!("{} {}", format_amount(inv.tax_amount, ccy), ccy), false),
+        ("Invoice Total", format!("{} {}", format_amount(inv.grand_total, ccy), ccy), true),
+        ("Payments Applied", format!("{} {}", format_amount(paid, ccy), ccy), false),
+        ("Balance Due", format!("{} {}", format_amount(inv.open_amount, ccy), ccy), true),
     ]);
 
     // Remit-to instructions while anything is owed, with the live payment link when there is one.

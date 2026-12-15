@@ -237,7 +237,7 @@ pub(crate) fn round_tax(value: Decimal, dp: u32) -> Decimal {
 }
 
 /// Formats a fixed-point `Decimal` monetary value with thousands separators and exact ISO-4217 minor units.
-pub(crate) fn format_amount(amount: Decimal, currency: Currency) -> String {
+pub fn format_amount(amount: Decimal, currency: Currency) -> String {
     let dp = currency.minor_units();
     let rounded = amount.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);
     format_decimal_grouped(rounded, dp as usize)
@@ -246,7 +246,7 @@ pub(crate) fn format_amount(amount: Decimal, currency: Currency) -> String {
 /// Formats a unit price with adaptive precision: at least `currency.minor_units()` and up to 6
 /// significant fractional digits when `amount` has sub-minor-unit precision, so sub-cent industrial
 /// fastener/wire unit prices never print as `0.00` and `qty * displayed_unit_price` reconciles.
-pub(crate) fn format_unit_price(amount: Decimal, currency: Currency) -> String {
+pub fn format_unit_price(amount: Decimal, currency: Currency) -> String {
     let min_dp = currency.minor_units();
     let max_dp = min_dp.max(6);
     let rounded = amount
