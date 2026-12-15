@@ -3,6 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { BOMCAD_NAV_HINT_EVENT } from "../../lib/navHints";
 import { PlanningApsView } from "./PlanningApsView";
+import { poDelivery } from "./PoExpediteDrawer";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { ShopFloorMesView } from "./ShopFloorMesView";
 import { QualityCertsView } from "./QualityCertsView";
@@ -231,6 +232,26 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(whatIfBody.deltas.length).toBeGreaterThanOrEqual(2);
     expect(whatIfBody.deltas.some((d) => "add_rush_order" in d)).toBe(true);
     expect(whatIfBody.deltas.some((d) => "work_center_outage" in d)).toBe(true);
+  });
+
+  it("keeps a purchase request separate from a supplier’s confirmation", () => {
+    const line = {
+      line_no: 1, item_id: "CAST", description: "Casting", unit_cost: "48", unit: "ea",
+      qty_ordered: "40", vendor_promise_date: "2026-12-22",
+    };
+    const po = {
+      id: "PO-5001", company: "MH01", plant_id: "P200", vendor_id: "FORGE", currency: "USD",
+      order_date: "2026-12-12", required_date: "2026-12-18", expected_date: "2026-12-22",
+      vendor_ack_status: "expedite_requested",
+      lines: [{ ...line, line_no: 2, qty_received: "40", vendor_confirmed_date: "2026-12-15" }, line],
+    };
+    expect(poDelivery(po)).toMatchObject({
+      requiredDate: "2026-12-18", confirmedDate: undefined, delta: { label: "Expedite requested" },
+    });
+    const confirmed = { ...po, vendor_ack_status: "confirmed", vendor_confirmed_date: "2026-12-20" };
+    expect(poDelivery(confirmed).delta).toMatchObject({ daysDiff: 2, label: "2 days late" });
+    expect(poDelivery({ ...po, vendor_ack_status: "confirmed", lines: [{ ...line, vendor_confirmed_date: "2026-12-19" }] }).confirmedDate)
+      .toBe("2026-12-19");
   });
 
   it("InventoryRemnantsView names held stock by where it is, flags a missing MTR, and sends order_id + saw_kerf_override_in on Cut", async () => {

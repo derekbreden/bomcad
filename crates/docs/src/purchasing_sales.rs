@@ -67,37 +67,20 @@ fn map_master_po_status(status: PurchaseOrderStatus) -> PoStatus {
     }
 }
 
-fn humanize_vendor_ack_status(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "expedite_requested" => "Expedite Requested".to_string(),
-        "expedited" => "Expedited".to_string(),
-        "acknowledged" | "confirmed" => "Vendor Confirmed".to_string(),
-        "pending" | "unconfirmed" | "pending_ack" | "pending_acknowledgment" => {
-            "Pending Acknowledgment".to_string()
-        }
-        "backordered" => "Backordered".to_string(),
-        "in_transit" => "In Transit".to_string(),
-        "at_risk" => "At Risk".to_string(),
-        "delayed" => "Delayed".to_string(),
-        "partial" | "partially_confirmed" => "Partially Confirmed".to_string(),
-        "rejected" | "declined" => "Declined by Vendor".to_string(),
-        other => other
-            .split(['_', '-'])
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let mut chars = part.chars();
-                match chars.next() {
-                    Some(first) => {
-                        let mut word = first.to_uppercase().to_string();
-                        word.push_str(chars.as_str());
-                        word
-                    }
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+fn delivery_request(order: &PurchaseOrderRecord) -> Option<String> {
+    if !matches!(order.status, PurchaseOrderStatus::Issued | PurchaseOrderStatus::PartiallyReceived) {
+        return None;
     }
+    if let Some(date) = order.vendor_confirmed_date {
+        return Some(format!("You confirmed delivery for {date}."));
+    }
+    if order.vendor_ack_status.as_deref() == Some("expedite_requested") {
+        return Some(match order.required_date {
+            Some(date) => format!("Please expedite delivery to {date} and confirm the earliest date you can meet."),
+            None => "Please expedite this order and confirm the earliest delivery date you can meet.".into(),
+        });
+    }
+    Some("Please confirm when you can deliver the items on this order.".into())
 }
 
 fn resolve_buyer_attention_from_signer(
@@ -478,25 +461,7 @@ pub fn render_purchase_order(
         lines.push(build_hydrated_po_line(line, &rec));
     }
 
-    let mut notes = Vec::new();
-    if let Some(req_d) = rec.required_date.or(rec.expected_date) {
-        notes.push(format!("Required Delivery Date: {req_d}"));
-    }
-    let ack_label = rec
-        .vendor_ack_status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(humanize_vendor_ack_status);
-    if let Some(conf_d) = rec.vendor_confirmed_date {
-        let ack = ack_label
-            .as_deref()
-            .map(|lbl| format!(" ({lbl})"))
-            .unwrap_or_default();
-        notes.push(format!("Vendor Confirmed Date: {conf_d}{ack}"));
-    } else if let Some(lbl) = ack_label {
-        notes.push(format!("Vendor Acknowledgment Status: {lbl}"));
-    }
+    let mut notes: Vec<_> = delivery_request(&rec).into_iter().collect();
     if let Some(ref wo_id) = rec.parent_wo_id {
         notes.push(format!("Linked Work Order: {wo_id}"));
     }
@@ -1161,8 +1126,8 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_po_line_promise_date_omits_confirmed_tag() {
-        let po: PurchaseOrderRecord = serde_json::from_value(json!({
+    fn supplier_copy_distinguishes_delivery_requests_from_confirmations() {
+        let mut po: PurchaseOrderRecord = serde_json::from_value(json!({
             "id": "PO-UNCONF-01",
             "company": "US01",
             "plant_id": "P100",
@@ -1194,6 +1159,17 @@ mod tests {
             ]
         }))
         .expect("po record");
+
+        po.vendor_ack_status = Some("expedite_requested".into());
+        po.required_date = NaiveDate::from_ymd_opt(2026, 7, 6);
+        let request = delivery_request(&po).unwrap();
+        assert!(request.contains("Please expedite delivery to 2026-07-06"));
+        assert!(!request.contains("2026-07-10"));
+        po.vendor_ack_status = Some("confirmed".into());
+        po.vendor_confirmed_date = NaiveDate::from_ymd_opt(2026, 7, 7);
+        assert_eq!(delivery_request(&po).as_deref(), Some("You confirmed delivery for 2026-07-07."));
+        po.status = PurchaseOrderStatus::Cancelled;
+        assert!(delivery_request(&po).is_none());
 
         let unconfirmed = build_hydrated_po_line(&po.lines[0], &po);
         assert!(

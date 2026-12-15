@@ -54,7 +54,7 @@ import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { MrpItemMasterModal } from "./MrpItemMasterModal";
 import {
   PoExpediteDrawer,
-  computePoDeliveryDelta,
+  poDelivery,
   formatVendorAckMeta,
 } from "./PoExpediteDrawer";
 import {
@@ -156,7 +156,7 @@ interface BuyerQueueDraftPoDto {
   is_non_stock: boolean;
   linked_pr_ids: string[];
   linked_work_order_ids: string[];
-  purchase_order?: ExtendedPoRecord;
+  purchase_order?: PurchaseOrderRecord;
 }
 
 interface NonStockTraceDto {
@@ -165,7 +165,7 @@ interface NonStockTraceDto {
   non_stock_meta?: Record<string, unknown> | null;
   one_time_vendor_request?: OneTimeVendorRequestDto | null;
   vendor?: VendorRecord | null;
-  purchase_order?: ExtendedPoRecord | null;
+  purchase_order?: PurchaseOrderRecord | null;
   receipts?: Array<Record<string, unknown>>;
   journal_entries?: Array<{
     id: string;
@@ -301,17 +301,6 @@ interface BarRemnantRow {
   status: RemnantStatusCode;
 }
 
-interface ExtendedPoLineRecord extends PoLineRecord {
-  item_category?: PoItemCategory | string;
-  expense_account?: string;
-  cost_center?: string;
-  vendor_promise_date?: string;
-}
-
-interface ExtendedPoRecord extends Omit<PurchaseOrderRecord, "lines"> {
-  lines: ExtendedPoLineRecord[];
-}
-
 interface NewPoLineDraft {
   item_category: PoItemCategory;
   item_id: string;
@@ -412,7 +401,7 @@ const REMNANT_STATUS_META: Record<RemnantStatusCode, { label: string; badgeClass
   ScrappedStub: { label: "Scrapped Stub", badgeClass: "badge-red", tone: "red" },
 };
 
-const DEMO_PURCHASE_ORDERS: ExtendedPoRecord[] = [
+const DEMO_PURCHASE_ORDERS: PurchaseOrderRecord[] = [
   {
     id: "PO-4418",
     company: "US01",
@@ -503,24 +492,8 @@ function isOpenPoStatus(status?: string): boolean {
   return s !== "received" && s !== "closed" && s !== "cancelled" && s !== "canceled";
 }
 
-function sumPoLines(po: ExtendedPoRecord): number {
+function sumPoLines(po: PurchaseOrderRecord): number {
   return (po.lines ?? []).reduce((acc, l) => acc + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost), 0);
-}
-
-/** When the order is due, what the supplier has promised, and how the promise stands against the need. */
-function poDelivery(po: ExtendedPoRecord) {
-  const lines = po.lines ?? [];
-  const requiredDate = po.required_date || lines.find((l) => l.required_date)?.required_date || po.expected_date;
-  const confirmedDate =
-    po.vendor_confirmed_date ||
-    lines.find((l) => l.vendor_confirmed_date)?.vendor_confirmed_date ||
-    lines.find((l) => l.vendor_promise_date)?.vendor_promise_date;
-  return {
-    requiredDate,
-    confirmedDate,
-    displayDate: formatShortDate(confirmedDate || requiredDate),
-    delta: computePoDeliveryDelta(requiredDate, confirmedDate, po.vendor_ack_status),
-  };
 }
 
 const SIGNAL_BY_TONE: Partial<Record<StatusTone, string>> = {
@@ -842,7 +815,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [previewRemnants, setPreviewRemnants] = useState<BarRemnantRow[]>(() =>
     mapDemoRemnants(DEMO_REMNANTS),
   );
-  const [previewPos, setPreviewPos] = useState<ExtendedPoRecord[]>(DEMO_PURCHASE_ORDERS);
+  const [previewPos, setPreviewPos] = useState<PurchaseOrderRecord[]>(DEMO_PURCHASE_ORDERS);
   const [previewReqs, setPreviewReqs] = useState<ExtendedRequisitionRecord[]>(DEMO_REQUISITIONS);
 
   // Bar Remnant saw cut inline inputs
@@ -912,14 +885,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [submittingPo, setSubmittingPo] = useState(false);
 
   // Modal: Receive Purchase Order (`POST /procure/purchase-orders/{id}/receive`)
-  const [receivingPo, setReceivingPo] = useState<ExtendedPoRecord | null>(null);
+  const [receivingPo, setReceivingPo] = useState<PurchaseOrderRecord | null>(null);
   const [receivePoQtys, setReceivePoQtys] = useState<Record<number, string>>({});
   const [receivePoSloc, setReceivePoSloc] = useState("MAIN");
   const [receivePoNote, setReceivePoNote] = useState("");
   const [submittingPoReceive, setSubmittingPoReceive] = useState(false);
 
   // Drawer: Expedite & Delivery Tracking (`POST /procure/purchase-orders/{id}/expedite`)
-  const [expeditingPo, setExpeditingPo] = useState<ExtendedPoRecord | null>(null);
+  const [expeditingPo, setExpeditingPo] = useState<PurchaseOrderRecord | null>(null);
   const [issuingPoId, setIssuingPoId] = useState<string | null>(null);
   const [downloadingPdfPoId, setDownloadingPdfPoId] = useState<string | null>(null);
 
@@ -945,7 +918,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [shipment, setShipment] = useState<MultiPlantActiveTransferDto | null>(null);
 
   // Modal: Edit PO Line Cost / Qty / Cost Center / WO (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`)
-  const [editingPoLinesPo, setEditingPoLinesPo] = useState<ExtendedPoRecord | null>(null);
+  const [editingPoLinesPo, setEditingPoLinesPo] = useState<PurchaseOrderRecord | null>(null);
   const [editPoLineDrafts, setEditPoLineDrafts] = useState<
     Array<{
       line_no: number;
@@ -972,7 +945,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [needsMissingPrefillHydration, setNeedsMissingPrefillHydration] = useState(false);
 
   // Modal: Cancel Purchase Order (`POST /procure/purchase-orders/{id}/cancel`)
-  const [cancellingPo, setCancellingPo] = useState<ExtendedPoRecord | null>(null);
+  const [cancellingPo, setCancellingPo] = useState<PurchaseOrderRecord | null>(null);
   const [cancelPoReason, setCancelPoReason] = useState("Order no longer needed");
   const [submittingPoCancel, setSubmittingPoCancel] = useState(false);
 
@@ -1118,7 +1091,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const posQuery = useQuery({
     queryKey: ["master", activeTenant, "purchase-orders"],
     queryFn: () =>
-      bomcadApi.listMaster<ExtendedPoRecord>(activeTenant, "purchase-orders", { include_archived: false }),
+      bomcadApi.listMaster<PurchaseOrderRecord>(activeTenant, "purchase-orders", { include_archived: false }),
     enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue"),
     retry: false,
   });
@@ -1403,7 +1376,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return vendor?.currency?.trim().toUpperCase() || companyCurrency || "USD";
   }, [vendorsList, newPoVendorId, companyCurrency]);
 
-  const purchaseOrders = useMemo<ExtendedPoRecord[]>(() => {
+  const purchaseOrders = useMemo<PurchaseOrderRecord[]>(() => {
     if (isLiveServerConnected) {
       return (posQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data);
     }
@@ -1912,13 +1885,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       onOrder += sumPoLines(po);
       currency = currency ?? po.currency;
       const { confirmedDate, delta } = poDelivery(po);
-      if (delta.tone === "red") late += 1;
+      if ((delta.daysDiff ?? 0) > 0 || delta.tone === "red") late += 1;
       else if (!confirmedDate && delta.tone === "amber") awaitingConfirmation += 1;
     }
     return { onOrder, openCount, awaitingConfirmation, late, currency };
   }, [purchaseOrders]);
 
-  const inspectPo = (po: ExtendedPoRecord) => {
+  const inspectPo = (po: PurchaseOrderRecord) => {
     const lines = po.lines ?? [];
     const { requiredDate, confirmedDate, delta } = poDelivery(po);
     const ackMeta = po.vendor_ack_status ? formatVendorAckMeta(po.vendor_ack_status) : null;
@@ -2482,7 +2455,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     setMm02Modal({ open: false, row: null });
   };
 
-  const openEditPoLineModal = (po: ExtendedPoRecord) => {
+  const openEditPoLineModal = (po: PurchaseOrderRecord) => {
     setEditingPoLinesPo(po);
     setEditPoLineDrafts(
       (po.lines ?? []).map((l) => ({
@@ -2567,7 +2540,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
-  const openReceivePoModal = (po: ExtendedPoRecord) => {
+  const openReceivePoModal = (po: PurchaseOrderRecord) => {
     const initialQtys: Record<number, string> = {};
     for (const line of po.lines ?? []) {
       const remaining = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_received ?? "0"));
@@ -2587,7 +2560,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({ tone: "error", title: "Please choose or enter a supplier" });
       return;
     }
-    const builtLines: ExtendedPoLineRecord[] = newPoLines
+    const builtLines: PoLineRecord[] = newPoLines
       .filter((l) => l.item_id.trim().length > 0 || l.description.trim().length > 0)
       .map((l, idx) => {
         const itemId =
@@ -2641,7 +2614,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         await bomcadApi.createProcurePurchaseOrder(activeTenant, payload);
         await invalidateInventoryQueries();
       } else {
-        setPreviewPos((prev) => [payload as unknown as ExtendedPoRecord, ...prev]);
+        setPreviewPos((prev) => [payload as unknown as PurchaseOrderRecord, ...prev]);
       }
       pushToast({
         tone: "ok",
@@ -2885,7 +2858,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
-  const handleIssuePo = async (po: ExtendedPoRecord) => {
+  const handleIssuePo = async (po: PurchaseOrderRecord) => {
     setIssuingPoId(po.id);
     try {
       if (isLiveServerConnected) {
@@ -2908,7 +2881,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
-  const handleDownloadPoPdf = async (po: ExtendedPoRecord) => {
+  const handleDownloadPoPdf = async (po: PurchaseOrderRecord) => {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
@@ -3657,7 +3630,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   <span className="metric-sep" aria-hidden="true">
                     ·
                   </span>
-                  <span style={{ color: "var(--err-ink)" }}>{purchasingSummary.late} late</span>
+                  <span style={{ color: "var(--err-ink)" }}>{purchasingSummary.late} late or at risk</span>
                 </>
               )}
             </div>
@@ -4429,7 +4402,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         <tr>
                           <th>Supplier</th>
                           <th>For</th>
-                          <th>Promised</th>
+                          <th>Delivery</th>
                           <th className="align-right">Amount</th>
                           <th className="align-right" aria-label="Actions" />
                         </tr>
@@ -4522,8 +4495,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   </div>
                                 )}
                               </td>
-                              <td data-label="Promised">
-                                <div className="num">{delivery.displayDate}</div>
+                              <td data-label="Delivery">
+                                {delivery.requiredDate && (
+                                  <div className="num">Needed {formatShortDate(delivery.requiredDate)}</div>
+                                )}
+                                {delivery.confirmedDate && (
+                                  <div className="num">Promised {formatShortDate(delivery.confirmedDate)}</div>
+                                )}
+                                {!delivery.requiredDate && !delivery.confirmedDate && (!isOpen || isDraft) && "—"}
                                 {isOpen && !isDraft && (
                                   <span
                                     className={`status-signal ${SIGNAL_BY_TONE[delivery.delta.tone] ?? "neutral"}`}
@@ -4972,7 +4951,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                     {buyerQueueDraftPos.map((po) => {
                       const poId = po.po_id || po.id;
                       const linkedPr = po.linked_pr_ids?.[0] ?? null;
-                      const targetPo: ExtendedPoRecord = po.purchase_order ?? {
+                      const targetPo: PurchaseOrderRecord = po.purchase_order ?? {
                         id: poId,
                         company: activeCompany,
                         plant_id: po.plant_id,
@@ -4980,7 +4959,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         order_date: po.order_date,
                         expected_date: po.expected_date ?? undefined,
                         currency: po.currency,
-                        status: po.status as ExtendedPoRecord["status"],
+                        status: po.status as PurchaseOrderRecord["status"],
                         lines: [],
                       };
                       return (
@@ -6020,10 +5999,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         authorName={authUser?.display_name ?? authUser?.email ?? "Buyer"}
         onClose={() => setExpeditingPo(null)}
         onUpdated={(updated) => {
-          const ext = updated as ExtendedPoRecord;
-          setExpeditingPo(ext);
+          setExpeditingPo(updated);
           if (!isLiveServerConnected) {
-            setPreviewPos((prev) => prev.map((p) => (p.id === ext.id ? ext : p)));
+            setPreviewPos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
           }
         }}
         onInvalidate={invalidateInventoryQueries}

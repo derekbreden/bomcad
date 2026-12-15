@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Send, Truck } from "lucide-react";
+import { Save, Truck } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { formatStatusLabel } from "../../lib/enumLabels";
@@ -55,6 +55,18 @@ export function formatVendorAckMeta(status?: string): {
   }
 }
 
+export function poDelivery(po: PurchaseOrderRecord) {
+  const open = (po.lines ?? []).filter((line) => Number(line.qty_ordered) > Number(line.qty_received ?? 0));
+  const lines = open.length ? open : po.lines ?? [];
+  const requiredDate = po.required_date || lines.find((line) => line.required_date)?.required_date || po.expected_date;
+  const confirmedDate = po.vendor_confirmed_date || lines.find((line) => line.vendor_confirmed_date)?.vendor_confirmed_date;
+  return {
+    requiredDate,
+    confirmedDate,
+    delta: computePoDeliveryDelta(requiredDate, confirmedDate, po.vendor_ack_status),
+  };
+}
+
 export function computePoDeliveryDelta(
   requiredDate?: string,
   confirmedDate?: string,
@@ -97,28 +109,13 @@ export function computePoDeliveryDelta(
   }
 
   const daysDiff = Math.round((confMs - reqMs) / 86_400_000);
-  if (daysDiff <= 0) {
-    return {
-      label: daysDiff === 0 ? "On Time" : `${Math.abs(daysDiff)}d Early`,
-      badgeClass: "badge-green",
-      tone: "green",
-      daysDiff,
-    };
-  }
-  if (daysDiff <= 3) {
-    return {
-      label: `+${daysDiff}d Late`,
-      badgeClass: "badge-amber",
-      tone: "amber",
-      daysDiff,
-    };
-  }
-  return {
-    label: `+${daysDiff}d Late`,
-    badgeClass: "badge-red",
-    tone: "red",
-    daysDiff,
-  };
+  const days = Math.abs(daysDiff);
+  const label = days === 0
+    ? "On time"
+    : `${days} ${days === 1 ? "day" : "days"} ${daysDiff < 0 ? "early" : "late"}`;
+  if (daysDiff <= 0) return { label, badgeClass: "badge-green", tone: "green", daysDiff };
+  if (daysDiff <= 3) return { label, badgeClass: "badge-amber", tone: "amber", daysDiff };
+  return { label, badgeClass: "badge-red", tone: "red", daysDiff };
 }
 
 export interface PoExpediteDrawerProps {
@@ -164,9 +161,7 @@ export function PoExpediteDrawer({
 
   useEffect(() => {
     if (!po) return;
-    const firstLine = (po.lines ?? [])[0];
-    const initRequired = po.required_date || firstLine?.required_date || po.expected_date || "";
-    const initConfirmed = po.vendor_confirmed_date || firstLine?.vendor_confirmed_date || "";
+    const delivery = poDelivery(po);
     const rawAck = (po.vendor_ack_status ?? "unconfirmed").toLowerCase();
     const validAck: VendorAckStatus =
       rawAck === "confirmed" ||
@@ -177,8 +172,8 @@ export function PoExpediteDrawer({
         ? rawAck
         : "unconfirmed";
 
-    setRequiredDate(initRequired);
-    setConfirmedDate(initConfirmed);
+    setRequiredDate(delivery.requiredDate ?? "");
+    setConfirmedDate(delivery.confirmedDate ?? "");
     setAckStatus(validAck);
     setCarrier(po.carrier ?? "");
     setTrackingNumber(po.tracking_number ?? "");
@@ -220,7 +215,7 @@ export function PoExpediteDrawer({
           title: `Saved ${po.id}`,
           detail:
             ackStatus === "expedite_requested"
-              ? "Waiting for the supplier to answer the expedite request."
+              ? `Expedite recorded${requiredDate ? ` for ${formatShortDate(requiredDate, true)}` : ""}. Supplier confirmation pending.`
               : submittedConfirmedDate
                 ? `Supplier promised ${formatShortDate(submittedConfirmedDate, true)}.`
                 : undefined,
@@ -285,8 +280,12 @@ export function PoExpediteDrawer({
             disabled={submitting || !canEditExpedite}
             title={!canEditExpedite ? "Only buyers and planners can change this." : undefined}
           >
-            <Send size={13} />
-            <span>{submitting ? "Saving…" : "Save"}</span>
+            <Save size={13} />
+            <span>
+              {submitting ? "Saving…" : ackStatus === "expedite_requested" && requiredDate
+                ? `Record request for ${formatShortDate(requiredDate)}`
+                : "Save"}
+            </span>
           </button>
         </div>
       }
@@ -300,12 +299,15 @@ export function PoExpediteDrawer({
           >
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="po-exp-req-date">Needed by</label>
+                <label htmlFor="po-exp-req-date">
+                  {ackStatus === "expedite_requested" ? "Requested delivery on PO" : "Needed by"}
+                </label>
                 <input
                   id="po-exp-req-date"
                   type="date"
                   className="input mono"
                   data-testid="po-expedite-required-date"
+                  required={ackStatus === "expedite_requested"}
                   value={requiredDate}
                   onChange={(e) => setRequiredDate(e.target.value)}
                 />
@@ -341,7 +343,7 @@ export function PoExpediteDrawer({
                 )}
               </div>
               <div className="field">
-                <label htmlFor="po-exp-ack">Supplier's reply</label>
+                <label htmlFor="po-exp-ack">Delivery status</label>
                 <select
                   id="po-exp-ack"
                   className="select"
@@ -383,13 +385,13 @@ export function PoExpediteDrawer({
             </div>
             <div className="form-grid">
               <div className="field" style={{ gridColumn: "1 / -1" }}>
-                <label htmlFor="po-exp-note">Note</label>
+                <label htmlFor="po-exp-note">Internal note</label>
                 <textarea
                   id="po-exp-note"
                   className="textarea"
                   data-testid="po-expedite-note"
                   rows={3}
-                  placeholder="e.g. Spoke with sales rep — material ships via 2-day air Friday morning."
+                  placeholder="Who did you speak with? When will you follow up?"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                 />
