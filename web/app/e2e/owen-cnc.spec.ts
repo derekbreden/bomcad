@@ -39,7 +39,7 @@ test("Owen checks a tool, a subtractive change, a saw cut, labor costs and a blo
   await close.click();
 
   await page.getByTestId("studio-switcher").click();
-  await page.getByTestId("studio-inventory").click();
+  await page.getByTestId("start-inventory").click();
   await expect(page.getByTestId("inv-shelf-panel")).toBeVisible();
   await page.getByRole("tab", { name: "Bar Remnants" }).click();
   const bar = page.getByRole("row", { name: /REM-6061-014/ });
@@ -51,7 +51,7 @@ test("Owen checks a tool, a subtractive change, a saw cut, labor costs and a blo
   await expect(bar).toContainText("32.375000");
 
   await page.getByTestId("studio-switcher").click();
-  await page.getByTestId("studio-work").click();
+  await page.getByTestId("studio-tickets").click();
   await page.getByTestId("sidebar-ops.mes").click();
   await page.getByRole("tab", { name: "Cards" }).click();
   const job = page.getByTestId("wo-card-WO-8821");

@@ -1,3 +1,4 @@
+import { rememberPage, pageOwner } from "../lib/returnPage";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatApiError,
@@ -23,7 +24,7 @@ import {
   type UnitDisplayMode,
 } from "../types/domain";
 import { browserStart, inBrowserSample, initialSample, sampleAt, samplePages } from "../lib/browserSample";
-import { findStudio, studioFor } from "../lib/studios";
+import { findStudio, requestedStart, studioFor } from "../lib/studios";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
 import { BKQ_COVERAGE_SUMMARY, isHanaSandboxTenant } from "../data/hanaSandboxData";
 import {
@@ -360,11 +361,13 @@ function readInitialNavigation(): {
     if (!resolved.destination && areaHint) {
       resolved = resolveRouteTarget("", areaHint);
     }
-    const studio = findStudio(params.get("studio"));
-    if (inBrowserSample && (!resolved.destination || !samplePages.includes(resolved.destination))) {
-      resolved = { destination: browserStart(params).pages[0] };
-    } else if (!resolved.destination && studio) {
-      resolved = { destination: studio.pages[0] };
+    const start = requestedStart(params);
+    if (!resolved.destination || (inBrowserSample && !samplePages.includes(resolved.destination))) {
+      if (start) {
+        resolved = inBrowserSample ? resolveRouteTarget(start.route) : { destination: start.page };
+      } else if (inBrowserSample) {
+        resolved = { destination: browserStart(params).pages[0] };
+      }
     }
     if (resolved.destination) {
       const proposalFromQuery = params.get("proposal")?.trim() || null;
@@ -436,6 +439,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   activeTenantRef.current = activeTenant;
   const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
   const [authUser, setAuthUserState] = useState<{ email: string; display_name: string; localOwner: boolean } | null>(null);
+  const owner = useRef("");
   const authIdentityRef = useRef<string | null>(null);
   const [authMemberships, setAuthMemberships] = useState<AuthTenantMembership[]>([]);
   const [defaultCapabilities, setDefaultCapabilities] = useState<CapabilityMap>(FULL_CAPABILITIES);
@@ -497,6 +501,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const hydrateAuthSession = useCallback(
     (me: AuthMeResponse | null) => {
+      owner.current = me ? pageOwner(me) : "";
       if (!me) {
         authIdentityRef.current = null;
         setAuthUserState(null);
@@ -696,7 +701,17 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const toastTimers = useRef(new Map<string, number>());
+  useEffect(() => {
+    const timers = toastTimers.current;
+    return () => {
+      timers.forEach(timer => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
   const dismissToast = useCallback((id: string) => {
+    window.clearTimeout(toastTimers.current.get(id));
+    toastTimers.current.delete(id);
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -705,7 +720,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
       const durationMs = toast.tone === "error" ? 7500 : 4500;
-      window.setTimeout(() => dismissToast(id), durationMs);
+      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), durationMs));
     },
     [dismissToast],
   );
@@ -951,16 +966,26 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // The address follows the page and the company, so a reload keeps a person where they were and
   // Back returns them to the page before. Pages the app opens by itself replace the address.
+  useEffect(() => {
+    if (liveAuthenticated && !inBrowserSample) rememberPage(owner.current, activeTenant, destination);
+  }, [liveAuthenticated, activeTenant, authUser, destination]);
+
   const writtenDestinationRef = useRef<DestinationId | null>(null);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (inBrowserSample) {
       params.set("studio", studioFor(destination)?.id ?? "bom");
+      if (requestedStart(params)?.page !== destination) params.delete("start");
       params.delete("tenant");
     } else if (activeTenant) params.set("tenant", activeTenant);
     else params.delete("tenant");
     const query = params.toString();
-    const url = `${window.location.pathname}${query ? `?${query}` : ""}${addressOf(destination)}`;
+    const current = window.location.hash;
+    const detail = resolveRouteTarget(current);
+    const keepDetail = detail.destination === destination && !detail.tenant && !current.includes("access=");
+    const first = inBrowserSample && writtenDestinationRef.current === null ? requestedStart(params) : undefined;
+    const address = first?.page === destination ? "#" + first.route : addressOf(destination);
+    const url = window.location.pathname + (query ? "?" + query : "") + (keepDetail ? current : address);
     if (url === `${window.location.pathname}${window.location.search}${window.location.hash}`) {
       writtenDestinationRef.current = destination;
       return;

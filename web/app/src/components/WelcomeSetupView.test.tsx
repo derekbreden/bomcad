@@ -142,19 +142,19 @@ describe("first run", () => {
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "local_single_owner" }, requests);
     renderWelcome("onboarding");
-    expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(7);
+    expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(5);
     fireEvent.click(screen.getByTestId("open-studio-books"));
     await waitFor(() => expect(window.location.hash).toBe("#books/banking"));
     expect(requests.find(r => r.path.endsWith("seed-sample"))?.body).toMatchObject({ sample: "ag_farm" });
   });
 
   it("keeps the hosted invitation separate from a public trial of the same studio", async () => {
-    window.history.replaceState({}, "", "/?studio=quotes");
+    window.history.replaceState({}, "", "/?studio=sales&start=quotes");
     const requests: CapturedRequest[] = [];
     serve({ auth_mode: "multi_user", hosted: true }, requests);
     renderWelcome("onboarding");
     const link = await screen.findByRole("link", { name: /Try Quotes/ });
-    expect(link).toHaveAttribute("href", "https://bomcad.com/try/?studio=quotes");
+    expect(link).toHaveAttribute("href", "https://bomcad.com/try/?studio=sales&start=quotes");
     expect(link).toHaveAttribute("referrerpolicy", "no-referrer");
     expect(screen.getByLabelText("Open in")).toHaveValue("quotes");
     expect(requests.some(r => r.path.endsWith("seed-sample"))).toBe(false);

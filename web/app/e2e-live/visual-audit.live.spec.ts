@@ -146,9 +146,9 @@ test.describe("Live Visual Audit — Desktop & Mobile across Light/Dark x Comfor
 
       for (const [studio, route, id] of [
         ["BOM", "engineering/materials", "eng.materials"], ["CAD", "engineering/parts", "eng.parts"],
-        ["Books", "books/reports", "books.reports"], ["Work", "work/jobs", "work.jobs"],
-        ["Inventory", "operations/inventory", "ops.inventory"], ["Inventory", "operations/planning", "ops.planning"],
-        ["Orders", "operations/orders", "ops.sales"], ["Quotes", "operations/quotes", "ops.quotes"],
+        ["Books", "books/reports", "books.reports"], ["Tickets", "work/jobs", "work.jobs"],
+        ["BOM", "operations/inventory", "ops.inventory"], ["BOM", "operations/planning", "ops.planning"],
+        ["Sales", "operations/orders", "ops.sales"], ["Sales", "operations/quotes", "ops.quotes"],
       ]) {
         await page.goto(`${server.url}/#${TENANT_SLUG}/${route}`);
         const navigation = page.getByRole("button", { name: /Open navigation for Apex Fluid/ });

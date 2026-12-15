@@ -4447,20 +4447,39 @@ bomcad-viewer.local-preview::part(info),
   user-select: none;
 }
 
-.welcome-choices {
+.welcome-studio {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 14px;
+  grid-template-columns: 124px minmax(0,1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--line-subtle);
 }
-.welcome-choices .studio-option {
-  padding: 8px 12px;
-  font-size: 15px;
-  gap: 14px;
+.welcome-studio strong, .welcome-studio > div { display: flex; align-items: center; gap: 12px; }
+.welcome-studio > div { flex-wrap: wrap; gap: 0 18px; }
+.welcome-studio .btn-link { padding: 8px 0; font-size: 13px; text-align: left; }
+.welcome-studio:last-child { border: none; }
+.studio-group { margin: 0 0 4px; }
+.studio-shortcut {
+  background: none;
+  padding: 4px 8px 6px;
+  margin-left: 40px;
+  color: var(--accent-ink);
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 540;
 }
-.welcome-choices .studio-option small, .welcome-own-start small {
-  display: block;
-  font-size: 13px;
-  margin-top: 3px;
+.studio-shortcut:hover { background: var(--bg-hover); }
+.welcome-own-start small { display: block; font-size: 13px; margin-top: 3px; }
+@media (max-width: 560px) {
+  .welcome-studio { grid-template-columns: 100px 1fr; padding: 6px 0; }
+  .welcome-studio strong { gap: 5px; }
+  .welcome-studio > div { column-gap: 12px; }
+}
+@media (pointer: coarse) {
+  .studio-shortcut, .welcome-studio .btn-link { min-height: 44px; }
 }
 .welcome-own-start {
   display: flex;
@@ -4854,7 +4873,6 @@ bomcad-viewer.local-preview::part(info),
   .welcome-auth-card {
     padding: 18px 16px;
   }
-  .welcome-choices,
   .welcome-types {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -1,5 +1,5 @@
 import { resolveRouteTarget } from "./routing";
-import { findStudio, sampleCompanies, studioFor, studios, type SampleProfile } from "./studios";
+import { findStudio, sampleCompanies, sampleStart, requestedStart, studioFor, studios, type SampleProfile } from "./studios";
 import type { DestinationId, TenantSummary } from "../types/domain";
 
 export const inBrowserSample = import.meta.env.MODE === "sample" ||
@@ -17,13 +17,13 @@ export function browserStart(params: URLSearchParams) {
 }
 
 export function sampleAt(page: DestinationId) {
-  const profile = page === "books.money-in" ? "local_service" : studioFor(page)?.sample;
+  const profile = sampleStart(page)?.sample ?? studioFor(page)?.sample;
   return sampleCompany(profile ?? studios[0].sample);
 }
 
 export function initialSample(params: URLSearchParams) {
   const page = resolveRouteTarget(window.location.hash).destination;
-  return page && samplePages.includes(page) ? sampleAt(page) : sampleCompany(browserStart(params).sample);
+  return page && samplePages.includes(page) ? sampleAt(page) : sampleCompany(requestedStart(params)?.sample ?? browserStart(params).sample);
 }
 
 export function sampleCompany(profile: SampleProfile): TenantSummary {

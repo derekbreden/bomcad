@@ -1,0 +1,17 @@
+[
+  {"id":"bom","studio":"BOM","label":"Assembly costing","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials","action":"Cost a build"},
+  {"id":"inventory","studio":"BOM","label":"Inventory","page":"ops.inventory","sample":"enterprise_mfg","route":"operations/inventory","action":"Check stock"},
+  {"id":"planning","studio":"BOM","label":"Production planning","page":"ops.planning","sample":"enterprise_mfg","route":"operations/planning","action":"Check shortages"},
+  {"id":"change","studio":"BOM","label":"Change preview","page":"eng.materials","sample":"hardware_d2c","route":"engineering/materials?tab=change","action":"Preview a change"},
+  {"id":"cad","studio":"CAD","label":"Open a model","page":"eng.parts","sample":"hardware_d2c","route":"engineering/parts","action":"Open a 3D model"},
+  {"id":"books","studio":"Books","label":"Checkbook","page":"books.banking","sample":"ag_farm","route":"books/banking","action":"Open the checkbook"},
+  {"id":"reports","studio":"Books","label":"Farm reports","page":"books.reports","sample":"ag_farm","route":"books/reports","action":"Open farm reports"},
+  {"id":"billing","studio":"Books","label":"Service invoices","page":"books.money-in","sample":"local_service","route":"books/money-in","action":"Review invoices"},
+  {"id":"tickets","studio":"Tickets","label":"Crew schedule","page":"work.jobs","sample":"local_service","route":"work/jobs","action":"Open the schedule"},
+  {"id":"software","studio":"Tickets","label":"Software bugs","page":"work.issues","sample":"local_service","route":"work/issues?project=APP","action":"Open the software board"},
+  {"id":"field","studio":"Tickets","label":"Field issues","page":"work.issues","sample":"local_service","route":"work/issues?project=SITE","action":"Open the crew board"},
+  {"id":"capex","studio":"Tickets","label":"Capital requests","page":"work.issues","sample":"local_service","route":"work/issues?project=CAP","action":"Review a purchase"},
+  {"id":"support","studio":"Tickets","label":"Customer support","page":"work.issues","sample":"local_service","route":"work/issues?project=SUP","action":"Open support tickets"},
+  {"id":"sales","studio":"Sales","label":"Orders","page":"ops.sales","sample":"enterprise_mfg","route":"operations/orders","action":"Check an order"},
+  {"id":"quotes","studio":"Sales","label":"Quotes","page":"ops.quotes","sample":"enterprise_mfg","route":"operations/quotes","action":"Price a job"}
+]

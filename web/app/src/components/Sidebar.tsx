@@ -1,3 +1,5 @@
+import { resolveRouteTarget } from "../lib/routing";
+import { emitNavHints } from "../lib/navHints";
 import { useServerStatus } from "../api/useServerStatus";
 import React, { useRef, useState } from "react";
 import {
@@ -33,7 +35,7 @@ import {
 } from "lucide-react";
 import { useAppState } from "../state/AppStateContext";
 import { useAttentionCounts } from "../state/attention";
-import { companyPages, DEST_SAP_TCODE, studioFor, studios } from "../lib/studios";
+import { companyPages, DEST_SAP_TCODE, studioFor, studios, startsFor } from "../lib/studios";
 import { inBrowserSample, sampleAt, samplePages } from "../lib/browserSample";
 import { StudioIcon } from "./StudioIcon";
 import { useShowSapCodes } from "../lib/preferences";
@@ -97,7 +99,7 @@ export function Sidebar() {
   const switcher = useRef<HTMLButtonElement>(null);
   const company = activeTenantObj?.legal_name || activeTenant || "Company";
   const showStudios = choosing || !studio;
-  const showShop = !inBrowserSample && studio?.id === "work" &&
+  const showShop = !inBrowserSample && studio?.id === "tickets" &&
     (activeTenantProfile === "local_service" || activeTenantProfile === "ag_farm") &&
     destination !== "ops.quality" && destination !== "ops.mes";
   const waiting = studios.reduce((n, item) => item === studio ? n :
@@ -191,13 +193,24 @@ export function Sidebar() {
               const entry = inBrowserSample && item.id === "books" && activeTenantProfile === "local_service"
                 ? "books.money-in" : item.pages[0];
               const count = inBrowserSample ? 0 : item.pages.reduce((n, id) => n + (attention[id] ?? 0), 0);
+              const direct = startsFor(item).filter(start => ["inventory", "software", "quotes"].includes(start.id));
               return (
-                <button key={item.id} type="button" className="studio-option" data-testid={`studio-${item.id}`}
-                  aria-current={studio === item ? "true" : undefined} onClick={() => open(entry)}>
-                  <StudioIcon id={item.id} size={32} />
-                  <span>{item.title}<small>{entry === "books.money-in" ? "Review job invoices" : item.task}</small></span>
-                  {count > 0 && <b className="nav-count nav-count--warn" data-testid={`studio-count-${item.id}`}>{count}</b>}
-                </button>
+                <div className="studio-group" key={item.id}>
+                  <button type="button" className="studio-option" data-testid={`studio-${item.id}`}
+                    aria-current={studio === item ? "true" : undefined} onClick={() => open(entry)}>
+                    <StudioIcon id={item.id} size={32} />
+                    <span>{item.title}<small>{entry === "books.money-in" ? "Review job invoices" : item.task}</small></span>
+                    {count > 0 && <b className="nav-count nav-count--warn" data-testid={`studio-count-${item.id}`}>{count}</b>}
+                  </button>
+                  {direct.map(start => (
+                    <button key={start.id} type="button" className="studio-shortcut" data-testid={`start-${start.id}`}
+                      onClick={() => {
+                        const hints = resolveRouteTarget(start.route).navHints;
+                        if (inBrowserSample && hints) emitNavHints(hints);
+                        open(start.page);
+                      }}>{start.page === "work.issues" && !inBrowserSample ? "Ticket board" : start.label}</button>
+                  ))}
+                </div>
               );
             })}
           </div>

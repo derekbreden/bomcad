@@ -171,7 +171,7 @@ test.describe("Nordhavn Marine Propulsion", () => {
     await expect(page.getByTestId("hana-local-delta-count")).toHaveText("Every total matches");
 
     // Katrin’s two sales organizations use different currencies.
-    await page.getByTestId("studio-orders").click();
+    await page.getByTestId("studio-sales").click();
     await expect(page.getByTestId("hana-sales-panel")).toBeVisible();
 
     const so101Card = page.getByTestId("hana-so-card-0007000101");
@@ -194,7 +194,7 @@ test.describe("Nordhavn Marine Propulsion", () => {
 
     // Tomasz checks purchasing history, subcontracting and warehouse stock.
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("start-inventory").click();
     await page.getByTestId("sidebar-ops.planning").click();
     await expect(page.getByTestId("hana-mrp-panel")).toBeVisible();
 

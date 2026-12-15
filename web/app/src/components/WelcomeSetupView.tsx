@@ -1,5 +1,7 @@
+import { resolveRouteTarget } from "../lib/routing";
+import { emitNavHints } from "../lib/navHints";
 import { useOpenCompany } from "../state/useOpenCompany";
-import { findStudio, sampleCompanies, studios, type SampleProfile, type StudioId } from "../lib/studios";
+import { requestedStart, startsFor, startQuery, studioFor, sampleCompanies, studios, type SampleProfile, type Start } from "../lib/studios";
 import { StudioIcon } from "./StudioIcon";
 import { useServerStatus } from "../api/useServerStatus";
 import { forgetInvitation, invitation } from "../lib/invitation";
@@ -10,7 +12,7 @@ import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, Sprout, 
 import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken } from "../api/client";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
-import { getProfileConfig } from "../lib/profiles";
+import { returnPage } from "../lib/returnPage";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
@@ -74,9 +76,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   const [path, setPath] = useState<StartPath>("choose");
   const [companyName, setCompanyName] = useState("");
-  const [firstStudio, setFirstStudio] = useState(() => findStudio(new URLSearchParams(window.location.search).get("studio")));
-  const [profile, setProfile] = useState<BusinessProfile>(firstStudio?.id === "work" ? "local_service" : "smb_general");
-  const [openingStudio, setOpeningStudio] = useState<StudioId>();
+  const [first, setFirst] = useState(() => requestedStart(new URLSearchParams(window.location.search)));
+  const [profile, setProfile] = useState<BusinessProfile>(first?.id === "tickets" || first?.id === "field" ? "local_service" : "smb_general");
+  const [openingStudio, setOpeningStudio] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
@@ -112,10 +114,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
       const chosen = companies.find((t) => t.slug === activeTenant) ?? companies[0];
       setActiveTenant(chosen.slug);
       if (!hasExplicitInitialRoute()) {
-        navigate(
-          getProfileConfig(chosen.business_profile, { isLive: true, hasHanaSandbox: Boolean(chosen.has_hana_sandbox) })
-            .defaultRoute,
-        );
+        navigate(returnPage(chosen, me));
       }
     } else {
       setTenants([]);
@@ -176,7 +175,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         country_iso2: "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: name, business_profile: profile } as TenantSummary;
-      await openCompany(entry, firstStudio?.pages[0]);
+      if (first?.id === "change") emitNavHints({ "bomcad.materials.tab": "change" });
+      if (first?.page === "work.issues") emitNavHints({ "bomcad.issues.firstProjectStart": first.id });
+      await openCompany(entry, first?.page);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't create ${name}.`);
     } finally {
@@ -184,9 +185,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     }
   };
 
-  const handleOpenSample = async (profile: SampleProfile, studio?: typeof studios[number]) => {
+  const handleOpenSample = async (profile: SampleProfile, start?: Start) => {
     const { name } = sampleCompanies[profile];
-    setOpeningStudio(studio?.id);
+    setOpeningStudio(start?.id);
     setOpeningSample(profile);
     setStartError(null);
     try {
@@ -197,7 +198,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         legal_name: res.legal_name ?? res.health?.legal_name ?? name,
         business_profile: res.business_profile ?? res.health?.business_profile ?? profile,
       } as TenantSummary;
-      await openCompany(entry, studio?.pages[0]);
+      const hints = start && resolveRouteTarget(start.route).navHints;
+      if (hints) emitNavHints(hints);
+      await openCompany(entry, start?.page);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't open ${name}.`);
     } finally {
@@ -315,7 +318,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     );
   }
 
-  const hostedSample = firstStudio ?? studios.find(entry => entry.sample === profile) ?? studios[2];
+  const hostedSample = (first && studioFor(first.page)) ?? studios.find(entry => entry.sample === profile) ?? studios[2];
   const where = teamServer ? "Each company is kept on this server." : "Each company is kept in its own file on this computer.";
 
   return (
@@ -353,12 +356,18 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             </div>
             <div className="welcome-choices">
               {studios.map(studio => (
-                <button className="studio-option" type="button" key={studio.id}
-                  data-testid={`open-studio-${studio.id}`} disabled={openingSample !== null}
-                  onClick={() => void handleOpenSample(studio.sample, studio)}>
-                  <StudioIcon id={studio.id} size={44} />
-                  <span>{studio.title}<small>{openingStudio === studio.id ? "Opening…" : studio.task}</small></span>
-                </button>
+                <div className="welcome-studio" key={studio.id}>
+                  <strong><StudioIcon id={studio.id} size={34} />{studio.title}</strong>
+                  <div>
+                    {startsFor(studio).map(start => (
+                      <button type="button" className="btn-link" key={start.id}
+                        data-testid={start.id === studio.id ? `open-studio-${studio.id}` : `open-start-${start.id}`}
+                        disabled={openingSample !== null} onClick={() => void handleOpenSample(start.sample, start)}>
+                        {openingStudio === start.id ? "Opening…" : start.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ))}
             </div>
             <p className="welcome-note">{where}</p>
@@ -369,9 +378,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
           <form onSubmit={handleCreateCompany} className="welcome-form welcome-own">
             {hosted && (
               <a className="welcome-own-start hosted-try" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
-                href={`https://bomcad.com/try/?studio=${hostedSample.id}`}>
+                href={`https://bomcad.com/try/${startQuery(hostedSample.id, first)}`}>
                 <StudioIcon id={hostedSample.id} />
-                <span><strong>Try {hostedSample.title} with sample data</strong>
+                <span><strong>Try {first?.label ?? hostedSample.title} with sample data</strong>
                   <small>Opens separately from your company</small></span>
                 <ArrowRight size={16} />
               </a>
@@ -390,11 +399,13 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             </div>
             <div className="field">
               <label htmlFor="first-studio">Open in</label>
-              <select id="first-studio" className="select" value={firstStudio?.id ?? ""}
-                onChange={e => setFirstStudio(findStudio(e.target.value))}>
+              <select id="first-studio" className="select" value={first?.id ?? ""}
+                onChange={e => setFirst(studios.flatMap(startsFor).find(start => start.id === e.target.value))}>
                 <option value="">Choose for my business</option>
                 {studios.map(studio => (
-                  <option key={studio.id} value={studio.id}>{studio.title} · {studio.task}</option>
+                  <optgroup key={studio.id} label={studio.title}>
+                    {startsFor(studio).map(start => <option key={start.id} value={start.id}>{start.label}</option>)}
+                  </optgroup>
                 ))}
               </select>
             </div>

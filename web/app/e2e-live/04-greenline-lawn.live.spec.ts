@@ -48,8 +48,8 @@ test.describe("Greenline Turf & Seasonal Care", () => {
     const books = page.getByRole("navigation", { name: "Books destinations" });
     await expect(books.getByRole("button", { name: /CNC|Planning|MD04|SAP/ })).toHaveCount(0);
     await books.getByRole("button", { name: "All studios" }).click();
-    await page.getByTestId("studio-work").click();
-    const work = page.getByRole("navigation", { name: "Work destinations" });
+    await page.getByTestId("studio-tickets").click();
+    const work = page.getByRole("navigation", { name: "Tickets destinations" });
     await expect(work.getByRole("button", { name: "Jobs" })).toBeVisible();
     await work.getByRole("button", { name: "All studios" }).click();
     await page.getByTestId("studio-books").click();
@@ -138,7 +138,7 @@ test.describe("Greenline Turf & Seasonal Care", () => {
     await page.locator("#visit-notes").fill("Back gate latched; fresh 3.5-inch stripes");
 
     await page
-      .getByLabel(/Route photo as Visit Yard Proof/i)
+      .getByLabel("Save photo as proof of service")
       .check();
     const visitPhotoInput = page.locator('input[type="file"][accept="image/*,application/pdf"]');
     const fakeJpeg = Buffer.from("\xff\xd8\xff\xe0GREENLINE_YARD_PROOF_STRIPES\xff\xd9", "latin1");

@@ -37,13 +37,13 @@ describe("Bomcad", () => {
     await clearOfflineQueue();
   });
 
-  it("offers seven studios, a contextual inspector and independent theme and density controls", () => {
+  it("offers five studios, a contextual inspector and independent theme and density controls", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
     const studioSwitch = screen.getByTestId("studio-switcher");
     fireEvent.click(studioSwitch);
-    for (const name of ["bom", "cad", "books", "work", "inventory", "orders", "quotes"]) {
+    for (const name of ["bom", "cad", "books", "tickets", "sales"]) {
       expect(screen.getByTestId(`studio-${name}`)).toBeVisible();
     }
     fireEvent.keyDown(studioSwitch, { key: "Escape" });
@@ -106,7 +106,7 @@ describe("Bomcad", () => {
 
     fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "apex-precision" } });
     fireEvent.click(screen.getByTestId("studio-switcher"));
-    fireEvent.click(screen.getByTestId("studio-work"));
+    fireEvent.click(screen.getByTestId("studio-tickets"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent("Pending");
     expect(screen.queryByTestId("wo-cert-packet-btn-WO-8824")).not.toBeInTheDocument();
@@ -609,7 +609,7 @@ describe("Bomcad", () => {
     expect(screen.queryByTestId("studio-cad")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("studio-switcher"));
     expect(screen.getByTestId("studio-cad")).toBeInTheDocument();
-    expect(screen.getByTestId("studio-inventory")).toBeInTheDocument();
+    expect(screen.getByTestId("start-inventory")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("studio-switcher"));
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();
@@ -1162,14 +1162,14 @@ describe("Bomcad", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("studio-inventory")).toBeInTheDocument();
+      expect(screen.getByTestId("start-inventory")).toBeInTheDocument();
       expect(screen.getByTestId("sidebar-ops.escalations")).toBeInTheDocument();
       expect(screen.getByTestId("sidebar-count-ops.escalations")).toHaveTextContent("2");
       // In review, sent back, and the draft a sales order raised; not the engineer's own draft.
       expect(screen.getByTestId("studio-count-bom")).toHaveTextContent("3");
     });
 
-    fireEvent.click(screen.getByTestId("studio-inventory"));
+    fireEvent.click(screen.getByTestId("start-inventory"));
     fireEvent.click(screen.getByTestId("sidebar-ops.purchasing"));
     expect(screen.getByTestId("sidebar-ops.purchasing")).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Purchasing");

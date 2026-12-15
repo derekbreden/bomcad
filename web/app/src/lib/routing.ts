@@ -70,6 +70,7 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "copilots": "ops.review",
   "operations/copilots": "ops.review",
   "ops.planning": "ops.planning",
+  "tickets": "work.jobs",
   "work": "work.jobs",
   "jobs": "work.jobs",
   "work/jobs": "work.jobs",
@@ -343,10 +344,16 @@ export function resolveRouteTarget(
   const lower = cleaned.toLowerCase();
   const tab = queryParams.get("tab");
   const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
+  if (sales === "eng.materials" && tab === "change") {
+    return { destination: "eng.materials", area: "engineering", tenant: queryTenant, rawPath: cleaned,
+      navHints: { "bomcad.materials.tab": "change" } };
+  }
   const project = queryParams.get("project")?.trim();
-  if (sales === "work.issues" && project) {
+  const ticket = /^work\/issues\/([^/]+)$/i.exec(cleaned)?.[1];
+  if ((sales === "work.issues" || ticket) && project) {
     return { destination: "work.issues", area: "work", tenant: queryTenant, rawPath: cleaned,
-      navHints: { "bomcad.issues.focusProjectKey": project } };
+      recordId: ticket,
+      navHints: { "bomcad.issues.focusProjectKey": project, ...(ticket && { "bomcad.issues.focusIssueKey": ticket }) } };
   }
   if (tab && (sales === "ops.quotes" || sales === "ops.sales") &&
       ["atp", "configurator", "customers", "price-lists", "new"].includes(tab)) {

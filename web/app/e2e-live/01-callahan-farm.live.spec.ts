@@ -166,7 +166,7 @@ test.describe("Callahan Creek Grain & Cattle LLC", () => {
     await page.getByTestId("studio-cad").click();
     await expect(page.getByRole("navigation", { name: "CAD destinations" }).getByRole("button", { name: /CNC/ })).toBeVisible();
     await page.getByRole("button", { name: "All studios" }).click();
-    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("start-inventory").click();
     await expect(page.getByRole("button", { name: "Planning & MRP" })).toBeVisible();
     await expect(company).toHaveValue("callahan-farm");
 

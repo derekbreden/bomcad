@@ -45,7 +45,7 @@ import { MoneyOutView } from "./areas/books/MoneyOutView";
 import { BankingReconView } from "./areas/books/BankingReconView";
 import { ReportsCpaView } from "./areas/books/ReportsCpaView";
 import { AssetsLoansTaxView } from "./areas/books/AssetsLoansTaxView";
-import { getProfileConfig } from "./lib/profiles";
+import { returnPage } from "./lib/returnPage";
 import { useOfflineSync } from "./offline/useOfflineSync";
 import {
   AppStateProvider,
@@ -210,11 +210,7 @@ function WorkspaceShell() {
             setActiveTenant(target.slug);
           }
           if (!hasExplicitInitialRoute() && !exchange.pendingDeepLink) {
-            const cfg = getProfileConfig(target.business_profile, {
-              isLive: true,
-              hasHanaSandbox: Boolean(target.has_hana_sandbox),
-            });
-            navigate(cfg.defaultRoute);
+            navigate(returnPage(target, me));
           }
         } else {
           // CRITICAL: 0 tenants on live server -> clear DEMO_TENANTS and open onboarding.

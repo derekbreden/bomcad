@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 test("Marcus traces shortages, checks capacity and converts a planned order", async ({ page }) => {
   await page.goto("/");
   await page.getByTestId("studio-switcher").click();
-  await page.getByTestId("studio-inventory").click();
+  await page.getByTestId("start-inventory").click();
   await page.getByTestId("sidebar-ops.planning").click();
   await expect(page.getByRole("heading", { name: "Planning" })).toBeVisible();
   const row = (id: string) => page.getByRole("row").filter({ hasText: id });
@@ -79,5 +79,5 @@ test("Marcus approves eligible requests, checks source records and finds Invento
   await search.press("Enter");
   await expect(palette).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Parts & Inventory" })).toBeVisible();
-  await expect(page.getByTestId("studio-switcher")).toContainText("Inventory");
+  await expect(page.getByTestId("studio-switcher")).toContainText("BOM");
 });

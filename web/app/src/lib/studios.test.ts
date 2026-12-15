@@ -1,7 +1,8 @@
+import { rememberPage, returnPage } from "./returnPage";
 import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
 import { resolveRouteTarget } from "./routing";
-import { companyPages, findStudio, studioFor, studios } from "./studios";
+import { companyPages, findStudio, studioFor, studios, requestedStart, startsFor, startQuery } from "./studios";
 import { browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
@@ -45,6 +46,42 @@ describe("Studio navigation", () => {
     } finally {
       window.history.replaceState(null, "", before);
     }
+  });
+
+  it("opens the requested job with the company whose records it uses", () => {
+    expect(studios.map(item => item.title)).toEqual(["BOM", "CAD", "Books", "Tickets", "Sales"]);
+    for (const studio of studios) {
+      for (const start of startsFor(studio)) {
+        const query = new URLSearchParams(startQuery(studio.id, start));
+        expect(requestedStart(query)).toEqual(start);
+        expect(sampleAt(start.page).slug).toBe(sampleCompany(start.sample).slug);
+        expect(samplePages).toContain(start.page);
+        expect(studioFor(start.page)).toBe(studio);
+        expect(resolveRouteTarget(start.route).destination).toBe(start.page);
+      }
+    }
+    expect(requestedStart(new URLSearchParams("studio=cad&start=inventory"))?.page).toBe("eng.parts");
+    expect(sampleAt("ops.inventory").slug).toBe(sampleAt("ops.sales").slug);
+    expect(sampleAt("ops.inventory").slug).not.toBe(sampleAt("eng.materials").slug);
+  });
+
+  it("returns to each person's work in each company without storing record details", () => {
+    const company = sampleAt("books.banking");
+    const ana = { user_id: "ana" };
+    const ben = { user_id: "ben" };
+    rememberPage("ana", company.slug, "ops.inventory");
+    rememberPage("ana", company.slug, "ops.master");
+    rememberPage("ben", company.slug, "ops.quotes");
+    rememberPage("ana", "another", "work.jobs");
+    expect(returnPage(company, ana)).toBe("ops.inventory");
+    expect(returnPage(company, ben)).toBe("ops.quotes");
+    expect(returnPage({ ...company, slug: "another" }, ana)).toBe("work.jobs");
+  });
+
+  it("opens a specific ticket on the board in a shared link", () => {
+    expect(resolveRouteTarget("#work/issues/APP-4?project=APP").navHints).toEqual({
+      "bomcad.issues.focusProjectKey": "APP", "bomcad.issues.focusIssueKey": "APP-4",
+    });
   });
 
   it("leaves a studio choice optional", () => {

@@ -212,7 +212,7 @@ test.describe("Ridgeway Precision Machining", () => {
     await expect(dfmCard.getByText(/17-4PH/i)).toBeVisible();
 
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-quotes").click();
+    await page.getByTestId("start-quotes").click();
     await expect(page.getByRole("heading", { level: 1, name: "Quotes" })).toBeVisible();
     await page.getByTestId("quote-mode-cnc").click();
     await page.locator("#cpq-quote-no").fill("QT-2026-0088");
@@ -274,7 +274,7 @@ test.describe("Ridgeway Precision Machining", () => {
     await page.keyboard.press("Escape");
 
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("start-inventory").click();
     await page.getByTestId("inv-tab-remnants").click();
     await expect(page.getByRole("heading", { name: "Heat-Tracked Bar Stock Remnants" })).toBeVisible();
 
@@ -330,7 +330,7 @@ test.describe("Ridgeway Precision Machining", () => {
     await expect(remRow.getByText("121.500000")).toBeVisible();
 
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-work").click();
+    await page.getByTestId("studio-tickets").click();
     await page.getByTestId("sidebar-ops.mes").click();
     await page.getByRole("tab", { name: "Cards" }).click();
     await expect(page.getByRole("heading", { name: "Work Orders" })).toBeVisible();
@@ -555,7 +555,7 @@ test.describe("Ridgeway Precision Machining", () => {
 
     // The new revision puts the open order on hold, despite a passing inspection.
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-work").click();
+    await page.getByTestId("studio-tickets").click();
     await page.getByTestId("sidebar-ops.quality").click();
     await page.getByTestId("quality-tab-certs").click();
 

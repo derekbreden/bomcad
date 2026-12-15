@@ -7,7 +7,7 @@ test("Farm books show Schedule F, cash and accrual statements, and the accounts 
   await expect(company).toHaveValue("voss-family-farm");
 
   await page.getByRole("button", { name: "All studios" }).click();
-  for (const studio of ["BOM", "CAD", "Books", "Work", "Inventory", "Orders", "Quotes"]) {
+  for (const studio of ["BOM", "CAD", "Books", "Tickets", "Sales"]) {
     await expect(page.getByTestId("studio-" + studio.toLowerCase())).toContainText(studio);
   }
   await page.getByTestId("studio-books").click();

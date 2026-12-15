@@ -9,6 +9,7 @@ COPY web/app/package.json web/app/package-lock.json ./web/app/
 RUN npm --prefix web/app ci
 COPY docs/brand/studios.svg ./docs/brand/studios.svg
 COPY crates/samples/src/*.json ./crates/samples/src/
+COPY crates/issues/workflows.json ./crates/issues/
 COPY web/app ./web/app
 RUN npm --prefix web/app run build
 

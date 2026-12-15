@@ -1,6 +1,6 @@
 import { inBrowserSample } from "../lib/browserSample";
-import { studioFor } from "../lib/studios";
-import { useEffect, useRef, useState } from "react";
+import { requestedStart, sampleStart, startQuery, studioFor } from "../lib/studios";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
@@ -14,6 +14,21 @@ import { memberAccess } from "../lib/memberRoles";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
+
+function subscribeAddress(refresh: () => void) {
+  const events = ["bomcad:sample-address", "hashchange", "popstate"];
+  events.forEach(event => window.addEventListener(event, refresh));
+  return () => events.forEach(event => window.removeEventListener(event, refresh));
+}
+
+function GetBomcad() {
+  const { destination } = useAppState();
+  const hash = useSyncExternalStore(subscribeAddress, () => window.location.hash);
+  const first = requestedStart(new URLSearchParams(window.location.search));
+  const task = !hash && first?.page === destination ? first : sampleStart(destination, hash);
+  const query = startQuery(studioFor(destination)?.id ?? "bom", task);
+  return <a className="btn btn-primary start-own" href={`../${query}#get`}>Get Bomcad</a>;
+}
 
 interface TopbarProps {
   offlineSync: OfflineSyncState;
@@ -126,11 +141,11 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
                 aria-label={`Open navigation for ${company}`} aria-expanded={sidebarOpen}
                 onClick={() => setSidebarOpen(v => !v)}>
                 <small>{company}</small>
-                <span>{studio?.title ?? "Company"}{inBrowserSample && <small>Sample</small>}</span>
+                <span>{studio?.title ?? "Company"}{inBrowserSample && <small title="Changes clear when you reload or leave the sample">Temporary sample</small>}</span>
               </button>
             )}
             {inBrowserSample ? (
-              <span className="sample-label">{studio?.title} <small>Sample</small></span>
+              <span className="sample-label">{studio?.title} <small title="Changes clear when you reload or leave the sample">Temporary sample</small></span>
             ) : (
             <button
               type="button"
@@ -198,9 +213,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         )}
         <WriteToDerek destination={isColdStartGate ? undefined : destination} />
         {teamOpen && <TeamMembersModal open onClose={() => setTeamOpen(false)} />}
-        {inBrowserSample && (
-          <a className="btn btn-primary start-own" href={`../?studio=${studio?.id}#get`}>Get Bomcad</a>
-        )}
+        {inBrowserSample && <GetBomcad />}
         {!isColdStartGate && !inBrowserSample && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>
             <button

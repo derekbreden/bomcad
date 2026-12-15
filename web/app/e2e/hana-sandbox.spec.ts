@@ -78,7 +78,7 @@ test.describe("Brenner-Kessler SAP sandbox", () => {
     await expect(extPanel).toContainText("Change 5000000412");
 
     // Elena releases the credit hold and traces the made-to-order and return documents.
-    await page.getByTestId("studio-orders").click();
+    await page.getByTestId("studio-sales").click();
     const salesPanel = page.getByTestId("hana-sales-panel");
     await expect(salesPanel).toBeVisible();
 
@@ -137,7 +137,7 @@ test.describe("Brenner-Kessler SAP sandbox", () => {
 
     // Kenji checks usable batches, order-specific stock and planning decisions.
     await page.getByTestId("studio-switcher").click();
-    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("start-inventory").click();
     const stock = page.getByTestId("hana-mmbe-matrix");
     await expect(stock.getByTestId("batch-expired-B2025-041")).toHaveText("Expired May 31, 2026");
     await expect(stock.getByRole("row", { name: /In inspection/ })).toContainText("Inspection lot 01000049210");
@@ -273,7 +273,7 @@ test.describe("Brenner-Kessler SAP sandbox", () => {
     await page.getByTestId("hana-reset-snapshot-btn").click();
     await expect(changes).toHaveText("Every total matches");
     await expect(compare).not.toContainText("0000501422");
-    await page.getByTestId("studio-orders").click();
+    await page.getByTestId("studio-sales").click();
     await expect(page.getByTestId("hana-credit-status-badge")).toContainText("Credit hold: +€18,400.00");
 
     const html = page.locator("html");
