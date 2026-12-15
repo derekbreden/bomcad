@@ -1,0 +1,67 @@
+name: Rehearse a desktop upgrade
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Installed version
+        required: true
+        type: string
+      release:
+        description: Published version to install
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.installer }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        installer: [Bomcad-windows-setup.exe, Bomcad-windows.msi]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install each release on the same sample company
+        shell: pwsh
+        env:
+          PREVIOUS: ${{ inputs.previous }}
+          RELEASE: ${{ inputs.release }}
+          INSTALLER: ${{ matrix.installer }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "$env:RUNNER_TEMP\example"
+          $new = $false
+          foreach ($version in @($env:PREVIOUS, $env:RELEASE)) {
+            if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a version" }
+            $base = "https://github.com/derekbreden/bomcad/releases/download/v$version"
+            $pkg = "$env:RUNNER_TEMP\$env:INSTALLER"
+            Invoke-WebRequest "$base/$env:INSTALLER" -OutFile $pkg
+            $sum = (Get-FileHash -Algorithm SHA256 $pkg).Hash.ToLower()
+            $sums = (Invoke-RestMethod "$base/SHA256SUMS.txt") -split "\r?\n"
+            if ("$sum  $env:INSTALLER" -notin $sums) { throw "Checksum mismatch" }
+            if ((Get-AuthenticodeSignature $pkg).Status -ne "Valid") { throw "Unsigned installer" }
+            $mode = @("--first")
+            if ($new) {
+              $mode = @()
+              Invoke-WebRequest "$base/$env:INSTALLER.sig" -OutFile "$pkg.sig"
+              node scripts/ci/verify_update.mjs $pkg $version
+              if ($LASTEXITCODE) { throw "Update signature mismatch" }
+            }
+            if ($pkg.EndsWith(".msi")) {
+              $process = Start-Process msiexec.exe -ArgumentList "/i `"$pkg`" /qn /norestart" -Wait -PassThru
+              $dir = "$env:ProgramFiles\Bomcad"
+            } else {
+              $process = Start-Process $pkg -ArgumentList "/S" -Wait -PassThru
+              $dir = "$env:LOCALAPPDATA\Bomcad"
+            }
+            if ($process.ExitCode -notin @(0,3010)) { throw "Install failed: $($process.ExitCode)" }
+            python deploy/hosting/desktop_check.py "$dir\bomcad.exe" $root $version @mode
+            if ($LASTEXITCODE) { throw "Desktop data verification failed" }
+            $new = $true
+          }

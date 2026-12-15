@@ -57,3 +57,23 @@ Automated installers are built by [`.github/workflows/release.yml`](../../.githu
 - **Tag releases:** Set the version with `python3 scripts/version.py --set X.Y.Z --commit` (commit message on stdin), push, then tag `vX.Y.Z` and push the tag. The release builds the macOS and Windows installers in parallel and publishes them to the GitHub Release under names that stay the same from release to release: `Bomcad-mac.dmg`, `Bomcad-windows-setup.exe` and `Bomcad-windows.msi`. Nothing is published unless every part of the product declares the tag's version and every installer, server archive and Docker image built.
 - **Manual builds (`workflow_dispatch`):** Runs the same matrix, signing included, and uploads the installers as workflow artifacts via `actions/upload-artifact@v4`.
 - **Code signing:** The macOS app and `.dmg` are signed with Apple Developer ID and notarized; the Windows installers are signed with Azure Artifact Signing. The secrets each needs are listed in `.github/workflows/release.yml`.
+
+## Updates
+
+**About Bomcad → Check for updates** contacts the GitHub release endpoint only on request.
+The installer rechecks the selected version. The updater verifies the package and its signed
+version against the public key in the app. The first move from an installer without this
+command is a manual download.
+
+The release workflow signs the notarized Mac app archive and the Windows installers using
+`TAURI_SIGNING_PRIVATE_KEY` in the signing step. The public manifest is `latest.json`.
+Keep the matching private key in the operator's secret store. Changing the key without
+updating installed clients breaks their ability to authenticate new releases.
+
+To check one downloaded update beside its matching `.sig` file, run
+`node scripts/ci/verify_update.mjs /path/to/package X.Y.Z` from the repository root.
+Run **Rehearse a desktop upgrade** manually to check both Windows installers on disposable
+runners. It installs a published version, creates two sample orders and an attachment,
+installs the selected release and verifies those records and the recovery copy.
+On Mac use `python3 deploy/hosting/desktop_check.py /path/to/Bomcad.app/Contents/MacOS/bomcad /tmp/example X.Y.Z --first`
+with an unused directory. Repeat with the new app and version, omitting `--first`.
