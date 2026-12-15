@@ -134,32 +134,34 @@ try {
   const midwest = slugs.enterprise_mfg;
 
   await shoot("eng-3d-studio", DESKTOP, "engineering/parts", sunpulse, { settle: 1500 });
-  for (const theme of ["light", "dark"]) {
-    if (wanted("eng-3d-studio") || wanted("example-sunpulse")) {
-      fs.copyFileSync(
-        path.join(OUT, `eng-3d-studio-${theme}.webp`),
-        path.join(OUT, `example-sunpulse-${theme}.webp`),
-      );
-    }
-  }
-  await shoot("example-sunpulse-mobile", PHONE, "engineering/parts", sunpulse, { settle: 1500 });
+  await shoot("eng-3d-studio-mobile", PHONE, "engineering/parts", sunpulse, { settle: 1500 });
 
   await shoot("books-checkbook", DESKTOP, "books/checkbook", cedarRidge);
   await shoot("books-reports", DESKTOP, "books/reports", cedarRidge);
+  await shoot("books-reports-mobile", PHONE, "books/reports", cedarRidge);
   await shoot("books-mobile", PHONE, "books/checkbook", cedarRidge);
 
   await shoot("ops-planning", DESKTOP, "operations/planning", midwest);
   await shoot("ops-planning-mobile", PHONE, "operations/planning", midwest);
   await shoot("ops-inventory", DESKTOP, "operations/inventory", midwest);
-  await shoot("sales-orders", DESKTOP, "operations/sales", midwest);
-  await shoot("sales-mobile", PHONE, "operations/sales", midwest);
-  await shoot("sales-configurator", DESKTOP, "operations/sales", midwest, {
+  await shoot("ops-inventory-mobile", PHONE, "operations/inventory", midwest);
+  const northstar = async (page) => {
+    const row = page.getByTestId("so-row-SO-MH-8001");
+    await (await row.isVisible() ? row : page.getByTestId("so-mobile-card-SO-MH-8001")).click();
+    await page.getByTestId("sales-order-detail-panel").waitFor();
+  };
+  await shoot("sales-orders", DESKTOP, "operations/sales", midwest, { before: northstar, settle: 500 });
+  await shoot("sales-mobile", PHONE, "operations/sales", midwest, { before: northstar, settle: 500 });
+  const configure = {
     settle: 1500,
-    before: (page) => page.click('[data-testid="sales-tab-configurator"]'),
-  });
+    before: (page) => page.getByTestId("sales-tab-configurator").click(),
+  };
+  await shoot("sales-configurator", DESKTOP, "operations/sales", midwest, configure);
+  await shoot("sales-configurator-mobile", PHONE, "operations/sales", midwest, configure);
+
   // The sample company starts with no issue projects; the board picture shows one in use,
   // made through the same requests the Issues screen sends.
-  if (wanted("issues-board")) {
+  if (!only.size || [...only].some((name) => name.startsWith("issues-board"))) {
     const api = async (method, url, data) => {
       const res = await firstPage.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
       if (!res.ok()) throw new Error(`${method} ${url}: ${res.status()} ${await res.text()}`);
@@ -211,10 +213,10 @@ try {
     }
   }
   await shoot("issues-board", DESKTOP, "operations/issues", midwest);
+  await shoot("issues-board-mobile", PHONE, "operations/issues", midwest);
 
   const inspectionPlans = async (page) => {
-    const tab = page.getByRole("tab", { name: /Inspection plans/i }).first();
-    if (await tab.count()) await tab.click();
+    await page.getByTestId("quality-tab-plans-gauges").click();
   };
   await shoot("example-redstone", DESKTOP, "operations/quality", redstone, { before: inspectionPlans });
   await shoot("example-redstone-mobile", PHONE, "operations/quality", redstone, { before: inspectionPlans });

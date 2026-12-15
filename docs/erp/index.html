@@ -37,20 +37,22 @@
         <button type="button" role="tab" id="tab-orders" aria-controls="panel-orders" aria-selected="true">Orders</button>
         <button type="button" role="tab" id="tab-configurator" aria-controls="panel-configurator" aria-selected="false" tabindex="-1">Configurator</button>
       </div>
-      <div class="frame crop phone-shot" role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" style="--x:290; --y:55; --w:1300; --h:340">
+      <div class="frame crop phone-shot" role="tabpanel" id="panel-orders" aria-labelledby="tab-orders" style="--x:295; --y:0; --w:1305; --h:610">
         <picture>
           <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/sales-mobile-dark.webp">
           <source media="(max-width: 40rem)" srcset="../images/app/sales-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/sales-orders-dark.webp">
           <img src="../images/app/sales-orders-light.webp" width="1600" height="1000" loading="lazy"
-               alt="Sales &amp; Orders for Midwest Hydraulic Controls: Northstar Heavy Equipment's $17,700 order, blocked because stock covers only part of it, with a Resolve button.">
+               alt="Sales &amp; Orders for Midwest Hydraulic Controls: Northstar's order for thirty valves, fourteen on hand, twelve in production and four still needed.">
         </picture>
       </div>
-      <div class="frame crop" role="tabpanel" id="panel-configurator" aria-labelledby="tab-configurator" style="--x:290; --y:180; --w:1300; --h:700" hidden>
+      <div class="frame crop phone-shot" role="tabpanel" id="panel-configurator" aria-labelledby="tab-configurator" style="--x:290; --y:180; --w:1300; --h:715" hidden>
         <picture>
+          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/sales-configurator-mobile-dark.webp">
+          <source media="(max-width: 40rem)" srcset="../images/app/sales-configurator-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/sales-configurator-dark.webp">
           <img src="../images/app/sales-configurator-light.webp" width="1600" height="1000" loading="lazy"
-               alt="The Configurator: a hydraulic control valve's port standard, spool, seals and coil voltage chosen, its rules passed, and the valve in 3D, ready to quote or order.">
+               alt="The Configurator: a hydraulic control valve's port standard, spool, seals and coil voltage chosen, and a 3D preview of the configured valve.">
         </picture>
       </div>
       <div class="table">
@@ -81,17 +83,19 @@
         <button type="button" role="tab" id="tab-shortages" aria-controls="panel-shortages" aria-selected="true">Shortages</button>
         <button type="button" role="tab" id="tab-stock" aria-controls="panel-stock" aria-selected="false" tabindex="-1">Stock in each plant</button>
       </div>
-      <div class="frame crop phone-shot" role="tabpanel" id="panel-shortages" aria-labelledby="tab-shortages" style="--x:290; --y:55; --w:1300; --h:505">
+      <div class="frame crop phone-shot" role="tabpanel" id="panel-shortages" aria-labelledby="tab-shortages" style="--x:290; --y:55; --w:1300; --h:545">
         <picture>
           <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/ops-planning-mobile-dark.webp">
           <source media="(max-width: 40rem)" srcset="../images/app/ops-planning-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/ops-planning-dark.webp">
           <img src="../images/app/ops-planning-light.webp" width="1600" height="1000" loading="lazy"
-               alt="Planning for Midwest Hydraulic Controls: four critical shortages, among them the hydraulic control valve in the Milwaukee plant, each with its stock, its cover and the orders planned for it.">
+               alt="Planning for Midwest Hydraulic Controls: four parts to review, among them the hydraulic control valve in the Milwaukee plant, each with its stock, its cover and the orders planned for it.">
         </picture>
       </div>
-      <div class="frame crop" role="tabpanel" id="panel-stock" aria-labelledby="tab-stock" style="--x:290; --y:55; --w:1300; --h:730" hidden>
+      <div class="frame crop phone-shot" role="tabpanel" id="panel-stock" aria-labelledby="tab-stock" style="--x:290; --y:55; --w:1300; --h:780" hidden>
         <picture>
+          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/ops-inventory-mobile-dark.webp">
+          <source media="(max-width: 40rem)" srcset="../images/app/ops-inventory-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/ops-inventory-dark.webp">
           <img src="../images/app/ops-inventory-light.webp" width="1600" height="1000" loading="lazy"
                alt="Parts &amp; Inventory for Midwest Hydraulic Controls: each part's stock in each plant, what's on order, and a transfer between plants suggested for the spool core.">
@@ -123,8 +127,8 @@
       </div>
       <div class="frame phone-shot">
         <picture>
-          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/example-sunpulse-mobile-dark.webp">
-          <source media="(max-width: 40rem)" srcset="../images/app/example-sunpulse-mobile-light.webp">
+          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-mobile-dark.webp">
+          <source media="(max-width: 40rem)" srcset="../images/app/eng-3d-studio-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-dark.webp">
           <img src="../images/app/eng-3d-studio-light.webp" width="1600" height="1000" loading="lazy"
                alt="Parts &amp; 3D for Sunpulse Telemetry: the Ranch Water Monitor in 3D beside its part tree and size, with its BOM, Drawings &amp; Vault and Fit Checks tabs.">
@@ -169,8 +173,10 @@
                alt="The checkbook register for Cedar Ridge Orchard: its balance, a row for the next entry, a loan payment split between principal and interest, and a grain settlement split three ways.">
         </picture>
       </div>
-      <div class="frame crop" role="tabpanel" id="panel-reports" aria-labelledby="tab-reports" style="--x:290; --y:55; --w:1300; --h:905" hidden>
+      <div class="frame crop phone-shot" role="tabpanel" id="panel-reports" aria-labelledby="tab-reports" style="--x:290; --y:55; --w:1300; --h:905" hidden>
         <picture>
+          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/books-reports-mobile-dark.webp">
+          <source media="(max-width: 40rem)" srcset="../images/app/books-reports-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/books-reports-dark.webp">
           <img src="../images/app/books-reports-light.webp" width="1600" height="1000" loading="lazy"
                alt="Reports &amp; CPA for Cedar Ridge Orchard: a cash-basis Profit &amp; Loss for the year, beside the Schedule F, Balance Sheet and By Enterprise tabs and Send to CPA.">
@@ -202,8 +208,10 @@
         <h2 id="issues-title">The shop's open work, on one board.</h2>
         <p>Issues keeps investigations, design changes and tests in columns with work-in-progress limits and due dates, each linked to the part, change or work order it touches. Here, the valve's Revision B: a coil test, a spool bore runout and a seal lead time.</p>
       </div>
-      <div class="frame crop" style="--x:290; --y:55; --w:1300; --h:640">
+      <div class="frame crop phone-shot" style="--x:290; --y:55; --w:1300; --h:610">
         <picture>
+          <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/issues-board-mobile-dark.webp">
+          <source media="(max-width: 40rem)" srcset="../images/app/issues-board-mobile-light.webp">
           <source media="(prefers-color-scheme: dark)" srcset="../images/app/issues-board-dark.webp">
           <img src="../images/app/issues-board-light.webp" width="1600" height="1000" loading="lazy"
                alt="The Issues board for the valve's Revision B: cards in the Triage, Investigating, In Design and Verification columns, each with its priority and points.">
