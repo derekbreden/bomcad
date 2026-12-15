@@ -10,7 +10,7 @@
    `listing.md`, primary language, bundle ID `com.bomcad.mac.app`, an SKU of your choosing.
 4. **Signing**: set `DEVELOPMENT_TEAM` (in `app/Bomcad/Config/Local.xcconfig`, or
    `BOMCAD_TEAM_ID` for `scripts/build-app.sh`).
-5. **Version**: `MARKETING_VERSION` is `2.2.0` and `CURRENT_PROJECT_VERSION` is `1` in
+5. **Version**: `MARKETING_VERSION` is `2.2.1` and `CURRENT_PROJECT_VERSION` is `1` in
    `app/project.yml`; raise the build number for every upload.
 6. **Export compliance**: the app uses no encryption of its own (the agent connection is plain
    HTTP on 127.0.0.1). Answer the export questions, or add `ITSAppUsesNonExemptEncryption = NO`
