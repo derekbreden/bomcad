@@ -6,7 +6,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Clock, Copy, Download, ExternalLink, Link2, Lock, Paperclip, Plus, Trash2, Upload, X } from "lucide-react";
 import { formatApiError } from "../../api/client";
-import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRelation, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
+import { issuesApi, type IssueDetail, type IssueLink, type IssuePriority, type IssueProject, type IssueRecord, type IssueRelation, type IssueResolution, type IssueSprint, type IssueType, type LinkedEntityKind, type UpdateIssueRequest, type WorkflowTransition } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
 import { triggerBlobDownload } from "../../lib/format";
 import { recordRoute } from "../../lib/records";
@@ -29,7 +29,7 @@ const AVATAR_BASE: React.CSSProperties = { borderRadius: "50%", fontWeight: 600,
 
 const INITIAL_LINK_FORM = {
   open: false,
-  mode: "domain_entity" as "domain_entity" | "issue",
+  mode: (inBrowserSample ? "issue" : "domain_entity") as "domain_entity" | "issue",
   entityKind: "part" as LinkedEntityKind,
   entityId: "",
   entityLabel: "",
@@ -67,6 +67,7 @@ function MetaRow({ label, right, children }: { label: string; right?: React.Reac
 export interface IssueDetailDrawerProps {
   tenant: string;
   issueKey: string | null;
+  relatedIssues?: IssueRecord[];
   project: IssueProject | null;
   sprints: IssueSprint[];
   members: TenantMemberDto[];
@@ -76,7 +77,7 @@ export interface IssueDetailDrawerProps {
   onMutated: () => void;
 }
 
-export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members, canWrite, onClose, onSelectIssue, onMutated }: IssueDetailDrawerProps) {
+export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sprints, members, canWrite, onClose, onSelectIssue, onMutated }: IssueDetailDrawerProps) {
   const queryClient = useQueryClient();
   const { pushToast, reportApiError } = useAppState();
   const openRecord = useOpenRecord();
@@ -168,7 +169,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
   };
 
   const patchIssue = (patch: Omit<UpdateIssueRequest, "expected_version">, label: string) =>
-    !issue || !canWrite ? Promise.resolve() : runAction(label, () => issuesApi.updateIssue(tenant, issue.key, { expected_version: issue.version, ...patch }));
+    !issue || !canWrite ? Promise.resolve() : runAction(label, () => workBoard.updateIssue(tenant, issue.key, { expected_version: issue.version, ...patch }));
 
   const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null) => {
     if (!issue || !canWrite) return;
@@ -209,7 +210,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
     if (!issue || !canWrite) return;
     if (linkForm.mode === "domain_entity" ? !linkForm.entityId.trim() : !linkForm.targetKey.trim()) return;
     void runAction("Add link", async () => {
-      await issuesApi.addLink(tenant, issue.key, {
+      await workBoard.addLink(tenant, issue.key, {
         target:
           linkForm.mode === "domain_entity"
             ? { kind: "domain_entity", entity_kind: linkForm.entityKind, entity_id: linkForm.entityId.trim(), label: linkForm.entityLabel.trim() || null }
@@ -229,7 +230,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
     ev.preventDefault();
     if (!issue || !canWrite || !subtaskForm.title.trim()) return;
     void runAction("Create subtask", async () => {
-      const created = await issuesApi.createIssue(tenant, { project_key: issue.project_key, issue_type: "subtask", parent_key: issue.key, title: subtaskForm.title.trim() });
+      const created = await workBoard.createIssue(tenant, { project_key: issue.project_key, issue_type: "subtask", parent_key: issue.key, title: subtaskForm.title.trim() });
       setSubtaskForm({ open: false, title: "" });
       pushToast({ tone: "ok", title: `Created subtask ${created.issue.key}` });
     });
@@ -386,7 +387,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
               <button className="btn btn-primary" disabled={Boolean(busyAction) || !comment.body.trim()}>Post comment</button>
             </div>
           </form>}
-          {!inBrowserSample && <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All issue details <ArrowRight size={14} /></button>}
+          <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All issue details <ArrowRight size={14} /></button>
         </article>
       </DrawerModal>
     );
@@ -522,7 +523,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                 {canWrite && linkForm.open && (
                   <form onSubmit={handleAddLink} style={{ ...SUBTLE_BOX, ...COL }}>
                     <div className="segmented" style={{ alignSelf: "flex-start" }}>
-                      <button type="button" className={linkForm.mode === "domain_entity" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "domain_entity" }))}>Bomcad record</button>
+                      {!inBrowserSample && <button type="button" className={linkForm.mode === "domain_entity" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "domain_entity" }))}>Bomcad record</button>}
                       <button type="button" className={linkForm.mode === "issue" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "issue" }))}>Another issue</button>
                     </div>
                     {linkForm.mode === "domain_entity" ? (
@@ -552,6 +553,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {detail.links.map((link: IssueLink) => {
                       const target = link.target;
+                      const related = target.kind === "issue" ? relatedIssues?.find((item) => item.key === target.target_key) : null;
                       const externalUrl =
                         target.kind === "domain_entity" && target.entity_kind === "url" && /^https?:\/\//i.test(target.entity_id)
                           ? target.entity_id
@@ -565,10 +567,16 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                           <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                             <Link2 size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                             {target.kind === "issue" ? (
-                              <>
-                                <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{RELATION_LABELS[target.relation]}</span>
-                                <button type="button" className="btn-link mono" onClick={() => onSelectIssue(target.target_key)}>{target.target_key}</button>
-                              </>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", gap: "4px 8px" }}>
+                                  <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{RELATION_LABELS[target.relation]}</span>
+                                  <button type="button" className="btn-link mono" onClick={() => onSelectIssue(target.target_key)}>{target.target_key}</button>
+                                  {related && <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                                    {formatIssueStatusLabel(related.status, statusNames)} · {resolveIssueMemberName(related.assignee_id, memberNames)}
+                                  </span>}
+                                </div>
+                                {related && <div style={{ fontSize: "12.5px", overflowWrap: "anywhere" }}>{related.title}</div>}
+                              </div>
                             ) : (
                               <>
                                 <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
@@ -596,7 +604,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                             )}
                           </div>
                           {canWrite && (
-                            <button type="button" className="btn btn-icon btn-ghost" style={{ opacity: 0.45 }} aria-label="Remove link" title="Remove link" disabled={Boolean(busyAction)} onClick={() => void runAction("Remove link", async () => { await issuesApi.removeLink(tenant, issue.key, link.id); })}>
+                            <button type="button" className="btn btn-icon btn-ghost" style={{ opacity: 0.45 }} aria-label="Remove link" title="Remove link" disabled={Boolean(busyAction)} onClick={() => void runAction("Remove link", async () => { await workBoard.removeLink(tenant, issue.key, link.id); })}>
                               <X size={13} />
                             </button>
                           )}
@@ -646,7 +654,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
               </section>
               )}
 
-              {canWrite && <input ref={fileInputRef} type="file" style={{ display: "none" }} onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />}
+              {canWrite && !inBrowserSample && <input ref={fileInputRef} type="file" style={{ display: "none" }} onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />}
               {detail.attachments.length > 0 && (
               <section data-testid="issue-attachments-section" style={SECTION_STYLE}>
                 <div style={ROW_BETWEEN}>
@@ -688,7 +696,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
               {canWrite && (
                 !(detail.links.length > 0 || linkForm.open) ||
                 (issue.issue_type !== "subtask" && !(detail.children.length > 0 || subtaskForm.open)) ||
-                detail.attachments.length === 0
+                (!inBrowserSample && detail.attachments.length === 0)
               ) && (
                 <div className="issue-add-row" data-testid="issue-add-row">
                   {!(detail.links.length > 0 || linkForm.open) && (
@@ -701,7 +709,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                       <Plus size={12} /> Add subtask
                     </button>
                   )}
-                  {detail.attachments.length === 0 && (
+                  {(!inBrowserSample && detail.attachments.length === 0) && (
                     <button type="button" className="btn btn-ghost btn-xs" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
                       <Paperclip size={12} /> {busyAction === "Upload attachment" ? "Uploading..." : "Attach file"}
                     </button>

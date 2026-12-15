@@ -1,0 +1,289 @@
+import type {
+  CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, IssueComment, IssueDetail, IssueLinkTarget,
+  IssueProject, IssueRecord, IssueRelation, IssueSprint, IssueWorkflow, SprintVelocityEntry, issuesApi,
+} from "../../api/issuesClient";
+import { sampleCompanies } from "../../lib/studios";
+import type { TenantMemberDto } from "../../types/domain";
+import { listSampleIssues } from "./sampleIssueList";
+import seed from "../../../../../crates/samples/src/software_project.json";
+
+const serviceWorkflow: IssueWorkflow = {
+  statuses: [
+    { key: "open", name: "Open", category: "todo", is_initial: true },
+    { key: "in_progress", name: "In progress", category: "in_progress" },
+    { key: "resolved", name: "Resolved", category: "done" },
+  ],
+  transitions: [
+    { name: "Start work", from: ["open"], to: "in_progress" },
+    { name: "Resolve issue", from: ["open", "in_progress"], to: "resolved", require_resolution: true },
+    { name: "Reopen", from: ["resolved"], to: "open" },
+  ],
+};
+
+type BoardActions = Pick<typeof issuesApi,
+  "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
+  "listIssues" | "createIssue" | "getIssue" | "updateIssue" | "transitionIssue" | "addComment" |
+  "addLink" | "removeLink" | "listSprints" | "createSprint" | "startSprint" | "completeSprint"
+>;
+
+const now = () => new Date().toISOString();
+const points = (items: IssueRecord[]) => items.reduce((sum, issue) => sum + (issue.story_points ?? 0), 0);
+const open = (issue: IssueRecord) => issue.status_category !== "done";
+const inverse: Partial<Record<IssueRelation, IssueRelation>> = {
+  blocks: "is_blocked_by", is_blocked_by: "blocks", causes: "caused_by", caused_by: "causes",
+};
+function checkVersion(record: { version: number }, expected: number) {
+  if (record.version !== expected) throw new Error("This changed while you were editing. Reopen it and try again.");
+}
+
+function activity(detail: IssueDetail, action: string, field?: string, before?: unknown, after?: unknown, author = "You") {
+  detail.activity.unshift({
+    id: String(detail.activity.length + 1), issue_key: detail.issue.key, actor_id: author, actor_name: author,
+    action, field, old_value: before == null ? null : String(before), new_value: after == null ? null : String(after), created_at: now(),
+  });
+}
+
+function addComment(detail: IssueDetail, body: string, author: string, internal = false) {
+  const comment: IssueComment = {
+    id: String(detail.comments.length + 1), issue_key: detail.issue.key, author_id: author, author_name: author,
+    body, internal_only: internal, created_at: now(), updated_at: now(),
+  };
+  detail.comments.push(comment);
+  activity(detail, "commented", undefined, null, null, author);
+  return comment;
+}
+
+export function sampleIssues(today: string) {
+  const company = sampleCompanies.local_service.code;
+  const projects: IssueProject[] = [];
+  const sprints: IssueSprint[] = [];
+  const velocity = new Map<string, SprintVelocityEntry[]>();
+  const details: IssueDetail[] = [];
+  const projectFor = (key: string) => projects.find((p) => p.key === key)!;
+  const projectIssues = (key: string) => details.map((d) => d.issue).filter((i) => i.project_key === key);
+  const projectSprints = (key: string) => sprints.filter((s) => s.project_key === key);
+  const addProject = (input: Omit<CreateProjectRequest, "company">) => {
+    if (projectFor(input.key)) throw new Error("That project key is already in use.");
+    const project: IssueProject = {
+      key: input.key, name: input.name, description: input.description ?? "", company,
+      lead_id: input.lead_id, default_assignee_id: input.default_assignee_id,
+      workflow: structuredClone(input.workflow ?? serviceWorkflow), board_kind: input.board_kind ?? "kanban",
+      next_issue_number: 1, version: 1, archived: false, created_at: now(), updated_at: now(),
+    };
+    projects.push(project);
+    return project;
+  };
+  const addSprint = (project_key: string, input: CreateSprintRequest) => {
+    if (input.start_date && input.end_date && input.start_date > input.end_date) throw new Error("End the sprint on or after its start date.");
+    const sprint: IssueSprint = {
+      ...input, project_key, id: "sprint-" + (sprints.length + 1), state: "planned",
+      goal: input.goal ?? "", created_at: now(), updated_at: now(),
+    };
+    sprints.push(sprint);
+    return sprint;
+  };
+  const find = (key: string) => {
+    const detail = details.find((d) => d.issue.key === key);
+    if (!detail) throw new Error("No issue matches " + key + ".");
+    return detail;
+  };
+  const read = (detail: IssueDetail) => structuredClone({
+    ...detail, children: details.filter((d) => d.issue.parent_key === detail.issue.key).map((d) => d.issue),
+  });
+  let linkId = 0;
+  const addLink = (detail: IssueDetail, target: IssueLinkTarget) => {
+    const issue_key = detail.issue.key;
+    const link = { id: String(++linkId), issue_key, target, created_by: "You", created_at: now() };
+    if (target.kind === "issue") {
+      if (target.target_key === issue_key) throw new Error("Choose a different issue.");
+      const other = find(target.target_key);
+      other.links.push({ ...link, issue_key: target.target_key, target: {
+        kind: "issue", target_key: issue_key, relation: inverse[target.relation] ?? target.relation,
+      } });
+    }
+    detail.links.push(link);
+    activity(detail, "linked", undefined, null, target.kind === "issue" ? target.target_key : target.label);
+    return link;
+  };
+  const setStatus = (detail: IssueDetail, key: string) => {
+    const workflow = projectFor(detail.issue.project_key).workflow;
+    const status = workflow.statuses.find((entry) => entry.key === key)!;
+    Object.assign(detail.issue, {
+      status: key, status_category: status.category, updated_at: now(), resolved_at: status.category === "done" ? now() : null,
+    });
+    detail.allowed_transitions = workflow.transitions.filter((tr) => tr.from.includes(key));
+  };
+  const validate = (issue: IssueRecord) => {
+    if (!issue.title.trim()) throw new Error("Give the issue a title.");
+    if (issue.issue_type === "subtask" && !issue.parent_key) throw new Error("Choose a parent issue for this subtask.");
+    if (issue.sprint_id && issue.sprint_id !== details.find((d) => d.issue.key === issue.key)?.issue.sprint_id && !projectSprints(issue.project_key).some((s) => s.id === issue.sprint_id && s.state !== "completed")) {
+      throw new Error("Choose an open sprint for this project.");
+    }
+    for (let key = issue.parent_key; key; key = find(key).issue.parent_key) {
+      if (key === issue.key || find(key).issue.project_key !== issue.project_key) throw new Error("Choose another parent in this project.");
+    }
+  };
+  const addIssue = (input: CreateIssueRequest, status?: string) => {
+    const project = projectFor(input.project_key);
+    const key = project.key + "-" + project.next_issue_number;
+    const { initial_links = [], ...fields } = input;
+    const detail: IssueDetail = {
+      issue: {
+        description: "", priority: "medium", issue_type: "task", logged_minutes: 0, labels: [], components: [], custom_fields: {},
+        ...fields, key, id: key, title: input.title.trim(), company, reporter_id: "You",
+        assignee_id: input.assignee_id ?? project.default_assignee_id,
+        status: "", status_category: "todo", rank: details.length, version: 1, created_at: now(), updated_at: now(),
+      },
+      links: [], activity: [], comments: [], attachments: [], children: [], allowed_transitions: [],
+    };
+    validate(detail.issue);
+    activity(detail, "created");
+    setStatus(detail, status ?? project.workflow.statuses.find((s) => s.is_initial)!.key);
+    if (!open(detail.issue)) detail.issue.resolution = status === "resolved" ? "done" : "fixed";
+    for (const target of initial_links) addLink(detail, target);
+    details.push(detail);
+    project.next_issue_number++;
+    return detail;
+  };
+  const issues: BoardActions = {
+    listProjects: async (_, includeArchived) => structuredClone(projects.filter((p) => includeArchived || !p.archived)),
+    createProject: async (_, input) => structuredClone(addProject(input)),
+    updateProject: async (_, key, { expected_version, ...patch }) => {
+      const project = projectFor(key);
+      checkVersion(project, expected_version);
+      Object.assign(project, patch, { version: project.version + 1, updated_at: now() });
+      return structuredClone(project);
+    },
+    listSprints: async (_, key) => structuredClone(projectSprints(key)),
+    createSprint: async (_, key, input) => structuredClone(addSprint(key, input)),
+    startSprint: async (_, key, id) => {
+      const sprint = projectSprints(key).find((s) => s.id === id && s.state === "planned");
+      if (!sprint || projectSprints(key).some((s) => s.state === "active")) throw new Error("Complete the active sprint first.");
+      Object.assign(sprint, { state: "active", started_at: now() });
+      return structuredClone(sprint);
+    },
+    completeSprint: async (_, key, id, { rollover_sprint_id } = {}) => {
+      const sprint = projectSprints(key).find((s) => s.id === id && s.state === "active");
+      if (!sprint) throw new Error("Choose the active sprint.");
+      if (rollover_sprint_id && !projectSprints(key).some((s) => s.id === rollover_sprint_id && s.state === "planned")) {
+        throw new Error("Choose a planned sprint or the backlog.");
+      }
+      const items = projectIssues(key).filter((i) => i.sprint_id === id);
+      const done = items.filter((i) => !open(i));
+      const remaining = items.filter(open);
+      for (const issue of remaining) {
+        issue.sprint_id = rollover_sprint_id;
+        issue.version++;
+      }
+      const counts = {
+        completed_issues: done.length, completed_points: points(done),
+        rolled_over_issues: remaining.length, rolled_over_points: points(remaining),
+      };
+      const completed_at = now();
+      Object.assign(sprint, { state: "completed", completed_at });
+      velocity.set(key, [...(velocity.get(key) ?? []), { ...counts, sprint_id: id, sprint_name: sprint.name, completed_at }]);
+      return structuredClone({ ...counts, sprint, rollover_sprint_id, rolled_over_keys: remaining.map((i) => i.key) });
+    },
+    getBoard: async (_, key, sprintId) => {
+      const project = projectFor(key);
+      const active_sprint = projectSprints(key).find((s) => s.state === "active");
+      const planned_sprints = projectSprints(key).filter((s) => s.state === "planned");
+      const selected = sprintId ?? (project.board_kind === "scrum" ? active_sprint?.id : undefined);
+      const all = projectIssues(key);
+      const visible = all.filter((i) => !selected || i.sprint_id === selected);
+      return structuredClone({
+        project, active_sprint, planned_sprints, total_story_points: points(visible),
+        backlog_count: all.filter((i) => !i.sprint_id && open(i)).length,
+        columns: project.workflow.statuses.map((status) => {
+          const issues = visible.filter((issue) => issue.status === status.key);
+          return { status, issues, wip_exceeded: status.wip_limit != null && issues.length > status.wip_limit };
+        }),
+      });
+    },
+    getMetrics: async (_, key) => {
+      const all = projectIssues(key);
+      const remaining = all.filter(open);
+      const done = all.filter((i) => !open(i));
+      const counts = (field: "status_category" | "priority" | "issue_type" | "status") => {
+        const totals: Record<string, number> = {};
+        for (const item of all) totals[item[field]] = (totals[item[field]] ?? 0) + 1;
+        return totals;
+      };
+      const statuses = counts("status");
+      const duration = done.reduce((sum, i) => sum + Date.parse(i.resolved_at!) - Date.parse(i.created_at), 0);
+      return {
+        project_key: key, total_issues: all.length, open_issues: remaining.length, done_issues: done.length,
+        overdue_open: remaining.filter((i) => i.due_date && i.due_date < today).length,
+        unassigned_open: remaining.filter((i) => !i.assignee_id).length, avg_cycle_hours: done.length ? duration / 3600000 / done.length : null,
+        by_category: counts("status_category"), by_priority: counts("priority"), by_type: counts("issue_type"),
+        wip_violations: projectFor(key).workflow.statuses.filter((s) => s.wip_limit && statuses[s.key] > s.wip_limit).map((s) => s.key),
+        sprint_velocity: structuredClone(velocity.get(key) ?? []),
+      };
+    },
+    listIssues: async (_, filter) => listSampleIssues(details, today, filter),
+    getIssue: async (_, key) => read(find(key)),
+    createIssue: async (_, input) => read(addIssue(input)),
+    updateIssue: async (_, key, { expected_version, add_logged_minutes = 0, ...patch }) => {
+      const detail = find(key);
+      const issue = detail.issue;
+      checkVersion(issue, expected_version);
+      const updated = { ...issue, ...patch, logged_minutes: issue.logged_minutes + add_logged_minutes, version: issue.version + 1, updated_at: now() };
+      validate(updated);
+      for (const field of Object.keys(patch) as (keyof IssueRecord)[]) {
+        if (issue[field] !== updated[field]) activity(detail, "updated", field, issue[field], updated[field]);
+      }
+      if (add_logged_minutes) activity(detail, "updated", "logged_minutes", issue.logged_minutes, updated.logged_minutes);
+      detail.issue = updated;
+      return read(detail);
+    },
+    transitionIssue: async (_, key, { expected_version, to_status, resolution, comment }) => {
+      const detail = find(key);
+      checkVersion(detail.issue, expected_version);
+      const action = detail.allowed_transitions.find((tr) => tr.to === to_status);
+      if (!action) throw new Error("Choose an available status.");
+      if (action.require_resolution && !resolution) throw new Error("Choose a resolution.");
+      if (action.require_comment && !comment?.trim()) throw new Error("Add a comment before moving this issue.");
+      activity(detail, "transitioned", "status", detail.issue.status, to_status);
+      setStatus(detail, to_status);
+      detail.issue.resolution = open(detail.issue) ? null : resolution;
+      detail.issue.version++;
+      if (comment?.trim()) addComment(detail, comment.trim(), "You");
+      return read(detail);
+    },
+    addComment: async (_, key, comment) => addComment(find(key), comment.body, "You", comment.internal_only),
+    addLink: async (_, key, { target }) => structuredClone(addLink(find(key), target)),
+    removeLink: async (_, key, id) => {
+      const detail = find(key);
+      if (!detail.links.some((link) => link.id === id)) return { deleted: false };
+      for (const d of details) d.links = d.links.filter((link) => link.id !== id);
+      activity(detail, "unlinked");
+      return { deleted: true };
+    },
+  };
+
+  const project = addProject(seed.project as Omit<CreateProjectRequest, "company">);
+  const date = (offset: number) => {
+    const day = new Date(today);
+    day.setUTCDate(day.getUTCDate() + (5 - day.getUTCDay() + 7) % 7 + offset);
+    return day.toISOString().slice(0, 10);
+  };
+  seed.sprints.forEach((item, n) => {
+    const sprint = addSprint(project.key, { ...item, start_date: date(n * 7 - 4), end_date: date(n * 7) });
+    if (!n) Object.assign(sprint, { state: "active", started_at: now() });
+  });
+  const names = new Set(["You"]);
+  for (const { status, sprint, comment, ...fields } of seed.issues) {
+    const planned = sprint != null ? sprints[sprint] : undefined;
+    const detail = addIssue({
+      ...fields, labels: fields.labels.map((label) => label.toLowerCase()),
+      project_key: project.key, sprint_id: planned?.id, due_date: planned?.end_date,
+    } as CreateIssueRequest, status);
+    if (fields.assignee_id) names.add(fields.assignee_id);
+    if (comment) addComment(detail, comment, fields.assignee_id ?? "You");
+  }
+  const members: TenantMemberDto[] = [...names].map((name) => ({
+    user_id: name, display_name: name, email: "", is_active: true, roles: [],
+    created_at: now(), allowed_companies: [company], allowed_plants: [],
+  }));
+  return { issues, members, details, addProject, addIssue, addComment };
+}

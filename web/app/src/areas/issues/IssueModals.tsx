@@ -3,7 +3,7 @@ import { useJobs, visitWhen, workBoard } from "./work";
 import React, { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Link2 } from "lucide-react";
 import { formatApiError } from "../../api/client";
-import { issuesApi, type BoardKind, type IssueDetail, type IssueLinkTarget, type IssuePriority, type IssueProject, type IssueSprint, type IssueType, type LinkedEntityKind, type SprintCompletionReport, type WorkflowPreset } from "../../api/issuesClient";
+import { type BoardKind, type IssueDetail, type IssueLinkTarget, type IssuePriority, type IssueProject, type IssueSprint, type IssueType, type LinkedEntityKind, type SprintCompletionReport, type WorkflowPreset } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
 import { useAppState } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
@@ -184,19 +184,19 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
       <Field label="Description" htmlFor="project-desc-input">
         <textarea id="project-desc-input" className="textarea" rows={2} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Scope, ownership, or cadence notes" />
       </Field>
-      {!inBrowserSample && <div className="form-grid">
+      <div className="form-grid">
         <Field label="Board type" htmlFor="project-board-kind-select">
           <select id="project-board-kind-select" data-testid="project-board-kind-select" className="select" value={form.boardKind} onChange={(ev) => setForm((f) => ({ ...f, boardKind: ev.target.value as BoardKind }))}>
             <option value="kanban">{BOARD_KIND_LABELS.kanban}</option>
             <option value="scrum">{BOARD_KIND_LABELS.scrum}</option>
           </select>
         </Field>
-        <Field label="Workflow preset" htmlFor="project-preset-select">
+        {!inBrowserSample && <Field label="Workflow preset" htmlFor="project-preset-select">
           <select id="project-preset-select" data-testid="project-preset-select" className="select" value={form.preset} onChange={(ev) => setForm((f) => ({ ...f, preset: ev.target.value as WorkflowPreset }))}>
             {WORKFLOW_PRESET_SPECS.map((spec) => <option key={spec.value} value={spec.value}>{spec.label}</option>)}
           </select>
-        </Field>
-      </div>}
+        </Field>}
+      </div>
       <div style={{ ...SUBTLE_BOX, display: "flex", flexDirection: "column", gap: "6px" }}>
         <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{presetSpec.summary}</div>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px" }}>
@@ -210,7 +210,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
           ))}
         </div>
       </div>
-      {!inBrowserSample && <div className="form-grid">
+      <div className="form-grid">
         <Field label="Project lead" htmlFor="project-lead-select">
           <select id="project-lead-select" className="select" value={form.leadId} onChange={(ev) => setForm((f) => ({ ...f, leadId: ev.target.value }))}>
             <MemberOptions members={members} currentValue={form.leadId} emptyLabel="No lead" />
@@ -221,7 +221,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
             <MemberOptions members={members} currentValue={form.defaultAssigneeId} emptyLabel="Unassigned" />
           </select>
         </Field>
-      </div>}
+      </div>
     </FormModal>
   );
 }
@@ -263,7 +263,7 @@ export function ProjectSettingsModal({ open, tenant, project, members, canWrite,
         const parsed = raw ? Number.parseInt(raw, 10) : null;
         return { ...st, wip_limit: parsed !== null && Number.isFinite(parsed) && parsed > 0 ? parsed : null };
       });
-      const updated = await issuesApi.updateProject(tenant, project.key, {
+      const updated = await workBoard.updateProject(tenant, project.key, {
         expected_version: project.version,
         name: form.name.trim(),
         description: form.description.trim(),
@@ -412,7 +412,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         </Field>
         <Field label="Issue type" htmlFor="issue-type-select">
           <select id="issue-type-select" data-testid="issue-type-select" className="select" value={form.issueType} onChange={(ev) => setForm((f) => ({ ...f, issueType: ev.target.value as IssueType }))}>
-            {ISSUE_TYPE_OPTIONS.filter((t) => !inBrowserSample || t !== "subtask").map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
+            {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
           </select>
         </Field>
         <Field label="Priority" htmlFor="issue-priority-select">
@@ -427,7 +427,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
       <Field label="Description" htmlFor="issue-desc-input">
         <textarea id="issue-desc-input" className="textarea" rows={3} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Context, acceptance criteria, or reproduction notes" />
       </Field>
-      {!inBrowserSample && <div className="form-grid">
+      <div className="form-grid">
         <Field label="Assignee" htmlFor="issue-assignee-select">
           <select id="issue-assignee-select" data-testid="issue-assignee-select" className="select" value={form.assigneeId} onChange={(ev) => setForm((f) => ({ ...f, assigneeId: ev.target.value }))}>
             <MemberOptions members={members} currentValue={form.assigneeId} emptyLabel="Unassigned" />
@@ -442,19 +442,19 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         <Field label="Parent key" htmlFor="issue-parent-input">
           <input id="issue-parent-input" className="input mono" value={form.parentKey} onChange={(ev) => setForm((f) => ({ ...f, parentKey: ev.target.value.toUpperCase() }))} placeholder="ENG-12" />
         </Field>
-      </div>}
+      </div>
       <div className="form-grid">
-        {!inBrowserSample && <Field label="Story points" htmlFor="issue-points-input">
+        <Field label="Story points" htmlFor="issue-points-input">
           <input id="issue-points-input" type="number" min={0} max={1000} className="input num" value={form.storyPoints} onChange={(ev) => setForm((f) => ({ ...f, storyPoints: ev.target.value }))} placeholder="3" />
-        </Field>}
+        </Field>
         <Field label="Due date" htmlFor="issue-due-input">
           <input id="issue-due-input" type="date" className="input" value={form.dueDate} onChange={(ev) => setForm((f) => ({ ...f, dueDate: ev.target.value }))} />
         </Field>
-        {!inBrowserSample && <Field label="Labels" htmlFor="issue-labels-input">
+        <Field label="Labels" htmlFor="issue-labels-input">
           <input id="issue-labels-input" className="input" value={form.labelsInput} onChange={(ev) => setForm((f) => ({ ...f, labelsInput: ev.target.value }))} placeholder="tooling, rev-b" />
-        </Field>}
+        </Field>
       </div>
-      <details open style={DIVIDER_TOP}>
+      <details open={Boolean(defaultLink) || projects.find((p) => p.key === form.projectKey)?.board_kind !== "scrum"} style={DIVIDER_TOP}>
         <summary style={{ cursor: "pointer", fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: "6px", userSelect: "none" }}>
           <Link2 size={13} /> Link Bomcad record
         </summary>
@@ -516,7 +516,7 @@ export function CreateSprintModal({ open, tenant, projectKey, onClose, onCreated
     ev.preventDefault();
     if (!canSubmit) return;
     void run(async () => {
-      const sprint = await issuesApi.createSprint(tenant, projectKey, {
+      const sprint = await workBoard.createSprint(tenant, projectKey, {
         name: form.name.trim(),
         goal: form.goal.trim(),
         start_date: form.startDate || null,
@@ -578,7 +578,7 @@ export function CompleteSprintModal({ open, tenant, projectKey, sprint, plannedS
     ev.preventDefault();
     if (busy) return;
     void run(async () => {
-      const report = await issuesApi.completeSprint(tenant, projectKey, sprint.id, { rollover_sprint_id: rolloverSprintId || null });
+      const report = await workBoard.completeSprint(tenant, projectKey, sprint.id, { rollover_sprint_id: rolloverSprintId || null });
       pushToast({ tone: "ok", title: `Completed ${report.sprint.name}`, detail: `${report.completed_issues} done, ${report.rolled_over_issues} rolled over` });
       onCompleted(report);
       onClose();

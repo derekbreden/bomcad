@@ -1,3 +1,5 @@
+mod software;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -336,6 +338,7 @@ pub(crate) fn seed_local_service_workspace(
     })?;
 
     seed_jobs(&ws, db, actor, today)?;
+    software::seed(db, company, actor, today)?;
 
     create_customer_invoice(
         &ws,

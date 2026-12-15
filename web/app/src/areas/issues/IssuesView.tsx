@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, GripVertical, HelpCircle, Plus, Search, Settings2 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
 import {
-  issuesApi, type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
+  type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
   type IssueProject, type IssueRecord, type IssueSprint, type IssueType, type LinkedEntityKind,
   type ProjectMetrics, type StatusCategory,
 } from "../../api/issuesClient";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { inBrowserSample } from "../../lib/browserSample";
-import { workBoard } from "./work";
+import { projectMembers, workBoard } from "./work";
 import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -17,7 +16,7 @@ import { IssueDetailDrawer } from "./IssueDetailDrawer";
 import { CompleteSprintModal, CreateIssueModal, CreateProjectModal, CreateSprintModal, ProjectSettingsModal } from "./IssueModals";
 import {
   formatIssueStatusLabel, formatLeadTimeHours, formatShortIssueDate, formatShortSprintName, isIssueOverdue,
-  ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, ISSUE_TYPE_SHORT_LABELS, LINKED_ENTITY_LABELS, memberInitials,
+  ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, ISSUE_TYPE_SHORT_LABELS, LINKED_ENTITY_LABELS,
   parseStructuredQueryHints, PRIORITY_LABELS, PRIORITY_OPTIONS, priorityTone, resolveIssueMemberName,
   STATUS_CATEGORY_LABELS, statusCategoryColor,
 } from "./issueLabels";
@@ -55,10 +54,9 @@ const S: Record<string, CSSProperties> = {
   cardHead: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 2, minWidth: 0 },
   cardTitle: { fontSize: "var(--fs-sm)", fontWeight: 500, color: "var(--ink-primary)", lineHeight: 1.38, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" },
   pill: { fontSize: 11, color: "var(--ink-secondary)", background: "var(--bg-subtle)", border: "1px solid var(--line-default)", borderRadius: 4, padding: "1px 6px", whiteSpace: "nowrap" },
-  avatar: { width: 20, height: 20, borderRadius: "50%", background: "var(--bg-subtle)", border: "1px solid var(--line-control)", color: "var(--ink-secondary)", fontSize: 9.5, fontWeight: 600, display: "inline-grid", placeItems: "center", flexShrink: 0 },
   groupBox: { border: "1px solid var(--line-default)", borderRadius: "var(--radius-md)", background: "var(--bg-ground)", overflow: "hidden", transition: "border-color 110ms ease" },
   groupHead: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12, padding: "9px 14px", background: "var(--bg-subtle)" },
-  metricStrip: { display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", border: "1px solid var(--line-default)", borderRadius: "var(--radius-md)", background: "var(--bg-ground)", overflow: "hidden" },
+  metricStrip: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(123px, 100%), 1fr))", border: "1px solid var(--line-default)", borderRadius: "var(--radius-md)", background: "var(--bg-ground)", overflow: "hidden" },
   barTrack: { height: 4, borderRadius: 999, background: "var(--bg-subtle)", overflow: "hidden" },
   emptyBox: { margin: "56px auto", maxWidth: 480, textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 12 },
   emptyIcon: { width: 44, height: 44, borderRadius: 10, border: "1px solid var(--line-default)", background: "var(--bg-subtle)", display: "grid", placeItems: "center", color: "var(--ink-secondary)" },
@@ -97,16 +95,9 @@ function StatusLabel({ statusKey, category, statusNames }: { statusKey: string; 
   );
 }
 
-function AssigneeAvatar({ userId, memberNames }: { userId?: string | null; memberNames: Map<string, string> }) {
-  if (!userId) {
-    return <span title="Unassigned" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-faint)" }}>—</span>;
-  }
-  const name = resolveIssueMemberName(userId, memberNames, "Team member");
-  return (
-    <span title={name} aria-label={name} style={S.avatar}>
-      {memberInitials(name)}
-    </span>
-  );
+function Assignee({ userId, memberNames }: { userId?: string | null; memberNames: Map<string, string> }) {
+  const name = resolveIssueMemberName(userId, memberNames);
+  return <span title={name} style={{ fontSize: "var(--fs-xs)", color: userId ? "var(--ink-secondary)" : "var(--ink-muted)", overflowWrap: "anywhere" }}>{name}</span>;
 }
 
 function DistributionColumn({ title, rows, total }: { title: string; rows: Array<{ key: string; label: string; count: number; color?: string }>; total: number }) {
@@ -149,7 +140,23 @@ function BoardTab({
   const draggingIssueRef = useRef<IssueRecord | null>(null);
   const boardRowRef = useRef<HTMLDivElement | null>(null);
 
-  const columns = board?.columns ?? [];
+  const [selectedOwner, setSelectedOwner] = useState<string>();
+  const allColumns = board?.columns ?? [];
+  const owners = new Map<string, number>();
+  for (const column of allColumns) {
+    for (const issue of column.issues) {
+      const id = issue.assignee_id ?? "";
+      owners.set(id, (owners.get(id) ?? 0) + 1);
+    }
+  }
+  const ownerOptions = [...owners].map(([id, count]) => ({ id, count, name: resolveIssueMemberName(id, memberNames) }))
+    .sort((a, b) => Number(!a.id) - Number(!b.id) || a.name.localeCompare(b.name));
+  const ownerIndex = ownerOptions.findIndex(({ id }) => id === selectedOwner);
+  const filtered = owners.size > 1 && ownerIndex >= 0;
+  const columns = filtered ? allColumns.map((column) => ({
+    ...column,
+    issues: column.issues.filter((issue) => (issue.assignee_id ?? "") === selectedOwner),
+  })) : allColumns;
 
   const updateScrollCue = useCallback(() => {
     const el = boardRowRef.current;
@@ -172,6 +179,7 @@ function BoardTab({
     return map;
   }, [columns]);
   const activeSprint = board?.active_sprint ?? sprints.find((s) => s.state === "active") ?? null;
+  const displayedSprint = sprints.find((s) => s.id === selectedSprintId) ?? activeSprint;
   const plannedSprints = board?.planned_sprints ?? sprints.filter((s) => s.state === "planned");
 
   const handleDrop = (col: BoardColumn, e: React.DragEvent<HTMLDivElement>) => {
@@ -189,32 +197,32 @@ function BoardTab({
     <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
       {project.board_kind === "scrum" && (
         <div style={S.sprintBar}>
-          {activeSprint ? (
+          {displayedSprint ? (
             <>
               <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 8, rowGap: 2, minWidth: 0, flex: "1 1 240px" }}>
                 <span className="status-signal run" style={{ fontWeight: 600, color: "var(--ink-primary)", minWidth: 0 }}>
-                  <span className="dot" />{activeSprint.name}
+                  <span className="dot" />{displayedSprint.name}
                 </span>
-                {activeSprint.goal && (
-                  <span title={activeSprint.goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: "1 1 120px" }}>
-                    {cleanGoal(activeSprint.goal)}
+                {displayedSprint.goal && (
+                  <span title={displayedSprint.goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", overflowWrap: "anywhere", minWidth: 0, flex: "1 1 200px" }}>
+                    {cleanGoal(displayedSprint.goal)}
                   </span>
                 )}
-                {formatDateRange(activeSprint.start_date, activeSprint.end_date) && (
+                {formatDateRange(displayedSprint.start_date, displayedSprint.end_date) && (
                   <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                    {formatDateRange(activeSprint.start_date, activeSprint.end_date)}
+                    {formatDateRange(displayedSprint.start_date, displayedSprint.end_date)}
                   </span>
                 )}
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <div style={S.row}>
                 {sprints.length > 1 && (
                   <select className="select inline-select" aria-label="Filter board by sprint" style={{ width: "auto", maxWidth: 148 }} value={selectedSprintId} onChange={(e) => onSelectSprintId(e.target.value)}>
                     <option value="">Active sprint</option>
-                    {sprints.map((s) => <option key={s.id} value={s.id}>{formatShortSprintName(s.name)} ({s.state})</option>)}
+                    {sprints.filter((s) => s.state !== "active").map((s) => <option key={s.id} value={s.id}>{formatShortSprintName(s.name)} ({s.state})</option>)}
                   </select>
                 )}
-                {canWrite && (
-                  <button type="button" className="btn btn-xs" data-testid="issues-board-complete-sprint-btn" onClick={() => onOpenCompleteSprint(activeSprint)}>Complete sprint</button>
+                {canWrite && displayedSprint.state === "active" && (
+                  <button type="button" className="btn btn-xs" data-testid="issues-board-complete-sprint-btn" onClick={() => onOpenCompleteSprint(displayedSprint)}>Complete sprint</button>
                 )}
               </div>
             </>
@@ -237,12 +245,31 @@ function BoardTab({
         </div>
       )}
 
+      {owners.size > 1 && (
+        <div role="group" aria-label="Filter by assignee" style={S.row}>
+          {owners.size <= 6 ? (
+            <>
+              <button type="button" className={filtered ? "filter-chip" : "filter-chip active"} aria-pressed={!filtered} onClick={() => setSelectedOwner(undefined)}>Everyone</button>
+              {ownerOptions.map(({ id, name, count }) => (
+                <button type="button" key={id} className={selectedOwner === id ? "filter-chip active" : "filter-chip"} aria-pressed={selectedOwner === id} onClick={() => setSelectedOwner(selectedOwner === id ? undefined : id)}>
+                  {name} <span className="num">{count}</span>
+                </button>
+              ))}
+            </>
+          ) : (
+            <select className="select inline-select" aria-label="Assignee" value={ownerIndex} onChange={(e) => setSelectedOwner(ownerOptions[Number(e.target.value)]?.id)}>
+              <option value={-1}>Everyone</option>
+              {ownerOptions.map(({ id, name, count }, index) => <option key={id} value={index}>{name} ({count})</option>)}
+            </select>
+          )}
+        </div>
+      )}
       <div style={S.boardWrap}>
         <div ref={boardRowRef} onScroll={updateScrollCue} style={S.boardRow} className="work-board">
           {columns.map((col) => {
-            const atWipLimit = col.status.wip_limit != null && !col.wip_exceeded && col.issues.length === col.status.wip_limit;
+            const atWipLimit = !filtered && col.status.wip_limit != null && !col.wip_exceeded && col.issues.length === col.status.wip_limit;
             const empty = col.issues.length === 0;
-            const countLabel = col.status.wip_limit != null && !empty ? `${col.issues.length} / ${col.status.wip_limit}` : String(col.issues.length);
+            const countLabel = !filtered && col.status.wip_limit != null && !empty ? `${col.issues.length} / ${col.status.wip_limit}` : String(col.issues.length);
 
             return (
               <div
@@ -262,7 +289,7 @@ function BoardTab({
                     <span
                       className="num"
                       data-testid={`board-column-count-${col.status.key}`}
-                      title={col.status.wip_limit != null ? `Work-in-progress limit: ${col.issues.length} of ${col.status.wip_limit}` : undefined}
+                      title={!filtered && col.status.wip_limit != null ? `Work-in-progress limit: ${col.issues.length} of ${col.status.wip_limit}` : undefined}
                       style={{
                         fontSize: 11, fontWeight: col.wip_exceeded || atWipLimit ? 600 : 500, whiteSpace: "nowrap",
                         color: col.wip_exceeded ? "var(--err-ink)" : atWipLimit ? "var(--warn-ink)" : "var(--ink-muted)",
@@ -319,7 +346,7 @@ function BoardTab({
                               <span className="num" style={{ fontSize: 11, color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 450, whiteSpace: "nowrap", flexShrink: 0 }}>{formatShortIssueDate(issue.due_date)}</span>
                             )}
                           </div>
-                          {issue.assignee_id && <AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} />}
+                          <Assignee userId={issue.assignee_id} memberNames={memberNames} />
                         </div>
                       </div>
                     );
@@ -392,13 +419,13 @@ function BacklogGroup({
           {badge === "active" && <span className="status-signal run" style={{ fontSize: "var(--fs-xs)", fontWeight: 600, flexShrink: 0 }}><span className="dot" />Active</span>}
           {badge === "planned" && <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", fontWeight: 550, flexShrink: 0 }}>Planned</span>}
           <span style={{ fontSize: "var(--fs-sm)", fontWeight: 600, color: "var(--ink-primary)", minWidth: 0 }}>{title}</span>
-          {goal && <span title={goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0, flex: "1 1 120px" }}>{goal}</span>}
+          {goal && <span title={goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", overflowWrap: "anywhere", minWidth: 0, flex: "1 1 200px" }}>{goal}</span>}
           {dateRange && <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", whiteSpace: "nowrap", flexShrink: 0 }}>{dateRange}</span>}
           <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
             {countOf(issues.length, "issue")}{totalPts > 0 ? ` · ${totalPts} pts` : ""}
           </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+        <div style={S.row}>
           {canWrite && onCreateIssueInGroup && (
             <button type="button" className="btn btn-xs btn-ghost" onClick={onCreateIssueInGroup}><Plus size={12} />Add issue</button>
           )}
@@ -417,7 +444,7 @@ function BacklogGroup({
               <col style={{ width: 72 }} />
               <col style={{ width: 76 }} />
               <col style={{ width: 118 }} />
-              <col style={{ width: 64 }} />
+              <col style={{ width: 106 }} />
               <col style={{ width: 38 }} />
               {canWrite && <col style={{ width: 44 }} />}
             </colgroup>
@@ -429,7 +456,7 @@ function BacklogGroup({
                 <th>Type</th>
                 <th>Priority</th>
                 <th>Status</th>
-                <th className="c">Assignee</th>
+                <th>Assignee</th>
                 <th className="r">Pts</th>
                 {canWrite && <th className="r">Move</th>}
               </tr>
@@ -460,7 +487,7 @@ function BacklogGroup({
                   <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
                   <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
                   <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
-                  <td className="c" data-label="Assignee" style={{ verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
+                  <td data-label="Assignee" style={{ verticalAlign: "middle" }}><Assignee userId={issue.assignee_id} memberNames={memberNames} /></td>
                   <td className="r num nowrap cell-muted" data-label="Points" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
                   {canWrite && (
                     <td className="r nowrap" style={{ verticalAlign: "middle" }} onClick={(e) => e.stopPropagation()}>
@@ -474,7 +501,7 @@ function BacklogGroup({
                         onClick={(e) => {
                           e.stopPropagation();
                           const rect = e.currentTarget.getBoundingClientRect();
-                          setMoveMenu((cur) => (cur?.issue.key === issue.key ? null : { issue, top: rect.bottom + 4, right: Math.max(12, window.innerWidth - rect.right) }));
+                          setMoveMenu((cur) => (cur?.issue.key === issue.key ? null : { issue, top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 80 - movableSprints.length * 33)), right: Math.max(12, window.innerWidth - rect.right) }));
                         }}
                       >
                         <ArrowRightLeft size={12} />
@@ -660,7 +687,7 @@ export function IssuesView() {
 
   useNavHintListener(() => {
     const project = consumeNavHint("bomcad.issues.focusProjectKey");
-    if (project) { setPendingProjectFromHint(project); setActiveTab("board"); }
+    if (project) { setPendingProjectFromHint(project); setSelectedIssueKey(null); setSelectedSprintId(""); setActiveTab("board"); }
     const focusKey = consumeNavHint("bomcad.issues.focusIssueKey");
     if (!focusKey?.trim()) return;
     const normalized = focusKey.trim().toUpperCase();
@@ -671,7 +698,7 @@ export function IssuesView() {
 
   const queriesEnabled = (liveAuthenticated || inBrowserSample) && Boolean(activeTenant);
   const projectsQuery = useQuery({ queryKey: ["issues", activeTenant, "projects"], queryFn: () => workBoard.listProjects(activeTenant), enabled: queriesEnabled, retry: false });
-  const membersQuery = useQuery({ queryKey: ["tenant-members", activeTenant], queryFn: () => bomcadApi.listTenantMembers(activeTenant), enabled: !inBrowserSample && queriesEnabled, retry: false });
+  const membersQuery = useQuery({ queryKey: ["tenant-members", activeTenant], queryFn: () => projectMembers(activeTenant), enabled: queriesEnabled, retry: false });
 
   const projects = projectsQuery.data ?? [];
   useEffect(() => {
@@ -710,8 +737,8 @@ export function IssuesView() {
   });
   const sprintsQuery = useQuery({
     queryKey: ["issues", activeTenant, "sprints", activeProjectKey],
-    queryFn: () => issuesApi.listSprints(activeTenant, activeProjectKey),
-    enabled: !inBrowserSample && queriesEnabled && Boolean(activeProjectKey), retry: false,
+    queryFn: () => workBoard.listSprints(activeTenant, activeProjectKey),
+    enabled: queriesEnabled && Boolean(activeProjectKey), retry: false,
   });
 
   const trimmedSearch = searchInput.trim();
@@ -731,12 +758,12 @@ export function IssuesView() {
 
   const issuesQuery = useQuery({
     queryKey: ["issues", activeTenant, "list", activeTab, listFilterParams],
-    queryFn: () => issuesApi.listIssues(activeTenant, listFilterParams),
+    queryFn: () => workBoard.listIssues(activeTenant, listFilterParams),
     enabled: queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"), retry: false,
   });
   const metricsQuery = useQuery({
     queryKey: ["issues", activeTenant, "metrics", activeProjectKey],
-    queryFn: () => issuesApi.getMetrics(activeTenant, activeProjectKey),
+    queryFn: () => workBoard.getMetrics(activeTenant, activeProjectKey),
     enabled: queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics", retry: false,
   });
 
@@ -810,7 +837,7 @@ export function IssuesView() {
     if (!canWrite || !activeProjectKey) return;
     setStartingSprintId(sprint.id);
     try {
-      await issuesApi.startSprint(activeTenant, activeProjectKey, sprint.id);
+      await workBoard.startSprint(activeTenant, activeProjectKey, sprint.id);
       invalidateIssues();
       pushToast({ tone: "ok", title: `Started ${sprint.name}` });
     } catch (err) {
@@ -823,7 +850,7 @@ export function IssuesView() {
   const handleMoveSprint = useCallback(async (issue: IssueRecord, sprintId: string | null) => {
     if (!canWrite) return;
     try {
-      await issuesApi.updateIssue(activeTenant, issue.key, { expected_version: issue.version, sprint_id: sprintId });
+      await workBoard.updateIssue(activeTenant, issue.key, { expected_version: issue.version, sprint_id: sprintId });
       invalidateIssues();
       pushToast({ tone: "ok", title: `Moved ${issue.key} to ${sprintId ? (sprintNames.get(sprintId) ?? "sprint") : "Backlog"}` });
     } catch (err) {
@@ -915,7 +942,7 @@ export function IssuesView() {
     );
   }
 
-  const backlogIssues = allLoadedIssues.filter((i) => !i.sprint_id);
+  const backlogIssues = allLoadedIssues.filter((i) => !i.sprint_id && i.status_category !== "done");
 
   const sortHeader = (label: string, key: ListSortKey, alignRight = false) => {
     const active = effectiveSort?.key === key;
@@ -953,13 +980,13 @@ export function IssuesView() {
         {canWrite && (
           <div className="view-actions">
             <button type="button" className="btn" data-testid="issues-new-project-btn" onClick={() => setCreateProjectOpen(true)}><Plus size={14} />New project</button>
-            {!inBrowserSample && <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>}
+            <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>
             <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />New issue</button>
           </div>
         )}
       </div>
 
-      {!inBrowserSample && <div className="subtabs" role="tablist" aria-label="Issue views">
+      <div className="subtabs" role="tablist" aria-label="Issue views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
@@ -971,11 +998,11 @@ export function IssuesView() {
             {typeof tab.count === "number" && tab.count > 0 && <span className="tab-count">{tab.count}</span>}
           </button>
         ))}
-      </div>}
+      </div>
 
       {activeTab === "board" && activeProject && (
         <BoardTab
-          project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
+          key={activeProjectKey + selectedSprintId} project={activeProject} board={board} sprints={sprints} selectedSprintId={selectedSprintId}
           onSelectSprintId={setSelectedSprintId} memberNames={memberNames} canWrite={canWrite}
           onSelectIssue={setSelectedIssueKey} onDropIssue={handleDropIssue} onStartSprint={handleStartSprint}
           onOpenCreateSprint={() => setCreateSprintOpen(true)} onOpenCompleteSprint={setCompleteSprintTarget}
@@ -1084,8 +1111,8 @@ export function IssuesView() {
                 <col style={{ width: 72 }} />
                 <col style={{ width: 76 }} />
                 <col style={{ width: 118 }} />
-                <col style={{ width: 64 }} />
-                <col style={{ width: 82 }} />
+                <col style={{ width: 106 }} />
+                <col style={{ width: 110 }} />
                 <col style={{ width: 64 }} />
                 <col style={{ width: 38 }} />
               </colgroup>
@@ -1096,7 +1123,7 @@ export function IssuesView() {
                   <th>Type</th>
                   {sortHeader("Priority", "priority")}
                   {sortHeader("Status", "status")}
-                  <th className="c">Assignee</th>
+                  <th>Assignee</th>
                   <th>Sprint</th>
                   {sortHeader("Due", "due")}
                   {sortHeader("Pts", "points", true)}
@@ -1116,7 +1143,7 @@ export function IssuesView() {
                         <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
                         <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
                         <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
-                        <td className="c" data-label="Assignee" style={{ verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
+                        <td data-label="Assignee" style={{ verticalAlign: "middle" }}><Assignee userId={issue.assignee_id} memberNames={memberNames} /></td>
                         <td className="cell-muted cell-clip" data-label="Sprint" title={fullSprintName} style={{ verticalAlign: "middle" }}>{formatShortSprintName(fullSprintName)}</td>
                         <td className="date-cell nowrap" data-label="Due" style={{ color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 400, verticalAlign: "middle" }}>{issue.due_date ? formatShortIssueDate(issue.due_date) : "—"}</td>
                         <td className="r num nowrap cell-muted" data-label="Points" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
@@ -1152,12 +1179,12 @@ export function IssuesView() {
 
       <CreateProjectModal open={createProjectOpen} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       {activeProject && <ProjectSettingsModal open={projectSettingsOpen} tenant={activeTenant} project={activeProject} members={members} canWrite={canWrite} onClose={() => setProjectSettingsOpen(false)} onUpdated={() => { setProjectSettingsOpen(false); invalidateIssues(); }} />}
-      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); invalidateIssues(); }} />
+      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); invalidateIssues(); }} />
       {activeProjectKey && <CreateSprintModal open={createSprintOpen} tenant={activeTenant} projectKey={activeProjectKey} onClose={() => setCreateSprintOpen(false)} onCreated={() => { setCreateSprintOpen(false); invalidateIssues(); }} />}
       {activeProjectKey && completeSprintTarget && (
         <CompleteSprintModal open={Boolean(completeSprintTarget)} tenant={activeTenant} projectKey={activeProjectKey} sprint={completeSprintTarget} plannedSprints={plannedSprints} openIssueCount={sprintCompletionCounts.open} doneIssueCount={sprintCompletionCounts.done} onClose={() => setCompleteSprintTarget(null)} onCompleted={() => { setCompleteSprintTarget(null); setSelectedSprintId(""); invalidateIssues(); }} />
       )}
-      <IssueDetailDrawer tenant={activeTenant} issueKey={selectedIssueKey} project={activeProject} sprints={sprints} members={members} canWrite={canWrite} onClose={() => setSelectedIssueKey(null)} onSelectIssue={setSelectedIssueKey} onMutated={invalidateIssues} />
+      <IssueDetailDrawer tenant={activeTenant} issueKey={selectedIssueKey} relatedIssues={[...(board?.columns.flatMap((c) => c.issues) ?? []), ...allLoadedIssues]} project={activeProject} sprints={sprints} members={members} canWrite={canWrite} onClose={() => setSelectedIssueKey(null)} onSelectIssue={setSelectedIssueKey} onMutated={invalidateIssues} />
     </div>
   );
 }

@@ -1,0 +1,92 @@
+{
+  "project": {
+    "key": "APP",
+    "name": "Crew mobile app",
+    "description": "The iPhone and Android app crews use to check in, attach photos and send completed visits back to the office.",
+    "lead_id": "Maya Chen",
+    "board_kind": "scrum",
+    "workflow": {
+      "statuses": [
+        { "key": "todo", "name": "To do", "category": "todo", "is_initial": true },
+        { "key": "in_progress", "name": "In progress", "category": "in_progress", "wip_limit": 3 },
+        { "key": "review", "name": "In review", "category": "in_progress", "wip_limit": 2 },
+        { "key": "done", "name": "Done", "category": "done" }
+      ],
+      "transitions": [
+        { "name": "Start work", "from": ["todo"], "to": "in_progress" },
+        { "name": "Request review", "from": ["in_progress"], "to": "review" },
+        { "name": "Return to work", "from": ["review"], "to": "in_progress" },
+        { "name": "Resolve", "from": ["todo", "in_progress", "review"], "to": "done", "require_resolution": true },
+        { "name": "Reopen", "from": ["done"], "to": "todo" }
+      ]
+    }
+  },
+  "sprints": [
+    { "name": "Friday release", "goal": "Ship reliable photo uploads and offline check-in." },
+    { "name": "Next week", "goal": "Speed up device setup and make visit history easier to search." }
+  ],
+  "issues": [
+    {
+      "title": "Duplicate photos after reconnecting",
+      "description": "Willow Court saw the same after-photo twice. Take a photo offline, go back online, then tap Retry before the first upload finishes. There should be one photo on the visit.",
+      "issue_type": "bug", "priority": "highest", "assignee_id": "Maya Chen", "story_points": 3,
+      "labels": ["uploads", "Android"], "sprint": 0, "status": "in_progress",
+      "comment": "I reproduced this on Android. The upload queue and Retry both send the same photo. I’m testing a shared upload ID."
+    },
+    {
+      "title": "Oakridge sees two copies of one photo",
+      "description": "The Oakridge office saw a duplicate photo on a visit after a crew lost signal in the garage. Confirm whether the reconnect fix covers this report too.",
+      "issue_type": "bug", "priority": "high", "assignee_id": "Leo Park", "story_points": 1,
+      "labels": ["uploads", "support"], "sprint": 0, "status": "todo",
+      "initial_links": [{ "kind": "issue", "target_key": "APP-1", "relation": "duplicates" }],
+      "comment": "Both copies have the same capture time. I attached the report to Maya’s investigation."
+    },
+    {
+      "title": "Keep check-in time through a restart",
+      "description": "A check-in recorded offline should keep the original local time when the phone restarts and uploads it later.",
+      "issue_type": "bug", "priority": "high", "assignee_id": "Sam Rivera", "story_points": 2,
+      "labels": ["offline", "iOS"], "sprint": 0, "status": "review",
+      "comment": "The patch is ready. Please run the restart case on a physical phone."
+    },
+    {
+      "title": "Verify photo retries on both platforms",
+      "description": "Test a slow connection and a double tap using Friday’s candidate. Confirm the office sees one attachment for each original.",
+      "issue_type": "task", "priority": "high", "assignee_id": "Leo Park", "story_points": 2,
+      "labels": ["release", "QA"], "sprint": 0, "status": "todo",
+      "initial_links": [{ "kind": "issue", "target_key": "APP-1", "relation": "is_blocked_by" }]
+    },
+    {
+      "title": "Show pending uploads on the visit",
+      "description": "Show a count beside Photos while any upload is still queued. Clear it after the final acknowledgement.",
+      "issue_type": "story", "priority": "medium", "assignee_id": "Sam Rivera", "story_points": 3,
+      "labels": ["uploads"], "sprint": 0, "status": "in_progress"
+    },
+    {
+      "title": "Keep drafts when a session expires",
+      "description": "A crew can sign back in and recover the visit notes saved on this phone.",
+      "issue_type": "bug", "priority": "high", "assignee_id": "Maya Chen", "story_points": 2,
+      "labels": ["offline"], "sprint": 0, "status": "done"
+    },
+    {
+      "title": "Write the mobile release notes",
+      "description": "Include a short example of a photo uploaded after a connection drops. Leave out fixes that move to the next sprint.",
+      "issue_type": "task", "priority": "medium", "story_points": 1, "labels": ["release"], "sprint": 0, "status": "todo"
+    },
+    {
+      "title": "Search visit history by street",
+      "description": "Match street names as well as customer names when searching for a past visit.",
+      "issue_type": "story", "priority": "medium", "assignee_id": "Sam Rivera", "story_points": 5,
+      "labels": ["search"], "sprint": 1, "status": "todo"
+    },
+    {
+      "title": "Offer a larger button for check-in",
+      "description": "Make check-in easier to tap with gloves on and verify it at the largest system text size.",
+      "issue_type": "story", "priority": "medium", "story_points": 2, "labels": ["accessibility"], "status": "todo"
+    },
+    {
+      "title": "Remember the last photo album",
+      "description": "Return to the crew’s selected album when they pick a second photo.",
+      "issue_type": "task", "priority": "low", "story_points": 1, "labels": ["uploads"], "status": "todo"
+    }
+  ]
+}

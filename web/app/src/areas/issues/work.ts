@@ -17,7 +17,22 @@ export const workBoard: Board = sampleWork ? {
   getIssue: async (...args) => (await sampleWork).issues.getIssue(...args),
   transitionIssue: async (...args) => (await sampleWork).issues.transitionIssue(...args),
   addComment: async (...args) => (await sampleWork).issues.addComment(...args),
+  updateProject: async (...args) => (await sampleWork).issues.updateProject(...args),
+  listIssues: async (...args) => (await sampleWork).issues.listIssues(...args),
+  updateIssue: async (...args) => (await sampleWork).issues.updateIssue(...args),
+  listSprints: async (...args) => (await sampleWork).issues.listSprints(...args),
+  createSprint: async (...args) => (await sampleWork).issues.createSprint(...args),
+  startSprint: async (...args) => (await sampleWork).issues.startSprint(...args),
+  completeSprint: async (...args) => (await sampleWork).issues.completeSprint(...args),
+  getMetrics: async (...args) => (await sampleWork).issues.getMetrics(...args),
+  addLink: async (...args) => (await sampleWork).issues.addLink(...args),
+  removeLink: async (...args) => (await sampleWork).issues.removeLink(...args),
 } : issuesApi;
+
+export async function projectMembers(tenant: string) {
+  if (!sampleWork) return bomcadApi.listTenantMembers(tenant);
+  return { tenant, members: (await sampleWork).members, available_roles: [] };
+}
 
 export interface Visit {
   visit_id: string;

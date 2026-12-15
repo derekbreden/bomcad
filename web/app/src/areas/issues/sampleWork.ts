@@ -1,102 +1,15 @@
 import { visitDates } from "./visitDates";
-import type { CreateIssueRequest, IssueComment, IssueDetail, IssueProject, IssueWorkflow, issuesApi } from "../../api/issuesClient";
+import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
-import { sampleCompanies } from "../../lib/studios";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import type { ScheduleInput } from "./ScheduleVisit";
 import type { Job } from "./work";
 import seed from "../../../../../crates/samples/src/service_board.json";
 
-const workflow: IssueWorkflow = {
-  statuses: [
-    { key: "open", name: "Open", category: "todo", is_initial: true },
-    { key: "in_progress", name: "In progress", category: "in_progress" },
-    { key: "resolved", name: "Resolved", category: "done" },
-  ],
-  transitions: [
-    { name: "Start work", from: ["open"], to: "in_progress" },
-    { name: "Resolve issue", from: ["open", "in_progress"], to: "resolved", require_resolution: true },
-    { name: "Reopen", from: ["resolved"], to: "open" },
-  ],
-};
-
-type BoardActions = Pick<typeof issuesApi,
-  "listProjects" | "createProject" | "getBoard" | "createIssue" | "getIssue" | "transitionIssue" | "addComment"
->;
-
 export function browserWork() {
   const jobs: Job[] = [];
-  const projects: IssueProject[] = [];
-  const details: IssueDetail[] = [];
   const today = todayIsoDate();
-  const now = () => new Date().toISOString();
-  const company = sampleCompanies.local_service.code;
-  const addProject = ({ key, name, description = "" }: Pick<IssueProject, "key" | "name"> & { description?: string }) => {
-    if (projects.some((p) => p.key === key)) throw new Error("That project key is already in use.");
-    const project: IssueProject = {
-      key, name, description, company, workflow, board_kind: "kanban", next_issue_number: 1,
-      version: 1, archived: false, created_at: now(), updated_at: now(),
-    };
-    projects.push(project);
-    return project;
-  };
-  const setStatus = (detail: IssueDetail, key: string) => {
-    const status = workflow.statuses.find((entry) => entry.key === key)!;
-    Object.assign(detail.issue, { status: key, status_category: status.category, updated_at: now() });
-    detail.allowed_transitions = workflow.transitions.filter((tr) => tr.from.includes(key));
-  };
-  const addIssue = (input: CreateIssueRequest, status = "open") => {
-    const project = projects.find((p) => p.key === input.project_key)!;
-    const title = input.title.trim();
-    if (!title) throw new Error("Give the issue a title.");
-    const key = project.key + "-" + project.next_issue_number++;
-    const detail: IssueDetail = {
-      issue: {
-        key, id: key, project_key: project.key, company, title, description: input.description ?? "",
-        priority: input.priority ?? "medium", issue_type: input.issue_type ?? "task", status, status_category: "todo",
-        reporter_id: "sample", due_date: input.due_date, logged_minutes: 0, rank: details.length, labels: [],
-        components: [], custom_fields: {}, version: 1, created_at: now(), updated_at: now(),
-      },
-      links: (input.initial_links ?? []).map((target, n) => ({
-        id: key + "-" + n, issue_key: key, target, created_by: "sample", created_at: now(),
-      })),
-      activity: [], comments: [], attachments: [], children: [], allowed_transitions: [],
-    };
-    setStatus(detail, status);
-    details.push(detail);
-    return detail;
-  };
-  const addComment = (detail: IssueDetail, body: string, author: string, internal = false) => {
-    const comment: IssueComment = {
-      id: String(detail.comments.length + 1), issue_key: detail.issue.key, author_id: author, author_name: author,
-      body, internal_only: internal, created_at: now(), updated_at: now(),
-    };
-    detail.comments.push(comment);
-    return comment;
-  };
-  const find = (key: string) => details.find((d) => d.issue.key === key)!;
-  const issues: BoardActions = {
-    listProjects: async () => structuredClone(projects),
-    createProject: async (_, input) => structuredClone(addProject(input)),
-    getBoard: async (_, key) => structuredClone({
-      project: projects.find((p) => p.key === key)!, planned_sprints: [], backlog_count: 0, total_story_points: 0,
-      columns: workflow.statuses.map((status) => ({
-        status, wip_exceeded: false,
-        issues: details.map((d) => d.issue).filter((issue) => issue.project_key === key && issue.status === status.key),
-      })),
-    }),
-    getIssue: async (_, key) => structuredClone(find(key)),
-    createIssue: async (_, input) => structuredClone(addIssue(input)),
-    transitionIssue: async (_, key, { to_status }) => {
-      const detail = find(key);
-      if (!detail.allowed_transitions.some((tr) => tr.to === to_status)) throw new Error("Choose an available status.");
-      setStatus(detail, to_status);
-      detail.issue.version++;
-      return structuredClone(detail);
-    },
-    addComment: async (_, key, comment) => addComment(find(key), comment.body, "You", comment.internal_only),
-  };
-
+  const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today);
   const customers = new Map<string, LiveServiceCustomer>();
   const checkSlot = (job: Job, date: string) => {
     const { crew_id, appointment, route_id } = job.visit;
@@ -168,7 +81,7 @@ export function browserWork() {
   }
 
   return {
-    issues, schedule, move,
+    issues, members, schedule, move,
     customers: () => structuredClone([...customers.values()]),
     jobs: () => structuredClone(jobs.map((job) => ({
       ...job, issues: linked(job.visit.visit_id).map(({ issue, comments }) => ({

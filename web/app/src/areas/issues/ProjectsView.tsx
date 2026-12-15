@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, FolderOpen, Plus } from "lucide-react";
-import { inBrowserSample } from "../../lib/browserSample";
-import { bomcadApi } from "../../api/client";
 import { useOpenRecord } from "../../components/RecordLink";
 import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { CreateProjectModal, ProjectSettingsModal } from "./IssueModals";
-import { jobStatus, workBoard, useWork, visitWhen } from "./work";
+import { jobStatus, projectMembers, workBoard, useWork, visitWhen } from "./work";
 import "./work.css";
 
 export function ProjectsView() {
@@ -25,8 +23,8 @@ export function ProjectsView() {
   const related = jobs.data?.filter((job) => job.visit.appointment?.project_key === project?.key || job.issues.some((issue) => issue.key.startsWith(`${project?.key}-`))) ?? [];
   const members = useQuery({
     queryKey: ["tenant-members", tenant],
-    queryFn: () => bomcadApi.listTenantMembers(tenant),
-    enabled: !inBrowserSample && Boolean(form),
+    queryFn: () => projectMembers(tenant),
+    enabled: Boolean(form),
     retry: false,
   });
   const board = useQuery({
@@ -60,7 +58,7 @@ export function ProjectsView() {
                   {all.map((p) => <option key={p.key} value={p.key}>{p.name}</option>)}
                 </select>
               )}
-              {canEditIssues && !inBrowserSample && <button className="btn-link" onClick={() => setForm("edit")}>Project settings</button>}
+              {canEditIssues && <button className="btn-link" onClick={() => setForm("edit")}>Project settings</button>}
             </div>
             <div>
               <h2>{project.name}</h2>
