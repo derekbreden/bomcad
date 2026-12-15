@@ -77,6 +77,7 @@ STUDIOS = {
             ("books-deposit", "Deposit", "Enter a $425 grain sale and tag it to corn. One deposit can cover several income accounts."),
             ("books-reconcile", "Reconcile", "In the installed app, enter the ending balance from a statement. Mark each matching item and watch the difference change."),
             ("books-reports", "Schedule F", "Review gross income, expenses and net profit. Open an account to see the entries behind a figure."),
+            ("example-sparkline", "Service invoices", "Sparkline’s crew finished four visits worth $720. Open a draft to check the address, work and payment terms."),
         ),
         (("reference/quickbooks-pcmars/", "Bring in QuickBooks or PcMars records"), ("samples/#sparkline", "Invoice a week of service calls")),
     ),
@@ -220,14 +221,15 @@ WORKFLOWS = {
         start="field",
     ),
     "service-invoices": Workflow(
-        "tickets", "Service invoices", "Which visits still need a bill?",
-        "Take a $185 visit from the crew schedule to the customer’s bill at Sparkline Exterior.",
+        "books", "Service invoices", "Which visits still need a bill?",
+        "Sparkline Exterior has four completed visits worth $720. Check a bill, record a payment and see what’s still due.",
         "jobber lawn care route recurring batch billing service jobs invoice field service payment visits",
         (
-            ("jobs", "Start with the crew schedule", "Willow Court is on hold. Open the ticket to read the customer’s reply. Choose Resolve ticket and return to the job."),
-            ("work-invoice", "Review the draft", "When the crew finishes, choose Complete visit, then Review draft. Check the date, address and $185 total against the visit, then print the draft."),
-            ("example-sparkline", "Bill the week together", "In the installed app, open Money In in Books. Sparkline has four visits totaling $720 ready for Friday billing. Check those visits before creating invoices."),
+            ("example-sparkline", "Bill the work that’s done", "Open the $85 visit at Priya Patel’s house. Check the service address and the due date before posting. The other three visits stay ready to bill."),
+            ("jobs", "Check what’s still out", "Willow Court’s $185 visit is on hold. Open the ticket to read the customer’s reply. Choose Resolve ticket and return to the job."),
+            ("work-invoice", "Review the next draft", "When the crew finishes at Willow Court, choose Complete visit, then Review draft. Check the address and $185 total before printing the draft."),
         ),
+        start="billing",
     ),
     "parts-inventory": Workflow(
         "bom", "Parts inventory", "Which shelf has the parts?",

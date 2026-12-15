@@ -96,6 +96,14 @@ export function browserWork() {
   const linked = (id: string) => details.filter((d) => d.links.some(({ target }) =>
     target.kind === "domain_entity" && target.entity_kind === "service_visit" && target.entity_id === id,
   ));
+  const complete = (id: string) => {
+    const visit = jobs.find((j) => j.visit.visit_id === id)?.visit;
+    if (!visit) throw new Error("This visit could not be found.");
+    if (visit.status === "completed") return;
+    if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
+    if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
+    visit.status = "completed";
+  };
   const project = addProject(seed.project);
   const visit = schedule({
     source: "job", ...seed.visit, crew_id: seed.visit.crew, project_key: project.key, visit_date: today,
@@ -106,18 +114,23 @@ export function browserWork() {
   });
   addComment(blocker, seed.blocker.reply, seed.blocker.contact);
   for (const item of seed.issues) addIssue({ ...item, project_key: project.key }, item.status);
-  for (const [n, entry] of [
-    { name: "Weekly Residential Mow & Edge", customer: "Marcus & Elena Henderson", location: "418 Maple Creek Dr", price: "75" },
-    { name: "Weekly Commercial Grounds Maintenance", customer: "Oakridge Dental Plaza", location: "1250 Commerce Pkwy", price: "220" },
-  ].entries()) {
-    const date = new Date(today);
-    date.setUTCDate(date.getUTCDate() + n + 1);
-    schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
-      start_time: (10 + n) + ":30:00", visit_date: date.toISOString().slice(0, 10) });
+  for (const { daysAgo, nextWeek, ...entry } of [
+    { name: "Weekly Residential Mow & Edge", customer: "Marcus & Elena Henderson", location: "418 Maple Creek Dr",
+      price: "75", daysAgo: 6, start_time: "10:30:00", nextWeek: true },
+    { name: "Weekly Commercial Grounds Maintenance", customer: "Oakridge Dental Plaza", location: "1250 Commerce Pkwy",
+      price: "220", daysAgo: 5, start_time: "11:30:00", nextWeek: true },
+    { name: "Biweekly Lawn & Bed Care", customer: "Priya Patel Residence", location: "882 Birchwood Ln",
+      price: "85", daysAgo: 2, start_time: "09:30:00" },
+    { name: "Weekly HOA Turf & Trim", customer: "Riverview HOA Commons", location: "200 Riverwalk Blvd",
+      price: "340", daysAgo: 1, start_time: "08:00:00" },
+  ]) {
+    const stop = schedule({ ...entry, source: "job", crew_id: "North crew", project_key: project.key,
+      visit_date: dayAfter(today, -daysAgo), repeat: nextWeek ? { cadence: "weekly", count: 2 } : undefined });
+    complete(stop.visit_id);
   }
 
   return {
-    issues, members, schedule, move,
+    issues, members, schedule, move, complete,
     invoices: () => structuredClone([...bills.values()].reverse()),
     invoice(id: string, date: string) {
       const job = jobs.find(({ visit }) => visit.visit_id === id);
@@ -155,13 +168,5 @@ export function browserWork() {
       Number(a.status !== "scheduled") - Number(b.status !== "scheduled") ||
       (a.status === "scheduled" ? 1 : -1) * a.visit_date.localeCompare(b.visit_date) ||
       (a.appointment?.start_time ?? "24:00").localeCompare(b.appointment?.start_time ?? "24:00"))),
-    complete: (id: string) => {
-      const visit = jobs.find((j) => j.visit.visit_id === id)?.visit;
-      if (!visit) throw new Error("This visit could not be found.");
-      if (visit.status === "completed") return;
-      if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
-      if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
-      visit.status = "completed";
-    },
   };
 }

@@ -31,6 +31,7 @@
 .work-entry span, .work-related span { display: grid; gap: 3px; min-width: 0; }
 .work-entry span span { display: inline; }
 .work-related { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-inline: 0; }
+.card > .work-related { padding-inline: var(--card-pad); }
 .work-related svg, .work-entry svg { flex: none; }
 .work-view small, .work-detail small, .work-facts dt, .work-related small {
   font-size: var(--fs-sm); color: var(--ink-muted); font-weight: 400;

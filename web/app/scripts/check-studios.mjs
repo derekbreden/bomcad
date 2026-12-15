@@ -68,6 +68,35 @@ try {
     assert.equal(subject, "Hosted Bomcad · " + (studio === task.id ? task.studio : task.label));
     console.log(task.label, name, "→", subject);
   }
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(new URL("service-invoices/", base).href);
+  await page.locator("main a.button[href*='try/']").first().click();
+  const drafts = page.locator("main .work-related");
+  await page.getByRole("button", { name: /Priya Patel Residence/ }).click();
+  const invoice = page.getByTestId("job-invoice");
+  const actions = invoice.locator(".modal-footer button");
+  await actions.first().waitFor();
+  assert(await actions.evaluateAll(buttons => buttons.every(button => {
+    const { left, right } = button.getBoundingClientRect();
+    return left >= 0 && right <= window.innerWidth;
+  })));
+  await invoice.getByRole("button", { name: /Post invoice/ }).click();
+  const record = page.getByRole("button", { name: "Record payment", exact: true });
+  await record.waitFor();
+  assert.equal(await drafts.count(), 3);
+  for (const amount of ["30.00", "55.00"]) {
+    await record.click();
+    const input = page.getByLabel("Amount Received");
+    await input.waitFor();
+    assert.equal(await page.getByTestId("toast-ok").count(), 0);
+    await input.fill(amount);
+    await page.getByRole("button", { name: "Record Payment ($" + amount + ")" }).click();
+    await input.waitFor({ state: "hidden" });
+  }
+  await page.getByRole("button", { name: "View invoice" }).click();
+  await invoice.getByText("Balance due", { exact: true }).waitFor();
+  assert.match(await invoice.innerText(), /Balance due\s+\$0\.00/);
+  console.log("Service invoices → one $85 visit paid in two payments, three others ready to bill");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

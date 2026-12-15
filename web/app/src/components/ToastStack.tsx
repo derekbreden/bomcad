@@ -1,8 +1,19 @@
 import { CheckCircle2, Info, TriangleAlert, X, XCircle } from "lucide-react";
+import { useEffect } from "react";
 import { useAppState } from "../state/AppStateContext";
 
 export function ToastStack() {
   const { toasts, dismissToast, inspectorOpen } = useAppState();
+  useEffect(() => {
+    const confirmations = toasts.filter(t => t.tone === "ok");
+    if (!confirmations.length) return;
+    const onNextAction = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest(".toast-stack")) return;
+      confirmations.forEach(t => dismissToast(t.id));
+    };
+    document.addEventListener("click", onNextAction, true);
+    return () => document.removeEventListener("click", onNextAction, true);
+  }, [toasts, dismissToast]);
   if (toasts.length === 0) return null;
 
   return (

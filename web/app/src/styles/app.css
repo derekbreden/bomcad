@@ -4199,6 +4199,7 @@ bomcad-viewer.local-preview::part(info),
 
 .modal-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
@@ -4698,12 +4699,10 @@ bomcad-viewer.local-preview::part(info),
   white-space: pre;
 }
 
-/* ============================================================================
- * 100% Opaque Toast Stack (Bottom-Right, Clear of BottomDock & Action Buttons)
- * ============================================================================ */
-
 .toast-stack {
   position: fixed;
+  pointer-events: none;
+  align-items: flex-end;
   top: auto;
   bottom: 42px;
   right: 20px;
@@ -4720,6 +4719,7 @@ bomcad-viewer.local-preview::part(info),
 }
 
 .toast {
+  pointer-events: auto;
   padding: 10px 14px;
   border-radius: var(--radius-md);
   background: var(--bg-elevated);
@@ -4766,6 +4766,12 @@ bomcad-viewer.local-preview::part(info),
 }
 
 @media (max-width: 780px) {
+  .toast-stack {
+    top: 8px;
+    bottom: auto;
+    right: 16px;
+    flex-direction: column;
+  }
   .app-frame {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -5515,10 +5521,6 @@ button.customer-record-row:hover {
   background: var(--bg-subtle);
 }
 
-.modal-footer:has(.books-footer-select) {
-  flex-wrap: wrap;
-}
-
 .books-footer-select {
   width: auto;
 }
@@ -5762,6 +5764,5 @@ dialog.support-note::backdrop { background: rgb(0 0 0 / 35%); }
 .support-note .modal-body, .release-action { display: grid; gap: 0.85rem; }
 .support-note .modal-body p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
 .support-note textarea.input { width: 100%; height: auto; min-height: 7rem; resize: vertical; }
-.support-note .modal-footer { flex-wrap: wrap; }
 .support-context { display: flex; gap: 0.5rem; align-items: center; }
 .release-action { justify-items: center; white-space: normal; }

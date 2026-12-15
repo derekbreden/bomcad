@@ -74,6 +74,21 @@ it("changes one crew assignment without moving the rest of the booking", () => {
   ]);
 });
 
+it("starts Sparkline with four completed visits and keeps the next visits separate", () => {
+  const board = browserWork();
+  const queue = () => board.jobs().filter(j => j.visit.status === "completed" && !j.visit.billed_invoice_id);
+  expect(queue().map(j => j.total)).toEqual(["340.00", "85.00", "220.00", "75.00"]);
+  const oakridge = board.jobs().filter(j => j.customer === "Oakridge Dental Plaza");
+  expect(oakridge.map(j => j.visit.status)).toEqual(["scheduled", "completed"]);
+  const [next, finished] = oakridge.map(j => j.visit);
+  expect(next.route_id).toBe(finished.route_id);
+  expect(next.visit_date).toBe(dayAfter(finished.visit_date, 7));
+  expect(() => board.invoice(next.visit_id, todayIsoDate())).toThrow();
+  board.invoice(finished.visit_id, todayIsoDate());
+  expect(queue().map(j => j.total)).toEqual(["340.00", "85.00", "75.00"]);
+  expect(board.invoices()).toMatchObject([{ customer_name: "Oakridge Dental Plaza", total: "220.00" }]);
+});
+
 it("keeps an early or duplicate booking out of drafts and allows a second stop", () => {
   const board = browserWork();
   const today = todayIsoDate();
@@ -87,5 +102,6 @@ it("keeps an early or duplicate booking out of drafts and allows a second stop",
   expect(() => board.schedule({ ...again, crew_id: "West" })).toThrow(/already has this visit/);
   const later = board.schedule({ ...again, start_time: "14:00:00" });
   expect(board.jobs().some(j => j.visit.visit_id === later.visit_id && j.visit.status === "scheduled")).toBe(true);
-  expect(board.jobs().filter(j => j.visit.status === "completed").map(j => j.visit.visit_id)).toEqual([visit.visit_id]);
+  expect(board.jobs().filter(j => j.visit.route_id === visit.route_id && j.visit.status === "completed")
+    .map(j => j.visit.visit_id)).toEqual([visit.visit_id]);
 });

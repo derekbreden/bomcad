@@ -218,7 +218,7 @@ def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
 SCENE_START = {
     "ops-inventory": "inventory", "ops-purchasing": "inventory", "ops-planning": "planning", "ops-supply": "planning",
     "work-issues": "field", "software-board": "software", "capital": "capex", "support": "support",
-    "books-reports": "reports", "work-invoice": "billing", "jobs-ready": "tickets",
+    "books-reports": "reports", "example-sparkline": "billing", "jobs": "tickets", "jobs-ready": "tickets",
     "quotes": "quotes", "quote-draft": "quotes", "quote-review": "quotes", "sales-configurator": "quotes",
     "cad-bom": "bom", "change": "change", "clearance": "change",
 }
