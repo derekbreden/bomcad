@@ -1213,8 +1213,8 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       {
         id: "act-density",
         group: "ACTIONS",
-        label: `Switch to ${density === "comfortable" ? "Dense" : "Comfortable"} Density`,
-        detail: "Adjust table row cadence and spacing",
+        label: density === "comfortable" ? "Dense rows" : "Comfortable rows",
+        detail: density === "comfortable" ? "Fit more rows on the screen" : "More room between rows",
         keywords: "density dense comfortable compact",
         showWhenEmpty: true,
         run: () => {
@@ -1345,7 +1345,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
             borderBottom: "1px solid var(--border-hairline)",
           }}
         >
-          <Search size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <Search size={15} style={{ color: "var(--accent-ink)", flexShrink: 0 }} />
           <input
             ref={inputRef}
             type="text"

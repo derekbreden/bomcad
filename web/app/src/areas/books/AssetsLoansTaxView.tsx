@@ -1,21 +1,7 @@
-import React, { Fragment, useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertTriangle,
-  Calculator,
-  ChevronDown,
-  ChevronRight,
-  FileSpreadsheet,
-  Fuel,
-  Landmark,
-  LogIn,
-  Play,
-  Plus,
-  RefreshCw,
-  Scale,
-  Users,
-} from "lucide-react";
-import { bomcadApi, formatApiError } from "../../api/client";
+import { Fragment, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ChevronDown, ChevronRight, LogIn, Play, Plus } from "lucide-react";
+import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import {
@@ -25,17 +11,11 @@ import {
   type DemoLoan,
 } from "../../data/demoWorkspace";
 import { formatFuelKind, formatMacrsClass } from "../../lib/enumLabels";
-import { formatMoney, normalizeZero, parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatMoney, formatShortDate, normalizeZero, parseDecimal } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
-import { getProfileConfig, normalizeBusinessProfile } from "../../lib/profiles";
-import {
-  LOCAL_JURISDICTION_PRESETS,
-  US_STATES_TAX_TABLE,
-  getUsStateInfo,
-  type UsStateTaxInfo,
-} from "../../lib/states";
+import { getDestinationDisplayLabel, getProfileConfig, normalizeBusinessProfile } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { AgCccLoanRecord, PayrollRegisterImportV2Request } from "../../types/domain";
+import type { AgCccLoanRecord } from "../../types/domain";
 import {
   DisposeAssetModal,
   LoanActivityModal,
@@ -45,6 +25,9 @@ import {
   RunDepreciationModal,
 } from "./components/AssetLoanFuelModals";
 import { defaultTaxYear, TaxYearSelect } from "./components/CompanyTaxInfoModal";
+import { LoadErrorBanner } from "./components/LoadErrorBanner";
+import { PayrollPanel } from "./components/PayrollPanel";
+import { SalesTaxPanel } from "./components/SalesTaxPanel";
 
 interface AssetDisposalSummary {
   disposal_id: string;
@@ -137,18 +120,6 @@ interface LoanHistoryPayment {
   memo: string;
 }
 
-function formatNexusThreshold(info: UsStateTaxInfo): string {
-  if (info.economicThresholdSales === null) {
-    return "None (No statewide sales tax)";
-  }
-  const salesStr = `$${info.economicThresholdSales.toLocaleString("en-US")} sales`;
-  if (info.economicThresholdTx !== null) {
-    const connector = info.code === "NY" ? "&" : "or";
-    return `${salesStr} ${connector} ${info.economicThresholdTx} tx`;
-  }
-  return salesStr;
-}
-
 function monthsBetweenIsoDates(startIso: string, endIso: string): number {
   const startMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(startIso.trim());
   const endMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(endIso.trim());
@@ -219,17 +190,6 @@ function computeScheduledMonthlyPayment(
     return (currentPrincipal * monthlyRate).toFixed(2);
   }
   return "0.00";
-}
-
-function defaultPayPeriodStart(endIso: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(endIso);
-  if (!m) return endIso;
-  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  dt.setDate(dt.getDate() - 13);
-  const y = dt.getFullYear();
-  const mo = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  return `${y}-${mo}-${d}`;
 }
 
 function extractDisposalSummary(raw: unknown): AssetDisposalSummary | null {
@@ -325,6 +285,18 @@ function extractLiveLoans(raw: unknown): LoanRow[] | null {
   });
 }
 
+type AssetsTab = "assets" | "loans" | "fuel" | "payroll" | "sales-tax";
+
+function asList(raw: unknown, key: string): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  const inner = raw && typeof raw === "object" ? (raw as Record<string, unknown>)[key] : undefined;
+  return Array.isArray(inner) ? inner : [];
+}
+
+function titleCase(word: string): string {
+  return word ? word.charAt(0).toUpperCase() + word.slice(1) : word;
+}
+
 export function AssetsLoansTaxView() {
   const {
     activeTenant,
@@ -337,30 +309,24 @@ export function AssetsLoansTaxView() {
     setAuthModalOpen,
     inspect,
     navigate,
-    pushToast,
-    reportApiError,
   } = useAppState();
   const caps = useCapabilities();
-  const queryClient = useQueryClient();
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const activeProfile = normalizeBusinessProfile(activeTenantObj?.business_profile);
   const isAgFarm = activeProfile === "ag_farm";
-  const showSalesTaxNexus = !(isAgFarm && !showAllWorkspaces);
+  const showSalesTax = !(isAgFarm && !showAllWorkspaces);
   const profileCfg = useMemo(
-    () =>
-      getProfileConfig(activeProfile, {
-        isLive: isLiveServerConnected,
-        hasHanaSandbox: hanaMeta.active,
-      }),
+    () => getProfileConfig(activeProfile, { isLive: isLiveServerConnected, hasHanaSandbox: hanaMeta.active }),
     [activeProfile, isLiveServerConnected, hanaMeta.active],
   );
+  const keepsFarmRegisters = profileCfg.books.moneyInTabs.includes("farm");
+  const pageTitle = getDestinationDisplayLabel("books.assets-tax", "Assets, Loans & Tax", activeProfile);
+
+  const [tab, setTab] = useState<AssetsTab>("assets");
   const [fuelTaxYear, setFuelTaxYear] = useState<number>(() => defaultTaxYear());
-  const [payrollTaxYear, setPayrollTaxYear] = useState<number>(() => defaultTaxYear());
   const [expandedAssetIds, setExpandedAssetIds] = useState<Set<string>>(() => new Set());
   const [expandedLoanId, setExpandedLoanId] = useState<string | null>(null);
-
-  // Transactional drawer state
   const [registerAssetOpen, setRegisterAssetOpen] = useState(false);
   const [runDeprOpen, setRunDeprOpen] = useState(false);
   const [disposeTarget, setDisposeTarget] = useState<DemoFixedAsset | null>(null);
@@ -368,1458 +334,525 @@ export function AssetsLoansTaxView() {
   const [loanActivityTarget, setLoanActivityTarget] = useState<DemoLoan | null>(null);
   const [recordFuelOpen, setRecordFuelOpen] = useState(false);
 
-  const [taxState, setTaxState] = useState("IA");
-  const [localPresetId, setLocalPresetId] = useState("");
-  const [taxAmount, setTaxAmount] = useState("2500.00");
-
-  // C2: Full PayrollRegisterImportV2Request form state
-  const today = useMemo(() => todayIsoDate(), []);
-  const [batchId, setBatchId] = useState(() => `PR-${today}`);
-  const [providerName, setProviderName] = useState("Gusto");
-  const [payPeriodStart, setPayPeriodStart] = useState(() => defaultPayPeriodStart(today));
-  const [payPeriodEnd, setPayPeriodEnd] = useState(() => today);
-  const [postingDate, setPostingDate] = useState(() => today);
-  const [taxRemittanceDate, setTaxRemittanceDate] = useState("");
-  const [payrollEnterpriseTag, setPayrollEnterpriseTag] = useState("");
-  const [payrollBankAccount, setPayrollBankAccount] = useState("1100");
-  const [costCenter, setCostCenter] = useState(profileCfg.books.payrollCostCenter);
-  const [payrollForm, setPayrollForm] = useState<"941" | "943">(profileCfg.books.payrollForm);
-  const [grossWages, setGrossWages] = useState("14800.00");
-  const [h2aExemptWages, setH2aExemptWages] = useState("0.00");
-  const [employerTax2230, setEmployerTax2230] = useState("1132.20");
-  const [employeeWithholdings, setEmployeeWithholdings] = useState("2960.00");
-  const [submittingPayroll, setSubmittingPayroll] = useState(false);
-  const [reversingBatchId, setReversingBatchId] = useState<string | null>(null);
-  const [reversedBatchIds, setReversedBatchIds] = useState<Set<string>>(() => new Set());
-
-  const [nexusSummary, setNexusSummary] = useState<string | null>(null);
-
-  useEffect(() => {
-    setPayrollForm(profileCfg.books.payrollForm);
-    setCostCenter(profileCfg.books.payrollCostCenter);
-  }, [profileCfg.books, activeTenant]);
-
   const assetsQuery = useQuery({
     queryKey: ["books-assets", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.assets.list", {}),
     enabled: liveAuthenticated,
     retry: false,
   });
-
   const loansQuery = useQuery({
     queryKey: ["books-loans", activeTenant],
     queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.list", {}),
     enabled: liveAuthenticated,
     retry: false,
   });
-
-  const accountsQuery = useQuery({
-    queryKey: ["books-accounts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.accounts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const payrollBankAccounts = useMemo<Array<{ code: string; name: string }>>(() => {
-    const raw = accountsQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).accounts)
-        ? ((raw as Record<string, unknown>).accounts as unknown[])
-        : [];
-    const filtered = (list as Array<Record<string, unknown>>)
-      .filter((a) => {
-        if (typeof a?.code !== "string" || a.active === false) return false;
-        const role = String(a.role ?? "").toLowerCase();
-        const acctType = String(a.account_type ?? "").toLowerCase();
-        return role === "bank" || (acctType.includes("asset") && a.code.startsWith("11"));
-      })
-      .map((a) => ({ code: String(a.code), name: String(a.name ?? a.code) }));
-    return filtered.length > 0 ? filtered : [{ code: "1100", name: "Operating Checking" }];
-  }, [accountsQuery.data]);
-
-  useEffect(() => {
-    if (
-      payrollBankAccounts.length > 0 &&
-      !payrollBankAccounts.some((a) => a.code === payrollBankAccount)
-    ) {
-      setPayrollBankAccount(
-        payrollBankAccounts.find((a) => a.code === "1100")?.code ?? payrollBankAccounts[0].code,
-      );
-    }
-  }, [payrollBankAccounts, payrollBankAccount]);
-
-  const fuelSummaryQuery = useQuery({
-    queryKey: ["books-fuel-summary", activeTenant, fuelTaxYear],
-    queryFn: () =>
-      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.fuel.summary", {
-        year: fuelTaxYear,
-      }),
-    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
-    retry: false,
-  });
-
-  const fuelListQuery = useQuery({
-    queryKey: ["books-fuel-list", activeTenant, fuelTaxYear],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.fuel.list", {
-        year: fuelTaxYear,
-      }),
-    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
-    retry: false,
-  });
-
-  const payrollSummaryQuery = useQuery({
-    queryKey: ["payroll-filing-summary", activeTenant, payrollTaxYear],
-    queryFn: () =>
-      bomcadApi.getPayrollFilingSummary(activeTenant, {
-        year: payrollTaxYear,
-        company: activeTenantObj?.companies?.[0],
-      }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const payrollBatchesQuery = useQuery({
-    queryKey: ["books-payroll-list", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.payroll.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
-  const payrollBatches = useMemo<Array<Record<string, unknown>>>(() => {
-    const raw = payrollBatchesQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).batches)
-        ? ((raw as Record<string, unknown>).batches as unknown[])
-        : [];
-    return (list as Array<Record<string, unknown>>).filter(
-      (b) => b && typeof b.batch_id === "string",
-    );
-  }, [payrollBatchesQuery.data]);
-
-  const nexusSummaryQuery = useQuery({
-    queryKey: ["nexus-summary", activeTenant, payrollTaxYear],
-    queryFn: () =>
-      bomcadApi.getNexusSummary(activeTenant, {
-        year: payrollTaxYear,
-        company: activeTenantObj?.companies?.[0],
-      }),
-    enabled: liveAuthenticated && showSalesTaxNexus,
-    retry: false,
-  });
-
-  const loanPaymentsHistoryQuery = useQuery({
-    queryKey: ["books-loan-payments", activeTenant, expandedLoanId],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.loans.payments", {
-        loan_id: expandedLoanId,
-      }),
-    enabled: liveAuthenticated && Boolean(expandedLoanId),
-    retry: false,
-  });
-
-  const loanDrawsHistoryQuery = useQuery({
-    queryKey: ["books-loan-draws", activeTenant, expandedLoanId],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.loans.draws", {
-        loan_id: expandedLoanId,
-      }),
-    enabled: liveAuthenticated && Boolean(expandedLoanId),
-    retry: false,
-  });
-
-  const expandedLoanPayments = useMemo<LoanHistoryPayment[]>(() => {
-    const raw = loanPaymentsHistoryQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).payments)
-        ? ((raw as Record<string, unknown>).payments as unknown[])
-        : [];
-    return list as LoanHistoryPayment[];
-  }, [loanPaymentsHistoryQuery.data]);
-
-  const expandedLoanDraws = useMemo<LoanHistoryDraw[]>(() => {
-    const raw = loanDrawsHistoryQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).draws)
-        ? ((raw as Record<string, unknown>).draws as unknown[])
-        : [];
-    return list as LoanHistoryDraw[];
-  }, [loanDrawsHistoryQuery.data]);
-
-  useQueryErrorToast("Fixed assets query", assetsQuery.error, liveAuthenticated);
-  useQueryErrorToast("Loans & LOC query", loansQuery.error, liveAuthenticated);
-
-  const fuelPurchases = useMemo(() => {
-    const raw = fuelListQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).purchases)
-        ? ((raw as Record<string, unknown>).purchases as unknown[])
-        : [];
-    return list as Array<Record<string, unknown>>;
-  }, [fuelListQuery.data]);
-
-  const liveNexusRows = useMemo(
-    () => (Array.isArray(nexusSummaryQuery.data?.states) ? nexusSummaryQuery.data.states : []),
-    [nexusSummaryQuery.data],
-  );
-
-  const assets = useMemo<RichFixedAsset[]>(() => {
-    if (isLiveServerConnected) {
-      return extractLiveAssets(assetsQuery.data) ?? [];
-    }
-    return DEMO_FIXED_ASSETS.map((a) => ({ ...a, headCount: null, remainingHeadCount: null, cullHistory: [] }));
-  }, [assetsQuery.data, isLiveServerConnected]);
-
-  const loans = useMemo<LoanRow[]>(() => {
-    if (isLiveServerConnected) {
-      return extractLiveLoans(loansQuery.data) ?? [];
-    }
-    return DEMO_LOANS.map((l) => ({ ...l, notes: "" }));
-  }, [loansQuery.data, isLiveServerConnected]);
-
-  const keepsFarmRegisters = profileCfg.books.moneyInTabs.includes("farm");
   const cccLoansQuery = useQuery({
     queryKey: ["ag-ccc-loans", activeTenant],
     queryFn: () => bomcadApi.listAgCccLoans(activeTenant, activeTenantObj?.companies?.[0]),
     enabled: liveAuthenticated && keepsFarmRegisters,
     retry: false,
   });
-  const openCccLoans = useMemo<AgCccLoanRecord[]>(() => {
-    const raw: unknown = cccLoansQuery.data;
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as { loans?: unknown }).loans)
-        ? ((raw as { loans: unknown[] }).loans)
-        : [];
-    return (list as AgCccLoanRecord[]).filter(
-      (l) => l.status === "active" || (!l.status && parseDecimal(l.remaining_principal) > 0),
-    );
-  }, [cccLoansQuery.data]);
+  const loanPaymentsQuery = useQuery({
+    queryKey: ["books-loan-payments", activeTenant, expandedLoanId],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.payments", { loan_id: expandedLoanId }),
+    enabled: liveAuthenticated && Boolean(expandedLoanId),
+    retry: false,
+  });
+  const loanDrawsQuery = useQuery({
+    queryKey: ["books-loan-draws", activeTenant, expandedLoanId],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.loans.draws", { loan_id: expandedLoanId }),
+    enabled: liveAuthenticated && Boolean(expandedLoanId),
+    retry: false,
+  });
+  const fuelSummaryQuery = useQuery({
+    queryKey: ["books-fuel-summary", activeTenant, fuelTaxYear],
+    queryFn: () =>
+      bomcadApi.booksOp<Record<string, unknown>>(activeTenant, "books.fuel.summary", { year: fuelTaxYear }),
+    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
+    retry: false,
+  });
+  const fuelListQuery = useQuery({
+    queryKey: ["books-fuel-list", activeTenant, fuelTaxYear],
+    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.fuel.list", { year: fuelTaxYear }),
+    enabled: liveAuthenticated && profileCfg.showFuelTaxCredit,
+    retry: false,
+  });
+
+  useQueryErrorToast("fixed assets", assetsQuery.error, liveAuthenticated);
+  useQueryErrorToast("loans and lines of credit", loansQuery.error, liveAuthenticated);
+
+  const assets = useMemo<RichFixedAsset[]>(() => {
+    if (isLiveServerConnected) return extractLiveAssets(assetsQuery.data) ?? [];
+    return DEMO_FIXED_ASSETS.map((a) => ({ ...a, headCount: null, remainingHeadCount: null, cullHistory: [] }));
+  }, [assetsQuery.data, isLiveServerConnected]);
+  const loans = useMemo<LoanRow[]>(() => {
+    if (isLiveServerConnected) return extractLiveLoans(loansQuery.data) ?? [];
+    return DEMO_LOANS.map((l) => ({ ...l, notes: "" }));
+  }, [loansQuery.data, isLiveServerConnected]);
+  const openCccLoans = (asList(cccLoansQuery.data, "loans") as AgCccLoanRecord[]).filter(
+    (l) => l.status === "active" || (!l.status && parseDecimal(l.remaining_principal) > 0),
+  );
+  const loanPayments = asList(loanPaymentsQuery.data, "payments") as LoanHistoryPayment[];
+  const loanDraws = asList(loanDrawsQuery.data, "draws") as LoanHistoryDraw[];
+  const fuelPurchases = asList(fuelListQuery.data, "purchases") as Array<Record<string, unknown>>;
+  const fuelSummary = fuelSummaryQuery.data ?? {};
 
   const openCccLoanInFarmRegisters = () => {
     emitNavHints({ "bomcad.books.moneyInTab": "farm", "bomcad.books.farmRegisterTab": "ccc" });
     navigate("books.money-in");
   };
 
-  const stateInfo = getUsStateInfo(taxState) ?? US_STATES_TAX_TABLE[0];
-  const stateLocalPresets = useMemo(
-    () => LOCAL_JURISDICTION_PRESETS.filter((p) => p.state === stateInfo.code),
-    [stateInfo.code],
-  );
-  const activeLocalPreset = stateLocalPresets.find((p) => p.id === localPresetId) ?? null;
-  const effectiveRatePct = activeLocalPreset
-    ? activeLocalPreset.combinedRatePct
-    : stateInfo.typicalCombinedRatePct;
-  const taxDue = parseDecimal(taxAmount) * (effectiveRatePct / 100);
-  const nexusThresholdLabel = formatNexusThreshold(stateInfo);
-
-  // Exact penny-balanced net_pay so Rust `gross_wages == employee_withholdings + net_pay` always holds
-  const grossCents = Math.round(parseDecimal(grossWages) * 100);
-  const h2aCents = Math.round(parseDecimal(h2aExemptWages) * 100);
-  const empTaxCents = Math.round(parseDecimal(employerTax2230) * 100);
-  const withholdingsCents = Math.round(parseDecimal(employeeWithholdings) * 100);
-  const netPayCents = grossCents - withholdingsCents;
-  const computedNetPay = (Math.max(0, netPayCents) / 100).toFixed(2);
-
-  const handlePostPayroll = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (grossCents <= 0 || withholdingsCents < 0 || empTaxCents < 0 || netPayCents < 0) {
-      pushToast({
-        tone: "error",
-        title: "Invalid payroll amounts",
-        detail: "Gross wages must be positive and employee withholdings cannot exceed gross wages.",
-      });
-      return;
-    }
-    if (h2aCents < 0 || h2aCents > grossCents) {
-      pushToast({
-        tone: "error",
-        title: "Invalid H-2A exempt wages",
-        detail: "H-2A FICA-exempt wages must be between $0.00 and Gross Wages.",
-      });
-      return;
-    }
-
-    const isForm943 = payrollForm === "943" || h2aCents > 0;
-    const resolvedBankAccount = payrollBankAccount.trim() || "1100";
-    const payload: PayrollRegisterImportV2Request = {
-      batch_id: batchId.trim() || `PR-${postingDate}`,
-      provider_name: providerName.trim() || "Gusto",
-      pay_period_start: payPeriodStart,
-      pay_period_end: payPeriodEnd,
-      posting_date: postingDate,
-      bank_account: resolvedBankAccount,
-      ...(taxRemittanceDate.trim() ? { tax_remittance_date: taxRemittanceDate.trim() } : {}),
-      payroll_form: isForm943 ? "943" : "941",
-      is_agricultural_form_943: isForm943,
-      lines: [
-        {
-          cost_center: costCenter.trim() || (isForm943 ? "FARM-OPS" : "OPS-MAIN"),
-          gross_wages: (grossCents / 100).toFixed(2),
-          employer_taxes: (empTaxCents / 100).toFixed(2),
-          employee_withholdings: (withholdingsCents / 100).toFixed(2),
-          net_pay: (netPayCents / 100).toFixed(2),
-          ...(h2aCents > 0
-            ? {
-                is_h2a_exempt: h2aCents >= grossCents,
-                h2a_exempt_wages: (h2aCents / 100).toFixed(2),
-              }
-            : {}),
-          ...(payrollEnterpriseTag.trim()
-            ? { enterprise_tag: payrollEnterpriseTag.trim() }
-            : {}),
-        },
-      ],
-    };
-
-    if (isLiveServerConnected) {
-      setSubmittingPayroll(true);
-      try {
-        await bomcadApi.booksOp(
-          activeTenant,
-          "books.payroll.import",
-          payload as unknown as Record<string, unknown>,
-        );
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["payroll-filing-summary", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-payroll-list", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-        ]);
-        pushToast({
-          tone: "ok",
-          title: `Posted Form ${payload.payroll_form} Payroll Batch ${payload.batch_id}`,
-          detail: `Gross ${formatMoney(grossCents / 100)}${h2aCents > 0 ? ` · H-2A Exempt ${formatMoney(h2aCents / 100)}` : ""} · Net ${formatMoney(netPayCents / 100)} · Cr 2230 ${formatMoney(empTaxCents / 100)}.`,
-        });
-      } catch (err) {
-        reportApiError("Payroll register import", err);
-      } finally {
-        setSubmittingPayroll(false);
-      }
-      return;
-    }
-
-    pushToast({
-      tone: "ok",
-      title: `Posted Payroll Register (Gross ${formatMoney(grossCents / 100)})`,
-      detail: `Form ${payload.payroll_form}${h2aCents > 0 ? ` · H-2A Exempt ${formatMoney(h2aCents / 100)}` : ""} · Credited GL 2230 Employer Payroll Tax Liability for ${formatMoney(empTaxCents / 100)}.`,
+  const toggleCulls = (id: string) =>
+    setExpandedAssetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
-  };
-
-  const handleReversePayrollBatch = async (batch: Record<string, unknown>) => {
-    const bId = String(batch.batch_id ?? "");
-    const jeId = String(batch.payroll_journal_id ?? "");
-    const taxJeId =
-      typeof batch.tax_remittance_journal_id === "string"
-        ? batch.tax_remittance_journal_id
-        : "";
-    if (!bId || !jeId) return;
-
-    if (!isLiveServerConnected) {
-      setReversedBatchIds((prev) => new Set(prev).add(bId));
-      pushToast({ tone: "warn", title: `Reversed payroll batch ${bId}` });
-      return;
-    }
-
-    setReversingBatchId(bId);
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
-        entry_id: jeId,
-        date: todayIsoDate(),
-        reason: `Reversed payroll batch ${bId}`,
-      });
-      if (taxJeId) {
-        await bomcadApi.booksOp(activeTenant, "books.journal.reverse", {
-          entry_id: taxJeId,
-          date: todayIsoDate(),
-          reason: `Reversed payroll tax remittance for batch ${bId}`,
-        });
-      }
-      setReversedBatchIds((prev) => new Set(prev).add(bId));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["payroll-filing-summary", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-payroll-list", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["trial-balance", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      pushToast({
-        tone: "warn",
-        title: `Reversed Payroll Batch ${bId}`,
-        detail: `Posted balanced reversal for ${jeId}; Form 941/943 totals updated.`,
-      });
-    } catch (err) {
-      reportApiError(`Reverse payroll batch ${bId}`, err);
-    } finally {
-      setReversingBatchId(null);
-    }
-  };
-
-  const handleEvaluateNexus = async () => {
-    if (!isLiveServerConnected) {
-      setNexusSummary(
-        `${stateInfo.code} (${stateInfo.name}) economic nexus threshold: ${nexusThresholdLabel} (Preview mode).`,
-      );
-      return;
-    }
-    try {
-      const report = await bomcadApi.evaluateNexus(activeTenant, {
-        as_of: todayIsoDate(),
-        sales: [
-          {
-            state: stateInfo.code,
-            date: todayIsoDate(),
-            amount: taxAmount,
-            transaction_count: 1,
-          },
-        ],
-      });
-      const evaluated = Number(report.states_evaluated ?? 51);
-      const exceeded = Array.isArray(report.exceeded_states) ? report.exceeded_states.join(", ") : "None";
-      setNexusSummary(`Evaluated ${evaluated} jurisdictions — Exceeded: ${exceeded || "None"}`);
-      pushToast({ tone: "ok", title: `Evaluated 50-state economic nexus (${evaluated} jurisdictions)` });
-    } catch (err) {
-      reportApiError("Evaluate economic nexus", err);
-    }
-  };
 
   const liveError = liveAuthenticated ? (assetsQuery.error ?? loansQuery.error) : null;
+  const tabs: Array<{ id: AssetsTab; label: string }> = [
+    { id: "assets", label: isAgFarm ? "Equipment & herd" : "Fixed assets" },
+    { id: "loans", label: "Loans" },
+    ...(profileCfg.showFuelTaxCredit ? [{ id: "fuel" as const, label: "Fuel tax credit" }] : []),
+    { id: "payroll", label: "Payroll" },
+    ...(showSalesTax ? [{ id: "sales-tax" as const, label: "Sales tax" }] : []),
+  ];
+  const assetsBookValue = assets
+    .filter((a) => a.status.toLowerCase() !== "disposed")
+    .reduce((sum, a) => sum + parseDecimal(a.netBookValue), 0);
+  const loansOwed =
+    loans.reduce((sum, l) => sum + parseDecimal(l.principalRemaining), 0) +
+    openCccLoans.reduce((sum, l) => sum + parseDecimal(l.remaining_principal), 0);
 
   return (
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">
-            {showSalesTaxNexus
-              ? "Fixed Assets, Loans, Payroll & 50-State Tax"
-              : "Fixed Assets, Breeding Herd, Loans, Fuel Credit & Form 943"}
-          </h1>
+          <h1 className="page-title">{pageTitle}</h1>
         </div>
       </div>
 
       {isLiveServerConnected && !authUser && (
-        <div
-          className="banner banner-warn"
-          data-testid="assets-tax-auth-banner"
-          style={{ justifyContent: "space-between", alignItems: "center" }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
-            <div>
-              <strong>Sign in to view assets and loans</strong> — connect your session to load
-              depreciation and debt schedules for <span className="mono">{activeTenant}</span>.
-            </div>
-          </div>
+        <div className="banner banner-warn" data-testid="assets-tax-auth-banner">
+          <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+          <div style={{ flex: 1 }}>Sign in to see your assets and loans.</div>
           <button type="button" className="btn btn-primary" onClick={() => setAuthModalOpen(true)}>
-            Sign In
+            Sign in
           </button>
         </div>
       )}
 
       {liveError && (
-        <div
-          className="banner banner-error"
-          data-testid="assets-tax-error-banner"
-          style={{ justifyContent: "space-between", alignItems: "center" }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-            <div>
-              <strong>Unable to load assets and loans ({formatApiError(liveError).title})</strong> —{" "}
-              {formatApiError(liveError).message}
-            </div>
-          </div>
+        <LoadErrorBanner
+          what="assets and loans"
+          error={liveError}
+          testId="assets-tax-error-banner"
+          onRetry={() => {
+            void assetsQuery.refetch();
+            void loansQuery.refetch();
+          }}
+        />
+      )}
+
+      <div className="subtabs" role="tablist">
+        {tabs.map((t) => (
           <button
+            key={t.id}
             type="button"
-            className="btn"
-            onClick={() => {
-              void assetsQuery.refetch();
-              void loansQuery.refetch();
-            }}
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`subtab${tab === t.id ? " active" : ""}`}
+            onClick={() => setTab(t.id)}
+            data-testid={`assets-tab-${t.id}`}
           >
-            <RefreshCw size={13} />
-            <span>Retry</span>
+            {t.label}
           </button>
-        </div>
-      )}
-
-      {/* Fixed Assets Table */}
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Scale size={14} />
-            <span>Fixed Assets Register (MACRS / Section 179 / Form 4797)</span>
-          </h2>
-          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-            <span className="badge badge-teal mono">GL 1500 / 1510 / 1520 / 1590</span>
-            {caps.can_post_journal && (
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setRunDeprOpen(true)}
-                  data-testid="run-depreciation-btn"
-                >
-                  <Play size={12} />
-                  <span>Run Depreciation</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setRegisterAssetOpen(true)}
-                  data-testid="register-asset-btn"
-                >
-                  <Plus size={12} />
-                  <span>Register Asset</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Asset</th>
-                <th>In Service</th>
-                <th>MACRS</th>
-                <th className="align-right">Cost Basis</th>
-                <th className="align-right">Accum Depr</th>
-                <th className="align-right">Net Book Value</th>
-                <th className="align-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {assets.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                    {liveAuthenticated && assetsQuery.isLoading
-                      ? "Loading fixed assets register…"
-                      : "No fixed assets registered yet."}
-                  </td>
-                </tr>
-              ) : (
-                assets.map((fa) => {
-                  const hasHerd = fa.headCount != null && fa.headCount > 0;
-                  const hasCulls = fa.cullHistory.length > 0;
-                  const isExpanded = expandedAssetIds.has(fa.id);
-                  const macrsLabel = formatAssetMacrsLabel(fa.macrsClass, fa.decliningBalancePct);
-                  const accumVal = normalizeZero(parseDecimal(fa.accumDepr));
-                  return (
-                  <Fragment key={fa.id}>
-                  <tr
-                    onClick={() =>
-                      inspect({
-                        id: fa.id,
-                        kind: hasHerd ? "Breeding Livestock Herd" : "Fixed Asset (MACRS)",
-                        area: "books",
-                        title: fa.name,
-                        status: { label: fa.status, tone: "green" },
-                        deepLink: `bomcad://${activeTenant}/books/assets/${fa.id}`,
-                        sections: [
-                          {
-                            title: "Depreciation Basis",
-                            items: [
-                              { label: "In Service", value: fa.inServiceDate, mono: true },
-                              { label: "MACRS Class", value: macrsLabel },
-                              ...(hasHerd
-                                ? [
-                                    {
-                                      label: "Herd Head Count",
-                                      value: `${fa.remainingHeadCount ?? fa.headCount} / ${fa.headCount} head`,
-                                      mono: true,
-                                    },
-                                  ]
-                                : []),
-                              { label: "Cost Basis", value: formatMoney(fa.costBasis), mono: true },
-                              { label: "Sec. 179 Taken", value: formatMoney(fa.sec179Taken), mono: true },
-                              { label: "Accum Depr (1590)", value: formatMoney(accumVal), mono: true },
-                              { label: "Net Book Value", value: formatMoney(fa.netBookValue), mono: true },
-                            ],
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    <td>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span className="cell-focal">{fa.name}</span>
-                        {hasHerd && (
-                          <span className="badge badge-teal mono" data-testid={`asset-head-count-${fa.id}`}>
-                            {fa.remainingHeadCount ?? fa.headCount} / {fa.headCount} head
-                          </span>
-                        )}
-                        {hasCulls && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedAssetIds((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(fa.id)) next.delete(fa.id);
-                                else next.add(fa.id);
-                                return next;
-                              });
-                            }}
-                            data-testid={`asset-cull-history-btn-${fa.id}`}
-                          >
-                            {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                            <span>{fa.cullHistory.length} cull/disposal</span>
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                    <td className="mono" style={{ whiteSpace: "nowrap" }}>{fa.inServiceDate}</td>
-                    <td>
-                      <span className="badge badge-neutral" data-testid={`asset-macrs-label-${fa.id}`}>
-                        {macrsLabel}
-                      </span>
-                    </td>
-                    <td className="align-right money">{formatMoney(fa.costBasis)}</td>
-                    <td
-                      className={`align-right money ${accumVal > 0 ? "money-neg" : ""}`}
-                      data-testid={`asset-accum-depr-${fa.id}`}
-                    >
-                      {accumVal > 0 ? formatMoney(-accumVal) : formatMoney(0)}
-                    </td>
-                    <td className="align-right money" style={{ fontWeight: 700 }}>{formatMoney(fa.netBookValue)}</td>
-                    <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                      {fa.status.toLowerCase() === "disposed" ? (
-                        <span className="badge badge-neutral">Disposed (4797)</span>
-                      ) : (
-                        <RowActionMenu
-                          menuLabel={`Actions for asset ${fa.id}`}
-                          primary={{
-                            label: "Dispose / Cull",
-                            disabled: !caps.can_post_journal,
-                            onClick: () => setDisposeTarget(fa),
-                          }}
-                        />
-                      )}
-                    </td>
-                  </tr>
-                  {hasCulls && isExpanded && (
-                    <tr style={{ background: "var(--bg-panel)" }} data-testid={`asset-cull-history-${fa.id}`}>
-                      <td colSpan={7} style={{ padding: "8px 16px" }}>
-                        <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, marginBottom: 6 }}>
-                          Form 4797 Cull &amp; Disposal History ({fa.cullHistory.length})
-                        </div>
-                        <table className="data-table" style={{ margin: 0 }}>
-                          <thead>
-                            <tr>
-                              <th style={{ whiteSpace: "nowrap" }}>Date</th>
-                              <th>Head Culled</th>
-                              <th>Holding</th>
-                              <th className="align-right">Proceeds</th>
-                              <th className="align-right">Gain / Loss</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {fa.cullHistory.map((d) => (
-                              <tr key={d.disposal_id}>
-                                <td className="mono" style={{ whiteSpace: "nowrap" }}>{d.disposal_date}</td>
-                                <td className="mono">{d.culled_head_count != null ? `${d.culled_head_count} head` : "Full asset"}</td>
-                                <td>
-                                  <span className="badge badge-neutral">
-                                    {d.is_long_term_1231 ? "§1231 Long-Term" : "Ordinary / Short-Term"}
-                                  </span>
-                                </td>
-                                <td className="align-right money">{formatMoney(d.sale_proceeds)}</td>
-                                <td className={`align-right money ${parseDecimal(d.total_gain_loss) >= 0 ? "money-pos" : "money-neg"}`}>
-                                  {formatMoney(d.total_gain_loss)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </td>
-                    </tr>
-                  )}
-                  </Fragment>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+        ))}
       </div>
 
-      {/* Loans & LOC */}
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Landmark size={14} />
-            <span>
-              {keepsFarmRegisters
-                ? "Equipment Loans, CCC Loans & Lines of Credit"
-                : "Equipment Loans & Lines of Credit"}
-            </span>
-          </h2>
-          {caps.can_post_journal && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setRegisterLoanOpen(true)}
-              data-testid="register-loan-btn"
-            >
-              <Plus size={12} />
-              <span>Register Loan / LOC</span>
-            </button>
-          )}
-        </div>
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Lender</th>
-                <th>Type</th>
-                <th>GL</th>
-                <th className="align-right">APR</th>
-                <th className="align-right">Principal</th>
-                <th className="align-right">Payment</th>
-                <th className="align-right" aria-label="Actions" />
-              </tr>
-            </thead>
-            <tbody>
-              {loans.length === 0 && openCccLoans.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                    {liveAuthenticated && loansQuery.isLoading
-                      ? "Loading loans and lines of credit…"
-                      : "No loans or lines of credit registered yet."}
-                  </td>
-                </tr>
-              ) : (
-                loans.map((l) => {
-                  const isHistoryOpen = expandedLoanId === l.id;
-                  return (
-                  <Fragment key={l.id}>
-                  <tr
-                    onClick={() =>
-                      inspect({
-                        id: l.id,
-                        kind: l.kind,
-                        area: "books",
-                        title: l.lender,
-                        status: { label: `${l.aprPct}% APR`, tone: "teal" },
-                        deepLink: `bomcad://${activeTenant}/books/loans/${l.id}`,
-                        sections: [
-                          {
-                            title: "Debt Schedule",
-                            items: [
-                              { label: "GL Liability", value: l.glAccount, mono: true },
-                              { label: "Principal Remaining", value: formatMoney(l.principalRemaining), mono: true },
-                              { label: "Monthly Payment", value: formatMoney(l.monthlyPayment), mono: true },
-                              { label: "Maturity / Next Due", value: l.nextDueDate || "—", mono: true },
-                            ],
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    <td>
-                      <div className="cell-focal">{l.lender}</div>
-                      {l.notes && (
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {l.notes}
-                        </div>
-                      )}
-                    </td>
-                    <td className="nowrap">
-                      <span className="badge badge-neutral">{l.kind}</span>
-                    </td>
-                    <td className="mono">{l.glAccount}</td>
-                    <td className="align-right mono num nowrap">{l.aprPct}%</td>
-                    <td className="align-right money" style={{ fontWeight: 700 }}>
-                      {formatMoney(l.principalRemaining)}
-                    </td>
-                    <td className="align-right money">
-                      {formatMoney(l.monthlyPayment)}
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>monthly</div>
-                    </td>
-                    <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                      <RowActionMenu
-                        menuLabel={`Actions for ${l.lender} loan`}
-                        primary={{
-                          label: "Pay / Draw",
-                          disabled: !caps.can_post_journal,
-                          onClick: () => setLoanActivityTarget(l),
-                        }}
-                        secondary={{
-                          label: isHistoryOpen ? "Hide" : "History",
-                          onClick: () => setExpandedLoanId(isHistoryOpen ? null : l.id),
-                          testId: `loan-history-btn-${l.id}`,
-                        }}
-                      />
-                    </td>
-                  </tr>
-                  {isHistoryOpen && (
-                    <tr style={{ background: "var(--bg-panel)" }} data-testid={`loan-history-panel-${l.id}`}>
-                      <td colSpan={7} style={{ padding: "10px 14px" }}>
-                        <div className="grid-2" style={{ gap: 12 }}>
-                          <div>
-                            <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, marginBottom: 6 }}>
-                              Loan Payments ({expandedLoanPayments.length})
-                            </div>
-                            {loanPaymentsHistoryQuery.isLoading ? (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                Loading payment history…
-                              </div>
-                            ) : expandedLoanPayments.length === 0 ? (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                No loan payments recorded yet.
-                              </div>
-                            ) : (
-                              <table className="data-table" style={{ margin: 0 }}>
-                                <thead>
-                                  <tr>
-                                    <th style={{ whiteSpace: "nowrap" }}>Date</th>
-                                    <th className="align-right">Principal</th>
-                                    <th className="align-right">Interest</th>
-                                    <th className="align-right">Total</th>
-                                    <th className="align-right">Balance</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {expandedLoanPayments.map((pmt) => (
-                                    <tr key={pmt.payment_id}>
-                                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{pmt.date}</td>
-                                      <td className="align-right money">{formatMoney(pmt.principal_amount)}</td>
-                                      <td className="align-right money">{formatMoney(pmt.interest_amount)}</td>
-                                      <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(pmt.total_payment)}</td>
-                                      <td className="align-right money">{formatMoney(pmt.remaining_principal_balance)}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            )}
-                          </div>
-                          <div>
-                            <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, marginBottom: 6 }}>
-                              Operating LOC Draws ({expandedLoanDraws.length})
-                            </div>
-                            {loanDrawsHistoryQuery.isLoading ? (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                Loading LOC draw history…
-                              </div>
-                            ) : expandedLoanDraws.length === 0 ? (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                No credit line draws recorded yet.
-                              </div>
-                            ) : (
-                              <table className="data-table" style={{ margin: 0 }}>
-                                <thead>
-                                  <tr>
-                                    <th style={{ whiteSpace: "nowrap" }}>Date</th>
-                                    <th>Memo</th>
-                                    <th className="align-right">Draw</th>
-                                    <th className="align-right">Balance</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {expandedLoanDraws.map((drw) => (
-                                    <tr key={drw.draw_id}>
-                                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{drw.date}</td>
-                                      <td>{drw.memo || "Line of credit draw"}</td>
-                                      <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(drw.amount)}</td>
-                                      <td className="align-right money">{formatMoney(drw.resulting_principal_balance)}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                  </Fragment>
-                  );
-                })
-              )}
-              {openCccLoans.map((ccc) => (
-                <tr
-                  key={`ccc-${ccc.loan_id}`}
-                  onClick={openCccLoanInFarmRegisters}
-                  data-testid={`ccc-loan-row-${ccc.loan_id}`}
-                >
-                  <td>
-                    <div className="cell-focal">USDA Commodity Credit Corporation</div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                      {ccc.commodity.charAt(0).toUpperCase() + ccc.commodity.slice(1)} {ccc.crop_year} ·{" "}
-                      {parseDecimal(ccc.pledged_bushels).toLocaleString("en-US")} bu pledged · matures{" "}
-                      {ccc.maturity_date}
-                    </div>
-                  </td>
-                  <td className="nowrap">
-                    <span className="badge badge-neutral">CCC loan</span>
-                  </td>
-                  <td className="mono">{ccc.credit_account}</td>
-                  <td className="align-right mono num nowrap">{ccc.apr_percent}%</td>
-                  <td className="align-right money" style={{ fontWeight: 700 }}>
-                    {formatMoney(ccc.remaining_principal)}
-                  </td>
-                  <td className="align-right nowrap" style={{ color: "var(--text-muted)" }}>
-                    At maturity
-                  </td>
-                  <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                    <RowActionMenu
-                      menuLabel="Actions for CCC loan"
-                      primary={{
-                        label: "Repay / settle",
-                        disabled: !caps.can_post_journal,
-                        onClick: openCccLoanInFarmRegisters,
-                        testId: `ccc-loan-settle-${ccc.loan_id}`,
-                      }}
-                    />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Form 4136 Off-Road Fuel Tax Credit (ag_farm & local_service) */}
-      {profileCfg.showFuelTaxCredit && (
-        <div className="card" data-testid="form-4136-fuel-card">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              <Fuel size={14} />
-              <span>IRS Form 4136 Off-Road Fuel Tax Credit ({fuelTaxYear})</span>
-            </h2>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <TaxYearSelect
-                value={fuelTaxYear}
-                onChange={setFuelTaxYear}
-                ariaLabel="Form 4136 Fuel Tax Credit Year"
-                testId="tax-year-4136-select"
-              />
+      {tab === "assets" && (
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">{isAgFarm ? "Equipment & breeding herd" : "Fixed assets"}</h2>
+            <div className="card-header-side">
+              {assets.length > 0 && <span className="cell-muted">{formatMoney(assetsBookValue)} book value</span>}
               {caps.can_post_journal && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setRecordFuelOpen(true)}
-                  data-testid="record-fuel-btn"
-                >
-                  <Plus size={12} />
-                  <span>Log Fuel Purchase</span>
-                </button>
+                <>
+                  <button type="button" className="btn" onClick={() => setRunDeprOpen(true)} data-testid="run-depreciation-btn">
+                    <Play size={12} />
+                    <span>Run depreciation</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setRegisterAssetOpen(true)}
+                    data-testid="register-asset-btn"
+                  >
+                    <Plus size={13} />
+                    <span>Add asset</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className="banner banner-info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-              <span>
-                Undyed Off-Road Diesel:{" "}
-                <strong className="mono">
-                  {String(fuelSummaryQuery.data?.undyed_off_road_diesel_gallons ?? "0")} gal
-                </strong>{" "}
-                ($0.243/gal) · Off-Road Gas:{" "}
-                <strong className="mono">
-                  {String(fuelSummaryQuery.data?.off_road_gasoline_gallons ?? "0")} gal
-                </strong>{" "}
-                ($0.183/gal) · Dyed Off-Road:{" "}
-                <strong className="mono">
-                  {String(fuelSummaryQuery.data?.dyed_off_road_diesel_gallons ?? "0")} gal
-                </strong>
-              </span>
-              <span className="money" style={{ fontWeight: 700 }}>
-                Est. Form 4136 Credit:{" "}
-                {formatMoney(String(fuelSummaryQuery.data?.estimated_form_4136_credit ?? "0.00"))}
-              </span>
+          {assets.length === 0 ? (
+            <div className="card-body cell-muted">
+              {liveAuthenticated && assetsQuery.isLoading ? "Loading…" : "No equipment or other fixed assets yet."}
             </div>
-
-            {fuelPurchases.length > 0 && (
-              <div className="table-wrap">
-                <table className="data-table stack-on-phone">
-                  <thead>
-                    <tr>
-                      <th>Date</th>
-                      <th>Vendor</th>
-                      <th>Fuel Class</th>
-                      <th className="align-right">Gallons</th>
-                      <th className="align-right">Total Cost</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {fuelPurchases.map((fp, idx) => (
-                      <tr key={String(fp.purchase_id ?? idx)}>
-                        <td className="mono date-cell">{String(fp.date ?? "")}</td>
-                        <td data-label="Vendor">{String(fp.vendor_name ?? "")}</td>
-                        <td data-label="Fuel Class" data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
-                          {formatFuelKind(String(fp.fuel_kind ?? ""))}
-                        </td>
-                        <td data-label="Gallons" className="align-right mono num">{String(fp.gallons ?? "0")}</td>
-                        <td data-label="Total Cost" className="align-right money">{formatMoney(String(fp.total_cost ?? "0"))}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Payroll register import */}
-      <form className="card" onSubmit={handlePostPayroll}>
-        <div className="card-header">
-          <h2 className="card-title">
-            <Users size={14} />
-            <span>Payroll Register Import (GL 2230 · Form {payrollForm})</span>
-          </h2>
-          <span className="badge badge-teal mono">
-            {payrollForm === "943" ? "Form 943 Ag" : "Form 941"}
-          </span>
-        </div>
-        <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="pr-batch-id">Batch ID</label>
-              <input
-                id="pr-batch-id"
-                className="input mono"
-                value={batchId}
-                onChange={(e) => setBatchId(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-provider">Payroll Provider</label>
-              <input
-                id="pr-provider"
-                className="input"
-                value={providerName}
-                onChange={(e) => setProviderName(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-cost-center">Cost Center</label>
-              <input
-                id="pr-cost-center"
-                className="input mono"
-                value={costCenter}
-                onChange={(e) => setCostCenter(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-form">IRS Payroll Form</label>
-              <select
-                id="pr-form"
-                className="select mono"
-                value={payrollForm}
-                onChange={(e) => setPayrollForm(e.target.value === "943" ? "943" : "941")}
-              >
-                <option value="941">Form 941 (Quarterly General)</option>
-                <option value="943">Form 943 (Agricultural Payroll)</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="pr-start">Pay Period Start</label>
-              <input
-                id="pr-start"
-                type="date"
-                className="input mono"
-                value={payPeriodStart}
-                onChange={(e) => setPayPeriodStart(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-end">Pay Period End</label>
-              <input
-                id="pr-end"
-                type="date"
-                className="input mono"
-                value={payPeriodEnd}
-                onChange={(e) => setPayPeriodEnd(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-post-date">Posting Date</label>
-              <input
-                id="pr-post-date"
-                type="date"
-                className="input mono"
-                value={postingDate}
-                onChange={(e) => setPostingDate(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-tax-remit-date">Tax Remittance Date</label>
-              <input
-                id="pr-tax-remit-date"
-                type="date"
-                className="input mono"
-                value={taxRemittanceDate}
-                onChange={(e) => setTaxRemittanceDate(e.target.value)}
-                data-testid="payroll-tax-remittance-date-input"
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-bank-account">Bank Account</label>
-              <select
-                id="pr-bank-account"
-                className="select mono"
-                value={payrollBankAccount}
-                onChange={(e) => setPayrollBankAccount(e.target.value)}
-                data-testid="payroll-bank-account-select"
-              >
-                {payrollBankAccounts.map((acct) => (
-                  <option key={acct.code} value={acct.code}>
-                    {acct.code} — {acct.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="pr-enterprise-tag">Enterprise Tag</label>
-              <input
-                id="pr-enterprise-tag"
-                className="input"
-                placeholder={isAgFarm ? "e.g. orchard-2026" : "Optional"}
-                value={payrollEnterpriseTag}
-                onChange={(e) => setPayrollEnterpriseTag(e.target.value)}
-                data-testid="payroll-enterprise-tag-input"
-              />
-            </div>
-          </div>
-
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="pr-gross">
-                {isAgFarm ? "Gross Wages (6220 Labor Hired)" : "Gross Wages (5300 / 6010)"}
-              </label>
-              <input
-                id="pr-gross"
-                className="input mono num"
-                value={grossWages}
-                onChange={(e) => setGrossWages(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-h2a-exempt">H-2A Exempt Wages (IRC §3121)</label>
-              <input
-                id="pr-h2a-exempt"
-                className="input mono num"
-                placeholder="0.00"
-                value={h2aExemptWages}
-                onChange={(e) => setH2aExemptWages(e.target.value)}
-                data-testid="payroll-h2a-exempt-input"
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-withholdings">Employee Withholdings (2220)</label>
-              <input
-                id="pr-withholdings"
-                className="input mono num"
-                value={employeeWithholdings}
-                onChange={(e) => setEmployeeWithholdings(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-2230">Employer Payroll Tax (2230)</label>
-              <input
-                id="pr-2230"
-                className="input mono num"
-                value={employerTax2230}
-                onChange={(e) => setEmployerTax2230(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="pr-net">Net Pay (Cr {payrollBankAccount})</label>
-              <input
-                id="pr-net"
-                className="input mono num"
-                value={computedNetPay}
-                readOnly
-              />
-            </div>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={submittingPayroll || netPayCents < 0 || !caps.can_post_journal}
-            >
-              {submittingPayroll ? "Posting Payroll…" : "Post Payroll Journal (Cr 2230)"}
-            </button>
-            <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              Cr {payrollBankAccount} {formatMoney(Math.max(0, netPayCents) / 100)} · Cr 2220 {formatMoney(withholdingsCents / 100)} · Cr 2230 {formatMoney(empTaxCents / 100)}
-            </span>
-          </div>
-        </div>
-      </form>
-
-      {/* Live Form 941 / 943 Payroll Annual Filing Summary */}
-      {liveAuthenticated && payrollSummaryQuery.data && (
-        <div className="card" data-testid="payroll-filing-summary-card">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              <FileSpreadsheet size={14} />
-              <span>IRS Form 941 / Form 943 Payroll Filing Summary ({payrollTaxYear})</span>
-            </h2>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <TaxYearSelect
-                value={payrollTaxYear}
-                onChange={setPayrollTaxYear}
-                ariaLabel="Form 943 Payroll Filing Tax Year"
-                testId="tax-year-943-select"
-              />
-              <span className="badge badge-teal mono">
-                941:{" "}
-                {Number(
-                  (payrollSummaryQuery.data.form_941 as Record<string, unknown> | undefined)
-                    ?.batch_count ??
-                    payrollSummaryQuery.data.form_941_batch_count ??
-                    0,
-                )}{" "}
-                · 943:{" "}
-                {Number(
-                  (payrollSummaryQuery.data.form_943 as Record<string, unknown> | undefined)
-                    ?.batch_count ??
-                    payrollSummaryQuery.data.form_943_batch_count ??
-                    0,
-                )}
-              </span>
-            </div>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {(() => {
-              const d = payrollSummaryQuery.data as Record<string, unknown>;
-              const s = (
-                d.totals && typeof d.totals === "object" ? d.totals : d
-              ) as Record<string, unknown>;
-              return (
-                <div className="inspector-kv">
-                  <span className="inspector-k">Total Gross Wages</span>
-                  <span className="inspector-v money" data-testid="payroll-summary-gross">
-                    {formatMoney(String(s.gross_wages ?? d.total_gross_wages ?? "0"))}
-                  </span>
-                  <span className="inspector-k">FICA-Subject Wages</span>
-                  <span className="inspector-v money" data-testid="payroll-summary-fica">
-                    {formatMoney(String(s.fica_subject_wages ?? d.total_fica_subject_wages ?? "0"))}
-                  </span>
-                  <span className="inspector-k">H-2A FICA-Exempt Wages</span>
-                  <span className="inspector-v money" data-testid="payroll-summary-h2a">
-                    {formatMoney(String(s.h2a_exempt_wages ?? d.total_h2a_exempt_wages ?? "0"))}
-                  </span>
-                  <span className="inspector-k">Employer Taxes (GL 2230)</span>
-                  <span className="inspector-v money" data-testid="payroll-summary-employer-tax">
-                    {formatMoney(String(s.employer_taxes ?? d.total_employer_taxes ?? "0"))}
-                  </span>
-                  <span className="inspector-k">Employee Withholdings (GL 2220)</span>
-                  <span className="inspector-v money" data-testid="payroll-summary-withholdings">
-                    {formatMoney(
-                      String(s.employee_withholdings ?? d.total_employee_withholdings ?? "0"),
-                    )}
-                  </span>
-                  <span className="inspector-k">Net Pay Disbursed</span>
-                  <span
-                    className="inspector-v money"
-                    style={{ fontWeight: 700 }}
-                    data-testid="payroll-summary-net"
-                  >
-                    {formatMoney(String(s.net_pay ?? d.total_net_pay ?? "0"))}
-                  </span>
-                </div>
-              );
-            })()}
-
-            {/* Posted Payroll Batches Register with Reverse / Void */}
-            {payrollBatches.length > 0 && (
-              <div className="table-wrap" data-testid="payroll-batches-register">
-                <table className="data-table stack-on-phone">
-                  <thead>
-                    <tr>
-                      <th>Batch ID</th>
-                      <th>Form</th>
-                      <th>Provider</th>
-                      <th className="align-right">Gross Wages</th>
-                      <th className="align-right">H-2A Exempt</th>
-                      <th className="align-right">Net Pay</th>
-                      <th className="align-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {payrollBatches.map((b) => {
-                      const bId = String(b.batch_id ?? "");
-                      const isReversed = Boolean(b.is_reversed) || reversedBatchIds.has(bId);
-                      const busy = reversingBatchId === bId;
-                      return (
-                        <tr key={bId} style={{ opacity: isReversed ? 0.6 : 1 }}>
-                          <td className="mono">{bId}</td>
-                          <td data-label="Form">
-                            <span className="badge badge-teal mono">
-                              Form {String(b.payroll_form ?? "941")}
-                            </span>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table stack-on-phone">
+                <thead>
+                  <tr>
+                    <th>Asset</th>
+                    <th>In service</th>
+                    <th>Depreciation method</th>
+                    <th className="align-right">Cost</th>
+                    <th className="align-right">Depreciation to date</th>
+                    <th className="align-right">Book value</th>
+                    <th className="align-right" aria-label="Actions" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {assets.map((fa) => {
+                    const herd = fa.headCount != null && fa.headCount > 0;
+                    const culls = fa.cullHistory.length;
+                    const expanded = expandedAssetIds.has(fa.id);
+                    const methodLabel = formatAssetMacrsLabel(fa.macrsClass, fa.decliningBalancePct);
+                    const depreciation = normalizeZero(parseDecimal(fa.accumDepr));
+                    const disposed = fa.status.toLowerCase() === "disposed";
+                    return (
+                      <Fragment key={fa.id}>
+                        <tr
+                          onClick={() =>
+                            inspect({
+                              id: fa.id,
+                              kind: herd ? "Breeding herd" : "Fixed asset",
+                              area: "books",
+                              title: fa.name,
+                              status: { label: disposed ? "Disposed" : "In service", tone: disposed ? "neutral" : "green" },
+                              deepLink: `bomcad://${activeTenant}/books/assets/${fa.id}`,
+                              sections: [
+                                {
+                                  title: "Depreciation",
+                                  items: [
+                                    { label: "In service", value: formatShortDate(fa.inServiceDate, true) },
+                                    { label: "Method", value: methodLabel },
+                                    ...(herd
+                                      ? [{ label: "Head", value: `${fa.remainingHeadCount ?? fa.headCount} of ${fa.headCount}` }]
+                                      : []),
+                                    { label: "Cost", value: formatMoney(fa.costBasis), mono: true },
+                                    { label: "Section 179 taken", value: formatMoney(fa.sec179Taken), mono: true },
+                                    { label: "Depreciation to date (1590)", value: formatMoney(depreciation), mono: true },
+                                    { label: "Book value", value: formatMoney(fa.netBookValue), mono: true },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="lead-on-phone">
+                            <div className="books-lead">
+                              <span className="cell-focal">{fa.name}</span>
+                              <span className="books-lead-value money">{formatMoney(fa.netBookValue)}</span>
+                            </div>
+                            {(herd || culls > 0) && (
+                              <div className="cell-muted books-lead-detail">
+                                {herd && (
+                                  <span data-testid={`asset-head-count-${fa.id}`}>
+                                    {fa.remainingHeadCount ?? fa.headCount} of {fa.headCount} head
+                                  </span>
+                                )}
+                                {culls > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleCulls(fa.id);
+                                    }}
+                                    data-testid={`asset-cull-history-btn-${fa.id}`}
+                                  >
+                                    {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                    <span>{culls === 1 ? "1 sale or cull" : `${culls} sales or culls`}</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </td>
-                          <td data-label="Provider">{String(b.provider_name ?? "Payroll")}</td>
-                          <td data-label="Gross Wages" className="align-right money">
-                            {formatMoney(String(b.total_gross_wages ?? "0"))}
+                          <td className="num hide-on-phone">{formatShortDate(fa.inServiceDate, true)}</td>
+                          <td className="hide-on-phone" data-testid={`asset-macrs-label-${fa.id}`}>
+                            {methodLabel}
                           </td>
-                          <td data-label="H-2A Exempt" className="align-right money">
-                            {formatMoney(String(b.total_h2a_exempt_wages ?? "0"))}
+                          <td className="align-right money hide-on-phone">{formatMoney(fa.costBasis)}</td>
+                          <td className="align-right money hide-on-phone" data-testid={`asset-accum-depr-${fa.id}`}>
+                            {formatMoney(depreciation)}
                           </td>
-                          <td data-label="Net Pay" className="align-right money">
-                            {formatMoney(String(b.total_net_pay ?? "0"))}
-                          </td>
-                          <td className="align-right">
-                            {isReversed ? (
-                              <span className="badge badge-orange">Reversed</span>
+                          <td className="align-right money hide-on-phone books-strong">{formatMoney(fa.netBookValue)}</td>
+                          <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
+                            {disposed ? (
+                              <span className="status-signal neutral">
+                                <span className="dot" />
+                                <span>Disposed</span>
+                              </span>
                             ) : (
                               <RowActionMenu
-                                menuLabel={`Actions for payroll batch ${bId}`}
+                                menuLabel={`Actions for ${fa.name}`}
                                 primary={{
-                                  label: busy ? "Reversing…" : "Reverse / Void",
-                                  tone: "danger",
-                                  disabled: busy || !caps.can_post_journal,
-                                  onClick: () => void handleReversePayrollBatch(b),
-                                  testId: `payroll-reverse-btn-${bId}`,
+                                  label: herd ? "Sell or cull" : "Dispose",
+                                  disabled: !caps.can_post_journal,
+                                  onClick: () => setDisposeTarget(fa),
                                 }}
                               />
                             )}
                           </td>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 50-state sales tax and nexus quoter */}
-      {showSalesTaxNexus && (
-      <div className="card" data-testid="sales-tax-nexus-card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Calculator size={14} />
-            <span>50-State Sales Tax & Economic Nexus Quoter</span>
-          </h2>
-          <span className="badge badge-neutral mono">{US_STATES_TAX_TABLE.length} jurisdictions</span>
-        </div>
-        <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="tax-state">Destination State (50 States + DC)</label>
-              <select
-                id="tax-state"
-                className="select"
-                data-testid="tax-state-select"
-                value={taxState}
-                onChange={(e) => {
-                  setTaxState(e.target.value);
-                  setLocalPresetId("");
-                }}
-              >
-                {US_STATES_TAX_TABLE.map((info) => (
-                  <option key={info.code} value={info.code}>
-                    {info.code} — {info.name} ({info.defaultRatePct.toFixed(2)}% base /{" "}
-                    {info.typicalCombinedRatePct.toFixed(2)}% avg)
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="tax-amt">Taxable Subtotal ($)</label>
-              <input
-                id="tax-amt"
-                className="input mono num"
-                value={taxAmount}
-                onChange={(e) => setTaxAmount(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {stateLocalPresets.length > 0 && (
-            <div className="field">
-              <label htmlFor="tax-local-preset">Local Jurisdiction Preset ({stateInfo.code})</label>
-              <select
-                id="tax-local-preset"
-                className="select"
-                value={localPresetId}
-                onChange={(e) => setLocalPresetId(e.target.value)}
-              >
-                <option value="">
-                  Statewide Average Combined ({stateInfo.typicalCombinedRatePct.toFixed(3)}%)
-                </option>
-                {stateLocalPresets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
-                    {preset.city}
-                    {preset.county ? ` (${preset.county} Co.)` : ""} — {preset.combinedRatePct.toFixed(3)}%
-                  </option>
-                ))}
-              </select>
+                        {culls > 0 && expanded && (
+                          <tr className="books-detail-row" data-testid={`asset-cull-history-${fa.id}`}>
+                            <td colSpan={7}>
+                              <table className="data-table stack-on-phone">
+                                <thead>
+                                  <tr>
+                                    <th>Date</th>
+                                    <th>Head</th>
+                                    <th>Held</th>
+                                    <th className="align-right">Proceeds</th>
+                                    <th className="align-right">Gain or loss</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {fa.cullHistory.map((d) => (
+                                    <tr key={d.disposal_id}>
+                                      <td className="num lead-on-phone">{formatShortDate(d.disposal_date, true)}</td>
+                                      <td data-label="Head">
+                                        {d.culled_head_count != null ? `${d.culled_head_count} head` : "Whole asset"}
+                                      </td>
+                                      <td data-label="Held">{d.is_long_term_1231 ? "Long-term (§1231)" : "Short-term"}</td>
+                                      <td data-label="Proceeds" className="align-right money">
+                                        {formatMoney(d.sale_proceeds)}
+                                      </td>
+                                      <td
+                                        data-label="Gain or loss"
+                                        className={`align-right money ${parseDecimal(d.total_gain_loss) < 0 ? "money-neg" : ""}`}
+                                      >
+                                        {formatMoney(d.total_gain_loss)}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
+        </section>
+      )}
 
-          <div className="banner banner-info" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <div>
-              <strong>
-                {stateInfo.code}
-                {activeLocalPreset ? ` · ${activeLocalPreset.city}` : ""} Rate: {effectiveRatePct.toFixed(3)}%
-              </strong>
-              <div style={{ fontSize: "var(--text-xs)" }}>
-                State Base: {stateInfo.defaultRatePct.toFixed(3)}% · Economic Nexus: {nexusThresholdLabel}
-              </div>
-              {(activeLocalPreset?.notes ?? stateInfo.notes) && (
-                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                  {activeLocalPreset?.notes ?? stateInfo.notes}
-                </div>
+      {tab === "loans" && (
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">
+              {keepsFarmRegisters ? "Loans, CCC loans and lines of credit" : "Loans and lines of credit"}
+            </h2>
+            <div className="card-header-side">
+              {loans.length + openCccLoans.length > 0 && (
+                <span className="cell-muted">{formatMoney(loansOwed)} owed</span>
+              )}
+              {caps.can_post_journal && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setRegisterLoanOpen(true)}
+                  data-testid="register-loan-btn"
+                >
+                  <Plus size={13} />
+                  <span>Add loan</span>
+                </button>
               )}
             </div>
-            <div className="money" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
-              {formatMoney(taxDue)}
+          </div>
+          {loans.length === 0 && openCccLoans.length === 0 ? (
+            <div className="card-body cell-muted">
+              {liveAuthenticated && loansQuery.isLoading ? "Loading…" : "No loans or lines of credit yet."}
             </div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <button type="button" className="btn" onClick={() => void handleEvaluateNexus()}>
-              Evaluate 50-State Nexus
-            </button>
-            {nexusSummary && (
-              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                {nexusSummary}
-              </span>
-            )}
-          </div>
-
-          {liveNexusRows.length > 0 && (
-            <div className="table-wrap" data-testid="live-nexus-summary-table">
+          ) : (
+            <div className="table-wrap">
               <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
-                    <th>State</th>
-                    <th className="align-right">YTD Sales</th>
-                    <th className="align-right">Tx</th>
-                    <th>Nexus Status</th>
+                    <th>Lender</th>
+                    <th className="align-right">Rate</th>
+                    <th className="align-right">Payment</th>
+                    <th className="align-right">Balance</th>
+                    <th className="align-right" aria-label="Actions" />
                   </tr>
                 </thead>
                 <tbody>
-                  {liveNexusRows.map((row) => (
-                    <tr key={row.state}>
-                      <td className="mono" style={{ fontWeight: 700 }}>{row.state}</td>
-                      <td data-label="YTD Sales" className="align-right money">{formatMoney(row.gross_sales)}</td>
-                      <td data-label="Tx" className="align-right mono num">{row.tx_count}</td>
-                      <td data-label="Nexus Status">
-                        <span className={`badge ${row.nexus_triggered ? "badge-red" : "badge-green"}`}>
-                          {row.nexus_triggered ? "Nexus Triggered" : "Below Threshold"}
-                        </span>
+                  {loans.map((l) => {
+                    const historyOpen = expandedLoanId === l.id;
+                    return (
+                      <Fragment key={l.id}>
+                        <tr
+                          onClick={() =>
+                            inspect({
+                              id: l.id,
+                              kind: l.kind,
+                              area: "books",
+                              title: l.lender,
+                              status: { label: `${l.aprPct}% APR`, tone: "neutral" },
+                              deepLink: `bomcad://${activeTenant}/books/loans/${l.id}`,
+                              sections: [
+                                {
+                                  title: "Loan",
+                                  items: [
+                                    { label: "Kind", value: l.kind },
+                                    { label: "Account", value: l.glAccount, mono: true },
+                                    { label: "Balance", value: formatMoney(l.principalRemaining), mono: true },
+                                    { label: "Monthly payment", value: formatMoney(l.monthlyPayment), mono: true },
+                                    { label: "Next due", value: l.nextDueDate ? formatShortDate(l.nextDueDate, true) : "—" },
+                                  ],
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          <td className="lead-on-phone">
+                            <div className="books-lead">
+                              <span className="cell-focal">{l.lender}</span>
+                              <span className="books-lead-value money">{formatMoney(l.principalRemaining)}</span>
+                            </div>
+                            <div className="cell-muted">{[l.kind, l.notes].filter(Boolean).join(" · ")}</div>
+                          </td>
+                          <td data-label="Rate" className="align-right num">{l.aprPct}%</td>
+                          <td data-label="Payment" className="align-right money">
+                            {formatMoney(l.monthlyPayment)}
+                            <span className="cell-muted"> a month</span>
+                          </td>
+                          <td className="align-right money hide-on-phone books-strong">{formatMoney(l.principalRemaining)}</td>
+                          <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              menuLabel={`Actions for the ${l.lender} loan`}
+                              primary={{
+                                label: l.kind === "Line of Credit" ? "Pay or draw" : "Record payment",
+                                disabled: !caps.can_post_journal,
+                                onClick: () => setLoanActivityTarget(l),
+                              }}
+                              secondary={{
+                                label: historyOpen ? "Hide history" : "History",
+                                onClick: () => setExpandedLoanId(historyOpen ? null : l.id),
+                                testId: `loan-history-btn-${l.id}`,
+                              }}
+                            />
+                          </td>
+                        </tr>
+                        {historyOpen && (
+                          <tr className="books-detail-row" data-testid={`loan-history-panel-${l.id}`}>
+                            <td colSpan={5}>
+                              <div className="grid-2">
+                                <div>
+                                  <div className="books-detail-title">Payments</div>
+                                  {loanPaymentsQuery.isLoading ? (
+                                    <div className="cell-muted">Loading…</div>
+                                  ) : loanPayments.length === 0 ? (
+                                    <div className="cell-muted">No payments recorded yet.</div>
+                                  ) : (
+                                    <table className="data-table stack-on-phone">
+                                      <thead>
+                                        <tr>
+                                          <th>Date</th>
+                                          <th className="align-right">Payment</th>
+                                          <th className="align-right">Principal</th>
+                                          <th className="align-right">Interest</th>
+                                          <th className="align-right">Balance after</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {loanPayments.map((pmt) => (
+                                          <tr key={pmt.payment_id}>
+                                            <td className="num lead-on-phone">{formatShortDate(pmt.date, true)}</td>
+                                            <td data-label="Payment" className="align-right money">{formatMoney(pmt.total_payment)}</td>
+                                            <td data-label="Principal" className="align-right money">{formatMoney(pmt.principal_amount)}</td>
+                                            <td data-label="Interest" className="align-right money">{formatMoney(pmt.interest_amount)}</td>
+                                            <td data-label="Balance after" className="align-right money">
+                                              {formatMoney(pmt.remaining_principal_balance)}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  )}
+                                </div>
+                                <div>
+                                  <div className="books-detail-title">Draws</div>
+                                  {loanDrawsQuery.isLoading ? (
+                                    <div className="cell-muted">Loading…</div>
+                                  ) : loanDraws.length === 0 ? (
+                                    <div className="cell-muted">No draws on this line yet.</div>
+                                  ) : (
+                                    <table className="data-table stack-on-phone">
+                                      <thead>
+                                        <tr>
+                                          <th>Date</th>
+                                          <th>For</th>
+                                          <th className="align-right">Draw</th>
+                                          <th className="align-right">Balance after</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {loanDraws.map((drw) => (
+                                          <tr key={drw.draw_id}>
+                                            <td className="num lead-on-phone">{formatShortDate(drw.date, true)}</td>
+                                            <td data-label="For">{drw.memo || "—"}</td>
+                                            <td data-label="Draw" className="align-right money">{formatMoney(drw.amount)}</td>
+                                            <td data-label="Balance after" className="align-right money">
+                                              {formatMoney(drw.resulting_principal_balance)}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                  {openCccLoans.map((ccc) => (
+                    <tr key={`ccc-${ccc.loan_id}`} onClick={openCccLoanInFarmRegisters} data-testid={`ccc-loan-row-${ccc.loan_id}`}>
+                      <td className="lead-on-phone">
+                        <div className="books-lead">
+                          <span className="cell-focal">Commodity Credit Corporation</span>
+                          <span className="books-lead-value money">{formatMoney(ccc.remaining_principal)}</span>
+                        </div>
+                        <div className="cell-muted">
+                          CCC loan · {titleCase(ccc.commodity)} {ccc.crop_year} ·{" "}
+                          {parseDecimal(ccc.pledged_bushels).toLocaleString("en-US")} bu pledged · matures{" "}
+                          {formatShortDate(ccc.maturity_date, true)}
+                        </div>
+                      </td>
+                      <td data-label="Rate" className="align-right num">{ccc.apr_percent}%</td>
+                      <td data-label="Payment" className="align-right cell-muted">At maturity</td>
+                      <td className="align-right money hide-on-phone books-strong">{formatMoney(ccc.remaining_principal)}</td>
+                      <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
+                        <RowActionMenu
+                          menuLabel="Actions for the CCC loan"
+                          primary={{
+                            label: "Repay / settle",
+                            disabled: !caps.can_post_journal,
+                            onClick: openCccLoanInFarmRegisters,
+                            testId: `ccc-loan-settle-${ccc.loan_id}`,
+                          }}
+                        />
                       </td>
                     </tr>
                   ))}
@@ -1827,40 +860,101 @@ export function AssetsLoansTaxView() {
               </table>
             </div>
           )}
-        </div>
-      </div>
+        </section>
       )}
 
-      {/* Transactional Drawers */}
+      {tab === "fuel" && profileCfg.showFuelTaxCredit && (
+        <section className="card" data-testid="form-4136-fuel-card">
+          <div className="card-header">
+            <h2 className="card-title">Off-road fuel tax credit</h2>
+            <div className="card-header-side">
+              <TaxYearSelect
+                value={fuelTaxYear}
+                onChange={setFuelTaxYear}
+                ariaLabel="Fuel tax credit year"
+                testId="tax-year-4136-select"
+              />
+              {caps.can_post_journal && (
+                <button type="button" className="btn btn-primary" onClick={() => setRecordFuelOpen(true)} data-testid="record-fuel-btn">
+                  <Plus size={13} />
+                  <span>Log fuel purchase</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <dl className="books-figures">
+            <div>
+              <dt>Undyed off-road diesel, 24.3¢ a gallon</dt>
+              <dd className="num">{String(fuelSummary.undyed_off_road_diesel_gallons ?? "0")} gal</dd>
+            </div>
+            <div>
+              <dt>Off-road gasoline, 18.3¢ a gallon</dt>
+              <dd className="num">{String(fuelSummary.off_road_gasoline_gallons ?? "0")} gal</dd>
+            </div>
+            <div>
+              <dt>Dyed off-road diesel, bought tax-free</dt>
+              <dd className="num">{String(fuelSummary.dyed_off_road_diesel_gallons ?? "0")} gal</dd>
+            </div>
+            <div className="is-total">
+              <dt>Form 4136 credit, estimated</dt>
+              <dd className="money">{formatMoney(String(fuelSummary.estimated_form_4136_credit ?? "0.00"))}</dd>
+            </div>
+          </dl>
+          {fuelPurchases.length > 0 && (
+            <div className="table-wrap">
+              <table className="data-table stack-on-phone">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Vendor</th>
+                    <th>Fuel</th>
+                    <th className="align-right">Gallons</th>
+                    <th className="align-right">Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {fuelPurchases.map((fp, idx) => (
+                    <tr key={String(fp.purchase_id ?? idx)}>
+                      <td className="num" data-label="Date">{formatShortDate(String(fp.date ?? ""), true)}</td>
+                      <td className="lead-on-phone">{String(fp.vendor_name ?? "")}</td>
+                      <td data-label="Fuel" data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
+                        {formatFuelKind(String(fp.fuel_kind ?? ""))}
+                      </td>
+                      <td data-label="Gallons" className="align-right num">{String(fp.gallons ?? "0")}</td>
+                      <td data-label="Cost" className="align-right money">{formatMoney(String(fp.total_cost ?? "0"))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {tab === "payroll" && (
+        <PayrollPanel
+          isAgFarm={isAgFarm}
+          defaultForm={profileCfg.books.payrollForm}
+          defaultCostCenter={profileCfg.books.payrollCostCenter}
+        />
+      )}
+
+      {tab === "sales-tax" && showSalesTax && <SalesTaxPanel />}
+
       <RegisterFixedAssetModal
         open={registerAssetOpen}
         onClose={() => setRegisterAssetOpen(false)}
         existingAssets={assets}
         isAgFarm={isAgFarm}
       />
-
-      <RunDepreciationModal
-        open={runDeprOpen}
-        onClose={() => setRunDeprOpen(false)}
-      />
-
-      <DisposeAssetModal
-        open={Boolean(disposeTarget)}
-        onClose={() => setDisposeTarget(null)}
-        asset={disposeTarget}
-      />
-
-      <RegisterLoanModal
-        open={registerLoanOpen}
-        onClose={() => setRegisterLoanOpen(false)}
-      />
-
+      <RunDepreciationModal open={runDeprOpen} onClose={() => setRunDeprOpen(false)} />
+      <DisposeAssetModal open={Boolean(disposeTarget)} onClose={() => setDisposeTarget(null)} asset={disposeTarget} />
+      <RegisterLoanModal open={registerLoanOpen} onClose={() => setRegisterLoanOpen(false)} />
       <LoanActivityModal
         open={Boolean(loanActivityTarget)}
         onClose={() => setLoanActivityTarget(null)}
         loan={loanActivityTarget}
       />
-
       <RecordFuelPurchaseModal
         open={recordFuelOpen}
         onClose={() => setRecordFuelOpen(false)}

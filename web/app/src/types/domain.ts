@@ -440,7 +440,7 @@ export interface InspectedRecord {
   area: BomcadArea;
   title: string;
   subtitle?: string;
-  status: {
+  status?: {
     label: string;
     tone: StatusTone;
   };

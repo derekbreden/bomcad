@@ -1,18 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  HardDrive,
-  Moon,
-  PanelLeft,
-  PanelRight,
-  Rows3,
-  Search,
-  Sun,
-  Terminal,
-  UserCheck,
-} from "lucide-react";
+import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
-import { useShowDeveloperBar, useShowSapCodes } from "../lib/preferences";
+import { useShowSapCodes } from "../lib/preferences";
+import { AboutDialog } from "./AboutDialog";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -64,9 +55,9 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
   } = useAppState();
   const caps = useCapabilities();
   const [showSapCodes, setShowSapCodes] = useShowSapCodes();
-  const [showDeveloperBar, setShowDeveloperBar] = useShowDeveloperBar();
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -152,7 +143,7 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
         {!isColdStartGate && (
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn topbar-desktop-only"
             data-testid="density-toggle-btn"
             aria-label={`Display density: ${density}`}
             title={
@@ -170,7 +161,7 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
         {/* Quiet Ghost Theme Toggle */}
         <button
           type="button"
-          className="icon-btn"
+          className="icon-btn topbar-desktop-only"
           data-testid="theme-toggle-btn"
           aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
@@ -189,20 +180,20 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
               aria-haspopup="menu"
               aria-expanded={userMenuOpen}
               onClick={() => setUserMenuOpen((v) => !v)}
-              title={authUser ? `Signed in as ${authUser.email}` : "Account & workspace tools"}
+              aria-label="Account"
             >
               <span className="user-avatar" aria-hidden="true">
-                {getUserInitials(authUser?.display_name, authUser?.email)}
+                {authUser?.display_name ? getUserInitials(authUser.display_name) : <User size={13} />}
               </span>
-              <span className="user-btn-name">{authUser ? authUser.display_name : "Account"}</span>
+              {authUser?.display_name && <span className="user-btn-name">{authUser.display_name}</span>}
             </button>
 
             {userMenuOpen && (
               <div className="topbar-menu-popover" role="menu" data-testid="topbar-user-menu">
-                {authUser && (
+                {authUser && (authUser.display_name || !authUser.localOwner) && (
                   <div className="topbar-menu-header">
-                    <div className="topbar-menu-header-name">{authUser.display_name}</div>
-                    <div className="topbar-menu-header-email">{authUser.email}</div>
+                    {authUser.display_name && <div className="topbar-menu-header-name">{authUser.display_name}</div>}
+                    {!authUser.localOwner && <div className="topbar-menu-header-email">{authUser.email}</div>}
                   </div>
                 )}
                 <button
@@ -291,26 +282,25 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
                       <Terminal size={14} style={{ color: "var(--accent-ink)" }} />
                       <span>Connect AI agent (MCP)</span>
                     </button>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={showDeveloperBar}
-                      className="topbar-menu-item topbar-menu-switch"
-                      data-testid="toggle-show-developer-bar"
-                      onClick={() => setShowDeveloperBar(!showDeveloperBar)}
-                    >
-                      <span className="topbar-menu-switch-label">Show developer bar</span>
-                      <span
-                        className={`topbar-switch-track${showDeveloperBar ? " is-on" : ""}`}
-                        aria-hidden="true"
-                      >
-                        <span className="topbar-switch-thumb" />
-                      </span>
-                    </button>
                   </>
                 )}
+                <div className="topbar-menu-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="topbar-menu-item"
+                  data-testid="topbar-user-menu-about"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    setAboutOpen(true);
+                  }}
+                >
+                  <Info size={14} />
+                  <span>About Bomcad</span>
+                </button>
               </div>
             )}
+            {aboutOpen && <AboutDialog onClose={() => setAboutOpen(false)} />}
           </div>
         )}
 

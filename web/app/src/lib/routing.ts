@@ -519,3 +519,10 @@ export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
     recordId: resolved.recordId ?? recordFromQuery,
   };
 }
+
+/** The address a page is reached at, as the app writes it while a person moves around. */
+export function addressOf(destination: DestinationId): string {
+  const [area, page] = destination.split(".");
+  const areaName = area === "eng" ? "engineering" : area === "ops" ? "operations" : area;
+  return `#${areaName}/${page}`;
+}

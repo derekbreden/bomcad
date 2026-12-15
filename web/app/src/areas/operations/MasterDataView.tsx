@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { BookOpen, Copy, Database, Plus, Trash2, UserPlus } from "lucide-react";
+import { BookOpen, Copy, Plus, Trash2, UserPlus } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
@@ -626,7 +626,7 @@ function normalizeCustomerTierValue(rawTier: unknown): string {
 }
 
 /**
- * C5 Canonical Schema Registry pinned 1:1 to `crates/master/src/types.rs` across all 21 `EntityKind`s.
+ * The fields of each kind of record, matching `crates/master/src/types.rs` for all 21 `EntityKind`s.
  */
 const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
   companies: {
@@ -899,7 +899,7 @@ const ENTITY_FORM_SCHEMA: Record<MasterEntitySlug, EntityFormSchema> = {
     extraFields: [
       { key: "kind", label: "Item Kind", input: "select", defaultValue: "manufactured", options: ITEM_KIND_OPTIONS, width: 145 },
       { key: "base_unit", label: "Base UOM", input: "select", defaultValue: "ea", options: UNIT_OPTIONS, width: 120 },
-      { key: "standard_unit_cost_6dp", label: "Std Cost (6dp)", input: "decimal", defaultValue: "0.000000", width: 118 },
+      { key: "standard_unit_cost_6dp", label: "Standard cost", input: "decimal", defaultValue: "0.000000", width: 118 },
       { key: "default_sell_price", label: "Sell Price", input: "decimal", defaultValue: "0.00", width: 105 },
       {
         key: "mrp_lot_sizing",
@@ -2736,18 +2736,21 @@ export function MasterDataView() {
   const columns = useMemo<ColumnDef<MasterRow, unknown>[]>(
     () => [
       {
-        accessorKey: "id",
-        header: "ID",
+        accessorKey: "name",
+        header: () => "Name",
         cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {row.original.id}
-          </span>
+          <div>
+            <div className="cell-focal">{row.original.name}</div>
+            <div className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+              {row.original.id}
+            </div>
+          </div>
         ),
       },
       kind === "items"
         ? {
             id: "mrp_summary",
-            header: "MRP",
+            header: "Planning",
             accessorFn: (row) => formatItemMrpGlance(row.rawData, defaultPlant).summary,
             cell: ({ row }) => {
               const glance = formatItemMrpGlance(row.original.rawData, defaultPlant);
@@ -2799,25 +2802,25 @@ export function MasterDataView() {
             header: "Code",
             cell: ({ row }) => <span className="mono">{row.original.code}</span>,
           },
-      { accessorKey: "name", header: "Display Name" },
       {
         accessorKey: "meta",
-        header: "Attributes",
+        header: "Details",
         cell: ({ row }) => (
           <span style={{ color: "var(--text-secondary)" }}>{row.original.meta}</span>
         ),
       },
-      {
-        accessorKey: "status",
-        header: "Status",
-        cell: ({ row }) => (
-          <span
-            className={`badge ${row.original.status === "archived" ? "badge-neutral" : "badge-green"}`}
-          >
-            {formatStatusLabel(row.original.status)}
-          </span>
-        ),
-      },
+      ...(rows.some((r) => r.status === "archived")
+        ? [
+            {
+              accessorKey: "status",
+              header: "Status",
+              cell: ({ row }: { row: { original: MasterRow } }) =>
+                row.original.status === "archived" ? (
+                  <span className="cell-muted">{formatStatusLabel(row.original.status)}</span>
+                ) : null,
+            } as ColumnDef<MasterRow, unknown>,
+          ]
+        : []),
       {
         id: "actions",
         header: "Actions",
@@ -2887,6 +2890,7 @@ export function MasterDataView() {
     ],
     [
       kind,
+      rows,
       defaultPlant,
       isLiveServerConnected,
       activeTenant,
@@ -4034,98 +4038,53 @@ export function MasterDataView() {
         </div>
       </div>
 
-      {/* Entity subtabs separated between master data and transactional records */}
-      {isAgFarmFocused ? (
-        <div className="subtabs" role="tablist" aria-label="Master data entities" data-testid="md-tab-bar" style={{ flexWrap: "wrap" }}>
-          {visibleTabs.map((item) => {
-            const isActive = activeTab === item.slug;
-            const count =
-              item.slug === "accounts"
-                ? isActive
-                  ? accountRows.length
-                  : isLiveServerConnected
-                    ? null
-                    : previewAccounts.length
-                : isLiveServerConnected && isActive
-                  ? rows.length
-                  : isLiveServerConnected
-                    ? null
-                    : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
-            return (
-              <button
-                key={item.slug}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                data-testid={`md-tab-${item.slug}`}
-                className={`subtab${isActive ? " active" : ""}`}
-                onClick={() => {
-                  setActiveTab(item.slug);
-                  setSelectedId(null);
-                  setEditingRow(null);
-                  setEditingAccount(null);
-                  setCreateDrawerOpen(false);
-                }}
-              >
-                <span>{item.label}</span>
-                {count !== null && <span className="subtab-count">{count}</span>}
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <div className="subtab-groups" data-testid="md-tab-bar">
-          {(
-            [
-              {
-                id: "master",
-                label: "Master Data",
-                tabs: visibleTabs.filter((t) => MASTER_DATA_SLUGS.has(t.slug)),
-              },
-              {
-                id: "transactions",
-                label: "Transactions",
-                tabs: visibleTabs.filter((t) => TRANSACTIONAL_DOC_SLUGS.has(t.slug)),
-              },
-            ] as const
-          ).map((group) => (
-            <div key={group.id} className="subtab-group-row" data-testid={`md-tab-group-${group.id}`}>
-              <span className="subtab-group-label">{group.label}</span>
-              <div className="subtabs" role="tablist" aria-label={group.label} style={{ flexWrap: "wrap" }}>
-                {group.tabs.map((item) => {
-                  const isActive = activeTab === item.slug;
-                  const count =
-                    isLiveServerConnected && isActive
-                      ? rows.length
-                      : isLiveServerConnected
-                        ? null
-                        : (previewRowsByKind[item.slug as MasterEntitySlug] ?? []).length;
-                  return (
-                    <button
-                      key={item.slug}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      data-testid={`md-tab-${item.slug}`}
-                      className={`subtab${isActive ? " active" : ""}`}
-                      onClick={() => {
-                        setActiveTab(item.slug);
-                        setSelectedId(null);
-                        setEditingRow(null);
-                        setEditingAccount(null);
-                        setCreateDrawerOpen(false);
-                      }}
-                    >
-                      <span>{item.label}</span>
-                      {count !== null && <span className="subtab-count">{count}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      <div className="md-record-picker">
+        <label htmlFor="md-record-picker" className="md-record-picker-label">
+          Showing
+        </label>
+        <select
+          id="md-record-picker"
+          className="select"
+          data-testid="md-record-picker"
+          value={activeTab}
+          onChange={(e) => {
+            setActiveTab(e.target.value as MasterViewTab);
+            setSelectedId(null);
+            setEditingRow(null);
+            setEditingAccount(null);
+            setCreateDrawerOpen(false);
+          }}
+        >
+          {isAgFarmFocused ? (
+            visibleTabs.map((item) => (
+              <option key={item.slug} value={item.slug}>
+                {item.label}
+              </option>
+            ))
+          ) : (
+            <>
+              <optgroup label="Records you keep">
+                {visibleTabs
+                  .filter((t) => MASTER_DATA_SLUGS.has(t.slug))
+                  .map((item) => (
+                    <option key={item.slug} value={item.slug}>
+                      {item.label}
+                    </option>
+                  ))}
+              </optgroup>
+              <optgroup label="Orders and documents">
+                {visibleTabs
+                  .filter((t) => TRANSACTIONAL_DOC_SLUGS.has(t.slug))
+                  .map((item) => (
+                    <option key={item.slug} value={item.slug}>
+                      {item.label}
+                    </option>
+                  ))}
+              </optgroup>
+            </>
+          )}
+        </select>
+      </div>
 
       {/* Modal: Create Record (for non-Item entities, keeping the catalog table clean above the fold) */}
       <DrawerModal
@@ -4368,7 +4327,7 @@ export function MasterDataView() {
         title={editingRow ? `Edit ${currentTabMeta.label} · ${editingRow.id}` : "Edit Record"}
         subtitle={
           editingRow
-            ? `Record lock #${editingRow.version} · Company ${activeCompany}`
+            ? `Company ${activeCompany}`
             : undefined
         }
         width={editDrawerWidth}
@@ -4502,13 +4461,6 @@ export function MasterDataView() {
         </div>
       ) : (
         <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Database size={14} />
-              <span>{currentTabMeta.label}</span>
-            </h2>
-            <span className="badge badge-neutral mono">{rows.length} rows</span>
-          </div>
           <DataTable
             data={rows}
             columns={columns}
@@ -4520,7 +4472,7 @@ export function MasterDataView() {
                 ? Object.entries(row.rawData)
                     .filter(([, val]) => val !== null && val !== undefined && typeof val !== "object")
                     .slice(0, 8)
-                    .map(([k, val]) => ({ label: k, value: String(val), mono: true }))
+                    .map(([k, val]) => ({ label: formatEnumLabel(k.replace(/_6dp$/, "")), value: String(val) }))
                 : [];
               inspect({
                 id: row.id,
@@ -4532,11 +4484,9 @@ export function MasterDataView() {
                 deepLink: `bomcad://${activeTenant}/operations/master/${kind}/${row.id}`,
                 sections: [
                   {
-                    title: "Master Record",
+                    title: currentTabMeta.label,
                     items: [
-                      { label: "Entity Kind", value: kind, mono: true },
                       { label: "Code", value: row.code, mono: true },
-                      { label: "Record lock", value: `#${row.version}`, mono: true },
                       { label: "Details", value: row.meta },
                     ],
                   },
@@ -4551,7 +4501,7 @@ export function MasterDataView() {
                 ],
               });
             }}
-            searchPlaceholder={`Filter ${currentTabMeta.label.toLowerCase()}…`}
+            searchPlaceholder={rows.length > 8 ? `Find ${currentTabMeta.label.toLowerCase()}` : undefined}
           />
         </div>
       )}

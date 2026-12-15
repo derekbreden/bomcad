@@ -6,10 +6,8 @@ import {
   CheckCheck,
   CloudOff,
   FileText,
-  Landmark,
   Plus,
   RefreshCw,
-  RotateCcw,
   Sprout,
   Trash2,
   Truck,
@@ -31,6 +29,7 @@ import {
   countOf,
   fileToBase64,
   formatMoney,
+  formatShortDate,
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
@@ -156,13 +155,13 @@ function resolveEstimateConversionState(
   const statusLabel = isConverted
     ? (convertedSoId ? `Converted (${convertedSoId})` : "Converted")
     : isExpired ? "Expired" : formatStatusLabel(effectiveStatus);
-  const badgeClass = isConverted || statusLower === "accepted" || statusLower === "approved"
-    ? "badge-green"
-    : isDeclined ? "badge-red" : isExpired ? "badge-amber" : "badge-neutral";
+  const tone = isConverted || statusLower === "accepted" || statusLower === "approved"
+    ? "ok"
+    : isDeclined ? "err" : isExpired ? "warn" : "neutral";
   const displayValidUntil = validUntil || expiryDate || "";
   const validUntilIso = /^\d{4}-\d{2}-\d{2}/.test(displayValidUntil) ? displayValidUntil.slice(0, 10) : "";
   const requestedShipDate = validUntilIso && validUntilIso >= todayIso ? validUntilIso : todayIso;
-  return { validUntil: displayValidUntil, requestedShipDate, blockReason, isConverted, statusLabel, badgeClass };
+  return { validUntil: displayValidUntil, requestedShipDate, blockReason, isConverted, statusLabel, tone };
 }
 
 interface DraftAddOn {
@@ -422,7 +421,6 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
   const moneyInTabs = getProfileConfig(activeTenantProfile).books.moneyInTabs;
   const isAgFarm = moneyInTabs.includes("farm");
-  const showServiceTabs = moneyInTabs.includes("batch");
 
   const [subtab, setSubtab] = useState<BooksMoneyInTab>(moneyInTabs[0]);
   const [convertingEstId, setConvertingEstId] = useState<string | null>(null);
@@ -728,11 +726,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     setPreviewRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
     setBatchConfirmOpen(false);
     setBatching(false);
-    pushToast({
-      tone: "ok",
-      title: `Batched ${countOf(count, "property", "properties")} (${formatMoney(total)})`,
-      detail: `Created ${countOf(count, "customer invoice")} in preview mode.`,
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
   const handleDownloadEstimatePdf = async (estimateId: string) => {
@@ -782,11 +776,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
     if (!isLiveServerConnected) {
       setConvertedSoByEstimateId((prev) => ({ ...prev, [est.estimate_id]: fallbackSoId }));
-      pushToast({
-        tone: "ok",
-        title: `Created Sales Order ${fallbackSoId} from Estimate ${est.estimate_id}`,
-        detail: `${countOf(conversionLines.length, "line")} on plant ${plantId} (${currency}) — preview mode.`,
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return;
     }
 
@@ -1013,18 +1003,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         header: "Status",
         cell: ({ row }) => (
           <span
-            className={`badge ${
-              row.original.status === "Paid"
-                ? "badge-green"
-                : row.original.status === "Overdue"
-                  ? "badge-red"
-                  : row.original.status === "Credit Memo"
-                    ? "badge-blue"
-                    : "badge-teal"
+            className={`status-signal ${
+              row.original.status === "Paid" ? "ok" : row.original.status === "Overdue" ? "err" : "neutral"
             }`}
-            style={{ whiteSpace: "nowrap" }}
           >
-            {row.original.status}
+            <span className="dot" />
+            <span>{row.original.status === "Overdue" ? "Past due" : row.original.status}</span>
           </span>
         ),
       },
@@ -1115,42 +1099,31 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
     () => [
       {
-        accessorKey: "routeId",
-        header: "Route",
-        cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {row.original.routeId}
-          </span>
-        ),
-      },
-      { accessorKey: "customer", header: "Property / Customer" },
-      {
-        accessorKey: "frequency",
-        header: "Cadence",
-        cell: ({ row }) => <span className="badge badge-neutral">{row.original.frequency}</span>,
-      },
-      {
-        accessorKey: "crewId",
-        header: "Crew",
-        cell: ({ row }) => <span className="mono">{row.original.crewId}</span>,
-      },
-      {
-        accessorKey: "lastVisitDate",
-        header: "Last Visit",
-        cell: ({ row }) => <span className="mono">{row.original.lastVisitDate || "—"}</span>,
+        accessorKey: "customer",
+        header: "Customer and property",
+        cell: ({ row }) => <span className="cell-focal">{row.original.customer}</span>,
       },
       {
         accessorKey: "unbilledVisits",
-        header: "Unbilled",
+        header: "Visits to bill",
         meta: { align: "right" },
-        cell: ({ row }) => <span className="mono num">{row.original.unbilledVisits}</span>,
+        cell: ({ row }) => <span className="num">{row.original.unbilledVisits}</span>,
       },
       {
         accessorKey: "rate",
-        header: "Rate",
+        header: "Per visit",
         meta: { align: "right" },
         cell: ({ row }) => <span className="money">{formatMoney(row.original.rate)}</span>,
       },
+      { accessorKey: "frequency", header: "How often" },
+      {
+        accessorKey: "lastVisitDate",
+        header: "Last visit",
+        cell: ({ row }) => (
+          <span className="num">{row.original.lastVisitDate ? formatShortDate(row.original.lastVisitDate, true) : "—"}</span>
+        ),
+      },
+      { accessorKey: "crewId", header: "Crew" },
     ],
     [],
   );
@@ -1161,86 +1134,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">
-            {isAgFarm
-              ? "Money In — Grain Sales, Invoices & Deposits"
-              : showServiceTabs
-                ? "Money In — Billing, Invoices & Field Visits"
-                : "Money In — Invoices, Estimates, Deposits & Settlements"}
-          </h1>
+          <h1 className="page-title">Money In</h1>
         </div>
-        <div className="page-actions" style={{ flexWrap: "wrap" }}>
+        <div className="page-actions">
           <OpenEscalationsChip
             departments={["finance", "accounting", "billing", "books"]}
             defaultFilterDepartment="finance"
           />
-          {canPostAr && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setInvoicePrefill(null);
-                setCreateInvoiceOpen(true);
-              }}
-              data-testid="new-invoice-btn"
-            >
-              <Plus size={13} />
-              <span>New Invoice</span>
-            </button>
-          )}
-          {canWriteEstimates && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setCreateEstimateOpen(true)}
-              data-testid="new-estimate-btn"
-            >
-              <FileText size={13} />
-              <span>Estimate</span>
-            </button>
-          )}
-          {canPostCashReceipt && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                if (!canPostCashReceipt) return;
-                setDepositDrawerOpen(true);
-              }}
-              data-testid="record-deposit-btn"
-            >
-              <Landmark size={13} />
-              <span>{isAgFarm ? "Customer Deposit" : "Deposit (2400)"}</span>
-            </button>
-          )}
-          {canIssueCreditNote && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setCreditInvoice(null);
-                setCreditDrawerOpen(true);
-              }}
-              data-testid="credit-memo-btn"
-            >
-              <RotateCcw size={13} />
-              <span>{isAgFarm ? "Credit Memo" : "Credit / RMA"}</span>
-            </button>
-          )}
-          {showServiceTabs && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={batchReadyCount === 0 || !canPostAr}
-              onClick={() => setBatchConfirmOpen(true)}
-              data-testid="friday-batch-invoice-btn"
-            >
-              <CheckCheck size={14} />
-              <span>
-                Friday Batch Invoice ({batchReadyCount} · {formatMoney(batchTotal)})
-              </span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -1260,16 +1160,16 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             {tab === "visits" && <Truck size={13} />}
             <span>
               {tab === "batch"
-                ? `Friday Batch Billing (${batchReadyCount})`
+                ? "Friday billing"
                 : tab === "invoices"
-                  ? `Invoices & Credit Memos (${invoices.length})`
+                  ? "Invoices"
                   : tab === "farm"
-                    ? "Farm Registers"
+                    ? "Farm registers"
                     : tab === "customers"
                       ? "Customers"
                       : tab === "visits"
-                        ? `Offline Field Visits (${offlineSync.queued.length} queued)`
-                        : "Service CRM & Profitability"}
+                        ? "Field visits"
+                        : "Routes and profit"}
             </span>
           </button>
         ))}
@@ -1278,10 +1178,24 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       {subtab === "batch" && (
         <div className="card">
           <div className="card-header">
-            <h2 className="card-title">Recurring Service Routes Ready for Friday Batch</h2>
-            <span className="badge badge-teal num">
-              {batchReadyCount} ready · Total {formatMoney(batchTotal)}
-            </span>
+            <h2 className="card-title">Routes ready to bill</h2>
+            <div className="card-header-side">
+              <span className="cell-muted num">
+                {countOf(batchReadyCount, "visit")} · {formatMoney(batchTotal)}
+              </span>
+              {canPostAr && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={batchReadyCount === 0}
+                  onClick={() => setBatchConfirmOpen(true)}
+                  data-testid="friday-batch-invoice-btn"
+                >
+                  <CheckCheck size={14} />
+                  <span>Bill {batchReadyCount > 0 ? countOf(batchReadyCount, "visit") : "visits"}</span>
+                </button>
+              )}
+            </div>
           </div>
           <DataTable
             data={routes}
@@ -1327,8 +1241,46 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="card">
             <div className="card-header">
-              <h2 className="card-title">Customer Invoices & Credit Memos</h2>
-              <span className="badge badge-neutral mono">GL 1200 AR · 2400 Deposits</span>
+              <h2 className="card-title">Invoices and credit memos</h2>
+              <div className="card-header-side">
+                {canPostAr && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setInvoicePrefill(null);
+                      setCreateInvoiceOpen(true);
+                    }}
+                    data-testid="new-invoice-btn"
+                  >
+                    <Plus size={13} />
+                    <span>New invoice</span>
+                  </button>
+                )}
+                <RowActionMenu
+                  menuLabel="More ways to bring money in"
+                  overflow={[
+                    ...(canWriteEstimates
+                      ? [{ label: "New estimate", onClick: () => setCreateEstimateOpen(true), testId: "new-estimate-btn" }]
+                      : []),
+                    ...(canPostCashReceipt
+                      ? [{ label: "Customer deposit", onClick: () => setDepositDrawerOpen(true), testId: "record-deposit-btn" }]
+                      : []),
+                    ...(canIssueCreditNote
+                      ? [
+                          {
+                            label: isAgFarm ? "Credit memo" : "Credit memo or return",
+                            onClick: () => {
+                              setCreditInvoice(null);
+                              setCreditDrawerOpen(true);
+                            },
+                            testId: "credit-memo-btn",
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              </div>
             </div>
             <DataTable
               data={invoices}
@@ -1396,7 +1348,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                   </thead>
                   <tbody>
                     {liveEstimates.map((est) => {
-                      const { validUntil, blockReason, isConverted, statusLabel, badgeClass } =
+                      const { validUntil, blockReason, isConverted, statusLabel, tone } =
                         resolveEstimateConversionState(
                           est, masterQuoteById.get(est.estimate_id)?.data, convertedSoByEstimateId[est.estimate_id],
                         );
@@ -1408,8 +1360,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                           <td data-label="Valid Until" className="mono date-cell">{validUntil}</td>
                           <td data-label="Total" className="align-right money">{formatMoney(est.total)}</td>
                           <td data-label="Status">
-                            <span className={`badge ${badgeClass}`} data-testid={`estimate-status-${est.estimate_id}`}>
-                              {statusLabel}
+                            <span className={`status-signal ${tone}`} data-testid={`estimate-status-${est.estimate_id}`}>
+                              <span className="dot" />
+                              <span>{statusLabel}</span>
                             </span>
                           </td>
                           <td className="align-right">
@@ -1471,9 +1424,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 <Truck size={14} />
                 <span>Log Field Service Visit</span>
               </h2>
-              <span className={`badge ${offlineSync.isOnline ? "badge-green" : "badge-orange"}`}>
-                {offlineSync.isOnline ? "Online" : "Offline Mode"}
-              </span>
+              {!offlineSync.isOnline && (
+                <span className="status-signal warn">
+                  <span className="dot" />
+                  <span>Offline — visits wait on this device</span>
+                </span>
+              )}
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="form-grid">

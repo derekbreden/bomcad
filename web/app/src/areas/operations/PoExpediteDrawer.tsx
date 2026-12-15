@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { CalendarClock, Clock, Send, Truck } from "lucide-react";
+import { Send, Truck } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { formatStatusLabel } from "../../lib/enumLabels";
@@ -9,7 +9,7 @@ import type {
   PurchaseOrderRecord,
   StatusTone,
 } from "../../types/domain";
-import { countOf } from "../../lib/format";
+import { formatShortDate } from "../../lib/format";
 
 export type VendorAckStatus =
   | "unconfirmed"
@@ -217,13 +217,13 @@ export function PoExpediteDrawer({
         setNote("");
         pushToast({
           tone: "ok",
-          title: `Updated delivery tracking for ${po.id}`,
+          title: `Saved ${po.id}`,
           detail:
             ackStatus === "expedite_requested"
-              ? `Expedite request logged (${ackMeta.label}) — awaiting vendor confirmation.`
+              ? "Waiting for the supplier to answer the expedite request."
               : submittedConfirmedDate
-                ? `Vendor confirmed ${submittedConfirmedDate} (${ackMeta.label}).`
-                : `Status marked ${ackMeta.label}.`,
+                ? `Supplier promised ${formatShortDate(submittedConfirmedDate, true)}.`
+                : undefined,
         });
       } else {
         const createdNote: PoExpediteNoteRecord = {
@@ -254,11 +254,7 @@ export function PoExpediteDrawer({
         };
         onUpdated(updatedPo);
         setNote("");
-        pushToast({
-          tone: "ok",
-          title: `Updated delivery tracking for ${po.id}`,
-          detail: `Preview expedite log recorded (${ackMeta.label}).`,
-        });
+        pushToast({ tone: "ok", title: `Saved ${po.id}` });
       }
     } catch (err) {
       reportApiError(`Expedite ${po.id}`, err);
@@ -271,8 +267,8 @@ export function PoExpediteDrawer({
     <DrawerModal
       open={Boolean(po)}
       onClose={onClose}
-      title={po ? `Expedite & Delivery Tracking · ${po.id}` : "Expedite & Delivery Tracking"}
-      subtitle={po ? `${vendorName} · Track vendor confirmation, shipping, and expedite follow-ups.` : undefined}
+      title={po ? `Expedite ${po.id}` : "Expedite"}
+      subtitle={po ? vendorName : undefined}
       variant="drawer"
       width="lg"
       testId="po-expedite-drawer"
@@ -287,10 +283,10 @@ export function PoExpediteDrawer({
             className="btn btn-primary"
             data-testid="po-expedite-submit-btn"
             disabled={submitting || !canEditExpedite}
-            title={!canEditExpedite ? "Requires procurement or planning access" : undefined}
+            title={!canEditExpedite ? "Only buyers and planners can change this." : undefined}
           >
             <Send size={13} />
-            <span>{submitting ? "Saving…" : "Save Tracking & Log Note"}</span>
+            <span>{submitting ? "Saving…" : "Save"}</span>
           </button>
         </div>
       }
@@ -304,7 +300,7 @@ export function PoExpediteDrawer({
           >
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="po-exp-req-date">Required Date</label>
+                <label htmlFor="po-exp-req-date">Needed by</label>
                 <input
                   id="po-exp-req-date"
                   type="date"
@@ -315,7 +311,7 @@ export function PoExpediteDrawer({
                 />
               </div>
               <div className="field">
-                <label htmlFor="po-exp-conf-date">Vendor Confirmed Date</label>
+                <label htmlFor="po-exp-conf-date">Supplier promised</label>
                 <input
                   id="po-exp-conf-date"
                   type="date"
@@ -332,14 +328,20 @@ export function PoExpediteDrawer({
                     if (canSetConfirmedDate) setConfirmedDate(e.target.value);
                   }}
                 />
-                <span>
-                  <span className={`badge ${liveDelta.badgeClass}`} data-testid="po-expedite-delta-badge">
+                {liveDelta.daysDiff !== null && (
+                  <span
+                    data-testid="po-expedite-delta-badge"
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: liveDelta.tone === "red" ? "var(--err-ink)" : liveDelta.tone === "amber" ? "var(--warn-ink)" : "var(--ok-ink)",
+                    }}
+                  >
                     {liveDelta.label}
                   </span>
-                </span>
+                )}
               </div>
               <div className="field">
-                <label htmlFor="po-exp-ack">Vendor Ack Status</label>
+                <label htmlFor="po-exp-ack">Supplier's reply</label>
                 <select
                   id="po-exp-ack"
                   className="select"
@@ -381,7 +383,7 @@ export function PoExpediteDrawer({
             </div>
             <div className="form-grid">
               <div className="field" style={{ gridColumn: "1 / -1" }}>
-                <label htmlFor="po-exp-note">Expedite / Follow-Up Note</label>
+                <label htmlFor="po-exp-note">Note</label>
                 <textarea
                   id="po-exp-note"
                   className="textarea"
@@ -395,90 +397,42 @@ export function PoExpediteDrawer({
             </div>
           </form>
 
-          {/* Live Expedite History Timeline */}
-          <div className="card" data-testid="po-expedite-history">
-            <div className="card-header">
-              <h3 className="card-title">
-                <Clock size={14} />
-                <span>Expedite &amp; Delivery History</span>
+          {(historyNotes.length > 0 || po.carrier || po.tracking_number) && (
+            <section data-testid="po-expedite-history">
+              <h3 className="card-title" style={{ marginBottom: 6 }}>
+                History
               </h3>
-              <span className="badge badge-neutral mono">{countOf(historyNotes.length, "update")}</span>
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {historyNotes.length === 0 ? (
-                <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                  No expedite updates logged yet. Record vendor confirmations, carrier details, or follow-up notes above.
-                </div>
-              ) : (
-                historyNotes.map((entry) => {
-                  const entryAck = entry.status ? formatVendorAckMeta(entry.status) : null;
-                  const ts = entry.created_at ? entry.created_at.replace("T", " ").slice(0, 16) : "";
-                  return (
-                    <div
-                      key={entry.id}
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
-                        background: "var(--bg-panel)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 8,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: "var(--text-xs)" }}>{entry.author || "Buyer"}</strong>
-                          {entryAck && (
-                            <span className={`badge ${entryAck.badgeClass}`} style={{ fontSize: 10 }}>
-                              {entryAck.label}
-                            </span>
-                          )}
-                          {entry.confirmed_date && (
-                            <span className="badge badge-neutral mono" style={{ fontSize: 10 }}>
-                              <CalendarClock size={10} />
-                              <span>Confirmed {entry.confirmed_date}</span>
-                            </span>
-                          )}
-                        </div>
-                        <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {ts}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: "var(--text-sm)", color: "var(--text-primary)" }}>{entry.note}</div>
-                    </div>
-                  );
-                })
-              )}
               {(po.carrier || po.tracking_number) && (
-                <div
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: "var(--text-xs)",
-                    color: "var(--text-secondary)",
-                    paddingTop: 4,
-                    borderTop: "1px solid var(--border-hairline)",
-                  }}
-                >
-                  <Truck size={12} />
-                  <span>
-                    Active shipment: <strong>{po.carrier || "Carrier"}</strong>{" "}
-                    {po.tracking_number ? <span className="mono">#{po.tracking_number}</span> : null}
-                  </span>
+                <div className="cell-muted" style={{ fontSize: "var(--text-xs)", paddingBottom: 6 }}>
+                  <Truck size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                  Shipping with {po.carrier || "a carrier"}
+                  {po.tracking_number ? <span className="mono">, tracking {po.tracking_number}</span> : null}
                 </div>
               )}
-            </div>
-          </div>
+              {historyNotes.map((entry) => {
+                const entryAck = entry.status ? formatVendorAckMeta(entry.status) : null;
+                return (
+                  <div key={entry.id} className="capa-action-row" style={{ alignItems: "flex-start" }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div>{entry.note}</div>
+                      <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                        {[
+                          entry.author || "Buyer",
+                          entryAck?.label,
+                          entry.confirmed_date ? `promised ${formatShortDate(entry.confirmed_date)}` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    </div>
+                    <span className="cell-muted num" style={{ fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}>
+                      {entry.created_at ? formatShortDate(entry.created_at.slice(0, 10)) : ""}
+                    </span>
+                  </div>
+                );
+              })}
+            </section>
+          )}
         </div>
       )}
     </DrawerModal>

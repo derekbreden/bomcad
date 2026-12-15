@@ -981,7 +981,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)" }}>
-                <ShieldCheck size={14} style={{ color: "var(--accent)" }} />
+                <ShieldCheck size={14} style={{ color: "var(--accent-ink)" }} />
                 <span>Sign-Off Stages ({stages.length})</span>
               </div>
               <button
@@ -1210,7 +1210,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)" }}>
-                <CheckSquare size={14} style={{ color: "var(--accent)" }} />
+                <CheckSquare size={14} style={{ color: "var(--accent-ink)" }} />
                 <span>Pre-Approval Checklist ({checklist.length})</span>
               </div>
               <button
@@ -1340,7 +1340,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             </div>
             {requiredArtifacts.length === 0 ? (
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                No mandatory attachment gates configured for this workflow.
+                Change orders in this lane need no files before approval.
               </div>
             ) : (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>

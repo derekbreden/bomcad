@@ -1,18 +1,16 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   BookOpen,
   ChevronDown,
   ChevronRight,
   Download,
   Printer,
-  RefreshCw,
   RotateCcw,
   Search,
   X,
 } from "lucide-react";
-import { bomcadApi, formatApiError } from "../../../api/client";
+import { bomcadApi } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
 import { countOf, formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
@@ -25,6 +23,7 @@ import {
   type JournalEntryWithHumanDesc,
 } from "./booksExportUtils";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
+import { LoadErrorBanner } from "./LoadErrorBanner";
 
 export interface GeneralLedgerPanelProps {
   selectedAccount: string;
@@ -138,7 +137,7 @@ export function GeneralLedgerPanel({
     retry: false,
   });
 
-  useQueryErrorToast("General Ledger query", journalQuery.error, liveAuthenticated);
+  useQueryErrorToast("the general ledger", journalQuery.error, liveAuthenticated);
 
   const glModel = useMemo(() => {
     if (isLiveServerConnected) {
@@ -223,11 +222,7 @@ export function GeneralLedgerPanel({
 
   const handleReverseEntry = async (entry: JournalEntryWithHumanDesc) => {
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Reversed ${getHumanEntryDescription(entry)} (preview)`,
-        detail: "Sign in to your live workspace to post reversing entries.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return;
     }
     setReversingId(entry.id);
@@ -244,9 +239,9 @@ export function GeneralLedgerPanel({
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
       pushToast({
-        tone: "warn",
+        tone: "ok",
         title: `Reversed ${getHumanEntryDescription(entry)}`,
-        detail: "Posted a balanced reversing entry while preserving full audit history.",
+        detail: "The entry stays in the ledger with its reversal beside it.",
       });
     } catch (err) {
       reportApiError(`Reverse ${getHumanEntryDescription(entry)}`, err);
@@ -415,8 +410,8 @@ export function GeneralLedgerPanel({
             </span>
           </h2>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-            <span className="badge badge-neutral mono">
-              Showing {glModel.entries.length} of {glModel.total}
+            <span className="cell-muted num">
+              {glModel.entries.length} of {glModel.total}
             </span>
             <button
               type="button"
@@ -551,16 +546,11 @@ export function GeneralLedgerPanel({
 
         {liveAuthenticated && journalQuery.error && (
           <div className="card-body">
-            <div className="banner banner-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
-                <span>Unable to load General Ledger — {formatApiError(journalQuery.error).message}</span>
-              </div>
-              <button type="button" className="btn" onClick={() => void journalQuery.refetch()}>
-                <RefreshCw size={12} />
-                <span>Retry</span>
-              </button>
-            </div>
+            <LoadErrorBanner
+              what="the general ledger"
+              error={journalQuery.error}
+              onRetry={() => void journalQuery.refetch()}
+            />
           </div>
         )}
 
@@ -633,11 +623,11 @@ export function GeneralLedgerPanel({
                         </td>
                         <td>
                           {entry.is_reversed ? (
-                            <span className="badge badge-orange">Reversed</span>
+                            <span className="cell-muted">Reversed</span>
                           ) : entry.reverses_entry_id ? (
-                            <span className="badge badge-amber">Reversal</span>
+                            <span className="cell-muted">Reversal</span>
                           ) : (
-                            <span className="badge badge-green">Posted</span>
+                            <span>Posted</span>
                           )}
                         </td>
                         <td className="align-right money">{formatMoney(entry.total_debit)}</td>

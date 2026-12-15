@@ -144,6 +144,8 @@ export interface EcoQueueProps {
   onDownloadPacket: (ecoId: string) => void;
   onLinkSalesOrder: (eco: EcoRecordDto) => void;
   onApprove: (ecoId: string) => void;
+  /** Measures what the change costs open orders and stock; absent when the person can't. */
+  onChangeImpact?: (eco: EcoRecordDto) => void;
 }
 
 /**
@@ -163,6 +165,7 @@ export function EcoQueue({
   onDownloadPacket,
   onLinkSalesOrder,
   onApprove,
+  onChangeImpact,
 }: EcoQueueProps) {
   const { activeTenant, inspect } = useAppState();
   const [showSapCodes] = useShowSapCodes();
@@ -204,14 +207,27 @@ export function EcoQueue({
 
   const overdueCount = ecos.filter((eco) => slaOf(eco).overdue).length;
 
+  // A filter shows only when the change orders differ on it.
+  const statusesPresent = new Set(ecos.map((eco) => String(eco.status ?? "draft").toLowerCase()));
+  const statusOptions = STATUS_FILTERS.filter((opt) => opt.id === "all" || statusesPresent.has(opt.id));
+  const lanesPresent = Array.from(new Set(ecos.map((eco) => normalizeLaneKey(eco.lane))));
+  const assigneesPresent = new Set(ecos.map((eco) => (eco.assignee ?? "").trim()));
+  const showStatusFilter = statusOptions.length > 2;
+  const showLaneFilter = lanesPresent.length > 1;
+  const showAssigneeFilter = assigneesPresent.size > 1;
+  const status_ = showStatusFilter ? statusFilter : "all";
+  const lane_ = showLaneFilter ? laneFilter : "all";
+  const assignee_ = showAssigneeFilter ? assigneeFilter : "all";
+  const overdueOnly_ = overdueCount > 0 && overdueOnly;
+
   const visible = ecos.filter((eco) => {
     const status = String(eco.status ?? "draft").toLowerCase();
-    if (statusFilter !== "all" && status !== statusFilter) return false;
-    if (laneFilter !== "all" && normalizeLaneKey(eco.lane) !== laneFilter) return false;
+    if (status_ !== "all" && status !== status_) return false;
+    if (lane_ !== "all" && normalizeLaneKey(eco.lane) !== lane_) return false;
     const assignee = (eco.assignee ?? "").trim();
-    if (assigneeFilter === "__unassigned__" && assignee) return false;
-    if (assigneeFilter !== "all" && assigneeFilter !== "__unassigned__" && assignee !== assigneeFilter) return false;
-    if (overdueOnly && !slaOf(eco).overdue) return false;
+    if (assignee_ === "__unassigned__" && assignee) return false;
+    if (assignee_ !== "all" && assignee_ !== "__unassigned__" && assignee !== assignee_) return false;
+    if (overdueOnly_ && !slaOf(eco).overdue) return false;
     return true;
   });
 
@@ -225,8 +241,7 @@ export function EcoQueue({
       return (a.created_at ?? "").localeCompare(b.created_at ?? "");
     });
   const others = visible.filter((eco) => !waitsOnEngineering(eco));
-  const filtered =
-    statusFilter !== "all" || laneFilter !== "all" || assigneeFilter !== "all" || overdueOnly;
+  const filtered = status_ !== "all" || lane_ !== "all" || assignee_ !== "all" || overdueOnly_;
 
   const inspectEco = (eco: EcoRecordDto) => {
     const sla = slaOf(eco);
@@ -363,33 +378,14 @@ export function EcoQueue({
           onOpen(eco.eco_id);
         }}
       >
-        <td>
-          <div className="mono" style={{ fontWeight: 650 }}>{eco.eco_id}</div>
-          <div className="eco-queue-sub">
-            {formatLaneLabel(eco.lane)}
-            {sla.workflowVersion ? ` v${sla.workflowVersion}` : ""}
-          </div>
-          {sla.activeStageName && status !== "draft" && (
-            <span className="badge badge-blue" style={{ fontSize: 10, marginTop: 3 }} data-testid={`eco-active-stage-${eco.eco_id}`}>
-              {sla.activeStageName}
-            </span>
-          )}
-        </td>
-        <td data-label="Part">
-          <div className="nowrap">
-            <RecordLink kind="part" id={eco.part_id} /> <span className="mono">· Rev {eco.from_rev} → {eco.to_rev}</span>
-          </div>
-          {eco.effective_date && (
-            <div className="eco-queue-sub mono">
-              {showSapCodes ? `DATUV ${eco.effective_date}` : `Effective ${eco.effective_date}`}
-            </div>
-          )}
-        </td>
         <td className="lead-on-phone">
-          <div style={{ fontWeight: 600 }}>{eco.title}</div>
+          <div className="eco-queue-title">{eco.title}</div>
           <div className="eco-queue-sub">
+            <span className="mono">{eco.eco_id}</span>
+            {" · "}
             {formatProcessKind(eco.process_kind)}
             {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
+            {showLaneFilter ? ` · ${formatLaneLabel(eco.lane)}` : ""}
           </div>
           {((eco.bom_changes?.length ?? 0) > 0 || (eco.routing_changes?.length ?? 0) > 0) && (
             <div className="eco-queue-badges" data-testid={`eco-bom-badges-${eco.eco_id}`}>
@@ -412,37 +408,46 @@ export function EcoQueue({
             </div>
           )}
         </td>
+        <td data-label="Part">
+          <div className="nowrap">
+            <RecordLink kind="part" id={eco.part_id} /> <span className="mono">· Rev {eco.from_rev} → {eco.to_rev}</span>
+          </div>
+          {eco.effective_date && (
+            <div className="eco-queue-sub mono">
+              {showSapCodes ? `DATUV ${eco.effective_date}` : `Effective ${eco.effective_date}`}
+            </div>
+          )}
+        </td>
         <td data-label="From">{renderRequestedBy(eco)}</td>
         <td data-label="Assignee">
           <div className="eco-queue-from">{eco.assignee || "Unassigned"}</div>
-          <div className="eco-queue-badges">
-            {sla.hasSla && status !== "draft" && (
-              <span
-                className={`badge ${sla.overdue ? "badge-red" : "badge-green"} mono`}
-                style={{ fontSize: 10 }}
-                data-testid={sla.overdue ? `eco-overdue-badge-${eco.eco_id}` : `eco-sla-badge-${eco.eco_id}`}
-              >
-                {sla.overdue ? "Overdue SLA" : "Within SLA"}
-                {sla.slaHours ? ` (${sla.slaHours}h)` : ""}
+          {status !== "draft" && sla.overdue ? (
+            <div className="eco-queue-badges">
+              <span className="badge badge-red" data-testid={`eco-overdue-badge-${eco.eco_id}`}>
+                Overdue
               </span>
-            )}
-            {sla.slaDueAt ? (
-              <span className="eco-queue-sub mono nowrap">SLA {sla.slaDueAt.slice(0, 16).replace("T", " ")}</span>
-            ) : eco.due_date ? (
-              <span className="eco-queue-sub mono nowrap">Due {eco.due_date}</span>
-            ) : null}
-            {sla.escalationRole && (
-              <span className="badge badge-orange" style={{ fontSize: 10 }} data-testid={`eco-escalation-badge-${eco.eco_id}`}>
-                Esc: {formatEnumLabel(sla.escalationRole)}
-              </span>
-            )}
-          </div>
+              {sla.escalationRole && (
+                <span className="eco-queue-sub" data-testid={`eco-escalation-badge-${eco.eco_id}`}>
+                  Escalates to {formatEnumLabel(sla.escalationRole)}
+                </span>
+              )}
+            </div>
+          ) : sla.slaDueAt && status !== "draft" ? (
+            <div className="eco-queue-sub mono nowrap">Due {sla.slaDueAt.slice(0, 16).replace("T", " ")}</div>
+          ) : eco.due_date ? (
+            <div className="eco-queue-sub mono nowrap">Due {eco.due_date}</div>
+          ) : null}
         </td>
         <td className="nowrap" data-label="Status">
           <span className={`status-signal ${ecoStatusSignalClass(eco.status)}`}>
             <span className="dot" />
             <span>{formatEcoStatus(eco.status)}</span>
           </span>
+          {sla.activeStageName && status !== "draft" && (
+            <div className="eco-queue-sub" data-testid={`eco-active-stage-${eco.eco_id}`}>
+              {sla.activeStageName}
+            </div>
+          )}
         </td>
         <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
           <RowActionMenu
@@ -462,6 +467,9 @@ export function EcoQueue({
                       onClick: () => onImplement(eco),
                     },
                   ]
+                : []),
+              ...(onChangeImpact
+                ? [{ label: "Change impact", disabled: busy, testId: `eco-impact-btn-${eco.eco_id}`, onClick: () => onChangeImpact(eco) }]
                 : []),
               {
                 label: "Download ECO Packet PDF",
@@ -504,12 +512,8 @@ export function EcoQueue({
 
   return (
     <div className="card" data-testid="eco-review-queue">
-      <div className="card-header">
-        <h2 className="card-title">
-          <span>Change orders</span>
-          {ecos.length > 0 && <span className="badge badge-neutral mono">{ecos.length}</span>}
-        </h2>
-        <div className="eco-queue-filters">
+      {(overdueCount > 0 || showStatusFilter || showLaneFilter || showAssigneeFilter) && (
+        <div className="frontline-table-toolbar eco-queue-filters">
           {overdueCount > 0 && (
             <button
               type="button"
@@ -521,50 +525,56 @@ export function EcoQueue({
               <span>{overdueCount} overdue</span>
             </button>
           )}
-          <select
-            className="select inline-select"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            aria-label="Filter change orders by status"
-            data-testid="eco-filter-status"
-          >
-            {STATUS_FILTERS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <select
-            className="select inline-select"
-            value={laneFilter}
-            onChange={(e) => setLaneFilter(e.target.value as "all" | EcoLaneKey)}
-            aria-label="Filter change orders by lane"
-            data-testid="eco-filter-lane"
-          >
-            <option value="all">All lanes</option>
-            {(Object.keys(ECO_LANE_LABELS) as EcoLaneKey[]).map((lane) => (
-              <option key={lane} value={lane}>
-                {ECO_LANE_LABELS[lane]}
-              </option>
-            ))}
-          </select>
-          <select
-            className="select inline-select"
-            value={assigneeFilter}
-            onChange={(e) => setAssigneeFilter(e.target.value)}
-            aria-label="Filter change orders by assignee"
-            data-testid="eco-filter-assignee"
-          >
-            <option value="all">All assignees</option>
-            <option value="__unassigned__">Unassigned</option>
-            {assigneeOptions.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
+          {showStatusFilter && (
+            <select
+              className="select inline-select"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              aria-label="Filter change orders by status"
+              data-testid="eco-filter-status"
+            >
+              {statusOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          )}
+          {showLaneFilter && (
+            <select
+              className="select inline-select"
+              value={laneFilter}
+              onChange={(e) => setLaneFilter(e.target.value as "all" | EcoLaneKey)}
+              aria-label="Filter change orders by lane"
+              data-testid="eco-filter-lane"
+            >
+              <option value="all">All lanes</option>
+              {lanesPresent.map((lane) => (
+                <option key={lane} value={lane}>
+                  {ECO_LANE_LABELS[lane]}
+                </option>
+              ))}
+            </select>
+          )}
+          {showAssigneeFilter && (
+            <select
+              className="select inline-select"
+              value={assigneeFilter}
+              onChange={(e) => setAssigneeFilter(e.target.value)}
+              aria-label="Filter change orders by assignee"
+              data-testid="eco-filter-assignee"
+            >
+              <option value="all">All assignees</option>
+              {assigneesPresent.has("") && <option value="__unassigned__">Unassigned</option>}
+              {assigneeOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
-      </div>
+      )}
 
       <div data-testid="persisted-ecos-card">
         {loading ? (
@@ -582,9 +592,8 @@ export function EcoQueue({
             <table className="data-table stack-on-phone eco-queue-table">
               <thead>
                 <tr>
-                  <th>ECO</th>
-                  <th>Part</th>
                   <th>Change</th>
+                  <th>Part</th>
                   <th>From</th>
                   <th>Assignee</th>
                   <th>Status</th>
@@ -596,7 +605,7 @@ export function EcoQueue({
                   <Fragment key={group.key}>
                     {showGroupHeads && (
                       <tr className="eco-queue-group" data-testid={`eco-group-${group.key}`}>
-                        <th colSpan={7} scope="colgroup">
+                        <th colSpan={6} scope="colgroup">
                           <span>{group.title}</span>
                           <span className="eco-queue-group-count">{group.rows.length}</span>
                         </th>

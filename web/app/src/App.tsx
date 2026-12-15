@@ -100,7 +100,7 @@ function WorkspaceShell() {
     retry: false,
   });
 
-  useQueryErrorToast("SAP HANA coverage probe", hanaCoverageQuery.error, shouldProbeHana, {
+  useQueryErrorToast("what your SAP system holds", hanaCoverageQuery.error, shouldProbeHana, {
     ignoreStatuses: HANA_PROBE_IGNORE_STATUSES,
   });
 
@@ -334,12 +334,7 @@ function WorkspaceShell() {
         </div>
       </div>
       {!isColdStartGate && (
-        <BottomDock
-          offlineSync={offlineSync}
-          streamStatus={stream.status}
-          isColdStartGate={isColdStartGate}
-          onOpenBackupRestore={() => setBackupRestoreOpen(true)}
-        />
+        <BottomDock offlineSync={offlineSync} onOpenBackupRestore={() => setBackupRestoreOpen(true)} />
       )}
       {showDrawerScrim && (
         <div

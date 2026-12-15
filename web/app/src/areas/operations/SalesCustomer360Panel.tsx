@@ -1,15 +1,15 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowRight, Calendar, CheckCircle2, Copy, CreditCard, Edit3, FileText, History,
-  Mail, MapPin, Package, Phone, Plus, RotateCcw, Save, Search, Send, ShoppingCart,
+  Calendar, CheckCircle2, Copy, CreditCard,
+  Mail, MapPin, Package, Phone, Plus, RotateCcw, Save, Search,
   Trash2, TrendingUp, UserPlus, Users,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { formatMoney, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
+import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type { CustomerContactRecord, CustomerRecord, InspectedRecord, ItemRecord, PostalAddress } from "../../types/domain";
@@ -19,7 +19,6 @@ export interface SalesCustomer360PanelProps {
   tenant: string;
   company: string;
   isLiveServerConnected: boolean;
-  showHanaTabs?: boolean;
   customers: Array<{ id: string; version: number; data: ExtendedCustomerRecord }>;
   focusCustomerId?: string | null;
   onFocusConsumed?: () => void;
@@ -85,11 +84,11 @@ const ACTIVITY_KINDS = [
 
 const INNER_TABS: Array<{ id: CrmInnerTab; label: string }> = [
   { id: "overview", label: "Overview" },
-  { id: "opportunities", label: "Opportunities & Forecast" },
-  { id: "activities", label: "Activities & Follow-Ups" },
-  { id: "shipto", label: "Ship-To & Owner" },
+  { id: "opportunities", label: "Pipeline" },
+  { id: "activities", label: "Activity" },
+  { id: "shipto", label: "Ship-to" },
   { id: "blanket", label: "Blanket POs" },
-  { id: "rmas", label: "RMAs & Returns" },
+  { id: "rmas", label: "Returns" },
 ];
 
 const stageLabel = (stage: string) => OPP_STAGES.find((s) => s.value === stage)?.label ?? formatEnumLabel(stage);
@@ -103,7 +102,7 @@ const toAddrOrUndefined = (d: DraftAddress): PostalAddress | undefined =>
     : { street: d.street.trim(), street2: d.street2.trim() || undefined, city: d.city.trim(), state: d.state.trim(), postal_code: d.postal_code.trim(), country_iso2: d.country_iso2.trim().toUpperCase() || "US" };
 const formatAddr = (addr?: PostalAddress | null) =>
   !addr ? "" : [addr.street, addr.street2, [addr.city, addr.state, addr.postal_code].filter(Boolean).join(", "), addr.country_iso2].map((p) => (p ?? "").trim()).filter(Boolean).join(" · ");
-const formatShortDate = (iso: string) => {
+const formatEventTime = (iso: string) => {
   if (!iso) return "—";
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
@@ -126,7 +125,7 @@ const addDays = (baseIso: string, days: number) => {
 };
 
 export function SalesCustomer360Panel({
-  tenant, company, isLiveServerConnected, showHanaTabs = false, customers, focusCustomerId, onFocusConsumed,
+  tenant, company, isLiveServerConnected, customers, focusCustomerId, onFocusConsumed,
   onOpenOrder, onOpenQuote, onCreateOrderForCustomer, onOpenBooksReceivables,
   onRequestFinanceRelease, onInspect, onToast, onError,
 }: SalesCustomer360PanelProps) {
@@ -713,128 +712,184 @@ export function SalesCustomer360Panel({
     }
   };
 
-  const utilPct = c360?.credit?.utilization_pct != null ? Math.max(0, parseDecimal(String(c360.credit.utilization_pct))) : null;
-  const utilColor = c360?.credit?.credit_hold || (utilPct !== null && utilPct >= 95) ? "var(--status-red)" : utilPct !== null && utilPct >= 75 ? "var(--status-orange)" : "var(--status-green)";
+  const primaryContact = c360?.contacts.find((ct) => ct.is_primary) ?? c360?.contacts[0] ?? null;
+  const detailName = c360?.customer.name ?? selectedEntry?.data.name ?? selectedCustomerId;
+  const onHold = Boolean(c360?.credit.credit_hold || c360?.customer.delivery_block || c360?.customer.billing_block);
 
   return (
     <div data-testid="sales-customers-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-      {/* Customer Directory Table */}
-      <div className="card">
-        <div className="frontline-table-toolbar">
-          <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 360 }}>
-            <Search size={13} style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)", pointerEvents: "none" }} />
-            <input className="input" style={{ paddingLeft: 28 }} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search customer name, code, tier, or price list…" aria-label="Search customers" />
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="btn btn-primary" data-testid="customers-add-btn" disabled={!isLiveServerConnected || !canEditCustomers} title={!canEditCustomers ? "Read-only role cannot add customers" : undefined} onClick={openAddCustomer}>
-              <UserPlus size={13} /><span>Add Customer</span>
-            </button>
-          </div>
+      {!isLiveServerConnected ? (
+        <div className="ops-empty">
+          <p className="ops-empty-text">Connect to your company to see its customers.</p>
         </div>
-
-        {!isLiveServerConnected ? (
-          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>Connect to your live workspace to view Customer 360 profiles, pipeline, activities, blanket POs, and RMAs.</div>
-        ) : filteredCustomers.length === 0 ? (
-          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>No customers match your search.</div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table stack-on-phone" data-testid="customers-directory-table">
-              <thead>
-                <tr><th>Customer</th><th>Tier / Price List</th><th className="align-right">Credit Limit</th><th>Terms</th><th>Account Status</th><th className="align-right">Actions</th></tr>
-              </thead>
-              <tbody>
-                {filteredCustomers.map((entry) => {
-                  const c = entry.data;
-                  return (
-                    <tr key={entry.id} className={entry.id === selectedCustomerId ? "selected" : undefined} data-testid={`customer-row-${entry.id}`} onClick={() => setSelectedCustomerId(entry.id)}>
-                      <td>
-                        <div className="cell-focal">{c.name}</div>
-                        <div className="mono cell-muted" style={{ fontSize: "11.5px" }}>{c.code || entry.id}{c.email ? ` · ${c.email}` : ""}</div>
-                      </td>
-                      <td data-label="Tier / Price List">
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                          {c.customer_tier && <span className="badge badge-teal">{c.customer_tier}</span>}
-                          {c.price_list_id && <span className="badge badge-neutral mono">{c.price_list_id}</span>}
-                          {!c.customer_tier && !c.price_list_id && <span className="cell-muted">Standard</span>}
-                        </div>
-                      </td>
-                      <td data-label="Credit Limit" className="r num money">{c.credit_limit ? formatMoney(c.credit_limit) : "—"}</td>
-                      <td data-label="Terms" className="mono cell-muted" style={{ fontSize: "12px" }}>Net {c.payment_terms_days ?? 30}d</td>
-                      <td data-label="Account Status">
-                        {c.credit_hold ? (
-                          <span className="status-signal err"><span className="dot" /><span>Credit hold</span></span>
-                        ) : c.delivery_block || c.billing_block ? (
-                          <span className="status-signal warn"><span className="dot" /><span>{c.delivery_block ? "Delivery block" : "Billing block"}</span></span>
-                        ) : c.tax_exempt && !c.exemption_cert_no ? (
-                          <span className="status-signal err"><span className="dot" /><span>Missing tax cert</span></span>
-                        ) : (
-                          <span className="status-signal ok"><span className="dot" /><span>Active</span></span>
-                        )}
-                      </td>
-                      <td className="r">
-                        <RowActionMenu
-                          primary={canEditCustomers ? { label: "Edit", onClick: () => openEditCustomer(entry), testId: `customer-edit-btn-${entry.id}` } : { label: "View", onClick: () => setSelectedCustomerId(entry.id) }}
-                          overflow={[
-                            ...(caps.can_write_sales ? [{ label: "New Sales Order", onClick: () => onCreateOrderForCustomer(entry.id) }] : []),
-                            { label: showHanaTabs ? "Open AR (FBL5N)" : "Open AR", onClick: onOpenBooksReceivables },
-                            ...(!caps.can_manage_credit_and_blocks && canRequestRelease && (c.credit_hold || c.delivery_block || c.billing_block)
-                              ? [{ label: "Request Finance Release", dividerBefore: true, onClick: () => onRequestFinanceRelease ? onRequestFinanceRelease(entry.id, c.name) : onToast({ tone: "info", title: `Finance release requested for ${c.name}` }) }]
-                              : []),
-                          ]}
-                          menuLabel={`Actions for ${c.name}`}
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+      ) : customers.length === 0 ? (
+        <div className="ops-empty">
+          <h2 className="ops-empty-title">No customers yet</h2>
+          <p className="ops-empty-text">Add the companies you sell to with their terms, credit limit and contacts.</p>
+          {canEditCustomers && (
+            <div className="ops-empty-actions">
+              <button type="button" className="btn btn-primary" data-testid="customers-add-btn" onClick={openAddCustomer}>
+                <UserPlus size={13} />
+                <span>Add Customer</span>
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+      <div className="split-panes customer-split">
+        <aside className="card customer-list" aria-label="Customers">
+          <div className="customer-list-head">
+            {customers.length > 8 ? (
+              <label className="table-search" style={{ flex: 1 }}>
+                <Search size={13} />
+                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Find a customer" aria-label="Find a customer" />
+              </label>
+            ) : (
+              <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                {countOf(customers.length, "customer")}
+              </span>
+            )}
+            {canEditCustomers && (
+              <button type="button" className="btn" data-testid="customers-add-btn" onClick={openAddCustomer}>
+                <UserPlus size={13} />
+                <span>Add</span>
+              </button>
+            )}
           </div>
-        )}
-      </div>
+          {filteredCustomers.length === 0 ? (
+            <div className="card-body cell-muted">No customers match.</div>
+          ) : (
+            <ul className="customer-list-items" data-testid="customers-directory-table">
+              {filteredCustomers.map((entry) => {
+                const c = entry.data;
+                const held = c.credit_hold || c.delivery_block || c.billing_block;
+                return (
+                  <li key={entry.id}>
+                    <button
+                      type="button"
+                      className={`customer-list-item${entry.id === selectedCustomerId ? " selected" : ""}`}
+                      data-testid={`customer-row-${entry.id}`}
+                      onClick={() => setSelectedCustomerId(entry.id)}
+                    >
+                      <span className="cell-focal">{c.name}</span>
+                      <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                        {[c.customer_tier, c.code || entry.id].filter(Boolean).join(" · ")}
+                      </span>
+                      {held && (
+                        <span className="status-signal err" style={{ fontSize: "var(--text-xs)" }}>
+                          <span className="dot" />
+                          <span>{c.credit_hold ? "Credit hold" : c.delivery_block ? "Delivery block" : "Billing block"}</span>
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </aside>
 
-      {/* Customer 360 Detail Panel with Hairline CRM Inner Tabs */}
-      {isLiveServerConnected && selectedCustomerId && (
-        <div className="card" data-testid="customer-360-detail">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">
-                <Users size={15} />
-                <span>{c360?.customer.name ?? selectedEntry?.data.name ?? selectedCustomerId}</span>
-                {c360?.customer.customer_tier && <span className="badge badge-teal">{c360.customer.customer_tier}</span>}
-                {c360?.credit.credit_hold && <span className="badge badge-red">Credit Hold</span>}
-              </h2>
-              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                ID <span className="mono">{selectedCustomerId}</span>
-                {c360?.customer.price_list_id ? ` · Price List ${c360.customer.price_list_id}` : ""}
-                {c360?.customer.tax_exempt ? ` · Tax Exempt (${c360.customer.exemption_cert_no || "Certificate missing"})` : ""}
+      {selectedCustomerId && (
+        <section className="customer-detail" data-testid="customer-360-detail">
+          <div className="customer-detail-head">
+            <div style={{ minWidth: 0 }}>
+              <h2 className="customer-detail-name">{detailName}</h2>
+              <div className="cell-muted" style={{ fontSize: "var(--text-sm)" }}>
+                {[
+                  c360?.customer.customer_tier,
+                  c360?.customer.price_list_id ? `price list ${c360.customer.price_list_id}` : "",
+                  selectedEntry?.data.payment_terms_days != null ? `net ${selectedEntry.data.payment_terms_days} days` : "",
+                  c360?.customer.tax_exempt
+                    ? c360.customer.exemption_cert_no
+                      ? `tax exempt (${c360.customer.exemption_cert_no})`
+                      : "tax exempt, certificate missing"
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </div>
             </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {c360 && <button type="button" className="btn" onClick={inspectCustomer360}><span>Inspect</span></button>}
-              {selectedEntry && canEditCustomers && (
-                <button type="button" className="btn" data-testid="customer-360-edit-btn" onClick={() => openEditCustomer(selectedEntry)}><Edit3 size={13} /><span>Edit Account</span></button>
-              )}
-              {!caps.can_manage_credit_and_blocks && canRequestRelease && (c360?.credit.credit_hold || c360?.customer.delivery_block || c360?.customer.billing_block) && (
-                <button
-                  type="button" className="btn" data-testid="customer-360-request-release-btn"
-                  onClick={() => {
-                    const custName = c360?.customer.name ?? selectedEntry?.data.name ?? selectedCustomerId;
-                    if (onRequestFinanceRelease) onRequestFinanceRelease(selectedCustomerId, custName);
-                    else onToast({ tone: "info", title: `Finance release requested for ${custName}` });
-                  }}
-                >
-                  <Send size={13} /><span>Request Finance Release</span>
-                </button>
-              )}
-              <button type="button" className="btn" onClick={onOpenBooksReceivables}><CreditCard size={13} /><span>{showHanaTabs ? "Open AR (FBL5N)" : "Open AR"}</span></button>
-              {caps.can_write_sales && (
-                <button type="button" className="btn btn-primary" onClick={() => onCreateOrderForCustomer(selectedCustomerId)}><ShoppingCart size={13} /><span>New Order</span></button>
-              )}
-            </div>
+            <RowActionMenu
+              primary={
+                caps.can_write_sales
+                  ? { label: "New Order", onClick: () => onCreateOrderForCustomer(selectedCustomerId) }
+                  : undefined
+              }
+              secondary={
+                selectedEntry && canEditCustomers
+                  ? { label: "Edit", testId: "customer-360-edit-btn", onClick: () => openEditCustomer(selectedEntry) }
+                  : undefined
+              }
+              overflow={[
+                { label: "Open receivables", onClick: onOpenBooksReceivables },
+                ...(!caps.can_manage_credit_and_blocks && canRequestRelease && onHold
+                  ? [
+                      {
+                        label: "Ask Finance to release",
+                        testId: "customer-360-request-release-btn",
+                        onClick: () =>
+                          onRequestFinanceRelease
+                            ? onRequestFinanceRelease(selectedCustomerId, detailName ?? selectedCustomerId)
+                            : onToast({ tone: "info", title: `Asked Finance to release ${detailName}` }),
+                      },
+                    ]
+                  : []),
+                ...(c360 ? [{ label: "Show details", dividerBefore: true, onClick: inspectCustomer360 }] : []),
+              ]}
+              menuLabel={`More for ${detailName}`}
+            />
           </div>
 
-          <div className="subtabs" role="tablist" aria-label="Customer CRM sections" style={{ padding: "0 16px" }}>
+          {c360 && (
+            <dl className="customer-facts">
+              <div>
+                <dt>Main contact</dt>
+                <dd>
+                  {primaryContact ? (
+                    <>
+                      <span>{primaryContact.name}</span>
+                      {primaryContact.role && <span className="cell-muted">, {primaryContact.role}</span>}
+                      <span className="customer-fact-links">
+                        {primaryContact.email && <a href={`mailto:${primaryContact.email}`}>{primaryContact.email}</a>}
+                        {primaryContact.phone && <a href={`tel:${primaryContact.phone}`}>{primaryContact.phone}</a>}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="cell-muted">None yet</span>
+                  )}
+                </dd>
+              </div>
+              <div data-testid="customer-360-credit-card">
+                <dt>Credit left</dt>
+                <dd>
+                  <span
+                    className="money"
+                    style={{
+                      color:
+                        c360.credit.credit_hold ||
+                        (c360.credit.available_credit && parseDecimal(c360.credit.available_credit) < 0)
+                          ? "var(--err-ink)"
+                          : undefined,
+                    }}
+                  >
+                    {c360.credit.available_credit ? formatMoney(c360.credit.available_credit) : "No limit"}
+                  </span>
+                  {c360.credit.limit && <span className="cell-muted"> of {formatMoney(c360.credit.limit)}</span>}
+                  {c360.credit.credit_hold && <span style={{ color: "var(--err-ink)" }}> · on credit hold</span>}
+                </dd>
+              </div>
+              <div>
+                <dt>Open orders</dt>
+                <dd className="money">{formatMoney(c360.credit.open_so_backlog)}</dd>
+              </div>
+              <div>
+                <dt>Owes us</dt>
+                <dd className="money">{formatMoney(c360.credit.open_ar)}</dd>
+              </div>
+            </dl>
+          )}
+
+          <div className="subtabs" role="tablist" aria-label="Customer sections">
             {INNER_TABS.map((t) => (
               <button key={t.id} type="button" role="tab" aria-selected={innerTab === t.id} data-testid={`crm-tab-${t.id}`} className={`subtab${innerTab === t.id ? " active" : ""}`} onClick={() => setInnerTab(t.id)}>
                 {t.label}
@@ -842,224 +897,153 @@ export function SalesCustomer360Panel({
             ))}
           </div>
 
-          {/* OVERVIEW */}
-          {innerTab === "overview" && (
-            customer360Query.isLoading ? (
-              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>Loading Customer 360 profile, credit utilization, open invoices, and audit history…</div>
-            ) : !c360 ? (
-              <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>Select a customer above to inspect their complete 360° commercial account.</div>
-            ) : (
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-                <div className="grid-2">
-                  <div className="card" data-testid="customer-360-credit-card">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><CreditCard size={13} /><span>Credit Utilization</span></h3>
-                      <span className="badge badge-neutral mono">{utilPct !== null ? `${utilPct.toFixed(1)}% used` : "Unlimited"}</span>
-                    </div>
-                    <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                      <div>
-                        <div style={{ height: 10, borderRadius: 999, background: "var(--bg-panel)", border: "1px solid var(--border-hairline)", overflow: "hidden" }}>
-                          <div style={{ height: "100%", width: `${Math.min(100, utilPct ?? 0)}%`, background: utilColor, transition: "width 180ms ease" }} />
-                        </div>
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 5 }}>
-                          <span className="mono">Total Exposure: <strong>{formatMoney(c360.credit.total_exposure)}</strong></span>
-                          <span className="mono">Limit: <strong>{c360.credit.limit ? formatMoney(c360.credit.limit) : "No limit"}</strong></span>
-                        </div>
-                      </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
-                        <div style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)" }}>
-                          <div className="kpi-label">Open AR</div>
-                          <div className="mono money" style={{ fontWeight: 700, marginTop: 2 }}>{formatMoney(c360.credit.open_ar)}</div>
-                        </div>
-                        <div style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)" }}>
-                          <div className="kpi-label">Open SO Backlog</div>
-                          <div className="mono money" style={{ fontWeight: 700, marginTop: 2 }}>{formatMoney(c360.credit.open_so_backlog)}</div>
-                        </div>
-                        <div style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)" }}>
-                          <div className="kpi-label">Available Credit</div>
-                          <div className="mono money" style={{ fontWeight: 700, marginTop: 2, color: c360.credit.available_credit && parseDecimal(c360.credit.available_credit) < 0 ? "var(--status-red)" : "var(--status-green)" }}>
-                            {c360.credit.available_credit ? formatMoney(c360.credit.available_credit) : "Unlimited"}
+          {innerTab === "overview" &&
+            (customer360Query.isLoading ? (
+              <p className="cell-muted">Loading {detailName}…</p>
+            ) : !c360 ? null : (
+              <div className="customer-overview">
+                <section data-testid="customer-360-contacts-card">
+                  <h3 className="customer-section-title">Contacts</h3>
+                  {c360.contacts.length === 0 ? (
+                    <p className="cell-muted" style={{ margin: 0, fontSize: "var(--text-sm)" }}>
+                      No contacts yet. Add the buyer, accounts payable and receiving in Edit.
+                    </p>
+                  ) : (
+                    c360.contacts.map((ct) => (
+                      <div key={ct.id} className="capa-action-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div>
+                            {ct.name}
+                            {ct.role && <span className="cell-muted">, {ct.role}</span>}
+                            {ct.is_primary && <span className="cell-muted"> · main contact</span>}
+                          </div>
+                          <div className="customer-fact-links">
+                            {ct.email && <a href={`mailto:${ct.email}`}>{ct.email}</a>}
+                            {ct.phone && <a href={`tel:${ct.phone}`}>{ct.phone}</a>}
                           </div>
                         </div>
                       </div>
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                        <div><strong>Bill-To:</strong> {formatAddr(c360.customer.billing_address) || "Not on file"}</div>
-                        <div><strong>Ship-To:</strong> {formatAddr(c360.customer.shipping_address) || "Not on file"}</div>
-                      </div>
-                    </div>
-                  </div>
+                    ))
+                  )}
+                </section>
 
-                  <div className="card" data-testid="customer-360-contacts-card">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><Users size={13} /><span>Account Contacts</span></h3>
-                      <span className="badge badge-teal mono">{c360.contacts.length}</span>
-                    </div>
-                    <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {c360.contacts.length === 0 ? (
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No contacts listed yet. Click Edit Account above to add buyers, AP, or receiving contacts.</div>
-                      ) : (
-                        c360.contacts.map((ct) => (
-                          <div key={ct.id} style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)" }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span style={{ fontWeight: 650 }}>{ct.name}</span>
-                              {ct.role && <span className="badge badge-neutral">{ct.role}</span>}
-                              {ct.is_primary && <span className="badge badge-teal">Primary</span>}
-                            </div>
-                            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 4 }}>
-                              {ct.email && <a href={`mailto:${ct.email}`} style={{ color: "inherit" }}><Mail size={11} style={{ verticalAlign: "-2px", marginRight: 4 }} />{ct.email}</a>}
-                              {ct.phone && <a href={`tel:${ct.phone}`} style={{ color: "inherit" }}><Phone size={11} style={{ verticalAlign: "-2px", marginRight: 4 }} />{ct.phone}</a>}
-                            </div>
+                {c360.orders.length > 0 && (
+                  <section>
+                    <h3 className="customer-section-title">Orders</h3>
+                    {c360.orders.slice(0, 12).map((o) => {
+                      const tot = (o.lines ?? []).reduce((sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price), 0);
+                      const ordStatusLower = (o.status ?? "confirmed").toLowerCase();
+                      const isClosedOrder = ["shipped", "invoiced", "completed", "closed", "cancelled", "canceled"].includes(ordStatusLower);
+                      const readiness = readinessByOrder[o.id];
+                      const ordCreditLower = (o.credit_status ?? "").toLowerCase();
+                      const isBlockedOrder =
+                        !isClosedOrder &&
+                        (readiness
+                          ? !readiness.can_ship || readiness.error_count > 0
+                          : ordCreditLower === "blocked" ||
+                            Boolean(o.delivery_block?.trim()) ||
+                            Boolean(o.billing_block?.trim()) ||
+                            Boolean(c360.credit.credit_hold && ordCreditLower !== "released"));
+                      return (
+                        <button key={o.id} type="button" className="customer-record-row" onClick={() => onOpenOrder(o.id)}>
+                          <span>
+                            <span className="mono">{o.id}</span>
+                            <span className="cell-muted"> · {formatShortDate(o.order_date, true)}</span>
+                          </span>
+                          <span className="customer-record-right">
+                            {isBlockedOrder ? (
+                              <span
+                                className="status-signal err"
+                                data-testid={`c360-order-blocker-${o.id}`}
+                                title={readiness?.top_blocker_title ?? undefined}
+                              >
+                                <span className="dot" />
+                                <span>Blocked</span>
+                              </span>
+                            ) : (
+                              <span className="cell-muted">{formatStatusLabel(o.status ?? "confirmed")}</span>
+                            )}
+                            <span className="money">{formatMoney(tot, o.currency)}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </section>
+                )}
+
+                {c360.quotes.length > 0 && (
+                  <section>
+                    <h3 className="customer-section-title">Quotes</h3>
+                    {c360.quotes.slice(0, 10).map((q) => (
+                      <button key={q.id} type="button" className="customer-record-row" onClick={() => onOpenQuote(q.id)}>
+                        <span>
+                          {q.title}
+                          <span className="cell-muted">
+                            {" "}
+                            · <span className="mono">{q.id}</span> · {formatShortDate(q.quote_date, true)}
+                          </span>
+                        </span>
+                        <span className="cell-muted">{formatStatusLabel(q.status ?? "draft")}</span>
+                      </button>
+                    ))}
+                  </section>
+                )}
+
+                {c360.open_invoices.length > 0 && (
+                  <section data-testid="customer-360-open-invoices">
+                    <h3 className="customer-section-title">Unpaid invoices</h3>
+                    {c360.open_invoices.map((inv, idx) => {
+                      const pastDue = Number(inv.days_past_due ?? 0);
+                      return (
+                        <div key={asStr(inv.invoice_id, String(idx))} className="customer-record-row">
+                          <span>
+                            <span className="mono">{asStr(inv.invoice_id)}</span>
+                            <span className="cell-muted"> · due {formatShortDate(asStr(inv.due_date ?? inv.date), true)}</span>
+                          </span>
+                          <span className="customer-record-right">
+                            {pastDue > 0 && <span style={{ color: "var(--err-ink)" }}>{pastDue} days late</span>}
+                            <span className="money">{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</span>
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </section>
+                )}
+
+                {c360.credit_history.length > 0 && (
+                  <section data-testid="customer-360-audit-trail">
+                    <h3 className="customer-section-title">Credit and holds</h3>
+                    {c360.credit_history.map((ev, idx) => (
+                      <div key={asStr(ev.event_id, String(idx))} className="capa-action-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div>{asStr(ev.summary)}</div>
+                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                            {resolveAuditActor(ev)}
                           </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid-2">
-                  <div className="card">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><ShoppingCart size={13} /><span>Sales Order History</span></h3>
-                      <span className="badge badge-neutral mono">{c360.orders.length}</span>
-                    </div>
-                    {c360.orders.length === 0 ? (
-                      <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No sales orders on file for this customer.</div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table className="data-table stack-on-phone">
-                          <thead><tr><th>Order #</th><th>Date</th><th className="align-right">Total</th><th>Status</th><th /></tr></thead>
-                          <tbody>
-                            {c360.orders.slice(0, 12).map((o) => {
-                              const tot = (o.lines ?? []).reduce((sum, l) => sum + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_price), 0);
-                              const ordStatusLower = (o.status ?? "confirmed").toLowerCase();
-                              const isClosedOrder = ["shipped", "invoiced", "completed", "closed", "cancelled", "canceled"].includes(ordStatusLower);
-                              const readiness = readinessByOrder[o.id];
-                              const ordCreditLower = (o.credit_status ?? "").toLowerCase();
-                              const isBlockedOrder =
-                                !isClosedOrder &&
-                                (readiness
-                                  ? !readiness.can_ship || readiness.error_count > 0
-                                  : ordCreditLower === "blocked" ||
-                                    Boolean(o.delivery_block?.trim()) ||
-                                    Boolean(o.billing_block?.trim()) ||
-                                    Boolean(c360.credit.credit_hold && ordCreditLower !== "released"));
-                              const blockerCount = readiness?.error_count ?? (isBlockedOrder ? 1 : 0);
-                              const blockerTip = readiness?.top_blocker_title
-                                ? `${readiness.top_blocker_department ? `${readiness.top_blocker_department}: ` : ""}${readiness.top_blocker_title}`
-                                : "Order has active blockers";
-                              return (
-                                <tr key={o.id} onClick={() => onOpenOrder(o.id)}>
-                                  <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{o.id}</td>
-                                  <td data-label="Date" className="mono date-cell">{o.order_date}</td>
-                                  <td data-label="Total" className="align-right money">{formatMoney(tot, o.currency)}</td>
-                                  <td data-label="Status">
-                                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                      <span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(o.status ?? "confirmed")}</span></span>
-                                      {isBlockedOrder && (
-                                        <span
-                                          className="status-signal err"
-                                          data-testid={`c360-order-blocker-${o.id}`}
-                                          title={blockerTip}
-                                        >
-                                          <span className="dot" />
-                                          <span>{blockerCount > 1 ? `Blocked · ${blockerCount}` : "Blocked"}</span>
-                                        </span>
-                                      )}
-                                    </div>
-                                  </td>
-                                  <td className="align-right"><ArrowRight size={12} /></td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
+                        </div>
+                        <span className="cell-muted num" style={{ fontSize: "var(--text-xs)", whiteSpace: "nowrap" }}>
+                          {formatEventTime(asStr(ev.occurred_at, ""))}
+                        </span>
                       </div>
-                    )}
-                  </div>
+                    ))}
+                  </section>
+                )}
 
-                  <div className="card">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><FileText size={13} /><span>Open Quotes</span></h3>
-                      <span className="badge badge-neutral mono">{c360.quotes.length}</span>
+                <section>
+                  <h3 className="customer-section-title">Addresses</h3>
+                  <div style={{ fontSize: "var(--text-sm)" }}>
+                    <div>
+                      <span className="cell-muted">Bill to </span>
+                      {formatAddr(c360.customer.billing_address) || "not on file"}
                     </div>
-                    {c360.quotes.length === 0 ? (
-                      <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No quotes saved for this customer.</div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table className="data-table stack-on-phone">
-                          <thead><tr><th>Quote #</th><th>Title</th><th>Date</th><th>Status</th></tr></thead>
-                          <tbody>
-                            {c360.quotes.slice(0, 10).map((q) => (
-                              <tr key={q.id} onClick={() => onOpenQuote(q.id)}>
-                                <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{q.id}</td>
-                                <td data-label="Title">{q.title}</td>
-                                <td data-label="Date" className="mono date-cell">{q.quote_date}</td>
-                                <td data-label="Status"><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(q.status ?? "draft")}</span></span></td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid-2">
-                  <div className="card" data-testid="customer-360-open-invoices">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><CreditCard size={13} /><span>{showHanaTabs ? "Open Invoices (FBL5N)" : "Open Invoices"}</span></h3>
-                      <span className="badge badge-orange mono">{c360.open_invoices.length} open</span>
+                    <div>
+                      <span className="cell-muted">Ship to </span>
+                      {formatAddr(c360.customer.shipping_address) || "not on file"}
                     </div>
-                    {c360.open_invoices.length === 0 ? (
-                      <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Zero open receivables — all customer invoices are paid.</div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table className="data-table stack-on-phone">
-                          <thead><tr><th>Invoice #</th><th>Due Date</th><th className="align-right">Open Balance</th><th>Aging</th></tr></thead>
-                          <tbody>
-                            {c360.open_invoices.map((inv, idx) => {
-                              const pastDue = Number(inv.days_past_due ?? 0);
-                              return (
-                                <tr key={asStr(inv.invoice_id, String(idx))} style={{ cursor: "default" }}>
-                                  <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{asStr(inv.invoice_id)}</td>
-                                  <td data-label="Due Date" className="mono date-cell">{asStr(inv.due_date ?? inv.date)}</td>
-                                  <td data-label="Open Balance" className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</td>
-                                  <td data-label="Aging"><span className={`badge ${pastDue > 0 ? "badge-red" : "badge-green"}`}>{pastDue > 0 ? `${pastDue}d overdue` : "Current"}</span></td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
                   </div>
-
-                  <div className="card" data-testid="customer-360-audit-trail">
-                    <div className="card-header">
-                      <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}><History size={13} /><span>{showHanaTabs ? "Credit & Block Audit Trail (CDPOS)" : "Credit & Block Audit Trail"}</span></h3>
-                      <span className="badge badge-neutral mono">{c360.credit_history.length} events</span>
-                    </div>
-                    {c360.credit_history.length === 0 ? (
-                      <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No credit release, hold, or invoice events recorded yet.</div>
-                    ) : (
-                      <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240, overflowY: "auto" }}>
-                        {c360.credit_history.map((ev, idx) => (
-                          <div key={asStr(ev.event_id, String(idx))} style={{ padding: "6px 8px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)", fontSize: "var(--text-xs)" }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
-                              <strong className="mono">{asStr(ev.aggregate_id)}</strong>
-                              <span className="date-cell" style={{ color: "var(--text-muted)" }}>{formatShortDate(asStr(ev.occurred_at, ""))}</span>
-                            </div>
-                            <div style={{ marginTop: 2 }}>{asStr(ev.summary)}</div>
-                            <div style={{ color: "var(--text-muted)", marginTop: 2 }}>{resolveAuditActor(ev)} · {formatEnumLabel(asStr(ev.event_type, ""))}</div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                </section>
               </div>
-            )
-          )}
+            ))}
 
           {/* OPPORTUNITIES & FORECAST */}
           {innerTab === "opportunities" && (
@@ -1068,7 +1052,7 @@ export function SalesCustomer360Panel({
                 <div className="kpi-grid">
                   <div className="kpi-card" style={{ cursor: "default" }}><span className="kpi-label">Open Deals</span><span className="kpi-value mono num">{forecastQuery.data.open_count}</span></div>
                   <div className="kpi-card" style={{ cursor: "default" }}><span className="kpi-label">Unweighted Pipeline</span><span className="kpi-value mono money">{formatMoney(forecastQuery.data.total_unweighted)}</span></div>
-                  <div className="kpi-card" style={{ cursor: "default" }}><span className="kpi-label">Weighted Forecast</span><span className="kpi-value mono money" style={{ color: "var(--accent)" }}>{formatMoney(forecastQuery.data.total_weighted)}</span></div>
+                  <div className="kpi-card" style={{ cursor: "default" }}><span className="kpi-label">Weighted Forecast</span><span className="kpi-value mono money" style={{ color: "var(--accent-ink)" }}>{formatMoney(forecastQuery.data.total_weighted)}</span></div>
                   <div className="kpi-card" style={{ cursor: "default" }}><span className="kpi-label">Closed Won</span><span className="kpi-value mono money" style={{ color: "var(--status-green)" }}>{formatMoney(forecastQuery.data.closed_won_total)}</span></div>
                 </div>
               )}
@@ -1203,7 +1187,7 @@ export function SalesCustomer360Panel({
                         <div key={act.id} style={{ padding: "8px 10px", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)", background: "var(--bg-panel)", fontSize: "var(--text-xs)" }}>
                           <div style={{ display: "flex", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                             <span><span className="badge badge-neutral" style={{ marginRight: 6 }}>{formatEnumLabel(act.kind)}</span><strong>{act.subject}</strong></span>
-                            <span className="cell-muted">{formatShortDate(act.occurred_at || "")}</span>
+                            <span className="cell-muted">{formatEventTime(act.occurred_at || "")}</span>
                           </div>
                           {act.summary && <div style={{ marginTop: 4 }}>{act.summary}</div>}
                           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4, color: "var(--text-secondary)" }}>
@@ -1828,14 +1812,16 @@ export function SalesCustomer360Panel({
               </div>
             </div>
           )}
-        </div>
+        </section>
+      )}
+      </div>
       )}
 
       {/* B2B Add / Edit Customer Modal */}
       <DrawerModal
         open={editorOpen} onClose={() => setEditorOpen(false)} variant="modal" width="xl" testId="customer-editor-modal"
         title={editingEntry ? `Edit Customer — ${editingEntry.data.name}` : "Add New Customer"}
-        subtitle="Maintain credit limits, holds, tax exemption certificates, price lists, addresses, and account contacts."
+        subtitle="Terms, credit, tax exemption, prices, addresses and contacts."
         footer={
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
             <button type="button" className="btn" onClick={() => setEditorOpen(false)}>Cancel</button>

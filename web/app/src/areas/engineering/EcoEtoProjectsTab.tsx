@@ -281,7 +281,7 @@ export function EcoEtoProjectsTab({ liveItems, ecos, onOpenEco }: EcoEtoProjects
       <div className="card" data-testid="eto-sales-requests-card">
         <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
           <h2 className="card-title">
-            <Sparkles size={14} style={{ color: "var(--accent)" }} />
+            <Sparkles size={14} style={{ color: "var(--accent-ink)" }} />
             <span>Sales-Requested Special Orders / ETO Queue</span>
           </h2>
           <span className="badge badge-teal mono">

@@ -5,7 +5,6 @@ import {
   Download,
   ExternalLink,
   Eye,
-  FileText,
   FileUp,
   Plus,
   RotateCw,
@@ -16,7 +15,6 @@ import {
 import { DrawerModal } from "../../../components/DrawerModal";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import { bomcadApi } from "../../../api/client";
-import { formatStatusLabel } from "../../../lib/enumLabels";
 import {
   countOf,
   fileToBase64,
@@ -72,14 +70,6 @@ export interface LiveReceiptRecord {
   };
 }
 
-export interface StagedPreviewReceipt {
-  id: string;
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-  base64Prefix: string;
-  status?: string;
-}
 
 interface ReceiptSplitDraft {
   id: string;
@@ -90,9 +80,7 @@ interface ReceiptSplitDraft {
 }
 
 export interface ReceiptInboxPanelProps {
-  stagedPreviewReceipts: StagedPreviewReceipt[];
   coaAccounts?: Array<{ code: string; name: string }>;
-  onUploadFiles?: (files: FileList | File[]) => Promise<void> | void;
 }
 
 function base64ToBlobUrl(base64: string, mimeType: string): string {
@@ -110,18 +98,6 @@ function hasOcrExtraction(rec: LiveReceiptRecord): boolean {
     (rec.extracted.total && parseDecimal(rec.extracted.total) > 0) ||
       (rec.extracted.vendor && rec.extracted.vendor.trim().length > 0),
   );
-}
-
-function formatExtractorMode(mode: string | undefined): string {
-  if (!mode) return "Offline OCR";
-  const key = mode.trim().toLowerCase();
-  if (key === "local_vision_ocr" || key === "apple_vision" || key === "vision_ocr") {
-    return "Offline Vision OCR";
-  }
-  if (key === "local_pdf_text" || key === "pdf_text") return "Local PDF Text";
-  if (key === "tesseract") return "Offline Tesseract OCR";
-  if (key === "manual") return "Manual Entry";
-  return formatStatusLabel(mode);
 }
 
 const CORE_PAID_FROM_OPTIONS: Array<{ code: string; label: string }> = [
@@ -412,7 +388,7 @@ function ReceiptAttachmentPreview({
           }}
           title={filename}
         >
-          Original Receipt
+          {filename}
         </span>
         <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
           <button
@@ -522,11 +498,7 @@ interface InspectedReceiptEntry {
   postedTotal: string | null;
 }
 
-export function ReceiptInboxPanel({
-  stagedPreviewReceipts,
-  coaAccounts = [],
-  onUploadFiles,
-}: ReceiptInboxPanelProps) {
+export function ReceiptInboxPanel({ coaAccounts = [] }: ReceiptInboxPanelProps) {
   const {
     activeTenant,
     activeTenantProfile,
@@ -680,39 +652,35 @@ export function ReceiptInboxPanel({
     ? linkStatementLineId
     : "";
 
-  const handleBatchUpload = async (fileList: FileList | File[] | null) => {
+  const handleUpload = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
-    if (onUploadFiles) {
-      setUploadingBatch(true);
-      try {
-        await onUploadFiles(fileList);
-      } finally {
-        setUploadingBatch(false);
-      }
+    if (!isLiveServerConnected) {
+      pushToast({ tone: "info", title: "Connect to your company to upload receipts" });
       return;
     }
     const files = Array.from(fileList);
+    let uploaded = 0;
     setUploadingBatch(true);
     try {
       for (const file of files) {
-        const contentBase64 = await fileToBase64(file);
-        if (isLiveServerConnected) {
+        try {
           await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
             filename: file.name,
             mime_type: file.type || "application/pdf",
-            content_base64: contentBase64,
+            content_base64: await fileToBase64(file),
           });
+          uploaded += 1;
+        } catch (err) {
+          reportApiError(`Upload ${file.name}`, err);
         }
       }
-      if (isLiveServerConnected) {
+      if (uploaded > 0) {
         await queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] });
+        pushToast({
+          tone: "ok",
+          title: uploaded === 1 ? `Uploaded ${files[0].name}` : `Uploaded ${countOf(uploaded, "receipt")}`,
+        });
       }
-      pushToast({
-        tone: "ok",
-        title: `Added ${countOf(files.length, "receipt")} to Shoebox Inbox`,
-      });
-    } catch (err) {
-      reportApiError("Upload receipt batch", err);
     } finally {
       setUploadingBatch(false);
     }
@@ -751,15 +719,9 @@ export function ReceiptInboxPanel({
         });
         await queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] });
       }
-      pushToast({
-        tone: "ok",
-        title: `Captured receipt photo: ${captured.filename}`,
-        detail: captured.ocrText
-          ? "On-device text extracted and added to Receipt Inbox."
-          : `${captured.byteLength < 1024 ? `${captured.byteLength} B` : `${(captured.byteLength / 1024).toFixed(1)} KB`} added to Receipt Inbox.`,
-      });
+      pushToast({ tone: "ok", title: "Added the receipt photo" });
     } catch (err) {
-      reportApiError("Capture native receipt photo", err);
+      reportApiError("Add the receipt photo", err);
     } finally {
       setCapturingNative(false);
     }
@@ -782,14 +744,11 @@ export function ReceiptInboxPanel({
     if (!attachOnlyJournalId.trim() && (cleanedSplits.length === 0 || normalizeZero(netSplitTotal) <= 0)) {
       pushToast({
         tone: "warn",
-        title:
-          cleanedSplits.length === 0
-            ? "Enter at least one non-zero expense split line"
-            : "Net receipt total must be greater than $0.00",
+        title: cleanedSplits.length === 0 ? "Give the receipt an amount" : "The receipt comes to $0.00 or less",
         detail:
           cleanedSplits.length === 0
-            ? "Credit lines (such as -$320.00 for a patronage credit) are supported as long as the net total is positive."
-            : `Current net split total is ${formatMoney(netSplitTotal)}. Adjust split amounts so the net total is positive.`,
+            ? "A credit, such as a co-op patronage credit, goes in as a negative amount."
+            : `Its lines add up to ${formatMoney(netSplitTotal)}; credits can bring it down, but not below zero.`,
       });
       return;
     }
@@ -907,122 +866,40 @@ export function ReceiptInboxPanel({
     });
   };
 
-  const pendingCount = liveReceipts.filter((r) => r.status !== "approved").length;
+  const toReviewCount = liveReceipts.filter((r) => r.status !== "approved").length;
+  const canUpload = caps.can_post_journal;
 
   return (
     <>
-      {stagedPreviewReceipts.length > 0 && (
-        <div className="banner banner-ok">
-          <div>
-            <strong>
-              {countOf(stagedPreviewReceipts.length, "receipt")} staged for review
-            </strong>
-            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              Latest: {stagedPreviewReceipts[0].filename} (
-              {stagedPreviewReceipts[0].sizeBytes < 1024
-                ? `${stagedPreviewReceipts[0].sizeBytes} B`
-                : `${(stagedPreviewReceipts[0].sizeBytes / 1024).toFixed(1)} KB`}
-              )
-            </div>
+      <section className="card" data-testid="receipt-inbox-panel">
+        <div className="card-header">
+          <h2 className="card-title">Receipts</h2>
+          <div className="card-header-side">
+            {toReviewCount > 0 && (
+              <span className="cell-muted">{countOf(toReviewCount, "receipt")} to review</span>
+            )}
+            {nativeCameraAvailable && canUpload && (
+              <button
+                type="button"
+                className="btn"
+                disabled={capturingNative}
+                onClick={() => void handleNativeCameraCapture()}
+                data-testid="native-camera-receipt-btn"
+              >
+                <Camera size={13} />
+                <span>{capturingNative ? "Taking photo…" : "Take photo"}</span>
+              </button>
+            )}
           </div>
         </div>
-      )}
-
-      {(liveAuthenticated || nativeCameraAvailable || stagedPreviewReceipts.length > 0 || !isLiveServerConnected) && (
-        <div className="card" data-testid="receipt-inbox-panel">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              <FileText size={14} />
-              <span>
-                Shoebox Receipt Inbox ({liveReceipts.length} stored · {pendingCount} to review)
-              </span>
-            </h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              {caps.can_post_journal && (
-                <label
-                  className="btn"
-                  style={{ cursor: uploadingBatch ? "not-allowed" : "pointer" }}
-                  data-testid="receipt-inbox-batch-upload"
-                >
-                  <FileUp size={13} />
-                  <span>{uploadingBatch ? "Uploading…" : "Add Receipts (Multi-File)"}</span>
-                  <input
-                    type="file"
-                    accept="application/pdf,image/*"
-                    multiple
-                    hidden
-                    disabled={uploadingBatch}
-                    onChange={(e) => {
-                      const files = e.target.files;
-                      if (files && files.length > 0) {
-                        void handleBatchUpload(files);
-                      }
-                      e.currentTarget.value = "";
-                    }}
-                  />
-                </label>
-              )}
-              {nativeCameraAvailable && caps.can_post_journal && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={capturingNative}
-                  onClick={() => void handleNativeCameraCapture()}
-                  data-testid="native-camera-receipt-btn"
-                >
-                  <Camera size={13} />
-                  <span>
-                    {capturingNative ? "Capturing…" : "Capture Receipt (Camera + OCR)"}
-                  </span>
-                </button>
-              )}
-            </div>
+        {liveReceipts.length === 0 && !canUpload && (
+          <div className="card-body cell-muted">
+            {receiptsQuery.isLoading ? "Loading receipts…" : "No receipts uploaded yet."}
           </div>
-
-          {/* Drag-and-Drop Batch Shoebox Drop Zone */}
-          <div
-            data-testid="receipt-dropzone"
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDraggingFiles(true);
-            }}
-            onDragLeave={() => setDraggingFiles(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDraggingFiles(false);
-              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                void handleBatchUpload(e.dataTransfer.files);
-              }
-            }}
-            style={{
-              margin: "10px 14px",
-              padding: "12px 14px",
-              borderRadius: "var(--radius-sm)",
-              border: `1.5px dashed ${draggingFiles ? "var(--accent)" : "var(--border-strong)"}`,
-              background: draggingFiles ? "var(--accent-subtle)" : "var(--bg-panel)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: 8,
-              transition: "background 120ms ease, border-color 120ms ease",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <FileUp size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-              <div>
-                <div style={{ fontWeight: 600, fontSize: "var(--text-xs)" }}>
-                  Drop a batch of receipt photos or PDFs here
-                </div>
-                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                  Saves original receipts locally with automatic duplicate detection and side-by-side coding.
-                </div>
-              </div>
-            </div>
-            <span className="badge badge-neutral">PDF · JPG · PNG · Batch Ready</span>
-          </div>
+        )}
+        {liveReceipts.length > 0 && (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Date</th>
@@ -1034,19 +911,7 @@ export function ReceiptInboxPanel({
                 </tr>
               </thead>
               <tbody>
-                {liveReceipts.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={6}
-                      style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}
-                    >
-                      {receiptsQuery.isLoading
-                        ? "Loading receipt inbox…"
-                        : "No uploaded receipts yet — drop or upload a PDF or image above to review and code."}
-                    </td>
-                  </tr>
-                ) : (
-                  liveReceipts.map((rec) => {
+                {liveReceipts.map((rec) => {
                     const localMeta = approvedMetaById[rec.receipt_id];
                     const isApproved = rec.status === "approved" || Boolean(localMeta);
                     const postedEntry = rec.linked_journal_id
@@ -1090,12 +955,15 @@ export function ReceiptInboxPanel({
                       Math.abs(parseDecimal(postedTotal) - parseDecimal(rec.extracted.total)) >= 0.005;
                     return (
                     <tr key={rec.receipt_id}>
-                      <td className="date-cell num">{displayDate ? formatShortDate(displayDate, true) : "—"}</td>
+                      <td className="date-cell num" data-label="Date">
+                        {displayDate ? formatShortDate(displayDate, true) : "—"}
+                      </td>
                       <td
+                        className="lead-on-phone"
                         data-testid={`receipt-vendor-${rec.receipt_id}`}
                         title={
                           vendorDiffersFromOcr && rec.extracted.vendor
-                            ? `Approved vendor (OCR read "${rec.extracted.vendor}")`
+                            ? `Read from the receipt as "${rec.extracted.vendor}"`
                             : undefined
                         }
                       >
@@ -1134,6 +1002,7 @@ export function ReceiptInboxPanel({
                             (approvedSplits.length > 3 ? ` +${approvedSplits.length - 3} more` : "");
                           return (
                             <td
+                              data-label="Category"
                               data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
                               title={breakdownTooltip}
                             >
@@ -1150,12 +1019,13 @@ export function ReceiptInboxPanel({
                           const ocrCode = rec.extracted.suggested_category;
                           const recodedHint =
                             ocrCode && ocrCode !== code
-                              ? `Approved GL (OCR suggested ${formatGlLabel(ocrCode)})`
+                              ? `Suggested from the receipt: ${formatGlLabel(ocrCode)}`
                               : name
                                 ? `${code} — ${name}`
                                 : code;
                           return (
                             <td
+                              data-label="Category"
                               data-testid={`receipt-suggested-gl-${rec.receipt_id}`}
                               title={recodedHint}
                             >
@@ -1173,7 +1043,7 @@ export function ReceiptInboxPanel({
                         const code = rec.extracted.suggested_category || defaultExpenseAccount;
                         const name = coaNameByCode.get(code);
                         return (
-                          <td data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
+                          <td data-label="Category" data-testid={`receipt-suggested-gl-${rec.receipt_id}`}>
                             {name ? (
                               <>
                                 <span className="mono">{code}</span>
@@ -1187,10 +1057,11 @@ export function ReceiptInboxPanel({
                       })()}
                       <td
                         className="align-right money"
+                        data-label="Total"
                         data-testid={`receipt-total-${rec.receipt_id}`}
                         title={
                           ocrDiffers && rec.extracted.total
-                            ? `Approved split total (OCR read ${formatMoney(rec.extracted.total)})`
+                            ? `Read from the receipt as ${formatMoney(rec.extracted.total)}`
                             : postedTotal
                               ? "Approved split total"
                               : undefined
@@ -1198,16 +1069,13 @@ export function ReceiptInboxPanel({
                       >
                         <div>{displayTotal ? formatMoney(displayTotal) : "—"}</div>
                       </td>
-                      <td className="nowrap">
-                        <span
-                          className={`badge ${
-                            rec.status === "approved" ? "badge-green" : "badge-amber"
-                          }`}
-                        >
-                          {rec.status === "approved" ? "Approved & Posted" : "Needs Review"}
+                      <td className="nowrap" data-label="Status">
+                        <span className={`status-signal ${rec.status === "approved" ? "ok" : "warn"}`}>
+                          <span className="dot" />
+                          <span>{rec.status === "approved" ? "Posted" : "To review"}</span>
                         </span>
                       </td>
-                      <td className="align-right nowrap">
+                      <td className="align-right nowrap row-actions">
                         {rec.status === "approved" ? (
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                             <button
@@ -1254,7 +1122,7 @@ export function ReceiptInboxPanel({
                           <RowActionMenu
                             menuLabel={`Actions for receipt ${displayVendor ?? rec.filename}`}
                             primary={{
-                              label: "Approve & Post",
+                              label: "Review",
                               disabled: !caps.can_post_journal,
                               onClick: () => openApproveDrawer(rec),
                               testId: `approve-receipt-btn-${rec.receipt_id}`,
@@ -1264,19 +1132,65 @@ export function ReceiptInboxPanel({
                       </td>
                     </tr>
                     );
-                  })
-                )}
+                  })}
               </tbody>
             </table>
           </div>
-        </div>
-      )}
+        )}
+        {canUpload && (
+          <label
+            className={`receipt-drop${draggingFiles ? " is-dragging" : ""}${liveReceipts.length === 0 ? " is-alone" : ""}`}
+            data-testid="receipt-dropzone"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDraggingFiles(true);
+            }}
+            onDragLeave={() => setDraggingFiles(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDraggingFiles(false);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                void handleUpload(e.dataTransfer.files);
+              }
+            }}
+          >
+            <FileUp size={16} className="receipt-drop-icon" />
+            <span className="receipt-drop-text">
+              <span className="receipt-drop-title">
+                {uploadingBatch ? (
+                  "Uploading…"
+                ) : (
+                  <>
+                    <span className="receipt-drop-wide">Drop receipts here, or choose files</span>
+                    <span className="receipt-drop-phone">Choose receipt photos or PDFs</span>
+                  </>
+                )}
+              </span>
+              <span className="receipt-drop-detail">Photos or PDFs, as many as you like</span>
+            </span>
+            <input
+              type="file"
+              accept="application/pdf,image/*"
+              multiple
+              hidden
+              disabled={uploadingBatch}
+              data-testid="receipt-file-input"
+              onChange={(e) => {
+                const files = e.target.files;
+                if (files && files.length > 0) {
+                  void handleUpload(files);
+                }
+                e.currentTarget.value = "";
+              }}
+            />
+          </label>
+        )}
+      </section>
 
       <DrawerModal
         open={Boolean(reviewReceipt)}
         onClose={() => setReviewReceipt(null)}
-        title="Review & Approve Receipt"
-        subtitle={reviewReceipt?.filename}
+        title="Review receipt"
         width="xl"
         testId="approve-receipt-drawer"
         footer={
@@ -1291,7 +1205,7 @@ export function ReceiptInboxPanel({
               disabled={approving}
               data-testid="confirm-approve-receipt-btn"
             >
-              {approving ? "Posting…" : "Approve & Post to Books"}
+              {approving ? "Posting…" : "Post receipt"}
             </button>
           </>
         }
@@ -1330,27 +1244,22 @@ export function ReceiptInboxPanel({
               >
                 {hasOcrExtraction(reviewReceipt) ? (
                   <div>
-                    <strong>
-                      {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
-                      {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
-                    </strong>
+                    Filled in from the receipt
+                    {String(reviewReceipt.extracted.confidence ?? "").toLowerCase() === "low"
+                      ? ", but it was hard to read: check every figure."
+                      : ". Check the vendor and total against it."}
                     {reviewReceipt.extracted.suggested_category_reason && (
-                      <span>
-                        {" "}
-                        — Suggested account{" "}
-                        <strong>
-                          {reviewReceipt.extracted.suggested_category
-                            ? formatGlLabel(reviewReceipt.extracted.suggested_category)
-                            : formatGlLabel(defaultExpenseAccount)}
-                        </strong>{" "}
-                        ({reviewReceipt.extracted.suggested_category_reason})
-                      </span>
+                      <div className="cell-muted">
+                        Category{" "}
+                        {formatGlLabel(reviewReceipt.extracted.suggested_category || defaultExpenseAccount)} because{" "}
+                        {reviewReceipt.extracted.suggested_category_reason.charAt(0).toLowerCase() +
+                          reviewReceipt.extracted.suggested_category_reason.slice(1)}
+                        .
+                      </div>
                     )}
                   </div>
                 ) : (
-                  <span style={{ fontSize: "var(--text-xs)" }}>
-                    <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
-                  </span>
+                  <span>Enter the vendor and total from the receipt.</span>
                 )}
                 {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
                   <details data-testid="drawer-ocr-details">
@@ -1363,7 +1272,7 @@ export function ReceiptInboxPanel({
                       }}
                       data-testid="drawer-toggle-ocr-text"
                     >
-                      Show extracted OCR text
+                      Show the text read from the receipt
                     </summary>
                     <pre
                       className="mono"
@@ -1654,7 +1563,7 @@ export function ReceiptInboxPanel({
                       fontWeight: 500,
                     }}
                   >
-                    Show extracted OCR text
+                    Show the text read from the receipt
                   </summary>
                   <pre
                     className="mono"
@@ -1735,12 +1644,9 @@ export function ReceiptInboxPanel({
             <div className="card" style={{ margin: 0 }}>
               <div className="card-header">
                 <span className="card-title">Posted Entry</span>
-                <span
-                  className={`badge ${
-                    inspectedEntry.entry?.is_reversed ? "badge-amber" : "badge-green"
-                  }`}
-                >
-                  {inspectedEntry.entry?.is_reversed ? "Reversed" : "Approved & Posted"}
+                <span className={`status-signal ${inspectedEntry.entry?.is_reversed ? "neutral" : "ok"}`}>
+                  <span className="dot" />
+                  <span>{inspectedEntry.entry?.is_reversed ? "Reversed" : "Posted"}</span>
                 </span>
               </div>
               <div className="card-body">
@@ -1816,7 +1722,7 @@ export function ReceiptInboxPanel({
                       fontWeight: 500,
                     }}
                   >
-                    Show extracted OCR text
+                    Show the text read from the receipt
                   </summary>
                   <pre
                     className="mono"

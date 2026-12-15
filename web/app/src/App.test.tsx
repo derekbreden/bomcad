@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { clearOfflineQueue } from "./offline/queue";
+import { setShowSapCodes } from "./lib/preferences";
 import { App } from "./App";
 
 function renderApp() {
@@ -59,7 +60,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(localStorage.getItem("bomcad.theme")).toBe("dark");
   });
 
-  it("exterminates P&L em-dash bug and renders full expanded Balance Sheet (2050, 2200, 2230, 2250, 2310, 2400, 2500, 3300)", () => {
+  it("shows P&L totals as money and the balance sheet with every account by number", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     window.history.replaceState({}, "", "/#books/reports");
     renderApp();
@@ -73,15 +74,13 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: /Balance Sheet/i }));
     const bs = screen.getByTestId("balance-sheet-statement");
-    expect(bs.textContent).toContain("Balanced: Assets == Liabilities + Equity");
+    expect(screen.queryByTestId("bs-out-of-balance")).not.toBeInTheDocument();
     for (const code of ["1510", "1590", "2050", "2200", "2230", "2250", "2310", "2400", "2500", "3000", "3300"]) {
       expect(bs.textContent).toContain(code);
     }
 
     fireEvent.click(screen.getByTestId("basis-accrual-btn"));
-    expect(screen.getByTestId("balance-sheet-statement").textContent).toContain(
-      "Balanced: Assets == Liabilities + Equity",
-    );
+    expect(screen.queryByTestId("bs-out-of-balance")).not.toBeInTheDocument();
 
     fireEvent.click(within(bs).getByText("2230"));
     expect(screen.getByTestId("inspector-record-id")).toHaveTextContent("GL-2230");
@@ -106,7 +105,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
-      "Inspection Required",
+      "Inspection required",
     );
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveAttribute(
       "data-status",
@@ -123,7 +122,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
   });
 
-  it("logs offline field service visits into IndexedDB and shows honest 'Offline · 1 queued' badge", async () => {
+  it("keeps a field visit logged offline and says one change is waiting", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
     const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
     renderApp();
@@ -131,31 +130,29 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "greenline-lawn" } });
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     fireEvent.click(within(booksNav).getByRole("button", { name: /Money In/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Offline Field Visits/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Field visits/i }));
     fireEvent.change(screen.getByLabelText(/Property Notes/i), {
       target: { value: "Mowed North 40 perimeter offline" },
     });
     fireEvent.click(screen.getByRole("button", { name: /Queue Visit Offline/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("offline-status-badge")).toHaveTextContent("Offline · 1 queued");
+      expect(screen.getByTestId("offline-status-badge")).toHaveTextContent("Offline · 1 change waiting");
     });
 
     onLineSpy.mockRestore();
   });
 
-  it("opens Create Company / Tenant modal with all 6 Business Profiles", () => {
+  it("adds a company by its name and what it does", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    fireEvent.click(screen.getByRole("button", { name: /Create Company or Tenant/i }));
-    const dialog = screen.getByRole("dialog", { name: /Create Company or Tenant/i });
-    expect(dialog.textContent).toContain("Farm / Agriculture (Schedule F)");
-    expect(dialog.textContent).toContain("Local Service");
-    expect(dialog.textContent).toContain("General SMB");
-    expect(dialog.textContent).toContain("Hardware / D2C Maker");
-    expect(dialog.textContent).toContain("CNC Job Shop");
-    expect(dialog.textContent).toContain("Enterprise Multi-Plant Manufacturing");
+    fireEvent.click(screen.getByRole("button", { name: "Add a company" }));
+    const dialog = screen.getByRole("dialog", { name: "Add a company" });
+    for (const kind of ["Hardware product", "Farm", "CNC job shop", "Field service", "Small business", "Manufacturer with several plants"]) {
+      expect(within(dialog).getByRole("radio", { name: new RegExp(`^${kind}`) })).toBeInTheDocument();
+    }
+    expect(within(dialog).queryByLabelText(/Workspace ID/i)).not.toBeInTheDocument();
   });
 
   it("hydrates live Dimension P&L, Cash Flow, Trial Balance, Proposals, Integrations & surfaces red error toasts on live write failures (NEVER fake green)", async () => {
@@ -358,9 +355,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     window.history.replaceState({}, "", "/#books/reports");
     renderApp();
 
-    // Confirm live backend detected and sync indicator shown in collapsed bottom dock
     await waitFor(() => {
-      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Synced|Saved locally/i);
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent("Saved");
     });
 
     // Live Dimension P&L (kills hardcoded demo rows)
@@ -387,7 +383,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       expect(screen.getByTestId("trial-balance-statement")).toHaveTextContent("Live Operating Checking");
     });
 
-    // Switch to Operations -> Approvals -> trigger real 403 FORBIDDEN on Batch Approve
+    // Approving in a batch the server refuses shows the server's reason, not its status code.
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /^Approvals/i }));
     await waitFor(() => {
@@ -397,8 +393,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByTestId("batch-approve-btn"));
     await waitFor(() => {
       const errToast = screen.getByTestId("toast-error");
-      expect(errToast).toHaveTextContent("403 FORBIDDEN");
       expect(errToast).toHaveTextContent("human approval is required");
+      expect(errToast).not.toHaveTextContent("FORBIDDEN");
     });
     // MUST NEVER show a fake green toast or flip proposal status to Approved!
     expect(screen.queryByTestId("toast-ok")).not.toBeInTheDocument();
@@ -455,7 +451,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       );
     });
     expect(
-      screen.getByRole("heading", { name: /Money Out — Bills, Receipts, Checks & 1099s/i }),
+      screen.getByRole("heading", { level: 1, name: "Money Out" }),
     ).toBeInTheDocument();
 
     // Native Mac `bomcad:display` syncs dark theme & dense mode
@@ -492,7 +488,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     const scopeSelect = screen.getByLabelText(/Company scope selector/i);
     fireEvent.change(scopeSelect, { target: { value: "brenner-kessler-bkq" } });
     expect(screen.getByTestId("sidebar-hana-mandt")).toHaveTextContent("BKQ · MANDT 100");
-    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("PII MASKED");
+    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("Personal data masked");
 
     // Claudia dual-ledger 0L vs 2L
     expect(screen.getByTestId("hana-dual-ledger-tb")).toHaveTextContent("€48,000.00");
@@ -500,7 +496,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("hana-tb-row-6450")).toHaveTextContent("€48,000.00");
     expect(screen.getByTestId("hana-tb-row-1550")).toHaveTextContent("€0.00");
 
-    // Click account 6450 -> verify SAP Source Lineage & Custom ZZ_* Extensions in Inspector
+    // With SAP codes shown, account 6450 opens its SAP source lineage in the inspector
+    act(() => setShowSapCodes(true));
     fireEvent.click(screen.getByTestId("hana-tb-row-6450"));
     const sapLineage = screen.getByTestId("inspector-sap-lineage");
     expect(sapLineage).toHaveTextContent("SAP Source Lineage & Custom ZZ_* Extensions");
@@ -508,13 +505,12 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(sapLineage).toHaveTextContent("MANDT 100");
     expect(screen.getByTestId("inspector-zz-extensions")).toHaveTextContent("ACTUATORS");
 
-    // Switch to Engineering -> Parts & 3D -> test fail-closed Plant 2010 MARC.MMSTA=04 block
+    // Switch to Engineering -> Parts & 3D -> an order for the part blocked in plant 2010 is refused
     fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
     fireEvent.click(screen.getByRole("button", { name: /Parts & 3D/i }));
     fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
     await waitFor(() => {
-      expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("MARC.MMSTA = 04");
-      expect(screen.getByTestId("toast-error")).toHaveTextContent("MARC.MMSTA=04");
+      expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("blocked for purchasing and production in plant 2010");
     });
 
     // Zero AI crutches anywhere in DOM
@@ -599,7 +595,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Saved locally/i);
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent("Saved");
       expect(screen.getByTestId("tab-schedule-f")).toHaveAttribute("aria-selected", "true");
     });
     fireEvent.click(screen.getByTestId("tab-pnl"));
@@ -611,10 +607,9 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
-    // Calm Books-first sidebar hides both Engineering and Operations accordions & Developers dock on live ag_farm until expanded
+    // A farm's sidebar keeps Engineering and Operations folded away until asked for.
     expect(screen.queryByTestId("sidebar-module-engineering")).not.toBeInTheDocument();
     expect(screen.queryByTestId("sidebar-module-operations")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("sidebar-show-eng-ops-link"));
     expect(screen.getByTestId("sidebar-module-engineering")).toBeInTheDocument();
@@ -686,7 +681,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     await waitFor(() => {
       expect(screen.getByTestId("sidebar-hana-mandt")).toHaveTextContent("NHP · MANDT 300");
     });
-    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("PII MASKED");
+    expect(screen.getByTestId("sidebar-pii-masked")).toHaveTextContent("Personal data masked");
     expect(screen.getByTestId("sidebar-hana-mandt").textContent).not.toContain("BKQ");
     expect(screen.getByTestId("hana-finance-tab")).toBeInTheDocument();
   });
@@ -708,31 +703,22 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getAllByText(/Create Local Owner Account/i).length).toBeGreaterThan(0);
+      expect(screen.getByRole("heading", { name: "Create your account" })).toBeInTheDocument();
     });
     // Zero requests ever sent to fake demo tenant apex-precision!
     expect(requestedPaths.some((p) => p.includes("apex-precision"))).toBe(false);
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 
-  it("keeps BottomDock calm by default, opens AgentConnectModal from Topbar user menu, and reveals developer bar only when toggled on", () => {
-    window.localStorage.removeItem("bomcad.show_developer_bar");
+  it("opens Connect AI agent from the account menu", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();
-
     fireEvent.click(screen.getByTestId("topbar-user-menu-btn"));
-    fireEvent.click(screen.getByTestId("toggle-show-developer-bar"));
-    expect(screen.getByTestId("dock-developers-btn")).toBeInTheDocument();
-    expect(screen.getByTestId("dock-agents-btn")).toBeInTheDocument();
-
     fireEvent.click(screen.getByTestId("topbar-user-menu-agents"));
     expect(screen.getByText(/Screenshot \+ Inspector/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Claude Code/i).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
-    window.localStorage.removeItem("bomcad.show_developer_bar");
   });
 
   it("enforces server-truth RBAC capabilities from /api/auth/me (hides Developers/Agents dock for non-admin roles)", async () => {
@@ -794,10 +780,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Saved locally/i);
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent("Saved");
     });
-    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();
   });
 
   it("downloads raw binary .tar.gz blob from BottomDock Download backup without JSON.stringify corruption", async () => {

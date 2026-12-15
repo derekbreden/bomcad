@@ -106,7 +106,7 @@ export function TaxYearSelect({
       id={id}
       aria-label={ariaLabel}
       data-testid={testId}
-      className="select mono"
+      className="select"
       style={{ width: "auto", minWidth: 92 }}
       value={value}
       onChange={(e) => onChange(Number(e.target.value) || defaultTaxYear())}
@@ -231,11 +231,7 @@ export function CompanyTaxInfoModal({ open, onClose, onSaved }: CompanyTaxInfoMo
     });
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Saved ${isFarm ? "Farm" : "Company"} Tax Info (${legalName.trim()})`,
-        detail: "Preview mode — sign in to save permanently to your workspace.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onSaved?.();
       onClose();
       return;
@@ -616,11 +612,7 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
     }
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Recorded Opening Balances (${formatMoney(totals.debits)})`,
-        detail: "Preview mode — sign in to save to your ledger.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -826,15 +818,15 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
               <AlertTriangle size={15} style={{ color: "var(--status-orange)" }} />
             )}
             <span>
-              Total Debits <strong className="money">{formatMoney(totals.debits)}</strong> · Total
-              Credits <strong className="money">{formatMoney(totals.credits)}</strong>
+              Debits <strong className="money">{formatMoney(totals.debits)}</strong> · credits{" "}
+              <strong className="money">{formatMoney(totals.credits)}</strong>
             </span>
           </div>
-          <span className="mono" style={{ fontWeight: 700 }}>
-            {totals.balanced
-              ? "Balanced ($0.00 diff)"
-              : `Out of balance by ${formatMoney(Math.abs(totals.diff))}`}
-          </span>
+          {!totals.balanced && (
+            <span className="num" style={{ fontWeight: 600 }}>
+              {formatMoney(Math.abs(totals.diff))} apart
+            </span>
+          )}
         </div>
       </form>
     </DrawerModal>

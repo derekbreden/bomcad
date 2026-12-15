@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   Building2,
   Download,
-  FileUp,
   Landmark,
   Plus,
   Printer,
@@ -21,7 +20,6 @@ import { DEMO_BILLS, type DemoVendorBill } from "../../data/demoWorkspace";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   countOf,
-  fileToBase64,
   formatMoney,
   formatShortDate,
   parseDecimal,
@@ -38,7 +36,6 @@ import type {
   WriteCheckV2Request,
 } from "../../types/domain";
 import {
-  CheckbookWriteCheckModal,
   VoidCheckConfirmModal,
   type CheckbookAccountOption,
   type VoidConfirmTarget,
@@ -53,10 +50,7 @@ import {
   ContactsBookPanel,
   extractMasterContacts,
 } from "./components/ContactsBookPanel";
-import {
-  ReceiptInboxPanel,
-  type StagedPreviewReceipt,
-} from "./components/ReceiptInboxPanel";
+import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
 import { SearchSelect, pickDefaultAccount } from "./components/SearchSelect";
 import {
   NachaAchModal,
@@ -319,7 +313,6 @@ export function MoneyOutView() {
 
   const [subtab, setSubtab] = useState<"bills" | "checks" | "vendors" | "landed" | "1099">("bills");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [stagedReceipts, setStagedReceipts] = useState<StagedPreviewReceipt[]>([]);
   const [taxYear1099, setTaxYear1099] = useState<number>(() => defaultTaxYear());
   const [companyTaxModalOpen, setCompanyTaxModalOpen] = useState(false);
 
@@ -347,7 +340,6 @@ export function MoneyOutView() {
   const [poModalMode, setPoModalMode] = useState<null | "create" | "receive">(null);
   const [w9ModalOpen, setW9ModalOpen] = useState(false);
   const [nachaModalOpen, setNachaModalOpen] = useState(false);
-  const [writeCheckModalOpen, setWriteCheckModalOpen] = useState(false);
   const [voidCheckTarget, setVoidCheckTarget] = useState<VoidConfirmTarget | null>(null);
 
   const [checkBankAccount, setCheckBankAccount] = useState("1100");
@@ -459,17 +451,6 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  const receiptsQuery = useQuery({
-    queryKey: ["books-receipts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-  const receiptCount = useMemo(() => {
-    if (!isLiveServerConnected) return stagedReceipts.length;
-    const raw = receiptsQuery.data as { receipts?: unknown[] } | unknown[] | undefined;
-    return Array.isArray(raw) ? raw.length : Array.isArray(raw?.receipts) ? raw.receipts.length : 0;
-  }, [isLiveServerConnected, receiptsQuery.data, stagedReceipts.length]);
 
   useEffect(() => {
     if (!isLiveServerConnected) return;
@@ -647,59 +628,6 @@ export function MoneyOutView() {
   }, [bankAccountOptions, checkBankAccount]);
 
   // Binary receipt upload using ArrayBuffer -> base64 for single or batch files.
-  const handleReceiptFilesUpload = async (fileList: FileList | File[] | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList);
-    let uploadedCount = 0;
-
-    for (const file of files) {
-      const contentBase64 = await fileToBase64(file);
-      const mimeType = file.type || "application/pdf";
-      if (isLiveServerConnected) {
-        try {
-          await bomcadApi.booksOp(activeTenant, "books.receipts.ingest", {
-            filename: file.name,
-            mime_type: mimeType,
-            content_base64: contentBase64,
-          });
-        } catch (err) {
-          reportApiError(`Upload receipt ${file.name}`, err);
-          continue;
-        }
-      }
-      uploadedCount += 1;
-      setStagedReceipts((prev) => [
-        {
-          id: `RCP-${Date.now().toString().slice(-5)}-${uploadedCount}`,
-          filename: file.name,
-          mimeType,
-          sizeBytes: file.size,
-          base64Prefix: contentBase64.slice(0, 24),
-        },
-        ...prev,
-      ]);
-    }
-
-    if (uploadedCount > 0) {
-      if (isLiveServerConnected) {
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["books-receipts", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-bills", activeTenant] }),
-        ]);
-      }
-      pushToast({
-        tone: "ok",
-        title:
-          uploadedCount === 1
-            ? `Uploaded receipt ${files[0].name}`
-            : `Uploaded ${countOf(uploadedCount, "receipt")} to Shoebox Inbox`,
-        detail: isLiveServerConnected
-          ? "Saved locally with side-by-side preview ready for review."
-          : "Staged in Shoebox Receipt Inbox (preview mode).",
-      });
-    }
-  };
-
   const selectedBillsForCheck = useMemo(
     () => openBills.filter((b) => selectedBillIdsForCheck.includes(b.id)),
     [openBills, selectedBillIdsForCheck],
@@ -854,11 +782,11 @@ export function MoneyOutView() {
         setSelectedBillIdsForCheck([]);
         pushToast({
           tone: "ok",
-          title: `Posted & Downloaded Check #${writtenCheckNum} (${formatMoney(totalAmt)})`,
+          title: `Wrote check ${writtenCheckNum} for ${formatMoney(totalAmt)}`,
           detail:
             selectedBillsForCheck.length > 0
-              ? `Settled ${countOf(selectedBillsForCheck.length, "AP bill")} via Dr 2100 / Cr ${checkBankAccount}.`
-              : `Posted Dr ${checkExpenseAccount.trim() || defaultCheckExpenseAcct} / Cr ${checkBankAccount} and downloaded check PDF.`,
+              ? `It pays ${countOf(selectedBillsForCheck.length, "bill")}. The check is ready to print.`
+              : "The check is ready to print.",
         });
       } catch (err) {
         reportApiError(`Write & print check #${checkNumber}`, err);
@@ -868,11 +796,7 @@ export function MoneyOutView() {
       return;
     }
 
-    pushToast({
-      tone: "info",
-      title: `Laser Voucher Check #${checkNumber} prepared (${formatMoney(totalAmt)})`,
-      detail: "Preview mode — connect to your workspace to post this check and download the PDF.",
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
   const handleVoidCheck = async (chk: LiveCheckRow, voidDate: string, reason: string): Promise<boolean> => {
@@ -947,7 +871,7 @@ export function MoneyOutView() {
         pushToast({
           tone: "ok",
           title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
-          detail: `Allocated ${allocationBasis.replace("_", " ")} across the received inventory (Dr 1300 / Cr 2110).`,
+          detail: `Spread by ${allocationBasis.replace("_", " ")} across the received inventory.`,
         });
       } catch (err) {
         reportApiError(`Landed cost on ${landedPo}`, err);
@@ -1033,46 +957,29 @@ export function MoneyOutView() {
       {
         accessorKey: "vendor",
         header: "Vendor",
-        cell: ({ row }) => <span className="cell-focal">{row.original.vendor}</span>,
-      },
-      {
-        accessorKey: "poRef",
-        header: "PO / Ref",
-        cell: ({ row }) => <span className="mono">{row.original.poRef}</span>,
-      },
-      {
-        accessorKey: "category",
-        header: "GL Account",
         cell: ({ row }) => {
-          const code = row.original.category;
-          const name = coaNameByCode.get(code);
-          return name ? (
-            <span>
-              <span className="mono">{code}</span> — {name}
-            </span>
-          ) : (
-            <span className="mono">{code}</span>
+          const form1099 = resolveBill1099Badge(row.original);
+          const ref = row.original.poRef && row.original.poRef !== "—" ? row.original.poRef : "";
+          const category = coaNameByCode.get(row.original.category) ?? "";
+          const detail = [category, ref, form1099].filter(Boolean).join(" · ");
+          return (
+            <div>
+              <div className="cell-focal">{row.original.vendor}</div>
+              {detail && (
+                <div className="cell-muted" data-testid={form1099 ? `bill-1099-badge-${row.original.id}` : undefined}>
+                  {detail}
+                </div>
+              )}
+            </div>
           );
         },
       },
       {
         accessorKey: "dueDate",
-        header: "Due Date",
-        cell: ({ row }) => <span className="mono date-cell">{row.original.dueDate}</span>,
-      },
-      {
-        accessorKey: "is1099",
-        header: "1099",
-        cell: ({ row }) => {
-          const badge = resolveBill1099Badge(row.original);
-          return badge ? (
-            <span className="badge badge-amber" data-testid={`bill-1099-badge-${row.original.id}`}>
-              {badge}
-            </span>
-          ) : (
-            <span style={{ color: "var(--text-muted)" }}>—</span>
-          );
-        },
+        header: "Due",
+        cell: ({ row }) => (
+          <span className="num">{row.original.dueDate ? formatShortDate(row.original.dueDate, true) : "—"}</span>
+        ),
       },
       {
         accessorKey: "amount",
@@ -1083,15 +990,20 @@ export function MoneyOutView() {
       {
         accessorKey: "status",
         header: "Status",
-        cell: ({ row }) => (
-          <span className={`badge ${row.original.status === "Paid" ? "badge-green" : "badge-orange"}`}>
-            {row.original.status}
-          </span>
-        ),
+        cell: ({ row }) => {
+          const b = row.original;
+          const pastDue = b.status !== "Paid" && Boolean(b.dueDate) && b.dueDate < todayIsoDate();
+          return (
+            <span className={`status-signal ${b.status === "Paid" ? "ok" : pastDue ? "err" : "neutral"}`}>
+              <span className="dot" />
+              <span>{b.status === "Paid" ? "Paid" : pastDue ? "Past due" : "Open"}</span>
+            </span>
+          );
+        },
       },
       {
         id: "actions",
-        header: "Actions",
+        header: "",
         meta: { align: "right" },
         cell: ({ row }) => {
           const b = row.original;
@@ -1100,7 +1012,7 @@ export function MoneyOutView() {
             <RowActionMenu
               menuLabel={`Actions for the ${b.vendor} bill`}
               primary={{
-                label: "Pay Bill",
+                label: "Pay bill",
                 disabled: !caps.can_post_journal,
                 onClick: () =>
                   setPayBillTarget({
@@ -1122,53 +1034,21 @@ export function MoneyOutView() {
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">Money Out — Bills, Receipts, Checks &amp; 1099s</h1>
+          <h1 className="page-title">Money Out</h1>
         </div>
-        <div className="page-actions" style={{ flexWrap: "wrap" }}>
-          {caps.can_post_journal && (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setNewBillOpen(true)}
-                data-testid="new-vendor-bill-btn"
-              >
-                <Plus size={13} />
-                <span>New Vendor Bill</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setNachaModalOpen(true)}
-                data-testid="open-nacha-btn"
-              >
-                <Landmark size={13} />
-                <span>NACHA ACH</span>
-              </button>
-              <label
-                className="btn btn-primary"
-                style={{ cursor: "pointer" }}
-                data-testid="binary-receipt-upload"
-              >
-                <FileUp size={13} />
-                <span>Upload Receipts</span>
-                <input
-                  type="file"
-                  accept="application/pdf,image/*"
-                  multiple
-                  hidden
-                  onChange={(e) => {
-                    const files = e.target.files;
-                    if (files && files.length > 0) {
-                      void handleReceiptFilesUpload(files);
-                    }
-                    e.currentTarget.value = "";
-                  }}
-                />
-              </label>
-            </>
-          )}
-        </div>
+        {caps.can_post_journal && (
+          <div className="page-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setNewBillOpen(true)}
+              data-testid="new-vendor-bill-btn"
+            >
+              <Plus size={13} />
+              <span>New bill</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="subtabs" role="tablist">
@@ -1176,18 +1056,18 @@ export function MoneyOutView() {
           type="button"
           className={`subtab${subtab === "bills" ? " active" : ""}`}
           onClick={() => setSubtab("bills")}
-          title={`${countOf(bills.length, "bill")} · ${countOf(receiptCount, "receipt")}`}
         >
           <Receipt size={13} />
-          <span>Bills & Receipts ({bills.length + receiptCount})</span>
+          <span>Bills &amp; receipts</span>
         </button>
         <button
           type="button"
           className={`subtab${subtab === "checks" ? " active" : ""}`}
           onClick={() => setSubtab("checks")}
+          data-testid="tab-checks"
         >
           <Printer size={13} />
-          <span>Checks & Laser PDF ({liveChecks.length})</span>
+          <span>Checks</span>
         </button>
         <button
           type="button"
@@ -1196,7 +1076,7 @@ export function MoneyOutView() {
           data-testid="tab-vendors-payees"
         >
           <Users size={13} />
-          <span>Vendors &amp; Payees</span>
+          <span>Vendors</span>
         </button>
         {showLandedCostTab && (
           <button
@@ -1206,7 +1086,7 @@ export function MoneyOutView() {
             data-testid="tab-pos-landed-cost"
           >
             <Truck size={13} />
-            <span>POs & Landed Cost</span>
+            <span>POs &amp; landed cost</span>
           </button>
         )}
         <button
@@ -1216,22 +1096,34 @@ export function MoneyOutView() {
           data-testid="tab-1099-summary"
         >
           <Download size={13} />
-          <span>1099-NEC / 1099-MISC ({vendors1099.length})</span>
+          <span>1099s</span>
         </button>
       </div>
 
       {subtab === "bills" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <ReceiptInboxPanel
-            stagedPreviewReceipts={stagedReceipts}
-            coaAccounts={coaOptions}
-            onUploadFiles={handleReceiptFilesUpload}
-          />
-
           <div className="card">
             <div className="card-header">
-              <h2 className="card-title">Accounts Payable (GL 2100)</h2>
-              <span className="badge badge-neutral mono">{openBills.length} open</span>
+              <h2 className="card-title">Bills</h2>
+              <div className="card-header-side">
+                {openBills.length > 0 && (
+                  <span className="cell-muted">
+                    {countOf(openBills.length, "bill")} to pay ·{" "}
+                    {formatMoney(openBills.reduce((sum, b) => sum + parseDecimal(b.openAmount), 0))}
+                  </span>
+                )}
+                {caps.can_post_journal && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setNachaModalOpen(true)}
+                    data-testid="open-nacha-btn"
+                  >
+                    <Landmark size={13} />
+                    <span>ACH payment file</span>
+                  </button>
+                )}
+              </div>
             </div>
             <DataTable
               data={bills}
@@ -1254,7 +1146,6 @@ export function MoneyOutView() {
                     {
                       title: "Payable Details",
                       items: [
-                        { label: "AP Liability", value: "2100 Accounts Payable", mono: true },
                         { label: "Amount", value: formatMoney(bill.amount), mono: true },
                         { label: "Open Balance", value: formatMoney(bill.openAmount), mono: true },
                         { label: "GL Expense / Asset", value: formatGlLabel(bill.category), mono: true },
@@ -1269,6 +1160,8 @@ export function MoneyOutView() {
               searchPlaceholder="Search vendor bills…"
             />
           </div>
+
+          <ReceiptInboxPanel coaAccounts={coaOptions} />
         </div>
       )}
 
@@ -1276,29 +1169,12 @@ export function MoneyOutView() {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <form className="card" onSubmit={(e) => void handleWriteAndPrintCheck(e)}>
             <div className="card-header">
-              <h2 className="card-title">
-                <Printer size={14} />
-                <span>Write & Print 3-Part US Letter Laser Voucher Check</span>
-              </h2>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <span className="badge badge-teal mono">Check #{checkNumber}</span>
-                {caps.can_post_journal && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => setWriteCheckModalOpen(true)}
-                    data-testid="checks-tab-write-check-btn"
-                  >
-                    <Plus size={12} />
-                    <span>Write Check (Multi-Line Splits)</span>
-                  </button>
-                )}
-              </div>
+              <h2 className="card-title">Write a check</h2>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="form-grid">
                 <div className="field">
-                  <label htmlFor="chk-bank">Paying Bank Account</label>
+                  <label htmlFor="chk-bank">Pay from</label>
                   <select id="chk-bank" className="select mono" value={checkBankAccount} onChange={(e) => setCheckBankAccount(e.target.value)} data-testid="money-out-check-bank-select">
                     {bankAccountOptions.map((acct) => (
                       <option key={acct.code} value={acct.code}>{acct.code} — {acct.name}</option>
@@ -1308,8 +1184,8 @@ export function MoneyOutView() {
                 <div className="field">
                   <label htmlFor="chk-stock">Check Stock</label>
                   <select id="chk-stock" className="select" value={checkStock} onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")} data-testid="money-out-check-stock-select">
-                    <option value="preprinted">Pre-Printed Check Stock (data only)</option>
-                    <option value="blank">Blank Check Stock (with guides)</option>
+                    <option value="preprinted">Pre-printed checks</option>
+                    <option value="blank">Blank check stock</option>
                   </select>
                 </div>
                 <div className="field">
@@ -1321,24 +1197,24 @@ export function MoneyOutView() {
                   <input id="chk-offset-y" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetY} onChange={(e) => { setCheckOffsetY(e.target.value); try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-y-input" />
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-num">Check #</label>
+                  <label htmlFor="chk-num">Check number</label>
                   <input id="chk-num" className="input mono" value={checkNumber} onChange={(e) => setCheckNumber(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-date">Check Date</label>
+                  <label htmlFor="chk-date">Date</label>
                   <input id="chk-date" type="date" className="input mono" value={checkDate} onChange={(e) => setCheckDate(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-payee">Pay to the Order Of</label>
+                  <label htmlFor="chk-payee">Pay to the order of</label>
                   <input id="chk-payee" className="input" placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} value={checkPayee} onChange={(e) => setCheckPayee(e.target.value)} required />
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-amt">Amount ($)</label>
+                  <label htmlFor="chk-amt">Amount</label>
                   <input id="chk-amt" className="input mono num" value={selectedBillsForCheck.length > 0 ? effectiveCheckAmount : checkAmount} readOnly={selectedBillsForCheck.length > 0} onChange={(e) => setCheckAmount(e.target.value)} required />
                 </div>
                 {selectedBillsForCheck.length === 0 && (
                   <div className="field">
-                    <label htmlFor="chk-exp-gl">Direct Expense / Asset GL</label>
+                    <label htmlFor="chk-exp-gl">Category account</label>
                     <input id="chk-exp-gl" className="input mono" value={checkExpenseAccount} onChange={(e) => setCheckExpenseAccount(e.target.value)} />
                   </div>
                 )}
@@ -1351,7 +1227,7 @@ export function MoneyOutView() {
               {openBills.length > 0 && (
                 <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
                   <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
-                    Apply Check to Open AP Bills (GL 2100 Settlement — Optional)
+                    Pay these bills with this check
                     {selectedCheckVendorName && (
                       <span style={{ fontWeight: 500, color: "var(--text-muted)" }}>
                         {" "}· Locked to {selectedCheckVendorName} (one vendor per check)
@@ -1412,7 +1288,7 @@ export function MoneyOutView() {
                   data-testid="write-print-check-btn"
                 >
                   <Printer size={13} />
-                  <span>{writingCheck ? "Posting & Downloading PDF…" : "Write Check & Download Laser PDF"}</span>
+                  <span>{writingCheck ? "Writing check…" : "Write and print check"}</span>
                 </button>
                 <button
                   type="button"
@@ -1422,7 +1298,7 @@ export function MoneyOutView() {
                   data-testid="money-out-check-alignment-test-btn"
                 >
                   <Printer size={12} />
-                  <span>{printingAlignmentTest ? "Building…" : "Alignment Test Print"}</span>
+                  <span>{printingAlignmentTest ? "Preparing…" : "Print alignment test"}</span>
                 </button>
               </div>
             </div>
@@ -1431,7 +1307,7 @@ export function MoneyOutView() {
           {liveAuthenticated && (
             <div className="card">
               <div className="card-header">
-                <h2 className="card-title">Check Register ({liveChecks.length})</h2>
+                <h2 className="card-title">Checks written</h2>
                 <button
                   type="button"
                   className="btn"
@@ -1440,17 +1316,17 @@ export function MoneyOutView() {
                   data-testid="money-out-batch-print-btn"
                 >
                   <Printer size={12} />
-                  <span>{batchPrintingChecks ? "Building PDF…" : "Batch Print Open Checks"}</span>
+                  <span>{batchPrintingChecks ? "Preparing…" : "Print unprinted checks"}</span>
                 </button>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
-                      <th>Check #</th>
+                      <th>Check</th>
                       <th>Date</th>
                       <th>Payee</th>
-                      <th>Bank GL</th>
+                      <th>Account</th>
                       <th className="align-right">Amount</th>
                       <th>Status</th>
                       <th className="align-right">Actions</th>
@@ -1469,19 +1345,18 @@ export function MoneyOutView() {
                     ) : (
                       liveChecks.map((c) => (
                         <tr key={c.check_id}>
-                          <td className="mono" style={{ fontWeight: 700 }}>
-                            #{c.check_number}
-                          </td>
-                          <td className="mono date-cell">{c.date}</td>
-                          <td>{c.payee_name}</td>
-                          <td>{formatGlLabel(c.bank_account_code)}</td>
-                          <td className="align-right money">{formatMoney(c.total_amount)}</td>
-                          <td>
-                            <span className={`badge ${c.status === "voided" ? "badge-red" : c.status === "cleared" ? "badge-green" : "badge-teal"}`}>
-                              {formatStatusLabel(c.status)}
+                          <td className="num" data-label="Check">{c.check_number}</td>
+                          <td className="num date-cell" data-label="Date">{formatShortDate(c.date, true)}</td>
+                          <td className="lead-on-phone">{c.payee_name}</td>
+                          <td data-label="Account">{formatGlLabel(c.bank_account_code)}</td>
+                          <td className="align-right money" data-label="Amount">{formatMoney(c.total_amount)}</td>
+                          <td data-label="Status">
+                            <span className={`status-signal ${c.status === "voided" ? "err" : c.status === "cleared" ? "ok" : "neutral"}`}>
+                              <span className="dot" />
+                              <span>{formatStatusLabel(c.status)}</span>
                             </span>
                           </td>
-                          <td className="align-right">
+                          <td className="align-right row-actions">
                             <RowActionMenu
                               menuLabel={`Actions for check #${c.check_number}`}
                               primary={{ label: "Print PDF", onClick: () => reprintCheckRow(c, checkStock) }}
@@ -1512,7 +1387,7 @@ export function MoneyOutView() {
       )}
 
       {subtab === "vendors" && (
-        <ContactsBookPanel kind="vendors" title="Vendors & Payees" />
+        <ContactsBookPanel kind="vendors" title="Vendors" />
       )}
 
       {subtab === "landed" && showLandedCostTab && (
@@ -1768,12 +1643,13 @@ export function MoneyOutView() {
                         </td>
                         <td data-label="Category" className="mono">{v.category}</td>
                         <td data-label="W-9 Status">
-                          <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-red"}`} data-testid={`w9-status-${v.id}`}>
-                            {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
+                          <span className={`status-signal ${v.w9OnFile ? "ok" : "err"}`} data-testid={`w9-status-${v.id}`}>
+                            <span className="dot" />
+                            <span>{v.w9OnFile ? "W-9 on file" : "Missing W-9"}</span>
                           </span>
                         </td>
                         <td data-label="YTD Reportable" className="align-right money">{formatMoney(v.amount)}</td>
-                        <td data-label="Filing Status"><span className="badge badge-amber">{v.boxLabel}</span></td>
+                        <td data-label="Filing Status">{v.boxLabel}</td>
                       </tr>
                     ))
                   )}
@@ -1788,7 +1664,7 @@ export function MoneyOutView() {
                 <h2 className="card-title" data-testid="1099-below-threshold-heading">
                   Below {threshold1099Label} Reporting Threshold ({belowThreshold1099.length})
                 </h2>
-                <span className="badge badge-neutral">Tracked · No Filing Required</span>
+                <span className="cell-muted">No 1099 needed</span>
               </div>
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
@@ -1805,8 +1681,9 @@ export function MoneyOutView() {
                       <tr key={`below-${v.id}`}>
                         <td style={{ fontWeight: 550 }}>{v.vendor}</td>
                         <td data-label="W-9 Status">
-                          <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-amber"}`}>
-                            {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
+                          <span className={`status-signal ${v.w9OnFile ? "ok" : "warn"}`}>
+                            <span className="dot" />
+                            <span>{v.w9OnFile ? "W-9 on file" : "Missing W-9"}</span>
                           </span>
                         </td>
                         <td data-label="Cash / Check / ACH" className="align-right money">{formatMoney(v.amount)}</td>
@@ -1827,7 +1704,7 @@ export function MoneyOutView() {
                 <h2 className="card-title">
                   Excluded Corporate Vendors ({excludedCorporate1099.length})
                 </h2>
-                <span className="badge badge-neutral">IRS C-Corp / S-Corp Exempt</span>
+                <span className="cell-muted">Corporations don't get 1099s</span>
               </div>
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
@@ -1871,7 +1748,6 @@ export function MoneyOutView() {
           void queryClient.invalidateQueries({ queryKey: ["finance-1099-iris-preview", activeTenant] });
         }}
       />
-      <CheckbookWriteCheckModal open={writeCheckModalOpen} onClose={() => setWriteCheckModalOpen(false)} defaultBankAccount={checkBankAccount} bankAccounts={bankAccountOptions} allAccounts={checkbookCoaOptions} />
       <VoidCheckConfirmModal target={voidCheckTarget} onClose={() => setVoidCheckTarget(null)} />
     </>
   );

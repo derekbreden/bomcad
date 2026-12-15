@@ -59,29 +59,28 @@ test.describe("Devon Lawn — 1-Click Friday Batch (42), Banking 1120/Split/Unma
     await expect(homeDepotRow.getByRole("button", { name: /Split/i })).toBeVisible();
 
     // 3. Open Create Company / Tenant modal from Scope switcher -> verify all 6 Business Profiles
-    await page.getByRole("button", { name: "Create Company or Tenant" }).click();
-    const tenantDialog = page.getByRole("dialog", { name: "Create Company or Tenant" });
+    await page.getByRole("button", { name: "Add a company" }).click();
+    const tenantDialog = page.getByRole("dialog", { name: "Add a company" });
     await expect(tenantDialog).toBeVisible();
 
     const expectedProfiles = [
-      "Farm / Agriculture",
-      "Local Service",
-      "General SMB",
-      "Hardware / D2C",
-      "CNC Job Shop",
-      "Enterprise Multi-Plant",
+      "Farm",
+      "Field service",
+      "Small business",
+      "Hardware product",
+      "CNC job shop",
+      "Manufacturer with several plants",
     ];
     for (const profileLabel of expectedProfiles) {
       await expect(tenantDialog).toContainText(profileLabel);
     }
 
     // Select Local Service profile and verify provisioning works smoothly
-    await tenantDialog.getByRole("button", { name: /Local Service/i }).click();
-    await tenantDialog.getByLabel("Company Legal Name").fill("Devon Lawn & Turf LLC");
-    await expect(tenantDialog.getByLabel(/Workspace ID/i)).toHaveValue("devon-lawn-turf-llc");
-    await tenantDialog.getByRole("button", { name: /Create Company/i }).click();
+    await tenantDialog.getByRole("radio", { name: /^Field service/ }).click();
+    await tenantDialog.getByLabel("Company name").fill("Devon Lawn & Turf LLC");
+    await tenantDialog.getByRole("button", { name: "Add company" }).click();
 
     await expect(tenantDialog).toHaveCount(0);
-    await expect(page.locator(".sidebar-level2")).toContainText("devon-lawn-turf-llc");
+    await expect(page.locator(".sidebar-level2")).toContainText("Devon Lawn & Turf LLC");
   });
 });

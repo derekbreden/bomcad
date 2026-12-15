@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Play, ShoppingCart } from "lucide-react";
 import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { parseDecimal, todayIsoDate, countOf } from "../../lib/format";
+import { countOf, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
 import { useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -151,10 +151,10 @@ export function WoReleaseModal({
       }
       pushToast({
         tone: hasMissingParts ? "warn" : "ok",
-        title: `Released Work Order ${job.workOrderId}`,
+        title: `Released ${job.workOrderId}`,
         detail: hasMissingParts
-          ? `Released with missing-parts override (${countOf(missingCount, "component")} still short).`
-          : `All components verified available — ready for shop-floor kitting and execution.`,
+          ? `Released short: ${countOf(missingCount, "part")} still to come.`
+          : "Every part is in stock, so the shop can kit it.",
       });
       onClose();
     } catch (err) {
@@ -168,11 +168,9 @@ export function WoReleaseModal({
     <DrawerModal
       open={Boolean(job)}
       onClose={onClose}
-      title={job ? `Release & Missing-Parts Check · ${job.workOrderId}` : "Release Work Order"}
+      title={job ? `Release ${job.workOrderId}` : "Release Work Order"}
       subtitle={
-        job
-          ? `${job.partId} · Qty ${job.targetQty} EA${job.dueDate ? ` · Due ${job.dueDate}` : ""} · Live material availability gate`
-          : undefined
+        job ? `${job.partId} · ${job.targetQty} ea${job.dueDate ? ` · due ${formatShortDate(job.dueDate)}` : ""}` : undefined
       }
       variant="modal"
       width="lg"
@@ -211,7 +209,7 @@ export function WoReleaseModal({
               className="btn btn-primary"
               data-testid="wo-confirm-release-btn"
               disabled={!canRelease}
-              title={!canReleaseCap ? "Requires production release capability" : undefined}
+              title={!canReleaseCap ? "Only production planners can release work orders." : undefined}
             >
               <Play size={13} />
               <span>

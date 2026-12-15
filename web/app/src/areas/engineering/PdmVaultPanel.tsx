@@ -344,12 +344,15 @@ export function PdmVaultPanel({
     return map;
   }, [membersQuery.data?.members]);
 
+  // The state filter shows only when the files in view differ in state.
+  const showStateFilter = new Set(scopeFiles.map((f) => resolvePdmStateMeta(f.pdm_state).norm)).size > 1;
+  const effectiveStateFilter = showStateFilter ? stateFilter : "all";
   const filteredFiles = useMemo(
     () =>
-      stateFilter === "all"
+      effectiveStateFilter === "all"
         ? scopeFiles
-        : scopeFiles.filter((f) => resolvePdmStateMeta(f.pdm_state).norm === stateFilter),
-    [scopeFiles, stateFilter],
+        : scopeFiles.filter((f) => resolvePdmStateMeta(f.pdm_state).norm === effectiveStateFilter),
+    [scopeFiles, effectiveStateFilter],
   );
 
   const refreshFiles = async () => {
@@ -594,7 +597,7 @@ export function PdmVaultPanel({
         detail: `${uploaded.doc_number ? `Doc ${uploaded.doc_number} · ` : ""}${formatRevDisplay(uploaded.revision || "A")} · ${formatPdmState(uploaded.pdm_state)}${trimmedEcoId ? ` · ${trimmedEcoId}` : ""}`,
       });
     } catch (err) {
-      reportApiError("PDM Vault upload", err);
+      reportApiError("Upload file", err);
     } finally {
       setUploading(false);
     }
@@ -613,10 +616,11 @@ export function PdmVaultPanel({
         <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
           <h2 className="card-title">
             <FileText size={14} />
-            <span>PDM Vault &amp; Controlled Drawings</span>
+            <span>Drawings and models</span>
           </h2>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <div className="chip-group" role="group" aria-label="Filter PDM files by state">
+            {showStateFilter && (
+            <div className="chip-group" role="group" aria-label="Filter files by state">
               {(
                 [
                   { id: "all", label: `All (${scopeFiles.length})` },
@@ -637,6 +641,7 @@ export function PdmVaultPanel({
                 </button>
               ))}
             </div>
+            )}
             {selectedPartId && (
               <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: "var(--fs-xs)", cursor: "pointer", color: "var(--ink-secondary)" }}>
                 <input
@@ -661,7 +666,7 @@ export function PdmVaultPanel({
                 }}
               >
                 <Upload size={13} />
-                <span>Upload File</span>
+                <span>Upload file</span>
               </button>
             )}
           </div>
@@ -677,10 +682,10 @@ export function PdmVaultPanel({
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
-                  <th>Document &amp; File</th>
+                  <th>Document</th>
                   <th>Revision</th>
                   <th>Lifecycle</th>
                   <th>Lock</th>
@@ -880,7 +885,7 @@ export function PdmVaultPanel({
                         })
                       }
                     >
-                      <td>
+                      <td className="lead-on-phone">
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           {f.doc_number && (
                             <span className="mono cell-focal" style={{ color: "var(--accent-ink)" }}>
@@ -888,7 +893,7 @@ export function PdmVaultPanel({
                             </span>
                           )}
                           <span className="cell-focal">{f.filename}</span>
-                          {f.linked_entity_id && <RecordLink kind="part" id={f.linked_entity_id} />}
+                          {f.linked_entity_id && f.linked_entity_id !== selectedPartId && <RecordLink kind="part" id={f.linked_entity_id} />}
                         </div>
                         <div className="cell-muted" style={{ fontSize: "var(--fs-xs)" }}>
                           {(f.size_bytes / 1024).toFixed(1)} KB
@@ -901,10 +906,10 @@ export function PdmVaultPanel({
                           )}
                         </div>
                       </td>
-                      <td className="mono nowrap" data-testid={`pdm-rev-${f.file_id}`}>
+                      <td className="mono nowrap" data-label="Revision" data-testid={`pdm-rev-${f.file_id}`}>
                         {revText}
                       </td>
-                      <td>
+                      <td data-label="Lifecycle">
                         <span
                           className={`status-signal ${st.signalClass}`}
                           data-testid={`pdm-state-badge-${f.file_id}`}
@@ -913,7 +918,7 @@ export function PdmVaultPanel({
                           <span>{st.label}</span>
                         </span>
                       </td>
-                      <td>
+                      <td data-label="Lock">
                         {isCheckedOut ? (
                           <span className="status-signal warn" data-testid={`pdm-checked-out-${f.file_id}`}>
                             <Lock size={12} />
@@ -922,18 +927,16 @@ export function PdmVaultPanel({
                         ) : st.norm === "released" ? (
                           <span className="status-signal neutral" data-testid={`pdm-locked-released-${f.file_id}`}>
                             <Lock size={12} />
-                            <span>Locked (Released)</span>
+                            <span>Locked</span>
                           </span>
                         ) : st.norm === "obsolete" ? (
                           <span className="status-signal neutral" data-testid={`pdm-locked-obsolete-${f.file_id}`}>
                             <Lock size={12} />
-                            <span>Locked (Obsolete)</span>
+                            <span>Locked</span>
                           </span>
-                        ) : (
-                          <span className="cell-muted">Available</span>
-                        )}
+                        ) : null}
                       </td>
-                      <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                      <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
                         <RowActionMenu
                           primary={primary}
                           secondary={secondary}
@@ -1330,7 +1333,7 @@ export function PdmVaultPanel({
             />
           </label>
           <label className="field">
-            <span>Replace File Bytes (optional)</span>
+            <span>New version of the file (optional)</span>
             <input
               type="file"
               className="input"

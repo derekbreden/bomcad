@@ -113,16 +113,21 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   const [custEmail, setCustEmail] = useState("");
   const [custPhone, setCustPhone] = useState("");
   const [custTaxZone, setCustTaxZone] = useState("KS-OVERLAND-PARK");
-  const [propLabel, setPropLabel] = useState("Primary Residence");
+  const [propLabel, setPropLabel] = useState("");
   const [propStreet, setPropStreet] = useState("");
-  const [propCity, setPropCity] = useState("Overland Park");
-  const [propState, setPropState] = useState("KS");
-  const [propZip, setPropZip] = useState("66210");
-  const [propSqft, setPropSqft] = useState("12500");
+  const [propCity, setPropCity] = useState("");
+  const [propState, setPropState] = useState("");
+  const [propZip, setPropZip] = useState("");
+  const [propSqft, setPropSqft] = useState("");
   const [propGateCode, setPropGateCode] = useState("");
   const [propDogWarning, setPropDogWarning] = useState(false);
-  const [propMowHeight, setPropMowHeight] = useState("3.5");
+  const [propMowHeight, setPropMowHeight] = useState("");
   const [propNotes, setPropNotes] = useState("");
+  const [billToProperty, setBillToProperty] = useState(true);
+  const [billStreet, setBillStreet] = useState("");
+  const [billCity, setBillCity] = useState("");
+  const [billState, setBillState] = useState("");
+  const [billZip, setBillZip] = useState("");
 
   // Recurring Route form state
   const [routeId, setRouteId] = useState(() => `RT-${Date.now().toString().slice(-4)}`);
@@ -166,18 +171,55 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     ]);
   };
 
+  const openNewCustomer = () => {
+    setCustId(`CUST-${Date.now().toString().slice(-4)}`);
+    setCustName("");
+    setCustEmail("");
+    setCustPhone("");
+    setPropLabel("");
+    setPropStreet("");
+    setPropCity("");
+    setPropState("");
+    setPropZip("");
+    setPropSqft("");
+    setPropGateCode("");
+    setPropDogWarning(false);
+    setPropMowHeight("");
+    setPropNotes("");
+    setBillToProperty(true);
+    setBillStreet("");
+    setBillCity("");
+    setBillState("");
+    setBillZip("");
+    setCustomerDrawerOpen(true);
+  };
+
   const handleUpsertCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    const billing = billToProperty
+      ? { street: propStreet, city: propCity, state: propState, postal_code: propZip }
+      : { street: billStreet, city: billCity, state: billState, postal_code: billZip };
+    const billingAddress =
+      billing.street.trim() || billing.city.trim() || billing.postal_code.trim()
+        ? {
+            street: billing.street.trim(),
+            city: billing.city.trim(),
+            state: billing.state.trim().toUpperCase(),
+            postal_code: billing.postal_code.trim(),
+            country_iso2: "US",
+          }
+        : undefined;
     const payload = {
       customer_id: custId.trim() || `CUST-${Date.now().toString().slice(-4)}`,
       name: custName.trim() || "Service Customer",
       email: custEmail.trim() || undefined,
       phone: custPhone.trim() || undefined,
       default_tax_zone: custTaxZone.trim() || undefined,
+      ...(billingAddress ? { billing_address: billingAddress } : {}),
       properties: [
         {
           property_id: "PROP-01",
-          label: propLabel.trim() || "Primary Property",
+          label: propLabel.trim() || "Property",
           street: propStreet.trim(),
           city: propCity.trim(),
           state: propState.trim(),
@@ -194,11 +236,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Saved Service Customer ${payload.name}`,
-        detail: `${propCity}, ${propState} (${custTaxZone}) — Preview mode.`,
-      });
+      pushToast({ tone: "info", title: "Connect to your company to save customers" });
       setCustomerDrawerOpen(false);
       return;
     }
@@ -209,11 +247,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       await invalidateCrm();
       setRouteCustId(payload.customer_id);
       setRoutePropId(payload.properties[0].property_id);
-      pushToast({
-        tone: "ok",
-        title: `Saved Service Customer ${payload.name}`,
-        detail: `${payload.properties[0].label} · Tax Zone ${custTaxZone}`,
-      });
+      pushToast({ tone: "ok", title: `Saved ${payload.name}` });
       setCustomerDrawerOpen(false);
     } catch (err) {
       reportApiError("Save service customer", err);
@@ -241,11 +275,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Saved the ${payload.name} route`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       setRouteDrawerOpen(false);
       return;
     }
@@ -273,11 +303,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Shifted ${countOf(routes.length, "route")} forward +1 day for rainout`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return;
     }
     setSubmitting(true);
@@ -311,7 +337,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
     }
   };
 
-  /** C7: Exact `books.service.visits.attach_photo` request `{ visit_id, filename, mime_type, content_base64 }`. */
+  /** Attaches a proof-of-service photo to a visit. */
   const handleAttachVisitProofPhoto = async (visitId: string, file: File | null) => {
     if (!file) return;
     setAttachingVisitId(visitId);
@@ -351,10 +377,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => {
-                setCustId(`CUST-${Date.now().toString().slice(-4)}`);
-                setCustomerDrawerOpen(true);
-              }}
+              onClick={openNewCustomer}
               data-testid="add-service-customer-btn"
             >
               <Plus size={12} />
@@ -431,18 +454,16 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                       <td data-label="Field Access & Turf Notes">
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           {p.gate_code && (
-                            <span className="badge badge-neutral mono">
+                            <span>
                               <KeyRound size={10} /> Gate {p.gate_code}
                             </span>
                           )}
                           {p.dog_warning && (
-                            <span className="badge badge-amber">
-                              <Dog size={10} /> Dog Warning
+                            <span className="status-signal warn">
+                              <Dog size={10} /> Dog on the property
                             </span>
                           )}
-                          {p.mowing_height_in && (
-                            <span className="badge badge-teal mono">{p.mowing_height_in}&quot; cut</span>
-                          )}
+                          {p.mowing_height_in && <span>Cut at {p.mowing_height_in}&quot;</span>}
                           {p.lot_sqft && (
                             <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                               {Number(p.lot_sqft).toLocaleString()} sq ft
@@ -494,31 +515,22 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                       <td className="mono date-cell">{v.visit_date}</td>
                       <td data-label="Route">{routes.find((r) => r.route_id === v.route_id)?.name ?? "Route"}</td>
                       <td data-label="Status">
-                        <span
-                          className={`badge ${
-                            v.status === "completed"
-                              ? "badge-green"
+                        <span className={`status-signal ${v.status === "completed" ? "ok" : "neutral"}`}>
+                          <span className="dot" />
+                          <span>
+                            {v.status === "completed"
+                              ? "Done"
                               : v.status === "skipped_rain"
-                                ? "badge-blue"
-                                : "badge-amber"
-                          }`}
-                        >
-                          {v.status === "completed"
-                            ? "Completed"
-                            : v.status === "skipped_rain"
-                              ? "Rainout"
-                              : "Skipped (Gate)"}
+                                ? "Rained out"
+                                : "Skipped, gate locked"}
+                          </span>
                         </span>
                       </td>
                       <td data-label="Add-Ons" className="align-right money">
                         {addOnTotal > 0 ? formatMoney(addOnTotal) : "—"}
                       </td>
                       <td data-label="Invoice" className="mono">
-                        {v.billed_invoice_id ? (
-                          <span className="badge badge-green mono">{v.billed_invoice_id}</span>
-                        ) : (
-                          <span className="badge badge-neutral">Unbilled</span>
-                        )}
+                        {v.billed_invoice_id ? v.billed_invoice_id : <span className="cell-muted">Not billed yet</span>}
                       </td>
                       <td data-label="Proof Photo" className="align-right">
                         <label className="btn btn-ghost" style={{ cursor: "pointer" }}>
@@ -639,8 +651,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       <DrawerModal
         open={customerDrawerOpen}
         onClose={() => setCustomerDrawerOpen(false)}
-        title="Add / Update Service Customer & Property"
-        subtitle="Saves gate codes, dog warnings, turf height, and destination tax zone"
+        title="New service customer"
         width="lg"
         testId="service-customer-drawer"
         footer={
@@ -654,7 +665,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               className="btn btn-primary"
               disabled={submitting}
             >
-              {submitting ? "Saving…" : "Save Customer & Property"}
+              {submitting ? "Saving…" : "Save customer"}
             </button>
           </>
         }
@@ -666,7 +677,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         >
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="crm-cust-name">Customer Name</label>
+              <label htmlFor="crm-cust-name">Customer name</label>
               <input
                 id="crm-cust-name"
                 className="input"
@@ -699,16 +710,17 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="crm-prop-label">Property Label</label>
+              <label htmlFor="crm-prop-label">Property name</label>
               <input
                 id="crm-prop-label"
                 className="input"
+                placeholder="e.g. Home, Front office"
                 value={propLabel}
                 onChange={(e) => setPropLabel(e.target.value)}
               />
             </div>
             <div className="field">
-              <label htmlFor="crm-tax-zone">Tax Zone</label>
+              <label htmlFor="crm-tax-zone">Sales tax zone</label>
               <select
                 id="crm-tax-zone"
                 className="select mono"
@@ -718,8 +730,8 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                   setCustTaxZone(zone);
                   const preset = LOCAL_JURISDICTION_PRESETS.find((p) => p.id === zone);
                   if (preset) {
-                    setPropState(preset.state);
-                    setPropCity(preset.city);
+                    setPropState((prev) => prev || preset.state);
+                    setPropCity((prev) => prev || preset.city);
                   }
                 }}
               >
@@ -739,7 +751,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="crm-street">Street Address</label>
+              <label htmlFor="crm-street">Property street</label>
               <input
                 id="crm-street"
                 className="input"
@@ -778,7 +790,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="crm-gate">Gate Code</label>
+              <label htmlFor="crm-gate">Gate code</label>
               <input
                 id="crm-gate"
                 className="input mono"
@@ -788,7 +800,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               />
             </div>
             <div className="field">
-              <label htmlFor="crm-sqft">Lot Sq Ft</label>
+              <label htmlFor="crm-sqft">Lot size (sq ft)</label>
               <input
                 id="crm-sqft"
                 className="input mono num"
@@ -797,7 +809,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               />
             </div>
             <div className="field">
-              <label htmlFor="crm-mow-ht">Mowing Height (in)</label>
+              <label htmlFor="crm-mow-ht">Mowing height (in)</label>
               <input
                 id="crm-mow-ht"
                 className="input mono num"
@@ -811,12 +823,12 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                 checked={propDogWarning}
                 onChange={(e) => setPropDogWarning(e.target.checked)}
               />
-              <span>Dog Warning on Property</span>
+              <span>Dog on the property</span>
             </label>
           </div>
 
           <div className="field">
-            <label htmlFor="crm-prop-notes">Crew Notes</label>
+            <label htmlFor="crm-prop-notes">Notes for the crew</label>
             <input
               id="crm-prop-notes"
               className="input"
@@ -825,6 +837,56 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               onChange={(e) => setPropNotes(e.target.value)}
             />
           </div>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={billToProperty}
+              onChange={(e) => setBillToProperty(e.target.checked)}
+              data-testid="crm-bill-to-property"
+            />
+            <span>Send invoices to the property address</span>
+          </label>
+          {!billToProperty && (
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="crm-bill-street">Billing street</label>
+                <input
+                  id="crm-bill-street"
+                  className="input"
+                  value={billStreet}
+                  onChange={(e) => setBillStreet(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="crm-bill-city">City</label>
+                <input
+                  id="crm-bill-city"
+                  className="input"
+                  value={billCity}
+                  onChange={(e) => setBillCity(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="crm-bill-state">State</label>
+                <input
+                  id="crm-bill-state"
+                  className="input"
+                  value={billState}
+                  onChange={(e) => setBillState(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="crm-bill-zip">ZIP</label>
+                <input
+                  id="crm-bill-zip"
+                  className="input"
+                  value={billZip}
+                  onChange={(e) => setBillZip(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
         </form>
       </DrawerModal>
 

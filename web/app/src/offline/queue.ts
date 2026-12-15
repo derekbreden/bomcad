@@ -90,7 +90,7 @@ function normalizeVisitAddOnLine(line: VisitAddOnInput): VisitAddOnLine {
 function openOfflineDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
-      reject(new Error("IndexedDB is unavailable in this browser context"));
+      reject(new Error("This browser can't keep changes while offline."));
       return;
     }
     const req = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
@@ -103,7 +103,7 @@ function openOfflineDb(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed opening IndexedDB"));
+    req.onerror = () => reject(req.error ?? new Error("This browser couldn't open its offline storage."));
   });
 }
 
@@ -117,11 +117,11 @@ async function runTx<T>(
     const store = tx.objectStore(OFFLINE_STORE_NAME);
     const req = fn(store);
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB transaction failed"));
+    req.onerror = () => reject(req.error ?? new Error("This browser couldn't save the change offline."));
     tx.oncomplete = () => db.close();
     tx.onerror = () => {
       db.close();
-      reject(tx.error ?? new Error("IndexedDB transaction error"));
+      reject(tx.error ?? new Error("This browser couldn't save the change offline."));
     };
   });
 }
@@ -267,7 +267,7 @@ export async function flushOfflineQueue(
 function openRouteCacheDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
-      reject(new Error("IndexedDB is unavailable in this browser context"));
+      reject(new Error("This browser can't keep changes while offline."));
       return;
     }
     const req = indexedDB.open(ROUTE_CACHE_DB_NAME, ROUTE_CACHE_DB_VERSION);
@@ -278,7 +278,7 @@ function openRouteCacheDb(): Promise<IDBDatabase> {
       }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Failed opening route cache IndexedDB"));
+    req.onerror = () => reject(req.error ?? new Error("This browser couldn't open its offline storage."));
   });
 }
 
@@ -292,11 +292,11 @@ async function runRouteCacheTx<T>(
     const store = tx.objectStore(ROUTE_CACHE_STORE_NAME);
     const req = fn(store);
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("Route cache IndexedDB transaction failed"));
+    req.onerror = () => reject(req.error ?? new Error("This browser couldn't keep this page for offline use."));
     tx.oncomplete = () => db.close();
     tx.onerror = () => {
       db.close();
-      reject(tx.error ?? new Error("Route cache IndexedDB transaction error"));
+      reject(tx.error ?? new Error("This browser couldn't keep this page for offline use."));
     };
   });
 }

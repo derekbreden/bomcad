@@ -7,7 +7,6 @@ import {
   Landmark,
   Plus,
   Scale,
-  Sprout,
   Truck,
   Warehouse,
 } from "lucide-react";
@@ -673,18 +672,13 @@ export function FarmRegistersPanel() {
     ) {
       pushToast({
         tone: "warn",
-        title: "Select a linked deferred invoice before posting",
-        detail:
-          "Posting an unlinked manual journal entry bypasses AR settlement and can double-count accrual revenue.",
+        title: "Choose the deferred invoice this pays",
+        detail: "A payment posted without it would count the sale twice.",
       });
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Recorded Deferred Payment ${formatMoney(amt)} (${deferredPayContract.contract_id})`,
-      });
-      setDeferredPayContract(null);
+      pushToast({ tone: "info", title: "Connect to your company to record payments" });
       return;
     }
     setSubmitting(true);
@@ -730,10 +724,8 @@ export function FarmRegistersPanel() {
       ]);
       pushToast({
         tone: "ok",
-        title: `Recorded Deferred Payment (${formatMoney(amt)})`,
-        detail: invId
-          ? `Settled deferred invoice ${invId} into GL ${deferredPayBank} on ${deferredPayDate}.`
-          : `Posted deferred grain proceeds into GL ${deferredPayBank} / ${defaultCropRevenueAcct}.`,
+        title: `Recorded the ${formatMoney(amt)} deferred payment`,
+        detail: invId ? `Paid on ${formatShortDate(deferredPayDate, true)}` : undefined,
       });
       setDeferredPayContract(null);
     } catch (err) {
@@ -765,7 +757,7 @@ export function FarmRegistersPanel() {
     const shrink = Math.max(0, parseDecimal(tktShrinkBu));
     const net = Math.max(0, gross - shrink);
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded Scale Ticket ${tktId} (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setTicketModalOpen(false);
       return;
     }
@@ -813,7 +805,7 @@ export function FarmRegistersPanel() {
   const handleUpsertContract = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Saved Grain Contract ${ctrId} (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setContractModalOpen(false);
       return;
     }
@@ -859,7 +851,7 @@ export function FarmRegistersPanel() {
     const shrink = Math.max(0, parseDecimal(binDepShrinkBu));
     const net = Math.max(0, gross - shrink);
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Deposited ${net.toFixed(0)} bu into ${binDepBinId} (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setBinDepositOpen(false);
       return;
     }
@@ -896,7 +888,7 @@ export function FarmRegistersPanel() {
   const handleRecordPatronage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded the ${patrCoop.trim() || "co-op"} 1099-PATR (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setPatronageModalOpen(false);
       return;
     }
@@ -933,7 +925,7 @@ export function FarmRegistersPanel() {
   const handleRedeemEquity = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Redeemed ${redCoop.trim() || "co-op"} equity (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setRedeemModalOpen(false);
       return;
     }
@@ -969,7 +961,7 @@ export function FarmRegistersPanel() {
     const rate = parseDecimal(cccRate);
     const principal = bu * rate;
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded CCC Loan ${cccId} (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setCccModalOpen(false);
       return;
     }
@@ -1007,7 +999,7 @@ export function FarmRegistersPanel() {
     e.preventDefault();
     if (!settleLoanTarget) return;
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Settled CCC Loan ${settleLoanTarget.loan_id} (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setSettleLoanTarget(null);
       return;
     }
@@ -1046,7 +1038,7 @@ export function FarmRegistersPanel() {
       return;
     }
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Saved the ${leaseLandlordName.trim()} crop-share lease (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setLeaseModalOpen(false);
       return;
     }
@@ -1084,7 +1076,7 @@ export function FarmRegistersPanel() {
     e.preventDefault();
     if (!splitModalLease) return;
     if (!isLiveServerConnected) {
-      pushToast({ tone: "ok", title: `Recorded the ${splitModalLease.landlord_name} crop-share split (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to record this" });
       setSplitModalLease(null);
       return;
     }
@@ -1126,103 +1118,86 @@ export function FarmRegistersPanel() {
           <option key={b.bin_id} value={b.bin_id} />
         ))}
       </datalist>
-      {/* Header & Section Selector */}
-      <div className="card">
-        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-          <h2 className="card-title">
-            <Sprout size={14} />
-            <span>Farm Operations Registers (Schedule F &amp; Form 4835)</span>
-          </h2>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <TaxYearSelect
-              value={taxYear}
-              onChange={setTaxYear}
-              ariaLabel="Farm registers tax year"
-              testId="farm-registers-tax-year"
-            />
-          </div>
-        </div>
-        <div className="card-body" style={{ padding: "6px 12px" }}>
-          <div
-            className="subtabs"
-            role="tablist"
-            data-testid="farm-registers-tablist"
-            style={{ flexWrap: "nowrap", overflowX: "auto", gap: 12, margin: 0 }}
+      <div className="books-register-bar">
+        <div
+          className="subtabs"
+          role="tablist"
+          data-testid="farm-registers-tablist"
+          style={{ flexWrap: "nowrap" }}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "tickets"}
+            className={`subtab${tab === "tickets" ? " active" : ""}`}
+            onClick={() => setTab("tickets")}
+            data-testid="farm-tab-tickets"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "tickets"}
-              className={`subtab${tab === "tickets" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("tickets")}
-              data-testid="farm-tab-tickets"
-            >
-              <Truck size={12} />
-              <span>Scale Tickets ({tickets.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "contracts"}
-              className={`subtab${tab === "contracts" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("contracts")}
-              data-testid="farm-tab-contracts"
-            >
-              <FileSpreadsheet size={12} />
-              <span>Grain Contracts ({contracts.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "bins"}
-              className={`subtab${tab === "bins" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("bins")}
-              data-testid="farm-tab-bins"
-            >
-              <Warehouse size={12} />
-              <span>On-Farm Bins ({bins.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "patronage"}
-              className={`subtab${tab === "patronage" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("patronage")}
-              data-testid="farm-tab-patronage"
-            >
-              <Scale size={12} />
-              <span>1099-PATR &amp; Equity ({patronageList.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "ccc"}
-              className={`subtab${tab === "ccc" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("ccc")}
-              data-testid="farm-tab-ccc"
-            >
-              <Landmark size={12} />
-              <span>USDA CCC Loans ({cccLoans.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "crop_share"}
-              className={`subtab${tab === "crop_share" ? " active" : ""}`}
-              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
-              onClick={() => setTab("crop_share")}
-              data-testid="farm-tab-crop-share"
-            >
-              <Handshake size={12} />
-              <span>Crop-Share / Form 4835 ({leases.length})</span>
-            </button>
-          </div>
+            <Truck size={12} />
+            <span>Scale tickets</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "contracts"}
+            className={`subtab${tab === "contracts" ? " active" : ""}`}
+            onClick={() => setTab("contracts")}
+            data-testid="farm-tab-contracts"
+          >
+            <FileSpreadsheet size={12} />
+            <span>Grain contracts</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "bins"}
+            className={`subtab${tab === "bins" ? " active" : ""}`}
+            onClick={() => setTab("bins")}
+            data-testid="farm-tab-bins"
+          >
+            <Warehouse size={12} />
+            <span>Bins</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "patronage"}
+            className={`subtab${tab === "patronage" ? " active" : ""}`}
+            onClick={() => setTab("patronage")}
+            data-testid="farm-tab-patronage"
+          >
+            <Scale size={12} />
+            <span>Co-op patronage</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "ccc"}
+            className={`subtab${tab === "ccc" ? " active" : ""}`}
+            onClick={() => setTab("ccc")}
+            data-testid="farm-tab-ccc"
+          >
+            <Landmark size={12} />
+            <span>CCC loans</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "crop_share"}
+            className={`subtab${tab === "crop_share" ? " active" : ""}`}
+            onClick={() => setTab("crop_share")}
+            data-testid="farm-tab-crop-share"
+          >
+            <Handshake size={12} />
+            <span>Crop shares</span>
+          </button>
         </div>
+        <TaxYearSelect
+          value={taxYear}
+          onChange={setTaxYear}
+          ariaLabel="Farm registers tax year"
+          testId="farm-registers-tax-year"
+        />
       </div>
 
       {/* 1. Grain Scale Tickets Register */}
@@ -1249,14 +1224,14 @@ export function FarmRegistersPanel() {
             <table className="data-table stack-on-phone">
               <thead>
                 <tr>
-                  <th style={{ whiteSpace: "nowrap" }}>Date</th>
-                  <th>Ticket #</th>
-                  <th>Elevator / Buyer</th>
-                  <th>Commodity &amp; Contract</th>
-                  <th className="align-right">Net Bu</th>
-                  <th className="align-right">$/Bu</th>
+                  <th>Date</th>
+                  <th>Ticket</th>
+                  <th>Elevator or buyer</th>
+                  <th>Crop</th>
+                  <th className="align-right">Bushels</th>
+                  <th className="align-right">Price</th>
                   <th className="align-right">Deductions</th>
-                  <th className="align-right">Net Check</th>
+                  <th className="align-right">Net check</th>
                 </tr>
               </thead>
               <tbody>
@@ -1302,37 +1277,32 @@ export function FarmRegistersPanel() {
                         })
                       }
                     >
-                      <td className="mono" style={{ whiteSpace: "nowrap" }}>{t.date}</td>
-                      <td data-label="Ticket #" className="mono" style={{ fontWeight: 650 }}>{t.ticket_id}</td>
-                      <td data-label="Elevator / Buyer">
-                        <div>{t.elevator_name}</div>
+                      <td className="num nowrap" data-label="Date">{formatShortDate(t.date, true)}</td>
+                      <td className="num hide-on-phone">{t.ticket_id}</td>
+                      <td className="lead-on-phone">
+                        <div className="books-lead">
+                          <span className="cell-focal">{t.elevator_name}</span>
+                          <span className="books-lead-value money">{formatMoney(t.net_settlement_amount)}</span>
+                        </div>
                         {(t.enterprise_tag || t.field_tract) && (
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                            {[t.enterprise_tag, t.field_tract].filter(Boolean).join(" · ")}
-                          </div>
+                          <div className="cell-muted">{[t.enterprise_tag, t.field_tract].filter(Boolean).join(" · ")}</div>
                         )}
                       </td>
-                      <td data-label="Commodity & Contract">
-                        <span className="badge badge-neutral" style={{ textTransform: "capitalize" }}>
-                          {t.commodity} ({t.crop_year})
+                      <td data-label="Crop">
+                        <span style={{ textTransform: "capitalize" }}>
+                          {t.commodity} {t.crop_year}
                         </span>
-                        {t.contract_id && (
-                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            Ctr {t.contract_id}
-                          </div>
-                        )}
+                        {t.contract_id && <div className="cell-muted">Contract {t.contract_id}</div>}
                         {t.is_deferred_payment && (
-                          <span className="badge badge-amber" style={{ marginLeft: 4 }}>
-                            Deferred {t.deferred_payment_date}
-                          </span>
+                          <div className="cell-muted">Paid later, on {formatShortDate(t.deferred_payment_date, true)}</div>
                         )}
                       </td>
-                      <td data-label="Net Bu" className="align-right mono num">{t.net_bushels}</td>
-                      <td data-label="$/Bu" className="align-right money">${t.price_per_bushel}</td>
-                      <td data-label="Deductions" className="align-right money money-neg">
-                        {parseDecimal(t.total_deductions) > 0 ? `-${formatMoney(t.total_deductions)}` : "$0.00"}
+                      <td data-label="Bushels" className="align-right num">{t.net_bushels}</td>
+                      <td data-label="Price" className="align-right money">{formatMoney(t.price_per_bushel)}</td>
+                      <td data-label="Deductions" className="align-right money">
+                        {parseDecimal(t.total_deductions) > 0 ? `\u2212${formatMoney(t.total_deductions)}` : ""}
                       </td>
-                      <td data-label="Net Check" className="align-right money" style={{ fontWeight: 700 }}>
+                      <td className="align-right money hide-on-phone books-strong">
                         {formatMoney(t.net_settlement_amount)}
                       </td>
                     </tr>
@@ -1394,9 +1364,7 @@ export function FarmRegistersPanel() {
                         </div>
                       </td>
                       <td data-label="Type">
-                        <span className="badge badge-teal">
-                          {CONTRACT_KIND_LABELS[c.contract_kind] ?? c.contract_kind}
-                        </span>
+                        {CONTRACT_KIND_LABELS[c.contract_kind] ?? c.contract_kind}
                       </td>
                       <td data-label="Contracted Bu" className="align-right mono num">{c.contracted_bushels}</td>
                       <td data-label="Remaining Bu" className="align-right mono num" style={{ fontWeight: 650 }}>
@@ -1683,9 +1651,7 @@ export function FarmRegistersPanel() {
                         <td data-label="Pledged Bu" className="align-right mono num">{l.pledged_bushels}</td>
                         <td data-label="APR" className="align-right mono">{l.apr_percent}%</td>
                         <td data-label="Tax Election">
-                          <span className="badge badge-neutral">
-                            {l.tax_election.includes("77") ? "IRC §77 Income" : "Balance Sheet (2500)"}
-                          </span>
+                          {l.tax_election.includes("77") ? "Income when taken (§77)" : "A loan (2500)"}
                         </td>
                         <td data-label="Remaining Principal" className="align-right money" style={{ fontWeight: 700 }}>
                           {formatMoney(l.remaining_principal)}
@@ -1703,7 +1669,7 @@ export function FarmRegistersPanel() {
                               Settle / MLG / LDP
                             </button>
                           ) : (
-                            <span className="badge badge-green">Settled</span>
+                            <span className="cell-muted">Settled</span>
                           )}
                         </td>
                       </tr>
@@ -1808,12 +1774,8 @@ export function FarmRegistersPanel() {
                             {lease.operator_share_pct}% / {lease.landlord_share_pct}%
                           </td>
                           <td data-label="1099-MISC Status">
-                            <span
-                              className="badge badge-green"
-                              title="Crop-share rent paid in crop proceeds is exempt from Form 1099-MISC; landlord reports on IRS Form 4835."
-                              data-testid={`crop-share-exempt-badge-${lease.lease_id}`}
-                            >
-                              1099-MISC Exempt · {lease.tax_reporting_form || "Form 4835"}
+                            <span data-testid={`crop-share-exempt-badge-${lease.lease_id}`}>
+                              No 1099-MISC; the landlord files {lease.tax_reporting_form || "Form 4835"}
                             </span>
                           </td>
                           <td data-label="Landlord Net (4835)" className="align-right money" style={{ fontWeight: 700 }}>
@@ -1873,10 +1835,8 @@ export function FarmRegistersPanel() {
                           </div>
                         </td>
                         <td data-label="Kind & Description">
-                          <span className="badge badge-neutral" style={{ marginRight: 6 }}>
-                            {sp.entry_kind === "grain_sale" ? "Grain Sale" : "Shared Input"}
-                          </span>
-                          {sp.item_description}
+                          <div>{sp.item_description}</div>
+                          <div className="cell-muted">{sp.entry_kind === "grain_sale" ? "Grain sale" : "Shared input"}</div>
                         </td>
                         <td data-label="Total" className="align-right money">{formatMoney(sp.total_amount)}</td>
                         <td data-label="Operator Share" className="align-right money">{formatMoney(sp.operator_amount)}</td>
@@ -2034,8 +1994,7 @@ export function FarmRegistersPanel() {
       <DrawerModal
         open={contractModalOpen}
         onClose={() => setContractModalOpen(false)}
-        title="Add / Update Grain Marketing Contract"
-        subtitle="Supports IRC § 453 deferred payment (installment sale), cash forward, basis, and hedge-to-arrive contracts."
+        title="Grain contract"
         width="md"
         testId="farm-contract-modal"
         footer={
@@ -2622,8 +2581,8 @@ export function FarmRegistersPanel() {
       <DrawerModal
         open={Boolean(deferredPayContract)}
         onClose={() => setDeferredPayContract(null)}
-        title={`Record Deferred Payment — ${deferredPayContract?.contract_id ?? ""}`}
-        subtitle="Posts cash receipt into the chosen bank account for an IRC § 453 deferred grain contract."
+        title="Record a deferred payment"
+        subtitle={deferredPayContract ? `${deferredPayContract.buyer_name}, contract ${deferredPayContract.contract_id}` : undefined}
         width="md"
         testId="farm-deferred-payment-modal"
         footer={
@@ -2731,19 +2690,18 @@ export function FarmRegistersPanel() {
           </div>
           {deferredLookupLoading && !deferredPayInvoiceId.trim() && (
             <div className="banner banner-info">
-              <span>Checking all-year deferred grain deliveries and open AR invoices…</span>
+              <span>Looking for this contract&apos;s deferred deliveries…</span>
             </div>
           )}
           {deferredPayInvoiceId.trim().length > 0 && (
             <div className="banner banner-info" data-testid="farm-deferred-invoice-banner">
               <span>
-                Settles the deferred{" "}
+                Records this as{" "}
                 <strong>
                   {activeDeferredCandidates.find((c) => c.invoiceId === deferredPayInvoiceId.trim())
                     ?.customerName ?? deferredPayContract?.buyer_name}
-                </strong>{" "}
-                delivery via AR payment receipt (clears GL 1200 AR and preserves Cash-Basis gross-up and IRC § 77
-                basis relief).
+                </strong>
+                &apos;s payment on the deferred delivery, so the sale is income in the year it&apos;s paid.
               </span>
             </div>
           )}
@@ -2754,29 +2712,17 @@ export function FarmRegistersPanel() {
               style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}
             >
               <div>
-                <strong>Deferred AR invoice settlement bypassed:</strong>{" "}
                 {openDeferredCandidates.length > 0 ? (
                   <>
-                    An open deferred delivery to {openDeferredCandidates[0].customerName} is waiting on this
-                    contract. Posting a raw manual{" "}
-                    <span className="mono">
-                      Dr {deferredPayBank} / Cr {defaultCropRevenueAcct}
-                    </span>{" "}
-                    journal entry will double-count accrual revenue, leave Accounts Receivable overstated, and
-                    omit Cash-Basis settlement gross-up and IRC § 77 basis relief. Select the deferred invoice
-                    above to settle it cleanly.
+                    <strong>{openDeferredCandidates[0].customerName}&apos;s deferred delivery is still unpaid.</strong>{" "}
+                    Choose its invoice above. A payment posted straight to account {defaultCropRevenueAcct} would
+                    count the sale twice and leave the invoice open.
                   </>
                 ) : (
                   <>
-                    This contract already has{" "}
-                    <span className="mono">{deferredPayContract?.delivered_bushels} bu</span> delivered.
-                    Posting a raw manual{" "}
-                    <span className="mono">
-                      Dr {deferredPayBank} / Cr {defaultCropRevenueAcct}
-                    </span>{" "}
-                    entry without a linked <span className="mono">GRAIN-DEF-*</span> invoice can double-count
-                    accrual revenue, leave AR overstated, and omit Cash-Basis gross-up and IRC § 77 basis
-                    relief.
+                    <strong>{deferredPayContract?.delivered_bushels} bu are delivered on this contract.</strong> A
+                    payment posted straight to account {defaultCropRevenueAcct} without its invoice would count the
+                    sale twice.
                   </>
                 )}
               </div>
@@ -2787,10 +2733,7 @@ export function FarmRegistersPanel() {
                   onChange={(e) => setDeferredPayAllowManual(e.target.checked)}
                   data-testid="farm-deferred-manual-override-checkbox"
                 />
-                <span>
-                  I understand this skips deferred AR invoice settlement and may double-count accrual revenue —
-                  post manual Dr {deferredPayBank} / Cr {defaultCropRevenueAcct} entry anyway
-                </span>
+                <span>Post it straight to account {defaultCropRevenueAcct} anyway</span>
               </label>
             </div>
           )}

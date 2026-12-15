@@ -10,10 +10,7 @@ import {
   Lock,
   Play,
   Plus,
-  Settings2,
-  ShieldAlert,
   Trash2,
-  Users,
   Wrench,
 } from "lucide-react";
 import { BomcadApiError, bomcadApi } from "../../api/client";
@@ -24,6 +21,7 @@ import {
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
+import { RowActionMenu } from "../../components/RowActionMenu";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatStatusLabel } from "../../lib/enumLabels";
@@ -377,7 +375,7 @@ function parseLiveHanaEcms(raw: Record<string, unknown> | undefined): Normalized
   }
 
   return reportsRaw.map((rep) => {
-    const aennr = String(rep.aennr ?? "ECM-LIVE");
+    const aennr = String(rep.aennr ?? "—");
     const datuv = String(rep.datuv ?? "—");
     const material = String(rep.primary_part_id ?? rep.material ?? "—");
     const plant = String(rep.plant ?? "—");
@@ -412,7 +410,7 @@ function parseLiveHanaEcms(raw: Record<string, unknown> | undefined): Normalized
       rep.findings,
     )
       ? (rep.findings as Array<Record<string, unknown>>).map((f) => ({
-          code: String(f.code ?? "ECM-FINDING"),
+          code: String(f.code ?? ""),
           objectId: String(f.object_id ?? ""),
           message: String(f.message ?? ""),
         }))
@@ -438,8 +436,8 @@ function parseLiveHanaEcms(raw: Record<string, unknown> | undefined): Normalized
             cutoverCost: formatMoney("0", ccy),
             replacementCastingsQty: parseDecimal(String(wo.replacement_casting_qty ?? "0")),
             reworkInPlaceQty: parseDecimal(String(wo.rework_in_place_qty ?? "0")),
-            alertCode: errCodes[0] ?? (wo.stale_order_rev_flag ? "ECM-STALE-ORDER-REV" : null),
-            disposition: String(wo.rationale ?? "Evaluated against active work order cutover."),
+            alertCode: errCodes[0] ?? (wo.stale_order_rev_flag ? "On the old revision" : null),
+            disposition: String(wo.rationale ?? ""),
           };
         })
       : [];
@@ -842,7 +840,7 @@ export function ChangesEcoView() {
     retry: false,
   });
   useQueryErrorToast(
-    "HANA PLM query",
+    "SAP product records",
     hanaPlmQuery.error,
     liveAuthenticated && showHanaEcm && subtab === "hana-ecm",
   );
@@ -893,23 +891,6 @@ export function ChangesEcoView() {
     () => otherVaultFiles.filter((f) => isEligibleAfterFile(f, beforeFileId, fromRev)),
     [beforeFileId, fromRev, otherVaultFiles],
   );
-  const liveCadFiles = useMemo<TenantFileMeta[]>(() => {
-    const base = liveVaultFiles.filter(
-      (f) => isLocalDirectCadFormat(f.filename) || requiresServerCadConversion(f.filename),
-    );
-    const pLower = partId.trim().toLowerCase();
-    if (!pLower) return base;
-    return [...base].sort((a, b) => {
-      const aMatch =
-        (a.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
-        a.filename.toLowerCase().includes(pLower);
-      const bMatch =
-        (b.linked_entity_id ?? "").trim().toLowerCase() === pLower ||
-        b.filename.toLowerCase().includes(pLower);
-      if (aMatch !== bMatch) return aMatch ? -1 : 1;
-      return 0;
-    });
-  }, [liveVaultFiles, partId]);
   const persistedEcos = useMemo<EcoRecordDto[]>(
     () => (isLiveServerConnected ? (ecosQuery.data?.ecos ?? []) : []),
     [ecosQuery.data, isLiveServerConnected],
@@ -1055,7 +1036,7 @@ export function ChangesEcoView() {
     materialAddedMm3: 0,
     materialRemovedMm3: 184.2,
     disposition:
-      "REWORK IN PLACE — Material removed only (+0.08 mm shoulder relief); existing WIP salvable.",
+      "Rework in place: the change only removes material (0.08 mm shoulder relief), so the shafts already in work can be reworked.",
   };
 
   // HANA ECM multi-ECO normalization
@@ -1093,7 +1074,7 @@ export function ChangesEcoView() {
           code: "ECM-STALE-ORDER-REV",
           objectId: "0001004498",
           message:
-            "Production Order AFKO 0001004498 (15 EA BK-HSG-400 · 2026-07-06 → 2026-07-18) is scheduled after DATUV 2026-07-01 yet still holds stale Rev 02 RESB reservations for BK-BEARING-OLD instead of BK-BEARING-CERAMIC.",
+            "Production order 0001004498 (15 BK-HSG-400, July 6–18) runs after the change takes effect on 2026-07-01 but still reserves BK-BEARING-OLD from Rev 02 instead of BK-BEARING-CERAMIC.",
         },
       ],
       affectedOrders: BKQ_ECM_5000000412.affectedOrders.map((o) => ({
@@ -1108,7 +1089,7 @@ export function ChangesEcoView() {
     ? (liveHanaEcms[selectedHanaIdx] ?? liveHanaEcms[0] ?? null)
     : offlineBkqEcm;
 
-  const handleComputeEco = async () => {
+  const handleComputeEco = async (target?: EcoRecordDto) => {
     if (isLiveServerConnected && !liveAuthenticated) {
       pushToast({
         tone: "info",
@@ -1118,16 +1099,17 @@ export function ChangesEcoView() {
       return;
     }
     const activePartName =
-      partId.trim() || (isLiveServerConnected ? liveItems[0]?.id || "PART-001" : "PRT-SHF-405");
+      target?.part_id || partId.trim() || (isLiveServerConnected ? liveItems[0]?.id || "PART-001" : "PRT-SHF-405");
     const activeEco =
-      ecoId.trim() || (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09");
+      target?.eco_id || ecoId.trim() || (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09");
+    const targetFrom = target?.from_rev || fromRev.trim() || "A";
+    const targetTo = target?.to_rev || toRev.trim() || "B";
+    const targetProcess = target?.process_kind || processKind;
+    const targetBefore = target ? target.before_file_id ?? "" : beforeFileId;
+    const targetAfter = target ? target.after_file_id ?? "" : afterFileId;
+    const targetOp = target?.affected_op_seq ? String(target.affected_op_seq) : affectedOpSeq.trim();
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: "Change impact preview loaded",
-        detail: "4 WIP shafts reworkable ($475.00), 0 scrapped.",
-      });
       inspect({
         id: offlineBlastRadius.ecoId,
         kind: "Engineering Change Order",
@@ -1173,30 +1155,19 @@ export function ChangesEcoView() {
       return;
     }
 
-    // Require two real CAD files when CAD vault has files
-    if (liveCadFiles.length > 0 && (!beforeFileId || !afterFileId)) {
-      pushToast({
-        tone: "warn",
-        title: "Two 3D CAD files required for 3D Compare",
-        detail:
-          "Select both Before and After CAD vault files in New ECO or an ECO drawer, or leave them blank when no 3D change is required.",
-      });
-      return;
-    }
-
     setRunning(true);
     const basePayload: Record<string, unknown> = {
       company: activeCompany,
       eco_id: activeEco,
       part_id: activePartName,
-      from_rev: fromRev.trim() || "A",
-      to_rev: toRev.trim() || "B",
-      process_kind: processKind,
-      ...(affectedOpSeq.trim() ? { affected_op_seq: Number(affectedOpSeq) || 20 } : {}),
+      from_rev: targetFrom,
+      to_rev: targetTo,
+      process_kind: targetProcess,
+      ...(targetOp ? { affected_op_seq: Number(targetOp) || 20 } : {}),
       ...(reprogramFee.trim() ? { change_order_setup_reprogram_fee: reprogramFee.trim() } : {}),
       ...(markupPct.trim() ? { change_order_markup_pct: markupPct.trim() } : {}),
-      ...(beforeFileId ? { before_file_id: beforeFileId } : {}),
-      ...(afterFileId ? { after_file_id: afterFileId } : {}),
+      ...(targetBefore ? { before_file_id: targetBefore } : {}),
+      ...(targetAfter ? { after_file_id: targetAfter } : {}),
     };
 
     try {
@@ -1205,7 +1176,7 @@ export function ChangesEcoView() {
         res = await bomcadApi.cadCompareEco(activeTenant, basePayload);
       } catch (err) {
         if (
-          processKind === "additive_fff" &&
+          targetProcess === "additive_fff" &&
           err instanceof BomcadApiError &&
           (err.status === 422 || err.status === 400) &&
           /additive_print|unknown variant/i.test(err.message)
@@ -1222,17 +1193,11 @@ export function ChangesEcoView() {
       const parsed = parseCompareEcoResponse(res, {
         ecoId: activeEco,
         partId: activePartName,
-        fromRev: fromRev.trim() || "A",
-        toRev: toRev.trim() || "B",
-        processKind,
+        fromRev: targetFrom,
+        toRev: targetTo,
+        processKind: targetProcess,
       });
       setCompareResult(parsed);
-
-      pushToast({
-        tone: "ok",
-        title: `Change impact for ${parsed.ecoId}`,
-        detail: `Added ${parsed.addedMm3.toFixed(1)} mm³ · Removed ${parsed.removedMm3.toFixed(1)} mm³ · Transition cost ${parsed.totalTransitionCost}.`,
-      });
 
       inspect({
         id: parsed.ecoId,
@@ -1262,13 +1227,8 @@ export function ChangesEcoView() {
         ],
       });
     } catch (err) {
-      if (err instanceof BomcadApiError && err.status === 422 && (!beforeFileId || !afterFileId)) {
-        pushToast({
-          tone: "warn",
-          title: "Two 3D CAD files required for 3D Compare",
-          detail:
-            "Select Before and After CAD vault files to run a 3D revision comparison, or leave them blank in New ECO when no 3D change is required.",
-        });
+      if (err instanceof BomcadApiError && err.status === 422 && (!targetBefore || !targetAfter)) {
+        pushToast({ tone: "warn", title: "Attach the before and after 3D models to measure this change" });
       } else {
         reportApiError("Change impact", err);
       }
@@ -1464,16 +1424,11 @@ export function ChangesEcoView() {
       await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
       pushToast({
         tone: warnings.length > 0 ? "warn" : "ok",
-        title: `Pushed BOM redlines to ${countOf(res.updated_count, "open work order")}`,
-        detail:
-          res.updated_work_order_ids.length > 0
-            ? `Updated: ${res.updated_work_order_ids.join(", ")}${
-                warnings.length > 0 ? ` · ${countOf(warnings.length, "WIP warning")}` : ""
-              }`
-            : undefined,
+        title: `${countOf(res.updated_count, "work order")} moved to the new BOM`,
+        detail: res.updated_work_order_ids.length > 0 ? res.updated_work_order_ids.join(", ") : undefined,
       });
     } catch (err) {
-      reportApiError("Push BOM redlines to open work orders", err);
+      reportApiError("Move work orders to the new BOM", err);
     } finally {
       setPushingPostImplWos(false);
     }
@@ -1817,11 +1772,11 @@ export function ChangesEcoView() {
   const inspectHanaEcmOrder = (ecm: NormalizedHanaEcm, order: NormalizedHanaEcmOrder) => {
     inspect({
       id: `AENR-${ecm.aennr}:${order.aufnr}`,
-      kind: order.alertCode ? `ECM Alert · ${order.alertCode}` : "SAP ECM WIP Cutover",
+      kind: "SAP engineering change",
       area: "engineering",
       title: `ECM ${ecm.aennr} · AFKO ${order.aufnr} (${order.material})`,
       status: {
-        label: order.alertCode ?? `${order.scrapWipQty} Scrap / ${order.cutoverQty} Cutover`,
+        label: order.alertCode ? "Needs a decision" : `${order.scrapWipQty} to scrap · ${order.cutoverQty} to cut over`,
         tone: order.alertCode ? "red" : "orange",
       },
       deepLink: `bomcad://${activeTenant}/engineering/eco/aenr/${ecm.aennr}/${order.aufnr}`,
@@ -1836,7 +1791,6 @@ export function ChangesEcoView() {
               AENNR: ecm.aennr,
               DATUV: ecm.datuv,
               ZZ_EXPORT_ECCN: "2B201",
-              ...(order.alertCode ? { AUDIT_RULE: order.alertCode } : {}),
             },
           }
         : undefined,
@@ -1944,65 +1898,44 @@ export function ChangesEcoView() {
   return (
     <>
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Engineering Changes</h1>
-        </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
+        <h1 className="view-title">Engineering Changes</h1>
+        <div className="view-actions">
           <OpenEscalationsChip
             departments={["engineering", "quality"]}
             defaultFilterDepartment="engineering"
           />
           {subtab === "cnc-eco" ? (
-            <>
-              {isLiveServerConnected && (
-                <>
-                  {canViewGovernance && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="eco-workflow-builder-btn"
-                        onClick={() => setWorkflowModalOpen(true)}
-                      >
-                        <Settings2 size={13} />
-                        <span>ECO Process &amp; CCB Rules</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="team-members-btn"
-                        onClick={() => setTeamModalOpen(true)}
-                      >
-                        <Users size={13} />
-                        <span>Team &amp; CCB Roles</span>
-                      </button>
-                    </>
-                  )}
-                  {canEditEng && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="new-eco-btn"
-                      onClick={() => setCreateOpen(true)}
-                    >
-                      <Plus size={13} />
-                      <span>New ECO</span>
-                    </button>
-                  )}
-                </>
-              )}
-              {canViewGovernance && (
-                <button
-                  type="button"
-                  className={isLiveServerConnected ? "btn" : "btn btn-primary"}
-                  onClick={() => void handleComputeEco()}
-                  disabled={running}
-                >
+            isLiveServerConnected ? (
+              <>
+                {canEditEng && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="new-eco-btn"
+                    onClick={() => setCreateOpen(true)}
+                  >
+                    <Plus size={13} />
+                    <span>New ECO</span>
+                  </button>
+                )}
+                {canViewGovernance && (
+                  <RowActionMenu
+                    menuLabel="Change control settings"
+                    overflow={[
+                      { label: "Change process & CCB rules", testId: "eco-workflow-builder-btn", onClick: () => setWorkflowModalOpen(true) },
+                      { label: "Team & CCB roles", testId: "team-members-btn", onClick: () => setTeamModalOpen(true) },
+                    ]}
+                  />
+                )}
+              </>
+            ) : (
+              canViewGovernance && (
+                <button type="button" className="btn btn-primary" onClick={() => void handleComputeEco()} disabled={running}>
                   <Play size={13} />
                   <span>{running ? "Measuring…" : "Change impact"}</span>
                 </button>
-              )}
-            </>
+              )
+            )
           ) : subtab === "hana-ecm" && activeEcm && activeEcm.affectedOrders.length > 0 ? (
             <button
               type="button"
@@ -2098,103 +2031,69 @@ export function ChangesEcoView() {
                 setLinkSoNotified(false);
               }}
               onApprove={(id) => void handleApproveEco(id)}
+              onChangeImpact={canViewGovernance ? (eco) => void handleComputeEco(eco) : undefined}
             />
           )}
 
-          {/* ECO Implementation Result Banner + Push BOM Redlines to Open Work Orders */}
           {isLiveServerConnected && implementResult && (
             <div className="card" data-testid="eco-implement-result-card">
-              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div className="card-header">
                 <h2 className="card-title">
-                  <ShieldAlert size={14} style={{ color: "var(--status-orange)" }} />
-                  <span>ECO Implemented · {implementResult.eco.eco_id}</span>
-                </h2>
-                {implementResult.updated_item_rev && (
-                  <span className="badge badge-green mono">
-                    Item Rev Bumped → {implementResult.updated_item_rev}
+                  <span>
+                    {implementResult.eco.eco_id} implemented
+                    {implementResult.updated_item_rev
+                      ? ` · ${implementResult.eco.part_id} is now Rev ${implementResult.updated_item_rev}`
+                      : ""}
                   </span>
-                )}
+                </h2>
+                <button type="button" className="btn" onClick={() => setImplementResult(null)}>
+                  Close
+                </button>
               </div>
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-                  <div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
-                      HELD WORK ORDERS ({implementResult.held_work_orders.length})
-                    </div>
-                    <div style={{ fontSize: "var(--text-sm)", marginTop: 4, display: "flex", flexWrap: "wrap", gap: 8 }}>
-                      {implementResult.held_work_orders.length > 0
-                        ? implementResult.held_work_orders.map((woId) => (
-                            <RecordLink key={woId} kind="work_order" id={woId} />
-                          ))
-                        : "None placed on hold"}
-                    </div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", fontWeight: 650 }}>
-                      STALE NC PROGRAMS FLAGGED ({implementResult.stale_nc_programs.length})
-                    </div>
-                    <div className="mono" style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>
-                      {implementResult.stale_nc_programs.length > 0
-                        ? implementResult.stale_nc_programs.join(", ")
-                        : "None flagged"}
-                    </div>
-                  </div>
+              <div className="card-body eco-impact-body">
+                <div className="kv-list eco-implement-facts">
+                  <span className="kv-k">Work orders on hold</span>
+                  <span className="kv-v">
+                    {implementResult.held_work_orders.length > 0
+                      ? implementResult.held_work_orders.map((woId) => <RecordLink key={woId} kind="work_order" id={woId} />)
+                      : "None"}
+                  </span>
+                  <span className="kv-k">NC programs to repost</span>
+                  <span className="kv-v mono">
+                    {implementResult.stale_nc_programs.length > 0 ? implementResult.stale_nc_programs.join(", ") : "None"}
+                  </span>
+                  {(implementResult.released_file_ids?.length ?? 0) + (implementResult.obsoleted_file_ids?.length ?? 0) > 0 && (
+                    <>
+                      <span className="kv-k">Files</span>
+                      <span className="kv-v">
+                        {countOf(implementResult.released_file_ids?.length ?? 0, "released", "released")}
+                        {", "}
+                        {countOf(implementResult.obsoleted_file_ids?.length ?? 0, "made obsolete", "made obsolete")}
+                      </span>
+                    </>
+                  )}
+                  {(implementResult.obsolete_po_alerts?.length ?? 0) > 0 && (
+                    <>
+                      <span className="kv-k">Open purchases of the old part</span>
+                      <span className="kv-v">{countOf(implementResult.obsolete_po_alerts?.length ?? 0, "purchase order")}</span>
+                    </>
+                  )}
                 </div>
 
-                {Array.isArray(implementResult.wip_cutover_warnings) &&
-                  implementResult.wip_cutover_warnings.length > 0 && (
-                    <div
-                      className="banner banner-warn"
-                      data-testid="eco-wip-cutover-warnings"
-                      style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
-                        <AlertTriangle size={14} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
-                        <span>
-                          WIP Cutover Warnings ({implementResult.wip_cutover_warnings.length})
-                        </span>
-                      </div>
-                      {implementResult.wip_cutover_warnings.map((w, idx) => (
-                        <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
-                          {formatWipCutoverWarning(w)}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                {((implementResult.released_file_ids && implementResult.released_file_ids.length > 0) ||
-                  (implementResult.obsoleted_file_ids && implementResult.obsoleted_file_ids.length > 0) ||
-                  (implementResult.obsolete_po_alerts && implementResult.obsolete_po_alerts.length > 0)) && (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {implementResult.released_file_ids && implementResult.released_file_ids.length > 0 && (
-                      <span className="badge badge-green mono">
-                        Released files: {implementResult.released_file_ids.length}
-                      </span>
-                    )}
-                    {implementResult.obsoleted_file_ids && implementResult.obsoleted_file_ids.length > 0 && (
-                      <span className="badge badge-neutral mono">
-                        Obsoleted files: {implementResult.obsoleted_file_ids.length}
-                      </span>
-                    )}
-                    {implementResult.obsolete_po_alerts && implementResult.obsolete_po_alerts.length > 0 && (
-                      <span className="badge badge-orange mono">
-                        Obsolete PO alerts: {implementResult.obsolete_po_alerts.length}
-                      </span>
-                    )}
+                {Array.isArray(implementResult.wip_cutover_warnings) && implementResult.wip_cutover_warnings.length > 0 && (
+                  <div className="banner banner-warn eco-impact-list" data-testid="eco-wip-cutover-warnings">
+                    <strong>Work in process to sort out</strong>
+                    {implementResult.wip_cutover_warnings.map((w, idx) => (
+                      <div key={idx}>{formatWipCutoverWarning(w)}</div>
+                    ))}
                   </div>
                 )}
 
                 {postImplPushWarnings.length > 0 && (
-                  <div
-                    className="banner banner-warn"
-                    data-testid="eco-post-impl-push-warnings"
-                    style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}
-                  >
-                    <strong>Work Order Push Warnings ({postImplPushWarnings.length})</strong>
+                  <div className="banner banner-warn eco-impact-list" data-testid="eco-post-impl-push-warnings">
+                    <strong>These work orders didn't take the new BOM</strong>
                     {postImplPushWarnings.map((w, idx) => (
-                      <div key={idx} style={{ fontSize: "var(--text-xs)" }}>
-                        {formatWipCutoverWarning(w)}
-                      </div>
+                      <div key={idx}>{formatWipCutoverWarning(w)}</div>
                     ))}
                   </div>
                 )}
@@ -2203,110 +2102,52 @@ export function ChangesEcoView() {
                   const directIdSet = new Set(postImplDirectWos.map((wo) => wo.id));
                   const selectedDirectIds = pushWoIdsSelected.filter((id) => directIdSet.has(id));
                   return (
-                    <div
-                      style={{
-                        borderTop: "1px solid var(--border-hairline)",
-                        paddingTop: 10,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                      data-testid="eco-post-impl-push-wos"
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                        <strong style={{ fontSize: "var(--text-sm)" }}>
-                          Push BOM Redlines to Open Work Orders ({postImplDirectWos.length})
-                        </strong>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={pushingPostImplWos || postImplDirectWos.length === 0 || selectedDirectIds.length === 0}
-                          title={
-                            postImplDirectWos.length === 0
-                              ? "Only parent assembly work orders are open; BOM redlines push to direct-build work orders only"
-                              : "Push approved BOM redlines to selected direct-build work orders"
-                          }
-                          onClick={() => void handlePushPostImplWorkOrders()}
-                          data-testid="eco-post-impl-push-wos-btn"
-                        >
-                          <Play size={12} />
-                          <span>
-                            {pushingPostImplWos
-                              ? "Pushing…"
-                              : postImplDirectWos.length === 0
-                                ? "No Direct-Build WOs to Push"
-                                : `Push BOM Redlines to ${countOf(selectedDirectIds.length, "Work Order")}`}
-                          </span>
-                        </button>
-                      </div>
-                      {postImplDirectWos.length > 0 ? (
-                        <div
-                          style={{ display: "flex", flexWrap: "wrap", gap: 8 }}
-                          data-testid="eco-post-impl-direct-wos"
-                        >
-                          {postImplDirectWos.map((wo) => (
-                            <label
-                              key={wo.id}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                padding: "4px 8px",
-                                borderRadius: "var(--radius-sm)",
-                                border: "1px solid var(--border-hairline)",
-                                fontSize: "var(--text-xs)",
-                                cursor: "pointer",
-                              }}
+                    <div className="eco-impact-list" data-testid="eco-post-impl-push-wos">
+                      {postImplDirectWos.length > 0 && (
+                        <>
+                          <div className="eco-impact-row">
+                            <strong>Open work orders that build {implementResult.eco.part_id}</strong>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={pushingPostImplWos || selectedDirectIds.length === 0}
+                              onClick={() => void handlePushPostImplWorkOrders()}
+                              data-testid="eco-post-impl-push-wos-btn"
                             >
-                              <input
-                                type="checkbox"
-                                checked={pushWoIdsSelected.includes(wo.id)}
-                                onChange={(e) =>
-                                  setPushWoIdsSelected((prev) =>
-                                    e.target.checked
-                                      ? [...prev, wo.id]
-                                      : prev.filter((id) => id !== wo.id),
-                                  )
-                                }
-                              />
-                              <RecordLink kind="work_order" id={wo.id} />
-                              <span>({formatStatusLabel(wo.status || "open")})</span>
-                            </label>
-                          ))}
-                        </div>
-                      ) : (
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          No open direct-build work orders for <span className="mono">{implementResult.eco.part_id}</span>.
-                        </div>
-                      )}
-                      {postImplParentAssemblyWos.length > 0 && (
-                        <div
-                          style={{
-                            border: "1px solid var(--border-hairline)",
-                            borderRadius: "var(--radius-sm)",
-                            padding: "8px 10px",
-                            background: "var(--bg-panel)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 6,
-                          }}
-                          data-testid="eco-post-impl-parent-wos"
-                        >
-                          <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)" }}>
-                            Impacted Parent Assembly WOs ({postImplParentAssemblyWos.length})
-                          </div>
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                            Informational only — these open work orders consume{" "}
-                            <span className="mono">{implementResult.eco.part_id}</span> as a component and do not receive direct BOM redline pushes.
-                          </div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                            {postImplParentAssemblyWos.map((wo) => (
-                              <span key={wo.id} className="badge badge-neutral mono" style={{ fontWeight: 500 }}>
-                                <RecordLink kind="work_order" id={wo.id} /> · {wo.item_id} (
-                                {formatStatusLabel(wo.status || "open")})
+                              <Play size={12} />
+                              <span>
+                                {pushingPostImplWos ? "Updating…" : `Move ${countOf(selectedDirectIds.length, "work order")} to the new BOM`}
                               </span>
+                            </button>
+                          </div>
+                          <div className="eco-impact-row" data-testid="eco-post-impl-direct-wos">
+                            {postImplDirectWos.map((wo) => (
+                              <label key={wo.id} className="eco-impact-choice">
+                                <input
+                                  type="checkbox"
+                                  checked={pushWoIdsSelected.includes(wo.id)}
+                                  onChange={(e) =>
+                                    setPushWoIdsSelected((prev) =>
+                                      e.target.checked ? [...prev, wo.id] : prev.filter((id) => id !== wo.id),
+                                    )
+                                  }
+                                />
+                                <RecordLink kind="work_order" id={wo.id} />
+                                <span className="cell-secondary">{formatStatusLabel(wo.status || "open")}</span>
+                              </label>
                             ))}
                           </div>
+                        </>
+                      )}
+                      {postImplParentAssemblyWos.length > 0 && (
+                        <div className="eco-impact-line" data-testid="eco-post-impl-parent-wos">
+                          Work orders for assemblies that use {implementResult.eco.part_id} keep their own BOMs:{" "}
+                          {postImplParentAssemblyWos.map((wo, idx) => (
+                            <span key={wo.id}>
+                              {idx > 0 ? ", " : ""}
+                              <RecordLink kind="work_order" id={wo.id} /> ({wo.item_id})
+                            </span>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -2337,108 +2178,94 @@ export function ChangesEcoView() {
 
           {/* Change impact of the compared revisions */}
           {isLiveServerConnected && compareResult ? (
-            <div data-testid="live-eco-blast-radius-result" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}>
-              <div className="kpi-grid">
-                <div className="kpi-card">
-                  <span className="kpi-label">Transition Cost</span>
-                  <span className="kpi-value">{compareResult.totalTransitionCost}</span>
-                  <span className="kpi-sub">
-                    Scrap {compareResult.scrapWriteoff} · Rework {compareResult.reworkCost}
+            <div className="card" data-testid="live-eco-blast-radius-result">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <GitCompare size={14} />
+                  <span>
+                    Change impact · {compareResult.ecoId} · {compareResult.partId} Rev {compareResult.fromRev} → {compareResult.toRev}
                   </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Financial Exposure</span>
-                  <span className="kpi-value">{compareResult.totalFinancialExposure}</span>
-                  <span className="kpi-sub">
-                    Open PO exposure {compareResult.poExposure} ({countOf(compareResult.affectedPoCount, "PO")})
+                </h2>
+                <button type="button" className="btn" onClick={() => setCompareResult(null)}>
+                  Close
+                </button>
+              </div>
+              <div className="card-body eco-impact-body">
+                <div className="inline-metric num">
+                  <span>
+                    <strong>{compareResult.totalTransitionCost}</strong> to change over
                   </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Affected orders &amp; stock</span>
-                  <span className="kpi-value">
-                    {countOf(compareResult.affectedWorkOrders.length, "work order")} · {countOf(compareResult.affectedStockCount, "stock lot")}
+                  <span className="metric-sep">·</span>
+                  <span>
+                    scrap {compareResult.scrapWriteoff}, rework {compareResult.reworkCost}
                   </span>
-                  <span className="kpi-sub">
-                    Process: {formatProcessKind(compareResult.processKind)} · {compareResult.compareMs.toFixed(1)} ms
+                  <span className="metric-sep">·</span>
+                  <span>
+                    {compareResult.totalFinancialExposure} exposed, {compareResult.poExposure} of it on{" "}
+                    {countOf(compareResult.affectedPoCount, "open purchase order")}
+                  </span>
+                  <span className="metric-sep">·</span>
+                  <span>
+                    {countOf(compareResult.affectedWorkOrders.length, "work order")}, {countOf(compareResult.affectedStockCount, "stock lot")}
                   </span>
                 </div>
                 {compareResult.changeOrderDelta && (
-                  <div className="kpi-card">
-                    <span className="kpi-label">Customer Change Order Delta</span>
-                    <span className="kpi-value" style={{ color: "var(--accent)" }}>
-                      {compareResult.changeOrderDelta.totalQuoteDelta}
-                    </span>
-                    <span className="kpi-sub">
-                      Scrap {compareResult.changeOrderDelta.scrappedWipQty} · Cutover{" "}
-                      {compareResult.changeOrderDelta.cutoverQty} · Setup{" "}
-                      {compareResult.changeOrderDelta.reprogrammingFee}
-                    </span>
+                  <div className="eco-impact-line">
+                    Customer change order: <strong>{compareResult.changeOrderDelta.totalQuoteDelta}</strong> (scrap{" "}
+                    {compareResult.changeOrderDelta.scrappedWipQty}, cut over {compareResult.changeOrderDelta.cutoverQty}, setup{" "}
+                    {compareResult.changeOrderDelta.reprogrammingFee})
+                  </div>
+                )}
+                {(compareResult.compareSummaryWords || compareResult.changeOrderDelta?.summary) && (
+                  <div className="eco-impact-line">
+                    {compareResult.compareSummaryWords}
+                    {compareResult.changeOrderDelta?.summary ? ` ${compareResult.changeOrderDelta.summary}` : ""}
                   </div>
                 )}
               </div>
-
-              <div className="banner banner-ok">
-                <span>
-                  <strong className="mono">{compareResult.ecoId}:</strong> {compareResult.compareSummaryWords}
-                  {compareResult.changeOrderDelta?.summary ? ` — ${compareResult.changeOrderDelta.summary}` : ""}
-                </span>
-              </div>
-
               {compareResult.affectedWorkOrders.length > 0 && (
-                <div className="card">
-                  <div className="card-header">
-                    <h2 className="card-title">
-                      <Layers size={14} />
-                      <span>Affected Work Orders & Op Rework / Scrap Splits</span>
-                    </h2>
-                    <span className="badge badge-teal mono">{countOf(compareResult.affectedWorkOrders.length, "order")}</span>
-                  </div>
-                  <div className="table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Work Order</th>
-                          <th>Plant</th>
-                          <th>Disposition</th>
-                          <th>WIP Op Split</th>
-                          <th className="align-right">Scrap / Rework</th>
-                          <th>Rationale</th>
+                <div className="table-wrap">
+                  <table className="data-table stack-on-phone">
+                    <thead>
+                      <tr>
+                        <th>Work order</th>
+                        <th>Plant</th>
+                        <th>What happens</th>
+                        <th>Work in process</th>
+                        <th className="align-right">Scrap / rework</th>
+                        <th>Why</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {compareResult.affectedWorkOrders.map((wo) => (
+                        <tr key={wo.workOrderId}>
+                          <td className="lead-on-phone">
+                            <RecordLink kind="work_order" id={wo.workOrderId} />
+                          </td>
+                          <td className="mono" data-label="Plant">{wo.plant}</td>
+                          <td data-label="What happens">
+                            <span
+                              className={`status-signal ${
+                                wo.disposition.includes("scrap") ? "err" : wo.disposition.includes("rework") ? "warn" : "ok"
+                              }`}
+                            >
+                              <span className="dot" />
+                              <span>{formatDisposition(wo.disposition)}</span>
+                            </span>
+                          </td>
+                          <td className="mono" data-label="Work in process">
+                            {wo.qtyPastOp !== undefined
+                              ? `Op ${wo.affectedOpSeq ?? "—"}: ${wo.qtyPastOp} past, ${wo.qtyUnstarted ?? "0"} not started`
+                              : "Whole order"}
+                          </td>
+                          <td className="align-right mono num" data-label="Scrap / rework">
+                            {wo.scrapWriteoff} / {wo.reworkCost}
+                          </td>
+                          <td className="cell-secondary" data-label="Why">{wo.rationale}</td>
                         </tr>
-                      </thead>
-                      <tbody>
-                        {compareResult.affectedWorkOrders.map((wo) => (
-                          <tr key={wo.workOrderId}>
-                            <td className="mono" style={{ fontWeight: 700 }}>{wo.workOrderId}</td>
-                            <td className="mono">{wo.plant}</td>
-                            <td>
-                              <span
-                                className={`badge ${
-                                  wo.disposition.includes("scrap")
-                                    ? "badge-red"
-                                    : wo.disposition.includes("rework")
-                                      ? "badge-orange"
-                                      : "badge-green"
-                                }`}
-                              >
-                                {formatDisposition(wo.disposition)}
-                              </span>
-                            </td>
-                            <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                              {wo.qtyPastOp !== undefined
-                                ? `Op ${wo.affectedOpSeq ?? "—"}: ${wo.qtyPastOp} past / ${wo.qtyUnstarted ?? "0"} unstarted`
-                                : "Full order"}
-                            </td>
-                            <td className="align-right mono num">
-                              {wo.scrapWriteoff} / {wo.reworkCost}
-                            </td>
-                            <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                              {wo.rationale}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
@@ -2453,12 +2280,12 @@ export function ChangesEcoView() {
                 <div className="kpi-card">
                   <span className="kpi-label">WIP Units Salvaged</span>
                   <span className="kpi-value">{offlineBlastRadius.reworkableWipQty} EA</span>
-                  <span className="kpi-sub">0 units scrapped</span>
+                  <span className="kpi-sub">None to scrap</span>
                 </div>
                 <div className="kpi-card">
                   <span className="kpi-label">Rework Estimate</span>
                   <span className="kpi-value">{formatMoney(offlineBlastRadius.reworkCostEst)}</span>
-                  <span className="kpi-sub">1 open PO flagged</span>
+                  <span className="kpi-sub">1 open purchase order affected</span>
                 </div>
               </div>
 
@@ -2614,7 +2441,7 @@ export function ChangesEcoView() {
                     inspectHanaEcmOrder(activeEcm, activeEcm.affectedOrders[1])
                   }
                 >
-                  <span className="kpi-label">Effective-Date Cutover Alert</span>
+                  <span className="kpi-label">Orders after the change takes effect</span>
                   <span
                     className="kpi-value mono"
                     style={{
@@ -2622,12 +2449,12 @@ export function ChangesEcoView() {
                       fontSize: "var(--text-md)",
                     }}
                   >
-                    {activeEcm.findings[0]?.code ?? "No Stale Orders"}
+                    {activeEcm.findings.length > 0 ? `${countOf(activeEcm.findings.length, "order")} on Rev ${activeEcm.fromRev}` : "None on the old revision"}
                   </span>
                   <span className="kpi-sub">
                     {activeEcm.findings.length > 0
-                      ? `${countOf(activeEcm.findings.length, "finding")} on orders scheduled from ${activeEcm.datuv}`
-                      : `All post-cutover orders aligned to Rev ${activeEcm.toRev}`}
+                      ? `Scheduled from ${activeEcm.datuv}, still on the old revision`
+                      : `Every order from ${activeEcm.datuv} is on Rev ${activeEcm.toRev}`}
                   </span>
                 </div>
               </div>
@@ -2640,7 +2467,8 @@ export function ChangesEcoView() {
                 >
                   <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
                   <span>
-                    <strong className="mono">{finding.code}:</strong> {finding.message}
+                    {showSapCodes && finding.code && <strong className="mono">{finding.code}: </strong>}
+                    {finding.message}
                   </span>
                 </div>
               ))}

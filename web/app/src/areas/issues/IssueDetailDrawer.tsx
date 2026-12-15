@@ -441,10 +441,10 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                 )}
               </div>
 
-              {/* Links */}
+              {(detail.links.length > 0 || linkForm.open) && (
               <section data-testid="issue-links-section" style={SECTION_STYLE}>
                 <div style={ROW_BETWEEN}>
-                  <span style={SECTION_LABEL}>Links · {detail.links.length}</span>
+                  <span style={SECTION_LABEL}>Links</span>
                   {canWrite && (
                     <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm((f) => ({ ...f, open: !f.open }))}>
                       <Plus size={12} /> Add link
@@ -481,9 +481,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   </form>
                 )}
 
-                {detail.links.length === 0 ? (
-                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No linked issues or Bomcad records.</div>
-                ) : (
+                {detail.links.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {detail.links.map((link: IssueLink) => {
                       const target = link.target;
@@ -506,7 +504,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                               </>
                             ) : (
                               <>
-                                <span className="badge badge-neutral">{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
+                                <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>{LINKED_ENTITY_LABELS[target.entity_kind]}</span>
                                 {externalUrl ? (
                                   <a
                                     href={externalUrl}
@@ -541,12 +539,13 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   </div>
                 )}
               </section>
+              )}
 
-              {/* Subtasks */}
+              {(detail.children.length > 0 || subtaskForm.open) && (
               <section data-testid="issue-subtasks-section" style={SECTION_STYLE}>
                 <div style={ROW_BETWEEN}>
                   <span style={SECTION_LABEL}>
-                    {detail.children.length > 0 ? `Subtasks · ${doneChildren} of ${detail.children.length} done` : "Subtasks · 0"}
+                    {detail.children.length > 0 ? `Subtasks · ${doneChildren} of ${detail.children.length} done` : "Subtasks"}
                   </span>
                   {canWrite && issue.issue_type !== "subtask" && (
                     <button type="button" className="btn btn-ghost btn-xs" onClick={() => setSubtaskForm((s) => ({ ...s, open: !s.open }))}>
@@ -563,9 +562,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   </form>
                 )}
 
-                {detail.children.length === 0 ? (
-                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No subtasks yet.</div>
-                ) : (
+                {detail.children.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {detail.children.map((child) => (
                       <button key={child.key} type="button" onClick={() => onSelectIssue(child.key)} style={{ ...LIST_ROW, background: "var(--bg-surface, var(--bg-elevated))", cursor: "pointer", textAlign: "left", width: "100%" }}>
@@ -580,25 +577,20 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                   </div>
                 )}
               </section>
+              )}
 
-              {/* Attachments */}
+              {canWrite && <input ref={fileInputRef} type="file" style={{ display: "none" }} onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />}
+              {detail.attachments.length > 0 && (
               <section data-testid="issue-attachments-section" style={SECTION_STYLE}>
                 <div style={ROW_BETWEEN}>
-                  <span style={SECTION_LABEL}>Attachments · {detail.attachments.length}</span>
+                  <span style={SECTION_LABEL}>Files</span>
                   {canWrite && (
-                    <>
-                      <input ref={fileInputRef} type="file" style={{ display: "none" }} onChange={(ev) => void handleUploadAttachment(ev.target.files?.[0])} />
-                      <button type="button" className="btn btn-ghost btn-xs" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
-                        <Upload size={12} /> {busyAction === "Upload attachment" ? "Uploading..." : "Upload file"}
-                      </button>
-                    </>
+                    <button type="button" className="btn btn-ghost btn-xs" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
+                      <Upload size={12} /> {busyAction === "Upload attachment" ? "Uploading..." : "Attach file"}
+                    </button>
                   )}
                 </div>
-
-                {detail.attachments.length === 0 ? (
-                  <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>No files attached.</div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     {detail.attachments.map((att) => (
                       <div key={att.id} style={LIST_ROW}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
@@ -622,9 +614,33 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
                         </div>
                       </div>
                     ))}
-                  </div>
-                )}
+                </div>
               </section>
+              )}
+
+              {canWrite && (
+                !(detail.links.length > 0 || linkForm.open) ||
+                (issue.issue_type !== "subtask" && !(detail.children.length > 0 || subtaskForm.open)) ||
+                detail.attachments.length === 0
+              ) && (
+                <div className="issue-add-row" data-testid="issue-add-row">
+                  {!(detail.links.length > 0 || linkForm.open) && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm((f) => ({ ...f, open: true }))}>
+                      <Link2 size={12} /> Add link
+                    </button>
+                  )}
+                  {!(detail.children.length > 0 || subtaskForm.open) && issue.issue_type !== "subtask" && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => setSubtaskForm((s) => ({ ...s, open: true }))}>
+                      <Plus size={12} /> Add subtask
+                    </button>
+                  )}
+                  {detail.attachments.length === 0 && (
+                    <button type="button" className="btn btn-ghost btn-xs" disabled={Boolean(busyAction)} onClick={() => fileInputRef.current?.click()}>
+                      <Paperclip size={12} /> {busyAction === "Upload attachment" ? "Uploading..." : "Attach file"}
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Comments and activity */}
               <section style={{ ...SECTION_STYLE, gap: "10px" }}>

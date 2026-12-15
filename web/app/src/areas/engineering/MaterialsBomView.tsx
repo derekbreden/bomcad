@@ -204,10 +204,7 @@ export function MaterialsBomView() {
   const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
-  const [analyzerResult, setAnalyzerResult] = useState<{
-    shortagesAnalyzed: number;
-    stagedCount: number;
-  } | null>(null);
+  const [proposedCount, setProposedCount] = useState(0);
 
   // Inline Edit BOM Drawer state
   const [editBomOpen, setEditBomOpen] = useState(false);
@@ -236,7 +233,7 @@ export function MaterialsBomView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("BOM master query", bomsQuery.error, liveAuthenticated);
+  useQueryErrorToast("bills of materials", bomsQuery.error, liveAuthenticated);
 
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
@@ -244,7 +241,7 @@ export function MaterialsBomView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Items master query", itemsQuery.error, liveAuthenticated);
+  useQueryErrorToast("parts", itemsQuery.error, liveAuthenticated);
 
   const multiPlantQuery = useQuery({
     queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
@@ -252,7 +249,7 @@ export function MaterialsBomView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Stock by plant", multiPlantQuery.error, liveAuthenticated);
+  useQueryErrorToast("stock by plant", multiPlantQuery.error, liveAuthenticated);
 
   const vendorsQuery = useQuery({
     queryKey: ["master", activeTenant, "vendors"],
@@ -292,7 +289,7 @@ export function MaterialsBomView() {
   const defaultPlantId = tenantPlants[0]?.id ?? `${activeCompany}-01`;
 
   useEffect(() => {
-    setAnalyzerResult(null);
+    setProposedCount(0);
     setBomSelectionTouched(false);
   }, [activeTenant]);
 
@@ -561,7 +558,6 @@ export function MaterialsBomView() {
   ]);
 
   const totalCost = lines.reduce((sum, l) => sum + (l.rollupExtendedCost ?? l.extendedCost), 0);
-  const hasNestedRollupLines = lines.some((l) => l.includedInRollup === false);
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
   const buyShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Buy");
   const makeShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Make");
@@ -585,22 +581,6 @@ export function MaterialsBomView() {
   }, [lines]);
 
   const handleRunShortageAnalyzer = async () => {
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Preview shortage scan: ${countOf(shortageLines.length, "line")} short`,
-        detail: "Connect to your Bomcad workspace to stage purchase proposals for approval.",
-      });
-      return;
-    }
-    if (!liveAuthenticated) {
-      pushToast({
-        tone: "info",
-        title: "Sign in required",
-        detail: "Sign in to analyze material shortages and stage proposals for review.",
-      });
-      return;
-    }
     setRunningAnalyzer(true);
     try {
       const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
@@ -627,34 +607,15 @@ export function MaterialsBomView() {
       const stagedCount =
         stagedArr.length > 0
           ? stagedArr.length
-          : Number(
-              report.proposals_created ??
-                report.staged_count ??
-                res.proposals_created ??
-                res.staged_count ??
-                0,
-            );
-      const shortagesArr = Array.isArray(report.shortages)
-        ? (report.shortages as unknown[])
-        : Array.isArray(report.recommendations)
-          ? (report.recommendations as unknown[])
-          : [];
-      const shortagesAnalyzed = Number(
-        report.shortages_analyzed ?? shortagesArr.length ?? 0,
+          : Number(report.proposals_created ?? report.staged_count ?? res.proposals_created ?? res.staged_count ?? 0);
+      setProposedCount(stagedCount);
+      pushToast(
+        stagedCount > 0
+          ? { tone: "ok", title: `${countOf(stagedCount, "purchase proposal")} sent to Approvals` }
+          : { tone: "info", title: "No new purchases to propose" },
       );
-      setAnalyzerResult({ shortagesAnalyzed, stagedCount });
-      pushToast({
-        tone: "ok",
-        title: "Shortage analysis complete",
-        detail:
-          stagedCount > 0
-            ? `${countOf(shortagesAnalyzed, "shortage")} checked; ${countOf(stagedCount, "purchase proposal")} waiting in Approvals.`
-            : shortagesAnalyzed > 0
-              ? `${countOf(shortagesAnalyzed, "shortage")} checked; no new purchase proposals.`
-              : "All BOM requirements checked against current inventory and open orders.",
-      });
     } catch (err) {
-      reportApiError("Shortage Analyzer", err);
+      reportApiError("Propose purchases", err);
     } finally {
       setRunningAnalyzer(false);
     }
@@ -966,7 +927,7 @@ export function MaterialsBomView() {
       area: "engineering",
       title: line.name,
       status: {
-        label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Stock Covered",
+        label: line.shortageQty > 0 ? `Short ${line.shortageQty}` : "Covered",
         tone: line.shortageQty > 0 ? "red" : "green",
       },
       deepLink: `bomcad://${activeTenant}/engineering/materials/${line.id}`,
@@ -975,7 +936,7 @@ export function MaterialsBomView() {
           title: "Requirement & Cost",
           items: [
             { label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: datuv, mono: true },
-            { label: "BOM Level", value: `Level ${line.level}`, mono: true },
+            { label: "Level in the BOM", value: String(line.level), mono: true },
             { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
             ...(line.scrapPct > 0
               ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
@@ -1020,7 +981,7 @@ export function MaterialsBomView() {
             ...(line.moqRoundedOrderQty > line.shortageQty
               ? [
                   {
-                    label: "MOQ / Pack Order Qty",
+                    label: "Order quantity (minimum lot)",
                     value: `${line.moqRoundedOrderQty} ${line.unit}`,
                     mono: true,
                   },
@@ -1034,45 +995,83 @@ export function MaterialsBomView() {
     });
   };
 
-  const activeAssemblySubtitle = !isLiveServerConnected
-    ? "ASM-PUMP-400 Rev C"
+  const assemblyName = !isLiveServerConnected
+    ? "ASM-PUMP-400 · Rev C"
     : activeBom
-      ? `${activeBom.parent_item_id} Rev ${activeBom.revision} (${activeBom.id})`
-      : `${activeTenant} catalog`;
+      ? `${activeBom.parent_item_id} · Rev ${activeBom.revision || "A"}`
+      : "";
+  const bomLoading = isLiveServerConnected && (bomsQuery.isLoading || itemsQuery.isLoading);
+  const showPoAction = canCreatePo && buyShortageLines.length > 0;
+  const showProposeAction = isLiveServerConnected && canRunAnalyzer && !canCreatePo && buyShortageLines.length > 0;
 
   return (
     <>
       <div className="view-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <h1 className="view-title">Materials &amp; Bill of Materials</h1>
-          <span className="badge badge-neutral mono">{activeAssemblySubtitle}</span>
-          {activeBom && (
-            <span
-              className={`badge ${isActiveBomReleased ? "badge-green" : "badge-neutral"}`}
-              data-testid="bom-lifecycle-badge"
+        <h1 className="view-title">Materials &amp; Bill of Materials</h1>
+        {canEditBom && (activeBom || !isLiveServerConnected) && (
+          <div className="view-actions">
+            {isActiveBomReleased ? (
+              <button
+                type="button"
+                className="btn"
+                data-testid="bom-revise-eco-btn"
+                title="A released BOM changes through an engineering change order"
+                onClick={handleReviseViaEco}
+              >
+                <GitBranch size={13} />
+                <span>Revise via ECO</span>
+              </button>
+            ) : (
+              <button type="button" className="btn" data-testid="bom-edit-btn" onClick={handleOpenEditBom}>
+                <Pencil size={13} />
+                <span>Edit BOM</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {(!isLiveServerConnected || liveBoms.length > 0) && (
+      <div className="bom-build-line">
+        <div className="bom-assembly">
+          {isLiveServerConnected && liveBoms.length > 0 ? (
+            <select
+              className="select mono"
+              value={selectedBomId}
+              onChange={(e) => { setBomSelectionTouched(true); setSelectedBomId(e.target.value); }}
+              aria-label="Assembly"
             >
-              {isActiveBomReleased ? "● Released" : "○ Draft"}
+              {liveBoms.map((b) => {
+                const meta = [(b.plant_id ?? "").trim() && `Plant ${b.plant_id.trim()}`, (b.alt_bom ?? "").trim() && `Alt ${b.alt_bom?.trim()}`].filter(Boolean).join(" · ");
+                return <option key={b.id} value={b.id}>{b.parent_item_id} · Rev {b.revision || "A"}{meta ? ` · ${meta}` : ""}</option>;
+              })}
+            </select>
+          ) : (
+            assemblyName && <span className="mono bom-assembly-name">{assemblyName}</span>
+          )}
+          {activeBom && (
+            <span className={`status-signal ${isActiveBomReleased ? "ok" : "neutral"}`} data-testid="bom-lifecycle-badge">
+              <span className="dot" />
+              <span>{isActiveBomReleased ? "Released" : "Draft"}</span>
             </span>
           )}
         </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
-          {isLiveServerConnected && liveBoms.length > 0 && (
-            <select
-              className="select mono"
-              style={{ minWidth: 280, maxWidth: 440, width: "auto" }}
-              value={selectedBomId}
-              onChange={(e) => { setBomSelectionTouched(true); setSelectedBomId(e.target.value); }}
-              aria-label="Select assembly BOM"
-            >
-              {liveBoms.map((b) => {
-                const eff = datuv || todayIsoDate();
-                const n = b.lines.filter((ln) => { const to = String((ln as BomLineRecord & { effective_to?: string | null }).effective_to ?? ln.valid_to ?? "").trim(); return !to || to >= eff; }).length;
-                const meta = [(b.plant_id ?? "").trim() && `Plant ${b.plant_id.trim()}`, (b.alt_bom ?? "").trim() && `Alt ${b.alt_bom?.trim()}`].filter(Boolean).join(" · ");
-                return <option key={b.id} value={b.id}>{b.parent_item_id} · Rev {b.revision || "A"}{meta ? ` · ${meta}` : ""} ({n} {n === 1 ? "line" : "lines"})</option>;
-              })}
-            </select>
-          )}
-
+        <div className="bom-build-fields">
+          <label className="bom-build-field">
+            <span>Build</span>
+            <input
+              type="number"
+              min={1}
+              max={100000}
+              className="input mono num"
+              aria-label="Build quantity"
+              value={buildQty}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setBuildQty(Math.max(1, Math.min(100000, Number.isFinite(n) ? Math.floor(n) : 1)));
+              }}
+            />
+          </label>
           <div className="segmented" role="group" aria-label="Build quantity presets">
             {[50, 250, 1000].map((preset) => (
               <button
@@ -1086,221 +1085,114 @@ export function MaterialsBomView() {
               </button>
             ))}
           </div>
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
-            <span>Build Qty:</span>
-            <input
-              type="number"
-              min={1}
-              max={100000}
-              className="input mono num"
-              style={{ width: 84 }}
-              value={buildQty}
-              onChange={(e) => {
-                const n = Number(e.target.value);
-                setBuildQty(Math.max(1, Math.min(100000, Number.isFinite(n) ? Math.floor(n) : 1)));
-              }}
-            />
-          </label>
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
-            <span>{showSapCodes ? "Effective (DATUV):" : "Effective Date:"}</span>
+          <label className="bom-build-field">
+            <span>{showSapCodes ? "Effective (DATUV)" : "Effective"}</span>
             <input
               type="date"
               className="input mono"
               data-testid="bom-datuv-picker"
-              aria-label={showSapCodes ? "Effective Date (DATUV)" : "Effective Date"}
-              style={{ width: 132 }}
               value={datuv}
               onChange={(e) => setDatuv(e.target.value || todayIsoDate())}
             />
           </label>
+        </div>
+      </div>
+      )}
 
-          {canCreatePo && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="create-shortage-po-btn"
-              disabled={buyShortageLines.length === 0}
-              title={
-                buyShortageLines.length === 0 && makeShortageLines.length > 0
-                  ? "Shortages are in-house Make parts — schedule a Work Order in Planning"
-                  : "Create a draft purchase order for purchased component shortages"
-              }
-              onClick={() => {
-                if (!canIssuePoDirectly) setPoSaveAsDraft(true);
-                setPoModalOpen(true);
-              }}
-            >
-              <ShoppingCart size={13} />
+      {lines.length > 0 && (
+        <div className="bom-summary">
+          <div className="bom-summary-figures">
+            <div className="bom-coverage" data-testid="bom-coverage">
+              <strong>{limitingCoverage.toLocaleString()}</strong>{" "}
               <span>
-                Create Shortage PO{buyShortageLines.length > 0 ? ` (${buyShortageLines.length} Buy)` : ""}
+                {limitingCoverage === 1 ? "assembly" : "assemblies"} from stock{bomPlantId ? ` at ${bomPlantId}` : ""}
+                {limitingPartId ? ` · ${limitingPartId} runs out first` : ""}
               </span>
-            </button>
-          )}
-
-          {isLiveServerConnected && canRunAnalyzer && (
-            <button
-              type="button"
-              className="btn"
-              disabled={runningAnalyzer}
-              onClick={() => void handleRunShortageAnalyzer()}
-            >
-              <Sparkles size={13} />
-              <span>{runningAnalyzer ? "Scanning…" : "Run Shortage Analyzer"}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="btn"
-            data-testid="bom-where-used-btn"
-            onClick={() => openWhereUsedForPart()}
-          >
-            <GitBranch size={13} />
-            <span>{showSapCodes ? "Where Used (CS15)" : "Where Used"}</span>
-          </button>
-
-          {canEditBom &&
-            (isActiveBomReleased ? (
-              <button
-                type="button"
-                className="btn"
-                data-testid="bom-revise-eco-btn"
-                title="Released BOM revisions are controlled through Engineering Change Orders"
-                onClick={handleReviseViaEco}
-              >
-                <GitBranch size={13} />
-                <span>Revise via ECO</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn"
-                data-testid="bom-edit-btn"
-                onClick={handleOpenEditBom}
-              >
-                <Pencil size={13} />
-                <span>Edit BOM</span>
-              </button>
-            ))}
-        </div>
-      </div>
-
-      {analyzerResult && (
-        <div
-          className="banner banner-ok"
-          data-testid="shortage-analyzer-result-banner"
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
-        >
-          <span>
-            <strong>Shortage analysis complete:</strong> {countOf(analyzerResult.shortagesAnalyzed, "shortage")} checked
-            {analyzerResult.stagedCount > 0
-              ? `; ${countOf(analyzerResult.stagedCount, "purchase proposal")} waiting in Approvals.`
-              : "."}
-          </span>
-          {analyzerResult.stagedCount > 0 && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="open-approvals-from-bom-btn"
-              onClick={() => navigate("ops.review")}
-            >
-              <ArrowUpRight size={13} />
-              <span>Review in Approvals</span>
-            </button>
+            </div>
+            <div className="inline-metric num">
+              <span>
+                <strong>{formatMoney(totalCost)}</strong> for {countOf(buildQty, "unit")}
+              </span>
+              <span className="metric-sep">·</span>
+              <span>{formatMoney(buildQty > 0 ? totalCost / buildQty : 0)} each</span>
+              <span className="metric-sep">·</span>
+              {shortageLines.length > 0 ? (
+                <span className="status-signal err">
+                  <span className="dot" />
+                  <span>
+                    {shortageLines.length} of {countOf(lines.length, "component")} short
+                    {buyShortageLines.length > 0 ? ` · ${formatMoney(buyShortageValue)} to buy` : ""}
+                    {makeShortageLines.length > 0 ? ` · ${makeShortageLines.length} to make` : ""}
+                  </span>
+                </span>
+              ) : (
+                <span className="status-signal ok">
+                  <span className="dot" />
+                  <span>Every component covered</span>
+                </span>
+              )}
+            </div>
+          </div>
+          {(showPoAction || showProposeAction || makeShortageLines.length > 0) && (
+            <div className="view-actions">
+              {makeShortageLines.length > 0 && (
+                <button type="button" className="btn" title={makeShortageLines.map((l) => l.id).join(", ")} onClick={() => navigate("ops.planning")}>
+                  <ArrowUpRight size={13} />
+                  <span>Plan work orders</span>
+                </button>
+              )}
+              {showProposeAction && (
+                <button type="button" className="btn" disabled={runningAnalyzer} onClick={() => void handleRunShortageAnalyzer()}>
+                  <Sparkles size={13} />
+                  <span>{runningAnalyzer ? "Proposing…" : "Propose purchases"}</span>
+                </button>
+              )}
+              {showPoAction && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="create-shortage-po-btn"
+                  onClick={() => {
+                    if (!canIssuePoDirectly) setPoSaveAsDraft(true);
+                    setPoModalOpen(true);
+                  }}
+                >
+                  <ShoppingCart size={13} />
+                  <span>Order {countOf(buyShortageLines.length, "short part")}</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
 
-      {buyShortageLines.length === 0 && makeShortageLines.length > 0 && (
-        <div
-          className="banner banner-info"
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
-        >
-          <span>
-            Every short component is made in-house and needs a work order:{" "}
-            <span className="mono">{makeShortageLines.map((l) => l.id).join(", ")}</span>
-          </span>
-          <button type="button" className="btn" onClick={() => navigate("ops.planning")}>
+      {proposedCount > 0 && (
+        <div className="banner banner-ok bom-banner" data-testid="shortage-analyzer-result-banner">
+          <span>{countOf(proposedCount, "purchase proposal")} waiting in Approvals.</span>
+          <button type="button" className="btn" data-testid="open-approvals-from-bom-btn" onClick={() => navigate("ops.review")}>
             <ArrowUpRight size={13} />
-            <span>Plan Work Orders</span>
+            <span>Review in Approvals</span>
           </button>
         </div>
       )}
-
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <span className="kpi-label">Total Material Rollup</span>
-          <span className="kpi-value">{formatMoney(totalCost)}</span>
-          <span className="kpi-sub">
-            {formatMoney(buildQty > 0 ? totalCost / buildQty : 0)} / unit
-            {hasNestedRollupLines ? " · Level-1 rollup" : ""}
-          </span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">{bomPlantId ? `Stock at ${bomPlantId} covers` : "Stock covers"}</span>
-          <span className="kpi-value">{countOf(limitingCoverage, "assembly", "assemblies")}</span>
-          <span className="kpi-sub">
-            {limitingPartId ? `Limited by ${limitingPartId}` : "No BOM components"}
-          </span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Shortage lines</span>
-          <span
-            className="kpi-value"
-            style={{ color: shortageLines.length > 0 ? "var(--status-red)" : "var(--status-green)" }}
-          >
-            {shortageLines.length} / {lines.length}
-          </span>
-          <span className="kpi-sub">
-            {shortageLines.length > 0
-              ? `${buyShortageLines.length} Buy (${formatMoney(buyShortageValue)}) · ${makeShortageLines.length} Make`
-              : bomPlantId
-                ? `Every component covered at ${bomPlantId}`
-                : "Every component covered"}
-          </span>
-        </div>
-      </div>
 
       <div className="card">
         <div className="card-header">
           <h2 className="card-title">
             <Layers size={14} />
-            <span>
-              Exploded BOM · {countOf(buildQty, "unit")}
-              {bomPlantId ? ` at ${bomPlantId}` : ""}
-            </span>
+            <span>Exploded BOM</span>
           </h2>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span className="badge badge-neutral mono date-cell">
-              {showSapCodes ? `DATUV ${datuv}` : `Effective ${datuv}`}
+          {inactiveDatuvCount > 0 && (
+            <span className="bom-card-note" data-testid="bom-datuv-filtered-badge">
+              {countOf(inactiveDatuvCount, "line")} not in effect on {datuv}
             </span>
-            {inactiveDatuvCount > 0 && (
-              <span
-                className="badge badge-amber mono"
-                data-testid="bom-datuv-filtered-badge"
-                title={
-                  showSapCodes
-                    ? "BOM lines whose effective_from/effective_to window excludes the selected DATUV date are hidden"
-                    : "BOM lines outside the selected effective date window are hidden"
-                }
-              >
-                {inactiveDatuvCount} expired/future hidden
-              </span>
-            )}
-            {isLiveServerConnected && (
-              <span className="badge badge-teal mono">
-                {bomsQuery.isLoading || itemsQuery.isLoading
-                  ? "Loading BOM…"
-                  : countOf(lines.length, "component line")}
-              </span>
-            )}
-          </div>
+          )}
         </div>
-        {isLiveServerConnected && !bomsQuery.isLoading && !itemsQuery.isLoading && lines.length === 0 ? (
-          <div className="card-body" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-            <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+        {bomLoading ? (
+          <div className="card-body bom-card-note">Loading the bill of materials…</div>
+        ) : isLiveServerConnected && lines.length === 0 ? (
+          <div className="card-body bom-empty">
+            <span>
               {inactiveDatuvCount > 0
                 ? `${inactiveDatuvCount === 1 ? "The BOM's only line is" : `All ${countOf(inactiveDatuvCount, "BOM line")} are`} outside the effective date ${datuv}.`
                 : liveBoms.length === 0
@@ -1320,34 +1212,28 @@ export function MaterialsBomView() {
             )}
           </div>
         ) : (
-          <div className="table-wrap" style={{ ["--cell-px" as string]: "7px" }}>
-            <table
-              className="data-table"
-              data-testid="bom-explosion-table"
-              style={{ tableLayout: "fixed", width: "100%", minWidth: 960 }}
-            >
+          <div className="table-wrap">
+            <table className="data-table stack-on-phone bom-explosion-table" data-testid="bom-explosion-table">
               <colgroup>
-                <col style={{ width: 142 }} />
                 <col />
-                <col style={{ width: 54 }} />
-                <col style={{ width: 68 }} />
-                <col style={{ width: 64 }} />
-                <col style={{ width: 150 }} />
+                <col style={{ width: 58 }} />
+                <col style={{ width: 72 }} />
+                <col style={{ width: 72 }} />
+                <col style={{ width: 132 }} />
+                <col style={{ width: 96 }} />
                 <col style={{ width: 84 }} />
-                <col style={{ width: 68 }} />
-                <col style={{ width: 76 }} />
-                <col style={{ width: 126 }} />
+                <col style={{ width: 92 }} />
+                <col style={{ width: showSapCodes ? 170 : 130 }} />
               </colgroup>
               <thead>
                 <tr>
                   <th>Component</th>
-                  <th>Description</th>
                   <th>Source</th>
-                  <th className="align-right">Qty / Asm</th>
+                  <th className="align-right">Per unit</th>
                   <th className="align-right">Required</th>
-                  <th className="align-right">Free Stock</th>
+                  <th className="align-right">Free stock</th>
                   <th className="align-right">Status</th>
-                  <th className="align-right">Unit Cost</th>
+                  <th className="align-right">Unit cost</th>
                   <th className="align-right">Extended</th>
                   <th className="align-right">Actions</th>
                 </tr>
@@ -1361,71 +1247,38 @@ export function MaterialsBomView() {
                       className={selectedId === line.id ? "selected" : undefined}
                       onClick={() => handleInspectBomLine(line)}
                     >
-                      <td
-                        className="mono"
-                        title={line.id}
-                        style={{
-                          whiteSpace: "nowrap",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          paddingLeft: 7 + (line.level - 1) * 14,
-                        }}
-                      >
-                        {line.level > 1 ? "↳ " : ""}
-                        <RecordLink kind="part" id={line.id} />
+                      <td className="lead-on-phone bom-component-cell" style={{ ["--bom-depth" as string]: line.level - 1 }}>
+                        <div className="mono">
+                          {line.level > 1 ? "↳ " : ""}
+                          <RecordLink kind="part" id={line.id} />
+                        </div>
+                        <div className="bom-component-name" title={line.name}>{line.name}</div>
                       </td>
-                      <td
-                        title={line.name}
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {line.name}
-                      </td>
-                      <td>
-                        <span className={`badge ${line.makeOrBuy === "Make" ? "badge-teal" : "badge-blue"}`}>
-                          {line.makeOrBuy}
-                        </span>
-                      </td>
+                      <td className="cell-secondary" data-label="Source">{line.makeOrBuy}</td>
                       <td
                         className="align-right mono num nowrap"
-                        title={
-                          line.scrapPct > 0
-                            ? `${line.qtyPerAssembly} (+${line.scrapPct}% scrap)`
-                            : `${line.qtyPerAssembly} ${line.unit}`
-                        }
+                        data-label="Per unit"
+                        title={line.scrapPct > 0 ? `${line.qtyPerAssembly} ${line.unit} with ${line.scrapPct}% scrap` : undefined}
                       >
                         {line.qtyPerAssembly} {line.unit}
                       </td>
-                      <td className="align-right mono num nowrap">{line.requiredQty}</td>
-                      <td className="align-right mono num nowrap bom-stock-cell" data-testid={`bom-stock-${line.key}`}>
+                      <td className="align-right mono num nowrap" data-label="Required">{line.requiredQty}</td>
+                      <td className="align-right mono num nowrap bom-stock-cell" data-label="Free stock" data-testid={`bom-stock-${line.key}`}>
                         <div>
                           {line.freeQty}
-                          {line.plantId && line.plantId !== bomPlantId && (
-                            <span className="bom-stock-plant"> at {line.plantId}</span>
-                          )}
+                          {line.plantId && line.plantId !== bomPlantId && <span className="bom-stock-plant"> at {line.plantId}</span>}
                         </div>
-                        {atpShort && line.atpQty !== null && (
-                          <div className={line.atpQty < 0 ? "bom-stock-note err" : "bom-stock-note warn"}>
-                            ATP {line.atpQty}
-                          </div>
+                        {atpShort && line.atpQty !== null && line.atpQty !== line.freeQty && (
+                          <div className={line.atpQty < 0 ? "bom-stock-note err" : "bom-stock-note warn"}>ATP {line.atpQty}</div>
                         )}
                         {line.incomingQty > 0 && <div className="bom-stock-note accent">+{line.incomingQty} on order</div>}
                         {line.transferIn ? (
-                          <div className="bom-stock-note">
-                            {line.transferIn.qty} from {line.transferIn.from} by transfer
-                          </div>
+                          <div className="bom-stock-note">{line.transferIn.qty} from {line.transferIn.from} by transfer</div>
                         ) : (
-                          line.elsewhere && (
-                            <div className="bom-stock-note">
-                              {line.elsewhere.qty} at {line.elsewhere.plant}
-                            </div>
-                          )
+                          line.elsewhere && <div className="bom-stock-note">{line.elsewhere.qty} at {line.elsewhere.plant}</div>
                         )}
                       </td>
-                      <td className="align-right nowrap">
+                      <td className="align-right nowrap" data-label="Status">
                         {line.shortageQty > 0 ? (
                           <span className="status-signal err mono num">
                             <span className="dot" />
@@ -1438,44 +1291,27 @@ export function MaterialsBomView() {
                           </span>
                         )}
                       </td>
-                      <td className="align-right money nowrap">{formatMoney(line.unitCost)}</td>
+                      <td className="align-right money nowrap hide-on-phone">{formatMoney(line.unitCost)}</td>
                       <td
                         className="align-right money nowrap"
+                        data-label="Extended"
                         style={line.includedInRollup === false ? { color: "var(--text-muted)" } : undefined}
-                        title={
-                          line.includedInRollup === false
-                            ? "Included in parent subassembly standard cost"
-                            : undefined
-                        }
+                        title={line.includedInRollup === false ? "Included in the subassembly's own cost" : undefined}
                       >
                         {formatMoney(line.extendedCost)}
                       </td>
-                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
+                      <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
                         <RowActionMenu
                           menuLabel={`Actions for ${line.id}`}
                           primary={{
-                            label: "Where-Used",
+                            label: showSapCodes ? "Where used (CS15)" : "Where used",
                             testId: `bom-row-where-used-${line.id}`,
-                            title: showSapCodes
-                              ? `Show multi-level Where Used (CS15) for ${line.id}`
-                              : `Show multi-level Where Used for ${line.id}`,
                             onClick: () => openWhereUsedForPart(line.id),
                           }}
                           overflow={[
-                            {
-                              label: "Open in Parts & 3D",
-                              onClick: () => openRecord("part", line.id),
-                            },
-                            {
-                              label: "Start ECO",
-                              disabled: !canEditBom,
-                              onClick: () => startEco(line.id),
-                            },
-                            {
-                              label: "Inspect details",
-                              dividerBefore: true,
-                              onClick: () => handleInspectBomLine(line),
-                            },
+                            { label: "Open in Parts & 3D", onClick: () => openRecord("part", line.id) },
+                            { label: "Start ECO", disabled: !canEditBom, onClick: () => startEco(line.id) },
+                            { label: "Inspect details", dividerBefore: true, onClick: () => handleInspectBomLine(line) },
                           ]}
                         />
                       </td>
@@ -1625,7 +1461,6 @@ export function MaterialsBomView() {
         open={editBomOpen}
         onClose={() => setEditBomOpen(false)}
         title={activeBom ? `Edit BOM · ${activeBom.id}` : "Create Assembly BOM"}
-        subtitle="Manage component quantities, units, scrap percentages, and operation sequence numbers."
         variant="drawer"
         width="lg"
         testId="bom-edit-drawer"
@@ -1764,7 +1599,7 @@ export function MaterialsBomView() {
         open={whereUsedOpen}
         onClose={() => setWhereUsedOpen(false)}
         title={`${showSapCodes ? "Where Used (CS15)" : "Where Used"}${whereUsedPartId ? ` · ${whereUsedPartId}` : ""}`}
-        subtitle="Multi-level reverse BOM explosion showing every parent assembly, quantity per, revision, open Work Orders, and open Sales Orders."
+        subtitle="Every assembly that uses this part, and the open orders that build or sell them."
         variant="drawer"
         width="lg"
         testId="bom-where-used-drawer"
@@ -1818,46 +1653,33 @@ export function MaterialsBomView() {
             </datalist>
           </div>
 
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-label">Parent Assemblies</span>
-              <span className="kpi-value mono num">{whereUsedStats.totalParents}</span>
-              <span className="kpi-sub">
-                {whereUsedStats.maxDepth > 0 ? `Up to Level ${whereUsedStats.maxDepth}` : "No parents found"}
+          {whereUsedParents.length > 0 && (
+            <div className="inline-metric num" data-testid="where-used-summary">
+              <span>
+                Used in <strong>{countOf(whereUsedStats.totalParents, "assembly", "assemblies")}</strong>
+                {whereUsedStats.maxDepth > 1 ? `, up to ${whereUsedStats.maxDepth} levels up` : ""}
+              </span>
+              <span className="metric-sep">·</span>
+              <span style={{ color: whereUsedStats.openWos > 0 ? "var(--warn-ink)" : undefined }}>
+                {countOf(whereUsedStats.openWos, "open work order")}
+              </span>
+              <span className="metric-sep">·</span>
+              <span style={{ color: whereUsedStats.openSos > 0 ? "var(--err-ink)" : undefined }}>
+                {countOf(whereUsedStats.openSos, "open sales order")}
               </span>
             </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Open Work Orders</span>
-              <span
-                className="kpi-value mono num"
-                style={{ color: whereUsedStats.openWos > 0 ? "var(--status-orange)" : undefined }}
-              >
-                {whereUsedStats.openWos}
-              </span>
-              <span className="kpi-sub">Impacted shop orders</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Open Sales Orders</span>
-              <span
-                className="kpi-value mono num"
-                style={{ color: whereUsedStats.openSos > 0 ? "var(--status-red)" : undefined }}
-              >
-                {whereUsedStats.openSos}
-              </span>
-              <span className="kpi-sub">Customer demand exposed</span>
-            </div>
-          </div>
+          )}
 
           {isLiveServerConnected && whereUsedQuery.isLoading ? (
-            <div className="banner banner-info">Tracing multi-level where-used parents for {whereUsedPartId}…</div>
+            <div className="banner banner-info">Finding the assemblies that use {whereUsedPartId}…</div>
           ) : isLiveServerConnected && whereUsedQuery.error ? (
             <div className="banner banner-error">
-              Unable to load where-used data for <span className="mono">{whereUsedPartId}</span>. Check that the part ID exists.
+              Couldn't load where <span className="mono">{whereUsedPartId}</span> is used. Check the part number.
             </div>
           ) : whereUsedParents.length === 0 ? (
             <div className="banner banner-info" data-testid="where-used-empty-state">
               <span>
-                No parent assemblies reference <strong className="mono">{whereUsedPartId || "this part"}</strong> in active BOMs.
+                No active BOM uses <strong className="mono">{whereUsedPartId || "this part"}</strong>.
               </span>
             </div>
           ) : (
@@ -1876,9 +1698,7 @@ export function MaterialsBomView() {
                 <tbody>
                   {whereUsedParents.map((entry, idx) => (
                     <tr key={`${entry.bom_id}-${entry.parent_part_id}-${entry.depth}-${idx}`}>
-                      <td>
-                        <span className="badge badge-teal mono">L{entry.depth}</span>
-                      </td>
+                      <td className="mono num">{entry.depth}</td>
                       <td>
                         <div className="mono" style={{ paddingLeft: Math.max(0, entry.depth - 1) * 12 }}>
                           {entry.depth > 1 ? "↳ " : ""}

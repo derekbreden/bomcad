@@ -31,7 +31,7 @@ import {
   writeShowAllWorkspacesPreference,
 } from "../lib/profiles";
 import { emitNavHints } from "../lib/navHints";
-import { parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
+import { addressOf, parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ActiveHanaMeta extends HanaTenantMeta {
   /** Human-readable SAP source SID / label shown in badges (mirrors `sid`). */
@@ -200,7 +200,8 @@ interface AppStateContextValue {
   /** Alias for `isLiveServerConnected`. */
   backendLive: boolean;
   setBackendLive: (live: boolean) => void;
-  authUser: { email: string; display_name: string } | null;
+  /** `localOwner`: the one person of a desktop server, whose email is the server's own placeholder. */
+  authUser: { email: string; display_name: string; localOwner: boolean } | null;
   setAuthUser: (user: { email: string; display_name: string } | null) => void;
   hydrateAuthSession: (me: AuthMeResponse | null) => void;
   activeRoles: string[];
@@ -211,6 +212,7 @@ interface AppStateContextValue {
   toasts: ToastItem[];
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   reportApiError: (actionLabel: string, err: unknown) => void;
+  reportLoadError: (what: string, err: unknown) => void;
   dismissToast: (id: string) => void;
   hanaSandboxDeltas: HanaSandboxDelta[];
   hanaCreditReleasedOrders: string[];
@@ -304,10 +306,13 @@ function readInitialNativeEmbed(): boolean {
   return false;
 }
 
+/** The address the app opened with, before it writes its own pages into the address. */
+let openingAddress: { search: string; hash: string } | null = null;
+
 export function hasExplicitInitialRoute(): boolean {
   if (typeof window === "undefined") return false;
-  const params = new URLSearchParams(window.location.search);
-  const hasHash = window.location.hash.length > 1;
+  const params = new URLSearchParams(openingAddress?.search ?? window.location.search);
+  const hasHash = (openingAddress?.hash ?? window.location.hash).length > 1;
   const hasRouteParam = Boolean(params.get("route")?.trim());
   const hasAreaParam = Boolean(params.get("area")?.trim());
   const hasDataRoute = Boolean(document.documentElement.dataset.route?.trim());
@@ -372,6 +377,10 @@ function readInitialNavigation(): {
 }
 
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
+  useState(() => {
+    openingAddress = { search: window.location.search, hash: window.location.hash };
+    return null;
+  });
   const initialNavRef = useRef<ReturnType<typeof readInitialNavigation> | null>(null);
   if (initialNavRef.current === null) {
     const nav = readInitialNavigation();
@@ -422,7 +431,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const activeTenantRef = useRef(activeTenant);
   activeTenantRef.current = activeTenant;
   const [isLiveServerConnected, setIsLiveServerConnected] = useState(false);
-  const [authUser, setAuthUserState] = useState<{ email: string; display_name: string } | null>(null);
+  const [authUser, setAuthUserState] = useState<{ email: string; display_name: string; localOwner: boolean } | null>(null);
   const authIdentityRef = useRef<string | null>(null);
   const [authMemberships, setAuthMemberships] = useState<AuthTenantMembership[]>([]);
   const [defaultCapabilities, setDefaultCapabilities] = useState<CapabilityMap>(FULL_CAPABILITIES);
@@ -477,7 +486,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         resetSelectionAndInspector();
         setFocusedProposalId(null);
       }
-      setAuthUserState(nextUser);
+      setAuthUserState(nextUser ? { ...nextUser, localOwner: false } : null);
     },
     [resetSelectionAndInspector],
   );
@@ -494,7 +503,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const email = me.email || me.user?.email || "";
-      const displayName = me.display_name || me.user?.display_name || email || "Owner";
+      const displayName = (me.display_name ?? me.user?.display_name ?? "").trim();
       const nextIdentity = computeAuthIdentity({
         user_id: me.user_id || me.user?.user_id,
         email,
@@ -505,7 +514,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         resetSelectionAndInspector();
         setFocusedProposalId(null);
       }
-      setAuthUserState({ email, display_name: displayName });
+      setAuthUserState({
+        email,
+        display_name: displayName,
+        localOwner: me.is_local_owner === true || (me.auth_mode ?? "").toLowerCase() === "local_single_owner",
+      });
       const memberships = Array.isArray(me.memberships) ? me.memberships : [];
       setAuthMemberships(memberships);
       if (me.default_capabilities && typeof me.default_capabilities === "object") {
@@ -761,12 +774,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const reportApiError = useCallback(
     (actionLabel: string, err: unknown) => {
-      const formatted = formatApiError(err);
-      pushToast({
-        tone: "error",
-        title: `${actionLabel} failed (${formatted.title})`,
-        detail: formatted.message,
-      });
+      pushToast({ tone: "error", title: `${actionLabel} failed`, detail: formatApiError(err).message });
+    },
+    [pushToast],
+  );
+
+  const reportLoadError = useCallback(
+    (what: string, err: unknown) => {
+      pushToast({ tone: "error", title: `Couldn't load ${what}`, detail: formatApiError(err).message });
     },
     [pushToast],
   );
@@ -786,7 +801,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           action: "simulate_credit_release",
           detail:
             detail ??
-            `Simulated UKM Credit Hold release on SO ${orderId} (isolated in sandbox; 0 writes to HANA BKQ)`,
+            `Released the credit hold on sales order ${orderId} here; SAP is unchanged.`,
           timestamp: "2026-06-15 10:42",
         },
       ];
@@ -842,29 +857,28 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setFocusedProposalId(parsed.recordId);
       }
       if (parsed.recordId) {
+        const page = DESTINATIONS.find((d) => d.id === parsed.destination);
+        const company = parsed.tenant ? tenants.find((t) => t.slug === parsed.tenant) : undefined;
         inspect({
           id: parsed.recordId,
-          kind: parsed.destination === "ops.review" ? "Draft Proposal" : "Deep Link Record",
+          kind: parsed.destination === "ops.review" ? "Request" : "Record",
           area: parsed.area ?? "operations",
-          title: `Linked Record · ${parsed.recordId}`,
-          status: { label: "Opened via Deep Link", tone: "teal" },
+          title: parsed.recordId,
           deepLink: trimmed,
           sections: [
             {
-              title: "Navigation Target",
+              title: "Opened from a link",
               items: [
-                ...(parsed.tenant ? [{ label: "Company", value: parsed.tenant, mono: true }] : []),
-                ...(parsed.destination
-                  ? [{ label: "View", value: parsed.destination, mono: true }]
-                  : []),
-                { label: "Record ID", value: parsed.recordId, mono: true },
+                ...(company ? [{ label: "Company", value: company.legal_name || company.slug }] : []),
+                ...(page ? [{ label: "Page", value: page.label }] : []),
+                { label: "Record", value: parsed.recordId, mono: true },
               ],
             },
           ],
         });
       }
     },
-    [inspect, navigate, setActiveTenant],
+    [inspect, navigate, setActiveTenant, tenants],
   );
 
   const applyExternalRoute = useCallback(
@@ -914,6 +928,25 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       emitNavHints(initialNavRef.current.navHints);
     }
   }, [liveAuthenticated]);
+
+  // The address follows the page and the company, so a reload keeps a person where they were and
+  // Back returns them to the page before. Pages the app opens by itself replace the address.
+  const writtenDestinationRef = useRef<DestinationId | null>(null);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (activeTenant) params.set("tenant", activeTenant);
+    else params.delete("tenant");
+    const query = params.toString();
+    const url = `${window.location.pathname}${query ? `?${query}` : ""}${addressOf(destination)}`;
+    if (url === `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      writtenDestinationRef.current = destination;
+      return;
+    }
+    const personMoved = isLiveServerConnected && writtenDestinationRef.current !== null && writtenDestinationRef.current !== destination;
+    if (personMoved) window.history.pushState(null, "", url);
+    else window.history.replaceState(null, "", url);
+    writtenDestinationRef.current = destination;
+  }, [destination, activeTenant, isLiveServerConnected]);
 
   // Synchronize native Mac Bomcad.app events (`bomcad:route`, `bomcad:display`), URL `hashchange`,
   // browser `popstate`, and desktop `"bomcad://deep-link"` events into React navigation & display state.
@@ -1157,6 +1190,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       toasts,
       pushToast,
       reportApiError,
+      reportLoadError,
       dismissToast,
       hanaSandboxDeltas,
       hanaCreditReleasedOrders,
@@ -1210,6 +1244,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       toasts,
       pushToast,
       reportApiError,
+      reportLoadError,
       dismissToast,
       hanaSandboxDeltas,
       hanaCreditReleasedOrders,

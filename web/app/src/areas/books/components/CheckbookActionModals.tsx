@@ -227,6 +227,7 @@ export function CheckbookWriteCheckModal({
   const [lines, setLines] = useState<CheckSplitDraft[]>([
     { id: "chk-l-1", accountCode: "6280", amount: "", enterprise: "", fieldTract: "", memo: "" },
   ]);
+  const [showTags, setShowTags] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const nextNumQuery = useQuery({
@@ -255,15 +256,14 @@ export function CheckbookWriteCheckModal({
     setLines([
       { id: "chk-l-1", accountCode: defCat, amount: "", enterprise: "", fieldTract: "", memo: "" },
     ]);
+    setShowTags(false);
   }, [open, defaultBankAccount, bankAccounts, allAccounts]);
 
   useEffect(() => {
     if (open && nextNumQuery.data?.next_check_number) {
       setCheckNumber(String(nextNumQuery.data.next_check_number));
-    } else if (open && !isLiveServerConnected && !checkNumber) {
-      setCheckNumber("1043");
     }
-  }, [open, nextNumQuery.data, isLiveServerConnected]);
+  }, [open, nextNumQuery.data]);
 
   const totalAmount = useMemo(
     () => normalizeZero(lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0)),
@@ -288,9 +288,8 @@ export function CheckbookWriteCheckModal({
     if (hasInvalidLine) {
       pushToast({
         tone: "warn",
-        title: "Split line amounts must be non-zero numbers",
-        detail:
-          "Signed negative offset lines (e.g. -$320.00 credit) are supported when the net check total is positive.",
+        title: "Give each line an amount",
+        detail: "A credit, such as a co-op patronage credit, goes in as a negative amount.",
       });
       return;
     }
@@ -319,9 +318,8 @@ export function CheckbookWriteCheckModal({
     if (cleanedLines.length === 0 || netTotal <= 0) {
       pushToast({
         tone: "warn",
-        title: "Net check amount must be greater than $0.00",
-        detail:
-          "Signed negative offset lines (e.g. -$320.00 patronage credit) are allowed when the net check total stays positive.",
+        title: "The check comes to $0.00 or less",
+        detail: "Credits can bring a check down, but its lines must add up to more than zero.",
       });
       return;
     }
@@ -362,13 +360,7 @@ export function CheckbookWriteCheckModal({
           },
         ],
       });
-      pushToast({
-        tone: "ok",
-        title: `Recorded Check #${numLabel} to ${payeeName.trim()} (${formatMoney(netTotal)})`,
-        detail: printPdf
-          ? "Preview mode — sign in to download printable 3-part Laser Check PDF."
-          : "Added to preview register.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -438,16 +430,25 @@ export function CheckbookWriteCheckModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Write Check"
-      subtitle="Supports multi-line category splits, Enterprise/Field tags, 1099 vendor links, and printable voucher PDFs."
+      title="Write check"
       variant="modal"
       width="lg"
       testId="checkbook-write-check-drawer"
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+          <button type="button" className="btn books-drawer-note" onClick={onClose} disabled={submitting}>
             Cancel
           </button>
+          <select
+            className="select books-footer-select"
+            aria-label="Check paper"
+            value={checkStock}
+            onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")}
+            data-testid="checkbook-check-stock-select"
+          >
+            <option value="preprinted">Print on pre-printed checks</option>
+            <option value="blank">Print on blank check paper</option>
+          </select>
           <button
             type="button"
             className="btn"
@@ -456,7 +457,7 @@ export function CheckbookWriteCheckModal({
             data-testid="checkbook-write-check-print-btn"
           >
             <Printer size={13} />
-            <span>{submitting ? "Working…" : "Save & Print Check PDF"}</span>
+            <span>{submitting ? "Working…" : "Save and print"}</span>
           </button>
           <button
             type="submit"
@@ -465,102 +466,15 @@ export function CheckbookWriteCheckModal({
             disabled={submitting}
             data-testid="checkbook-write-check-submit"
           >
-            {submitting ? "Recording…" : `Record Check (${formatMoney(totalAmount)})`}
+            {submitting ? "Saving…" : "Save check"}
           </button>
         </>
       }
     >
-      <form
-        id="checkbook-write-check-form"
-        onSubmit={handleSubmit}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      >
-        <div className="form-grid">
+      <form id="checkbook-write-check-form" onSubmit={handleSubmit} className="books-drawer-form">
+        <div className="books-check-lead">
           <div className="field">
-            <label htmlFor="cb-chk-bank">Bank Account</label>
-            <select
-              id="cb-chk-bank"
-              className="select mono"
-              value={bankAccount}
-              onChange={(e) => setBankAccount(e.target.value)}
-            >
-              {bankAccounts
-                .filter((a) => a.role !== "credit_card")
-                .map((a) => (
-                  <option key={a.code} value={a.code}>
-                    {a.code} — {a.name}
-                  </option>
-                ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="cb-chk-num">Check #</label>
-            <input
-              id="cb-chk-num"
-              className="input mono"
-              placeholder="Auto"
-              value={checkNumber}
-              onChange={(e) => setCheckNumber(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cb-chk-date">Date</label>
-            <input
-              id="cb-chk-date"
-              type="date"
-              className="input mono"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cb-chk-stock">Check Stock</label>
-            <select
-              id="cb-chk-stock"
-              className="select"
-              value={checkStock}
-              onChange={(e) =>
-                setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")
-              }
-              data-testid="checkbook-check-stock-select"
-            >
-              <option value="preprinted">Pre-Printed Check Stock</option>
-              <option value="blank">Blank Check Stock</option>
-            </select>
-          </div>
-        </div>
-
-        <ContactPickerField
-          kind="vendors"
-          label="Saved Vendor / 1099 Payee (Optional)"
-          selectedId={payeeVendorId}
-          selectedName={payeeName}
-          testId="checkbook-check-vendor-picker"
-          onSelect={(vendor) => {
-            setPayeeVendorId(vendor.id);
-            setPayeeName(vendor.name);
-            setPayeeVendor1099(Boolean(vendor.track1099));
-            if (vendor.defaultExpenseAccount && lines.length === 1) {
-              setLines((prev) =>
-                prev.map((row, i) =>
-                  i === 0 ? { ...row, accountCode: vendor.defaultExpenseAccount! } : row,
-                ),
-              );
-            }
-          }}
-        />
-
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="cb-chk-payee">
-              Pay to the Order of
-              {payeeVendor1099 && (
-                <span className="badge badge-amber" style={{ marginLeft: 6 }}>
-                  1099 Tracked
-                </span>
-              )}
-            </label>
+            <label htmlFor="cb-chk-payee">Pay to the order of</label>
             <input
               id="cb-chk-payee"
               className="input"
@@ -569,99 +483,73 @@ export function CheckbookWriteCheckModal({
               onChange={(e) => setPayeeName(e.target.value)}
               required
             />
+            {payeeVendor1099 && <span className="cell-muted">Counts toward this vendor's 1099</span>}
           </div>
           <div className="field">
-            <label htmlFor="cb-chk-memo">Check Memo (Optional)</label>
-            <input
-              id="cb-chk-memo"
-              className="input"
-              placeholder="Printed on check memo line"
-              value={memo}
-              onChange={(e) => setMemo(e.target.value)}
-            />
+            <label htmlFor="cb-chk-amt-0">Amount</label>
+            {lines.length === 1 ? (
+              <input
+                id="cb-chk-amt-0"
+                className="input num"
+                inputMode="decimal"
+                placeholder="0.00"
+                value={lines[0].amount}
+                onChange={(e) => setLines((prev) => prev.map((r, i) => (i === 0 ? { ...r, amount: e.target.value } : r)))}
+                required
+              />
+            ) : (
+              <output id="cb-chk-amt-0" className="input num books-readonly" data-testid="checkbook-check-net-total">
+                {formatMoney(totalAmount)}
+              </output>
+            )}
           </div>
         </div>
 
-        {/* Multi-line category splits with Enterprise & Field tags */}
-        <div className="card" style={{ margin: 0 }}>
-          <div className="card-header">
-            <span className="card-title">
-              Category Splits ({lines.length}) · Net{" "}
-              <span className="money" data-testid="checkbook-check-net-total">
-                {formatMoney(totalAmount)}
-              </span>
-            </span>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                setLines((prev) => [
-                  ...prev,
-                  {
-                    id: `chk-l-${Date.now()}-${prev.length}`,
-                    accountCode: defaultExpenseAccount(allAccounts, bankAccount),
-                    amount: "",
-                    enterprise: "",
-                    fieldTract: "",
-                    memo: "",
-                  },
-                ])
-              }
-              data-testid="checkbook-check-add-split-btn"
-            >
-              <Plus size={12} />
-              <span>Add Split Line</span>
-            </button>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {lines.map((line, idx) => (
-              <div
-                key={line.id}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                  paddingTop: idx > 0 ? 10 : 0,
-                  borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
-                }}
-              >
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(220px, 1.8fr) minmax(135px, 0.9fr) auto",
-                    gap: 8,
-                    alignItems: "end",
-                  }}
-                >
+        <ContactPickerField
+          kind="vendors"
+          label="Or pick a saved vendor"
+          selectedId={payeeVendorId}
+          selectedName={payeeName}
+          testId="checkbook-check-vendor-picker"
+          onSelect={(vendor) => {
+            setPayeeVendorId(vendor.id);
+            setPayeeName(vendor.name);
+            setPayeeVendor1099(Boolean(vendor.track1099));
+            if (vendor.defaultExpenseAccount && lines.length === 1) {
+              setLines((prev) => prev.map((row, i) => (i === 0 ? { ...row, accountCode: vendor.defaultExpenseAccount! } : row)));
+            }
+          }}
+        />
+
+        {lines.map((line, idx) => (
+          <div key={line.id} className={lines.length > 1 ? "books-split-line" : undefined}>
+            <div className="books-split-row">
+              <div className="field">
+                <label htmlFor={`cb-chk-cat-${idx}`}>{lines.length > 1 ? `Category ${idx + 1}` : "Category"}</label>
+                <AccountSearchSelect
+                  id={`cb-chk-cat-${idx}`}
+                  accounts={checkCategoryAccounts}
+                  value={line.accountCode}
+                  placeholder="Search account code or name…"
+                  testId={`checkbook-check-account-${idx}`}
+                  required
+                  onChange={(code) =>
+                    setLines((prev) => prev.map((r) => (r.id === line.id ? { ...r, accountCode: code } : r)))
+                  }
+                />
+              </div>
+              {lines.length > 1 && (
+                <>
                   <div className="field">
-                    <label htmlFor={`cb-chk-cat-${idx}`}>Category Account</label>
-                    <AccountSearchSelect
-                      id={`cb-chk-cat-${idx}`}
-                      accounts={checkCategoryAccounts}
-                      value={line.accountCode}
-                      placeholder="Search account code or name…"
-                      testId={`checkbook-check-account-${idx}`}
-                      required
-                      onChange={(code) =>
-                        setLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, accountCode: code } : r)),
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`cb-chk-amt-${idx}`}>
-                      {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
-                    </label>
+                    <label htmlFor={`cb-chk-line-amt-${idx}`}>Amount</label>
                     <input
-                      id={`cb-chk-amt-${idx}`}
-                      className="input mono num"
+                      id={`cb-chk-line-amt-${idx}`}
+                      className="input num"
+                      inputMode="decimal"
                       placeholder="0.00"
                       value={line.amount}
                       onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
-                        )
+                        setLines((prev) => prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)))
                       }
                       required
                     />
@@ -669,62 +557,119 @@ export function CheckbookWriteCheckModal({
                   <button
                     type="button"
                     className="btn btn-icon btn-ghost"
-                    aria-label="Remove check split line"
-                    disabled={lines.length <= 1}
+                    aria-label={`Remove category ${idx + 1}`}
                     onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
                   >
                     <Trash2 size={13} />
                   </button>
+                </>
+              )}
+            </div>
+            {showTags && (
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor={`cb-chk-ent-${idx}`}>Enterprise</label>
+                  <input
+                    id={`cb-chk-ent-${idx}`}
+                    className="input"
+                    placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                    value={line.enterprise}
+                    onChange={(e) =>
+                      setLines((prev) => prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)))
+                    }
+                  />
                 </div>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: 8,
-                  }}
-                >
+                {isAgFarm && (
                   <div className="field">
-                    <label htmlFor={`cb-chk-ent-${idx}`}>Enterprise</label>
-                    <input
-                      id={`cb-chk-ent-${idx}`}
-                      className="input"
-                      placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
-                      value={line.enterprise}
-                      onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`cb-chk-field-${idx}`}>
-                      {isAgFarm ? "Field / Tract" : "Line Note"}
-                    </label>
+                    <label htmlFor={`cb-chk-field-${idx}`}>Field or tract</label>
                     <input
                       id={`cb-chk-field-${idx}`}
                       className="input"
-                      placeholder={isAgFarm ? "e.g. North 80" : "Optional"}
-                      value={isAgFarm ? line.fieldTract : line.memo}
+                      placeholder="e.g. North 80"
+                      value={line.fieldTract}
                       onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((r) =>
-                            r.id === line.id
-                              ? isAgFarm
-                                ? { ...r, fieldTract: e.target.value }
-                                : { ...r, memo: e.target.value }
-                              : r,
-                          ),
-                        )
+                        setLines((prev) => prev.map((r) => (r.id === line.id ? { ...r, fieldTract: e.target.value } : r)))
                       }
                     />
                   </div>
-                </div>
+                )}
               </div>
-            ))}
-            <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-              Enter a negative amount (e.g. -320.00) for a credit or rebate offset line.
-            </div>
+            )}
+          </div>
+        ))}
+
+        <div className="books-inline-result">
+          <button
+            type="button"
+            className="btn-link"
+            onClick={() =>
+              setLines((prev) => [
+                ...prev,
+                {
+                  id: `chk-l-${Date.now()}-${prev.length}`,
+                  accountCode: defaultExpenseAccount(allAccounts, bankAccount),
+                  amount: "",
+                  enterprise: "",
+                  fieldTract: "",
+                  memo: "",
+                },
+              ])
+            }
+            data-testid="checkbook-check-add-split-btn"
+          >
+            <Plus size={12} />
+            <span>{lines.length > 1 ? "Add a category" : "Split across categories"}</span>
+          </button>
+          {!showTags && (
+            <button type="button" className="btn-link" onClick={() => setShowTags(true)}>
+              {isAgFarm ? "Tag an enterprise or field" : "Tag an enterprise"}
+            </button>
+          )}
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="cb-chk-memo">Memo</label>
+            <input
+              id="cb-chk-memo"
+              className="input"
+              placeholder="Printed on the memo line"
+              value={memo}
+              onChange={(e) => setMemo(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="cb-chk-date">Date</label>
+            <input
+              id="cb-chk-date"
+              type="date"
+              className="input"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="cb-chk-num">Check number</label>
+            <input
+              id="cb-chk-num"
+              className="input num"
+              placeholder="Next number"
+              value={checkNumber}
+              onChange={(e) => setCheckNumber(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="cb-chk-bank">Pay from</label>
+            <select id="cb-chk-bank" className="select" value={bankAccount} onChange={(e) => setBankAccount(e.target.value)}>
+              {bankAccounts
+                .filter((a) => a.role !== "credit_card")
+                .map((a) => (
+                  <option key={a.code} value={a.code}>
+                    {a.code} — {a.name}
+                  </option>
+                ))}
+            </select>
           </div>
         </div>
       </form>
@@ -868,8 +813,8 @@ export function CheckbookRecordDepositModal({
         ]);
         pushToast({
           tone: "ok",
-          title: `Recorded Customer Deposit (${formatMoney(totalDepositAmount)})`,
-          detail: `Deposited into ${bankAccount} / Cr 2400 Unearned Revenue.`,
+          title: `Recorded a ${formatMoney(totalDepositAmount)} customer deposit`,
+          detail: "Held as a customer deposit until it's earned.",
         });
         onClose();
       } catch (err) {
@@ -889,9 +834,8 @@ export function CheckbookRecordDepositModal({
     if (hasInvalidLine) {
       pushToast({
         tone: "warn",
-        title: "Split line amounts must be non-zero numbers",
-        detail:
-          "Signed negative deduction lines (e.g. -$450.00 drying or checkoff fee) are supported when the net deposit total is positive.",
+        title: "Give each line an amount",
+        detail: "A deduction, such as a drying or checkoff fee, goes in as a negative amount.",
       });
       return;
     }
@@ -920,9 +864,8 @@ export function CheckbookRecordDepositModal({
     if (cleanedSplits.length === 0 || netTotal <= 0) {
       pushToast({
         tone: "warn",
-        title: "Net deposit amount must be greater than $0.00",
-        detail:
-          "Signed negative deduction lines (e.g. -$450.00 drying or checkoff fee) are allowed when the net deposit stays positive.",
+        title: "The deposit comes to $0.00 or less",
+        detail: "Deductions can bring a deposit down, but its lines must add up to more than zero.",
       });
       return;
     }
@@ -1010,8 +953,7 @@ export function CheckbookRecordDepositModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Record Deposit"
-      subtitle="Supports multi-line income splits, Enterprise/Field tags, Undeposited Funds (1120), and customer prepayments."
+      title="Record deposit"
       variant="modal"
       width="lg"
       testId="checkbook-record-deposit-drawer"
@@ -1276,7 +1218,7 @@ export function CheckbookRecordDepositModal({
                 </div>
               ))}
               <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
-                Enter a negative amount (e.g. -450.00) for drying, hauling, or checkoff deductions.
+                Enter drying, hauling or checkoff deductions as negative amounts.
               </div>
             </div>
           </div>
@@ -1384,11 +1326,7 @@ export function CheckbookTransferModal({
           { account: fromAccount, account_name: fromMeta?.name ?? fromAccount, debit: "0.00", credit: amtNum.toFixed(2), memo: resolvedMemo },
         ],
       });
-      pushToast({
-        tone: "ok",
-        title: `Recorded Transfer (${formatMoney(amtNum)})`,
-        detail: `${fromAccount} → ${toAccount} (preview mode).`,
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }

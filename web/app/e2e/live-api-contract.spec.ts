@@ -255,12 +255,12 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(page.locator("html")).toHaveAttribute("data-density", "dense");
 
-    // Live 403 FORBIDDEN on Batch Approve MUST show red danger toast & NEVER green toast
+    // A batch approval the server refuses shows its reason in a red toast, never a green one
     await expect(page.getByText("PROP-E2E-1")).toBeVisible();
     await page.getByTestId("batch-approve-btn").click();
     const errToast = page.getByTestId("toast-error").first();
     await expect(errToast).toBeVisible();
-    await expect(errToast).toContainText("403 FORBIDDEN");
+    await expect(errToast).not.toContainText("FORBIDDEN");
     await expect(page.getByTestId("toast-ok")).toHaveCount(0);
 
     // Integrations & SAP migration hit real /integrations/status and /migrations/sap

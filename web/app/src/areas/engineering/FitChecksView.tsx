@@ -81,7 +81,7 @@ const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
     apartGapMm: 0.42,
     interferenceMm3: 14.2,
     targetRangeMm: [0.05, 0.15],
-    sentence: "Shaft shoulder interferes with housing bore by 0.04 mm when seated (ECO-2026-09 pending).",
+    sentence: "The shaft shoulder overlaps the housing bore by 0.04 mm when seated (ECO-2026-09 pending).",
   },
   {
     id: "FIT-002",
@@ -92,7 +92,7 @@ const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
     apartGapMm: 1.85,
     interferenceMm3: 0,
     targetRangeMm: [0.2, 0.5],
-    sentence: "Seal cover pilot edge is 0.08 mm tighter than nominal gasket clearance window.",
+    sentence: "The seal cover pilot edge sits 0.08 mm closer than the gasket needs.",
   },
   {
     id: "FIT-003",
@@ -103,7 +103,7 @@ const OFFLINE_FIT_PAIRS: FitCheckPair[] = [
     apartGapMm: 2.1,
     interferenceMm3: 0,
     targetRangeMm: [0.03, 0.12],
-    sentence: "Bearing bore clearance sits squarely inside H7/g6 slip-fit envelope.",
+    sentence: "The bearing slides into its bore with an H7/g6 slip fit.",
   },
 ];
 
@@ -112,6 +112,19 @@ function statusPriority(s: FitCheckPair["status"]): number {
   if (s === "tight") return 1;
   if (s === "unmeasured") return 2;
   return 3;
+}
+
+const FIT_STATUS: Record<FitCheckPair["status"], { cls: string; label: string }> = {
+  interference: { cls: "err", label: "Overlap" },
+  tight: { cls: "warn", label: "Tight" },
+  in_range: { cls: "ok", label: "Clear" },
+  unmeasured: { cls: "neutral", label: "Not measured" },
+};
+
+/** Clashes first, then tight pairs, then the ones that clear. */
+function clashRank(pair: CadClashPairDto): number {
+  if (pair.clash || pair.status === "clash") return 0;
+  return pair.status === "tight" ? 1 : 2;
 }
 
 function parseLiveFitResponse(
@@ -219,12 +232,12 @@ function parseLiveFitResponse(
         : reasons.length > 0
           ? reasons.join(" ")
           : status === "interference"
-            ? `${req.partA} interferes with ${req.partB} (measured ${gapMm.toFixed(3)} mm${
-                interferenceMm3 !== undefined ? `, ${interferenceMm3.toFixed(2)} mm³ overlap` : ""
-              }).`
+            ? `${req.partA} overlaps ${req.partB}${
+                interferenceMm3 !== undefined && interferenceMm3 > 0 ? ` by ${interferenceMm3.toFixed(2)} mm³` : ""
+              }.`
             : status === "tight"
-              ? `${req.partA} vs ${req.partB} clearance (${gapMm.toFixed(3)} mm) is below minimum target ${targetLo.toFixed(2)} mm.`
-              : `${req.partA} vs ${req.partB} passed clearance check (${gapMm.toFixed(3)} mm >= ${targetLo.toFixed(2)} mm target).`;
+              ? `${req.partA} sits ${gapMm.toFixed(3)} mm from ${req.partB}; it needs ${targetLo.toFixed(2)} mm.`
+              : `${req.partA} clears ${req.partB} by ${gapMm.toFixed(3)} mm.`;
 
   return {
     id: `FIT-LIVE-${String(index).padStart(3, "0")}`,
@@ -280,6 +293,7 @@ export function FitChecksView() {
   const [runningFitRules, setRunningFitRules] = useState(false);
   const [uploadingModel, setUploadingModel] = useState(false);
   const [runnerOpen, setRunnerOpen] = useState(false);
+  const [showClearPairs, setShowClearPairs] = useState(false);
   const [liveResults, setLiveResults] = useState<FitCheckPair[]>([]);
   const [clashScanResult, setClashScanResult] = useState<CadClashScanResponse | null>(null);
   const [rulesRunResult, setRulesRunResult] = useState<RunCadFitRulesResponse | null>(null);
@@ -303,7 +317,7 @@ export function FitChecksView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Master items query", itemsQuery.error, liveAuthenticated);
+  useQueryErrorToast("parts", itemsQuery.error, liveAuthenticated);
 
   const filesQuery = useQuery({
     queryKey: ["tenant-files", activeTenant],
@@ -325,6 +339,21 @@ export function FitChecksView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const membersQuery = useQuery({
+    queryKey: ["tenant-members", activeTenant],
+    queryFn: () => bomcadApi.listTenantMembers(activeTenant),
+    enabled: liveAuthenticated && (fitRunsQuery.data?.runs?.length ?? 0) > 0,
+    retry: false,
+  });
+  const memberName = (id: string | null | undefined): string => {
+    const key = (id ?? "").trim().toLowerCase();
+    if (!key) return "—";
+    const m = (membersQuery.data?.members ?? []).find(
+      (x) => x.user_id?.trim().toLowerCase() === key || x.email?.trim().toLowerCase() === key,
+    );
+    return (m?.display_name || m?.email || id || "—").trim();
+  };
 
   const savedFitRules: CadFitRuleDto[] = fitRulesQuery.data?.rules ?? [];
   const fitRunHistory: CadFitRunDto[] = fitRunsQuery.data?.runs ?? [];
@@ -445,6 +474,9 @@ export function FitChecksView() {
     }
   }, [liveAuthenticated, liveItems, partA, partB, solidNames]);
 
+  const scanPartId =
+    (liveCadFiles.find((f) => f.file_id === selectedFileId)?.linked_entity_id ?? "").trim() || targetPartId.trim();
+
   const displayedPairs = useMemo<FitCheckPair[]>(() => {
     if (!isLiveServerConnected) return OFFLINE_FIT_PAIRS;
     return [...liveResults].sort((a, b) => statusPriority(a.status) - statusPriority(b.status));
@@ -541,11 +573,7 @@ export function FitChecksView() {
       await queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] });
       setSelectedFileId(uploaded.file_id);
       setCtxSelectedCadFileId(uploaded.file_id);
-      pushToast({
-        tone: "ok",
-        title: `Uploaded ${uploaded.filename}`,
-        detail: "Detecting assembly solids for fit and clearance checks.",
-      });
+      pushToast({ tone: "ok", title: `Uploaded ${uploaded.filename}` });
     } catch (err) {
       reportApiError(`Upload ${file.name}`, err);
     } finally {
@@ -562,24 +590,9 @@ export function FitChecksView() {
       });
       return;
     }
-    if (!selectedFileId) {
-      pushToast({
-        tone: "warn",
-        title: "Upload or select a 3D assembly first",
-        detail: "Choose an uploaded .step, .3mf, .glb, or .mesh assembly to measure clearance between solids.",
-      });
-      return;
-    }
     const a = partA.trim();
     const b = partB.trim();
-    if (!a || !b) {
-      pushToast({
-        tone: "warn",
-        title: "Select both Solid A and Solid B",
-        detail: "Choose solid names for both sides of the clearance check.",
-      });
-      return;
-    }
+    if (!selectedFileId || !a || !b) return;
     const minCl = Number(minClearanceMm);
     const minClSafe = Number.isFinite(minCl) ? minCl : 0.15;
 
@@ -603,13 +616,8 @@ export function FitChecksView() {
       );
       setLiveResults((prev) => [parsed, ...prev]);
       selectPair(parsed);
-      pushToast({
-        tone: parsed.status === "in_range" ? "ok" : parsed.status === "interference" ? "error" : "warn",
-        title: `Fit Check ${parsed.id}: ${parsed.status === "in_range" ? "PASS" : parsed.status.toUpperCase()}`,
-        detail: parsed.sentence,
-      });
     } catch (err) {
-      reportApiError("Clearance fit check", err);
+      reportApiError("Check pair", err);
     } finally {
       setRunningFit(false);
     }
@@ -624,14 +632,7 @@ export function FitChecksView() {
       });
       return;
     }
-    if (!selectedFileId) {
-      pushToast({
-        tone: "warn",
-        title: "Upload or select a 3D assembly first",
-        detail: "Choose a multi-solid .step, .3mf, .glb, or .mesh model to scan all solid pairs for clashes.",
-      });
-      return;
-    }
+    if (!selectedFileId) return;
     const threshold = Number(minClearanceMm);
     const thresholdSafe = Number.isFinite(threshold) && threshold >= 0 ? threshold : 0.15;
     setRunningClashScan(true);
@@ -639,46 +640,14 @@ export function FitChecksView() {
       const res = await bomcadApi.runCadClashScan(activeTenant, {
         company: activeCompany,
         file_id: selectedFileId,
-        part_id: targetPartId.trim() || undefined,
+        part_id: scanPartId || undefined,
         clearance_threshold_mm: thresholdSafe,
       });
       setClashScanResult(res);
+      setShowClearPairs(false);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-runs", activeTenant] });
-      pushToast({
-        tone: res.clash_count > 0 ? "error" : res.tight_count > 0 ? "warn" : "ok",
-        title: `All-Pairs Clash Scan: ${res.verdict.toUpperCase()}`,
-        detail: `Checked ${countOf(res.pairs_checked, "pair")} across ${countOf(res.solid_count, "solid")} · ${countOf(res.clash_count, "clash", "clashes")}, ${res.tight_count} tight.`,
-      });
-      inspect({
-        id: res.run_id,
-        kind: "All-Pairs Clash Scan",
-        area: "engineering",
-        title: `${res.part_id || selectedFileId} (${countOf(res.solid_count, "solid")})`,
-        status: {
-          label: res.clash_count > 0 ? countOf(res.clash_count, "Clash", "Clashes") : res.tight_count > 0 ? `${res.tight_count} Tight` : "All Clear",
-          tone: res.clash_count > 0 ? "red" : res.tight_count > 0 ? "orange" : "green",
-        },
-        deepLink: `bomcad://${activeTenant}/engineering/fit/clash/${res.run_id}`,
-        sections: [
-          {
-            title: "Scan Summary",
-            items: [
-              { label: "Solids Analyzed", value: String(res.solid_count), mono: true },
-              { label: "Pairs Checked", value: String(res.pairs_checked), mono: true },
-              { label: "Clashes", value: String(res.clash_count), mono: true, tone: res.clash_count > 0 ? "red" : "green" },
-              { label: "Tight Pairs", value: String(res.tight_count), mono: true, tone: res.tight_count > 0 ? "orange" : "green" },
-              {
-                label: "Min Clearance",
-                value: res.min_clearance_mm !== null ? formatDualLength(res.min_clearance_mm, unitDisplay) : "—",
-                mono: true,
-              },
-              { label: "Threshold", value: `${res.clearance_threshold_mm.toFixed(2)} mm`, mono: true },
-            ],
-          },
-        ],
-      });
     } catch (err) {
-      reportApiError("All-pairs clash scan", err);
+      reportApiError("Scan for clashes", err);
     } finally {
       setRunningClashScan(false);
     }
@@ -719,11 +688,11 @@ export function FitChecksView() {
     const minVal = Number(ruleMinMm);
     const maxVal = ruleMaxMm.trim() ? Number(ruleMaxMm) : null;
     if (!ruleName.trim() || !rulePartId.trim() || !ruleSolidA.trim() || !ruleSolidB.trim()) {
-      pushToast({ tone: "warn", title: "Rule name, part ID, Solid A, and Solid B are required" });
+      pushToast({ tone: "warn", title: "Give the rule a name, a part and two solids" });
       return;
     }
     if (!Number.isFinite(minVal)) {
-      pushToast({ tone: "warn", title: "Enter a valid minimum clearance in mm" });
+      pushToast({ tone: "warn", title: "Enter the smallest gap in mm" });
       return;
     }
     setSavingRule(true);
@@ -741,11 +710,7 @@ export function FitChecksView() {
       });
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-rules", activeTenant] });
       setRuleDrawerOpen(false);
-      pushToast({
-        tone: "ok",
-        title: editingRuleId ? `Updated fit rule "${ruleName.trim()}"` : `Saved fit rule "${ruleName.trim()}"`,
-        detail: `${ruleSolidA.trim()} ↔ ${ruleSolidB.trim()} ≥ ${minVal.toFixed(2)} mm${ruleGateEco ? " · ECO gate enabled" : ""}.`,
-      });
+      pushToast({ tone: "ok", title: `Saved fit rule ${ruleName.trim()}` });
     } catch (err) {
       reportApiError("Save fit rule", err);
     } finally {
@@ -758,7 +723,7 @@ export function FitChecksView() {
     try {
       await bomcadApi.deleteCadFitRule(activeTenant, rule.rule_id, activeCompany);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-rules", activeTenant] });
-      pushToast({ tone: "ok", title: `Deleted fit rule "${rule.name}"` });
+      pushToast({ tone: "ok", title: `Deleted fit rule ${rule.name}` });
     } catch (err) {
       reportApiError("Delete fit rule", err);
     } finally {
@@ -767,18 +732,7 @@ export function FitChecksView() {
   };
 
   const handleRunAllFitRules = async () => {
-    if (!selectedFileId) {
-      pushToast({
-        tone: "warn",
-        title: "Upload or select a 3D assembly first",
-        detail: "Choose a 3D CAD file above to evaluate saved clearance rules.",
-      });
-      return;
-    }
-    if (savedFitRules.length === 0) {
-      pushToast({ tone: "warn", title: "Save at least one fit rule first" });
-      return;
-    }
+    if (!selectedFileId || savedFitRules.length === 0) return;
     setRunningFitRules(true);
     try {
       const res = await bomcadApi.runCadFitRules(activeTenant, {
@@ -788,18 +742,8 @@ export function FitChecksView() {
       });
       setRulesRunResult(res);
       await queryClient.invalidateQueries({ queryKey: ["cad-fit-runs", activeTenant] });
-      pushToast({
-        tone: res.passed ? "ok" : "error",
-        title: `Fit Rules Run: ${res.passed_count}/${res.rules_evaluated} Passed`,
-        detail:
-          res.failed_count > 0
-            ? `${countOf(res.failed_count, "rule")} failed.`
-            : res.rules_evaluated === 1
-              ? "The saved fit rule passed."
-              : `All ${countOf(res.rules_evaluated, "saved fit rule")} passed.`,
-      });
     } catch (err) {
-      reportApiError("Run saved fit rules", err);
+      reportApiError("Check all rules", err);
     } finally {
       setRunningFitRules(false);
     }
@@ -846,6 +790,50 @@ export function FitChecksView() {
     });
   };
 
+  const inspectRun = (run: CadFitRunDto) => {
+    const v = (run.verdict || "").toLowerCase();
+    const label = v === "pass" ? "Clear" : v === "warn" || v === "tight" ? "Tight" : "Clash";
+    inspect({
+      id: run.run_id,
+      kind: "Fit check",
+      area: "engineering",
+      title: `${run.part_id || run.file_id} · ${label}`,
+      status: { label, tone: v === "pass" ? "green" : v === "warn" || v === "tight" ? "orange" : "red" },
+      deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
+      sections: [
+        {
+          title: "Check",
+          items: [
+            { label: "Part", value: run.part_id || "—", mono: true },
+            { label: "Model", value: liveCadFiles.find((f) => f.file_id === run.file_id)?.filename ?? (run.file_id || "—"), mono: true },
+            { label: "By", value: memberName(run.actor_id) },
+            { label: "When", value: run.created_at.slice(0, 16).replace("T", " "), mono: true },
+          ],
+        },
+      ],
+    });
+  };
+
+  // The most recent recorded result for a saved rule.
+  const lastRuleResult = (ruleId: string) => {
+    for (const run of fitRunHistory) {
+      const arr =
+        run.results && Array.isArray((run.results as Record<string, unknown>).results)
+          ? ((run.results as Record<string, unknown>).results as Array<Record<string, unknown>>)
+          : null;
+      const hit = arr?.find((item) => item.rule_id === ruleId);
+      if (hit) {
+        return {
+          passed: Boolean(hit.passed),
+          least_clearance_mm: typeof hit.least_clearance_mm === "number" ? hit.least_clearance_mm : null,
+          summary: typeof hit.summary === "string" ? hit.summary : undefined,
+          error: typeof hit.error === "string" ? hit.error : undefined,
+        };
+      }
+    }
+    return undefined;
+  };
+
   // Each part's model is the vault file whose contents match the part's recorded model.
   const modelByPart = new Map<string, TenantFileMeta | null>();
   for (const it of liveItems) modelByPart.set(it.id, findVerifiedVaultFileForItem(it));
@@ -859,587 +847,397 @@ export function FitChecksView() {
     return !linked || !liveItems.some((it) => it.id.trim().toLowerCase() === linked);
   });
 
+  const selectedFile = liveCadFiles.find((f) => f.file_id === selectedFileId) ?? null;
+  const scanPairs = clashScanResult ? [...clashScanResult.pairs].sort((a, b) => clashRank(a) - clashRank(b)) : [];
+  const clearPairCount = scanPairs.filter((p) => clashRank(p) === 2).length;
+  const shownScanPairs = showClearPairs ? scanPairs : scanPairs.filter((p) => clashRank(p) < 2);
+  const partsInVaultMissing = liveItems.filter((it) => !modelByPart.get(it.id) && normalizeDigest(it.cad_digest)).length;
+  const modelCount = isLiveServerConnected ? liveItems.length : DEMO_ENGINEERING_PARTS.length;
+  const modelsOnFile = isLiveServerConnected ? partsWithModel : DEMO_ENGINEERING_PARTS.length;
+  const uploadButton = (primary: boolean) => (
+    <label className={`btn${primary ? " btn-primary" : ""}`} style={{ cursor: uploadingModel ? "wait" : "pointer" }}>
+      <Upload size={13} />
+      <span>{uploadingModel ? "Uploading…" : "Upload assembly"}</span>
+      <input
+        type="file"
+        accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+        hidden
+        disabled={uploadingModel}
+        onChange={(e) => {
+          void handleUploadAssembly(e.target.files?.[0] ?? null);
+          e.currentTarget.value = "";
+        }}
+      />
+    </label>
+  );
+  const solidPicker = (value: string, onChange: (v: string) => void, label: string) =>
+    solidNames.length >= 2 ? (
+      <select className="select mono" title={value} value={value} onChange={(e) => onChange(e.target.value)} aria-label={label}>
+        {solidNames.map((name) => (
+          <option key={name} value={name}>
+            {name}
+          </option>
+        ))}
+      </select>
+    ) : (
+      <input className="input mono" list="fit-part-options" value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} />
+    );
+
   return (
     <>
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Fit &amp; Checks</h1>
-        </div>
-        <div className="view-actions">
-          {isLiveServerConnected && canRunChecks && (
-            <button
-              type="button"
-              className={`btn${runnerOpen ? " btn-primary" : ""}`}
-              data-testid="toggle-fit-runner-btn"
-              onClick={() => setRunnerOpen((v) => !v)}
-            >
-              <Ruler size={13} />
-              <span>{runnerOpen ? "Hide Clearance Check" : "Run Clearance Check"}</span>
-            </button>
-          )}
-          {isLiveServerConnected && canEditEng && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="header-new-fit-rule-btn"
-              onClick={() => openSaveRuleDrawer()}
-            >
+        <h1 className="view-title">Fit &amp; Checks</h1>
+        {isLiveServerConnected && canEditEng && liveCadFiles.length > 0 && (
+          <div className="view-actions">
+            <button type="button" className="btn" data-testid="header-new-fit-rule-btn" onClick={() => openSaveRuleDrawer()}>
               <Plus size={13} />
-              <span>New Fit Rule</span>
-            </button>
-          )}
-          <div className="segmented" role="group" aria-label="Assembly pose">
-            <button type="button" className={pose === "seated" ? "active" : ""} onClick={() => setPose("seated")}>
-              Seated
-            </button>
-            <button type="button" className={pose === "apart" ? "active" : ""} onClick={() => setPose("apart")}>
-              Apart
+              <span>New fit rule</span>
             </button>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Live Clearance Fit Check Runner (collapsed by default to keep tables above the fold) */}
       {isLiveServerConnected && (
-        !runnerOpen ? (
-          <div
-            className="card"
-            data-testid="live-cad-fit-runner"
-            style={{
-              padding: "7px 12px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
-              <Ruler size={14} style={{ color: "var(--text-muted)" }} />
-              <strong style={{ color: "var(--text-primary)" }}>Clearance &amp; clash checks</strong>
-              <span className="badge badge-teal mono">
-                {solidsQuery.isLoading
-                  ? "Reading solids…"
-                  : solidNames.length > 0
-                    ? `${solidNames.length} ${solidNames.length === 1 ? "solid" : "solids"}`
-                    : `${liveCadFiles.length} ${liveCadFiles.length === 1 ? "model" : "models"}`}
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                data-testid="run-clash-scan-btn"
-                disabled={!canRunChecks || runningClashScan || !selectedFileId}
-                onClick={() => void handleRunClashScan()}
-              >
-                <ScanSearch size={12} />
-                <span>{runningClashScan ? "Scanning…" : "Scan All Pairs"}</span>
-              </button>
-              {canRunChecks && (
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                  onClick={() => setRunnerOpen(true)}
-                >
-                  <span>Configure</span>
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
         <div className="card" data-testid="live-cad-fit-runner">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Ruler size={14} />
-              <span>Run Clearance Fit Check</span>
-            </h2>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="badge badge-teal mono">
-                {solidsQuery.isLoading
-                  ? "Reading solids…"
-                  : solidNames.length > 0
-                    ? `${solidNames.length} ${solidNames.length === 1 ? "solid" : "solids"}`
-                    : `${liveCadFiles.length} ${liveCadFiles.length === 1 ? "model" : "models"}`}
-              </span>
-              {canEditEng && (
-                <label className="btn" style={{ cursor: uploadingModel ? "wait" : "pointer" }}>
-                  <Upload size={13} />
-                  <span>{uploadingModel ? "Uploading…" : "Upload Assembly"}</span>
-                  <input
-                    type="file"
-                    accept=".mesh,.glb,.stl,.step,.stp,.3mf"
-                    hidden
-                    disabled={uploadingModel}
-                    onChange={(e) => {
-                      void handleUploadAssembly(e.target.files?.[0] ?? null);
-                      e.currentTarget.value = "";
-                    }}
-                  />
-                </label>
-              )}
-              <button type="button" className="btn" onClick={() => setRunnerOpen(false)}>
-                Collapse
-              </button>
-            </div>
-          </div>
-          <div
-            className="card-body"
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-              gap: 8,
-              padding: "10px 12px",
-              alignItems: "end",
-            }}
-          >
-            <label className="form-field">
-              <span>Uploaded 3D Assembly</span>
-              <select
-                className="select mono"
-                value={selectedFileId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  setSelectedFileId(nextId);
-                  setCtxSelectedCadFileId(nextId || null);
-                }}
-                aria-label="Uploaded 3D model file"
-              >
-                {liveCadFiles.length === 0 ? (
-                  <option value="">No 3D models uploaded yet</option>
-                ) : (
-                  liveCadFiles.map((f) => (
-                    <option key={f.file_id} value={f.file_id}>
-                      {f.filename}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
-            <label className="form-field" style={{ minWidth: 0 }}>
-              <span>Solid A (Moving)</span>
-              {solidNames.length >= 2 ? (
-                <select
-                  className="select mono"
-                  style={{ width: "100%" }}
-                  title={partA}
-                  value={partA}
-                  onChange={(e) => setPartA(e.target.value)}
-                  aria-label="Part A moving side"
-                >
-                  {solidNames.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  className="input mono"
-                  list="fit-part-options"
-                  value={partA}
-                  onChange={(e) => setPartA(e.target.value)}
-                  placeholder="Select or enter solid A"
-                  aria-label="Part A moving side"
-                />
-              )}
-            </label>
-            <label className="form-field" style={{ minWidth: 0 }}>
-              <span>Solid B (Fixed)</span>
-              {solidNames.length >= 2 ? (
-                <select
-                  className="select mono"
-                  style={{ width: "100%" }}
-                  title={partB}
-                  value={partB}
-                  onChange={(e) => setPartB(e.target.value)}
-                  aria-label="Part B fixed side"
-                >
-                  {solidNames.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  className="input mono"
-                  list="fit-part-options"
-                  value={partB}
-                  onChange={(e) => setPartB(e.target.value)}
-                  placeholder="Select or enter solid B"
-                  aria-label="Part B fixed side"
-                />
-              )}
-            </label>
-            <label className="form-field">
-              <span>Min Clearance (mm)</span>
-              <input
-                type="number"
-                step="0.01"
-                className="input mono num"
-                value={minClearanceMm}
-                onChange={(e) => setMinClearanceMm(e.target.value)}
-                aria-label="Minimum clearance mm"
-              />
-            </label>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", gridColumn: "1 / -1", justifyContent: "space-between", alignItems: "center", paddingTop: 4 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>Linked Part ID:</span>
-                <input
-                  className="input mono"
-                  style={{ width: 170 }}
-                  list="fit-part-options"
-                  value={targetPartId}
-                  onChange={(e) => setTargetPartId(e.target.value)}
-                  placeholder="Optional part ID"
-                  aria-label="Part ID for fit rules and clash scan"
-                />
-              </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="run-cad-fit-btn"
-                  disabled={!canRunChecks || runningFit || !selectedFileId}
-                  onClick={() => void handleRunLiveFit()}
-                >
-                  <Play size={13} />
-                  <span>{runningFit ? "Measuring…" : "Run Clearance Fit Check"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-testid="run-clash-scan-btn"
-                  disabled={!canRunChecks || runningClashScan || !selectedFileId}
-                  onClick={() => void handleRunClashScan()}
-                >
-                  <ScanSearch size={13} />
-                  <span>{runningClashScan ? "Scanning All Pairs…" : "Scan All Pairs for Clashes"}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-          {liveCadFiles.length === 0 && (
-            <div className="card-body" style={{ paddingTop: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              Upload a multi-solid 3D assembly (<span className="mono">.step</span>, <span className="mono">.3mf</span>, <span className="mono">.glb</span>, or <span className="mono">.mesh</span>) to run automated clearance and interference checks.
-            </div>
-          )}
-          {selectedFileId && !solidsQuery.isLoading && solidNames.length === 1 && (
-            <div className="card-body" style={{ paddingTop: 0, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              This model contains 1 solid (<span className="mono">{solidNames[0]}</span>). Upload a multi-solid assembly to measure clearance between two distinct parts.
-            </div>
-          )}
-          <datalist id="fit-part-options">
-            {solidNames.map((name) => (
-              <option key={`solid-${name}`} value={name}>
-                {name}
-              </option>
-            ))}
-            {liveItems.map((it) => (
-              <option key={`item-${it.id}`} value={it.id}>
-                {it.name}
-              </option>
-            ))}
-          </datalist>
-        </div>
-        )
-      )}
-
-      {/* All-Pairs Clash Scan Results Table */}
-      {isLiveServerConnected && clashScanResult && (
-        <div className="card" data-testid="clash-scan-results-card">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              <ScanSearch size={14} />
-              <span>
-                All-Pairs Clash Scan · {countOf(clashScanResult.solid_count, "solid")} ({countOf(clashScanResult.pairs_checked, "pair")})
-              </span>
-            </h2>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <span
-                className={`badge ${
-                  clashScanResult.clash_count > 0
-                    ? "badge-red"
-                    : clashScanResult.tight_count > 0
-                      ? "badge-orange"
-                      : "badge-green"
-                }`}
-                data-testid="clash-scan-verdict-badge"
-              >
-                {clashScanResult.clash_count > 0
-                  ? countOf(clashScanResult.clash_count, "Clash", "Clashes")
-                  : clashScanResult.tight_count > 0
-                    ? `${clashScanResult.tight_count} Tight`
-                    : "All Pairs Clear"}
-              </span>
-              {clashScanResult.min_clearance_mm !== null && (
-                <span className="badge badge-neutral mono">
-                  Min Gap: {formatDualLength(clashScanResult.min_clearance_mm, unitDisplay)}
-                </span>
-              )}
-            </div>
-          </div>
-          {clashScanResult.pairs.length === 0 ? (
-            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No solid pairs found in this model (at least 2 solids are needed for pairwise clash scanning).
+          {liveCadFiles.length === 0 ? (
+            <div className="card-body fit-empty">
+              <span>Upload a 3D assembly to check how its parts fit together.</span>
+              {canEditEng && uploadButton(true)}
             </div>
           ) : (
-            <div
-              className="table-wrap"
-              data-testid="clash-scan-pairs-table"
-              style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
-            >
-              <table className="data-table">
+            <>
+              <div className="card-body fit-check-line">
+                <label className="fit-field">
+                  <span>Assembly</span>
+                  <select
+                    className="select mono"
+                    value={selectedFileId}
+                    onChange={(e) => {
+                      setSelectedFileId(e.target.value);
+                      setCtxSelectedCadFileId(e.target.value || null);
+                    }}
+                  >
+                    {liveCadFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {f.filename}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <span className="fit-note">
+                  {solidsQuery.isLoading ? "Reading its solids…" : countOf(solidNames.length, "solid")}
+                </span>
+                <label className="fit-field">
+                  <span>Smallest gap</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    className="input mono num fit-gap-input"
+                    value={minClearanceMm}
+                    onChange={(e) => setMinClearanceMm(e.target.value)}
+                    aria-label="Smallest gap in mm"
+                  />
+                  <span>mm</span>
+                </label>
+                <div className="fit-check-actions">
+                  {canEditEng && uploadButton(false)}
+                  {canRunChecks && solidNames.length >= 2 && (
+                    <button type="button" className={`btn${runnerOpen ? " active" : ""}`} aria-expanded={runnerOpen} onClick={() => setRunnerOpen((v) => !v)}>
+                      <Ruler size={13} />
+                      <span>Check one pair</span>
+                    </button>
+                  )}
+                  {canRunChecks && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="run-clash-scan-btn"
+                      disabled={runningClashScan || !selectedFileId || solidNames.length < 2}
+                      onClick={() => void handleRunClashScan()}
+                    >
+                      <ScanSearch size={13} />
+                      <span>{runningClashScan ? "Scanning…" : "Scan for clashes"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+              {runnerOpen && solidNames.length >= 2 && (
+                <div className="card-body fit-pair-line">
+                  {solidPicker(partA, setPartA, "First solid")}
+                  <span className="fit-note">to</span>
+                  {solidPicker(partB, setPartB, "Second solid")}
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="run-cad-fit-btn"
+                    disabled={runningFit || !partA.trim() || !partB.trim()}
+                    onClick={() => void handleRunLiveFit()}
+                  >
+                    <Play size={13} />
+                    <span>{runningFit ? "Measuring…" : "Check pair"}</span>
+                  </button>
+                </div>
+              )}
+              {selectedFileId && !solidsQuery.isLoading && solidNames.length === 1 && (
+                <div className="card-body fit-note">
+                  {selectedFile?.filename ?? "This model"} holds one solid, <span className="mono">{solidNames[0]}</span>. An assembly
+                  with two or more solids shows how they fit.
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {isLiveServerConnected && clashScanResult && (
+        <div className="card" data-testid="clash-scan-results-card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <ScanSearch size={14} />
+              <span data-testid="clash-scan-verdict">
+                {clashScanResult.clash_count > 0
+                  ? countOf(clashScanResult.clash_count, "clash", "clashes")
+                  : clashScanResult.tight_count > 0
+                    ? `${countOf(clashScanResult.tight_count, "tight fit")}, no clashes`
+                    : "No clashes"}
+                {clashScanResult.clash_count > 0 && clashScanResult.tight_count > 0
+                  ? ` · ${countOf(clashScanResult.tight_count, "tight fit")}`
+                  : ""}
+              </span>
+            </h2>
+            <span className="fit-note">
+              {countOf(clashScanResult.solid_count, "solid")}
+              {clashScanResult.min_clearance_mm !== null
+                ? ` · smallest gap ${formatDualLength(clashScanResult.min_clearance_mm, unitDisplay)}`
+                : ""}
+            </span>
+          </div>
+          {scanPairs.length === 0 ? (
+            <div className="card-body fit-note">This model has fewer than two solids to compare.</div>
+          ) : (
+            <div className="table-wrap" data-testid="clash-scan-pairs-table">
+              <table className="data-table stack-on-phone fit-table">
                 <thead>
                   <tr>
-                    <th>Solid A</th>
-                    <th>Solid B</th>
-                    <th>Verdict</th>
+                    <th>Solids</th>
+                    <th>Result</th>
                     <th className="align-right">Gap (mm)</th>
                     <th className="align-right">Overlap (mm³)</th>
-                    <th className="align-right">Rule</th>
+                    {canEditEng && <th />}
                   </tr>
                 </thead>
                 <tbody>
-                  {clashScanResult.pairs.map((pair, idx) => {
-                    const isClash = pair.clash || pair.status === "clash";
-                    const isTight = !isClash && pair.status === "tight";
+                  {shownScanPairs.map((pair, idx) => {
+                    const rank = clashRank(pair);
                     return (
-                      <tr
-                        key={`${pair.solid_a}-${pair.solid_b}-${idx}`}
-                        onClick={() => inspectClashPair(pair)}
-                        style={{ cursor: "pointer" }}
-                      >
-                        <td
-                          className="mono"
-                          style={{
-                            fontWeight: 650,
-                            maxWidth: 165,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={pair.solid_a}
-                        >
-                          {pair.solid_a}
+                      <tr key={`${pair.solid_a}-${pair.solid_b}-${idx}`} onClick={() => inspectClashPair(pair)}>
+                        <td className="mono lead-on-phone fit-pair-cell" title={`${pair.solid_a} to ${pair.solid_b}`}>
+                          {pair.solid_a} <span className="fit-pair-sep">↔</span> {pair.solid_b}
                         </td>
-                        <td
-                          className="mono"
-                          style={{
-                            fontWeight: 650,
-                            maxWidth: 165,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={pair.solid_b}
-                        >
-                          {pair.solid_b}
-                        </td>
-                        <td>
-                          <span
-                            className={`status-signal ${
-                              isClash
-                                ? "err"
-                                : isTight
-                                  ? "warn"
-                                  : "ok"
-                            }`}
-                          >
+                        <td className="nowrap" data-label="Result">
+                          <span className={`status-signal ${rank === 0 ? "err" : rank === 1 ? "warn" : "ok"}`}>
                             <span className="dot" />
-                            <span>{isClash ? "Clash" : isTight ? "Tight" : "Pass"}</span>
+                            <span>{rank === 0 ? "Clash" : rank === 1 ? "Tight" : "Clear"}</span>
                           </span>
                         </td>
-                        <td className="align-right mono num nowrap">
+                        <td className="align-right mono num nowrap" data-label="Gap (mm)">
                           {pair.clearance_mm !== null ? pair.clearance_mm.toFixed(3) : "—"}
                         </td>
-                        <td className="align-right mono num nowrap">
-                          {pair.intersection_volume_mm3 !== null
-                            ? pair.intersection_volume_mm3.toFixed(3)
-                            : "0.000"}
+                        <td className="align-right mono num nowrap" data-label="Overlap (mm³)">
+                          {(pair.intersection_volume_mm3 ?? 0) > 0 ? pair.intersection_volume_mm3?.toFixed(3) : "—"}
                         </td>
-                        <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                          <RowActionMenu
-                            menuLabel={`Actions for ${pair.solid_a} vs ${pair.solid_b}`}
-                            primary={
-                              canEditEng
-                                ? {
-                                    label: "Save rule",
-                                    onClick: () =>
-                                      openSaveRuleDrawer({ solidA: pair.solid_a, solidB: pair.solid_b }),
-                                  }
-                                : {
-                                    label: "Inspect",
-                                    onClick: () => inspectClashPair(pair),
-                                  }
-                            }
-                            overflow={
-                              canEditEng
-                                ? [
-                                    {
-                                      label: "Inspect measurement",
-                                      onClick: () => inspectClashPair(pair),
-                                    },
-                                  ]
-                                : []
-                            }
-                          />
-                        </td>
+                        {canEditEng && (
+                          <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
+                            <RowActionMenu
+                              menuLabel={`Actions for ${pair.solid_a} and ${pair.solid_b}`}
+                              primary={{ label: "Save as rule", onClick: () => openSaveRuleDrawer({ solidA: pair.solid_a, solidB: pair.solid_b }) }}
+                            />
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+              {clearPairCount > 0 && (
+                <button type="button" className="fit-more-pairs" onClick={() => setShowClearPairs((v) => !v)}>
+                  {showClearPairs
+                    ? "Hide the pairs that clear"
+                    : `${countOf(clearPairCount, "pair")} clear by ${clashScanResult.clearance_threshold_mm.toFixed(2)} mm or more`}
+                </button>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Populated Saved Fit Rules Table */}
-      {isLiveServerConnected && (savedFitRules.length > 0 || rulesRunResult) && (
-        <div className="card" data-testid="saved-fit-rules-card">
-          <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+      {displayedPairs.length > 0 && (
+        <div className="card" data-testid="fit-results-card">
+          <div className="card-header">
             <h2 className="card-title">
-              <ShieldCheck size={14} />
-              <span>Saved Fit Rules ({savedFitRules.length})</span>
+              <Ruler size={14} />
+              <span>Pairs checked</span>
             </h2>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {canEditEng && (
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="add-fit-rule-btn"
-                  onClick={() => openSaveRuleDrawer()}
-                >
-                  <Plus size={12} />
-                  <span>Save Fit Rule</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="run-all-fit-rules-btn"
-                disabled={!canRunChecks || runningFitRules || !selectedFileId || savedFitRules.length === 0}
-                onClick={() => void handleRunAllFitRules()}
-              >
-                <Play size={12} />
-                <span>{runningFitRules ? "Running Rules…" : "Run All Rules"}</span>
+            <div className="segmented" role="group" aria-label="Assembly pose">
+              <button type="button" className={pose === "seated" ? "active" : ""} onClick={() => setPose("seated")}>
+                Seated
+              </button>
+              <button type="button" className={pose === "apart" ? "active" : ""} onClick={() => setPose("apart")}>
+                Apart
               </button>
             </div>
           </div>
+          <div className="table-wrap">
+            <table className="data-table stack-on-phone fit-table" data-testid="fit-results-table">
+              <thead>
+                <tr>
+                  <th>Pair</th>
+                  <th>Result</th>
+                  <th className="align-right">Gap</th>
+                  <th className="align-right">Needs</th>
+                  {isLiveServerConnected && canEditEng && <th />}
+                </tr>
+              </thead>
+              <tbody>
+                {displayedPairs.map((pair) => {
+                  const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
+                  const signal = FIT_STATUS[pair.status];
+                  return (
+                    <tr
+                      key={pair.id}
+                      data-testid={`fit-result-${pair.id}`}
+                      className={pair.id === selectedId ? "selected" : undefined}
+                      onClick={() => selectPair(pair)}
+                    >
+                      <td className="lead-on-phone">
+                        <div className="fit-pair-cell">
+                          {pair.movingPart} <span className="fit-pair-sep">↔</span> {pair.fixedPart}
+                        </div>
+                        <div className="fit-pair-sentence">{pair.sentence}</div>
+                      </td>
+                      <td className="nowrap" data-label="Result">
+                        <span className={`status-signal ${signal.cls}`}>
+                          <span className="dot" />
+                          <span>{signal.label}</span>
+                        </span>
+                      </td>
+                      <td className="align-right mono num nowrap" data-label="Gap">
+                        {formatDualLength(gap, unitDisplay)}
+                        {pair.interferenceMm3 !== undefined && pair.interferenceMm3 > 0 && (
+                          <div className="fit-overlap">{pair.interferenceMm3.toFixed(2)} mm³ overlap</div>
+                        )}
+                      </td>
+                      <td className="align-right mono num nowrap" data-label="Needs">
+                        {pair.targetRangeMm[0].toFixed(2)}–{pair.targetRangeMm[1].toFixed(2)} mm
+                      </td>
+                      {isLiveServerConnected && canEditEng && (
+                        <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
+                          <RowActionMenu
+                            menuLabel={`Actions for ${pair.movingPart} and ${pair.fixedPart}`}
+                            primary={{ label: "Save as rule", onClick: () => openSaveRuleDrawer({ solidA: pair.movingPart, solidB: pair.fixedPart }) }}
+                          />
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
+      {isLiveServerConnected && (savedFitRules.length > 0 || rulesRunResult) && (
+        <div className="card" data-testid="saved-fit-rules-card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <ShieldCheck size={14} />
+              <span>Fit rules</span>
+            </h2>
+            {canRunChecks && savedFitRules.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                data-testid="run-all-fit-rules-btn"
+                disabled={runningFitRules || !selectedFileId}
+                onClick={() => void handleRunAllFitRules()}
+              >
+                <Play size={12} />
+                <span>{runningFitRules ? "Checking…" : "Check all rules"}</span>
+              </button>
+            )}
+          </div>
           {rulesRunResult && (
-            <div
-              className={`banner ${rulesRunResult.passed ? "banner-ok" : "banner-error"}`}
-              style={{ margin: "10px 12px 0" }}
-              data-testid="fit-rules-run-results"
-            >
+            <div className={`banner ${rulesRunResult.passed ? "banner-ok" : "banner-error"} fit-rules-banner`} data-testid="fit-rules-run-results">
               {rulesRunResult.passed ? (
                 <CheckCircle2 size={15} style={{ color: "var(--status-green)", flexShrink: 0 }} />
               ) : (
                 <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
               )}
               <span>
-                Latest run ({rulesRunResult.run_id}): <strong>{rulesRunResult.passed_count} passed</strong>,{" "}
-                <strong>{rulesRunResult.failed_count} failed</strong> of {countOf(rulesRunResult.rules_evaluated, "rule")}.
+                {rulesRunResult.failed_count > 0
+                  ? `${rulesRunResult.failed_count} of ${countOf(rulesRunResult.rules_evaluated, "rule")} fail on ${selectedFile?.filename ?? "this assembly"}.`
+                  : rulesRunResult.rules_evaluated === 1
+                    ? `The rule holds on ${selectedFile?.filename ?? "this assembly"}.`
+                    : `All ${rulesRunResult.rules_evaluated} rules hold on ${selectedFile?.filename ?? "this assembly"}.`}
               </span>
             </div>
           )}
-
           {savedFitRules.length > 0 && (
-            <div
-              className="table-wrap"
-              style={{ ["--cell-py" as string]: "5px", ["--cell-px" as string]: "6px" }}
-            >
-              <table className="data-table">
+            <div className="table-wrap">
+              <table className="data-table stack-on-phone fit-table">
                 <thead>
                   <tr>
                     <th>Rule</th>
                     <th>Part</th>
                     <th>Solids</th>
-                    <th className="align-right">Window (mm)</th>
-                    <th>ECO Gate</th>
-                    <th>Last Verdict</th>
-                    <th className="align-right">Actions</th>
+                    <th className="align-right">Gap (mm)</th>
+                    <th>On change orders</th>
+                    <th>Last check</th>
+                    {canEditEng && <th />}
                   </tr>
                 </thead>
                 <tbody>
                   {savedFitRules.map((rule) => {
-                    const persistedResult = (() => {
-                      for (const run of fitRunHistory) {
-                        const arr =
-                          run.results && Array.isArray((run.results as Record<string, unknown>).results)
-                            ? ((run.results as Record<string, unknown>).results as Array<Record<string, unknown>>)
-                            : null;
-                        const hit = arr?.find((item) => item.rule_id === rule.rule_id);
-                        if (hit) {
-                          return {
-                            passed: Boolean(hit.passed),
-                            least_clearance_mm:
-                              typeof hit.least_clearance_mm === "number" ? hit.least_clearance_mm : null,
-                            summary: typeof hit.summary === "string" ? hit.summary : undefined,
-                            error: typeof hit.error === "string" ? hit.error : undefined,
-                          };
-                        }
-                      }
-                      return undefined;
-                    })();
-                    const latest =
-                      rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id) ?? persistedResult;
+                    const latest = rulesRunResult?.results.find((r) => r.rule_id === rule.rule_id) ?? lastRuleResult(rule.rule_id);
                     return (
                       <tr key={rule.rule_id} data-testid={`fit-rule-row-${rule.rule_id}`}>
-                        <td style={{ fontWeight: 650 }}>{rule.name}</td>
-                        <td>
+                        <td className="lead-on-phone" style={{ fontWeight: 600 }}>{rule.name}</td>
+                        <td data-label="Part">
                           <RecordLink kind="part" id={rule.part_id} />
                         </td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                          {rule.solid_a} ↔ {rule.solid_b}
+                        <td className="mono fit-pair-cell" data-label="Solids">
+                          {rule.solid_a} <span className="fit-pair-sep">↔</span> {rule.solid_b}
                         </td>
-                        <td className="align-right mono num">
+                        <td className="align-right mono num" data-label="Gap (mm)">
                           {rule.min_clearance_mm.toFixed(2)}
-                          {rule.max_clearance_mm !== null && rule.max_clearance_mm !== undefined
-                            ? ` – ${rule.max_clearance_mm.toFixed(2)}`
-                            : "+"}
+                          {rule.max_clearance_mm !== null && rule.max_clearance_mm !== undefined ? `–${rule.max_clearance_mm.toFixed(2)}` : " or more"}
                         </td>
-                        <td>
-                          <span className={`badge ${rule.gate_eco ? "badge-amber" : "badge-neutral"}`}>
-                            {rule.gate_eco ? "Gates ECO" : "Advisory"}
-                          </span>
-                        </td>
-                        <td>
+                        <td className="cell-secondary" data-label="On change orders">{rule.gate_eco ? "Must pass" : "Advisory"}</td>
+                        <td data-label="Last check">
                           {latest ? (
-                            <span
-                              className={`status-signal ${
-                                latest.passed ? "ok" : "err"
-                              } mono`}
-                              title={latest.summary || latest.error}
-                            >
+                            <span className={`status-signal ${latest.passed ? "ok" : "err"}`} title={latest.summary || latest.error}>
                               <span className="dot" />
                               <span>
-                                {latest.passed ? "Pass" : "Fail"}
+                                {latest.passed ? "Holds" : "Fails"}
                                 {latest.least_clearance_mm !== null && latest.least_clearance_mm !== undefined
-                                  ? ` (${latest.least_clearance_mm.toFixed(2)} mm)`
+                                  ? ` at ${latest.least_clearance_mm.toFixed(2)} mm`
                                   : ""}
                               </span>
                             </span>
                           ) : (
                             <span className="status-signal neutral">
                               <span className="dot" />
-                              <span>Not run</span>
+                              <span>Not checked yet</span>
                             </span>
                           )}
                         </td>
-                        <td className="align-right nowrap">
-                          {canEditEng ? (
+                        {canEditEng && (
+                          <td className="align-right nowrap row-actions">
                             <RowActionMenu
                               menuLabel={`Actions for rule ${rule.name}`}
-                              primary={{
-                                label: "Edit",
-                                onClick: () => openSaveRuleDrawer({ rule }),
-                              }}
+                              primary={{ label: "Edit", onClick: () => openSaveRuleDrawer({ rule }) }}
                               overflow={[
                                 {
                                   label: "Delete rule",
@@ -1450,12 +1248,8 @@ export function FitChecksView() {
                                 },
                               ]}
                             />
-                          ) : (
-                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              View only
-                            </span>
-                          )}
-                        </td>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -1466,405 +1260,141 @@ export function FitChecksView() {
         </div>
       )}
 
-      {/* Fit Check Results Table (shown above registry when populated) */}
-      {displayedPairs.length > 0 && (
-      <div className="card" data-testid="fit-results-card">
-        <div className="card-header">
-          <h2 className="card-title">
-            <Ruler size={14} />
-            <span>Clearance Results ({displayedPairs.length})</span>
-          </h2>
-          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
-        </div>
-          <div className="table-wrap">
-            <table className="data-table" data-testid="fit-results-table">
-              <thead>
-                <tr>
-                  <th>Check</th>
-                  <th>Pair</th>
-                  <th>Verdict</th>
-                  <th className="align-right">Measured Gap</th>
-                  <th className="align-right">Target Window</th>
-                  <th className="align-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {displayedPairs.map((pair) => {
-                  const gap = pose === "seated" ? pair.seatedGapMm : pair.apartGapMm;
-                  const isSelected = pair.id === selectedId;
-                  const signalClass =
-                    pair.status === "in_range"
-                      ? "ok"
-                      : pair.status === "interference"
-                        ? "err"
-                        : pair.status === "tight"
-                          ? "warn"
-                          : "neutral";
-                  const statusText =
-                    pair.status === "in_range"
-                      ? "Pass"
-                      : pair.status === "interference"
-                        ? "Interference"
-                        : pair.status === "tight"
-                          ? "Tight"
-                          : "Unmeasured";
-                  return (
-                    <tr
-                      key={pair.id}
-                      data-testid={`fit-result-${pair.id}`}
-                      className={isSelected ? "selected" : undefined}
-                      style={{ cursor: "pointer" }}
-                      onClick={() => selectPair(pair)}
-                    >
-                      <td className="mono nowrap" style={{ fontWeight: 650 }}>
-                        {pair.id}
-                      </td>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>
-                          {pair.movingPart} <span style={{ color: "var(--text-muted)" }}>↔</span> {pair.fixedPart}
-                        </div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {pair.sentence}
-                        </div>
-                      </td>
-                      <td className="nowrap">
-                        <span className={`status-signal ${signalClass}`}>
-                          <span className="dot" />
-                          <span>{statusText}</span>
-                        </span>
-                      </td>
-                      <td className="align-right mono num nowrap" style={{ fontWeight: 650 }}>
-                        {formatDualLength(gap, unitDisplay)}
-                        {pair.interferenceMm3 !== undefined && pair.interferenceMm3 > 0 && (
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--status-red)", fontWeight: 500 }}>
-                            {pair.interferenceMm3.toFixed(2)} mm³ overlap
-                          </div>
-                        )}
-                      </td>
-                      <td className="align-right mono num nowrap" style={{ color: "var(--text-secondary)" }}>
-                        {pair.targetRangeMm[0].toFixed(2)}–{pair.targetRangeMm[1].toFixed(2)} mm
-                      </td>
-                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                        <RowActionMenu
-                          menuLabel={`Actions for ${pair.id}`}
-                          primary={{
-                            label: "Inspect",
-                            onClick: () => selectPair(pair),
-                          }}
-                          overflow={
-                            isLiveServerConnected && canEditEng
-                              ? [
-                                  {
-                                    label: "Save as Fit Rule",
-                                    onClick: () =>
-                                      openSaveRuleDrawer({
-                                        solidA: pair.movingPart,
-                                        solidB: pair.fixedPart,
-                                      }),
-                                  },
-                                ]
-                              : []
-                          }
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-      </div>
-      )}
-
-      {/* Each part's 3D model on file */}
-      <div className="card" data-testid="cad-digest-registry">
-        <div className="card-header">
-          <h2 className="card-title">Models on file</h2>
-          <span
-            className={`badge ${
-              isLiveServerConnected
-                ? liveItems.length > 0 && partsWithModel === liveItems.length
-                  ? "badge-green"
-                  : "badge-neutral"
-                : "badge-green"
-            }`}
-          >
-            {isLiveServerConnected
-              ? `${partsWithModel} of ${countOf(liveItems.length, "part")}`
-              : `${DEMO_ENGINEERING_PARTS.length} of ${countOf(DEMO_ENGINEERING_PARTS.length, "part")}`}
-          </span>
-        </div>
-        {!isLiveServerConnected ? (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Part</th>
-                  <th>Revision</th>
-                  <th>Model</th>
-                </tr>
-              </thead>
-              <tbody>
-                {DEMO_ENGINEERING_PARTS.map((p) => (
-                  <tr key={p.id}>
-                    <td>
-                      <span className="mono" style={{ fontWeight: 650 }}>{p.id}</span> · {p.name}
-                    </td>
-                    <td className="mono">Rev {p.revision}</td>
-                    <td>
-                      <span className="status-signal ok">
-                        <span className="dot" />
-                        <span>On file</span>
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : liveItems.length === 0 && liveCadFiles.length === 0 ? (
-          <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-            No parts or 3D models yet.
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Part</th>
-                  <th>Model</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {liveItems.map((it) => {
-                  const digest = it.cad_digest?.trim() ?? "";
-                  const model = modelByPart.get(it.id) ?? null;
-                  return (
-                    <tr key={it.id} data-testid={`cad-digest-row-${it.id}`}>
-                      <td>
-                        <RecordLink kind="part" id={it.id} /> · {it.name}
-                      </td>
-                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                        {model ? model.filename : "—"}
-                      </td>
-                      <td
-                        title={
-                          model
-                            ? `Matches ${model.filename}`
-                            : digest
-                              ? "The model this part was released with is not in the vault"
-                              : undefined
-                        }
-                      >
-                        {model ? (
-                          <span className="status-signal ok">
-                            <span className="dot" />
-                            <span>On file</span>
-                          </span>
-                        ) : digest ? (
-                          <span className="status-signal warn">
-                            <span className="dot" />
-                            <span>Not in vault</span>
-                          </span>
-                        ) : (
-                          <span className="status-signal neutral">
-                            <span className="dot" />
-                            <span>No model</span>
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-                {unclaimedModels.map((f) => (
-                  <tr key={f.file_id} data-testid={`cad-model-unlinked-${f.file_id}`}>
-                    <td style={{ color: "var(--text-muted)" }}>—</td>
-                    <td className="mono" style={{ fontSize: "var(--text-xs)" }}>{f.filename}</td>
-                    <td>
-                      <span className="status-signal neutral">
-                        <span className="dot" />
-                        <span>Not linked to a part</span>
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      {/* Empty Saved Fit Rules & Clearance Results summaries (kept below primary table) */}
-      {isLiveServerConnected && savedFitRules.length === 0 && !rulesRunResult && (
-        <div
-          className="card"
-          data-testid="saved-fit-rules-card"
-          style={{
-            padding: "7px 12px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
-            <ShieldCheck size={14} style={{ color: "var(--text-muted)" }} />
-            <strong style={{ color: "var(--text-primary)" }}>Saved Fit Rules (0)</strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              No clearance rules saved yet.
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {canEditEng && (
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                data-testid="add-fit-rule-btn"
-                onClick={() => openSaveRuleDrawer()}
-              >
-                <Plus size={12} />
-                <span>Save Fit Rule</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn"
-              style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-              data-testid="run-all-fit-rules-btn"
-              disabled
-              onClick={() => void handleRunAllFitRules()}
-            >
-              <Play size={12} />
-              <span>Run All Rules</span>
-            </button>
-          </div>
-        </div>
-      )}
-      {displayedPairs.length === 0 && (
-        <div
-          className="card"
-          data-testid="fit-results-card"
-          style={{
-            padding: "7px 12px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-xs)" }}>
-            <Ruler size={14} style={{ color: "var(--text-muted)" }} />
-            <strong style={{ color: "var(--text-primary)" }}>Clearance Results (0)</strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              Run a clearance check above to measure solid-to-solid gaps.
-            </span>
-          </div>
-          <span className="badge badge-neutral mono">Pose: {pose === "seated" ? "Seated" : "Apart"}</span>
-        </div>
-      )}
-
-      {/* Persisted Fit Run History */}
-      {isLiveServerConnected && (
+      {isLiveServerConnected && fitRunHistory.length > 0 && (
         <div className="card" data-testid="fit-run-history-card">
           <div className="card-header">
             <h2 className="card-title">
               <History size={14} />
-              <span>Fit &amp; Clash Run History</span>
+              <span>Earlier checks</span>
             </h2>
-            <span className="badge badge-neutral mono">{countOf(fitRunHistory.length, "run")}</span>
           </div>
-          {fitRunHistory.length === 0 ? (
-            <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No clash scans or fit-rule runs yet.
-            </div>
-          ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Run ID</th>
-                    <th>Part</th>
-                    <th>Verdict</th>
-                    <th>Run By</th>
-                    <th>Recorded</th>
-                    <th className="align-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {fitRunHistory.slice(0, 20).map((run) => {
-                    const v = (run.verdict || "").toLowerCase();
-                    const signalClass =
-                      v === "pass"
-                        ? "ok"
-                        : v === "warn" || v === "tight"
-                          ? "warn"
-                          : "err";
-                    const inspectRun = () =>
-                      inspect({
-                        id: run.run_id,
-                        kind: "Fit Run",
-                        area: "engineering",
-                        title: `${run.part_id || run.file_id} · ${run.verdict.toUpperCase()}`,
-                        status: {
-                          label: run.verdict.toUpperCase(),
-                          tone: v === "pass" ? "green" : v === "warn" ? "orange" : "red",
-                        },
-                        deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
-                        sections: [
-                          {
-                            title: "Run Metadata",
-                            items: [
-                              { label: "Run ID", value: run.run_id, mono: true },
-                              { label: "Part ID", value: run.part_id || "—", mono: true },
-                              { label: "Model File", value: run.file_id || "—", mono: true },
-                              { label: "Actor", value: run.actor_id || "—" },
-                              { label: "Recorded", value: run.created_at.slice(0, 19).replace("T", " "), mono: true },
-                            ],
-                          },
-                        ],
-                      });
+          <div className="table-wrap">
+            <table className="data-table stack-on-phone fit-table">
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Part</th>
+                  <th>Result</th>
+                  <th>By</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fitRunHistory.slice(0, 10).map((run) => {
+                  const v = (run.verdict || "").toLowerCase();
+                  return (
+                    <tr key={run.run_id} onClick={() => inspectRun(run)}>
+                      <td className="mono lead-on-phone nowrap">{run.created_at.slice(0, 16).replace("T", " ")}</td>
+                      <td data-label="Part">{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "—"}</td>
+                      <td data-label="Result">
+                        <span className={`status-signal ${v === "pass" ? "ok" : v === "warn" || v === "tight" ? "warn" : "err"}`}>
+                          <span className="dot" />
+                          <span>{v === "pass" ? "Clear" : v === "warn" || v === "tight" ? "Tight" : "Clash"}</span>
+                        </span>
+                      </td>
+                      <td className="cell-secondary" data-label="By">{memberName(run.actor_id)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {modelCount + unclaimedModels.length > 0 && (
+      <details className="card fit-models" data-testid="cad-digest-registry">
+        <summary className="fit-models-summary">
+          <span className={`status-signal ${modelsOnFile === modelCount && modelCount > 0 ? "ok" : partsInVaultMissing > 0 ? "warn" : "neutral"}`}>
+            <span className="dot" />
+            <span>
+              {modelCount === 0
+                ? "No parts yet"
+                : modelsOnFile === modelCount
+                  ? `${modelCount === 1 ? "The part has" : `All ${countOf(modelCount, "part")} have`} a model on file`
+                  : `${modelsOnFile} of ${countOf(modelCount, "part")} have a model on file`}
+            </span>
+          </span>
+          {partsInVaultMissing > 0 && <span className="fit-note">{partsInVaultMissing} released with a model that isn't in the vault</span>}
+          {unclaimedModels.length > 0 && <span className="fit-note">{countOf(unclaimedModels.length, "model")} not linked to a part</span>}
+        </summary>
+        <div className="table-wrap">
+          <table className="data-table stack-on-phone fit-table">
+            <thead>
+              <tr>
+                <th>Part</th>
+                <th>Model</th>
+                <th>On file</th>
+              </tr>
+            </thead>
+            <tbody>
+              {!isLiveServerConnected
+                ? DEMO_ENGINEERING_PARTS.map((p) => (
+                    <tr key={p.id}>
+                      <td className="lead-on-phone">
+                        <span className="mono">{p.id}</span> · {p.name}
+                      </td>
+                      <td className="mono" data-label="Model">Rev {p.revision}</td>
+                      <td data-label="On file">
+                        <span className="status-signal ok">
+                          <span className="dot" />
+                          <span>On file</span>
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                : liveItems.map((it) => {
+                    const model = modelByPart.get(it.id) ?? null;
+                    const signal = model
+                      ? { cls: "ok", label: "On file" }
+                      : normalizeDigest(it.cad_digest)
+                        ? { cls: "warn", label: "Not in vault" }
+                        : { cls: "neutral", label: "No model" };
                     return (
-                      <tr key={run.run_id} style={{ cursor: "pointer" }} onClick={inspectRun}>
-                        <td className="mono" style={{ fontWeight: 650 }}>{run.run_id}</td>
-                        <td>{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "—"}</td>
-                        <td>
-                          <span className={`status-signal ${signalClass}`}>
+                      <tr key={it.id} data-testid={`cad-digest-row-${it.id}`}>
+                        <td className="lead-on-phone">
+                          <RecordLink kind="part" id={it.id} /> · {it.name}
+                        </td>
+                        <td className="mono fit-model-file" data-label="Model">{model ? model.filename : "—"}</td>
+                        <td data-label="On file">
+                          <span className={`status-signal ${signal.cls}`}>
                             <span className="dot" />
-                            <span>{v === "pass" ? "Pass" : v === "warn" ? "Tight" : "Fail"}</span>
+                            <span>{signal.label}</span>
                           </span>
-                        </td>
-                        <td>{run.actor_id || "—"}</td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                          {run.created_at.slice(0, 16).replace("T", " ")}
-                        </td>
-                        <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                          <RowActionMenu
-                            menuLabel={`Actions for run ${run.run_id}`}
-                            primary={{
-                              label: "Inspect",
-                              onClick: inspectRun,
-                            }}
-                          />
                         </td>
                       </tr>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
-          )}
+              {isLiveServerConnected &&
+                unclaimedModels.map((f) => (
+                  <tr key={f.file_id} data-testid={`cad-model-unlinked-${f.file_id}`}>
+                    <td className="lead-on-phone cell-secondary">Not linked to a part</td>
+                    <td className="mono fit-model-file" data-label="Model">{f.filename}</td>
+                    <td />
+                  </tr>
+                ))}
+            </tbody>
+          </table>
         </div>
+      </details>
       )}
 
+      <datalist id="fit-part-options">
+        {solidNames.map((name) => (
+          <option key={`solid-${name}`} value={name}>
+            {name}
+          </option>
+        ))}
+        {liveItems.map((it) => (
+          <option key={`item-${it.id}`} value={it.id}>
+            {it.name}
+          </option>
+        ))}
+      </datalist>
       {/* Save / Edit Fit Rule Drawer */}
       <DrawerModal
         open={ruleDrawerOpen}
         onClose={() => setRuleDrawerOpen(false)}
-        title={editingRuleId ? "Edit Saved Fit Rule" : "Save Clearance Fit Rule"}
+        title={editingRuleId ? "Edit fit rule" : "New fit rule"}
         subtitle="A clearance two solids must keep. It can hold an ECO's approval while it fails."
         variant="drawer"
         width="sm"
@@ -1882,7 +1412,7 @@ export function FitChecksView() {
               data-testid="fit-rule-save-submit-btn"
             >
               <ShieldCheck size={13} />
-              <span>{savingRule ? "Saving…" : "Save Fit Rule"}</span>
+              <span>{savingRule ? "Saving…" : "Save rule"}</span>
             </button>
           </div>
         }
@@ -1893,7 +1423,7 @@ export function FitChecksView() {
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
           <label className="form-field">
-            <span>Rule Name</span>
+            <span>Name</span>
             <input
               className="input"
               required
@@ -1904,7 +1434,7 @@ export function FitChecksView() {
             />
           </label>
           <label className="form-field">
-            <span>Part ID</span>
+            <span>Part</span>
             <input
               className="input mono"
               required
@@ -1916,7 +1446,7 @@ export function FitChecksView() {
           </label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <label className="form-field">
-              <span>Solid A</span>
+              <span>First solid</span>
               <input
                 className="input mono"
                 required
@@ -1927,7 +1457,7 @@ export function FitChecksView() {
               />
             </label>
             <label className="form-field">
-              <span>Solid B</span>
+              <span>Second solid</span>
               <input
                 className="input mono"
                 required
@@ -1940,7 +1470,7 @@ export function FitChecksView() {
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <label className="form-field">
-              <span>Min Clearance (mm)</span>
+              <span>Smallest gap (mm)</span>
               <input
                 type="number"
                 step="0.01"
@@ -1952,12 +1482,12 @@ export function FitChecksView() {
               />
             </label>
             <label className="form-field">
-              <span>Max Clearance (mm, opt.)</span>
+              <span>Largest gap (mm)</span>
               <input
                 type="number"
                 step="0.01"
                 className="input mono num"
-                placeholder="No upper limit"
+                placeholder="No limit"
                 value={ruleMaxMm}
                 onChange={(e) => setRuleMaxMm(e.target.value)}
               />
@@ -1970,7 +1500,7 @@ export function FitChecksView() {
               onChange={(e) => setRuleGateEco(e.target.checked)}
               data-testid="fit-rule-gate-eco-checkbox"
             />
-            <span>Gate ECO approval if this clearance rule fails</span>
+            <span>Hold a change order's approval while this rule fails</span>
           </label>
         </form>
       </DrawerModal>

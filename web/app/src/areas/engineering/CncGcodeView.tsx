@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { Box, CheckCircle2, Cpu, Layers, Play, Printer, TriangleAlert, Upload } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
-import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { isLocalDirectCadFormat, requiresServerCadConversion } from "../../components/BomcadViewer3D";
@@ -14,7 +13,7 @@ import {
   type EngineeringPart,
 } from "../../data/demoWorkspace";
 import { formatEnumLabel } from "../../lib/enumLabels";
-import { arrayBufferToBase64, countOf, formatDualLength, formatMoney } from "../../lib/format";
+import { arrayBufferToBase64, countOf, formatMoney } from "../../lib/format";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantFileMeta } from "../../types/domain";
 
@@ -142,6 +141,12 @@ function parseFiniteNonNegative(raw: unknown): number | null {
     if (Number.isFinite(parsed) && parsed >= 0) return parsed;
   }
   return null;
+}
+
+function formatSize(mm: [number, number, number], mode: "dual" | "mm" | "in"): string {
+  const inches = mm.map((v) => (v / 25.4).toFixed(3)).join(" × ");
+  const metric = mm.map((v) => v.toFixed(1)).join(" × ");
+  return mode === "mm" ? `${metric} mm` : mode === "in" ? `${inches} in` : `${inches} in (${metric} mm)`;
 }
 
 function formatDurationMinutes(totalMinutes: number): string {
@@ -454,7 +459,7 @@ export function CncGcodeView() {
     retry: false,
   });
 
-  useQueryErrorToast("Engineering items", itemsQuery.error, liveAuthenticated);
+  useQueryErrorToast("parts", itemsQuery.error, liveAuthenticated);
 
   const parts = useMemo<LivePartOption[]>(() => {
     if (!isLiveServerConnected) {
@@ -502,6 +507,7 @@ export function CncGcodeView() {
     isLiveServerConnected ? { status: "unverified" } : { status: "fresh" },
   );
   const [dfmResult, setDfmResult] = useState<DfmSolidSummary | null>(null);
+  const [programAnalyzed, setProgramAnalyzed] = useState(!isLiveServerConnected);
 
   // Additive / 3D Print (FFF) sub-tab state
   const [subtab, setSubtab] = useState<"cnc" | "additive">("cnc");
@@ -567,6 +573,7 @@ export function CncGcodeView() {
       setProgramMeta({ workOffsets: [] });
       setStaleness({ status: "unverified" });
       setDfmResult(null);
+      setProgramAnalyzed(false);
     } else {
       setNcSource(SAMPLE_HAAS_NC);
       setNcFilename("O04010.nc");
@@ -575,6 +582,7 @@ export function CncGcodeView() {
       setProgramMeta({ workOffsets: ["G54"] });
       setStaleness({ status: "fresh" });
       setDfmResult(null);
+      setProgramAnalyzed(true);
     }
   }, [isLiveServerConnected, activeTenant]);
 
@@ -685,11 +693,7 @@ export function CncGcodeView() {
       } else {
         setStaleness({ status: "unverified" });
       }
-      pushToast({
-        tone: "info",
-        title: "NC toolpath parsed locally",
-        detail: `${local.tools.length || DEMO_NC_TOOLS.length} tool changes extracted.`,
-      });
+      setProgramAnalyzed(true);
       setAnalyzingNc(false);
       return;
     }
@@ -777,17 +781,9 @@ export function CncGcodeView() {
         setStaleness({ status: "unverified" });
       }
 
-      pushToast({
-        tone: "ok",
-        title: "Haas / Fanuc NC program analyzed",
-        detail: `${countOf(mappedTools.length, "tool")} found${
-          typeof analysis.estimated_cycle_time_min === "number"
-            ? ` · ${analysis.estimated_cycle_time_min.toFixed(2)} min estimated cycle`
-            : ""
-        }.`,
-      });
+      setProgramAnalyzed(true);
     } catch (err) {
-      reportApiError("NC toolpath analysis", err);
+      reportApiError("Analyze program", err);
     } finally {
       setAnalyzingNc(false);
     }
@@ -825,11 +821,7 @@ export function CncGcodeView() {
       setCncFileId(uploaded.file_id);
       setPrintFileId(uploaded.file_id);
       setCtxSelectedCadFileId(uploaded.file_id);
-      pushToast({
-        tone: "ok",
-        title: `Uploaded ${uploaded.filename}`,
-        detail: "Ready for CNC machinability and 3D print costing.",
-      });
+      pushToast({ tone: "ok", title: `Uploaded ${uploaded.filename}` });
     } catch (err) {
       reportApiError(`Upload ${file.name}`, err);
     } finally {
@@ -868,22 +860,11 @@ export function CncGcodeView() {
           { label: "Delrin", partMassLb: 0.88, billetMassLb: 2.44 },
         ],
       });
-      pushToast({
-        tone: "info",
-        title: `Preview DFM & billet analysis ready for ${targetName}`,
-      });
       setAnalyzingDfm(false);
       return;
     }
 
-    if (!cncFileId) {
-      pushToast({
-        tone: "warn",
-        title: "Upload or select a CAD file to measure bounding box",
-        detail: "Attach a .step, .stl, .3mf, .glb, or .mesh model before running live CNC machinability analysis.",
-      });
-      return;
-    }
+    if (!cncFileId) return;
 
     setAnalyzingDfm(true);
     try {
@@ -897,19 +878,11 @@ export function CncGcodeView() {
       const parsed = parseDfmResponse(res);
       if (parsed) {
         setDfmResult(parsed);
-        pushToast({
-          tone: "ok",
-          title: `CAD machinability analyzed (${parsed.name})`,
-          detail: `MRR ${parsed.mrrPct.toFixed(1)}% · ${parsed.billetDescription}`,
-        });
       } else {
-        pushToast({
-          tone: "warn",
-          title: "CNC DFM analysis returned 0 solids",
-        });
+        pushToast({ tone: "warn", title: "This 3D model has no solid part to measure" });
       }
     } catch (err) {
-      reportApiError("CAD machinability analysis", err);
+      reportApiError("Measure stock and features", err);
     } finally {
       setAnalyzingDfm(false);
     }
@@ -924,13 +897,8 @@ export function CncGcodeView() {
     setTools(local.tools);
     setServerCycleMin(null);
     setStaleness({ status: "unverified" });
-    pushToast({
-      tone: "ok",
-      title: `Loaded ${file.name}`,
-      detail: isLiveServerConnected
-        ? "Analyze the program for its cycle time and to check it against the current CAD model."
-        : `${countOf(local.tools.length, "tool change")} found.`,
-    });
+    setProgramMeta({ workOffsets: local.workOffsets, programNumber: local.programNumber ?? undefined });
+    setProgramAnalyzed(false);
   };
 
   const inspectToolRow = useCallback(
@@ -939,16 +907,16 @@ export function CncGcodeView() {
       const partId = part?.id ?? "NC-PROGRAM";
       inspect({
         id: `${partId}:${row.tool}`,
-        kind: "CNC Toolpath Op",
+        kind: "Tool",
         area: "engineering",
         title: row.description,
         status: {
           label:
             staleness.status === "stale"
-              ? "CAM Stale"
+              ? "Posted from an older model"
               : staleness.status === "fresh"
-                ? "CAD Matched"
-                : "Unverified",
+                ? "Matches the CAD model"
+                : "Not checked",
           tone:
             staleness.status === "stale"
               ? "red"
@@ -992,20 +960,20 @@ export function CncGcodeView() {
         accessorKey: "tool",
         header: "Tool",
         cell: ({ row }) => (
-          <span className="mono" style={{ fontWeight: 700 }}>
+          <span className="mono" style={{ fontWeight: 650 }}>
             {row.original.tool}
           </span>
         ),
       },
-      { accessorKey: "description", header: "Operation / Tool Description" },
+      { accessorKey: "description", header: "Operation" },
       {
         accessorKey: "workOffset",
         header: "Offset",
-        cell: ({ row }) => <span className="badge badge-neutral mono">{row.original.workOffset}</span>,
+        cell: ({ row }) => <span className="mono">{row.original.workOffset}</span>,
       },
       {
         accessorKey: "rpm",
-        header: "Spindle RPM",
+        header: "RPM",
         meta: { align: "right" },
         cell: ({ row }) => (
           <span className="mono num">
@@ -1025,7 +993,7 @@ export function CncGcodeView() {
       },
       {
         accessorKey: "estMinutes",
-        header: "Cycle (min)",
+        header: "Minutes",
         meta: { align: "right" },
         cell: ({ row }) => (
           <span className="mono num">
@@ -1033,28 +1001,11 @@ export function CncGcodeView() {
           </span>
         ),
       },
-      {
-        id: "actions",
-        header: "",
-        meta: { align: "right" },
-        cell: ({ row }) => (
-          <RowActionMenu
-            menuLabel={`Actions for ${row.original.tool}`}
-            primary={{
-              label: "Inspect",
-              onClick: () => inspectToolRow(row.original),
-            }}
-          />
-        ),
-      },
     ],
-    [inspectToolRow],
+    [],
   );
 
   const displayedObb = dfmResult?.obbMm ?? part?.obbMm ?? null;
-  const displayedMrr = dfmResult?.mrrPct ?? part?.mrrPct ?? null;
-  const displayedHoles = dfmResult?.holeCount ?? part?.holeCount ?? null;
-  const displayedSetups = dfmResult?.setupCount ?? part?.setupCount ?? null;
 
   // Material plus machine cost equals the per-unit print cost to the cent, and follows the filament
   // cost, printer rate and parts per plate as they change.
@@ -1110,11 +1061,6 @@ export function CncGcodeView() {
         isBoundingBoxEstimate: true,
       });
       setPrintEstimate(est);
-      pushToast({
-        tone: "info",
-        title: `3D print preview estimated (${printMaterial})`,
-        detail: `${est.filamentGrams.toFixed(1)} g · ${formatDurationMinutes(est.printTimeMinutes)} · ${formatMoney(est.unitPrintCost)}/unit.`,
-      });
       return;
     }
 
@@ -1129,11 +1075,7 @@ export function CncGcodeView() {
 
     if (!printFileId) {
       if (!displayedObb) {
-        pushToast({
-          tone: "warn",
-          title: "Upload or select a CAD file to measure bounding box",
-          detail: "Upload a .stl, .3mf, .mesh, or .step model before estimating 3D print material and cost.",
-        });
+        pushToast({ tone: "warn", title: "Upload a 3D model of the part to estimate its print" });
         return;
       }
       const est = estimateLocalFffPrint({
@@ -1142,11 +1084,6 @@ export function CncGcodeView() {
         isBoundingBoxEstimate: true,
       });
       setPrintEstimate(est);
-      pushToast({
-        tone: "info",
-        title: `Estimate from measured bounding box (${printMaterial})`,
-        detail: `${est.filamentGrams.toFixed(1)} g · ${formatMoney(est.unitPrintCost)} / unit.`,
-      });
       return;
     }
 
@@ -1164,200 +1101,112 @@ export function CncGcodeView() {
       });
       const parsed = parseLivePrintResponse(res, params);
       setPrintEstimate(parsed);
-      pushToast({
-        tone: "ok",
-        title: `3D print estimate updated (${parsed.material})`,
-        detail: `${parsed.filamentGrams.toFixed(1)} g filament · ${formatDurationMinutes(parsed.printTimeMinutes)} · ${formatMoney(parsed.unitPrintCost)} / unit.`,
-      });
-      inspect({
-        id: `${part?.id ?? "PRINT"}:${parsed.material}`,
-        kind: "Additive FFF 3D Print",
-        area: "engineering",
-        title: `${parsed.sourceLabel} (${parsed.material})`,
-        status: { label: `${formatMoney(parsed.unitPrintCost)} / unit`, tone: "teal" },
-        deepLink: `bomcad://${activeTenant}/engineering/cnc/print/${encodeURIComponent(parsed.material)}`,
-        sections: [
-          {
-            title: "Additive Print Parameters",
-            items: [
-              { label: "Filament", value: FFF_MATERIALS[parsed.material].name },
-              { label: "Nozzle / Layer", value: `${parsed.nozzleMm.toFixed(2)} mm / ${parsed.layerHeightMm.toFixed(2)} mm`, mono: true },
-              { label: "Infill / Layers", value: `${parsed.infillPct}% · ${countOf(parsed.layerCount, "layer")}`, mono: true },
-              { label: "Filament Mass", value: `${parsed.filamentGrams.toFixed(1)} g (${parsed.filamentMeters.toFixed(1)} m)`, mono: true },
-              { label: "Print Time / Unit", value: formatDurationMinutes(parsed.printTimeMinutes), mono: true },
-              { label: "Material Cost", value: formatMoney(parsed.materialCostPerUnit), mono: true },
-              { label: "Machine + Energy", value: formatMoney(parsed.machineEnergyCostPerUnit), mono: true },
-              { label: "Per-Unit Print Cost", value: formatMoney(parsed.unitPrintCost), mono: true },
-            ],
-          },
-        ],
-      });
     } catch (err) {
-      reportApiError("3D print estimation", err);
+      reportApiError("Estimate print", err);
     } finally {
       setEstimatingPrint(false);
     }
   };
 
+  const hasProgram = ncSource.trim().length > 0;
+  const programName = programMeta.programNumber ? `${programMeta.programNumber}.nc` : ncFilename;
+  const programCheck =
+    staleness.status === "stale"
+      ? { tone: "banner-error", ok: false, text: "Program was posted from an older CAD model — repost it" }
+      : staleness.status === "missing_embedded_digest"
+        ? { tone: "banner-warn", ok: false, text: "Program doesn't record which CAD model it was posted from" }
+        : staleness.status === "fresh"
+          ? { tone: "banner-ok", ok: true, text: "Program matches the current CAD model" }
+          : part && !part.cadSha256
+            ? { tone: "banner-info", ok: false, text: "This part has no CAD model on record to check the program against" }
+            : null;
+  const uploadModelButton = isLiveServerConnected && canEditEng && (
+    <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
+      <Upload size={13} />
+      <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
+      <input
+        type="file"
+        accept={subtab === "cnc" ? ".step,.stp,.stl,.mesh,.glb,.3mf" : ".stl,.3mf,.mesh,.glb,.step,.stp,.gcode"}
+        hidden
+        disabled={uploadingCad}
+        onChange={(e) => {
+          void handleUploadCadToVault(e.target.files?.[0] ?? null);
+          e.currentTarget.value = "";
+        }}
+      />
+    </label>
+  );
+
   return (
     <>
       <div className="view-header">
-        <div>
-          <h1 className="view-title">CNC &amp; G-Code Analysis</h1>
-        </div>
-        <div className="view-actions" style={{ flexWrap: "wrap" }}>
-          <select
-            className="select"
-            style={{ width: 210 }}
-            value={selectedPartId}
-            onChange={(e) => {
-              setSelectedPartId(e.target.value);
-              setCtxSelectedPartId(e.target.value || null);
-              setDfmResult(null);
-              if (isLiveServerConnected) {
-                setNcSource("");
-                setNcFilename("");
-                setTools([]);
-                setServerCycleMin(null);
-                setProgramMeta({ workOffsets: [] });
-                setStaleness({ status: "unverified" });
-              }
-            }}
-            aria-label="Select machined part"
-            disabled={parts.length === 0}
-          >
-            {parts.length === 0 ? (
-              <option value="">No parts in workspace</option>
-            ) : (
-              parts.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.id} — {p.name}
-                </option>
-              ))
-            )}
-          </select>
-          {subtab === "cnc" && (
-            <>
-              {isLiveServerConnected && (
-                <>
-                  <select
-                    className="select mono"
-                    style={{ width: 195 }}
-                    value={cncFileId}
-                    onChange={(e) => {
-                      setCncFileId(e.target.value);
-                      setCtxSelectedCadFileId(e.target.value || null);
-                    }}
-                    aria-label="Uploaded CAD file for CNC analysis"
-                  >
-                    {cncCadFiles.length === 0 ? (
-                      <option value="">No 3D CAD file uploaded</option>
-                    ) : (
-                      cncCadFiles.map((f) => (
-                        <option key={f.file_id} value={f.file_id}>
-                          {f.filename}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                  {canEditEng && (
-                    <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
-                      <Upload size={13} />
-                      <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
-                      <input
-                        type="file"
-                        accept=".step,.stp,.stl,.mesh,.glb,.3mf"
-                        hidden
-                        disabled={uploadingCad}
-                        onChange={(e) => {
-                          void handleUploadCadToVault(e.target.files?.[0] ?? null);
-                          e.currentTarget.value = "";
-                        }}
-                      />
-                    </label>
-                  )}
-                </>
-              )}
-              <div className="segmented">
-                {(["dual", "in", "mm"] as const).map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    className={unitDisplay === u ? "active" : ""}
-                    onClick={() => setUnitDisplay(u)}
-                  >
-                    {u === "dual" ? "in + mm" : u}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleAnalyzeStepDfm()}
-                disabled={analyzingDfm}
-                data-testid="analyze-step-dfm-btn"
-              >
-                <Box size={13} />
-                <span>{analyzingDfm ? "Analyzing DFM…" : "Analyze STEP / Part DFM"}</span>
-              </button>
-              {canEditEng && (
-                <label className="btn" style={{ cursor: "pointer" }}>
-                  <Upload size={13} />
-                  <span>Load NC</span>
-                  <input
-                    type="file"
-                    accept=".nc,.tap,.gcode,.ngc,.cnc,.txt"
-                    hidden
-                    onChange={(e) => void handleUploadNc(e.target.files?.[0] ?? null)}
-                  />
-                </label>
-              )}
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleAnalyzeNc()}
-                disabled={analyzingNc}
-              >
-                <Play size={13} />
-                <span>{analyzingNc ? "Analyzing…" : "Analyze Program"}</span>
-              </button>
-            </>
-          )}
-          {subtab === "additive" && (
-            <>
-              {isLiveServerConnected && canEditEng && (
-                <label className="btn" style={{ cursor: uploadingCad ? "wait" : "pointer" }}>
-                  <Upload size={13} />
-                  <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
-                  <input
-                    type="file"
-                    accept=".stl,.3mf,.mesh,.glb,.step,.stp,.gcode"
-                    hidden
-                    disabled={uploadingCad}
-                    onChange={(e) => {
-                      void handleUploadCadToVault(e.target.files?.[0] ?? null);
-                      e.currentTarget.value = "";
-                    }}
-                  />
-                </label>
-              )}
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="run-cad-print-btn"
-                onClick={() => void handleEstimatePrint()}
-                disabled={estimatingPrint}
-              >
-                <Play size={13} />
-                <span>{estimatingPrint ? "Estimating…" : "Estimate 3D Print (FFF)"}</span>
-              </button>
-            </>
-          )}
-        </div>
+        <h1 className="view-title">CNC &amp; G-Code Analysis</h1>
       </div>
 
-      {/* Mode Switcher: Subtractive CNC vs Additive / 3D Print (FFF) */}
-      <div className="subtabs" role="tablist" aria-label="Manufacturing process analysis mode">
+      <div className="cnc-part-line">
+        <select
+          className="select"
+          value={selectedPartId}
+          onChange={(e) => {
+            setSelectedPartId(e.target.value);
+            setCtxSelectedPartId(e.target.value || null);
+            setDfmResult(null);
+            if (isLiveServerConnected) {
+              setNcSource("");
+              setNcFilename("");
+              setTools([]);
+              setServerCycleMin(null);
+              setProgramMeta({ workOffsets: [] });
+              setStaleness({ status: "unverified" });
+              setProgramAnalyzed(false);
+            }
+          }}
+          aria-label="Part"
+          disabled={parts.length === 0}
+        >
+          {parts.length === 0 ? (
+            <option value="">No parts yet</option>
+          ) : (
+            parts.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.id} — {p.name}
+              </option>
+            ))
+          )}
+        </select>
+        {subtab === "cnc" && isLiveServerConnected && cncCadFiles.length > 0 && (
+          <select
+            className="select mono"
+            value={cncFileId}
+            onChange={(e) => {
+              setCncFileId(e.target.value);
+              setCtxSelectedCadFileId(e.target.value || null);
+            }}
+            aria-label="3D model"
+          >
+            {cncCadFiles.map((f) => (
+              <option key={f.file_id} value={f.file_id}>
+                {f.filename}
+              </option>
+            ))}
+          </select>
+        )}
+        {uploadModelButton}
+        {subtab === "cnc" && (!isLiveServerConnected || cncFileId) && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void handleAnalyzeStepDfm()}
+            disabled={analyzingDfm}
+            data-testid="analyze-step-dfm-btn"
+          >
+            <Box size={13} />
+            <span>{analyzingDfm ? "Measuring…" : "Measure stock & features"}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="subtabs" role="tablist" aria-label="Process">
         <button
           type="button"
           role="tab"
@@ -1367,7 +1216,7 @@ export function CncGcodeView() {
           onClick={() => setSubtab("cnc")}
         >
           <Cpu size={13} />
-          <span>CNC Milling & Turning (.nc)</span>
+          <span>CNC machining</span>
         </button>
         <button
           type="button"
@@ -1378,224 +1227,218 @@ export function CncGcodeView() {
           onClick={() => setSubtab("additive")}
         >
           <Printer size={13} />
-          <span>Additive / 3D Print (FFF)</span>
+          <span>3D printing</span>
         </button>
       </div>
 
       {subtab === "cnc" && (
         <>
-
-      {/* Live CNC Metrics Strip */}
-      <div className="kpi-grid">
-        <div className="kpi-card" data-testid="cnc-obb-kpi-card">
-          <span className="kpi-label">Bounding Box (OBB)</span>
-          <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
-            {displayedObb ? formatDualLength(displayedObb[0], unitDisplay) : "—"}
-          </span>
-          <span className="kpi-sub mono" data-testid={!displayedObb ? "cnc-no-cad-obb-state" : undefined}>
-            {displayedObb
-              ? `Y ${formatDualLength(displayedObb[1], unitDisplay)} · Z ${formatDualLength(displayedObb[2], unitDisplay)}`
-              : "Upload or select a CAD file to measure bounding box"}
-          </span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Material Removal (MRR)</span>
-          <span className="kpi-value">
-            {displayedMrr !== null ? `${displayedMrr.toFixed(1)}%` : "—"}
-          </span>
-          <span className="kpi-sub">
-            {part?.material ?? "Select part"}
-            {displayedSetups !== null ? ` · ${displayedSetups} setups` : ""}
-          </span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Machined Features</span>
-          <span className="kpi-value">
-            {displayedHoles !== null ? `${displayedHoles} holes` : "—"}
-          </span>
-          <span className="kpi-sub">
-            {dfmResult ? `${countOf(dfmResult.pocketCount, "pocket")} · ` : "Drilled & tapped · "}
-            {countOf(tools.length, "tool")}
-          </span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Estimated Cycle Time</span>
-          <span className="kpi-value">
-            {totalCycleMin !== null ? `${totalCycleMin.toFixed(1)} min` : "—"}
-          </span>
-          <span className="kpi-sub">
-            {programMeta.programKind ? `${programMeta.programKind} · ` : "Haas VF-4SS · "}
-            {programMeta.workOffsets.join(", ")}
-          </span>
-        </div>
-      </div>
-
-      {/* Live STEP / Part DFM Billet & Alloy Mass Card */}
-      {dfmResult && (
-        <div className="card" data-testid="cnc-dfm-result-card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Box size={14} />
-              <span>STEP / Part DFM & Recommended Bar Stock ({dfmResult.name})</span>
-            </h2>
-            <span className="badge badge-teal mono">
-              {dfmResult.partsPer12ftBar} pcs / 12ft bar · Buy-to-Fly {dfmResult.buyToFlyRatio.toFixed(2)}×
-            </span>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div className="mono" style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}>
-              Recommended Billet: {dfmResult.billetDescription}
-            </div>
-            {dfmResult.alloyMassLb.length > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {dfmResult.alloyMassLb.map((a) => (
-                  <span key={a.label} className="badge badge-neutral mono">
-                    {a.label}: {a.partMassLb.toFixed(2)} lb part
-                    {a.billetMassLb > 0 ? ` / ${a.billetMassLb.toFixed(2)} lb billet` : ""}
+          {programAnalyzed && (
+            <div className="inline-metric num" data-testid="cnc-program-summary">
+              {totalCycleMin !== null && (
+                <>
+                  <span>
+                    <strong>{totalCycleMin.toFixed(1)} min</strong> cycle
                   </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Whether the program was posted from the current CAD model */}
-      <div
-        data-testid="nc-staleness-banner"
-        className={`banner ${
-          staleness.status === "stale"
-            ? "banner-error"
-            : staleness.status === "missing_embedded_digest"
-              ? "banner-warn"
-              : staleness.status === "unverified"
-                ? "banner-info"
-                : "banner-ok"
-        }`}
-      >
-        {staleness.status === "fresh" ? (
-          <CheckCircle2 size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
-        ) : (
-          <TriangleAlert
-            size={16}
-            style={{
-              color: staleness.status === "stale" ? "var(--status-red)" : "var(--status-orange)",
-              flexShrink: 0,
-            }}
-          />
-        )}
-        <div>
-          <strong>
-            {staleness.status === "stale"
-              ? "Program was posted from an older CAD model — repost it"
-              : staleness.status === "missing_embedded_digest"
-                ? "Program doesn't record which CAD model it was posted from"
-                : staleness.status === "unverified"
-                  ? "Analyze the program to check it against the current CAD model"
-                  : "Program matches the current CAD model"}
-          </strong>
-          {!part?.cadSha256 && (
-            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-              This part has no CAD model on record.
+                  <span className="metric-sep">·</span>
+                </>
+              )}
+              <span>{countOf(tools.length, "tool")}</span>
+              {programMeta.workOffsets.length > 0 && (
+                <>
+                  <span className="metric-sep">·</span>
+                  <span className="mono">{programMeta.workOffsets.join(", ")}</span>
+                </>
+              )}
+              {programMeta.programKind && (
+                <>
+                  <span className="metric-sep">·</span>
+                  <span>{formatEnumLabel(programMeta.programKind)}</span>
+                </>
+              )}
             </div>
           )}
-        </div>
-      </div>
 
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Cpu size={14} />
-              <span>Toolpath Breakdown</span>
-            </h2>
-            <span className="badge badge-teal mono">{countOf(tools.length, "op")}</span>
-          </div>
-          <DataTable
-            data={tools}
-            columns={columns}
-            getRowId={(r) => r.tool}
-            selectedId={selectedToolId}
-            onSelectRow={(row) => inspectToolRow(row)}
-          />
-        </div>
+          {programAnalyzed && programCheck && (
+            <div data-testid="nc-staleness-banner" className={`banner ${programCheck.tone}`}>
+              {programCheck.ok ? (
+                <CheckCircle2 size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
+              ) : (
+                <TriangleAlert
+                  size={16}
+                  style={{ color: staleness.status === "stale" ? "var(--status-red)" : "var(--status-orange)", flexShrink: 0 }}
+                />
+              )}
+              <strong>{programCheck.text}</strong>
+            </div>
+          )}
 
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Haas / Fanuc NC Source</h2>
-            <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              {programMeta.programNumber
-                ? `${programMeta.programNumber}.nc`
-                : ncFilename || "No NC file loaded"}
-            </span>
+          <div className={tools.length > 0 ? "grid-2 cnc-program-grid" : undefined}>
+            {tools.length > 0 && (
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <Cpu size={14} />
+                    <span>Tools</span>
+                  </h2>
+                </div>
+                <DataTable
+                  data={tools}
+                  columns={columns}
+                  getRowId={(r) => r.tool}
+                  selectedId={selectedToolId}
+                  onSelectRow={(row) => inspectToolRow(row)}
+                />
+              </div>
+            )}
+
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <span>Program</span>
+                  {programName && <span className="mono cnc-program-name">{programName}</span>}
+                </h2>
+                <div className="cnc-program-actions">
+                  {canEditEng && (
+                    <label className="btn" style={{ cursor: "pointer" }}>
+                      <Upload size={13} />
+                      <span>{hasProgram ? "Load another" : "Load .nc file"}</span>
+                      <input
+                        type="file"
+                        accept=".nc,.tap,.gcode,.ngc,.cnc,.txt"
+                        hidden
+                        onChange={(e) => {
+                          void handleUploadNc(e.target.files?.[0] ?? null);
+                          e.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleAnalyzeNc()}
+                    disabled={analyzingNc || !hasProgram}
+                  >
+                    <Play size={13} />
+                    <span>{analyzingNc ? "Analyzing…" : "Analyze program"}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="card-body">
+                <textarea
+                  className="textarea mono cnc-program-source"
+                  rows={hasProgram ? 15 : 6}
+                  value={ncSource}
+                  onChange={(e) => setNcSource(e.target.value)}
+                  placeholder={`Paste the G-code for ${part?.id || "this part"}, or load a .nc file.`}
+                  aria-label="G-code program"
+                />
+              </div>
+            </div>
           </div>
-          <div className="card-body">
-            <textarea
-              className="textarea mono"
-              rows={15}
-              value={ncSource}
-              onChange={(e) => setNcSource(e.target.value)}
-              placeholder={
-                isLiveServerConnected
-                  ? `Paste Haas / Fanuc G-code here or click Load NC to open a .nc program for ${part?.id || "this part"}…`
-                  : undefined
-              }
-              aria-label="G-code source program"
-              style={{ fontSize: "var(--text-xs)", lineHeight: 1.5 }}
-            />
-          </div>
-        </div>
-      </div>
+
+          {dfmResult && (
+            <div className="card" data-testid="cnc-dfm-result-card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Box size={14} />
+                  <span>Stock &amp; features · {dfmResult.name}</span>
+                </h2>
+                <div className="segmented" role="group" aria-label="Units">
+                  {(["dual", "in", "mm"] as const).map((u) => (
+                    <button key={u} type="button" className={unitDisplay === u ? "active" : ""} onClick={() => setUnitDisplay(u)}>
+                      {u === "dual" ? "in + mm" : u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="card-body cnc-dfm-body">
+                <div className="kv-list cnc-dfm-list">
+                  <span className="kv-k">Size</span>
+                  <span className="kv-v mono">{formatSize(dfmResult.obbMm, unitDisplay)}</span>
+                  <span className="kv-k">Material removed</span>
+                  <span className="kv-v mono">{dfmResult.mrrPct.toFixed(1)}%</span>
+                  <span className="kv-k">Setups</span>
+                  <span className="kv-v mono">{dfmResult.setupCount}</span>
+                  <span className="kv-k">Features</span>
+                  <span className="kv-v">
+                    {countOf(dfmResult.holeCount, "hole")} · {countOf(dfmResult.pocketCount, "pocket")}
+                  </span>
+                  <span className="kv-k">Stock</span>
+                  <span className="kv-v">{dfmResult.billetDescription}</span>
+                  <span className="kv-k">From a 12 ft bar</span>
+                  <span className="kv-v">
+                    {countOf(dfmResult.partsPer12ftBar, "part")} · {dfmResult.buyToFlyRatio.toFixed(2)}× stock to part
+                  </span>
+                </div>
+                {dfmResult.alloyMassLb.length > 0 && (
+                  <table className="data-table data-table--compact cnc-weights">
+                    <thead>
+                      <tr>
+                        <th>Weight in</th>
+                        <th className="align-right">Part</th>
+                        <th className="align-right">Stock</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dfmResult.alloyMassLb.map((a) => (
+                        <tr key={a.label}>
+                          <td>{a.label}</td>
+                          <td className="align-right mono num">{a.partMassLb.toFixed(2)} lb</td>
+                          <td className="align-right mono num">{a.billetMassLb > 0 ? `${a.billetMassLb.toFixed(2)} lb` : "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          )}
         </>
       )}
 
-      {/* Additive / 3D Print (FFF) Workbench */}
       {subtab === "additive" && (
-        <div data-testid="additive-fff-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
+        <div data-testid="additive-fff-panel" className="cnc-additive">
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <Printer size={14} />
-                <span>3D Print Parameters & Build-Plate Batching</span>
+                <span>Print settings</span>
               </h2>
-              <span className="badge badge-teal mono">{FFF_MATERIALS[printMaterial].uvWeatherproof}</span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="run-cad-print-btn"
+                onClick={() => void handleEstimatePrint()}
+                disabled={estimatingPrint}
+              >
+                <Play size={13} />
+                <span>{estimatingPrint ? "Estimating…" : "Estimate print"}</span>
+              </button>
             </div>
-            <div
-              className="card-body"
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(155px, 1fr))",
-                gap: 10,
-              }}
-            >
+            <div className="card-body cnc-print-fields">
               <label className="form-field">
-                <span>Polymer Material</span>
+                <span>Filament</span>
                 <select
-                  className="select mono"
+                  className="select"
                   value={printMaterial}
                   onChange={(e) => {
                     const next = e.target.value as FffMaterialCode;
                     setPrintMaterial(next);
                     setFilamentCostPerKg(FFF_MATERIALS[next].costPerKgUsd);
                   }}
-                  aria-label="3D print polymer material"
                 >
                   {(Object.keys(FFF_MATERIALS) as FffMaterialCode[]).map((code) => (
                     <option key={code} value={code}>
-                      {code} — {FFF_MATERIALS[code].name}
+                      {FFF_MATERIALS[code].name}
                     </option>
                   ))}
                 </select>
               </label>
-
               <label className="form-field">
-                <span>Nozzle Diameter (mm)</span>
-                <select
-                  className="select mono num"
-                  value={String(nozzleMm)}
-                  onChange={(e) => setNozzleMm(Number(e.target.value) || 0.4)}
-                  aria-label="Nozzle diameter mm"
-                >
+                <span>Nozzle</span>
+                <select className="select mono num" value={String(nozzleMm)} onChange={(e) => setNozzleMm(Number(e.target.value) || 0.4)}>
                   {[0.25, 0.4, 0.6, 0.8].map((n) => (
                     <option key={n} value={String(n)}>
                       {n.toFixed(2)} mm
@@ -1603,15 +1446,9 @@ export function CncGcodeView() {
                   ))}
                 </select>
               </label>
-
               <label className="form-field">
-                <span>Layer Height (mm)</span>
-                <select
-                  className="select mono num"
-                  value={String(layerHeightMm)}
-                  onChange={(e) => setLayerHeightMm(Number(e.target.value) || 0.2)}
-                  aria-label="Layer height mm"
-                >
+                <span>Layer height</span>
+                <select className="select mono num" value={String(layerHeightMm)} onChange={(e) => setLayerHeightMm(Number(e.target.value) || 0.2)}>
                   {[0.12, 0.16, 0.2, 0.28].map((lh) => (
                     <option key={lh} value={String(lh)}>
                       {lh.toFixed(2)} mm
@@ -1619,39 +1456,30 @@ export function CncGcodeView() {
                   ))}
                 </select>
               </label>
-
               <label className="form-field">
-                <span>Infill Density (%)</span>
+                <span>Infill (%)</span>
                 <input
                   type="number"
                   min={5}
                   max={100}
                   className="input mono num"
                   value={infillPct}
-                  onChange={(e) =>
-                    setInfillPct(Math.max(5, Math.min(100, Number(e.target.value) || 25)))
-                  }
-                  aria-label="Infill percent"
+                  onChange={(e) => setInfillPct(Math.max(5, Math.min(100, Number(e.target.value) || 25)))}
                 />
               </label>
-
               <label className="form-field">
-                <span>Parts / Build Plate</span>
+                <span>Parts per plate</span>
                 <input
                   type="number"
                   min={1}
                   max={64}
                   className="input mono num"
                   value={partsPerBed}
-                  onChange={(e) =>
-                    setPartsPerBed(Math.max(1, Math.min(64, Number(e.target.value) || 1)))
-                  }
-                  aria-label="Parts per build plate"
+                  onChange={(e) => setPartsPerBed(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
                 />
               </label>
-
               <label className="form-field">
-                <span>Filament Cost ($/kg)</span>
+                <span>Filament ($/kg)</span>
                 <input
                   type="number"
                   step="0.50"
@@ -1659,12 +1487,10 @@ export function CncGcodeView() {
                   className="input mono num"
                   value={filamentCostPerKg}
                   onChange={(e) => setFilamentCostPerKg(Math.max(1, Number(e.target.value) || 20))}
-                  aria-label="Filament cost per kg"
                 />
               </label>
-
               <label className="form-field">
-                <span>Printer + Energy ($/hr)</span>
+                <span>Printer ($/hr)</span>
                 <input
                   type="number"
                   step="0.25"
@@ -1672,13 +1498,11 @@ export function CncGcodeView() {
                   className="input mono num"
                   value={machineRatePerHr}
                   onChange={(e) => setMachineRatePerHr(Math.max(0, Number(e.target.value) || 0))}
-                  aria-label="Printer machine and energy rate per hour"
                 />
               </label>
-
-              {isLiveServerConnected && (
+              {isLiveServerConnected && printableFiles.length > 0 && (
                 <label className="form-field">
-                  <span>Uploaded 3D / Sliced File</span>
+                  <span>3D model</span>
                   <select
                     className="select mono"
                     value={printFileId}
@@ -1686,106 +1510,72 @@ export function CncGcodeView() {
                       setPrintFileId(e.target.value);
                       setCtxSelectedCadFileId(e.target.value || null);
                     }}
-                    aria-label="Uploaded 3D print file"
                   >
-                    {printableFiles.length === 0 ? (
-                      <option value="">No 3D file uploaded (Bounding Box)</option>
-                    ) : (
-                      printableFiles.map((f) => (
-                        <option key={f.file_id} value={f.file_id}>
-                          {f.filename}
-                        </option>
-                      ))
-                    )}
+                    {printableFiles.map((f) => (
+                      <option key={f.file_id} value={f.file_id}>
+                        {f.filename}
+                      </option>
+                    ))}
                   </select>
                 </label>
               )}
             </div>
           </div>
 
-          {isLiveServerConnected && printableFiles.length === 0 && (
-            <div className="banner banner-info">
-              <span>
-                Upload or select a CAD file (<span className="mono">.stl</span>, <span className="mono">.3mf</span>, <span className="mono">.mesh</span>, or <span className="mono">.step</span>) to measure bounding box and calculate accurate filament volume and print cost.
-              </span>
-            </div>
-          )}
-
-          {displayedPrintEstimate ? (
-            <div data-testid="additive-fff-result" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}>
-              <div className="kpi-grid">
-                <div className="kpi-card">
-                  <span className="kpi-label">Filament Mass</span>
-                  <span className="kpi-value mono num">{displayedPrintEstimate.filamentGrams.toFixed(1)} g</span>
-                  <span className="kpi-sub mono">
-                    {displayedPrintEstimate.filamentMeters.toFixed(1)} m · {(displayedPrintEstimate.filamentGrams / 10).toFixed(2)} kg / 100 pcs
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Print Time / Unit</span>
-                  <span className="kpi-value mono num">
-                    {formatDurationMinutes(displayedPrintEstimate.printTimeMinutes)}
-                  </span>
-                  <span className="kpi-sub mono">
-                    Full bed ({displayedPrintEstimate.partsPerBed} pcs): {formatDurationMinutes(displayedPrintEstimate.bedTotalMinutes)}
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Per-Unit Print Cost</span>
-                  <span className="kpi-value" style={{ color: "var(--accent)" }}>
-                    {formatMoney(displayedPrintEstimate.unitPrintCost)}
-                  </span>
-                  <span className="kpi-sub mono">
-                    Mat {formatMoney(displayedPrintEstimate.materialCostPerUnit)} · Machine {formatMoney(displayedPrintEstimate.machineEnergyCostPerUnit)}
-                  </span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Slicing Profile</span>
-                  <span className="kpi-value mono num">{countOf(displayedPrintEstimate.layerCount, "layer")}</span>
-                  <span className="kpi-sub mono">
-                    {displayedPrintEstimate.material} · {displayedPrintEstimate.nozzleMm.toFixed(2)}mm / {displayedPrintEstimate.layerHeightMm.toFixed(2)}mm · {displayedPrintEstimate.infillPct}%
-                  </span>
-                </div>
-              </div>
-
-              <div className="banner banner-ok">
-                <span>
-                  <strong className="mono">{displayedPrintEstimate.sourceLabel}:</strong>{" "}
-                  {displayedPrintEstimate.fromLiveServer
-                    ? "Calculated from uploaded 3D geometry."
-                    : "Estimate from bounding box."}{" "}
-                  {displayedPrintEstimate.note ??
-                    `Nozzle ${FFF_MATERIALS[displayedPrintEstimate.material].nozzleTempC}°C / Bed ${FFF_MATERIALS[displayedPrintEstimate.material].bedTempC}°C (${FFF_MATERIALS[displayedPrintEstimate.material].uvWeatherproof}).`}
+          {displayedPrintEstimate && (
+            <div className="card" data-testid="additive-fff-result">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <span>{formatMoney(displayedPrintEstimate.unitPrintCost)} per part</span>
+                </h2>
+                <span className="cnc-print-source">
+                  {displayedPrintEstimate.fromLiveServer ? "From the 3D model" : "From the part's outer size"} · {displayedPrintEstimate.sourceLabel}
                 </span>
               </div>
-            </div>
-          ) : (
-            <div className="banner banner-info">
-              <span>
-                Select polymer material (ASA, PETG, PLA, PA12-CF), nozzle diameter, layer height, and infill %, then click <strong>Estimate 3D Print (FFF)</strong> to calculate filament mass, print time, and per-unit cost.
-              </span>
+              <div className="card-body">
+                <div className="kv-list cnc-dfm-list">
+                  <span className="kv-k">Filament</span>
+                  <span className="kv-v mono">
+                    {displayedPrintEstimate.filamentGrams.toFixed(1)} g · {displayedPrintEstimate.filamentMeters.toFixed(1)} m
+                  </span>
+                  <span className="kv-k">Print time</span>
+                  <span className="kv-v mono">
+                    {formatDurationMinutes(displayedPrintEstimate.printTimeMinutes)} each · {formatDurationMinutes(displayedPrintEstimate.bedTotalMinutes)} for a plate of {displayedPrintEstimate.partsPerBed}
+                  </span>
+                  <span className="kv-k">Cost</span>
+                  <span className="kv-v mono">
+                    {formatMoney(displayedPrintEstimate.materialCostPerUnit)} filament · {formatMoney(displayedPrintEstimate.machineEnergyCostPerUnit)} printer
+                  </span>
+                  <span className="kv-k">Layers</span>
+                  <span className="kv-v mono">
+                    {displayedPrintEstimate.layerCount.toLocaleString()} at {displayedPrintEstimate.layerHeightMm.toFixed(2)} mm · {displayedPrintEstimate.infillPct}% infill
+                  </span>
+                  <span className="kv-k">Temperatures</span>
+                  <span className="kv-v mono">
+                    {FFF_MATERIALS[displayedPrintEstimate.material].nozzleTempC}°C nozzle · {FFF_MATERIALS[displayedPrintEstimate.material].bedTempC}°C bed
+                  </span>
+                </div>
+                {displayedPrintEstimate.note && <p className="cnc-print-note">{displayedPrintEstimate.note}</p>}
+              </div>
             </div>
           )}
 
-          {/* Polymer Material Comparison Table */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
                 <Layers size={14} />
-                <span>Engineering Filament Spec Comparison</span>
+                <span>Filaments</span>
               </h2>
-              <span className="badge badge-neutral mono">4 FFF Polymers</span>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
-                    <th>Material</th>
-                    <th>Application Grade</th>
+                    <th>Filament</th>
+                    <th>Use</th>
                     <th className="align-right">Density</th>
-                    <th className="align-right">Nozzle / Bed</th>
-                    <th className="align-right">Ref Filament ($/kg)</th>
-                    <th className="align-right">Actions</th>
+                    <th className="align-right">Nozzle / bed</th>
+                    <th className="align-right">Per kg</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1798,29 +1588,13 @@ export function CncGcodeView() {
                         setFilamentCostPerKg(spec.costPerKgUsd);
                       }}
                     >
-                      <td className="mono" style={{ fontWeight: 700 }}>{spec.code}</td>
-                      <td>
-                        <div>{spec.name}</div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {spec.uvWeatherproof}
-                        </div>
+                      <td className="lead-on-phone" style={{ fontWeight: 600 }}>{spec.name}</td>
+                      <td className="cell-secondary" data-label="Use">{spec.uvWeatherproof}</td>
+                      <td className="align-right mono num" data-label="Density">{spec.densityGcm3.toFixed(2)} g/cm³</td>
+                      <td className="align-right mono num" data-label="Nozzle / bed">
+                        {spec.nozzleTempC}°C / {spec.bedTempC}°C
                       </td>
-                      <td className="align-right mono num">{spec.densityGcm3.toFixed(2)} g/cm³</td>
-                      <td className="align-right mono num">{spec.nozzleTempC}°C / {spec.bedTempC}°C</td>
-                      <td className="align-right money">{formatMoney(spec.costPerKgUsd)}</td>
-                      <td className="align-right nowrap" onClick={(e) => e.stopPropagation()}>
-                        <RowActionMenu
-                          menuLabel={`Actions for ${spec.code}`}
-                          primary={{
-                            label: spec.code === printMaterial ? "Selected" : "Use polymer",
-                            disabled: spec.code === printMaterial,
-                            onClick: () => {
-                              setPrintMaterial(spec.code);
-                              setFilamentCostPerKg(spec.costPerKgUsd);
-                            },
-                          }}
-                        />
-                      </td>
+                      <td className="align-right money" data-label="Per kg">{formatMoney(spec.costPerKgUsd)}</td>
                     </tr>
                   ))}
                 </tbody>

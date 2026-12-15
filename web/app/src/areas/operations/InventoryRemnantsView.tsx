@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Boxes,
-  CheckCircle2,
   ClipboardCheck,
   GitBranch,
   History,
@@ -20,7 +19,6 @@ import {
   ScanLine,
   Scissors,
   Search,
-  ShieldCheck,
   ShoppingCart,
   Trash2,
   Truck,
@@ -46,7 +44,7 @@ import {
   isHanaSandboxTenant,
   type HanaSpecialStockRow,
 } from "../../data/hanaSandboxData";
-import { fileToBase64, formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload, countOf } from "../../lib/format";
+import { fileToBase64, formatMoney, formatShortDate, parseDecimal, todayIsoDate, triggerBlobDownload, countOf } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { hasNativeBarcodeScanner, scanBarcodeNative } from "../../lib/nativeBridge";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
@@ -387,51 +385,18 @@ const EXPENSE_ACCOUNT_PRESETS = [
   { code: "6500", label: "6500 General & Admin Expense" },
 ] as const;
 
-const BUCKET_META: Record<
-  StockBucketCode,
-  { label: string; plainLabel: string; badgeClass: string; tone: StatusTone }
-> = {
-  Unrestricted: { label: "Unrestricted", plainLabel: "On Shelf", badgeClass: "badge-green", tone: "green" },
-  QualityInspection: {
-    label: "Quality Inspection",
-    plainLabel: "In Inspection",
-    badgeClass: "badge-amber",
-    tone: "amber",
-  },
-  Quarantine: { label: "Quarantine", plainLabel: "Quarantine Hold", badgeClass: "badge-red", tone: "red" },
-  Blocked: { label: "Blocked", plainLabel: "Blocked", badgeClass: "badge-red", tone: "red" },
-  ProjectQStock: {
-    label: "Project Q-Stock",
-    plainLabel: "Reserved for Project",
-    badgeClass: "badge-blue",
-    tone: "blue",
-  },
-  SalesOrderEStock: {
-    label: "Sales Order E-Stock",
-    plainLabel: "Reserved for Customer Order",
-    badgeClass: "badge-teal",
-    tone: "teal",
-  },
-  AtSubcontractor: {
-    label: "At Subcontractor (O)",
-    plainLabel: "Out at Finishing Vendor",
-    badgeClass: "badge-orange",
-    tone: "orange",
-  },
-  InTransit: { label: "In Transit", plainLabel: "In Transit", badgeClass: "badge-blue", tone: "blue" },
-  VendorConsignmentKStock: {
-    label: "Consignment (K)",
-    plainLabel: "Supplier Consignment",
-    badgeClass: "badge-amber",
-    tone: "amber",
-  },
-  CustomerReturns: {
-    label: "Customer Returns",
-    plainLabel: "Customer Return",
-    badgeClass: "badge-red",
-    tone: "red",
-  },
-  Unknown: { label: "Restricted / Other", plainLabel: "Other Hold", badgeClass: "badge-neutral", tone: "neutral" },
+const BUCKET_META: Record<StockBucketCode, { plainLabel: string; tone: StatusTone }> = {
+  Unrestricted: { plainLabel: "On the shelf", tone: "green" },
+  QualityInspection: { plainLabel: "In inspection", tone: "amber" },
+  Quarantine: { plainLabel: "In quarantine", tone: "red" },
+  Blocked: { plainLabel: "Blocked", tone: "red" },
+  ProjectQStock: { plainLabel: "Reserved for a project", tone: "blue" },
+  SalesOrderEStock: { plainLabel: "Reserved for a customer order", tone: "teal" },
+  AtSubcontractor: { plainLabel: "At a subcontractor", tone: "orange" },
+  InTransit: { plainLabel: "In transit", tone: "blue" },
+  VendorConsignmentKStock: { plainLabel: "Supplier's consignment", tone: "amber" },
+  CustomerReturns: { plainLabel: "Customer return", tone: "red" },
+  Unknown: { plainLabel: "Held", tone: "neutral" },
 };
 
 const REMNANT_STATUS_META: Record<RemnantStatusCode, { label: string; badgeClass: string; tone: StatusTone }> = {
@@ -531,6 +496,35 @@ function isOpenPoStatus(status?: string): boolean {
   const s = (status ?? "issued").trim().toLowerCase();
   return s !== "received" && s !== "closed" && s !== "cancelled" && s !== "canceled";
 }
+
+function sumPoLines(po: ExtendedPoRecord): number {
+  return (po.lines ?? []).reduce((acc, l) => acc + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost), 0);
+}
+
+/** When the order is due, what the supplier has promised, and how the promise stands against the need. */
+function poDelivery(po: ExtendedPoRecord) {
+  const lines = po.lines ?? [];
+  const requiredDate = po.required_date || lines.find((l) => l.required_date)?.required_date || po.expected_date;
+  const confirmedDate =
+    po.vendor_confirmed_date ||
+    lines.find((l) => l.vendor_confirmed_date)?.vendor_confirmed_date ||
+    lines.find((l) => l.vendor_promise_date)?.vendor_promise_date;
+  return {
+    requiredDate,
+    confirmedDate,
+    displayDate: formatShortDate(confirmedDate || requiredDate),
+    delta: computePoDeliveryDelta(requiredDate, confirmedDate, po.vendor_ack_status),
+  };
+}
+
+const SIGNAL_BY_TONE: Partial<Record<StatusTone, string>> = {
+  green: "ok",
+  amber: "warn",
+  orange: "warn",
+  red: "err",
+  blue: "run",
+  teal: "run",
+};
 
 function isOpenWorkOrderStatus(status?: string): boolean {
   const s = String(status ?? "planned").trim().toLowerCase();
@@ -1242,12 +1236,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     retry: false,
   });
 
-  useQueryErrorToast("Stock ledger", stockQuery.error, liveAuthenticated && subtab === "shelf");
-  useQueryErrorToast("Purchase orders", posQuery.error, liveAuthenticated && subtab === "purchasing");
-  useQueryErrorToast("Bar remnants", remnantsQuery.error, liveAuthenticated && subtab === "remnants");
-  useQueryErrorToast("Stock movements", movementsQuery.error, liveAuthenticated && subtab === "movements");
-  useQueryErrorToast("Inventory GL proof", reconcileQuery.error, liveAuthenticated && subtab === "reconcile");
-  useQueryErrorToast("HANA special stock", hanaSpecialStockQuery.error, liveAuthenticated && subtab === "hana-mmbe");
+  useQueryErrorToast("the stock ledger", stockQuery.error, liveAuthenticated && subtab === "shelf");
+  useQueryErrorToast("purchase orders", posQuery.error, liveAuthenticated && subtab === "purchasing");
+  useQueryErrorToast("bar remnants", remnantsQuery.error, liveAuthenticated && subtab === "remnants");
+  useQueryErrorToast("stock movements", movementsQuery.error, liveAuthenticated && subtab === "movements");
+  useQueryErrorToast("stock value", reconcileQuery.error, liveAuthenticated && subtab === "reconcile");
+  useQueryErrorToast("SAP special stock", hanaSpecialStockQuery.error, liveAuthenticated && subtab === "hana-mmbe");
 
   const itemEntryById = useMemo(() => {
     const map = new Map<string, { id: string; version: number; data: ItemRecord }>();
@@ -1464,10 +1458,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       const st = String(eco.status ?? "").toLowerCase();
       if (st === "rejected" || st === "cancelled") continue;
       if (!eco.part_id) continue;
-      const revSuffix = eco.to_rev ? ` → Rev ${eco.to_rev}` : "";
       if (st !== "implemented") {
         pushWarn(eco.part_id, {
-          label: `ECO Cutover · ${eco.eco_id}${revSuffix}${eco.effective_date ? ` (${eco.effective_date})` : ""}`,
+          label: `${eco.to_rev ? `Rev ${eco.to_rev}` : "Change"} from ${eco.effective_date ? formatShortDate(eco.effective_date, true) : "release"} (${eco.eco_id})`,
           destination: "eng.eco",
           ecoId: eco.eco_id,
         });
@@ -1476,7 +1469,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         const firstHeldWo =
           typeof eco.held_work_orders[0] === "string" ? eco.held_work_orders[0] : undefined;
         pushWarn(eco.part_id, {
-          label: `WIP Held (${eco.held_work_orders.length} WO)`,
+          label: `${countOf(eco.held_work_orders.length, "work order")} held for the change`,
           destination: "ops.mes",
           workOrderId: firstHeldWo,
         });
@@ -1489,20 +1482,22 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       for (const mrp of mrpEntries) {
         if (mrp.material_status && mrp.material_status.trim()) {
           pushWarn(it.id, {
-            label: `Material block (${formatEnumLabel(mrp.material_status)})`,
+            label: formatEnumLabel(mrp.material_status),
           });
         }
         if (mrp.discontinuation_date && mrp.discontinuation_date.trim()) {
           pushWarn(it.id, {
-            label: `Cutover ${mrp.discontinuation_date}${mrp.followup_item_id ? ` → ${mrp.followup_item_id}` : ""}`,
+            label: mrp.followup_item_id
+              ? `Replaced by ${mrp.followup_item_id} from ${formatShortDate(mrp.discontinuation_date, true)}`
+              : `Discontinued from ${formatShortDate(mrp.discontinuation_date, true)}`,
           });
         }
       }
     }
     for (const wo of openWorkOrders) {
-      if (wo.item_id && (map.get(wo.item_id)?.some((w) => w.label.startsWith("ECO Cutover")) ?? false)) {
+      if (wo.item_id && (map.get(wo.item_id)?.some((w) => w.destination === "eng.eco") ?? false)) {
         pushWarn(wo.item_id, {
-          label: `Active WIP · ${wo.id}`,
+          label: `In production on ${wo.id}`,
           destination: "ops.mes",
           workOrderId: wo.id,
         });
@@ -1904,6 +1899,76 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     [requisitions],
   );
 
+  const purchasingSummary = useMemo(() => {
+    let onOrder = 0;
+    let openCount = 0;
+    let awaitingConfirmation = 0;
+    let late = 0;
+    let currency: string | undefined;
+    for (const po of purchaseOrders) {
+      if (!isOpenPoStatus(po.status) || (po.status ?? "").toLowerCase() === "draft") continue;
+      openCount += 1;
+      onOrder += sumPoLines(po);
+      currency = currency ?? po.currency;
+      const { confirmedDate, delta } = poDelivery(po);
+      if (delta.tone === "red") late += 1;
+      else if (!confirmedDate && delta.tone === "amber") awaitingConfirmation += 1;
+    }
+    return { onOrder, openCount, awaitingConfirmation, late, currency };
+  }, [purchaseOrders]);
+
+  const inspectPo = (po: ExtendedPoRecord) => {
+    const lines = po.lines ?? [];
+    const { requiredDate, confirmedDate, delta } = poDelivery(po);
+    const ackMeta = po.vendor_ack_status ? formatVendorAckMeta(po.vendor_ack_status) : null;
+    const statusMeta = formatPoStatus(po.status);
+    const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
+    setSelectedId(po.id);
+    inspect({
+      id: po.id,
+      kind: "Purchase Order",
+      area: "operations",
+      title: `${po.id} · ${vendorName}`,
+      status: { label: statusMeta.label, tone: statusMeta.tone },
+      deepLink: `bomcad://${activeTenant}/operations/purchasing/${po.id}`,
+      sections: [
+        {
+          title: "Delivery",
+          items: [
+            { label: "Supplier", value: vendorName },
+            { label: "Ordered", value: po.order_date, mono: true },
+            { label: "Needed by", value: requiredDate || "—", mono: true },
+            { label: "Supplier promised", value: confirmedDate || "Not yet", mono: true },
+            { label: "Standing", value: delta.label, tone: delta.tone },
+            ...(ackMeta ? [{ label: "Supplier reply", value: ackMeta.label, tone: ackMeta.tone }] : []),
+            ...(po.carrier || po.tracking_number
+              ? [{ label: "Shipment", value: `${po.carrier ?? ""} ${po.tracking_number ?? ""}`.trim(), mono: true }]
+              : []),
+            { label: "Amount", value: formatMoney(sumPoLines(po), po.currency), mono: true },
+          ],
+        },
+        {
+          title: "Lines",
+          items: lines.map((l) => {
+            const cat = String(l.item_category ?? "stock");
+            const charge = [
+              l.expense_account ? `account ${l.expense_account}` : "",
+              l.cost_center ? `cost center ${l.cost_center}` : "",
+              l.work_order_id ? `work order ${l.work_order_id}` : "",
+            ]
+              .filter(Boolean)
+              .join(", ");
+            const kind = cat === "non_stock" ? "Non-stock" : cat === "service" ? "Service" : "";
+            return {
+              label: `${l.description || l.item_id}${kind ? ` (${kind}${charge ? `, ${charge}` : ""})` : ""}`,
+              value: `${l.qty_received ?? "0"} of ${l.qty_ordered} ${l.unit} received · ${formatMoney(l.unit_cost, po.currency)} each`,
+            };
+          }),
+        },
+      ],
+    });
+  };
+
   const movementsList = useMemo<StockMovementDto[]>(() => {
     if (isLiveServerConnected) {
       return movementsQuery.data?.movements ?? [];
@@ -1983,52 +2048,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return [];
   }, [hanaSpecialStockQuery.data, isLiveServerConnected]);
 
-  const liveMmbeStats = useMemo(() => {
-    const mardRows = mmbeRows.filter((r) => r.sapTable === "MARD");
-    const mardUnres = mardRows.filter((r) => r.nettableForMrp && !r.qalsLot).reduce((acc, r) => acc + r.qty, 0);
-    const mardQm = mardRows
-      .filter((r) => Boolean(r.qalsLot) || r.bucketLabel.toLowerCase().includes("quality"))
-      .reduce((acc, r) => acc + r.qty, 0);
-    const mardBlocked = mardRows
-      .filter((r) => r.bucketLabel.toLowerCase().includes("blocked"))
-      .reduce((acc, r) => acc + r.qty, 0);
-    const mslbRows = mmbeRows.filter((r) => r.sapTable === "MSLB" || r.specialStockIndicator === "O");
-    const mslbQty = mslbRows.reduce((acc, r) => acc + r.qty, 0);
-    const mskaRows = mmbeRows.filter((r) => r.sapTable === "MSKA" || r.specialStockIndicator === "E");
-    const mskaQty = mskaRows.reduce((acc, r) => acc + r.qty, 0);
-    const mkolRows = mmbeRows.filter((r) => r.sapTable === "MKOL" || r.specialStockIndicator === "K");
-    const mkolQty = mkolRows.reduce((acc, r) => acc + r.qty, 0);
-    const mchbRows = mmbeRows.filter((r) => r.sapTable === "MCHB" || Boolean(r.expiryDate));
-    const mchbValidQty = mchbRows
-      .filter((r) => !r.expired && r.nettableForMrp)
-      .reduce((acc, r) => acc + r.qty, 0);
-    const expiredRows = mmbeRows.filter((r) => r.expired);
-    const expiredQty = expiredRows.reduce((acc, r) => acc + r.qty, 0);
-    const uniqueMaterials = Array.from(
-      new Set(mmbeRows.map((r) => r.material).filter((m) => m.trim().length > 0)),
-    ).sort();
-    const asOfDate = String(
-      (hanaSpecialStockQuery.data as Record<string, unknown> | undefined)?.as_of_date ?? hanaMeta.asOfDate ?? "",
-    );
-    return {
-      mardRows,
-      mardUnres,
-      mardQm,
-      mardBlocked,
-      mslbRows,
-      mslbQty,
-      mskaRows,
-      mskaQty,
-      mkolRows,
-      mkolQty,
-      mchbRows,
-      mchbValidQty,
-      expiredRows,
-      expiredQty,
-      uniqueMaterials,
-      asOfDate,
-    };
-  }, [mmbeRows, hanaSpecialStockQuery.data, hanaMeta.asOfDate]);
+  const mmbeMaterials = useMemo(
+    () => Array.from(new Set(mmbeRows.map((r) => r.material).filter((m) => m.trim().length > 0))).sort(),
+    [mmbeRows],
+  );
+  const expiredMmbeRows = useMemo(() => mmbeRows.filter((r) => r.expired), [mmbeRows]);
 
   const lquaBins = useMemo<Array<Record<string, unknown>>>(() => {
     const raw = (hanaWmPmQmQuery.data ?? {}) as Record<string, unknown>;
@@ -2134,12 +2158,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const filteredMultiPlantParts = useMemo(() => {
     const needle = shelfSearch.trim().toLowerCase();
     return multiPlantParts.filter((p) => {
-      const hasActivity =
+      const needsAMove =
         p.transfer_recommendations.length > 0 ||
-        parseDecimal(p.total_unrestricted) > 0 ||
         parseDecimal(p.total_in_transit) > 0 ||
-        p.by_plant.some((bp) => parseDecimal(bp.open_demand_qty) > 0);
-      if (!hasActivity) return false;
+        p.by_plant.some((bp) => parseDecimal(bp.net_atp) < 0);
+      if (!needsAMove) return false;
       if (!needle) return true;
       return (
         p.part_id.toLowerCase().includes(needle) ||
@@ -3389,7 +3412,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         ...(row.positions.length > 0
           ? [
               {
-                title: "Storage Locations & Buckets",
+                title: "Where it is",
                 items: row.positions.map((pos) => {
                   const meta = BUCKET_META[pos.bucket] ?? BUCKET_META.Unknown;
                   return {
@@ -3462,59 +3485,42 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const inspectMmbeRow = (row: HanaSpecialStockRow | undefined) => {
     if (!row) return;
     setSelectedId(row.id);
-    const zzExtensions: Record<string, string> = {};
-    if (row.zzHeatLot) zzExtensions.ZZ_HEAT_LOT = row.zzHeatLot;
-    if (row.expiryDate) zzExtensions.MCHA_VFDAT = row.expiryDate;
-    if (row.qalsLot) zzExtensions.QALS_PRUEFLOS = row.qalsLot;
-    if (row.sapTable === "MKOL") zzExtensions.MRKO_VALUATION = "$0.00 until 411 K";
-
     inspect({
       id: `${row.sapTable}:${row.plant}:${row.material}:${row.batchOrOwner}`,
-      kind: `MMBE · ${row.bucketLabel}`,
+      kind: `SAP stock · ${row.bucketLabel}`,
       area: "operations",
       title: `${row.material} (${row.qty} ${row.unit})`,
       status: {
-        label: row.expired
-          ? `EXPIRED ${row.expiryDate}`
-          : row.nettableForMrp
-            ? "Nettable for MRP"
-            : "Segregated / Non-Nettable",
+        label: row.expired ? "Expired" : row.nettableForMrp ? "Counts for planning" : "Left out of planning",
         tone: row.expired ? "red" : row.nettableForMrp ? "green" : "orange",
       },
       deepLink: `bomcad://${activeTenant}/operations/inventory/mmbe/${row.sapTable}/${row.plant}/${row.material}`,
       hanaLineageRef: isLiveServerConnected ? { entity: "material", id: row.material } : undefined,
       sapLineage: {
-        sourceTable: row.qalsLot
-          ? `${row.sapTable} / QALS`
-          : row.sapTable === "MCHB"
-            ? "MCHB / MCHA / MCH1"
-            : row.sapTable,
+        sourceTable: row.sapTable,
         sapKey: `${row.plant} / ${row.sloc} / ${row.material} / ${row.batchOrOwner}`,
         mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
-        scalingNote:
-          row.sapTable === "MKOL"
-            ? "Vendor Consignment K · GL Valuation $0.00 until 411 K"
-            : row.valuation.startsWith("¥")
-              ? "TCURX JPY ×100 Verified"
-              : `GL Account ${row.glAccount}`,
-        rawColumnCount: 132,
-        zzExtensions: Object.keys(zzExtensions).length > 0 ? zzExtensions : { SOBKZ: row.specialStockIndicator },
+        zzExtensions: row.zzHeatLot ? { ZZ_HEAT_LOT: row.zzHeatLot } : {},
       },
       sections: [
         {
-          title: "5-Way Special Stock & MRP Netting",
+          title: "Stock",
           items: [
-            { label: "SAP Bucket", value: `${row.sapTable} · ${row.specialStockIndicator}`, mono: true },
-            { label: "Plant / SLoc", value: `${row.plant} / ${row.sloc}`, mono: true },
-            { label: "Batch / Owner", value: row.batchOrOwner, mono: true },
+            { label: "Kind", value: row.bucketLabel },
+            ...(row.specialStockIndicator.length === 1
+              ? [{ label: "SAP special stock", value: row.specialStockIndicator, mono: true }]
+              : []),
+            { label: "Plant", value: `${row.plant}${row.sloc ? ` · ${row.sloc}` : ""}`, mono: true },
+            { label: "Batch or owner", value: row.batchOrOwner },
             { label: "Quantity", value: `${row.qty} ${row.unit}`, mono: true },
-            { label: "GL Account / Valuation", value: `${row.glAccount} · ${row.valuation}`, mono: true },
+            { label: "Value", value: row.valuation, mono: true },
+            ...(row.expiryDate ? [{ label: "Good until", value: formatShortDate(row.expiryDate, true) }] : []),
             {
-              label: "MRP / ATP Nettable",
-              value: row.nettableForMrp ? "YES — Included" : "NO — Strictly Excluded",
-              tone: row.nettableForMrp ? "green" : "red",
+              label: "Planning",
+              value: row.expired ? "Left out: expired" : row.nettableForMrp ? "Counts" : "Left out",
+              tone: row.nettableForMrp && !row.expired ? "green" : "orange",
             },
-            { label: "Rule Detail", value: row.note },
+            ...(row.note ? [{ label: "Why", value: row.note }] : []),
           ],
         },
       ],
@@ -3568,7 +3574,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       },
       {
         accessorKey: "remainingIn",
-        header: "Remaining (in · 6-dp)",
+        header: "Remaining (in)",
         meta: { align: "right" },
         cell: ({ row }) => (
           <span className="mono num" style={{ fontWeight: 700 }}>
@@ -3613,10 +3619,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     ],
   );
 
-  const mmbeFilterOptions = isLiveServerConnected
-    ? ["all", ...liveMmbeStats.uniqueMaterials]
-    : ["all", "BK-VALVE-BODY-316", "BK-SEAL-VITON-80", "BK-VLV-400"];
-
   const newPoTotal = useMemo(
     () =>
       newPoLines.reduce(
@@ -3633,24 +3635,55 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       <div className="page-header">
         <div className="page-header-left">
           <h1 className="page-title">{section === "purchasing" ? "Purchasing" : "Parts & Inventory"}</h1>
+          {subtab === "shelf" && shelfRows.length > 0 && (
+            <div className="inline-metric" data-testid="stock-summary">
+              <span>{countOf(shelfStats.totalParts, "part")}</span>
+              {shelfStats.lowOrOut > 0 && (
+                <>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span style={{ color: "var(--warn-ink)" }}>{shelfStats.lowOrOut} below reorder point</span>
+                </>
+              )}
+              {shelfStats.onOrderSkuCount > 0 && (
+                <>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>{shelfStats.onOrderSkuCount} on order</span>
+                </>
+              )}
+            </div>
+          )}
+          {subtab === "purchasing" && purchasingSummary.openCount > 0 && (
+            <div className="inline-metric" data-testid="purchasing-summary">
+              <strong className="num">{formatMoney(purchasingSummary.onOrder, purchasingSummary.currency)}</strong>
+              <span>on order</span>
+              {purchasingSummary.awaitingConfirmation > 0 && (
+                <>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span style={{ color: "var(--warn-ink)" }}>
+                    {purchasingSummary.awaitingConfirmation} waiting for the supplier to confirm
+                  </span>
+                </>
+              )}
+              {purchasingSummary.late > 0 && (
+                <>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span style={{ color: "var(--err-ink)" }}>{purchasingSummary.late} late</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
-          {subtab === "shelf" && (
+          {subtab === "shelf" && shelfRows.length > 0 && (
             <>
-              {canCreateNonStockPr && (
-                <button
-                  type="button"
-                  className="btn"
-                  data-testid="shelf-new-non-stock-pr-btn"
-                  onClick={() => {
-                    setNewReqInitialMode("non_stock");
-                    setNewReqOpen(true);
-                  }}
-                >
-                  <ReceiptText size={13} />
-                  <span>Non-Stock PR</span>
-                </button>
-              )}
               {canPostStock && (
                 <button
                   type="button"
@@ -3675,20 +3708,19 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               )}
             </>
           )}
-          {subtab === "purchasing" && (
+          {subtab === "purchasing" && (purchaseOrders.length > 0 || openRequisitions.length > 0) && (
             <>
-              {canCreateNonStockPr && (
+              {canCreateReq && (
                 <button
                   type="button"
                   className="btn"
-                  data-testid="purchasing-new-non-stock-pr-btn"
+                  data-testid="new-requisition-btn"
                   onClick={() => {
-                    setNewReqInitialMode("non_stock");
+                    setNewReqInitialMode("stock");
                     setNewReqOpen(true);
                   }}
                 >
-                  <ReceiptText size={13} />
-                  <span>Non-Stock PR</span>
+                  <span>Request a purchase</span>
                 </button>
               )}
               {canCreateDraftPo && (
@@ -3715,7 +3747,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               }}
             >
               <ReceiptText size={13} />
-              <span>New Non-Stock PR</span>
+              <span>Request a non-stock item</span>
             </button>
           )}
           {subtab === "remnants" && (
@@ -3761,17 +3793,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               <span>Post Movement</span>
             </button>
           )}
-          {subtab === "reconcile" && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void reconcileQuery.refetch()}
-              disabled={reconcileQuery.isFetching}
-            >
-              <RefreshCw size={13} />
-              <span>{reconcileQuery.isFetching ? "Verifying…" : "Refresh Proof"}</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -3788,23 +3809,18 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               remnants: { icon: <Scissors size={13} />, label: "Bar Remnants", count: 0, warn: false },
               movements: {
                 icon: <History size={13} />,
-                label: profileConfig.showHanaTabs ? "Stock Movements (MIGO)" : "Stock Movements",
+                label: "Stock Movements",
                 count: 0,
                 warn: false,
               },
-              reconcile: { icon: <ClipboardCheck size={13} />, label: "GL Proof", count: 0, warn: false },
-              "hana-mmbe": { icon: <Layers size={13} />, label: "HANA Stock (MMBE)", count: 0, warn: false },
-              purchasing: {
-                icon: <ShoppingCart size={13} />,
-                label: "Purchase Orders",
-                count: shelfStats.openPoCount,
-                warn: false,
-              },
+              reconcile: { icon: <ClipboardCheck size={13} />, label: "Stock Value", count: 0, warn: false },
+              "hana-mmbe": { icon: <Layers size={13} />, label: "SAP Stock", count: 0, warn: false },
+              purchasing: { icon: <ShoppingCart size={13} />, label: "Purchase Orders", count: 0, warn: false },
               "buyer-queue": {
                 icon: <UserCheck size={13} />,
                 label: "Buyer Queue",
-                count: pendingOtvCount + buyerQueueSummary.openPrCount,
-                warn: pendingOtvCount > 0,
+                count: pendingOtvCount,
+                warn: true,
               },
             }[tab];
             return (
@@ -3829,164 +3845,116 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           })}
       </div>
 
-      {/* ===================================================================== */}
-      {/* TAB 1 (DEFAULT SCREEN 1): Stock on Shelf                              */}
-      {/* ===================================================================== */}
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-label">Total Parts Tracked</span>
-              <span className="kpi-value mono num">{shelfStats.totalParts}</span>
-              <span className="kpi-sub">Active parts in catalog &amp; stock</span>
+          {shelfRows.length === 0 ? (
+            <div className="ops-empty">
+              {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading) ? (
+                <p className="ops-empty-text">Loading parts and stock…</p>
+              ) : (
+                <>
+                  <h2 className="ops-empty-title">No stock yet</h2>
+                  <p className="ops-empty-text">
+                    Receive your opening stock to start counting it here, or add the parts you buy and make in Master
+                    Data first.
+                  </p>
+                  <div className="ops-empty-actions">
+                    {canPostStock && (
+                      <button type="button" className="btn btn-primary" onClick={() => openQuickMovementModal("receive")}>
+                        <PackagePlus size={13} />
+                        <span>Receive Stock</span>
+                      </button>
+                    )}
+                    <button type="button" className="btn" onClick={() => navigate("ops.master")}>
+                      <span>Add parts</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
-            <div className="kpi-card">
-              <span className="kpi-label">In Stock</span>
-              <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                {shelfStats.inStock}
-              </span>
-              <span className="kpi-sub">Ready for jobs &amp; shipments</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Low / Out of Stock</span>
-              <span
-                className="kpi-value mono num"
-                style={{ color: shelfStats.lowOrOut > 0 ? "var(--status-red)" : "var(--status-green)" }}
-              >
-                {shelfStats.lowOrOut}
-              </span>
-              <span className="kpi-sub">Needs reorder or restock</span>
-            </div>
-            <div className="kpi-card" onClick={() => navigate("ops.purchasing")} style={{ cursor: "pointer" }}>
-              <span className="kpi-label">Open Purchase Orders</span>
-              <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
-                {shelfStats.openPoCount}
-              </span>
-              <span className="kpi-sub">
-                {shelfStats.openPoCount > 0 && shelfStats.openPoSkuCount > 0
-                  ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} across ${shelfStats.openPoSkuCount} ${shelfStats.openPoSkuCount === 1 ? "SKU" : "SKUs"} · ${formatQty(shelfStats.totalPoUnitsOnOrder)} units`
-                  : shelfStats.openPoCount > 0
-                    ? `${shelfStats.openPoCount} open ${shelfStats.openPoCount === 1 ? "PO" : "POs"} (non-stock or fulfilled)`
-                    : "View Purchasing & POs"}
-              </span>
-            </div>
-          </div>
-
+          ) : (
           <div className="card">
-            <div className="filter-bar" style={{ padding: "10px 14px", margin: 0, borderBottom: "1px solid var(--border-hairline)" }}>
-              <div className="chip-group" role="group" aria-label="Stock status filter">
+            {(shelfStats.lowOrOut > 0 || shelfStats.onOrderSkuCount > 0 || availableShelfPlants.length > 1 || shelfRows.length > 8) && (
+            <div className="filter-bar ops-card-filters">
+              <div className="chip-group" role="group" aria-label="Show parts">
                 <button
                   type="button"
                   className={`filter-chip${shelfFilter === "all" ? " active" : ""}`}
                   onClick={() => setShelfFilter("all")}
                 >
-                  All ({shelfRows.length})
+                  <span>All</span>
+                  <span className="num cell-muted">{shelfRows.length}</span>
                 </button>
-                <button
-                  type="button"
-                  className={`filter-chip${shelfFilter === "low_or_out" ? " active" : ""}`}
-                  onClick={() => setShelfFilter("low_or_out")}
-                >
-                  Low / Out ({shelfStats.lowOrOut})
-                </button>
-                <button
-                  type="button"
-                  className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
-                  onClick={() => setShelfFilter("on_order")}
-                >
-                  On Order ({shelfStats.onOrderSkuCount} {shelfStats.onOrderSkuCount === 1 ? "SKU" : "SKUs"})
-                </button>
+                {(shelfStats.lowOrOut > 0 || shelfFilter === "low_or_out") && (
+                  <button
+                    type="button"
+                    className={`filter-chip${shelfFilter === "low_or_out" ? " active" : ""}`}
+                    onClick={() => setShelfFilter("low_or_out")}
+                  >
+                    <span>Low or out</span>
+                    <span className="num cell-muted">{shelfStats.lowOrOut}</span>
+                  </button>
+                )}
+                {(shelfStats.onOrderSkuCount > 0 || shelfFilter === "on_order") && (
+                  <button
+                    type="button"
+                    className={`filter-chip${shelfFilter === "on_order" ? " active" : ""}`}
+                    onClick={() => setShelfFilter("on_order")}
+                  >
+                    <span>On order</span>
+                    <span className="num cell-muted">{shelfStats.onOrderSkuCount}</span>
+                  </button>
+                )}
               </div>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "nowrap", marginLeft: "auto" }}>
-                <select
-                  className="select inline-select mono"
-                  data-testid="shelf-plant-filter"
-                  aria-label="Filter stock by plant"
-                  value={shelfPlantFilter}
-                  onChange={(e) => setShelfPlantFilter(e.target.value)}
-                  style={{ width: "auto", minWidth: 145 }}
-                >
-                  <option value="">All Plants ({availableShelfPlants.length || 1})</option>
-                  {availableShelfPlants.map((pid) => (
-                    <option key={pid} value={pid}>
-                      Plant {pid}
-                    </option>
-                  ))}
-                </select>
-                <label className="table-search" style={{ minWidth: 210 }}>
-                  <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
-                  <input
-                    type="search"
-                    data-testid="shelf-search-input"
-                    value={shelfSearch}
-                    onChange={(e) => setShelfSearch(e.target.value)}
-                    placeholder="Search parts by name, SKU…"
-                    aria-label="Search parts on shelf"
-                  />
-                </label>
+              <div className="ops-filter-fields">
+                {availableShelfPlants.length > 1 && (
+                  <select
+                    className="select inline-select"
+                    data-testid="shelf-plant-filter"
+                    aria-label="Filter stock by plant"
+                    value={shelfPlantFilter}
+                    onChange={(e) => setShelfPlantFilter(e.target.value)}
+                  >
+                    <option value="">Every plant</option>
+                    {availableShelfPlants.map((pid) => (
+                      <option key={pid} value={pid}>
+                        Plant {pid}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {shelfRows.length > 8 && (
+                  <label className="table-search">
+                    <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                    <input
+                      type="search"
+                      data-testid="shelf-search-input"
+                      value={shelfSearch}
+                      onChange={(e) => setShelfSearch(e.target.value)}
+                      placeholder="Find a part"
+                      aria-label="Find a part"
+                    />
+                  </label>
+                )}
               </div>
             </div>
+            )}
 
             {filteredShelfRows.length === 0 ? (
-              <div
-                className="card-body"
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 12,
-                  flexWrap: "wrap",
-                  color: "var(--text-secondary)",
-                  fontSize: "var(--text-sm)",
-                }}
-              >
-                <div>
-                  {isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)
-                    ? "Loading parts and shelf balances…"
-                    : shelfSearch.trim() || shelfFilter !== "all" || shelfPlantFilter
-                      ? "No parts match the current filter."
-                      : "No parts or shelf stock tracked yet. Receive opening stock, create a purchase order, or add parts in Master Data to begin."}
-                </div>
-                {!(isLiveServerConnected && (itemsQuery.isLoading || stockQuery.isLoading)) &&
-                  !(shelfSearch.trim() || shelfFilter !== "all" || shelfPlantFilter) && (
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      {canPostStock && (
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => openQuickMovementModal("receive")}
-                        >
-                          <PackagePlus size={13} />
-                          <span>Receive Stock</span>
-                        </button>
-                      )}
-                      <button type="button" className="btn" onClick={() => navigate("ops.master")}>
-                        <span>Open Master Data</span>
-                      </button>
-                    </div>
-                  )}
+              <div className="ops-empty">
+                <p className="ops-empty-text">No parts match.</p>
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
-                  <colgroup>
-                    <col />
-                    <col style={{ width: 196 }} />
-                    <col style={{ width: 74 }} />
-                    <col style={{ width: 68 }} />
-                    <col style={{ width: 204 }} />
-                    <col style={{ width: 224 }} />
-                  </colgroup>
+                <table className="data-table stack-on-phone shelf-table">
                   <thead>
                     <tr>
-                      <th>Part &amp; SKU</th>
-                      <th className="align-right">
-                        {shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand"}
-                      </th>
-                      <th className="align-right">On Order</th>
-                      <th className="align-right">Reorder</th>
-                      <th>Status &amp; Alerts</th>
-                      <th className="align-right">Actions</th>
+                      <th>Part</th>
+                      <th className="align-right">{shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}</th>
+                      <th className="align-right">On order</th>
+                      <th className="align-right">Reorder at</th>
+                      <th>Notes</th>
+                      <th className="align-right" aria-label="Actions" />
                     </tr>
                   </thead>
                   <tbody>
@@ -3994,7 +3962,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       const primary: RowActionItem | undefined =
                         row.isManufactured && canReleaseProd
                           ? {
-                              label: "Build / Create WO",
+                              label: "Build",
                               testId: `shelf-build-wo-${row.partId}`,
                               onClick: () => openBuildWoModal(row),
                             }
@@ -4020,12 +3988,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         overflow.push({
                           label:
                             expeditingTransferKey === tKey
-                              ? caps.can_post_stock
-                                ? "Dispatching Transfer…"
-                                : "Queueing Transfer…"
+                              ? "Moving…"
                               : caps.can_post_stock
-                                ? `Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`
-                                : `Queue Expedite ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
+                                ? `Move ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`
+                                : `Ask to move ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
                           disabled: expeditingTransferKey === tKey,
                           testId: `shelf-row-expedite-${row.partId}`,
                           onClick: () =>
@@ -4039,7 +4005,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       }
                       if (row.isManufactured && canCreateDraftPo) {
                         overflow.push({
-                          label: canApprovePo ? "Order / Create PO" : "Create Draft PO",
+                          label: canApprovePo ? "Order from a supplier" : "Draft a purchase order",
                           testId: `shelf-order-more-${row.partId}`,
                           onClick: () => openNewPoModal(row),
                         });
@@ -4053,7 +4019,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       }
                       if (canEditMaterial) {
                         overflow.push({
-                          label: profileConfig.showHanaTabs ? "MRP / MM02" : "Material & MRP",
+                          label: "Planning settings",
                           testId: `shelf-mm02-btn-${row.partId}`,
                           onClick: () => openShelfMm02(row),
                         });
@@ -4071,185 +4037,144 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           data-testid={`shelf-row-${row.partId}`}
                           onClick={() => inspectShelfRow(row)}
                         >
-                          <td style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 650 }} title={row.name}>
+                          <td className="lead-on-phone">
+                            <div className="cell-focal" title={row.name}>
                               {row.name}
                             </div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
-                              {Boolean(row.sku && row.sku !== row.name) && (
-                                <>
-                                  <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                    {row.sku}
-                                  </span>
-                                  <span
-                                    aria-hidden="true"
-                                    style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-                                  >
-                                    ·
-                                  </span>
-                                </>
-                              )}
-                              <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {row.category}
-                              </span>
+                            <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                              {Boolean(row.sku && row.sku !== row.name) && <span className="mono">{row.sku}</span>}
+                              {Boolean(row.sku && row.sku !== row.name) && <span aria-hidden="true"> · </span>}
+                              <span>{row.category}</span>
                             </div>
                           </td>
-                          <td className="align-right mono num" data-label={shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand"}>
-                            <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
-                              {formatQty(row.onHand)} {row.unit}
+                          <td
+                            className="align-right num"
+                            data-label={shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}
+                          >
+                            <div style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
+                              {formatQty(row.available)} {row.unit}
                             </div>
                             {row.quarantined > 0 && (
                               <div
                                 data-testid={`shelf-quarantine-breakdown-${row.partId}`}
-                                style={{
-                                  fontSize: "10.5px",
-                                  color: "var(--status-amber, var(--warn-ink, #b45309))",
-                                  marginTop: 2,
-                                  lineHeight: 1.3,
-                                  whiteSpace: "nowrap",
-                                }}
+                                style={{ fontSize: "var(--text-xs)", color: "var(--warn-ink)", whiteSpace: "nowrap" }}
                               >
-                                {formatQty(row.available)} avail ({formatQty(row.quarantined)} quarantine)
+                                {formatQty(row.quarantined)} in quarantine
                               </div>
                             )}
-                            {!shelfPlantFilter && row.plantBreakdown.length > 0 && (
+                            {!shelfPlantFilter && row.plantBreakdown.length > 1 && (
                               <div
                                 data-testid={`shelf-plant-breakdown-${row.partId}`}
-                                style={{ fontSize: "10.5px", color: "var(--text-muted)", marginTop: 2, lineHeight: 1.3 }}
+                                className="cell-muted"
+                                style={{ fontSize: "var(--text-xs)" }}
                               >
-                                {row.plantBreakdown
-                                  .map((pb) => `${pb.plant}: ${formatQty(pb.onHand)}`)
-                                  .join(" · ")}
+                                {row.plantBreakdown.map((pb) => `${pb.plant} ${formatQty(pb.onHand)}`).join(" · ")}
                               </div>
                             )}
                           </td>
-                          <td data-label="On Order"
-                            className="align-right mono num"
+                          <td
+                            data-label="On order"
+                            className={`align-right num${row.onOrder > 0 ? "" : " cell-muted"}`}
                             data-testid={`shelf-on-order-${row.partId}`}
                             title={
                               row.onOrder > 0
                                 ? [
-                                    row.openPoQty > 0 ? `PO: ${formatQty(row.openPoQty)}` : "",
-                                    row.openWoQty > 0 ? `WO: ${formatQty(row.openWoQty)}` : "",
-                                    row.inboundStoQty > 0 ? `STO: ${formatQty(row.inboundStoQty)}` : "",
+                                    row.openPoQty > 0 ? `${formatQty(row.openPoQty)} on purchase orders` : "",
+                                    row.openWoQty > 0 ? `${formatQty(row.openWoQty)} on work orders` : "",
+                                    row.inboundStoQty > 0 ? `${formatQty(row.inboundStoQty)} moving between plants` : "",
                                   ]
                                     .filter(Boolean)
-                                    .join(" · ")
+                                    .join(", ")
                                 : undefined
                             }
-                            style={{ color: row.onOrder > 0 ? "var(--accent)" : "var(--text-muted)", whiteSpace: "nowrap" }}
+                            style={{ whiteSpace: "nowrap" }}
                           >
-                            {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
+                            {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "—"}
                           </td>
-                          <td data-label="Reorder"
-                            className="align-right mono num"
+                          <td
+                            data-label="Reorder at"
+                            className="align-right num cell-muted"
                             data-testid={`shelf-reorder-${row.partId}`}
                             title={
                               !shelfPlantFilter && row.reorderPlantBreakdown.length > 1
-                                ? `Combined across plants: ${row.reorderPlantBreakdown
-                                    .map((pb) => `${pb.plant}: ${formatQty(pb.qty)}`)
-                                    .join(" · ")}`
+                                ? row.reorderPlantBreakdown.map((pb) => `${pb.plant}: ${formatQty(pb.qty)}`).join(" · ")
                                 : undefined
                             }
-                            style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}
+                            style={{ whiteSpace: "nowrap" }}
                           >
                             {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
                           </td>
-                          <td data-label="Status & Alerts" style={{ minWidth: 0, overflow: "hidden" }}>
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", minWidth: 0 }}>
-                              {row.status === "out_of_stock" ? (
-                                <span className="badge badge-red">Out of Stock</span>
-                              ) : row.status === "low_stock" ? (
-                                <span className="badge badge-amber">Low Stock</span>
-                              ) : (
-                                <span className="badge badge-green">In Stock</span>
-                              )}
-                              {row.positions
-                                .filter((p) => p.bucket !== "Unrestricted")
-                                .map((p) => (
-                                  <span
-                                    key={p.id}
-                                    className={`badge ${BUCKET_META[p.bucket].badgeClass}`}
-                                    style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
-                                  >
-                                    {BUCKET_META[p.bucket].label}
-                                    {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
-                                  </span>
-                                ))}
-                              {row.ecoWarnings.map((warn) =>
-                                warn.destination ? (
-                                  <button
-                                    key={warn.label}
-                                    type="button"
-                                    className="badge badge-orange"
-                                    data-testid={
-                                      warn.destination === "eng.eco"
-                                        ? `shelf-eco-warning-${row.partId}`
-                                        : `shelf-wip-warning-${row.partId}`
+                          <td
+                            data-label={
+                              row.status !== "in_stock" ||
+                              row.ecoWarnings.length > 0 ||
+                              topTransferRec ||
+                              row.positions.some((p) => p.bucket !== "Unrestricted" && !(p.bucket === "Quarantine" && row.quarantined > 0))
+                                ? "Notes"
+                                : undefined
+                            }
+                            className="shelf-notes"
+                          >
+                            {row.status !== "in_stock" && (
+                              <span className={`status-signal ${row.status === "out_of_stock" ? "err" : "warn"}`}>
+                                <span className="dot" />
+                                <span>{row.status === "out_of_stock" ? "Out of stock" : "Below reorder point"}</span>
+                              </span>
+                            )}
+                            {row.positions
+                              .filter((p) => p.bucket !== "Unrestricted" && !(p.bucket === "Quarantine" && row.quarantined > 0))
+                              .map((p) => (
+                                <div key={p.id} className="cell-muted">
+                                  {BUCKET_META[p.bucket].plainLabel}
+                                  {p.bucketQualifier ? ` · ${p.bucketQualifier}` : ""}
+                                </div>
+                              ))}
+                            {row.ecoWarnings.map((warn) =>
+                              warn.destination ? (
+                                <button
+                                  key={warn.label}
+                                  type="button"
+                                  className="record-link"
+                                  style={{ display: "block", fontSize: "var(--text-xs)" }}
+                                  data-testid={
+                                    warn.destination === "eng.eco"
+                                      ? `shelf-eco-warning-${row.partId}`
+                                      : `shelf-wip-warning-${row.partId}`
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (warn.destination === "eng.eco") {
+                                      if (warn.ecoId) emitNavHints({ "bomcad.eco.focusEcoId": warn.ecoId });
+                                      navigate("eng.eco");
+                                    } else {
+                                      emitNavHints({
+                                        "bomcad.mes.viewMode": "table",
+                                        ...(warn.workOrderId
+                                          ? {
+                                              "bomcad.mes.focusWorkOrderId": warn.workOrderId,
+                                              "bomcad.mes.focusWoId": warn.workOrderId,
+                                            }
+                                          : {}),
+                                      });
+                                      navigate("ops.mes");
                                     }
-                                    title={
-                                      warn.destination === "eng.eco"
-                                        ? `Open ${warn.ecoId ?? "ECO"} in Engineering Changes`
-                                        : `Open ${warn.workOrderId ?? "Work Orders"} in Work Orders & Shop`
-                                    }
-                                    style={{
-                                      whiteSpace: "normal",
-                                      lineHeight: 1.25,
-                                      maxWidth: "100%",
-                                      borderRadius: 6,
-                                      border: "none",
-                                      cursor: "pointer",
-                                      textAlign: "left",
-                                    }}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      if (warn.destination === "eng.eco") {
-                                        if (warn.ecoId) {
-                                          emitNavHints({ "bomcad.eco.focusEcoId": warn.ecoId });
-                                        }
-                                        navigate("eng.eco");
-                                      } else {
-                                        emitNavHints({
-                                          "bomcad.mes.viewMode": "table",
-                                          ...(warn.workOrderId
-                                            ? {
-                                                "bomcad.mes.focusWorkOrderId": warn.workOrderId,
-                                                "bomcad.mes.focusWoId": warn.workOrderId,
-                                              }
-                                            : {}),
-                                        });
-                                        navigate("ops.mes");
-                                      }
-                                    }}
-                                  >
-                                    <AlertTriangle size={10} style={{ flexShrink: 0 }} />
-                                    <span>{warn.label}</span>
-                                  </button>
-                                ) : (
-                                  <span
-                                    key={warn.label}
-                                    className="badge badge-orange"
-                                    data-testid={`shelf-eco-warning-${row.partId}`}
-                                    title={warn.label}
-                                    style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
-                                  >
-                                    <AlertTriangle size={10} style={{ flexShrink: 0 }} />
-                                    <span>{warn.label}</span>
-                                  </span>
-                                ),
-                              )}
-                              {topTransferRec && (
-                                <span
-                                  className="badge badge-teal mono"
-                                  data-testid={`shelf-rescue-badge-${row.partId}`}
-                                  style={{ whiteSpace: "normal", lineHeight: 1.25, maxWidth: "100%", borderRadius: 6 }}
+                                  }}
                                 >
-                                  Sibling rescue: {topTransferRec.suggested_transfer_qty} ({topTransferRec.from_plant_id} → {topTransferRec.to_plant_id})
-                                </span>
-                              )}
-                            </div>
+                                  {warn.label}
+                                </button>
+                              ) : (
+                                <div key={warn.label} data-testid={`shelf-eco-warning-${row.partId}`} className="cell-muted">
+                                  {warn.label}
+                                </div>
+                              ),
+                            )}
+                            {topTransferRec && (
+                              <div className="cell-muted" data-testid={`shelf-rescue-badge-${row.partId}`}>
+                                {topTransferRec.suggested_transfer_qty} spare at {topTransferRec.from_plant_id}
+                              </div>
+                            )}
                           </td>
-                          <td className="align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
+                          <td className="row-actions align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
                             <RowActionMenu
                               primary={primary}
                               secondary={secondary}
@@ -4265,27 +4190,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             )}
           </div>
+          )}
 
-          {/* Multi-Plant Stock Visibility & Expedite Transfers */}
-          {isLiveServerConnected &&
-            (multiPlantPlants.length > 1 ||
-              filteredMultiPlantParts.some((p) => p.transfer_recommendations.length > 0) ||
-              multiPlantActiveTransfers.length > 0) && (
+          {isLiveServerConnected && (filteredMultiPlantParts.length > 0 || multiPlantActiveTransfers.length > 0) && (
               <div className="card" data-testid="shelf-multi-plant-card">
                 <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                   <h2 className="card-title">
-                    <Truck size={14} />
-                    <span>Multi-Plant Stock &amp; Expedite Transfers</span>
+                    <span>Stock across plants</span>
                   </h2>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span className="badge badge-neutral mono">
-                      {multiPlantPlants.length} plant{multiPlantPlants.length === 1 ? "" : "s"}
-                    </span>
-                    {multiPlantActiveTransfers.length > 0 && (
-                      <span className="badge badge-blue mono">
-                        {countOf(multiPlantActiveTransfers.length, "active transfer")}
-                      </span>
-                    )}
                     {canExpediteTransfer && multiPlantPlants.length >= 2 && (
                       <button
                         type="button"
@@ -4302,7 +4215,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         }}
                       >
                         <ArrowRightLeft size={11} />
-                        <span>{caps.can_post_stock ? "Expedite Transfer" : "Queue Expedite Transfer"}</span>
+                        <span>{caps.can_post_stock ? "Move stock" : "Ask to move stock"}</span>
                       </button>
                     )}
                   </div>
@@ -4314,9 +4227,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       <thead>
                         <tr>
                           <th>Part</th>
-                          <th>Per-Plant Stock &amp; Net ATP</th>
-                          <th>Transfer Recommendation</th>
-                          <th className="align-right">Action</th>
+                          <th>Available by plant</th>
+                          <th>Suggested move</th>
+                          <th className="align-right" aria-label="Actions" />
                         </tr>
                       </thead>
                       <tbody>
@@ -4328,44 +4241,36 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           const isBusy = expeditingTransferKey === recKey;
                           return (
                             <tr key={mp.part_id} data-testid={`multi-plant-part-row-${mp.part_id}`}>
-                              <td>
-                                <div className="mono" style={{ fontWeight: 650 }}>{mp.part_id}</div>
+                              <td className="lead-on-phone">
+                                <div className="cell-focal">{mp.name !== mp.part_id ? mp.name : mp.part_id}</div>
                                 {mp.name !== mp.part_id && (
-                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                    {mp.name}
+                                  <div className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                    {mp.part_id}
                                   </div>
                                 )}
                               </td>
-                              <td data-label="Per-Plant Stock & Net ATP">
-                                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                                  {mp.by_plant.map((bp) => {
-                                    const atp = parseDecimal(bp.net_atp);
-                                    const inTransit = parseDecimal(bp.in_transit_in);
-                                    return (
-                                      <span
-                                        key={`${mp.part_id}-${bp.plant_id}`}
-                                        className={`badge ${
-                                          atp < 0 ? "badge-red" : parseDecimal(bp.available) > 0 ? "badge-green" : "badge-neutral"
-                                        } mono`}
-                                        style={{ fontSize: 10.5 }}
-                                      >
-                                        {bp.plant_id}: {bp.available} avail
-                                        {inTransit > 0 ? ` (+${bp.in_transit_in} transit)` : ""}
-                                        {atp < 0 ? ` · ATP ${bp.net_atp}` : ""}
-                                      </span>
-                                    );
-                                  })}
-                                </div>
+                              <td data-label="Available by plant">
+                                {mp.by_plant.map((bp) => {
+                                  const atp = parseDecimal(bp.net_atp);
+                                  const inTransit = parseDecimal(bp.in_transit_in);
+                                  return (
+                                    <div key={`${mp.part_id}-${bp.plant_id}`} className="num">
+                                      <span className="cell-muted">{bp.plant_id}</span> {bp.available}
+                                      {inTransit > 0 ? `, ${bp.in_transit_in} on the way` : ""}
+                                      {atp < 0 && (
+                                        <span style={{ color: "var(--err-ink)" }}> · short {Math.abs(atp)}</span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </td>
-                              <td data-label="Transfer Recommendation">
+                              <td data-label="Suggested move">
                                 {rec ? (
-                                  <span className="badge badge-teal mono">
-                                    Move {rec.suggested_transfer_qty}: {rec.from_plant_id} → {rec.to_plant_id} (short {rec.shortage_qty})
+                                  <span>
+                                    {rec.suggested_transfer_qty} from {rec.from_plant_id} to {rec.to_plant_id}
                                   </span>
                                 ) : (
-                                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                    Balanced across plants
-                                  </span>
+                                  <span className="cell-muted">Nothing to move</span>
                                 )}
                               </td>
                               <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -4373,13 +4278,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   primary={
                                     rec && canExpediteTransfer
                                       ? {
-                                          label: isBusy
-                                            ? caps.can_post_stock
-                                              ? "Dispatching…"
-                                              : "Queueing…"
-                                            : caps.can_post_stock
-                                              ? "Expedite Transfer"
-                                              : "Queue Expedite Transfer",
+                                          label: isBusy ? "Moving…" : caps.can_post_stock ? "Move" : "Ask to move",
                                           disabled: isBusy,
                                           testId: `shelf-expedite-transfer-${mp.part_id}-${rec.from_plant_id}-${rec.to_plant_id}`,
                                           onClick: () =>
@@ -4417,19 +4316,19 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         background: "var(--bg-panel)",
                       }}
                     >
-                      ACTIVE INTER-PLANT TRANSFERS{profileConfig.showHanaTabs ? " (SAP 641)" : ""}
+                      On the way between plants
                     </div>
                     <div className="table-wrap">
                       <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
-                            <th>Transfer #</th>
+                            <th>Transfer</th>
                             <th>Part</th>
-                            <th>Route</th>
-                            <th className="align-right">In Transit / Ordered</th>
+                            <th>From</th>
+                            <th className="align-right">Shipped</th>
                             <th>Due</th>
                             <th>Status</th>
-                            {caps.can_post_stock && <th className="align-right">Action</th>}
+                            {caps.can_post_stock && <th className="align-right" aria-label="Actions" />}
                           </tr>
                         </thead>
                         <tbody>
@@ -4461,18 +4360,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               <tr key={transferId} data-testid={`shelf-active-sto-${transferId}`}>
                                 <td className="mono" style={{ fontWeight: 650 }}>{transferId}</td>
                                 <td data-label="Part" className="mono">{t.part_id}</td>
-                                <td data-label="Route" className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
-                                <td data-label="In Transit / Ordered" className="align-right mono num">
-                                  {t.qty_in_transit} / {t.qty_ordered}
+                                <td data-label="From">{t.from_plant_id} to {t.to_plant_id}</td>
+                                <td data-label="Shipped" className="align-right num">
+                                  {t.qty_in_transit} of {t.qty_ordered}
                                 </td>
-                                <td data-label="Due" className="mono date-cell">{t.due_date || "—"}</td>
+                                <td data-label="Due" className="num">{formatShortDate(t.due_date)}</td>
                                 <td data-label="Status">
-                                  <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
-                                    <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
-                                    {t.priority && t.priority !== "normal" && (
-                                      <span className="badge badge-orange">{formatEnumLabel(t.priority)}</span>
-                                    )}
-                                  </div>
+                                  {formatStatusLabel(t.status)}
+                                  {t.priority && t.priority !== "normal" && (
+                                    <span style={{ color: "var(--warn-ink)" }}> · {formatEnumLabel(t.priority)}</span>
+                                  )}
                                 </td>
                                 {caps.can_post_stock && (
                                   <td className="align-right" style={{ whiteSpace: "nowrap" }}>
@@ -4487,7 +4384,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                             disabled={isShipping || isReceiving}
                                             onClick={() => void handleShipShelfTransfer(t)}
                                           >
-                                            {isShipping ? "Shipping…" : "Ship Transfer"}
+                                            {isShipping ? "Shipping…" : "Ship"}
                                           </button>
                                         )}
                                         {canReceiveRow && (
@@ -4499,7 +4396,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                             disabled={isReceiving || isShipping}
                                             onClick={() => void handleReceiveShelfTransfer(t)}
                                           >
-                                            {isReceiving ? "Receiving…" : "Receive Transfer"}
+                                            {isReceiving ? "Receiving…" : "Receive"}
                                           </button>
                                         )}
                                       </div>
@@ -4521,494 +4418,315 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 2: Purchasing & POs                                               */}
-      {/* ===================================================================== */}
       {subtab === "purchasing" && (
         <div
           data-testid="inv-purchasing-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
         >
-          <div className="kpi-grid">
-            <div className="kpi-card">
-              <span className="kpi-label">Open Purchase Orders</span>
-              <span className="kpi-value mono num">{shelfStats.openPoCount}</span>
-              <span className="kpi-sub">{countOf(purchaseOrders.length, "purchase order")} in all</span>
+          {purchaseOrders.length === 0 && openRequisitions.length === 0 ? (
+            <div className="ops-empty" data-testid="purchasing-empty">
+              {isLiveServerConnected && posQuery.isLoading ? (
+                <p className="ops-empty-text">Loading purchase orders…</p>
+              ) : (
+                <>
+                  <h2 className="ops-empty-title">No purchase orders yet</h2>
+                  <p className="ops-empty-text">
+                    Buy parts, shop supplies or outside work from your suppliers. When stock runs short, Planning
+                    suggests what to buy.
+                  </p>
+                  <div className="ops-empty-actions">
+                    {canCreateDraftPo && (
+                      <button type="button" className="btn btn-primary" data-testid="new-po-btn" onClick={() => openNewPoModal()}>
+                        <Plus size={13} />
+                        <span>{canApprovePo ? "New Purchase Order" : "New Draft PO"}</span>
+                      </button>
+                    )}
+                    {canCreateReq && (
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="new-requisition-btn"
+                        onClick={() => {
+                          setNewReqInitialMode("stock");
+                          setNewReqOpen(true);
+                        }}
+                      >
+                        <span>Request a purchase</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Open PO Spend</span>
-              <span className="kpi-value money">
-                {formatMoney(
-                  purchaseOrders
-                    .filter((po) => isOpenPoStatus(po.status))
-                    .reduce(
-                      (sum, po) =>
-                        sum +
-                        (po.lines ?? []).reduce(
-                          (ls, l) => ls + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost),
-                          0,
-                        ),
-                      0,
-                    ),
-                )}
-              </span>
-              <span className="kpi-sub">Awaiting supplier delivery</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Open Requisitions</span>
-              <span className="kpi-value mono num" style={{ color: openRequisitions.length > 0 ? "var(--accent)" : undefined }}>
-                {openRequisitions.length}
-              </span>
-              <span className="kpi-sub">
-                {!isLiveServerConnected || caps.can_approve_po
-                  ? "Ready to convert to a purchase order"
-                  : "Awaiting Buyer approval"}
-              </span>
-            </div>
-          </div>
-
-          {/* Purchase Orders Table */}
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <ShoppingCart size={14} />
-                <span>Purchase Orders</span>
-              </h2>
-              <span className="badge badge-neutral mono">{countOf(purchaseOrders.length, "PO")}</span>
-            </div>
-            {purchaseOrders.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                {isLiveServerConnected && posQuery.isLoading
-                  ? "Loading purchase orders…"
-                  : "No purchase orders yet. Create a purchase order to buy parts, shop supplies, or outside services from suppliers."}
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table stack-on-phone">
-                  <thead>
-                    <tr>
-                      <th>PO #</th>
-                      <th>Supplier</th>
-                      <th>Lines</th>
-                      <th>Promise / Expected</th>
-                      <th className="align-right">Total</th>
-                      <th>Status</th>
-                      <th className="align-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {purchaseOrders.map((po) => {
-                      const lines = po.lines ?? [];
-                      const poTotal = lines.reduce(
-                        (acc, l) => acc + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost),
-                        0,
-                      );
-                      const hasNonStock = lines.some((l) => String(l.item_category ?? "stock") === "non_stock");
-                      const hasService = lines.some((l) => String(l.item_category ?? "stock") === "service");
-                      const linkedWo = lines.find((l) => l.work_order_id)?.work_order_id;
-                      const linkedCc = lines.find((l) => l.cost_center)?.cost_center;
-                      const requiredDate = po.required_date || lines.find((l) => l.required_date)?.required_date || po.expected_date;
-                      const confirmedDate =
-                        po.vendor_confirmed_date ||
-                        lines.find((l) => l.vendor_confirmed_date)?.vendor_confirmed_date ||
-                        lines.find((l) => l.vendor_promise_date)?.vendor_promise_date;
-                      const displayDate = confirmedDate || requiredDate || "—";
-                      const deltaMeta = computePoDeliveryDelta(requiredDate, confirmedDate, po.vendor_ack_status);
-                      const ackMeta = po.vendor_ack_status ? formatVendorAckMeta(po.vendor_ack_status) : null;
-                      const statusMeta = formatPoStatus(po.status);
-                      const isDraft = (po.status ?? "").toLowerCase() === "draft";
-                      const isOpen = isOpenPoStatus(po.status);
-                      const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
-
-                      return (
-                        <tr
-                          key={po.id}
-                          className={selectedId === po.id ? "selected" : undefined}
-                          data-testid={`po-row-${po.id}`}
-                          onClick={() => {
-                            setSelectedId(po.id);
-                            inspect({
-                              id: po.id,
-                              kind: "Purchase Order",
-                              area: "operations",
-                              title: `${po.id} · ${vendorName}`,
-                              status: { label: statusMeta.label, tone: statusMeta.tone },
-                              deepLink: `bomcad://${activeTenant}/operations/purchasing/${po.id}`,
-                              sections: [
-                                {
-                                  title: "Order & Delivery Tracking",
-                                  items: [
-                                    { label: "Supplier", value: vendorName },
-                                    { label: "Order Date", value: po.order_date, mono: true },
-                                    { label: "Required Date", value: requiredDate || "—", mono: true },
-                                    { label: "Vendor Confirmed", value: confirmedDate || "Pending", mono: true },
-                                    { label: "Delivery Status", value: deltaMeta.label, tone: deltaMeta.tone },
-                                    ...(ackMeta
-                                      ? [{ label: "Vendor Ack", value: ackMeta.label, tone: ackMeta.tone }]
-                                      : []),
-                                    ...(po.carrier || po.tracking_number
-                                      ? [
-                                          {
-                                            label: "Shipment",
-                                            value: `${po.carrier ?? "Carrier"} ${po.tracking_number ?? ""}`.trim(),
-                                            mono: true,
-                                          },
-                                        ]
-                                      : []),
-                                    { label: "Order Total", value: formatMoney(poTotal, po.currency), mono: true },
-                                  ],
-                                },
-                                {
-                                  title: `Line Items (${lines.length})`,
-                                  items: lines.map((l) => {
-                                    const cat = String(l.item_category ?? "stock");
-                                    const acctBits = [
-                                      l.expense_account ? `Acct ${l.expense_account}` : "",
-                                      l.cost_center ? `CC ${l.cost_center}` : "",
-                                      l.work_order_id ? `WO ${l.work_order_id}` : "",
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ");
-                                    const tag =
-                                      cat === "non_stock"
-                                        ? `Non-Stock${acctBits ? ` · ${acctBits}` : ""}`
-                                        : cat === "service"
-                                          ? `Service${acctBits ? ` · ${acctBits}` : ""}`
-                                          : "Stock";
-                                    return {
-                                      label: `#${l.line_no} ${l.description || l.item_id} (${tag})`,
-                                      value: `${l.qty_received ?? "0"}/${l.qty_ordered} ${l.unit} @ ${formatMoney(l.unit_cost, po.currency)}`,
-                                      mono: true,
-                                    };
-                                  }),
-                                },
-                              ],
+          ) : (
+            <>
+              {purchaseOrders.length > 0 && (
+                <div className="card">
+                  <div className="table-wrap">
+                    <table className="data-table stack-on-phone purchase-order-table">
+                      <thead>
+                        <tr>
+                          <th>Supplier</th>
+                          <th>For</th>
+                          <th>Promised</th>
+                          <th className="align-right">Amount</th>
+                          <th className="align-right" aria-label="Actions" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {purchaseOrders.map((po) => {
+                          const lines = po.lines ?? [];
+                          const poTotal = sumPoLines(po);
+                          const delivery = poDelivery(po);
+                          const statusMeta = formatPoStatus(po.status);
+                          const isDraft = (po.status ?? "").toLowerCase() === "draft";
+                          const isOpen = isOpenPoStatus(po.status);
+                          const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
+                          const linkedWo = lines.find((l) => l.work_order_id)?.work_order_id;
+                          const primary: RowActionItem | undefined =
+                            isDraft && canApprovePo
+                              ? {
+                                  label: issuingPoId === po.id ? "Issuing…" : "Issue PO",
+                                  disabled: issuingPoId === po.id,
+                                  testId: `po-issue-btn-${po.id}`,
+                                  onClick: () => void handleIssuePo(po),
+                                }
+                              : isOpen && !isDraft && canPostStock
+                                ? {
+                                    label: "Receive",
+                                    disabled: lines.length === 0,
+                                    testId: `po-receive-btn-${po.id}`,
+                                    onClick: () => openReceivePoModal(po),
+                                  }
+                                : undefined;
+                          const secondary: RowActionItem | undefined =
+                            isOpen && (canApprovePo || canCreateDraftPo)
+                              ? {
+                                  label: "Expedite",
+                                  testId: `po-reschedule-btn-${po.id}`,
+                                  onClick: () => setExpeditingPo(po),
+                                }
+                              : undefined;
+                          const overflow: RowActionItem[] = [];
+                          if (isOpen && lines.length > 0 && canApprovePo) {
+                            overflow.push({
+                              label: "Edit lines",
+                              testId: `po-edit-line-btn-${po.id}`,
+                              onClick: () => openEditPoLineModal(po),
                             });
-                          }}
-                        >
-                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
-                            {po.id}
-                          </td>
-                          <td data-label="Supplier">
-                            <div style={{ fontWeight: 600 }}>{vendorName}</div>
-                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              {po.vendor_id}
-                            </div>
-                          </td>
-                          <td data-label="Lines">
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span>
-                                {lines.length === 0
-                                  ? "No lines"
-                                  : lines.length === 1
-                                    ? `${lines[0].qty_ordered} ${lines[0].unit} · ${lines[0].description || lines[0].item_id}`
-                                    : `${lines.length} items (${lines[0].item_id} + ${lines.length - 1} more)`}
-                              </span>
-                              {hasNonStock && <span className="badge badge-amber">Non-Stock</span>}
-                              {hasService && <span className="badge badge-blue">Service</span>}
-                              {linkedWo && (
-                                <span className="badge badge-teal mono">
-                                  {profileConfig.showHanaTabs ? `F · ${linkedWo}` : `WO ${linkedWo}`}
-                                </span>
-                              )}
-                              {linkedCc && <span className="badge badge-neutral mono">CC {linkedCc}</span>}
-                            </div>
-                          </td>
-                          <td data-label="Expected">
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span className="mono date-cell" style={{ fontWeight: 600 }}>
-                                {displayDate}
-                              </span>
-                              {isOpen && (
-                                <span
-                                  className={`badge ${deltaMeta.badgeClass}`}
-                                  data-testid={`po-delta-badge-${po.id}`}
-                                  style={{ fontSize: 10 }}
-                                >
-                                  {deltaMeta.label}
-                                </span>
-                              )}
-                            </div>
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                flexWrap: "wrap",
-                                marginTop: 2,
-                                fontSize: "var(--text-xs)",
-                                color: "var(--text-muted)",
-                              }}
+                          }
+                          overflow.push({
+                            label: downloadingPdfPoId === po.id ? "Preparing PDF…" : "Download PDF",
+                            disabled: downloadingPdfPoId === po.id,
+                            testId: `po-pdf-btn-${po.id}`,
+                            onClick: () => void handleDownloadPoPdf(po),
+                          });
+                          if (isOpen && canApprovePo) {
+                            overflow.push({
+                              label: "Cancel PO",
+                              tone: "danger",
+                              dividerBefore: true,
+                              testId: `po-cancel-btn-${po.id}`,
+                              onClick: () => {
+                                setCancellingPo(po);
+                                setCancelPoReason("Order no longer needed");
+                              },
+                            });
+                          }
+                          return (
+                            <tr
+                              key={po.id}
+                              className={selectedId === po.id ? "selected" : undefined}
+                              data-testid={`po-row-${po.id}`}
+                              onClick={() => inspectPo(po)}
                             >
-                              {requiredDate && confirmedDate && requiredDate !== confirmedDate && (
-                                <span className="mono">Req {requiredDate}</span>
-                              )}
-                              {ackMeta && (
-                                <span className={`badge ${ackMeta.badgeClass}`} style={{ fontSize: 10 }}>
-                                  {ackMeta.label}
-                                </span>
-                              )}
-                              {(po.carrier || po.tracking_number) && (
-                                <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                                  <Truck size={10} />
-                                  <span>{po.carrier || "Ship"}</span>
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="align-right money" data-label="Total" style={{ fontWeight: 700 }}>
-                            {formatMoney(poTotal, po.currency)}
-                          </td>
-                          <td data-label="Status">
-                            <span className={`badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
-                          </td>
-                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            {(() => {
-                              const primary: RowActionItem | undefined =
-                                isDraft && canApprovePo
-                                  ? {
-                                      label: issuingPoId === po.id ? "Issuing…" : "Issue PO",
-                                      disabled: issuingPoId === po.id,
-                                      testId: `po-issue-btn-${po.id}`,
-                                      onClick: () => void handleIssuePo(po),
-                                    }
-                                  : isOpen && !isDraft && canPostStock
-                                    ? {
-                                        label: "Receive",
-                                        disabled: lines.length === 0,
-                                        testId: `po-receive-btn-${po.id}`,
-                                        onClick: () => openReceivePoModal(po),
-                                      }
-                                    : undefined;
-                              const secondary: RowActionItem | undefined =
-                                isOpen && (canApprovePo || canCreateDraftPo)
-                                  ? {
-                                      label: "Expedite",
-                                      testId: `po-reschedule-btn-${po.id}`,
-                                      onClick: () => setExpeditingPo(po),
-                                    }
-                                  : undefined;
-                              const overflow: RowActionItem[] = [];
-                              if (isOpen && lines.length > 0 && canApprovePo) {
-                                overflow.push({
-                                  label: "Edit Lines",
-                                  testId: `po-edit-line-btn-${po.id}`,
-                                  onClick: () => openEditPoLineModal(po),
-                                });
-                              }
-                              overflow.push({
-                                label: downloadingPdfPoId === po.id ? "Exporting PDF…" : "Download PDF",
-                                disabled: downloadingPdfPoId === po.id,
-                                testId: `po-pdf-btn-${po.id}`,
-                                onClick: () => void handleDownloadPoPdf(po),
-                              });
-                              if (isOpen && canApprovePo) {
-                                overflow.push({
-                                  label: "Cancel PO",
-                                  tone: "danger",
-                                  dividerBefore: true,
-                                  testId: `po-cancel-btn-${po.id}`,
-                                  onClick: () => {
-                                    setCancellingPo(po);
-                                    setCancelPoReason("Order no longer needed");
-                                  },
-                                });
-                              }
-                              return (
+                              <td className="lead-on-phone">
+                                <div className="cell-focal">{vendorName}</div>
+                                <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                  <span className="mono">{po.id}</span>
+                                  {(isDraft || !isOpen || (po.status ?? "").toLowerCase() === "partially_received") && (
+                                    <span> · {statusMeta.label}</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td data-label="For">
+                                {lines.length === 0
+                                  ? "No lines yet"
+                                  : lines.length === 1
+                                    ? `${lines[0].qty_ordered} ${lines[0].unit} ${lines[0].description || lines[0].item_id}`
+                                    : `${lines[0].description || lines[0].item_id} and ${lines.length - 1} more`}
+                                {linkedWo && (
+                                  <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                    For work order <span className="mono">{linkedWo}</span>
+                                  </div>
+                                )}
+                              </td>
+                              <td data-label="Promised">
+                                <div className="num">{delivery.displayDate}</div>
+                                {isOpen && !isDraft && (
+                                  <span
+                                    className={`status-signal ${SIGNAL_BY_TONE[delivery.delta.tone] ?? "neutral"}`}
+                                    data-testid={`po-delta-badge-${po.id}`}
+                                    style={{ fontSize: "var(--text-xs)" }}
+                                  >
+                                    <span className="dot" />
+                                    <span>{delivery.delta.label}</span>
+                                  </span>
+                                )}
+                              </td>
+                              <td className="align-right money" data-label="Amount" style={{ fontWeight: 600 }}>
+                                {formatMoney(poTotal, po.currency)}
+                              </td>
+                              <td className="row-actions align-right" onClick={(e) => e.stopPropagation()}>
                                 <RowActionMenu
                                   primary={primary}
                                   secondary={secondary}
                                   overflow={overflow}
                                   menuLabel={`Actions for ${po.id}`}
                                 />
-                              );
-                            })()}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
-          {/* Purchase Requisitions Panel */}
-          <div className="card" data-testid="purchase-requisitions-panel">
-            <div className="card-header">
-              <h2 className="card-title">
-                <ClipboardCheck size={14} />
-                <span>Purchase Requisitions</span>
-              </h2>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <span className="badge badge-teal mono">{openRequisitions.length} open</span>
-                {canCreateReq && (
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="new-requisition-btn"
-                    onClick={() => {
-                      setNewReqInitialMode("stock");
-                      setNewReqOpen(true);
-                    }}
-                  >
-                    <Plus size={12} />
-                    <span>New Requisition</span>
-                  </button>
-                )}
-              </div>
-            </div>
-            {openRequisitions.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                No open requisitions.
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table stack-on-phone">
-                  <thead>
-                    <tr>
-                      <th>Requisition #</th>
-                      <th>Part / Description</th>
-                      <th className="align-right">Qty Needed</th>
-                      <th>Needed By</th>
-                      <th>Supplier</th>
-                      <th className="align-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {openRequisitions.map((req) => {
-                      const chosenVendor =
-                        reqVendorOverride[req.id] ?? req.preferred_vendor_id ?? vendorsList[0]?.id ?? "";
-                      const isBusy = convertingReqId === req.id;
-                      const reqCat = String(req.item_category ?? "stock").toLowerCase();
-                      const bqMeta = buyerQueueOpenPrById.get(req.id);
-                      const isNonStockPr =
-                        reqCat === "non_stock" ||
-                        reqCat === "service" ||
-                        Boolean(bqMeta?.is_non_stock) ||
-                        req.id.toUpperCase().startsWith("PR-NS-");
-                      const pendingOtvId = bqMeta?.pending_one_time_vendor_request_id ?? null;
-                      const blockedByOtv = Boolean(pendingOtvId);
-                      return (
-                        <tr key={req.id} data-testid={`pr-row-${req.id}`}>
-                          <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
-                            {req.id}
-                          </td>
-                          <td data-label="Part / Description">
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <span className="mono" style={{ fontWeight: 600 }}>
-                                {req.item_id}
-                              </span>
-                              {reqCat === "non_stock" && (
-                                <span className="badge badge-amber">
-                                  Non-Stock{profileConfig.showHanaTabs ? " (N)" : ""}
-                                </span>
-                              )}
-                              {reqCat === "service" && <span className="badge badge-blue">Service</span>}
-                              {pendingOtvId && (
-                                <span className="badge badge-orange mono">Pending {pendingOtvId}</span>
-                              )}
-                              {req.work_order_id && (
-                                <span className="badge badge-teal mono">
-                                  {profileConfig.showHanaTabs ? `F · ${req.work_order_id}` : `WO ${req.work_order_id}`}
-                                </span>
-                              )}
-                              {req.cost_center && (
-                                <span className="badge badge-neutral mono">CC {req.cost_center}</span>
-                              )}
-                            </div>
-                            {req.description && req.description !== req.item_id && (
-                              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                                {req.description}
-                                {req.expense_account ? ` · Acct ${req.expense_account}` : ""}
-                                {req.estimated_unit_cost && parseDecimal(req.estimated_unit_cost) > 0
-                                  ? ` · Est ${formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)}/${req.unit}`
-                                  : ""}
-                              </div>
-                            )}
-                            {(!req.description || req.description === req.item_id) &&
-                              req.estimated_unit_cost &&
-                              parseDecimal(req.estimated_unit_cost) > 0 && (
-                                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                                  Est {formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)}/{req.unit}
-                                </div>
-                              )}
-                          </td>
-                          <td data-label="Qty Needed" className="align-right mono num">
-                            {req.qty} {req.unit}
-                          </td>
-                          <td data-label="Needed By" className="mono date-cell">{req.needed_date}</td>
-                          <td data-label="Supplier" onClick={(e) => e.stopPropagation()}>
-                            {req.preferred_vendor_id ? (
-                              <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
-                            ) : vendorsList.length > 0 ? (
-                              <select
-                                className="select inline-select"
-                                aria-label={`Supplier for ${req.id}`}
-                                value={chosenVendor}
-                                onChange={(e) =>
-                                  setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
-                                }
-                              >
-                                {vendorsList.map((v) => (
-                                  <option key={v.id} value={v.id}>
-                                    {v.name} ({v.code || v.id})
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                className="input mono"
-                                style={{ width: 140 }}
-                                placeholder="Vendor ID"
-                                value={chosenVendor}
-                                onChange={(e) =>
-                                  setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
-                                }
-                              />
-                            )}
-                          </td>
-                          <td className="align-right" onClick={(e) => e.stopPropagation()}>
-                            <RowActionMenu
-                              primary={
-                                canApprovePo
-                                  ? {
-                                      label: isBusy ? "Converting…" : "Convert to PO",
-                                      disabled: isBusy || blockedByOtv,
-                                      title: blockedByOtv
-                                        ? `Approve ${pendingOtvId} in Buyer Queue before converting`
-                                        : undefined,
-                                      testId: `pr-convert-btn-${req.id}`,
-                                      onClick: () => void handleConvertReqToPo(req),
-                                    }
-                                  : undefined
-                              }
-                              secondary={
-                                isNonStockPr && isLiveServerConnected
-                                  ? {
-                                      label: "Trace",
-                                      testId: `pr-trace-btn-${req.id}`,
-                                      onClick: () => setTracePrId(req.id),
-                                    }
-                                  : undefined
-                              }
-                              menuLabel={`Actions for ${req.id}`}
-                            />
-                          </td>
+              {openRequisitions.length > 0 && (
+                <div className="card" data-testid="purchase-requisitions-panel">
+                  <div className="card-header">
+                    <h2 className="card-title">
+                      <span>Requests to order</span>
+                    </h2>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="data-table stack-on-phone">
+                      <thead>
+                        <tr>
+                          <th>Item</th>
+                          <th className="align-right">Quantity</th>
+                          <th>Needed by</th>
+                          <th>Supplier</th>
+                          <th className="align-right" aria-label="Actions" />
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                      </thead>
+                      <tbody>
+                        {openRequisitions.map((req) => {
+                          const chosenVendor =
+                            reqVendorOverride[req.id] ?? req.preferred_vendor_id ?? vendorsList[0]?.id ?? "";
+                          const isBusy = convertingReqId === req.id;
+                          const reqCat = String(req.item_category ?? "stock").toLowerCase();
+                          const bqMeta = buyerQueueOpenPrById.get(req.id);
+                          const isNonStockPr =
+                            reqCat === "non_stock" ||
+                            reqCat === "service" ||
+                            Boolean(bqMeta?.is_non_stock) ||
+                            req.id.toUpperCase().startsWith("PR-NS-");
+                          const pendingOtvId = bqMeta?.pending_one_time_vendor_request_id ?? null;
+                          const estimate =
+                            req.estimated_unit_cost && parseDecimal(req.estimated_unit_cost) > 0
+                              ? `about ${formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)} each`
+                              : "";
+                          return (
+                            <tr key={req.id} data-testid={`pr-row-${req.id}`}>
+                              <td className="lead-on-phone">
+                                <div className="cell-focal">
+                                  {req.description && req.description !== req.item_id ? req.description : req.item_id}
+                                </div>
+                                <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                  {[
+                                    req.id,
+                                    reqCat === "non_stock" ? "Non-stock" : reqCat === "service" ? "Service" : "",
+                                    req.work_order_id ? `for ${req.work_order_id}` : "",
+                                    req.cost_center ? `cost center ${req.cost_center}` : "",
+                                    estimate,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </div>
+                                {pendingOtvId && (
+                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--warn-ink)" }}>
+                                    Waiting for the new supplier to be approved in the buyer queue
+                                  </div>
+                                )}
+                              </td>
+                              <td data-label="Quantity" className="align-right num">
+                                {req.qty} {req.unit}
+                              </td>
+                              <td data-label="Needed by" className="num">{formatShortDate(req.needed_date)}</td>
+                              <td data-label="Supplier" onClick={(e) => e.stopPropagation()}>
+                                {req.preferred_vendor_id ? (
+                                  <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
+                                ) : vendorsList.length > 0 ? (
+                                  <select
+                                    className="select inline-select"
+                                    aria-label={`Supplier for ${req.id}`}
+                                    value={chosenVendor}
+                                    onChange={(e) =>
+                                      setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
+                                    }
+                                  >
+                                    {vendorsList.map((v) => (
+                                      <option key={v.id} value={v.id}>
+                                        {v.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <input
+                                    className="input mono"
+                                    style={{ width: 140 }}
+                                    placeholder="Supplier"
+                                    aria-label={`Supplier for ${req.id}`}
+                                    value={chosenVendor}
+                                    onChange={(e) =>
+                                      setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
+                                    }
+                                  />
+                                )}
+                              </td>
+                              <td className="row-actions align-right" onClick={(e) => e.stopPropagation()}>
+                                <RowActionMenu
+                                  primary={
+                                    canApprovePo
+                                      ? {
+                                          label: isBusy ? "Ordering…" : "Order",
+                                          disabled: isBusy || Boolean(pendingOtvId),
+                                          title: pendingOtvId
+                                            ? "Approve the new supplier in the buyer queue first"
+                                            : undefined,
+                                          testId: `pr-convert-btn-${req.id}`,
+                                          onClick: () => void handleConvertReqToPo(req),
+                                        }
+                                      : undefined
+                                  }
+                                  secondary={
+                                    isNonStockPr && isLiveServerConnected
+                                      ? {
+                                          label: "History",
+                                          testId: `pr-trace-btn-${req.id}`,
+                                          onClick: () => setTracePrId(req.id),
+                                        }
+                                      : undefined
+                                  }
+                                  menuLabel={`Actions for ${req.id}`}
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 2B: Buyer Queue & One-Time Vendors                                */}
-      {/* ===================================================================== */}
       {subtab === "buyer-queue" && (
         <div
           data-testid="inv-buyer-queue-panel"
@@ -5019,7 +4737,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               <span className="kpi-label">Open Requisitions</span>
               <span className="kpi-value mono num">{buyerQueueSummary.openPrCount}</span>
               <span className="kpi-sub">
-                {buyerQueueSummary.nonStockPrCount} non-stock{profileConfig.showHanaTabs ? " (ME51N)" : ""}
+                {buyerQueueSummary.nonStockPrCount} non-stock
               </span>
             </div>
             <div className="kpi-card">
@@ -5403,9 +5121,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 3: Bar Remnants (Preserves 6-dp heat-tracked bar stock workflow)  */}
-      {/* ===================================================================== */}
       {subtab === "remnants" && (
         <div className="card" data-testid="inv-remnants-panel">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -5469,7 +5184,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               const statusMeta = REMNANT_STATUS_META[rem.status];
               inspect({
                 id: rem.id,
-                kind: "6-dp Bar Remnant",
+                kind: "Bar remnant",
                 area: "operations",
                 title: `${rem.material} · ${rem.profile}`,
                 status: { label: statusMeta.label, tone: statusMeta.tone },
@@ -5498,9 +5213,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 4: Stock Movements (GET /ledger/movements + Post Movement modal)  */}
-      {/* ===================================================================== */}
       {subtab === "movements" && (
         <div className="card" data-testid="inv-movements-panel">
           <div className="frontline-table-toolbar">
@@ -5617,339 +5329,159 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 5: GL Proof (GET /ledger/reconcile — Accounting / Audit proof)    */}
-      {/* ===================================================================== */}
       {subtab === "reconcile" && (
-        <div
-          data-testid="inv-reconcile-panel"
-          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
-        >
+        <div data-testid="inv-reconcile-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
           {isLiveServerConnected && reconcileQuery.isLoading ? (
-            <div className="banner banner-info">Running inventory subledger-to-GL reconciliation…</div>
+            <p className="cell-muted">Adding up stock and the inventory accounts…</p>
           ) : (() => {
             const offlinePreviewBuckets = [
-              {
-                account: "1300",
-                label: "Raw Materials & Bar Stock",
-                subledger_value: "314.47",
-                gl_value: "314.47",
-                variance: "0.00",
-                verified: true,
-              },
-              {
-                account: "1310",
-                label: "Work in Process (WIP)",
-                subledger_value: "1781.25",
-                gl_value: "1781.25",
-                variance: "0.00",
-                verified: true,
-              },
-              {
-                account: "1320",
-                label: "Finished Goods",
-                subledger_value: "1989.90",
-                gl_value: "1989.90",
-                variance: "0.00",
-                verified: true,
-              },
+              { account: "1300", label: "Raw materials and bar stock", subledger_value: "314.47", gl_value: "314.47", variance: "0.00", verified: true },
+              { account: "1310", label: "Work in process", subledger_value: "1781.25", gl_value: "1781.25", variance: "0.00", verified: true },
+              { account: "1320", label: "Finished goods", subledger_value: "1989.90", gl_value: "1989.90", variance: "0.00", verified: true },
             ];
-            const subledgerTotal = reconcileData?.subledger_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
-            const stockVal = reconcileData?.subledger_stock_value ?? (isLiveServerConnected ? "0.00" : "4085.62");
-            const wipVal = reconcileData?.subledger_wip_value ?? "0.00";
-            const glTotal = reconcileData?.gl_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
-            const varianceVal = reconcileData?.variance ?? "0.00";
-            const isVerified = reconcileData ? reconcileData.verified : !isLiveServerConnected;
-            const displayBuckets = isLiveServerConnected
+            const stockTotal = reconcileData?.subledger_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
+            const booksTotal = reconcileData?.gl_total ?? (isLiveServerConnected ? "0.00" : "4085.62");
+            const difference = reconcileData?.variance ?? "0.00";
+            const matches = reconcileData ? reconcileData.verified : !isLiveServerConnected;
+            const rows = isLiveServerConnected
               ? (reconcileData?.buckets ?? [])
               : (reconcileData?.buckets ?? offlinePreviewBuckets);
+            if (rows.length === 0) {
+              return (
+                <div className="ops-empty">
+                  <h2 className="ops-empty-title">Nothing to value yet</h2>
+                  <p className="ops-empty-text">
+                    Once stock is received or a work order is finished, its value is set here beside the inventory
+                    accounts in your books.
+                  </p>
+                </div>
+              );
+            }
             return (
-              <>
-                <div className="kpi-grid">
-                  <div className="kpi-card">
-                    <span className="kpi-label">Subledger Total (1300–1390)</span>
-                    <span className="kpi-value money">{formatMoney(subledgerTotal)}</span>
-                    <span className="kpi-sub mono">
-                      Stock {formatMoney(stockVal)} · WIP {formatMoney(wipVal)}
-                    </span>
-                  </div>
-                  <div className="kpi-card">
-                    <span className="kpi-label">GL Total (1300–1390)</span>
-                    <span className="kpi-value money">{formatMoney(glTotal)}</span>
-                    <span className="kpi-sub">General ledger inventory accounts</span>
-                  </div>
-                  <div className="kpi-card">
-                    <span className="kpi-label">Variance</span>
-                    <span
-                      className="kpi-value money"
-                      style={{
-                        color: parseDecimal(varianceVal) === 0 ? "var(--status-green)" : "var(--status-red)",
-                      }}
-                    >
-                      {formatMoney(varianceVal)}
-                    </span>
-                    <span className="kpi-sub">Subledger minus General Ledger</span>
-                  </div>
-                  <div className="kpi-card">
-                    <span className="kpi-label">Audit Status</span>
-                    <div style={{ marginTop: 4 }}>
-                      {isVerified ? (
-                        <span className="badge badge-green" data-testid="gl-proof-verified-badge">
-                          <CheckCircle2 size={12} />
-                          <span>Verified</span>
-                        </span>
-                      ) : (
-                        <span className="badge badge-red" data-testid="gl-proof-variance-badge">
-                          <AlertTriangle size={12} />
-                          <span>Variance Detected</span>
-                        </span>
-                      )}
-                    </div>
-                    <span className="kpi-sub">Continuous tie-out check</span>
-                  </div>
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title">
+                    <span>Stock value against the books</span>
+                  </h2>
+                  <span
+                    className={`status-signal ${matches ? "ok" : "err"}`}
+                    data-testid={matches ? "gl-proof-verified-badge" : "gl-proof-variance-badge"}
+                  >
+                    <span className="dot" />
+                    <span>{matches ? "Matches the books" : `Off by ${formatMoney(difference)}`}</span>
+                  </span>
                 </div>
-
-                <div className="card">
-                  <div className="card-header">
-                    <h2 className="card-title">
-                      <ShieldCheck size={14} />
-                      <span>Inventory Subledger vs. General Ledger Breakdown (1300–1390)</span>
-                    </h2>
-                    <span className="badge badge-neutral mono">{displayBuckets.length} accounts</span>
-                  </div>
-                  {displayBuckets.length === 0 ? (
-                    <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-                      No inventory balances recorded yet. Receive stock or complete work orders to see your subledger-to-GL tie-out here.
-                    </div>
-                  ) : (
-                    <div className="table-wrap">
-                      <table className="data-table stack-on-phone">
-                        <thead>
-                          <tr>
-                            <th>GL Account</th>
-                            <th>Inventory Bucket</th>
-                            <th className="align-right">Subledger Value</th>
-                            <th className="align-right">GL Balance</th>
-                            <th className="align-right">Variance</th>
-                            <th>Proof</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {displayBuckets.map((bucket) => (
-                            <tr
-                              key={bucket.account}
-                              onClick={() =>
-                                inspect({
-                                  id: `GL-${bucket.account}`,
-                                  kind: "Inventory GL Proof",
-                                  area: "operations",
-                                  title: `${bucket.account} · ${bucket.label}`,
-                                  status: {
-                                    label: bucket.verified ? "Verified" : "Variance",
-                                    tone: bucket.verified ? "green" : "red",
-                                  },
-                                  deepLink: `bomcad://${activeTenant}/operations/inventory/reconcile/${bucket.account}`,
-                                  sections: [
-                                    {
-                                      title: "Tie-Out Proof",
-                                      items: [
-                                        { label: "Subledger Value", value: formatMoney(bucket.subledger_value), mono: true },
-                                        { label: "GL Balance", value: formatMoney(bucket.gl_value), mono: true },
-                                        {
-                                          label: "Variance",
-                                          value: formatMoney(bucket.variance),
-                                          mono: true,
-                                          tone: bucket.verified ? "green" : "red",
-                                        },
-                                      ],
-                                    },
-                                  ],
-                                })
-                              }
-                            >
-                              <td className="mono" style={{ fontWeight: 700 }}>
-                                {bucket.account}
-                              </td>
-                              <td data-label="Inventory Bucket">{bucket.label}</td>
-                              <td data-label="Subledger Value" className="align-right money">{formatMoney(bucket.subledger_value)}</td>
-                              <td data-label="GL Balance" className="align-right money">{formatMoney(bucket.gl_value)}</td>
-                              <td data-label="Variance"
-                                className="align-right money"
-                                style={{ color: bucket.verified ? "var(--status-green)" : "var(--status-red)" }}
-                              >
-                                {formatMoney(bucket.variance)}
-                              </td>
-                              <td data-label="Proof">
-                                {bucket.verified ? (
-                                  <span className="badge badge-green">Verified</span>
-                                ) : (
-                                  <span className="badge badge-red">Out of Balance</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
+                <div className="table-wrap">
+                  <table className="data-table stack-on-phone">
+                    <thead>
+                      <tr>
+                        <th>Account</th>
+                        <th className="align-right">Stock value</th>
+                        <th className="align-right">In the books</th>
+                        <th className="align-right">Difference</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((bucket) => (
+                        <tr key={bucket.account}>
+                          <td className="lead-on-phone">
+                            <span className="mono cell-muted">{bucket.account}</span> {bucket.label}
+                          </td>
+                          <td data-label="Stock value" className="align-right money">
+                            {formatMoney(bucket.subledger_value)}
+                          </td>
+                          <td data-label="In the books" className="align-right money">
+                            {formatMoney(bucket.gl_value)}
+                          </td>
+                          <td
+                            data-label="Difference"
+                            className="align-right money"
+                            style={{ color: bucket.verified ? "var(--ink-muted)" : "var(--err-ink)" }}
+                          >
+                            {bucket.verified ? "—" : formatMoney(bucket.variance)}
+                          </td>
+                        </tr>
+                      ))}
+                      <tr>
+                        <td className="lead-on-phone" style={{ fontWeight: 600 }}>
+                          Total
+                        </td>
+                        <td data-label="Stock value" className="align-right money" style={{ fontWeight: 600 }}>
+                          {formatMoney(stockTotal)}
+                        </td>
+                        <td data-label="In the books" className="align-right money" style={{ fontWeight: 600 }}>
+                          {formatMoney(booksTotal)}
+                        </td>
+                        <td
+                          data-label="Difference"
+                          className="align-right money"
+                          style={{ fontWeight: 600, color: matches ? "var(--ink-muted)" : "var(--err-ink)" }}
+                        >
+                          {matches ? "—" : formatMoney(difference)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
-              </>
+              </div>
             );
           })()}
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* TAB 6 (Conditional): HANA Stock (MMBE)                                */}
-      {/* ===================================================================== */}
       {subtab === "hana-mmbe" && profileConfig.showHanaTabs && (
         <div data-testid="hana-mmbe-matrix" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {isLiveServerConnected ? (
-            <div className="kpi-grid">
-              <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mardRows[0])}>
-                <span className="kpi-label">MARD Plant Stock</span>
-                <span className="kpi-value mono num">
-                  {liveMmbeStats.mardUnres} / {liveMmbeStats.mardQm} / {liveMmbeStats.mardBlocked} EA
-                </span>
-                <span className="kpi-sub">Unres · QM Inspection · Blocked ({liveMmbeStats.mardRows.length} rows)</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mslbRows[0])}>
-                <span className="kpi-label">MSLB Subcontract (O)</span>
-                <span className="kpi-value mono num">{liveMmbeStats.mslbQty} EA</span>
-                <span className="kpi-sub">{countOf(liveMmbeStats.mslbRows.length, "vendor-held pool")}</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mskaRows[0])}>
-                <span className="kpi-label">MSKA MTO Stock (E)</span>
-                <span className="kpi-value mono num">{liveMmbeStats.mskaQty} EA</span>
-                <span className="kpi-sub">{countOf(liveMmbeStats.mskaRows.length, "sales-order pegged pool")}</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mkolRows[0])}>
-                <span className="kpi-label">MKOL Consignment (K)</span>
-                <span className="kpi-value mono num">{liveMmbeStats.mkolQty} EA @ $0.00</span>
-                <span className="kpi-sub">Vendor-owned until 411 K ({liveMmbeStats.mkolRows.length} rows)</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(liveMmbeStats.mchbRows[0])}>
-                <span className="kpi-label">MCHB Batch Nettable</span>
-                <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                  {liveMmbeStats.mchbValidQty} EA Nettable
-                </span>
-                <span
-                  className="kpi-sub"
-                  style={{ color: liveMmbeStats.expiredQty > 0 ? "var(--status-red)" : undefined }}
-                >
-                  {liveMmbeStats.expiredQty > 0
-                    ? `${liveMmbeStats.expiredQty} EA Expired (${liveMmbeStats.expiredRows.length} batch) Excluded`
-                    : "0 Expired Batches"}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="kpi-grid">
-              <div className="kpi-card" onClick={() => inspectMmbeRow(mmbeRows[0])}>
-                <span className="kpi-label">MARD Plant Stock (1010)</span>
-                <span className="kpi-value mono num">40 / 12 / 6 EA</span>
-                <span className="kpi-sub">Unres · QM (QALS 01000049210) · Blocked</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(mmbeRows[3])}>
-                <span className="kpi-label">MSLB Subcontract (O)</span>
-                <span className="kpi-value mono num">25 EA</span>
-                <span className="kpi-sub">At VEND-JP-COAT · GL 1315</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(mmbeRows[4])}>
-                <span className="kpi-label">MSKA MTO Stock (E)</span>
-                <span className="kpi-value mono num">18 EA</span>
-                <span className="kpi-sub">Pegged SO 0000501887/000010</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(mmbeRows[5])}>
-                <span className="kpi-label">MKOL Consignment (K)</span>
-                <span className="kpi-value mono num">100 EA @ $0.00</span>
-                <span className="kpi-sub">VEND-PARKER · $0.00 GL until 411 K</span>
-              </div>
-              <div className="kpi-card" onClick={() => inspectMmbeRow(mmbeRows[7])}>
-                <span className="kpi-label">MCHB Nettable (3010)</span>
-                <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                  50 EA Nettable
-                </span>
-                <span className="kpi-sub" style={{ color: "var(--status-red)" }}>
-                  30 EA Expired (B2025-041) Excluded
-                </span>
-              </div>
-            </div>
-          )}
-
-          {isLiveServerConnected ? (
-            liveMmbeStats.expiredRows.length > 0 && (
-              <div className="banner banner-warn" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
-                  <span>
-                    <strong>Batch Shelf-Life Guard{liveMmbeStats.asOfDate ? ` (As Of ${liveMmbeStats.asOfDate})` : ""}:</strong>{" "}
-                    {liveMmbeStats.expiredRows.length} expired batch(es) totaling{" "}
-                    <strong className="mono">{liveMmbeStats.expiredQty} EA</strong> (
-                    {liveMmbeStats.expiredRows
-                      .slice(0, 3)
-                      .map((r) => `${r.material} ${r.batchOrOwner} VFDAT ${r.expiryDate ?? "expired"}`)
-                      .join(", ")}
-                    ) strictly excluded from MRP/ATP netting.
-                  </span>
-                </span>
-                <span className="badge badge-green mono">Nettable Batches: {liveMmbeStats.mchbValidQty} EA</span>
-              </div>
-            )
-          ) : (
-            <div className="banner banner-warn" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
-                <span>
-                  <strong>Batch Shelf-Life Guard (As Of 2026-06-15):</strong> BK-SEAL-VITON-80 in Plant 3010 holds 80 EA raw MARD.LABST, but Batch{" "}
-                  <strong className="mono">B2025-041 (30 EA · VFDAT 2026-05-31)</strong> is <strong style={{ color: "var(--status-red)" }}>EXPIRED 2026-05-31</strong> and excluded — Nettable Supply ={" "}
-                  <strong className="mono">50 EA</strong> (Batch B2026-099).
-                </span>
+          {expiredMmbeRows.length > 0 && (
+            <div className="banner banner-warn">
+              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                {expiredMmbeRows
+                  .map(
+                    (r) =>
+                      `Batch ${r.batchOrOwner} of ${r.material} (${r.qty} ${r.unit}) expired${r.expiryDate ? ` ${formatShortDate(r.expiryDate, true)}` : ""}`,
+                  )
+                  .join("; ")}
+                . Planning and promise dates leave expired batches out.
               </span>
-              <span className="badge badge-green mono">Nettable: 50 EA</span>
             </div>
           )}
 
           <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <Boxes size={14} />
-                <span>
-                  5-Way MMBE Special Stock &amp; Batch Shelf-Life Matrix (MANDT {isLiveServerConnected ? hanaMeta.mandt || "—" : "100"})
-                </span>
-              </h2>
-              <div className="segmented" role="group" aria-label="Filter MMBE by material">
-                {mmbeFilterOptions.map((mat) => (
-                  <button
-                    key={mat}
-                    type="button"
-                    className={mmbeFilter === mat ? "active" : ""}
-                    onClick={() => setMmbeFilter(mat)}
-                  >
-                    {mat === "all" ? "All Materials" : mat}
-                  </button>
-                ))}
+            {mmbeMaterials.length > 1 && (
+              <div className="filter-bar ops-card-filters">
+                <select
+                  className="select inline-select"
+                  aria-label="Material"
+                  value={mmbeFilter}
+                  onChange={(e) => setMmbeFilter(e.target.value)}
+                >
+                  <option value="all">Every material</option>
+                  {mmbeMaterials.map((mat) => (
+                    <option key={mat} value={mat}>
+                      {mat}
+                    </option>
+                  ))}
+                </select>
               </div>
-            </div>
+            )}
             {filteredMmbeRows.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                {hanaSpecialStockQuery.isLoading
-                  ? "Loading live HANA MMBE special stock…"
-                  : "No special stock rows imported for this snapshot."}
+              <div className="ops-empty">
+                <p className="ops-empty-text">
+                  {hanaSpecialStockQuery.isLoading ? "Loading stock from SAP…" : "No stock came across from SAP."}
+                </p>
               </div>
             ) : (
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
-                      <th>SAP Table / Bucket</th>
                       <th>Material</th>
-                      <th>Plant / SLoc</th>
-                      <th>Batch / Special Owner</th>
-                      <th className="align-right">Qty</th>
-                      <th>GL / Valuation</th>
-                      <th>Shelf-Life / QM Status</th>
-                      <th>MRP Nettable</th>
+                      <th>Kind</th>
+                      <th>Plant</th>
+                      <th>Batch or owner</th>
+                      <th className="align-right">Quantity</th>
+                      <th className="align-right">Value</th>
+                      <th>Planning</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -5960,52 +5492,42 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         data-testid={`mmbe-row-${row.id}`}
                         onClick={() => inspectMmbeRow(row)}
                       >
-                        <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span className="badge badge-teal mono">{row.sapTable}</span>
-                            <span style={{ fontWeight: 600 }}>{row.specialStockIndicator}</span>
-                          </div>
+                        <td className="mono lead-on-phone" style={{ fontWeight: 600 }}>
+                          {row.material}
                         </td>
-                        <td data-label="Material" className="mono" style={{ fontWeight: 700 }}>{row.material}</td>
-                        <td data-label="Plant / SLoc" className="mono">{row.plant} / {row.sloc}</td>
-                        <td data-label="Batch / Special Owner">
-                          <div className="mono" style={{ fontWeight: 600 }}>{row.batchOrOwner}</div>
+                        <td data-label="Kind">{row.bucketLabel}</td>
+                        <td data-label="Plant" className="num">
+                          {row.plant}
+                          {row.sloc && <span className="cell-muted"> · {row.sloc}</span>}
+                        </td>
+                        <td data-label="Batch or owner">
+                          <div>{row.batchOrOwner}</div>
                           {row.zzHeatLot && (
-                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              ZZ_HEAT_LOT={row.zzHeatLot}
+                            <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                              Heat lot {row.zzHeatLot}
                             </div>
                           )}
                         </td>
-                        <td data-label="Qty" className="align-right mono num" style={{ fontWeight: 700 }}>
+                        <td data-label="Quantity" className="align-right num">
                           {row.qty} {row.unit}
                         </td>
-                        <td data-label="GL / Valuation">
-                          <div className="money" style={{ fontWeight: 700 }}>{row.valuation}</div>
-                          <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                            GL {row.glAccount}
-                          </div>
+                        <td data-label="Value" className="align-right money">
+                          {row.valuation}
                         </td>
-                        <td data-label="Shelf-Life / QM Status">
+                        <td data-label="Planning">
                           {row.expired ? (
-                            <span className="badge badge-red mono" data-testid={`batch-expired-${row.batchOrOwner}`}>
-                              EXPIRED {row.expiryDate}
+                            <span style={{ color: "var(--err-ink)" }} data-testid={`batch-expired-${row.batchOrOwner}`}>
+                              Expired{row.expiryDate ? ` ${formatShortDate(row.expiryDate, true)}` : ""}
                             </span>
-                          ) : row.expiryDate ? (
-                            <span className="badge badge-green mono">VALID · {row.expiryDate}</span>
-                          ) : row.qalsLot ? (
-                            <span className="badge badge-orange mono">QALS {row.qalsLot}</span>
                           ) : (
-                            <span className="badge badge-neutral">{row.bucketLabel}</span>
+                            <span className={row.nettableForMrp ? undefined : "cell-muted"}>
+                              {row.nettableForMrp ? "Counts" : "Left out"}
+                            </span>
                           )}
-                        </td>
-                        <td data-label="MRP Nettable">
-                          {row.nettableForMrp ? (
-                            <span className="badge badge-green">
-                              <ShieldCheck size={11} />
-                              <span>Included</span>
-                            </span>
-                          ) : (
-                            <span className="badge badge-red">Excluded</span>
+                          {row.note && (
+                            <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                              {row.note}
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -6019,30 +5541,29 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           {isLiveServerConnected && lquaBins.length > 0 && (
             <div className="card">
               <div className="card-header">
-                <h2 className="card-title">WM Storage Bin Quants (LQUA)</h2>
-                <span className="badge badge-teal mono">{countOf(lquaBins.length, "bin quant")}</span>
+                <h2 className="card-title">Storage bins</h2>
               </div>
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
-                      <th>Warehouse / Bin</th>
+                      <th>Warehouse and bin</th>
                       <th>Material</th>
-                      <th>Plant / SLoc</th>
-                      <th className="align-right">Available Qty</th>
+                      <th>Plant</th>
+                      <th className="align-right">Available</th>
                     </tr>
                   </thead>
                   <tbody>
                     {lquaBins.slice(0, 30).map((b, idx) => (
                       <tr key={`mmbe-lqua-${idx}`}>
-                        <td className="mono" style={{ fontWeight: 650 }}>
+                        <td className="mono lead-on-phone" style={{ fontWeight: 600 }}>
                           {String(b.lgnum ?? "")} / {String(b.lgpla ?? b.bin ?? "")}
                         </td>
                         <td data-label="Material" className="mono">{String(b.matnr ?? b.material ?? "")}</td>
-                        <td data-label="Plant / SLoc" className="mono">
+                        <td data-label="Plant" className="num">
                           {String(b.werks ?? b.plant ?? "")} / {String(b.lgort ?? b.sloc ?? "")}
                         </td>
-                        <td data-label="Available Qty" className="align-right mono num">
+                        <td data-label="Available" className="align-right num">
                           {String(b.verme ?? b.qty ?? "0")} {String(b.meins ?? b.uom ?? "EA")}
                         </td>
                       </tr>
@@ -6064,9 +5585,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         ))}
       </datalist>
 
-      {/* ===================================================================== */}
-      {/* MODAL: New Purchase Order (Stock, Non-Stock Expense, Service lines)   */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={newPoOpen}
         onClose={() => setNewPoOpen(false)}
@@ -6471,9 +5989,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* MODAL: Receive Purchase Order                                         */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={Boolean(receivingPo)}
         onClose={() => setReceivingPo(null)}
@@ -6582,9 +6097,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         )}
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* DRAWER: Expedite & Delivery Tracking (`POST /procure/purchase-orders/{id}/expedite`) */}
-      {/* ===================================================================== */}
       <PoExpediteDrawer
         po={expeditingPo}
         vendorName={expeditingPo ? (vendorNameById.get(expeditingPo.vendor_id) ?? expeditingPo.vendor_id) : ""}
@@ -6605,9 +6117,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         reportApiError={reportApiError}
       />
 
-      {/* ===================================================================== */}
-      {/* MODAL: + New Purchase Requisition (`POST /master/requisitions`)       */}
-      {/* ===================================================================== */}
       <PoNewRequisitionModal
         open={newReqOpen}
         onClose={() => setNewReqOpen(false)}
@@ -6673,16 +6182,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* MODAL: Non-Stock Audit Trace (PR -> OTV -> Vendor -> PO -> GR -> GL -> WO) */}
       <DrawerModal
         open={Boolean(tracePrId)}
         onClose={() => setTracePrId(null)}
-        title={tracePrId ? `Non-Stock Audit Trace · ${tracePrId}` : "Non-Stock Trace"}
-        subtitle={
-          profileConfig.showHanaTabs
-            ? "End-to-end chain from ME51N requisition through vendor onboarding, PO, goods receipt, balanced GL, and work order."
-            : "End-to-end chain from requisition through vendor approval, purchase order, receipt, accounting entry, and work order."
-        }
+        title={tracePrId ? `History of ${tracePrId}` : "History"}
+        subtitle="From the request to the supplier's approval, the order, the receipt, the books and the work order."
         variant="modal"
         width="lg"
         testId="non-stock-trace-modal"
@@ -6719,7 +6223,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               }}
             >
               <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <GitBranch size={14} style={{ color: "var(--accent)" }} />
+                <GitBranch size={14} style={{ color: "var(--accent-ink)" }} />
                 <strong style={{ fontSize: "var(--text-sm)" }}>
                   Stage: {formatStatusLabel(nonStockTraceData.status_summary?.stage ?? "open_requisition")}
                 </strong>
@@ -7033,9 +6537,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* MODAL: Edit PO Line Cost / Qty (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`) */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={Boolean(editingPoLinesPo)}
         onClose={() => setEditingPoLinesPo(null)}
@@ -7178,9 +6679,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         )}
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* DRAWER: Direct MM02 Material Master Editor from Parts & Stock         */}
-      {/* ===================================================================== */}
       <MrpItemMasterModal
         open={mm02Modal.open}
         mode="edit"
@@ -7195,9 +6693,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         pushToast={pushToast}
       />
 
-      {/* ===================================================================== */}
-      {/* MODAL: Cancel Purchase Order                                          */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={Boolean(cancellingPo)}
         onClose={() => setCancellingPo(null)}
@@ -7236,9 +6731,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* DRAWER: Receive Bar Stock + MTR (`POST /ledger/remnants/receive`)     */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={receiveDrawerOpen}
         onClose={() => setReceiveDrawerOpen(false)}
@@ -7342,7 +6834,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             </div>
           )}
           <div className="field">
-            <label htmlFor="rcv-len">Bar Length (in · 6-dp)</label>
+            <label htmlFor="rcv-len">Bar length (in)</label>
             <input
               id="rcv-len"
               className="input mono num"
@@ -7361,7 +6853,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               onChange={(e) => setRcvBarTotalPrice(e.target.value)}
             />
             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }} className="mono">
-              Computed 6-dp cost: ${computedUnitCostPerIn} / in
+              ${computedUnitCostPerIn} per inch
             </span>
           </div>
           <div className="field">
@@ -7447,9 +6939,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* DRAWER: Return Drop Remnant                                           */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={returnDrawerOpen}
         onClose={() => setReturnDrawerOpen(false)}
@@ -7526,9 +7015,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </form>
       </DrawerModal>
 
-      {/* ===================================================================== */}
-      {/* DRAWER: Quick Receive (101) / Adjust (701) / Full Stock Movement      */}
-      {/* ===================================================================== */}
       <DrawerModal
         open={movementDrawerOpen}
         onClose={() => setMovementDrawerOpen(false)}

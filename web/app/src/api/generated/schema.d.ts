@@ -69,7 +69,8 @@ export type paths = {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /** Set the name the signed-in person goes by */
+        patch: operations["update_me"];
         trace?: never;
     };
     "/api/auth/register": {
@@ -337,7 +338,7 @@ export type paths = {
         };
         get?: never;
         put?: never;
-        /** Compare two 3D CAD revisions and compute live ERP ECO blast radius */
+        /** Compare two revisions of a 3D model and the change's impact on stock, open orders and work in progress */
         post: operations["compare_cad_eco"];
         delete?: never;
         options?: never;
@@ -2077,7 +2078,7 @@ export type paths = {
             path?: never;
             cookie?: never;
         };
-        /** Inspect AENR cutover blast radius, DMS packets, and REVLV drift */
+        /** Inspect what SAP change numbers (AENR) reach at cutover, their DMS document packets, and revision-level (REVLV) drift */
         get: operations["get_hana_engineering_plm"];
         put?: never;
         post?: never;
@@ -7214,6 +7215,9 @@ export type components = {
             role?: string | null;
             roles?: string[];
         };
+        UpdateMeRequest: {
+            display_name: string;
+        };
         UpdateOpportunityRequest: {
             amount?: (string | number) | null;
             company?: string | null;
@@ -7542,6 +7546,41 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiSuccessEnvelope"] & {
+                        data?: components["schemas"]["MeReply"];
+                    };
+                };
+            };
+            /** @description Canonical error envelope */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    update_me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMeRequest"];
+            };
+        };
         responses: {
             /** @description Success */
             200: {

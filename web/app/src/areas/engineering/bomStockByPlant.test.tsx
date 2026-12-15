@@ -87,8 +87,7 @@ describe("BOM availability at the plant that builds it", () => {
     const coil = screen.getByTestId("bom-stock-P100|COIL");
     expect(coil.textContent).toContain("55");
     expect(coil.textContent).not.toContain("ATP");
-    expect(document.body.textContent).toContain("Stock at P100 covers");
-    expect(document.body.textContent).toContain("0 assemblies");
-    expect(document.body.textContent).toContain("1 / 2");
+    expect(screen.getByTestId("bom-coverage").textContent).toContain("0 assemblies from stock at P100");
+    expect(document.body.textContent).toContain("1 of 2 components short");
   });
 });

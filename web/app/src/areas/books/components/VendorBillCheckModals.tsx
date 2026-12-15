@@ -155,11 +155,7 @@ export function NewVendorBillModal({
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Recorded the ${vendorName.trim() || "vendor"} bill (${formatMoney(totalAmount)})`,
-        detail: "Cr 2100 Accounts Payable — Preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -175,7 +171,7 @@ export function NewVendorBillModal({
       pushToast({
         tone: "ok",
         title: `Posted the ${vendorName.trim() || "vendor"} bill (${formatMoney(totalAmount)})`,
-        detail: `Credited GL 2100 AP across ${countOf(cleanedLines.length, "line")}.`,
+        detail: countOf(cleanedLines.length, "line"),
       });
       onClose();
     } catch (err) {
@@ -189,7 +185,7 @@ export function NewVendorBillModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Enter Vendor Bill (Cr 2100 AP)"
+      title="New bill"
       subtitle={
         isAgFarm
           ? "Multi-line farm supplier bill supporting Schedule F categories and enterprise tags"
@@ -472,11 +468,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
     }
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Paid the ${bill.vendor} bill (${formatMoney(amtNum)})`,
-        detail: `Dr 2100 AP / Cr ${payFromAccount} — Preview mode.`,
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -501,7 +493,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
       pushToast({
         tone: "ok",
         title: `Paid the ${bill.vendor} bill (${formatMoney(amtNum)})`,
-        detail: `Dr 2100 Accounts Payable / Cr ${payFromAccount}.`,
+        detail: `Paid from ${payFromAccount}`,
       });
       onClose();
     } catch (err) {
@@ -515,7 +507,7 @@ export function PayBillModal({ open, onClose, bill }: PayBillModalProps) {
     <DrawerModal
       open={open && Boolean(bill)}
       onClose={onClose}
-      title="Pay Vendor Bill (Dr 2100 AP)"
+      title="Pay bill"
       subtitle={bill ? `${bill.vendor} · ${formatMoney(bill.amount)}` : undefined}
       width="sm"
       testId="pay-bill-drawer"
@@ -662,11 +654,7 @@ export function PurchaseOrderModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: mode === "create" ? `Created PO ${poId}` : `Received PO ${poId}`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -721,7 +709,7 @@ export function PurchaseOrderModal({
             ? "Purchase order saved and ready for receiving."
             : isAgFarm
               ? "Recorded received supplies and updated inventory."
-              : "Dr 1300 Inventory / Cr 2110 GR/IR Clearing.",
+              : "Added to inventory, waiting on the vendor's bill.",
       });
       onClose();
     } catch (err) {
@@ -741,7 +729,7 @@ export function PurchaseOrderModal({
           ? "Purchase order saved directly to your workspace"
           : isAgFarm
             ? "Records received supplies and updates on-hand inventory"
-            : "Creates FIFO stock layer (Dr 1300 / Cr 2110 GR/IR) ready for landed cost allocation"
+            : "Adds the goods to inventory at this cost until the vendor's bill arrives"
       }
       width="md"
       testId={mode === "create" ? "create-po-drawer" : "receive-po-drawer"}
@@ -876,7 +864,7 @@ export function PurchaseOrderModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="po-m-cost">Unit Cost (6-dp $)</label>
+            <label htmlFor="po-m-cost">Unit cost</label>
             <input
               id="po-m-cost"
               className="input mono num"
@@ -925,11 +913,7 @@ export function VendorTaxProfileModal({ open, onClose }: VendorTaxProfileModalPr
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Saved W-9 / 1099 Profile for ${legalName.trim() || "the vendor"}`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }

@@ -433,11 +433,7 @@ export function CreateInvoiceModal({
           ? "Farm Sales Invoice"
           : `Invoice (${stateInfo.code})`,
     });
-    pushToast({
-      tone: "ok",
-      title: `Created Invoice ${String(payload.invoice_id)} (${formatMoney(grandTotal)})`,
-      detail: "Recorded in preview mode.",
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
     onClose();
   };
 
@@ -904,11 +900,7 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
       return;
     }
 
-    pushToast({
-      tone: "ok",
-      title: `Prepared Estimate ${payload.estimate_id}`,
-      detail: "Preview mode — connect to your workspace to save this estimate.",
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
     onClose();
   };
 
@@ -916,8 +908,8 @@ export function CreateEstimateModal({ open, onClose }: CreateEstimateModalProps)
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="New Customer Estimate / Proposal"
-      subtitle="Non-posting customer quote (converts cleanly to an invoice when accepted)"
+      title="New estimate"
+      subtitle="Nothing posts until the customer accepts and it becomes an invoice."
       width="md"
       testId="create-estimate-drawer"
       footer={
@@ -1145,11 +1137,7 @@ export function RecordPaymentModal({
     }
 
     onPaidPreview?.(invoice.id, amtNum);
-    pushToast({
-      tone: "ok",
-      title: `Recorded Payment ${formatMoney(amtNum)} on ${invoice.id}`,
-      detail: `Credited AR 1200 / Debited GL ${depositAccount} in preview mode.`,
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
     onClose();
   };
 
@@ -1448,14 +1436,7 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
     }
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title:
-          mode === "record"
-            ? `Recorded a ${formatMoney(amtNum)} deposit from ${depositCustomer}`
-            : `Recognized ${formatMoney(amtNum)} of the ${depositCustomer} deposit`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -1500,8 +1481,8 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
             : `Recognized ${formatMoney(amtNum)} of the ${depositCustomer} deposit`,
         detail:
           mode === "record"
-            ? `Dr ${depositAccount} / Cr 2400 Customer Deposits.`
-            : `Dr 2400 Customer Deposits / Cr ${revenueAccount}.`,
+            ? "Held as a customer deposit until it's earned."
+            : `Counted as income in ${revenueAccount}.`,
       });
       onClose();
     } catch (err) {
@@ -1515,8 +1496,8 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Customer Progress Deposits & Retainers (GL 2400)"
-      subtitle="Collect prepaid retainers / D2C pre-orders to GL 2400 Unearned Revenue and recognize upon delivery"
+      title="Customer deposit"
+      subtitle="Money a customer pays ahead, held until the work or order is delivered."
       width="md"
       testId="customer-deposit-drawer"
       footer={
@@ -1533,8 +1514,8 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
             {submitting
               ? "Posting…"
               : mode === "record"
-                ? "Record Deposit (Cr 2400)"
-                : "Recognize Deposit (Dr 2400)"}
+                ? "Record deposit"
+                : "Count it as earned"}
           </button>
         </>
       }
@@ -1545,7 +1526,7 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
           className={`subtab${mode === "record" ? " active" : ""}`}
           onClick={() => switchMode("record")}
         >
-          Collect Deposit (Cr 2400)
+          Take a deposit
         </button>
         <button
           type="button"
@@ -1752,29 +1733,13 @@ export function CreditMemoRmaModal({
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: isWarrantyExchange
-          ? `Logged $0 Warranty RMA ${creditId} -> GL ${rmaDestination === "quarantine" ? "1340 Quarantine" : "1320 FG"}`
-          : `Issued Credit Memo ${creditId} (${formatMoney(effectiveAmount)})`,
-        detail: "Recorded in preview mode.",
-      });
-      onClose();
+      pushToast({ tone: "info", title: "Connect to your company to issue credit memos" });
       return;
     }
 
     setSubmitting(true);
     try {
-      try {
-        await bomcadApi.booksOp(activeTenant, "books.invoices.credit", payload);
-      } catch (primaryErr) {
-        const is404 =
-          primaryErr instanceof Error &&
-          "status" in primaryErr &&
-          (primaryErr as { status?: number }).status === 404;
-        if (!is404) throw primaryErr;
-        await bomcadApi.booksOp(activeTenant, "books.credits.record", payload);
-      }
+      await bomcadApi.booksOp(activeTenant, "books.invoices.credit", payload);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
@@ -1784,12 +1749,12 @@ export function CreditMemoRmaModal({
       pushToast({
         tone: "ok",
         title: isWarrantyExchange
-          ? `Posted $0 Warranty Exchange RMA ${creditId}`
-          : `Posted Credit Memo ${creditId} (${formatMoney(effectiveAmount)})`,
+          ? `Recorded warranty exchange ${creditId}`
+          : `Issued credit memo ${creditId} for ${formatMoney(effectiveAmount)}`,
         detail:
           includeRmaRestock || isWarrantyExchange
-            ? `Returned unit to ${rmaDestination === "quarantine" ? "1340 Quarantine" : "1320 Finished Goods"}.`
-            : "Applied to the customer's receivable balance.",
+            ? `The returned unit went to ${rmaDestination === "quarantine" ? "quarantine" : "finished goods"}.`
+            : "It comes off what the customer owes.",
       });
       onClose();
     } catch (err) {
@@ -1803,8 +1768,7 @@ export function CreditMemoRmaModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Credit Memo & $0 Warranty Exchange RMA"
-      subtitle="Issue customer credits, direct refunds, or $0 warranty exchanges into 1340 Quarantine"
+      title="Credit memo"
       width="md"
       testId="credit-memo-rma-drawer"
       footer={
@@ -1861,8 +1825,8 @@ export function CreditMemoRmaModal({
             }}
           />
           <span>
-            <strong>$0 Warranty Exchange RMA</strong> — restocks defective return into 1340
-            Quarantine with $0.00 revenue reversal
+            <strong>Warranty exchange</strong> — the customer gets a replacement at no charge, and the returned unit
+            goes to quarantine
           </span>
         </label>
 

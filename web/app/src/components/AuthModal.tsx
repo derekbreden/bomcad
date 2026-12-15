@@ -9,6 +9,7 @@ import {
   setStoredBearerToken,
 } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
+import { YourNameField } from "./YourNameField";
 
 interface ApiTokenRecord {
   token_id: string;
@@ -59,6 +60,7 @@ export function AuthModal() {
     tenants,
     setTenants,
     activeTenant,
+    activeTenantObj,
     setActiveTenant,
     pushToast,
     reportApiError,
@@ -137,7 +139,7 @@ export function AuthModal() {
       if (mode === "token") {
         setStoredBearerToken(bearerToken.trim() || null);
         await hydrateAfterAuth();
-        pushToast({ tone: "ok", title: "Connected with scoped Bomcad token" });
+        pushToast({ tone: "ok", title: "Signed in with a token" });
         setAuthModalOpen(false);
         return;
       }
@@ -150,7 +152,7 @@ export function AuthModal() {
       setAuthModalOpen(false);
     } catch (err) {
       const formatted = formatApiError(err);
-      setError(`${formatted.title}: ${formatted.message}`);
+      setError(formatted.message);
     } finally {
       setBusy(false);
     }
@@ -191,7 +193,7 @@ export function AuthModal() {
       return;
     }
     if (tokenKind === "personal" && selectedRoles.length === 0) {
-      setError("Select at least one role for a personal API token.");
+      setError("Choose at least one role for this token.");
       return;
     }
 
@@ -226,13 +228,13 @@ export function AuthModal() {
       void queryClient.invalidateQueries({ queryKey: ["auth-tokens", activeTenant] });
       pushToast({
         tone: "ok",
-        title: `Minted ${tokenKind === "agent" ? "agent" : "API"} token "${cleanLabel}"`,
-        detail: `Scoped to tenant ${activeTenant}. Copy the secret now.`,
+        title: `Created ${tokenKind === "agent" ? "agent" : "API"} token "${cleanLabel}"`,
+        detail: `It works only for ${activeTenantObj?.legal_name || "this company"}. Copy it now: it won't be shown again.`,
       });
     } catch (err) {
       const formatted = formatApiError(err);
-      setError(`${formatted.title}: ${formatted.message}`);
-      reportApiError("Mint API token", err);
+      setError(formatted.message);
+      reportApiError("Create API token", err);
     } finally {
       setMinting(false);
     }
@@ -250,11 +252,11 @@ export function AuthModal() {
       pushToast({
         tone: "info",
         title: `Revoked token "${token.label}"`,
-        detail: `Token ${token.token_id} can no longer authenticate.`,
+        detail: "It can no longer sign in.",
       });
     } catch (err) {
       const formatted = formatApiError(err);
-      setError(`${formatted.title}: ${formatted.message}`);
+      setError(formatted.message);
       reportApiError("Revoke API token", err);
     } finally {
       setRevokingId(null);
@@ -281,7 +283,7 @@ export function AuthModal() {
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Bomcad Authentication"
+      aria-label="Account and access"
       onClick={() => setAuthModalOpen(false)}
     >
       <div
@@ -291,8 +293,8 @@ export function AuthModal() {
       >
         <div className="modal-header">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
-            <ShieldCheck size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span>Account & Access</span>
+            <ShieldCheck size={16} style={{ color: "var(--accent-ink)", flexShrink: 0 }} />
+            <span>Account and access</span>
           </div>
           <button
             type="button"
@@ -305,21 +307,22 @@ export function AuthModal() {
         </div>
 
         <div className="modal-body">
-          {authUser ? (
-            <div className="banner banner-ok" style={{ justifyContent: "space-between" }}>
-              <div>
-                <div style={{ fontWeight: 650 }}>{authUser.display_name}</div>
-                <div className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                  {authUser.email}
+          {authUser && (
+            <div className="account-identity">
+              <YourNameField />
+              {!authUser.localOwner && (
+                <div className="account-email-row">
+                  <span className="mono">{authUser.email}</span>
+                  <button type="button" className="btn" onClick={handleLogout}>
+                    <LogOut size={13} />
+                    <span>Sign out</span>
+                  </button>
                 </div>
-              </div>
-              <button type="button" className="btn" onClick={handleLogout}>
-                <LogOut size={13} />
-                <span>Sign Out</span>
-              </button>
+              )}
             </div>
-          ) : null}
+          )}
 
+          {!authUser?.localOwner && (
           <div className="segmented" style={{ alignSelf: "flex-start", flexWrap: "wrap" }}>
             {liveAuthenticated && (
               <button
@@ -331,7 +334,7 @@ export function AuthModal() {
                 }}
               >
                 <KeyRound size={11} />
-                <span>API & Agent Tokens</span>
+                <span>Tokens for agents and programs</span>
               </button>
             )}
             <button
@@ -342,7 +345,7 @@ export function AuthModal() {
                 setMode("login");
               }}
             >
-              Sign In
+              Sign in
             </button>
             <button
               type="button"
@@ -352,7 +355,7 @@ export function AuthModal() {
                 setMode("register");
               }}
             >
-              Register
+              Create an account
             </button>
             <button
               type="button"
@@ -363,9 +366,10 @@ export function AuthModal() {
               }}
             >
               <KeyRound size={11} />
-              <span>Bearer Token</span>
+              <span>Access token</span>
             </button>
           </div>
+          )}
 
           {error && <div className="banner banner-error">{error}</div>}
 
@@ -378,8 +382,7 @@ export function AuthModal() {
                   style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
                 >
                   <div style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}>
-                    New {newlyMintedSecret.isAgent ? "Agent" : "Personal API"} Token Minted (
-                    {newlyMintedSecret.label}) — Copy now, shown only once:
+                    Copy the token for {newlyMintedSecret.label} now; it won't be shown again:
                   </div>
                   <div className="deeplink-box">
                     <code style={{ userSelect: "all" }}>{newlyMintedSecret.rawToken}</code>
@@ -387,8 +390,8 @@ export function AuthModal() {
                       type="button"
                       className="btn btn-icon btn-ghost"
                       onClick={handleCopySecret}
-                      aria-label="Copy minted token"
-                      title="Copy token secret"
+                      aria-label="Copy token"
+                      title="Copy token"
                       style={{ width: 22, height: 22, flexShrink: 0 }}
                     >
                       {copiedSecret ? <Check size={12} /> : <Copy size={12} />}
@@ -420,13 +423,12 @@ export function AuthModal() {
                     color: "var(--text-secondary)",
                   }}
                 >
-                  <span>Mint Scoped Token for {activeTenantLabel}</span>
-                  <span className="mono">{activeTenant}</span>
+                  <span>New token for {activeTenantLabel}</span>
                 </div>
 
                 <div className="form-grid">
                   <div className="field">
-                    <label htmlFor="new-token-label">Token Label</label>
+                    <label htmlFor="new-token-label">Name</label>
                     <input
                       id="new-token-label"
                       className="input"
@@ -463,20 +465,20 @@ export function AuthModal() {
                       className={tokenKind === "personal" ? "active" : ""}
                       onClick={() => setTokenKind("personal")}
                     >
-                      Personal API (bct_)
+                      For a person or a program
                     </button>
                     <button
                       type="button"
                       className={tokenKind === "agent" ? "active" : ""}
                       onClick={() => setTokenKind("agent")}
                     >
-                      Agent Proposal-Only (bca_)
+                      For an AI agent
                     </button>
                   </div>
                   <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     {tokenKind === "agent"
-                      ? "Draft-only access (read & propose; human approval required)"
-                      : "Scoped human or integration token with explicit permissions."}
+                      ? "It can read and propose changes; a person approves each one."
+                      : "It can do what the roles you choose allow."}
                   </span>
                 </div>
 
@@ -502,7 +504,7 @@ export function AuthModal() {
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
                   <button type="submit" className="btn btn-primary" disabled={minting}>
                     <Plus size={13} />
-                    <span>{minting ? "Minting…" : "Mint Token"}</span>
+                    <span>{minting ? "Creating…" : "Create token"}</span>
                   </button>
                 </div>
               </form>
@@ -517,21 +519,20 @@ export function AuthModal() {
                     letterSpacing: "0.04em",
                   }}
                 >
-                  Active & Revoked Tokens ({tokenList.length})
+                  Tokens
                 </div>
 
                 {tokensQuery.isLoading ? (
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Loading tokens for {activeTenant}…
+                    Loading tokens…
                   </div>
                 ) : tokensQuery.isError ? (
                   <div className="banner banner-error">
-                    {formatApiError(tokensQuery.error).title}:{" "}
                     {formatApiError(tokensQuery.error).message}
                   </div>
                 ) : tokenList.length === 0 ? (
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    No personal or agent tokens minted yet for {activeTenant}.
+                    No tokens for {activeTenantObj?.legal_name || "this company"} yet.
                   </div>
                 ) : (
                   <div
@@ -565,7 +566,7 @@ export function AuthModal() {
                             <span
                               className={`badge ${tok.is_agent ? "badge-orange" : "badge-teal"}`}
                             >
-                              {tok.is_agent ? "Agent (bca_)" : "API (bct_)"}
+                              {tok.is_agent ? "AI agent" : "Person or program"}
                             </span>
                             {tok.revoked ? (
                               <span className="badge badge-red">Revoked</span>
@@ -611,14 +612,13 @@ export function AuthModal() {
             >
               {mode === "token" ? (
                 <div className="field">
-                  <label htmlFor="auth-bearer">Scoped Bomcad Token (bct_... or bca_...)</label>
+                  <label htmlFor="auth-bearer">Access token</label>
                   <input
                     id="auth-bearer"
                     type="password"
                     className="input mono"
                     value={bearerToken}
                     onChange={(e) => setBearerToken(e.target.value)}
-                    placeholder="bct_..."
                     required
                   />
                 </div>

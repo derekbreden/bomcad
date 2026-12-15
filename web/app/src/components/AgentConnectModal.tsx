@@ -257,7 +257,7 @@ export function AgentConnectModal() {
       >
         <div className="modal-header">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
-            <Terminal size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <Terminal size={16} style={{ color: "var(--accent-ink)", flexShrink: 0 }} />
             <span>Connect an AI Agent</span>
           </div>
           <button
@@ -288,7 +288,7 @@ export function AgentConnectModal() {
               gap: 10,
             }}
           >
-            <Camera size={16} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />
+            <Camera size={16} style={{ color: "var(--accent-ink)", flexShrink: 0, marginTop: 2 }} />
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <strong style={{ fontSize: "var(--text-sm)" }}>
@@ -337,7 +337,7 @@ export function AgentConnectModal() {
             </div>
 
             <div className="banner banner-info" style={{ padding: "8px 10px" }}>
-              <ShieldCheck size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
+              <ShieldCheck size={15} style={{ color: "var(--accent-ink)", flexShrink: 0, marginTop: 1 }} />
               <span style={{ fontSize: "var(--text-xs)" }}>
                 Connected tools receive a draft-only token (<code className="mono">bca_</code>). They can read workspace records and stage drafts in Approvals, while posting transactions and closing periods always require your approval.
               </span>

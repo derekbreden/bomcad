@@ -651,10 +651,10 @@ export function MrpItemMasterModal({
             className="btn btn-primary"
             data-testid="mm02-save-btn"
             disabled={saving || !canSaveMaterial}
-            title={!canSaveMaterial ? "Requires engineering or planning master capability" : undefined}
+            title={!canSaveMaterial ? "Only engineers and planners can change parts." : undefined}
           >
             <Save size={13} />
-            <span>{saving ? "Saving…" : mode === "edit" ? "Save Material Master" : "Create Material"}</span>
+            <span>{saving ? "Saving…" : mode === "edit" ? "Save" : "Create Material"}</span>
           </button>
         </div>
       }
@@ -981,7 +981,7 @@ export function MrpItemMasterModal({
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-std-cost">Standard Cost (6-dp)</label>
+                  <label htmlFor="mm02-std-cost">Standard cost</label>
                   <input
                     id="mm02-std-cost"
                     className="input mono num"
@@ -1576,7 +1576,7 @@ export function MrpItemMasterModal({
                   )}
                 </div>
                 <div className="field">
-                  <label htmlFor="mm02-purch-cost">Standard Cost (6-dp)</label>
+                  <label htmlFor="mm02-purch-cost">Standard cost</label>
                   <input
                     id="mm02-purch-cost"
                     className="input mono num"

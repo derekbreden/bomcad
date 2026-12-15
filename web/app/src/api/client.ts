@@ -266,7 +266,12 @@ export function formatApiError(err: unknown): {
       title,
     };
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const message =
+    err instanceof TypeError
+      ? "Bomcad couldn't reach its server."
+      : err instanceof Error
+        ? err.message
+        : String(err);
   return {
     code: "REQUEST_FAILED",
     message,
@@ -525,7 +530,7 @@ export async function apiRequest<T>(
       parsed = JSON.parse(text);
     } catch {
       if (!response.ok) {
-        throw new BomcadApiError(response.status, "HTTP_ERROR", text.slice(0, 240));
+        throw new BomcadApiError(response.status, "HTTP_ERROR", "The server answered with an error and no explanation.");
       }
       return text as unknown as T;
     }
@@ -539,7 +544,7 @@ export async function apiRequest<T>(
     throw new BomcadApiError(
       response.status,
       errObj?.code ?? `HTTP_${response.status}`,
-      errObj?.message ?? response.statusText ?? "Request failed",
+      errObj?.message ?? "The server answered with an error and no explanation.",
       errObj?.details ?? null,
     );
   }
@@ -552,7 +557,7 @@ export async function apiRequest<T>(
     throw new BomcadApiError(
       response.status,
       envelope.error?.code ?? "API_ERROR",
-      envelope.error?.message ?? "API returned ok=false",
+      envelope.error?.message ?? "The server turned the request down without saying why.",
       envelope.error?.details ?? null,
     );
   }
@@ -711,6 +716,7 @@ export interface AuthMeResponse {
   auth_method?: string;
   auth_mode?: string;
   is_agent?: boolean;
+  is_local_owner?: boolean;
   default_capabilities?: Partial<CapabilityMap>;
   memberships?: AuthTenantMembership[];
   tenants?: string[];
@@ -879,11 +885,14 @@ export const bomcadApi = {
       typeof res !== "object" ||
       typeof (res as { status?: unknown }).status !== "string"
     ) {
-      throw new BomcadApiError(503, "NON_API_RESPONSE", "Health endpoint did not return JSON status");
+      throw new BomcadApiError(503, "NON_API_RESPONSE", "Something other than a Bomcad server answered at this address.");
     }
     return res as HealthResponse;
   },
   authMe: () => apiRequest<AuthMeResponse>("/auth/me"),
+  /** Sets the signed-in person's name; answers with the same identity as `authMe`. */
+  updateMe: (displayName: string) =>
+    apiRequest<AuthMeResponse>("/auth/me", { method: "PATCH", body: { display_name: displayName } }),
   login: (email: string, password: string) =>
     apiRequest<{ user: { user_id: string; email: string; display_name: string }; tenants: string[] }>(
       "/auth/login",

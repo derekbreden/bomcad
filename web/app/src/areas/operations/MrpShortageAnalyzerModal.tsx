@@ -118,7 +118,7 @@ export function MrpShortageAnalyzerModal({
             vendorOrSource: "VEND-TK-01",
             recoveryDays: "-3d saved",
             costDelta: "$52.10/u",
-            proposalId: stageProposals ? "PROP-PREVIEW-1" : undefined,
+            proposalId: undefined,
           },
         ],
         unsourcedShortages: [],
@@ -427,7 +427,7 @@ export function MrpShortageAnalyzerModal({
               className="btn btn-primary"
               data-testid="planning-shortage-submit-btn"
               disabled={running || !canPlan}
-              title={!canPlan ? "Requires planning capability" : undefined}
+              title={!canPlan ? "Only planners can run this." : undefined}
             >
               <Sparkles size={13} />
               <span>{running ? "Analyzing…" : "Run Shortage Analyzer"}</span>
@@ -534,7 +534,7 @@ export function MrpShortageAnalyzerModal({
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-secondary)" }}>
-                Vendor Expedite Quotes (optional — explicit supplier quotes only)
+                Supplier quotes to expedite (optional)
               </span>
               <button
                 type="button"
@@ -657,13 +657,13 @@ export function MrpShortageAnalyzerModal({
                 <span className="kpi-label">Sent to Approvals</span>
                 <span
                   className="kpi-value mono num"
-                  style={{ color: result.stagedCount > 0 ? "var(--accent)" : undefined }}
+                  style={{ color: result.stagedCount > 0 ? "var(--accent-ink)" : undefined }}
                 >
                   {result.stagedCount}
                 </span>
               </div>
               <div className="kpi-card">
-                <span className="kpi-label">Unsourced Shortages</span>
+                <span className="kpi-label">No supplier yet</span>
                 <span
                   className="kpi-value mono num"
                   style={{
@@ -675,12 +675,12 @@ export function MrpShortageAnalyzerModal({
                 >
                   {result.unsourcedShortages.length}
                 </span>
-                <span className="kpi-sub">Needs supplier or expedite PO</span>
+                <span className="kpi-sub">Pick a supplier or expedite a PO</span>
               </div>
               <div className="kpi-card">
-                <span className="kpi-label">Excluded Q-Stock</span>
+                <span className="kpi-label">Held for projects</span>
                 <span className="kpi-value mono num">{result.excludedQStock}</span>
-                <span className="kpi-sub">Project stock kept isolated</span>
+                <span className="kpi-sub">Not counted toward shortages</span>
               </div>
             </div>
 

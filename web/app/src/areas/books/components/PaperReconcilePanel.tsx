@@ -1,13 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
-  History,
   Lock,
   Printer,
-  RefreshCw,
 } from "lucide-react";
-import { bomcadApi, formatApiError } from "../../../api/client";
+import { bomcadApi } from "../../../api/client";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import {
   countOf,
@@ -23,97 +20,16 @@ import type {
   PaperReconcileHistoryItem,
   PaperReconcileStatusReport,
 } from "../../../types/domain";
+import { formatCheckbookRef } from "./booksExportUtils";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
+import { resolveRegisterPayeeAndMemo } from "./checkbookRecords";
+import { LoadErrorBanner } from "./LoadErrorBanner";
 
 type PaperReconcileEntryWithHuman = PaperReconcileEntryDto & {
   display_description?: string | null;
   payee_name?: string | null;
 };
 
-function stripRedundantReconcilePayee(text: string, payee: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  if (trimmed.toLowerCase() === payee.toLowerCase()) return "";
-  const escaped = payee.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const prefixRe = new RegExp(
-    `^(?:Check\\s*#?\\S+\\s+to\\s+)?${escaped}\\s*[—–:-]\\s*(.*)$`,
-    "i",
-  );
-  const match = prefixRe.exec(trimmed);
-  if (match) {
-    const rest = match[1].trim();
-    return rest.toLowerCase() === payee.toLowerCase() ? "" : rest;
-  }
-  return trimmed;
-}
-
-function extractTrailingNumber(token: string): string | null {
-  const m = /(\d{1,6})$/.exec(token.trim());
-  return m ? m[1] : null;
-}
-
-function formatReconcileRef(rawRef: string | null | undefined, fallbackId?: string | null): string {
-  const ref = (rawRef || fallbackId || "").trim();
-  if (!ref) return "—";
-
-  if (/^#?\d{2,10}$/.test(ref)) return ref;
-  const chkMatch = /^(?:CHK|CHECK)[\s#:-]*(\d{1,10})$/i.exec(ref);
-  if (chkMatch) return `CHK-${chkMatch[1]}`;
-  const achLongMatch = /^ACH-[A-Z0-9]+-(\d{1,8})$/i.exec(ref);
-  if (achLongMatch) return `ACH-${achLongMatch[1]}`;
-  const payRefMatch = /^(ACH|WIRE|EFT|CARD|DEBIT)[\s#:-]*(\d{1,8})$/i.exec(ref);
-  if (payRefMatch) return `${payRefMatch[1].toUpperCase()}-${payRefMatch[2]}`;
-
-  const upper = ref.toUpperCase();
-  const tailNum = extractTrailingNumber(ref);
-
-  if (upper.startsWith("LOAN-PAY:") || upper.startsWith("LOAN:") || upper.startsWith("LPAY")) {
-    return tailNum ? `Loan #${tailNum}` : "Loan";
-  }
-  if (upper.startsWith("GRAIN-TKT:") || upper.startsWith("GTKT")) {
-    return tailNum ? `Grain #${tailNum}` : "Grain";
-  }
-  if (upper.startsWith("FUEL:") || upper.startsWith("FUEL-")) {
-    return tailNum ? `Fuel #${tailNum}` : "Fuel";
-  }
-  if (upper.startsWith("PATR:") || upper.startsWith("PATR-")) {
-    return "Patronage";
-  }
-  if (upper.startsWith("RCPT-JE-") || upper.startsWith("RCPT-") || upper.startsWith("RCP-")) {
-    return "Receipt";
-  }
-  if (upper.startsWith("OPEN:") || upper.startsWith("OPEN-")) {
-    return "Opening";
-  }
-  if (upper.startsWith("CCC:") || upper.startsWith("CCC-")) {
-    return tailNum ? `CCC #${tailNum}` : "CCC Loan";
-  }
-  if (upper.startsWith("CROP-SHARE:") || upper.startsWith("CSL-")) {
-    return tailNum ? `Crop #${tailNum}` : "Crop Share";
-  }
-  if (upper.startsWith("AP-PAY") || upper.startsWith("BILL-")) {
-    return tailNum ? `Bill #${tailNum}` : "Bill Pmt";
-  }
-  if (upper.startsWith("AR-PAY") || upper.startsWith("INV-")) {
-    return tailNum ? `Inv #${tailNum}` : "Deposit";
-  }
-  if (upper.startsWith("XFER") || upper.startsWith("TRF")) {
-    return "Transfer";
-  }
-  if (upper.startsWith("DEP:") || upper.startsWith("DEP-")) {
-    return tailNum ? `Dep #${tailNum}` : "Deposit";
-  }
-  if (upper.startsWith("PAYROLL") || upper.startsWith("943")) {
-    return "Payroll";
-  }
-  if (ref.includes(":")) {
-    const prefix = ref.split(":")[0].replace(/[-_]+/g, " ").trim();
-    const label = prefix ? prefix.charAt(0).toUpperCase() + prefix.slice(1).toLowerCase() : "";
-    return tailNum && label ? `${label} #${tailNum}` : label || "—";
-  }
-  if (ref.length <= 12) return ref;
-  return `${ref.slice(0, 10)}…`;
-}
 
 export interface PaperReconcilePanelProps {
   accountCode: string;
@@ -333,8 +249,8 @@ export function PaperReconcilePanel({
       ]);
       pushToast({
         tone: "ok",
-        title: `Reconciliation Locked — ${accountCode} (${statementDate})`,
-        detail: `Cleared balance matches your paper statement (${formatMoney(report.ending_balance)}, $0.00 difference).`,
+        title: `Reconciled through ${formatShortDate(statementDate, true)}`,
+        detail: `Ending balance ${formatMoney(report.ending_balance)}`,
       });
     } catch (err) {
       reportApiError("Complete paper statement reconciliation", err);
@@ -358,11 +274,7 @@ export function PaperReconcilePanel({
     const targetReconId = override?.reconciliation_id ?? report?.reconciliation_id;
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Reconciliation PDF prepared for ${accountCode} (${targetDate})`,
-        detail: "Sign in to a live workspace to download the signed reconciliation PDF.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return;
     }
 
@@ -379,12 +291,9 @@ export function PaperReconcilePanel({
         res.blob,
         res.filename || `bank-reconciliation-${accountCode}-${targetDate}.pdf`,
       );
-      pushToast({
-        tone: "ok",
-        title: `Downloaded Reconciliation PDF (${accountCode} · ${targetDate})`,
-      });
+      pushToast({ tone: "ok", title: `Downloaded the reconciliation through ${formatShortDate(targetDate, true)}` });
     } catch (err) {
-      reportApiError("Download bank reconciliation PDF", err);
+      reportApiError("Download the reconciliation", err);
     } finally {
       setDownloadingPdf(false);
     }
@@ -486,7 +395,7 @@ export function PaperReconcilePanel({
                 htmlFor="paper-recon-ending"
                 style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-muted)" }}
               >
-                Ending balance ($)
+                Ending balance
               </label>
               <input
                 id="paper-recon-ending"
@@ -503,7 +412,7 @@ export function PaperReconcilePanel({
                 htmlFor="paper-recon-opening"
                 style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-muted)" }}
               >
-                Opening override
+                Starting balance
               </label>
               <input
                 id="paper-recon-opening"
@@ -527,12 +436,12 @@ export function PaperReconcilePanel({
               title={`Print or download reconciliation PDF for ${accountCode} ${accountName}`}
             >
               <Printer size={12} />
-              <span>{downloadingPdf ? "Generating…" : "Reconciliation PDF"}</span>
+              <span>{downloadingPdf ? "Preparing…" : "Print"}</span>
             </button>
             {report?.is_completed ? (
-              <span className="badge badge-green">
-                <Lock size={11} style={{ marginRight: 4 }} />
-                Locked ({report.reconciliation_id || statementDate})
+              <span className="status-signal ok">
+                <span className="dot" />
+                <span>Reconciled through {formatShortDate(statementDate, true)}</span>
               </span>
             ) : (
               <button
@@ -542,169 +451,96 @@ export function PaperReconcilePanel({
                 disabled={!canMutateRecon || !canComplete || completing}
                 title={
                   !canMutateRecon
-                    ? "Insufficient permissions to lock reconciliation"
+                    ? "Your role can't finish a reconciliation"
                     : showPendingEndingPrompt
                       ? "Enter the ending balance from your statement first"
                       : !isBalanced
-                        ? "Check off cleared items until difference reaches $0.00"
+                        ? "Check off cleared items until the difference is $0.00"
                         : undefined
                 }
                 onClick={() => void handleComplete()}
                 data-testid="paper-reconcile-complete-btn"
               >
                 <Lock size={12} />
-                <span>{completing ? "Locking…" : "Complete & Lock"}</span>
+                <span>{completing ? "Finishing…" : "Finish reconciling"}</span>
               </button>
             )}
           </div>
         </div>
 
         {liveAuthenticated && statusQuery.error && (
-          <div
-            className="banner banner-error"
-            style={{
-              justifyContent: "space-between",
-              alignItems: "center",
-              margin: "8px 12px 0",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
-              <span>
-                Unable to load reconciliation status — {formatApiError(statusQuery.error).message}
-              </span>
-            </div>
-            <button type="button" className="btn" onClick={() => void statusQuery.refetch()}>
-              <RefreshCw size={12} />
-              <span>Retry</span>
-            </button>
+          <div className="card-body">
+            <LoadErrorBanner
+              what="the reconciliation"
+              error={statusQuery.error}
+              onRetry={() => void statusQuery.refetch()}
+            />
           </div>
         )}
 
-        {/* Compact Horizontal Tie-Out Summary Strip */}
         {report && (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-              background: "var(--bg-subtle)",
-              borderBottom: "1px solid var(--line-default)",
-            }}
-          >
-            <div style={{ padding: "6px 12px", borderRight: "1px solid var(--line-subtle)" }}>
-              <div style={{ fontSize: 11, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                Statement ending
+          <div className="books-recon-strip">
+            <div className="books-recon-figure is-key">
+              <div className="books-recon-label">Statement ending balance</div>
+              <div className={`books-recon-value money${showPendingEndingPrompt ? " cell-muted" : ""}`}>
+                {showPendingEndingPrompt ? "Not entered" : formatMoney(report.ending_balance)}
               </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-                <span
-                  className="money"
-                  style={{
-                    fontSize: 14,
-                    fontWeight: 600,
-                    color: showPendingEndingPrompt ? "var(--ink-muted)" : undefined,
-                  }}
-                >
-                  {showPendingEndingPrompt ? "—" : formatMoney(report.ending_balance)}
-                </span>
-                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  Open {formatMoney(report.opening_cleared_balance)}
-                </span>
+              <div className="books-recon-note">Started at {formatMoney(report.opening_cleared_balance)}</div>
+            </div>
+            <div className="books-recon-figure">
+              <div className="books-recon-label">Cleared</div>
+              <div className="books-recon-value money">{formatMoney(report.cleared_balance)}</div>
+              <div className="books-recon-note">
+                {clearedCount} of {entries.length} checked off
               </div>
             </div>
-            <div style={{ padding: "6px 12px", borderRight: "1px solid var(--line-subtle)" }}>
-              <div style={{ fontSize: 11, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                Cleared balance
-              </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-                <span className="money" style={{ fontSize: 14, fontWeight: 600 }}>
-                  {formatMoney(report.cleared_balance)}
-                </span>
-                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  {clearedCount}/{entries.length} checked
-                </span>
-              </div>
+            <div className="books-recon-figure">
+              <div className="books-recon-label">In the books on {formatShortDate(statementDate, true)}</div>
+              <div className="books-recon-value money">{formatMoney(report.books_balance)}</div>
+              <div className="books-recon-note">{countOf(report.uncleared_entries.length, "item")} not cleared</div>
             </div>
-            <div style={{ padding: "6px 12px", borderRight: "1px solid var(--line-subtle)" }}>
+            <div className="books-recon-figure is-key" data-testid="paper-recon-difference-card">
+              <div className="books-recon-label">Difference</div>
               <div
-                style={{ fontSize: 11, color: "var(--ink-muted)", whiteSpace: "nowrap" }}
-                title={`GL balance for ${accountCode} ${accountName} through ${statementDate}`}
+                className={`books-recon-value money${showPendingEndingPrompt ? " cell-muted" : isBalanced ? " money-pos" : " money-neg"}`}
+                data-testid="paper-recon-difference"
               >
-                Books balance (as of {statementDate})
+                {showPendingEndingPrompt ? "—" : formatMoney(report.difference)}
               </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-                <span className="money" style={{ fontSize: 14, fontWeight: 600 }}>
-                  {formatMoney(report.books_balance)}
-                </span>
-                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  {report.uncleared_entries.length} uncleared
-                </span>
-              </div>
-            </div>
-            <div style={{ padding: "6px 12px" }} data-testid="paper-recon-difference-card">
-              <div style={{ fontSize: 11, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                Difference
-              </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-                <span
-                  className={
-                    showPendingEndingPrompt
-                      ? "money"
-                      : `money ${isBalanced ? "money-pos" : "money-neg"}`
-                  }
-                  style={{
-                    fontSize: 14,
-                    fontWeight: 600,
-                    color: showPendingEndingPrompt ? "var(--ink-muted)" : undefined,
-                  }}
-                  data-testid="paper-recon-difference"
-                >
-                  {showPendingEndingPrompt ? "—" : formatMoney(report.difference)}
-                </span>
-                <span
-                  style={{
-                    fontSize: 11,
-                    color: showPendingEndingPrompt
-                      ? "var(--ink-muted)"
-                      : isBalanced
-                        ? "var(--status-green)"
-                        : "var(--ink-muted)",
-                    fontWeight: isBalanced && !showPendingEndingPrompt ? 600 : 400,
-                  }}
-                >
-                  {showPendingEndingPrompt
-                    ? "Enter ending balance"
-                    : isBalanced
-                      ? "Balanced"
-                      : "Target $0.00"}
-                </span>
+              <div className="books-recon-note">
+                {showPendingEndingPrompt
+                  ? "Enter the statement's ending balance"
+                  : isBalanced
+                    ? "Ready to finish"
+                    : "Check off items until this is $0.00"}
               </div>
             </div>
           </div>
         )}
 
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone">
             <thead>
               <tr>
-                <th>Clr</th>
+                <th aria-label="Cleared" />
                 <th>Date</th>
-                <th>Ref / Check #</th>
-                <th>Payee / Description</th>
-                <th className="align-right">{isLiability ? "Charge (+)" : "Payment (-)"}</th>
-                <th className="align-right">{isLiability ? "Payment (-)" : "Deposit (+)"}</th>
+                <th>Ref</th>
+                <th>Payee</th>
+                <th className="align-right">{isLiability ? "Charge" : "Payment"}</th>
+                <th className="align-right">{isLiability ? "Payment" : "Deposit"}</th>
               </tr>
             </thead>
             <tbody>
               {liveAuthenticated && statusQuery.isLoading && entries.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
-                    Loading transactions for {accountCode}…
+                    Loading…
                   </td>
                 </tr>
               ) : entries.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
-                    No entries on or before {statementDate} for account {accountCode}.
+                    Nothing posted to {accountName || "this account"} by {formatShortDate(statementDate, true)}.
                   </td>
                 </tr>
               ) : (
@@ -712,87 +548,56 @@ export function PaperReconcilePanel({
                   const entry = rawEntry as PaperReconcileEntryWithHuman;
                   const amt = parseDecimal(entry.amount);
                   const busy = togglingId === entry.journal_entry_id;
-                  const humanDesc =
-                    entry.display_description?.trim() || entry.description || "Register Entry";
-                  const explicitPayee =
-                    typeof entry.payee_name === "string" ? entry.payee_name.trim() : "";
-                  const primaryText = explicitPayee || humanDesc;
-                  const subtitleText = explicitPayee
-                    ? stripRedundantReconcilePayee(humanDesc, explicitPayee) || undefined
-                    : undefined;
-                  const displayRef = formatReconcileRef(entry.reference, entry.journal_entry_id);
+                  const { payee, memo } = resolveRegisterPayeeAndMemo(
+                    {
+                      id: entry.journal_entry_id,
+                      date: entry.date,
+                      reference: entry.reference,
+                      description: entry.description,
+                      display_description: entry.display_description,
+                      payee_name: entry.payee_name,
+                      is_reversed: false,
+                      total_debit: "0",
+                      total_credit: "0",
+                      lines: [],
+                    },
+                    [],
+                  );
+                  const ref = formatCheckbookRef(entry.reference);
+                  const outflow = isLiability ? amt > 0 : amt < 0;
                   return (
                     <tr
                       key={entry.journal_entry_id}
-                      style={{
-                        minHeight: 30,
-                        cursor: report?.is_completed ? "default" : "pointer",
-                        background: entry.cleared ? "var(--accent-subtle)" : undefined,
-                      }}
+                      className={entry.cleared ? "books-recon-cleared" : undefined}
+                      style={{ cursor: report?.is_completed ? "default" : "pointer" }}
                       onClick={() => {
                         if (canMutateRecon && !busy && !report?.is_completed) void handleToggle(entry);
                       }}
                     >
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td className="inline-on-phone" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={entry.cleared}
                           disabled={!canMutateRecon || busy || Boolean(report?.is_completed)}
-                          aria-label={`Mark ${displayRef} cleared`}
+                          aria-label={`Mark ${payee} cleared`}
                           data-testid={`paper-recon-toggle-${entry.journal_entry_id}`}
                           onChange={() => void handleToggle(entry)}
                         />
                       </td>
-                      <td className="mono date-cell">
-                        {entry.date}
+                      <td className="num date-cell inline-on-phone">{formatShortDate(entry.date)}</td>
+                      <td className="num nowrap hide-on-phone">{ref === "—" ? "" : ref}</td>
+                      <td className="lead-on-phone">
+                        <div className="cell-focal">{payee}</div>
+                        {memo && <div className="cell-muted">{memo}</div>}
+                      </td>
+                      <td className="align-right money" data-label={outflow ? (isLiability ? "Charge" : "Payment") : undefined}>
+                        {outflow ? formatMoney(Math.abs(amt)) : ""}
                       </td>
                       <td
-                        className="mono nowrap"
-                        style={{ color: displayRef === "—" ? "var(--ink-faint)" : undefined }}
+                        className="align-right money money-pos"
+                        data-label={!outflow ? (isLiability ? "Payment" : "Deposit") : undefined}
                       >
-                        {displayRef}
-                      </td>
-                      <td>
-                        <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
-                          <span
-                            style={{
-                              display: "block",
-                              fontWeight: explicitPayee || entry.cleared ? 600 : 450,
-                            }}
-                          >
-                            {primaryText}
-                          </span>
-                          {subtitleText && (
-                            <span
-                              style={{
-                                display: "block",
-                                fontSize: "11px",
-                                color: "var(--ink-muted)",
-                                fontWeight: 400,
-                              }}
-                            >
-                              {subtitleText}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="align-right money money-neg">
-                        {isLiability
-                          ? amt > 0
-                            ? formatMoney(amt)
-                            : "—"
-                          : amt < 0
-                            ? formatMoney(Math.abs(amt))
-                            : "—"}
-                      </td>
-                      <td className="align-right money money-pos">
-                        {isLiability
-                          ? amt < 0
-                            ? formatMoney(Math.abs(amt))
-                            : "—"
-                          : amt > 0
-                            ? formatMoney(amt)
-                            : "—"}
+                        {!outflow ? formatMoney(Math.abs(amt)) : ""}
                       </td>
                     </tr>
                   );
@@ -803,45 +608,32 @@ export function PaperReconcilePanel({
         </div>
       </div>
 
-      {/* Reconciliation History (Completed & Reopened) */}
       <div className="card" data-testid="paper-reconcile-history-card">
         <div className="card-header">
-          <h2 className="card-title">
-            <History size={14} />
-            <span>Reconciliation History — {accountCode}</span>
-          </h2>
-          <span className="badge badge-neutral mono">
-            {countOf(historyItems.length, "statement")}
-          </span>
+          <h2 className="card-title">Past reconciliations</h2>
         </div>
+        {historyItems.length === 0 ? (
+          <div className="card-body cell-muted">No statements reconciled yet.</div>
+        ) : (
         <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
-                <th>Stmt Date</th>
+                <th>Statement</th>
                 <th>Reconciled by</th>
-                <th className="align-right">Ending Bal</th>
-                <th className="align-right">Cleared</th>
+                <th className="align-right">Ending balance</th>
+                <th className="align-right">Items cleared</th>
                 <th>Status</th>
                 <th className="align-right" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
-              {historyItems.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                    No locked statements yet for {accountCode}. Lock a balanced statement above to build audit history.
-                  </td>
-                </tr>
-              ) : (
-                historyItems.map((item) => {
+              {historyItems.map((item) => {
                   const isCompleted = item.status === "completed";
                   const busy = reopeningId === item.reconciliation_id;
                   return (
                     <tr key={item.reconciliation_id} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
-                      <td className="mono date-cell">
-                        {item.statement_date}
-                      </td>
+                      <td className="num date-cell">{formatShortDate(item.statement_date, true)}</td>
                       <td>
                         <div>{item.completed_by || "—"}</div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -859,8 +651,9 @@ export function PaperReconcilePanel({
                         {item.cleared_count}
                       </td>
                       <td>
-                        <span className={`badge ${isCompleted ? "badge-green" : "badge-amber"}`}>
-                          {isCompleted ? "Completed" : "Reopened"}
+                        <span className={`status-signal ${isCompleted ? "ok" : "warn"}`}>
+                          <span className="dot" />
+                          <span>{isCompleted ? "Reconciled" : "Reopened"}</span>
                         </span>
                       </td>
                       <td className="align-right">
@@ -868,7 +661,7 @@ export function PaperReconcilePanel({
                           primary={{
                             label: "PDF",
                             disabled: downloadingPdf,
-                            title: "Download Reconciliation PDF",
+                            title: "Download the reconciliation",
                             onClick: () =>
                               void handleDownloadPdf({
                                 statement_date: item.statement_date,
@@ -893,11 +686,11 @@ export function PaperReconcilePanel({
                       </td>
                     </tr>
                   );
-                })
-              )}
+                })}
             </tbody>
           </table>
         </div>
+        )}
       </div>
     </div>
   );

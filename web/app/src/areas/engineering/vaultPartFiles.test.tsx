@@ -29,7 +29,7 @@ describe("Drawings & Vault for one part", () => {
     );
 
     await screen.findByTestId("pdm-file-row-FILE-OWN-1");
-    expect(screen.getByTestId("pdm-filter-all").textContent).toBe("All (1)");
+    expect(screen.queryByTestId("pdm-filter-all")).toBeNull();
     expect(screen.queryByTestId("pdm-file-row-FILE-OTHER-1")).toBeNull();
 
     fireEvent.click(screen.getByLabelText("Only PRT-A"));

@@ -540,6 +540,6 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
       const column = screen.getByTestId(`board-column-${status.key}`);
       expect(within(column).getByText(status.name)).toBeInTheDocument();
     }
-    expect(within(screen.getByTestId("board-column-closed")).getByText("No issues")).toBeInTheDocument();
+    expect(screen.getByTestId("board-column-count-closed")).toHaveTextContent("0");
   });
 });

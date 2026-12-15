@@ -43,8 +43,11 @@ const S: Record<string, CSSProperties> = {
   dot: { width: 6, height: 6, borderRadius: "50%", flexShrink: 0 },
   sprintBar: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, padding: "7px 12px", borderRadius: "var(--radius-md)", border: "1px solid var(--line-default)", background: "var(--bg-subtle)" },
   boardWrap: { position: "relative", minWidth: 0 },
-  boardRow: { display: "flex", gap: 10, overflowX: "auto", paddingBottom: 8, alignItems: "stretch", maxWidth: "100%" },
-  column: { minWidth: 180, flex: "1 0 180px", minHeight: 540, background: "var(--bg-subtle)", borderRadius: 8, padding: 10, display: "flex", flexDirection: "column", gap: 8, transition: "border-color 110ms ease" },
+  boardRow: { display: "flex", gap: 10, overflowX: "auto", paddingBottom: 8, alignItems: "flex-start", maxWidth: "100%" },
+  // A stage holding issues takes the width; an empty one is a header that takes a drop.
+  column: { minWidth: 220, maxWidth: 380, flex: "1 0 220px", background: "var(--bg-subtle)", borderRadius: 8, padding: 10, display: "flex", flexDirection: "column", gap: 8, transition: "border-color 110ms ease" },
+  emptyColumn: { flex: "0 0 auto", minWidth: 112, background: "transparent", borderRadius: 8, padding: "8px 10px", display: "flex", flexDirection: "column", gap: 8, transition: "border-color 110ms ease" },
+  dropZone: { height: 56, borderRadius: 6, border: "1px dashed var(--line-control)" },
   card: { background: "var(--bg-elevated)", border: "1px solid var(--line-default)", borderRadius: 6, padding: "10px 11px", display: "flex", flexDirection: "column", gap: 6, cursor: "pointer", boxShadow: "var(--shadow-btn)" },
   // Key, type and priority wrap onto a second line rather than run into each other.
   cardHead: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 6, rowGap: 2, minWidth: 0 },
@@ -236,7 +239,8 @@ function BoardTab({
         <div ref={boardRowRef} onScroll={updateScrollCue} style={S.boardRow}>
           {columns.map((col) => {
             const atWipLimit = col.status.wip_limit != null && !col.wip_exceeded && col.issues.length === col.status.wip_limit;
-            const countLabel = col.status.wip_limit != null ? `WIP ${col.issues.length} / ${col.status.wip_limit}` : String(col.issues.length);
+            const empty = col.issues.length === 0;
+            const countLabel = col.status.wip_limit != null && !empty ? `${col.issues.length} / ${col.status.wip_limit}` : String(col.issues.length);
 
             return (
               <div
@@ -245,12 +249,12 @@ function BoardTab({
                 onDragOver={(e) => { if (!canWrite) return; e.preventDefault(); if (dragOverStatus !== col.status.key) setDragOverStatus(col.status.key); }}
                 onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOverStatus((cur) => (cur === col.status.key ? null : cur)); }}
                 onDrop={(e) => handleDrop(col, e)}
-                style={{ ...S.column, border: dragOverStatus === col.status.key ? "1px solid var(--accent)" : "1px solid var(--line-subtle)" }}
+                style={{ ...(empty ? S.emptyColumn : S.column), border: dragOverStatus === col.status.key ? "1px solid var(--accent)" : "1px solid var(--line-subtle)" }}
               >
                 <div style={{ ...S.between, padding: "2px 2px 4px", flexWrap: "nowrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                     <span style={{ width: 7, height: 7, borderRadius: "50%", background: statusCategoryColor(col.status.category, col.status.key), flexShrink: 0 }} />
-                    <span title={col.status.name} style={{ fontSize: "var(--fs-sm)", fontWeight: 600, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{col.status.name}</span>
+                    <span title={col.status.name} style={{ fontSize: "var(--fs-sm)", fontWeight: empty ? 500 : 600, color: empty ? "var(--ink-secondary)" : "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{col.status.name}</span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                     <span
@@ -269,8 +273,8 @@ function BoardTab({
                   </div>
                 </div>
 
-                {col.issues.length === 0 ? (
-                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-faint)", padding: "12px 4px", textAlign: "center" }}>No issues</div>
+                {empty ? (
+                  draggingKey && <div style={S.dropZone} />
                 ) : (
                   col.issues.map((issue) => {
                     const overdue = isIssueOverdue(issue.due_date, issue.status_category);
@@ -497,7 +501,7 @@ function BacklogGroup({
             onClick={() => { if (moveMenu.issue.sprint_id) onMoveSprint(moveMenu.issue, null); setMoveMenu(null); }}
           >
             <span>Backlog</span>
-            {!moveMenu.issue.sprint_id && <Check size={12} style={{ color: "var(--accent)" }} />}
+            {!moveMenu.issue.sprint_id && <Check size={12} style={{ color: "var(--accent-ink)" }} />}
           </button>
           {movableSprints.map((sp) => {
             const current = moveMenu.issue.sprint_id === sp.id;
@@ -510,7 +514,7 @@ function BacklogGroup({
                 onClick={() => { if (!current) onMoveSprint(moveMenu.issue, sp.id); setMoveMenu(null); }}
               >
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sp.name}</span>
-                {current && <Check size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />}
+                {current && <Check size={12} style={{ color: "var(--accent-ink)", flexShrink: 0 }} />}
               </button>
             );
           })}
@@ -731,11 +735,11 @@ export function IssuesView() {
     enabled: queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics", retry: false,
   });
 
-  useQueryErrorToast("Load issue projects", projectsQuery.error, queriesEnabled);
-  useQueryErrorToast("Load issue board", boardQuery.error, queriesEnabled && Boolean(activeProjectKey));
-  useQueryErrorToast("Load sprints", sprintsQuery.error, queriesEnabled && Boolean(activeProjectKey));
-  useQueryErrorToast("Query issues", issuesQuery.error, queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"));
-  useQueryErrorToast("Load issue metrics", metricsQuery.error, queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics");
+  useQueryErrorToast("issue projects", projectsQuery.error, queriesEnabled);
+  useQueryErrorToast("the issue board", boardQuery.error, queriesEnabled && Boolean(activeProjectKey));
+  useQueryErrorToast("sprints", sprintsQuery.error, queriesEnabled && Boolean(activeProjectKey));
+  useQueryErrorToast("issues", issuesQuery.error, queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"));
+  useQueryErrorToast("issue metrics", metricsQuery.error, queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics");
 
   const invalidateIssues = useCallback(() => { void queryClient.invalidateQueries({ queryKey: ["issues", activeTenant] }); }, [activeTenant, queryClient]);
 

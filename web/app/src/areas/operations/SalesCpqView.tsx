@@ -8,7 +8,6 @@ import {
   Calculator,
   Calendar,
   Check,
-  CheckCircle2,
   Download,
   Edit3,
   FileText,
@@ -18,7 +17,6 @@ import {
   Save,
   Search,
   Send,
-  ShieldAlert,
   ShieldCheck,
   ShoppingCart,
   Sliders,
@@ -87,7 +85,7 @@ import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 type SalesSubtab = "orders" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
 type OrdersFilter = "all" | "blocked" | "needs_review" | "ready" | "open" | "closed";
-type OrderSortColumn = "default" | "order" | "customer" | "po" | "plant" | "ship_date" | "status" | "total";
+type OrderSortColumn = "default" | "order" | "customer" | "plant" | "ship_date" | "status" | "total";
 
 interface OrderHubEscalation {
   id: string;
@@ -1390,7 +1388,7 @@ function extractLiveHanaSalesOrders(raw: Record<string, unknown> | undefined): L
         const prevType = String(edge.preceding_type ?? edge.vbtyp_v ?? "C");
         const nextDoc = String(edge.subsequent_doc ?? edge.vbeln ?? "");
         const nextType = String(edge.subsequent_type ?? edge.vbtyp_n ?? "J");
-        const qtyStr = edge.qty !== undefined ? `Qty ${String(edge.qty)}` : "VBFA hop";
+        const qtyStr = edge.qty !== undefined ? `Qty ${String(edge.qty)}` : "";
         pushNode(prevDoc, prevType, `Preceding ${prevType}`);
         pushNode(nextDoc, nextType, qtyStr);
       }
@@ -2439,12 +2437,12 @@ export function SalesCpqView() {
   });
 
   useQueryErrorToast(
-    "Sales orders",
+    "sales orders",
     salesOrdersQuery.error,
     liveAuthenticated && subtab === "orders",
   );
   useQueryErrorToast(
-    "HANA sales orders",
+    "SAP sales orders",
     hanaSalesQuery.error,
     liveAuthenticated && subtab === "hana-sd",
   );
@@ -2737,6 +2735,8 @@ export function SalesCpqView() {
   };
 
   // Exact counts for calm filter chips (scoped to active plant and department filters)
+  const noOrdersYet = salesOrderEntries.length === 0 && !(salesOrdersQuery.isLoading && isLiveServerConnected);
+  const manyOrders = salesOrderEntries.length > 8;
   const orderFilterCounts = useMemo(() => {
     let all = 0;
     let blocked = 0;
@@ -2777,6 +2777,13 @@ export function SalesCpqView() {
     openWorkOrdersQuery.data,
     unrestrictedAvailByPlantPart,
   ]);
+  const showOrderFilters =
+    manyOrders ||
+    [orderFilterCounts.blocked, orderFilterCounts.needsReview, orderFilterCounts.ready, orderFilterCounts.closed].filter(
+      (n) => n > 0,
+    ).length > 1 ||
+    ordersFilter !== "all" ||
+    ordersDeptFilter !== "all";
 
   const toggleOrdersSort = (col: OrderSortColumn) => {
     setOrdersSort((prev) => {
@@ -2843,9 +2850,6 @@ export function SalesCpqView() {
         const ca = resolveCustomerName(a.data.customer_id, a.data);
         const cb = resolveCustomerName(b.data.customer_id, b.data);
         return mult * ca.localeCompare(cb) || a.data.id.localeCompare(b.data.id);
-      }
-      if (ordersSort.col === "po") {
-        return mult * (a.data.customer_po ?? "").localeCompare(b.data.customer_po ?? "") || a.data.id.localeCompare(b.data.id);
       }
       if (ordersSort.col === "plant") {
         return mult * (a.data.plant_id ?? "").localeCompare(b.data.plant_id ?? "") || a.data.id.localeCompare(b.data.id);
@@ -3533,7 +3537,7 @@ export function SalesCpqView() {
           tone: "warn",
           title: `No approval request staged for ${blocksTarget.id}`,
           detail:
-            "Order holds are already released or cleared. Escalate to Finance in Escalations Hub for customer-level credit limit adjustments.",
+            "This order has no holds left. To change the customer's credit limit, escalate to Finance.",
         });
       } else {
         setStagedApprovalBanner(null);
@@ -3711,7 +3715,7 @@ export function SalesCpqView() {
         title: createdId
           ? `Created Escalation ${createdId}`
           : `Escalation created for ${activeSelectedOrder.id}`,
-        detail: `Routed to ${formatHubDepartmentLabel(escDept)} in the Escalations Hub.`,
+        detail: `Sent to ${formatHubDepartmentLabel(escDept)}.`,
       });
     } catch (err) {
       reportApiError(`Log escalation for ${activeSelectedOrder.id}`, err);
@@ -3923,7 +3927,7 @@ export function SalesCpqView() {
           : `Released MTO Work Order ${woId || ""}`.trim(),
         detail: isPlannedWo
           ? `Created Planned Work Order ${woId || "WO"} (ready for Production release) for line ${line.line_no} (${sku}).`
-          : `Line ${line.line_no} (${sku}) hydrated with configured BOM & routing.`,
+          : `Line ${line.line_no} (${sku}) is built to its own bill of materials and routing.`,
       });
     } catch (err) {
       reportApiError(`Release MTO work order for ${order.id} line ${line.line_no}`, err);
@@ -4548,8 +4552,7 @@ export function SalesCpqView() {
       setLiveMatrixTiers(mapped);
       pushToast({
         tone: "ok",
-        title: `Evaluated ${mapped.length} mutually exclusive price breaks`,
-        detail: `Part ${partId} Rev ${revision} pricing verified.`,
+        title: `Priced ${partId} Rev ${revision} at ${countOf(mapped.length, "quantity", "quantities")}`,
       });
     } catch (err) {
       reportApiError("Evaluate quote matrix", err);
@@ -5139,20 +5142,20 @@ export function SalesCpqView() {
         if (res.status === "verified") {
           pushToast({
             tone: "ok",
-            title: `3D Fit Verified — ${res.configured_sku ?? family.family_id}`,
+            title: `${res.configured_sku ?? family.family_id} fits`,
             detail: `${fmtCcy(res.unit_price, res.currency)} / ea · ${res.lead_days ?? "—"} day lead time`,
           });
         } else if (res.status === "blocked_by_geometry") {
           pushToast({
             tone: "warn",
-            title: "3D fit check found interference or clearance issues",
-            detail: "Review the fit findings below and adjust options before ordering.",
+            title: "Parts collide or sit too close in this configuration",
+            detail: "Change the options shown below before ordering.",
           });
         } else {
           pushToast({
             tone: "warn",
-            title: "Option combination is not allowed by product rules",
-            detail: res.error ?? "Review the rule messages below and adjust selections.",
+            title: "These options don't go together",
+            detail: res.error ?? "Change the options shown below.",
           });
         }
 
@@ -5163,10 +5166,10 @@ export function SalesCpqView() {
           title: `${family.name} (${res.configured_sku ?? "Unverified"})`,
           status:
             res.status === "verified"
-              ? { label: "3D Fit Verified", tone: "green" }
+              ? { label: "Fits", tone: "green" }
               : res.status === "blocked_by_geometry"
-                ? { label: "3D Fit Issue", tone: "red" }
-                : { label: "Rule Conflict", tone: "amber" },
+                ? { label: "Parts collide", tone: "red" }
+                : { label: "Options conflict", tone: "amber" },
           deepLink: `bomcad://${activeTenant}/operations/sales/configurator/${family.family_id}`,
           sections: [
             {
@@ -5426,11 +5429,11 @@ export function SalesCpqView() {
       if (isLiveServerConnected) {
         const resp = await bomcadApi.simulateHanaCreditRelease(activeTenant, order.vbeln, {
           release: true,
-          note: `Sandbox credit hold release for SO ${order.vbeln}`,
+          note: `Credit hold released for ${order.vbeln}`,
         });
         simulateHanaOrderReleasePreview(
           order.vbeln,
-          `Simulated UKM Credit Hold release on SO ${order.vbeln} (${order.customerName})`,
+          `Released the credit hold on ${order.vbeln} (${order.customerName})`,
         );
         await queryClient.invalidateQueries({ queryKey: ["hana-sales-orders", activeTenant] });
         await queryClient.invalidateQueries({ queryKey: ["hana-compare-source", activeTenant] });
@@ -5449,13 +5452,13 @@ export function SalesCpqView() {
       } else {
         simulateHanaOrderReleasePreview(
           order.vbeln,
-          `Simulated UKM Credit Hold release on SO ${order.vbeln} (${order.customerName})`,
+          `Released the credit hold on ${order.vbeln} (${order.customerName})`,
         );
-        if (order.lifsk) remainingBlocks.push(`Header Delivery Block LIFSK=${order.lifsk}`);
+        if (order.lifsk) remainingBlocks.push(`delivery block ${order.lifsk}`);
         for (const l of order.lines) {
-          if (l.deliveryBlock) remainingBlocks.push(`Line ${l.posnr} ${l.deliveryBlock}`);
+          if (l.deliveryBlock) remainingBlocks.push(`line ${Number(l.posnr)}: ${l.deliveryBlock.toLowerCase()}`);
         }
-        if (order.faksk) remainingBlocks.push(`Header Billing Block FAKSK=${order.faksk}`);
+        if (order.faksk) remainingBlocks.push(`billing block ${order.faksk}`);
         afterDeliveryEligible = !order.lifsk && remainingBlocks.length === 0;
       }
 
@@ -5463,20 +5466,20 @@ export function SalesCpqView() {
       if (afterDeliveryEligible && remainingBlocks.length === 0) {
         pushToast({
           tone: "ok",
-          title: `Credit hold released in sandbox for SO ${order.vbeln} — ready for delivery`,
-          detail: "All holds cleared · 1 local sandbox delta recorded (read-only vs. HANA).",
+          title: `Released the credit hold on ${order.vbeln}`,
+          detail: "Nothing else holds it; it can ship. SAP itself is unchanged.",
         });
       } else {
         pushToast({
           tone: "warn",
-          title: `Credit hold released for SO ${order.vbeln}, but other blocks remain`,
-          detail: `Not yet delivery-eligible. Remaining blocks: ${
-            remainingBlocks.length > 0 ? remainingBlocks.join(" · ") : "Delivery/billing hold still active"
-          } (1 local sandbox delta recorded, read-only vs. HANA).`,
+          title: `Released the credit hold on ${order.vbeln}`,
+          detail: `It still cannot ship: ${
+            remainingBlocks.length > 0 ? remainingBlocks.join("; ") : "a delivery or billing hold remains"
+          }.`,
         });
       }
     } catch (err) {
-      reportApiError(`Simulate credit release on SO ${order.vbeln}`, err);
+      reportApiError(`Releasing the credit hold on ${order.vbeln}`, err);
     } finally {
       setReleasingId(null);
     }
@@ -5575,17 +5578,17 @@ export function SalesCpqView() {
             ...(order.creditOverLimit
               ? [
                   {
-                    label: "UKMBP_CMS_SGM",
+                    label: "Credit",
                     value: isCreditReleased(order)
-                      ? "Released in Sandbox (Read-Only)"
-                      : `${order.creditOverLimit} over ${order.creditLimit ?? ""}`,
+                      ? "Hold released here"
+                      : `${order.creditOverLimit} over the ${order.creditLimit ?? ""} limit`,
                     mono: true,
                     tone: isCreditReleased(order) ? ("green" as const) : ("red" as const),
                   },
                 ]
               : []),
-            ...(order.lifsk ? [{ label: "Delivery Block (LIFSK)", value: order.lifsk, mono: true }] : []),
-            ...(order.faksk ? [{ label: "Billing Block (FAKSK)", value: order.faksk, mono: true }] : []),
+            ...(order.lifsk ? [{ label: "Delivery block", value: order.lifsk, mono: true }] : []),
+            ...(order.faksk ? [{ label: "Billing block", value: order.faksk, mono: true }] : []),
           ],
         },
       ],
@@ -5598,7 +5601,7 @@ export function SalesCpqView() {
       id: hop.docNumber,
       kind: `VBFA Hop ${hop.seq} · ${hop.docType}`,
       area: "operations",
-      title: `${hop.docType} ${hop.docNumber} (VBTYP ${hop.vbtyp})`,
+      title: `${hop.docType} ${hop.docNumber}`,
       status: {
         label: hop.status,
         tone: hop.status.toLowerCase().includes("block") ? "red" : "teal",
@@ -5620,8 +5623,7 @@ export function SalesCpqView() {
           title: "Document Flow Node",
           items: [
             { label: "Document Number", value: hop.docNumber, mono: true },
-            { label: "VBTYP Category", value: hop.vbtyp, mono: true },
-            { label: "SAP Table", value: hop.table, mono: true },
+
             { label: "Status", value: hop.status },
             { label: "Detail", value: hop.detail },
           ],
@@ -5640,7 +5642,7 @@ export function SalesCpqView() {
             <h1 className="page-title">Sales &amp; Orders</h1>
           </div>
           <div className="page-actions">
-            {subtab === "orders" && (
+            {subtab === "orders" && salesOrderEntries.length > 0 && (
               <div className="inline-metric">
                 <span>Open backlog ({orderKpis.openCount})</span>
                 <strong className="num">
@@ -5669,7 +5671,7 @@ export function SalesCpqView() {
               </button>
             )}
 
-            {subtab !== "quotes" && caps.can_write_sales && (
+            {subtab !== "quotes" && caps.can_write_sales && !(subtab === "orders" && noOrdersYet) && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -5703,7 +5705,7 @@ export function SalesCpqView() {
             onClick={() => selectSubtab("orders")}
           >
             <span>Orders</span>
-            <span className="tab-count">{salesOrderEntries.length}</span>
+            {salesOrderEntries.length > 0 && <span className="tab-count">{salesOrderEntries.length}</span>}
           </button>
 
           <button
@@ -5750,7 +5752,7 @@ export function SalesCpqView() {
               data-testid="sales-tab-hana"
               onClick={() => selectSubtab("hana-sd")}
             >
-              <span>SAP SD Sandbox</span>
+              <span>SAP Orders</span>
             </button>
           )}
         </div>
@@ -5805,7 +5807,7 @@ export function SalesCpqView() {
           data-testid="sales-orders-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
-          {/* Filter bar */}
+          {showOrderFilters && (
           <div className="filter-bar">
             <div className="chip-group" role="group" aria-label="Filter orders">
               {(
@@ -5816,7 +5818,9 @@ export function SalesCpqView() {
                   ["ready", "Ready to ship", orderFilterCounts.ready],
                   ["closed", "Shipped", orderFilterCounts.closed],
                 ] as const
-              ).map(([key, label, count]) => (
+              )
+                .filter(([key, , count]) => key === "all" || count > 0 || ordersFilter === key)
+                .map(([key, label, count]) => (
                 <button
                   key={key}
                   type="button"
@@ -5832,49 +5836,53 @@ export function SalesCpqView() {
               ))}
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <label className="table-search">
-                <Search size={13} />
-                <input
-                  type="text"
-                  value={ordersSearch}
-                  onChange={(e) => setOrdersSearch(e.target.value)}
-                  placeholder="Filter order, customer, PO"
-                  aria-label="Search sales orders"
-                />
-              </label>
+            <div className="ops-filter-fields">
+              {manyOrders && (
+                <label className="table-search">
+                  <Search size={13} />
+                  <input
+                    type="text"
+                    value={ordersSearch}
+                    onChange={(e) => setOrdersSearch(e.target.value)}
+                    placeholder="Find an order, customer or PO"
+                    aria-label="Find an order"
+                  />
+                </label>
+              )}
 
-              <select
-                className="select inline-select"
-                aria-label="Filter by department"
-                data-testid="orders-dept-filter"
-                value={ordersDeptFilter}
-                onChange={(e) => setOrdersDeptFilter(e.target.value)}
-              >
-                <option value="all">Dept: All</option>
-                <option value="Sales">Dept: Sales</option>
-                <option value="Finance">Dept: Finance</option>
-                <option value="Operations">Dept: Operations</option>
-                <option value="Engineering">Dept: Engineering</option>
-                <option value="Pricing">Dept: Pricing</option>
-                <option value="Master Data">Dept: Master Data</option>
-                <option value="Quality">Dept: Quality</option>
-              </select>
+              {orderFilterCounts.blocked + orderFilterCounts.needsReview > 0 && (
+                <select
+                  className="select inline-select"
+                  aria-label="Waiting on"
+                  data-testid="orders-dept-filter"
+                  value={ordersDeptFilter}
+                  onChange={(e) => setOrdersDeptFilter(e.target.value)}
+                >
+                  <option value="all">Waiting on anyone</option>
+                  <option value="Sales">Waiting on Sales</option>
+                  <option value="Finance">Waiting on Finance</option>
+                  <option value="Operations">Waiting on Operations</option>
+                  <option value="Engineering">Waiting on Engineering</option>
+                  <option value="Pricing">Waiting on Pricing</option>
+                  <option value="Master Data">Waiting on Master Data</option>
+                  <option value="Quality">Waiting on Quality</option>
+                </select>
+              )}
 
-              {livePlants.length > 1 && (
+              {manyOrders && livePlants.length > 1 && (
                 <select
                   className="select inline-select"
                   aria-label="Filter by plant"
                   value={ordersPlantFilter}
                   onChange={(e) => setOrdersPlantFilter(e.target.value)}
                 >
-                  <option value="all">Plant: All</option>
+                  <option value="all">Every plant</option>
                   {[...livePlants]
                     .map((p) => p.data.plant_id || p.id)
                     .sort((a, b) => a.localeCompare(b))
                     .map((pid) => (
                       <option key={pid} value={pid}>
-                        Plant: {pid}
+                        Plant {pid}
                       </option>
                     ))}
                 </select>
@@ -5895,80 +5903,65 @@ export function SalesCpqView() {
               )}
             </div>
           </div>
+          )}
 
-          {/* Compact Single-Line Hairline Sales Orders Table */}
           {salesOrdersQuery.isLoading && isLiveServerConnected ? (
             <div className="card">
-              <div className="card-body cell-muted">Loading customer sales orders…</div>
+              <div className="card-body cell-muted">Loading sales orders…</div>
+            </div>
+          ) : noOrdersYet ? (
+            <div className="ops-empty" data-testid="orders-empty">
+              <h2 className="ops-empty-title">No sales orders yet</h2>
+              <p className="ops-empty-text">
+                Enter an order when a customer buys, or turn an accepted quote into one. Each order shows what could
+                hold up its shipment.
+              </p>
+              {caps.can_write_sales && (
+                <div className="ops-empty-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    data-testid="new-sales-order-btn"
+                    onClick={() => {
+                      setEditingOrderEntry(null);
+                      setSoPrefill(null);
+                      setSoModalOpen(true);
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>New Sales Order</span>
+                  </button>
+                </div>
+              )}
             </div>
           ) : filteredOrderEntries.length === 0 ? (
-            <div className="card">
-              <div
-                className="card-body"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 12,
-                }}
-              >
-                <div>
-                  <div className="cell-focal">
-                    {salesOrderEntries.length === 0
-                      ? "No sales orders yet"
-                      : "No orders match your current filter"}
-                  </div>
-                  <div className="cell-muted" style={{ marginTop: 2 }}>
-                    {salesOrderEntries.length === 0
-                      ? "Create a new sales order, award a quote, or configure a 3D variant."
-                      : "Clear the search input or switch filter chips above to view all orders."}
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {salesOrderEntries.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn"
-                      data-testid="orders-empty-reset-filters-btn"
-                      onClick={() => {
-                        setOrdersFilter("all");
-                        setOrdersSearch("");
-                        setOrdersDeptFilter("all");
-                        setOrdersPlantFilter("all");
-                      }}
-                    >
-                      Show all orders
-                    </button>
-                  )}
-                  {salesOrderEntries.length === 0 && caps.can_write_sales && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => {
-                        setEditingOrderEntry(null);
-                        setSoPrefill(null);
-                        setSoModalOpen(true);
-                      }}
-                    >
-                      <Plus size={13} />
-                      <span>New Sales Order</span>
-                    </button>
-                  )}
-                  {canLogEscalation && (ordersFilter === "blocked" || !caps.can_write_sales) && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      data-testid="orders-empty-log-escalation-btn"
-                      onClick={() =>
-                        openNewEscalationInHub(ordersDeptFilter !== "all" ? ordersDeptFilter : "finance")
-                      }
-                    >
-                      <Plus size={13} />
-                      <span>Log escalation</span>
-                    </button>
-                  )}
-                </div>
+            <div className="ops-empty">
+              <p className="ops-empty-text">No orders match.</p>
+              <div className="ops-empty-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="orders-empty-reset-filters-btn"
+                  onClick={() => {
+                    setOrdersFilter("all");
+                    setOrdersSearch("");
+                    setOrdersDeptFilter("all");
+                    setOrdersPlantFilter("all");
+                  }}
+                >
+                  Show every order
+                </button>
+                {canLogEscalation && ordersFilter === "blocked" && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="orders-empty-log-escalation-btn"
+                    onClick={() => openNewEscalationInHub(ordersDeptFilter !== "all" ? ordersDeptFilter : "finance")}
+                  >
+                    <Plus size={13} />
+                    <span>Log escalation</span>
+                  </button>
+                )}
               </div>
             </div>
           ) : (
@@ -5982,10 +5975,9 @@ export function SalesCpqView() {
                   <colgroup>
                     <col style={{ width: 100 }} />
                     <col />
-                    <col style={{ width: 144 }} />
                     <col style={{ width: 52 }} />
                     <col style={{ width: 96 }} />
-                    <col style={{ width: 166 }} />
+                    <col style={{ width: 216 }} />
                     <col style={{ width: 98 }} />
                     <col style={{ width: 118 }} />
                   </colgroup>
@@ -5995,7 +5987,6 @@ export function SalesCpqView() {
                         [
                           ["order", "Order", ""],
                           ["customer", "Customer", ""],
-                          ["po", "Customer PO", ""],
                           ["plant", "Plant", ""],
                           ["ship_date", "Req. Ship", ""],
                           ["status", "Status", ""],
@@ -6050,7 +6041,7 @@ export function SalesCpqView() {
                           <span
                             className="badge badge-amber mono"
                             data-testid={`so-row-escalation-pill-${ord.id}`}
-                            title={`${openEscCount} open escalation${openEscCount === 1 ? "" : "s"} in Escalations Hub`}
+                            title={`${openEscCount} open escalation${openEscCount === 1 ? "" : "s"}`}
                             style={{
                               fontSize: "10.5px",
                               padding: "1px 6px",
@@ -6059,7 +6050,7 @@ export function SalesCpqView() {
                               whiteSpace: "nowrap",
                             }}
                           >
-                            {openEscCount} esc.
+                            Escalated{openEscCount > 1 ? ` ×${openEscCount}` : ""}
                           </span>
                         ) : null;
                       const topBlocker = cls.rowReadiness?.top_blocker_title;
@@ -6115,28 +6106,13 @@ export function SalesCpqView() {
                           >
                             {ord.id}
                           </td>
-                          <td
-                            className="cell-focal"
-                            title={custName}
-                            style={{
-                              maxWidth: 260,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {custName}
-                          </td>
-                          <td
-                            className="mono cell-muted nowrap"
-                            style={{
-                              fontSize: "12px",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                            }}
-                            title={ord.customer_po || undefined}
-                          >
-                            {ord.customer_po || "—"}
+                          <td title={custName} style={{ overflow: "hidden" }}>
+                            <div className="cell-focal cell-clip">{custName}</div>
+                            {ord.customer_po && (
+                              <div className="cell-muted cell-clip" style={{ fontSize: "11.5px" }}>
+                                PO <span className="mono">{ord.customer_po}</span>
+                              </div>
+                            )}
                           </td>
                           <td
                             className="mono cell-muted nowrap"
@@ -6194,12 +6170,11 @@ export function SalesCpqView() {
                                 {blockerSubline && (
                                   <div
                                     className="cell-muted"
-                                    title={blockerSubline}
                                     style={{
-                                      fontSize: "11px",
+                                      fontSize: "11.5px",
                                       lineHeight: 1.3,
                                       marginTop: 1,
-                                      overflowWrap: "anywhere",
+                                      whiteSpace: "normal",
                                     }}
                                   >
                                     {blockerSubline}
@@ -6233,12 +6208,11 @@ export function SalesCpqView() {
                                 {(topBlocker || cls.dateInvalid) && (
                                   <div
                                     className="cell-muted"
-                                    title={topBlocker || rowReviewTip}
                                     style={{
-                                      fontSize: "11px",
+                                      fontSize: "11.5px",
                                       lineHeight: 1.3,
                                       marginTop: 1,
-                                      overflowWrap: "anywhere",
+                                      whiteSpace: "normal",
                                     }}
                                   >
                                     {topBlocker || "Requested ship precedes order date"}
@@ -6587,7 +6561,7 @@ export function SalesCpqView() {
                               className="badge badge-amber mono"
                               style={{ fontSize: "10.5px", padding: "1px 6px", lineHeight: 1.35 }}
                             >
-                              {openEscCount} esc.
+                              Escalated{openEscCount > 1 ? ` ×${openEscCount}` : ""}
                             </span>
                           )}
                         </div>
@@ -6687,20 +6661,6 @@ export function SalesCpqView() {
                 })}
               </div>
 
-              <div className="table-footer">
-                <span>
-                  Showing {filteredOrderEntries.length} of {salesOrderEntries.length} orders ·{" "}
-                  {orderKpis.openCount} open ({orderKpis.blockedCount} blocked)
-                </span>
-                <span>
-                  {livePlants.length > 0
-                    ? `Plants ${livePlants
-                        .map((p) => p.data.plant_id || p.id)
-                        .sort((a, b) => a.localeCompare(b))
-                        .join(", ")}`
-                    : activeCompany}
-                </span>
-              </div>
             </div>
           )}
 
@@ -7486,7 +7446,7 @@ export function SalesCpqView() {
                                   Ready to ship
                                 </strong>{" "}
                                 <span style={{ color: "var(--ink-secondary)" }}>
-                                  — all stock, credit, and address checks passed.
+                                  — stock, credit and address are all in order.
                                 </span>
                               </div>
                             </div>
@@ -8349,7 +8309,7 @@ export function SalesCpqView() {
 
                       {orderHubEscalationsQuery.isLoading && activeOrderHubEscalations.length === 0 ? (
                         <div className="cell-muted" style={{ marginBottom: 10 }}>
-                          Loading linked Escalations Hub tickets…
+                          Loading escalations…
                         </div>
                       ) : activeOrderHubEscalations.length === 0 ? (
                         <div
@@ -8718,7 +8678,6 @@ export function SalesCpqView() {
           tenant={activeTenant}
           company={activeCompany}
           isLiveServerConnected={isLiveServerConnected}
-          showHanaTabs={profileConfig.showHanaTabs}
           customers={liveCustomers}
           focusCustomerId={focusCustomerId}
           onFocusConsumed={() => setFocusCustomerId(null)}
@@ -8788,7 +8747,7 @@ export function SalesCpqView() {
                     title: ticketId
                       ? `Created Finance Escalation ${ticketId}`
                       : `Created Finance escalation for ${custName}`,
-                    detail: "Logged in Escalations Hub for Finance account review.",
+                    detail: "Sent to Finance to review the account.",
                   });
                   if (ticketId) openEscalation(ticketId);
                 } catch (err) {
@@ -9612,7 +9571,7 @@ export function SalesCpqView() {
                           <td data-label="Material / pc" className="align-right money">{formatMoney(tier.materialUnit)}</td>
                           <td data-label="Machining / pc" className="align-right money">{formatMoney(tier.machiningUnit)}</td>
                           <td data-label="Outside / pc" className="align-right money">{formatMoney(tier.outsideUnit)}</td>
-                          <td data-label="Quoted Unit Price" className="align-right money" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                          <td data-label="Quoted Unit Price" className="align-right money" style={{ fontWeight: 700, color: "var(--accent-ink)" }}>
                             {formatMoney(tier.unitPrice)}
                           </td>
                           <td data-label="Extended Option Total" className="align-right money" style={{ fontWeight: 650 }}>
@@ -10109,7 +10068,7 @@ export function SalesCpqView() {
                                                     : "1px solid var(--border-hairline)",
                                                 background: isPicked ? "var(--accent-soft)" : "var(--bg-panel)",
                                                 color: isPicked
-                                                  ? "var(--accent)"
+                                                  ? "var(--accent-ink)"
                                                   : pruned
                                                     ? "var(--text-muted)"
                                                     : "var(--text-primary)",
@@ -10316,15 +10275,15 @@ export function SalesCpqView() {
                                 <ShieldCheck size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
                                 <div>
                                   <div className="blocker-banner-title">
-                                    3D Fit &amp; Rules Passed —{" "}
+                                    This configuration fits:{" "}
                                     <span className="mono" data-testid="configurator-sku">
                                       {configResult.configured_sku}
                                     </span>
                                   </div>
                                   <div className="blocker-banner-detail">
                                     {(configResult.fit_results ?? []).length > 0
-                                      ? `${(configResult.fit_results ?? []).length} clearance check${(configResult.fit_results ?? []).length === 1 ? "" : "s"} passed. Ready to quote or order.`
-                                      : "All configuration rules passed. Ready to quote or order."}
+                                      ? `Every clearance holds (${countOf((configResult.fit_results ?? []).length, "check")}). You can quote or order it.`
+                                      : "Every option works with the others. You can quote or order it."}
                                   </div>
                                 </div>
                               </div>
@@ -10364,8 +10323,8 @@ export function SalesCpqView() {
                                   <AlertTriangle size={15} style={{ color: "var(--status-red)" }} />
                                   <span className="blocker-banner-title">
                                     {configResult.status === "blocked_by_geometry"
-                                      ? "3D Fit Issue Found — Assembly Blocked"
-                                      : "Incompatible Option Combination"}
+                                      ? "Parts collide in this configuration"
+                                      : "These options don't go together"}
                                   </span>
                                 </div>
                                 {configResult.error && (
@@ -10599,7 +10558,7 @@ export function SalesCpqView() {
                             </div>
                             <div className="kpi-card" style={{ cursor: "default" }}>
                               <span className="kpi-label">Extended Price</span>
-                              <span className="kpi-value mono money" style={{ color: "var(--accent)" }}>
+                              <span className="kpi-value mono money" style={{ color: "var(--accent-ink)" }}>
                                 {configResult.extended_price
                                   ? fmtCcy(configResult.extended_price, configResult.currency)
                                   : "—"}
@@ -11182,64 +11141,65 @@ export function SalesCpqView() {
               <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
                 {hanaSalesQuery.isLoading
                   ? "Loading SAP HANA SD orders, pricing waterfalls, VBPA partners & VBFA flow…"
-                  : "No SAP HANA Sales Orders imported in this tenant snapshot."}
+                  : "No sales orders came across from SAP."}
               </div>
             </div>
           ) : (
             <>
-              {/* Order Selector Cards */}
-              <div className="grid-3">
-                {hanaOrders.map((order) => {
-                  const active = order.vbeln === selectedHanaOrder.vbeln;
-                  const released = isCreditReleased(order);
-                  return (
-                    <div
-                      key={order.vbeln}
-                      className={`kpi-card${active ? " selected" : ""}`}
-                      data-testid={`hana-so-card-${order.vbeln}`}
-                      onClick={() => {
-                        setSelectedOrderId(order.vbeln);
-                        const firstPosnr = order.lines[0]?.posnr ?? "000010";
-                        setSelectedHanaLinePosnr(firstPosnr);
-                        if (order.lines[0]) inspectHanaOrderLine(order, firstPosnr);
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <span className="mono" style={{ fontWeight: 700, fontSize: "var(--text-md)" }}>
-                          {order.auart === "RE" ? `RE ${order.vbeln}` : `SO ${order.vbeln}`}
-                        </span>
-                        <span className={`badge ${order.auart === "RE" ? "badge-orange" : "badge-teal"} mono`}>
-                          {order.auart === "RE" ? "RETURN (RE)" : `${order.company} · ${order.currency}`}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}>
-                        {order.customerName}
-                      </div>
-                      <div className="mono num" style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
-                        {order.orderNetTotal}
-                      </div>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
-                        {order.creditBlocked && !released && (
-                          <span className="badge badge-red">
-                            Credit {order.creditOverLimit ?? "Blocked"}
-                          </span>
-                        )}
-                        {(order.cmgst || order.creditBlocked) && released && (
-                          <span className="badge badge-green">Credit Released (Sandbox)</span>
-                        )}
-                        {order.lifsk && <span className="badge badge-orange">LIFSK {order.lifsk}</span>}
-                        {order.faksk && <span className="badge badge-amber">FAKSK {order.faksk}</span>}
-                        {order.kmatConfig && <span className="badge badge-blue">KMAT · 4-Party VBPA</span>}
-                        {order.returnInfo && (
-                          <span className="badge badge-orange">BWART 651 · ABGRU 04</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="card">
+                <div className="table-wrap">
+                  <table className="data-table stack-on-phone">
+                    <thead>
+                      <tr>
+                        <th>Order</th>
+                        <th>Customer</th>
+                        <th>Holding it up</th>
+                        <th className="align-right">Net</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {hanaOrders.map((order) => {
+                        const released = isCreditReleased(order);
+                        const holds = [
+                          order.creditBlocked && !released ? `credit (${order.creditOverLimit ?? "over the limit"})` : "",
+                          order.lifsk ? `delivery block ${order.lifsk}` : "",
+                          order.faksk ? `billing block ${order.faksk}` : "",
+                        ].filter(Boolean);
+                        return (
+                          <tr
+                            key={order.vbeln}
+                            className={order.vbeln === selectedHanaOrder.vbeln ? "selected" : undefined}
+                            data-testid={`hana-so-card-${order.vbeln}`}
+                            onClick={() => {
+                              setSelectedOrderId(order.vbeln);
+                              const firstPosnr = order.lines[0]?.posnr ?? "000010";
+                              setSelectedHanaLinePosnr(firstPosnr);
+                              if (order.lines[0]) inspectHanaOrderLine(order, firstPosnr);
+                            }}
+                          >
+                            <td className="lead-on-phone">
+                              <div className="mono" style={{ fontWeight: 600 }}>
+                                {order.vbeln}
+                              </div>
+                              <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                {order.auart === "RE" ? "Return" : order.kmatConfig ? "Made to order" : "Order"} · {order.company}
+                              </div>
+                            </td>
+                            <td data-label="Customer">{order.customerName}</td>
+                            <td data-label="Holding it up" style={{ color: holds.length > 0 ? "var(--err-ink)" : undefined }}>
+                              {holds.length > 0 ? holds.join(", ") : <span className="cell-muted">Nothing</span>}
+                            </td>
+                            <td data-label="Net" className="align-right money">
+                              {order.orderNetTotal}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
 
-              {/* Selected Order Header + Hold Badges + Honest Simulate Release */}
               <div className="card">
                 <div className="card-header">
                   <div>
@@ -11247,45 +11207,45 @@ export function SalesCpqView() {
                       <ShoppingCart size={14} />
                       <span>
                         {selectedHanaOrder.auart === "RE"
-                          ? `Return Order ${selectedHanaOrder.vbeln}`
-                          : `Sales Order ${selectedHanaOrder.vbeln}`}{" "}
-                        — {selectedHanaOrder.customerName}
+                          ? `Return ${selectedHanaOrder.vbeln}`
+                          : `Order ${selectedHanaOrder.vbeln}`}{" "}
+                        · {selectedHanaOrder.customerName}
                       </span>
                     </h2>
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
-                      VKORG {selectedHanaOrder.vkorg} · KNUMV {selectedHanaOrder.knumv}
-                      {selectedHanaOrder.vgbel ? ` · Ref Doc ${selectedHanaOrder.vgbel}` : ""}
-                      {selectedHanaOrder.zzEndUseProject
-                        ? ` · ZZ_END_USE_PROJECT=${selectedHanaOrder.zzEndUseProject}`
-                        : ""}
+                      Sold by {selectedHanaOrder.company}
+                      {selectedHanaOrder.vgbel ? ` · from ${selectedHanaOrder.vgbel}` : ""}
+                      {selectedHanaOrder.zzEndUseProject ? ` · project ${selectedHanaOrder.zzEndUseProject}` : ""}
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     {(selectedHanaOrder.cmgst || selectedHanaOrder.creditBlocked) &&
                       (isCreditReleased(selectedHanaOrder) ? (
-                        <span className="badge badge-green" data-testid="hana-credit-status-badge">
-                          <CheckCircle2 size={12} />
-                          <span>CREDIT RELEASED (SANDBOX)</span>
+                        <span className="status-signal ok" data-testid="hana-credit-status-badge">
+                          <span className="dot" />
+                          <span>Credit hold released</span>
                         </span>
                       ) : selectedHanaOrder.creditBlocked ? (
-                        <span className="badge badge-red" data-testid="hana-credit-status-badge">
-                          <ShieldAlert size={12} />
+                        <span className="status-signal err" data-testid="hana-credit-status-badge">
+                          <span className="dot" />
                           <span>
-                            CREDIT BLOCKED
+                            Credit hold
                             {selectedHanaOrder.creditOverLimit
-                              ? ` (${selectedHanaOrder.creditOverLimit} over ${selectedHanaOrder.creditLimit ?? ""})`
+                              ? `: ${selectedHanaOrder.creditOverLimit} over the ${selectedHanaOrder.creditLimit ?? ""} limit`
                               : ""}
                           </span>
                         </span>
                       ) : null)}
                     {selectedHanaOrder.lifsk && (
-                      <span className="badge badge-orange">
-                        DELIVERY BLOCK {selectedHanaOrder.lifsk}
+                      <span className="status-signal warn">
+                        <span className="dot" />
+                        <span>Delivery block {selectedHanaOrder.lifsk}</span>
                       </span>
                     )}
                     {selectedHanaOrder.faksk && (
-                      <span className="badge badge-amber">
-                        BILLING BLOCK {selectedHanaOrder.faksk}
+                      <span className="status-signal warn">
+                        <span className="dot" />
+                        <span>Billing block {selectedHanaOrder.faksk}</span>
                       </span>
                     )}
                     {(selectedHanaOrder.cmgst || selectedHanaOrder.creditBlocked) && (
@@ -11302,10 +11262,10 @@ export function SalesCpqView() {
                         <Unlock size={13} />
                         <span>
                           {isCreditReleased(selectedHanaOrder)
-                            ? "Credit Released"
+                            ? "Released"
                             : releasingId === selectedHanaOrder.vbeln
                               ? "Releasing…"
-                              : "Simulate Release"}
+                              : "Release credit hold"}
                         </span>
                       </button>
                     )}
@@ -11324,7 +11284,7 @@ export function SalesCpqView() {
                         <th className="align-right">Shipped</th>
                         <th className="align-right">Open</th>
                         <th className="align-right">Net Value</th>
-                        <th>Status / Tags</th>
+                        <th>Note</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -11360,28 +11320,17 @@ export function SalesCpqView() {
                             <td data-label="Net Value" className="align-right money" style={{ fontWeight: 700 }}>
                               {line.netValue}
                             </td>
-                            <td data-label="Status / Tags">
+                            <td data-label="Note">
                               <div className="no-strike" style={{ gap: 4, flexWrap: "wrap" }}>
                                 {line.rejectionCode && (
-                                  <span className="badge badge-red mono">{line.rejectionLabel}</span>
+                                  <span style={{ color: "var(--err-ink)" }}>{line.rejectionLabel}</span>
                                 )}
                                 {line.deliveryBlock && (
-                                  <span className="badge badge-orange mono">
+                                  <span style={{ color: "var(--warn-ink)" }}>
                                     {line.deliveryBlock}
                                   </span>
                                 )}
-                                {line.zzTagNo && (
-                                  <span className="badge badge-teal mono">
-                                    ZZ_TAG_NO={line.zzTagNo}
-                                  </span>
-                                )}
-                                {!line.rejectionCode && !line.deliveryBlock && !line.zzTagNo && (
-                                  <span
-                                    className={`badge ${isLineSelected ? "badge-teal" : "badge-green"}`}
-                                  >
-                                    {isLineSelected ? "Viewing Waterfall" : "Click for Waterfall"}
-                                  </span>
-                                )}
+                                {line.zzTagNo && <span className="cell-muted">Tag {line.zzTagNo}</span>}
                               </div>
                             </td>
                           </tr>
@@ -11443,24 +11392,19 @@ export function SalesCpqView() {
                 </div>
               )}
 
-              {/* Per-Line PRCD_ELEMENTS Pricing Waterfall + 4-Party VBPA Partner Strip */}
               <div className="grid-2">
                 <div className="card" data-testid="hana-pricing-waterfall">
                   <div className="card-header">
                     <h2 className="card-title">
                       <Layers size={14} />
                       <span>
-                        PRCD_ELEMENTS Pricing Waterfall (KNUMV {selectedHanaOrder.knumv}
-                        {activeHanaLine ? ` · Line ${activeHanaLine.posnr}` : ""})
+                        How the price is built{activeHanaLine ? `, line ${Number(activeHanaLine.posnr)}` : ""}
                       </span>
                     </h2>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      {activeHanaVprsCost && (
-                        <span className="badge badge-neutral mono">VPRS {activeHanaVprsCost}</span>
-                      )}
                       {activeHanaMarginPct && (
-                        <span className="badge badge-green mono num">
-                          VPRS Margin {activeHanaMarginPct} ({activeHanaMarginAmount})
+                        <span className="cell-muted num" style={{ fontSize: "var(--text-xs)" }}>
+                          Margin {activeHanaMarginPct} ({activeHanaMarginAmount}) on a cost of {activeHanaVprsCost}
                         </span>
                       )}
                     </div>
@@ -11470,8 +11414,8 @@ export function SalesCpqView() {
                       <thead>
                         <tr>
                           <th>Step</th>
-                          <th>Cond</th>
-                          <th>Condition Description</th>
+                          <th>Code</th>
+                          <th>What</th>
                           <th className="align-right">Rate</th>
                           <th className="align-right">Amount</th>
                         </tr>
@@ -11496,26 +11440,18 @@ export function SalesCpqView() {
                               <td className="mono num">{step.step}</td>
                               <td data-label="Cond" className="mono" style={{ fontWeight: 700 }}>
                                 {step.kschl}
-                                {step.statistical && (
-                                  <span
-                                    className="badge badge-neutral"
-                                    style={{ marginLeft: 5, textDecoration: "none", display: "inline-flex" }}
-                                  >
-                                    KSTAT=X
-                                  </span>
-                                )}
                                 {step.inactiveReason && (
                                   <span
                                     className="badge badge-amber mono"
                                     data-testid={`hana-cond-inactive-${step.kschl}`}
                                     style={{ marginLeft: 5, textDecoration: "none", display: "inline-flex" }}
-                                    title={`SAP KINAK=${step.inactiveReason} (Inactive condition excluded from totals)`}
+                                    title="Not counted in the price"
                                   >
                                     KINAK={step.inactiveReason}
                                   </span>
                                 )}
                               </td>
-                              <td data-label="Condition Description">{step.label}</td>
+                              <td data-label="What">{step.label}</td>
                               <td data-label="Rate" className="align-right mono num">{step.rate}</td>
                               <td data-label="Amount"
                                 className={`align-right money ${
@@ -11539,16 +11475,12 @@ export function SalesCpqView() {
                   </div>
                 </div>
 
-                {/* 4-Party VBPA Partner Strip */}
                 <div className="card" data-testid="hana-vbpa-strip">
                   <div className="card-header">
                     <h2 className="card-title">
                       <Users size={14} />
-                      <span>4-Party VBPA Partner Functions (AG / WE / RE / RG)</span>
+                      <span>Who buys, receives, is billed and pays</span>
                     </h2>
-                    <span className="badge badge-teal mono">
-                      {selectedHanaOrder.partners.length} roles
-                    </span>
                   </div>
                   <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {selectedHanaOrder.partners.map((p, idx) => (
@@ -11600,7 +11532,7 @@ export function SalesCpqView() {
                       >
                         <div>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span className="badge badge-teal mono">{p.parvw}</span>
+                            <span className="cell-muted mono">{p.parvw}</span>
                             <strong>{p.role}</strong>
                             <span
                               className="mono"
@@ -11638,7 +11570,7 @@ export function SalesCpqView() {
                   </div>
                   <div className="card-body kpi-grid">
                     <div className="kpi-card" style={{ cursor: "default" }}>
-                      <span className="kpi-label">Sales Area (VKORG / VTWEG / SPART)</span>
+                      <span className="kpi-label">Sales area</span>
                       <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
                         {selectedHanaOrder.customerSalesArea.vkorg} ·{" "}
                         {selectedHanaOrder.customerSalesArea.vtweg} ·{" "}
@@ -11868,18 +11800,14 @@ export function SalesCpqView() {
                 </div>
               )}
 
-              {/* Clickable VBFA Document Flow Graph */}
               <div className="card" data-testid="hana-vbfa-flow">
                 <div className="card-header">
                   <h2 className="card-title">
                     <GitBranch size={14} />
                     <span>
-                      VBFA Document Flow ({selectedHanaOrder.vbfaFlow.length}-Hop Clickable Chain)
+                      What happened to it
                     </span>
                   </h2>
-                  <span className="badge badge-neutral">
-                    Click any node to load SAP Lineage in Inspector
-                  </span>
                 </div>
                 <div className="card-body">
                   <div className="vbfa-chain">
@@ -11899,15 +11827,10 @@ export function SalesCpqView() {
                               gap: 4,
                             }}
                           >
-                            <span className="badge badge-teal mono">
-                              #{hop.seq} · {hop.vbtyp}
+                            <span className="cell-muted num" style={{ fontSize: "var(--text-xs)" }}>
+                              Step {hop.seq}
                             </span>
-                            <span
-                              className="mono"
-                              style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-                            >
-                              {hop.table}
-                            </span>
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>{hop.status}</span>
                           </div>
                           <div className="mono" style={{ fontWeight: 700, fontSize: "var(--text-sm)" }}>
                             {hop.docNumber}

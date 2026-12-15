@@ -470,6 +470,12 @@ function mapLiveWorkOrdersToJobs(
     });
 }
 
+const READINESS_SIGNAL: Record<string, string> = {
+  "badge-green": "ok",
+  "badge-amber": "warn",
+  "badge-red": "err",
+};
+
 export function ShopFloorMesView() {
   const {
     activeTenant,
@@ -676,11 +682,11 @@ export function ShopFloorMesView() {
     return map;
   }, [ecosQuery.data]);
 
-  useQueryErrorToast("Work orders", workOrdersQuery.error, liveAuthenticated);
-  useQueryErrorToast("Ops work orders", opsWorkOrdersQuery.error, liveAuthenticated, {
+  useQueryErrorToast("work orders", workOrdersQuery.error, liveAuthenticated);
+  useQueryErrorToast("work orders", opsWorkOrdersQuery.error, liveAuthenticated, {
     ignoreStatuses: [404, 405],
   });
-  useQueryErrorToast("MES executions", executionsQuery.error, liveAuthenticated, {
+  useQueryErrorToast("shop floor activity", executionsQuery.error, liveAuthenticated, {
     ignoreStatuses: [404, 405],
   });
 
@@ -955,6 +961,18 @@ export function ShopFloorMesView() {
       on_hold: jobs.filter((j) => j.status === "QA Hold" || j.rawStatus === "on_hold").length,
     };
   }, [jobs, todayIso, stockFallbackByPart, nonInventoryItemIds, isLiveServerConnected, stockLedgerQuery.data]);
+  const manyJobs = jobs.length > 8;
+  const woFilterChips: Array<[WoFilterPill, string, number]> = [
+    ["all", "All", cohvCounts.all],
+    ["rush", "Rush", cohvCounts.rush],
+    ["missing_parts", "Missing parts", cohvCounts.missing_parts],
+    ["running", "In progress", cohvCounts.running],
+    ["released", "Released", cohvCounts.released],
+    ["planned", "Planned", cohvCounts.planned],
+    ["overdue", "Overdue", cohvCounts.overdue],
+    ["on_hold", "Quality hold", cohvCounts.on_hold],
+  ];
+  const narrowingFilters = woFilterChips.filter(([key, , count]) => key !== "all" && count > 0 && count < jobs.length).length;
 
   const filteredSortedCohvJobs = useMemo(() => {
     const q = cohvSearch.trim().toLowerCase();
@@ -1020,25 +1038,25 @@ export function ShopFloorMesView() {
 
   const getComponentReadinessBadge = (job: MesJob): { label: string; badgeClass: string } => {
     if (job.components.length === 0) {
-      return { label: "No BOM", badgeClass: "badge-neutral" };
+      return { label: "No bill of materials", badgeClass: "badge-neutral" };
     }
     if (isJobFullyKitted(job)) {
-      return { label: "Kitted ✓", badgeClass: "badge-green" };
+      return { label: "Kitted", badgeClass: "badge-green" };
     }
     const missingCount = getJobMissingComponentsCount(job);
     if (missingCount > 0) {
-      return { label: `Missing ${missingCount}`, badgeClass: "badge-red" };
+      return { label: `${missingCount} missing`, badgeClass: "badge-red" };
     }
     if (isLiveServerConnected && stockLedgerQuery.data) {
-      return { label: "Ready", badgeClass: "badge-green" };
+      return { label: "In stock", badgeClass: "badge-green" };
     }
     const fullyIssued = job.components.filter(
       (c) => parseDecimal(c.qty_issued ?? "0") >= parseDecimal(c.qty_required),
     ).length;
     if (fullyIssued > 0) {
-      return { label: `Partial ${fullyIssued}/${job.components.length}`, badgeClass: "badge-amber" };
+      return { label: `${fullyIssued} of ${job.components.length} kitted`, badgeClass: "badge-amber" };
     }
-    return { label: `0/${job.components.length} kit`, badgeClass: isJobPlanned(job) ? "badge-amber" : "badge-neutral" };
+    return { label: "Not kitted", badgeClass: isJobPlanned(job) ? "badge-amber" : "badge-neutral" };
   };
 
   const handleBulkReleaseSelected = async () => {
@@ -2355,7 +2373,7 @@ export function ShopFloorMesView() {
     if (canPostStock) {
       if (planned) {
         overflow.push({
-          label: isBusy ? "Kitting…" : fullyKitted ? "Kitted ✓" : "Kit / Issue",
+          label: isBusy ? "Kitting…" : fullyKitted ? "Kitted" : "Kit",
           disabled: isBusy || fullyKitted,
           testId: `wo-kit-btn-${job.workOrderId}`,
           onClick: () => openKitWoModal(job),
@@ -2554,20 +2572,12 @@ export function ShopFloorMesView() {
           data-testid="wo-cohv-table"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
+          {(manyJobs || selectedCohvIds.size > 0 || cohvFilter !== "all" || narrowingFilters > 1) && (
           <div className="filter-bar">
             <div className="chip-group" role="group" aria-label="Filter work orders">
-              {(
-                [
-                  ["all", "All", cohvCounts.all],
-                  ["rush", "Rush", cohvCounts.rush],
-                  ["missing_parts", "Missing parts", cohvCounts.missing_parts],
-                  ["running", "In progress", cohvCounts.running],
-                  ["released", "Released", cohvCounts.released],
-                  ["planned", "Planned", cohvCounts.planned],
-                  ["overdue", "Overdue", cohvCounts.overdue],
-                  ["on_hold", "Quality hold", cohvCounts.on_hold],
-                ] as Array<[WoFilterPill, string, number]>
-              ).map(([key, label, count]) => (
+              {woFilterChips
+                .filter(([key, , count]) => key === "all" || count > 0 || cohvFilter === key)
+                .map(([key, label, count]) => (
                 <button
                   key={key}
                   type="button"
@@ -2582,18 +2592,21 @@ export function ShopFloorMesView() {
                 </button>
               ))}
             </div>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginLeft: "auto" }}>
-              <label className="table-search" style={{ width: 210, minWidth: 196 }}>
+            <div className="ops-filter-fields" style={{ flexWrap: "wrap" }}>
+              {manyJobs && (
+              <label className="table-search">
                 <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                 <input
                   type="search"
                   data-testid="wo-cohv-search"
-                  aria-label="Search work orders"
-                  placeholder="Search work orders…"
+                  aria-label="Find a work order"
+                  placeholder="Find a work order or part"
                   value={cohvSearch}
                   onChange={(e) => setCohvSearch(e.target.value)}
                 />
               </label>
+              )}
+              {manyJobs && (
               <button
                 type="button"
                 className="btn"
@@ -2614,6 +2627,7 @@ export function ShopFloorMesView() {
                       : "Priority"}
                 </span>
               </button>
+              )}
               {selectedCohvIds.size > 0 && (
                 <>
                   {canReleaseProduction && (
@@ -2625,7 +2639,7 @@ export function ShopFloorMesView() {
                       onClick={() => void handleBulkReleaseSelected()}
                     >
                       <Play size={12} />
-                      <span>Bulk Release ({selectedCohvIds.size})</span>
+                      <span>Release {selectedCohvIds.size}</span>
                     </button>
                   )}
                   {canEditPlanning && (
@@ -2638,7 +2652,7 @@ export function ShopFloorMesView() {
                         onClick={() => void handleBulkRushSelected()}
                       >
                         <Flame size={12} />
-                        <span>Rush ({selectedCohvIds.size})</span>
+                        <span>Rush {selectedCohvIds.size}</span>
                       </button>
                       <button
                         type="button"
@@ -2652,7 +2666,7 @@ export function ShopFloorMesView() {
                         }}
                       >
                         <CalendarClock size={12} />
-                        <span>Reschedule ({selectedCohvIds.size})</span>
+                        <span>Reschedule {selectedCohvIds.size}</span>
                       </button>
                     </>
                   )}
@@ -2664,12 +2678,13 @@ export function ShopFloorMesView() {
                     onClick={() => void handleBulkPrintTravelers()}
                   >
                     <Printer size={12} />
-                    <span>Print Travelers ({selectedCohvIds.size})</span>
+                    <span>Print {selectedCohvIds.size} travelers</span>
                   </button>
                 </>
               )}
             </div>
           </div>
+          )}
 
           {filteredSortedCohvJobs.length === 0 ? (
             <div
@@ -2684,7 +2699,7 @@ export function ShopFloorMesView() {
                 gap: 8,
               }}
             >
-              <span>No work orders match the selected filter.</span>
+              <span>No work orders match.</span>
               {(cohvFilter !== "all" || cohvSearch.trim()) && (
                 <button
                   type="button"
@@ -2694,26 +2709,24 @@ export function ShopFloorMesView() {
                     setCohvSearch("");
                   }}
                 >
-                  Clear filters
+                  Show every work order
                 </button>
               )}
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table data-table--compact" style={{ width: "100%", tableLayout: "fixed" }}>
+              <table className="data-table data-table--compact stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
                 <colgroup>
                   <col style={{ width: 26 }} />
-                  <col style={{ width: 100 }} />
+                  <col style={{ width: 132 }} />
                   <col />
-                  <col style={{ width: 84 }} />
-                  <col style={{ width: 96 }} />
-                  <col style={{ width: 54 }} />
-                  <col style={{ width: 44 }} />
-                  <col style={{ width: 56 }} />
-                  <col style={{ width: 78 }} />
+                  <col style={{ width: 100 }} />
                   <col style={{ width: 64 }} />
+                  <col style={{ width: 60 }} />
+                  <col style={{ width: 92 }} />
+                  <col style={{ width: 140 }} />
                   <col style={{ width: 96 }} />
-                  <col style={{ width: 176 }} />
+                  <col style={{ width: 150 }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -2736,15 +2749,13 @@ export function ShopFloorMesView() {
                     </th>
                     <th>Work Order</th>
                     <th>Part</th>
-                    <th>Rev</th>
                     <th>Sales Order</th>
-                    <th>Priority</th>
-                    <th className="align-right">Qty</th>
+                    <th className="align-right">Done</th>
                     <th>Due</th>
                     <th>Status</th>
-                    <th>Readiness</th>
+                    <th>Parts</th>
                     <th>Work Center</th>
-                    <th className="align-right">Actions</th>
+                    <th className="align-right" aria-label="Actions" />
                   </tr>
                 </thead>
                 <tbody>
@@ -2762,7 +2773,7 @@ export function ShopFloorMesView() {
                         data-testid={`wo-table-row-${job.workOrderId}`}
                         onClick={() => inspectJob(job)}
                       >
-                        <td onClick={(e) => e.stopPropagation()}>
+                        <td className="hide-on-phone" onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
                             data-testid={`wo-select-${job.workOrderId}`}
@@ -2778,67 +2789,45 @@ export function ShopFloorMesView() {
                             }}
                           />
                         </td>
-                        <td
-                          className="mono"
-                          style={{
-                            fontWeight: 600,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={job.workOrderId}
-                        >
-                          {job.workOrderId}
+                        <td className="lead-on-phone inline-on-phone" style={{ overflow: "hidden" }} title={job.workOrderId}>
+                          <div className="mono cell-clip" style={{ fontWeight: 600 }}>
+                            {job.workOrderId}
+                          </div>
+                          {job.isRush ? (
+                            <span className="rush-mark" data-testid={`wo-rush-pill-${job.workOrderId}`}>
+                              <Flame size={10} />
+                              <span>Rush</span>
+                            </span>
+                          ) : job.priority === "high" ? (
+                            <span style={{ fontSize: "var(--text-xs)", color: "var(--warn-ink)" }}>High priority</span>
+                          ) : null}
                         </td>
-                        <td
-                          className="mono"
-                          style={{
-                            fontWeight: 500,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={job.partId}
-                        >
-                          {job.partId}
-                        </td>
-                        <td
-                          className="num nowrap"
-                          style={{ overflow: "hidden" }}
-                          title={
-                            activeEco
-                              ? `Rev ${job.revision} · ${activeEco.ecoId}${activeEco.toRev ? ` → Rev ${activeEco.toRev}` : ""}`
-                              : `Rev ${job.revision}`
-                          }
-                        >
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%" }}>
-                            <span>Rev {job.revision}</span>
+                        <td className="lead-on-phone inline-on-phone" style={{ overflow: "hidden" }} title={job.partId}>
+                          <div className="mono cell-clip">{job.partId}</div>
+                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                            Rev {job.revision}
                             {activeEco && (
-                              <button
-                                type="button"
-                                className="badge badge-amber"
-                                data-testid={`wo-eco-link-${job.workOrderId}`}
-                                title={`Open ${activeEco.ecoId}${activeEco.toRev ? ` (→ Rev ${activeEco.toRev})` : ""} in Engineering Changes`}
-                                style={{
-                                  fontSize: 9.5,
-                                  padding: "0 4px",
-                                  flexShrink: 0,
-                                  border: "none",
-                                  cursor: "pointer",
-                                }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  emitNavHints({ "bomcad.eco.focusEcoId": activeEco.ecoId });
-                                  navigate("eng.eco");
-                                }}
-                              >
-                                ECO
-                              </button>
+                              <>
+                                {" · "}
+                                <button
+                                  type="button"
+                                  className="record-link"
+                                  data-testid={`wo-eco-link-${job.workOrderId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    emitNavHints({ "bomcad.eco.focusEcoId": activeEco.ecoId });
+                                    navigate("eng.eco");
+                                  }}
+                                >
+                                  {activeEco.toRev ? `Rev ${activeEco.toRev} coming` : activeEco.ecoId}
+                                </button>
+                              </>
                             )}
-                          </span>
+                          </div>
                         </td>
                         <td
-                          className="mono"
+                          data-label={job.salesOrderId ? "Sales order" : undefined}
+                          className={job.salesOrderId ? "mono" : "mono hide-on-phone"}
                           style={{
                             color: job.salesOrderId ? "var(--ink-secondary)" : "var(--ink-muted)",
                             overflow: "hidden",
@@ -2849,22 +2838,11 @@ export function ShopFloorMesView() {
                         >
                           {job.salesOrderId || "—"}
                         </td>
-                        <td className="nowrap">
-                          {job.isRush ? (
-                            <span className="rush-mark" data-testid={`wo-rush-pill-${job.workOrderId}`}>
-                              <Flame size={10} />
-                              <span>Rush</span>
-                            </span>
-                          ) : job.priority === "high" ? (
-                            <span className="badge badge-amber">High</span>
-                          ) : (
-                            <span className="cell-muted">Normal</span>
-                          )}
-                        </td>
-                        <td className="align-right num nowrap">
-                          {job.goodQty}/{job.targetQty}
+                        <td className="align-right num nowrap" data-label="Done">
+                          {job.goodQty} of {job.targetQty}
                         </td>
                         <td
+                          data-label="Due"
                           className="num date-cell nowrap"
                           title={overdue ? `${job.dueDate} (Overdue)` : job.dueDate || undefined}
                         >
@@ -2874,17 +2852,21 @@ export function ShopFloorMesView() {
                             {formatShortDate(job.dueDate)}
                           </span>
                         </td>
-                        <td className="nowrap">
+                        <td className="nowrap" data-label="Status">
                           <span className={`status-signal ${statusBadge.signalTone}`}>
                             <span className="dot" aria-hidden="true" />
                             <span>{statusBadge.label}</span>
                           </span>
                         </td>
-                        <td className="nowrap">
-                          <span className={`badge ${readiness.badgeClass} num`}>{readiness.label}</span>
+                        <td data-label="Parts">
+                          <span className={`status-signal ${READINESS_SIGNAL[readiness.badgeClass] ?? "neutral"}`}>
+                            <span className="dot" aria-hidden="true" />
+                            <span>{readiness.label}</span>
+                          </span>
                         </td>
                         <td
-                          className={job.station ? "mono" : "cell-muted"}
+                          data-label={job.station ? "Work center" : undefined}
+                          className={job.station ? "mono" : "cell-muted hide-on-phone"}
                           style={{
                             overflow: "hidden",
                             textOverflow: "ellipsis",
@@ -2894,7 +2876,7 @@ export function ShopFloorMesView() {
                         >
                           {job.station || "—"}
                         </td>
-                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                        <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
                           <RowActionMenu
                             primary={rowMenu.primary}
                             secondary={rowMenu.secondary}
@@ -2941,7 +2923,7 @@ export function ShopFloorMesView() {
               >
                 <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Wrench size={14} style={{ color: "var(--accent)" }} />
+                    <Wrench size={14} style={{ color: "var(--accent-ink)" }} />
                     <span className="mono" style={{ fontWeight: 700 }}>{job.workOrderId}</span>
                     <span>· {job.partId}</span>
                     {job.isRush && (
@@ -3802,7 +3784,7 @@ export function ShopFloorMesView() {
                           )}
                         </div>
                         {availEntry?.next_po_date && (
-                          <span className="mono" style={{ color: "var(--accent)" }}>
+                          <span className="mono" style={{ color: "var(--accent-ink)" }}>
                             Next PO: {availEntry.next_po_id ? `${availEntry.next_po_id} · ` : ""}
                             {availEntry.next_po_date} (+{availEntry.incoming_qty})
                           </span>

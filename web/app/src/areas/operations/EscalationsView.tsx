@@ -10,7 +10,6 @@ import {
   MessageSquare,
   Paperclip,
   Plus,
-  RefreshCw,
   Reply,
   Send,
   Upload,
@@ -191,19 +190,9 @@ function deptLabel(dept?: string | null): string {
   }
 }
 
-function deptBadgeClass(dept?: string | null): string {
-  switch ((dept ?? "").toLowerCase()) {
-    case "finance":
-      return "badge-orange";
-    case "engineering":
-      return "badge-blue";
-    case "operations":
-      return "badge-teal";
-    case "quality":
-      return "badge-amber";
-    default:
-      return "badge-neutral";
-  }
+function isPressingPriority(prio?: string | null): boolean {
+  const p = (prio ?? "").toLowerCase();
+  return p === "urgent" || p === "high" || p === "critical";
 }
 
 function priorityBadgeClass(prio?: string | null): string {
@@ -307,7 +296,7 @@ export function EscalationsView() {
   const queryClient = useQueryClient();
 
   const [department, setDepartment] = useState<DepartmentKey>("All");
-  const [statusMode, setStatusMode] = useState<"active" | "all" | "resolved">("active");
+  const [statusMode, setStatusMode] = useState<"active" | "resolved">("active");
   const [overdueOnly, setOverdueOnly] = useState(false);
   const [preOrderOnly, setPreOrderOnly] = useState(false);
 
@@ -437,13 +426,7 @@ export function EscalationsView() {
 
   const visibleItems = useMemo(() => {
     const raw = listData?.escalations ?? [];
-    if (statusMode === "active") {
-      return raw.filter((item) => !isTerminalEscalationStatus(item.status));
-    }
-    if (statusMode === "resolved") {
-      return raw.filter((item) => isTerminalEscalationStatus(item.status));
-    }
-    return raw;
+    return raw.filter((item) => isTerminalEscalationStatus(item.status) === (statusMode === "resolved"));
   }, [listData, statusMode]);
 
   const summaryItems = useMemo(
@@ -458,13 +441,7 @@ export function EscalationsView() {
 
   const statusScopedSummary = useMemo(() => {
     if (!summaryItems) return null;
-    if (statusMode === "active") {
-      return summaryItems.filter((item) => !isTerminalEscalationStatus(item.status));
-    }
-    if (statusMode === "resolved") {
-      return summaryItems.filter((item) => isTerminalEscalationStatus(item.status));
-    }
-    return summaryItems;
+    return summaryItems.filter((item) => isTerminalEscalationStatus(item.status) === (statusMode === "resolved"));
   }, [summaryItems, statusMode]);
 
   const deptCounts = useMemo(() => {
@@ -496,6 +473,7 @@ export function EscalationsView() {
   );
 
   const allCount = summaryItems ? summaryItems.length : (summary?.total ?? listData?.total ?? 0);
+  const nothingRaised = isLiveServerConnected && !listQuery.isLoading && !summaryQuery.isLoading && allCount === 0;
 
   const detail = detailQuery.data ?? null;
 
@@ -700,12 +678,12 @@ export function EscalationsView() {
       deepLink: `bomcad://${tenant}/operations/sales/escalations/${item.id}`,
       sections: [
         {
-          title: "Ticket & SLA",
+          title: "Escalation",
           items: [
-            { label: "Ticket ID", value: item.id, mono: true },
+            { label: "Number", value: item.id, mono: true },
             { label: "Department", value: deptLabel(item.department) },
             { label: "Priority", value: formatStatusLabel(item.priority) },
-            { label: "SLA", value: `${sla.text} (due ${formatTs(item.sla_due_at)})` },
+            { label: "Time left", value: `${sla.text} (due ${formatTs(item.sla_due_at)})` },
             {
               label: "Assignee",
               value:
@@ -758,7 +736,7 @@ export function EscalationsView() {
         <div className="page-header-left">
           <h1 className="page-title">Escalations</h1>
         </div>
-        {canMutateEscalations && (
+        {canMutateEscalations && !nothingRaised && (
           <div className="page-actions">
             <button
               type="button"
@@ -780,15 +758,12 @@ export function EscalationsView() {
       data-testid="escalations-view"
       style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
     >
-      {/* Department, Overdue, Pre-order, and Status Filter Bar */}
+      {!nothingRaised && (
       <div className="filter-bar">
         <div className="chip-group">
-          {DEPARTMENTS.map((dept) => {
+          {DEPARTMENTS.filter((dept) => dept.key === "All" || (deptCounts[dept.key] ?? 0) > 0 || department === dept.key).map((dept) => {
             const active = department === dept.key;
-            const count =
-              dept.key === "All"
-                ? totalCount
-                : deptCounts[dept.key] ?? 0;
+            const count = dept.key === "All" ? totalCount : deptCounts[dept.key] ?? 0;
             return (
               <button
                 key={dept.key}
@@ -797,139 +772,116 @@ export function EscalationsView() {
                 data-testid={`escalations-dept-${dept.key.toLowerCase()}`}
                 onClick={() => setDepartment(dept.key)}
               >
-                <span>{dept.label}</span>
+                <span>{dept.key === "All" ? "Every department" : dept.label}</span>
                 {count > 0 && <span className="num cell-muted">{count}</span>}
               </button>
             );
           })}
 
-          <button
-            type="button"
-            className={`filter-chip${overdueOnly ? " active" : ""}`}
-            data-testid="escalations-filter-overdue"
-            onClick={() => setOverdueOnly((v) => !v)}
-          >
-            <Clock size={12} />
-            <span>Overdue</span>
-            {(summary?.overdue_count ?? 0) > 0 && (
+          {((summary?.overdue_count ?? 0) > 0 || overdueOnly) && (
+            <button
+              type="button"
+              className={`filter-chip${overdueOnly ? " active" : ""}`}
+              data-testid="escalations-filter-overdue"
+              onClick={() => setOverdueOnly((v) => !v)}
+            >
+              <Clock size={12} />
+              <span>Overdue</span>
               <span className="num" style={{ color: "var(--err-ink)" }}>
-                {summary?.overdue_count}
+                {summary?.overdue_count ?? 0}
               </span>
-            )}
-          </button>
+            </button>
+          )}
 
-          <button
-            type="button"
-            className={`filter-chip${preOrderOnly ? " active" : ""}`}
-            data-testid="escalations-filter-preorder"
-            onClick={() => setPreOrderOnly((v) => !v)}
-          >
-            <span>Pre-order</span>
-            {(summary?.pre_order_count ?? 0) > 0 && (
-              <span className="num cell-muted">{summary?.pre_order_count}</span>
-            )}
-          </button>
+          {((summary?.pre_order_count ?? 0) > 0 || preOrderOnly) && (
+            <button
+              type="button"
+              className={`filter-chip${preOrderOnly ? " active" : ""}`}
+              data-testid="escalations-filter-preorder"
+              onClick={() => setPreOrderOnly((v) => !v)}
+            >
+              <span>Pre-order</span>
+              <span className="num cell-muted">{summary?.pre_order_count ?? 0}</span>
+            </button>
+          )}
         </div>
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <div className="segmented" role="group" aria-label="Escalation status filter">
-            <button
-              type="button"
-              className={statusMode === "active" ? "active" : undefined}
-              data-testid="escalations-status-open"
-              onClick={() => setStatusMode("active")}
-            >
-              <span>Active</span>
-              {activeCount > 0 && <span className="num cell-muted">{activeCount}</span>}
-            </button>
-            <button
-              type="button"
-              className={statusMode === "resolved" ? "active" : undefined}
-              data-testid="escalations-status-resolved"
-              onClick={() => setStatusMode("resolved")}
-            >
-              <span>Resolved</span>
-              {resolvedCount > 0 && <span className="num cell-muted">{resolvedCount}</span>}
-            </button>
-            <button
-              type="button"
-              className={statusMode === "all" ? "active" : undefined}
-              data-testid="escalations-status-all"
-              onClick={() => setStatusMode("all")}
-            >
-              <span>All</span>
-              {allCount > 0 && <span className="num cell-muted">{allCount}</span>}
-            </button>
-          </div>
+        <div className="segmented" role="group" aria-label="Open or resolved">
           <button
             type="button"
-            className="icon-btn bordered"
-            onClick={() => {
-              void listQuery.refetch();
-              void summaryQuery.refetch();
-            }}
-            disabled={listQuery.isFetching}
-            title="Refresh escalation queue"
+            className={statusMode === "active" ? "active" : undefined}
+            data-testid="escalations-status-open"
+            onClick={() => setStatusMode("active")}
           >
-            <RefreshCw size={13} />
+            <span>Open</span>
+            {activeCount > 0 && <span className="num cell-muted">{activeCount}</span>}
+          </button>
+          <button
+            type="button"
+            className={statusMode === "resolved" ? "active" : undefined}
+            data-testid="escalations-status-resolved"
+            onClick={() => setStatusMode("resolved")}
+          >
+            <span>Resolved</span>
+            {resolvedCount > 0 && <span className="num cell-muted">{resolvedCount}</span>}
           </button>
         </div>
       </div>
+      )}
 
-      {/* Escalations Queue Table */}
-      <div className="card">
+      <div className={isLiveServerConnected && !listQuery.isLoading && visibleItems.length > 0 ? "card" : undefined}>
         {!isLiveServerConnected ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-            Connect to your live workspace to view and triage cross-department escalations.
+            Connect to your company to see its escalations.
           </div>
         ) : listQuery.isLoading ? (
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-            Loading cross-department escalations…
+            Loading escalations…
           </div>
-        ) : visibleItems.length === 0 ? (
-          <div
-            className="card-body"
-            data-testid="escalations-empty-state"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: 12,
-              color: "var(--text-secondary)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0 }}>
-              <CheckCircle2 size={16} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
-              <div>
-                <div className="cell-focal">
-                  {statusMode === "active"
-                    ? `No active escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}`
-                    : statusMode === "resolved"
-                      ? `No resolved or closed escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}`
-                      : "No escalations match the current filters"}
-                </div>
-                <div className="cell-muted" style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
-                  Route credit holds, engineering questions, or delivery blockers to the right team with SLA tracking.
-                </div>
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              {(department !== "All" || overdueOnly || preOrderOnly || statusMode !== "active") && (
+        ) : nothingRaised ? (
+          <div className="ops-empty" data-testid="escalations-empty-state">
+            <h2 className="ops-empty-title">No escalations</h2>
+            <p className="ops-empty-text">
+              When a credit hold, an engineering question or a late delivery needs another team, raise it here. Everyone
+              sees who has it and how long they have to answer.
+            </p>
+            {canMutateEscalations && (
+              <div className="ops-empty-actions">
                 <button
                   type="button"
-                  className="btn"
-                  data-testid="escalations-empty-clear-filters-btn"
-                  onClick={() => {
-                    setDepartment("All");
-                    setOverdueOnly(false);
-                    setPreOrderOnly(false);
-                    setStatusMode("active");
-                  }}
+                  className="btn btn-primary"
+                  data-testid="escalations-new-btn"
+                  disabled={!isLiveServerConnected}
+                  onClick={() => setCreateOpen(true)}
                 >
-                  Clear filters
+                  <Plus size={14} />
+                  <span>New Escalation</span>
                 </button>
-              )}
+              </div>
+            )}
+          </div>
+        ) : visibleItems.length === 0 ? (
+          <div className="ops-empty" data-testid="escalations-filtered-empty">
+            <p className="ops-empty-text">
+              {statusMode === "resolved" ? "Nothing resolved" : "Nothing open"}
+              {department !== "All" ? ` in ${deptLabel(department)}` : ""}
+              {overdueOnly ? " that is overdue" : ""}
+              {preOrderOnly ? " before an order" : ""}.
+            </p>
+            <div className="ops-empty-actions">
+              <button
+                type="button"
+                className="btn"
+                data-testid="escalations-empty-clear-filters-btn"
+                onClick={() => {
+                  setDepartment("All");
+                  setOverdueOnly(false);
+                  setPreOrderOnly(false);
+                  setStatusMode("active");
+                }}
+              >
+                Show every open escalation
+              </button>
             </div>
           </div>
         ) : (
@@ -937,12 +889,12 @@ export function EscalationsView() {
             <table className="data-table stack-on-phone" data-testid="hub-escalations-table">
               <thead>
                 <tr>
-                  <th>Ticket &amp; Subject</th>
+                  <th>Escalation</th>
                   <th>Department</th>
                   <th>Priority</th>
                   <th>Status</th>
-                  <th>SLA</th>
-                  <th>Owner</th>
+                  <th>Time left</th>
+                  <th>Who has it</th>
                   <th className="align-right">Actions</th>
                 </tr>
               </thead>
@@ -957,12 +909,12 @@ export function EscalationsView() {
                       data-testid={`escalation-row-${item.id}`}
                       onClick={() => setSelectedId(item.id)}
                     >
-                      <td>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span className="mono" style={{ fontWeight: 700, fontSize: "12px" }}>
+                      <td className="lead-on-phone">
+                        <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+                          <span className="cell-focal">{item.title}</span>
+                          <span className="mono cell-muted" style={{ fontSize: "11.5px" }}>
                             {item.id}
                           </span>
-                          <span className="cell-focal">{item.title}</span>
                           {item.pre_order && <span className="badge badge-blue">Pre-order</span>}
                         </div>
                         <div
@@ -984,32 +936,30 @@ export function EscalationsView() {
                           </span>
                         </div>
                       </td>
-                      <td>
-                        <span className={`badge ${deptBadgeClass(item.department)}`}>
-                          {deptLabel(item.department)}
-                        </span>
+                      <td data-label="Department">{deptLabel(item.department)}</td>
+                      <td data-label="Priority">
+                        {isPressingPriority(item.priority) ? (
+                          <span className={`badge ${priorityBadgeClass(item.priority)}`}>
+                            {formatStatusLabel(item.priority)}
+                          </span>
+                        ) : (
+                          <span className="cell-muted">{formatStatusLabel(item.priority)}</span>
+                        )}
                       </td>
-                      <td>
-                        <span className={`badge ${priorityBadgeClass(item.priority)}`}>
-                          {formatStatusLabel(item.priority)}
-                        </span>
-                      </td>
-                      <td>
+                      <td data-label="Status">
                         <span className={`status-signal ${st.signal}`}>
                           <span className="dot" />
                           <span>{st.label}</span>
                         </span>
                       </td>
-                      <td>
-                        <span className={`status-signal ${sla.tone}`}>
+                      <td data-label="Time left">
+                        <span className={`status-signal ${sla.tone}`} style={{ fontWeight: 600 }}>
                           <span className="dot" />
-                          <span className="mono" style={{ fontSize: "11.5px" }}>
-                            {sla.text}
-                          </span>
+                          <span className="num">{sla.text}</span>
                         </span>
                       </td>
-                      <td>
-                        <div style={{ fontSize: "12.5px" }}>
+                      <td data-label="Who has it">
+                        <div style={{ fontWeight: 600 }}>
                           {item.assignee_user_name || (
                             <span className="cell-muted">
                               {item.assignee_role ? formatEnumLabel(item.assignee_role) : "Unassigned"}
@@ -1035,7 +985,7 @@ export function EscalationsView() {
                                   ]
                                 : [])(linkedRecord(item)),
                             {
-                              label: "Inspect in Side Panel",
+                              label: "Show details",
                               onClick: () => inspectTicket(item),
                             },
                           ]}

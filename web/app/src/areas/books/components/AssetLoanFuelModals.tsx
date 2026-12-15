@@ -264,11 +264,7 @@ export function RegisterFixedAssetModal({
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Registered ${name.trim() || "the asset"} (${formatMoney(basisNum)})`,
-        detail: `${methodLabel} · Recorded in preview mode.`,
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -650,11 +646,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
     const parsedIncomeLimit =
       incomeLimitTrimmed.length > 0 ? Math.max(0, parseDecimal(incomeLimitTrimmed)) : null;
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Posted ${yr} MACRS depreciation`,
-        detail: `${taxRegime === "obbba_2025" ? "OBBBA 2025 (100% Bonus)" : "TCJA Phase-Down"} · Recorded in preview mode.`,
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -682,8 +674,8 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       const carryforward = parseDecimal(String(res.section_179_carryforward ?? "0"));
       pushToast({
         tone: "ok",
-        title: `Posted ${yr} Depreciation: ${formatMoney(String(res.total_depreciation ?? "0"))}`,
-        detail: `Journal ${String(res.journal_entry_id ?? "already posted")} · Cr 1590 Accum Depr.${carryforward > 0 ? ` · §179 carryforward ${formatMoney(carryforward)}` : ""}`,
+        title: `Posted ${formatMoney(String(res.total_depreciation ?? "0"))} of ${yr} depreciation`,
+        detail: carryforward > 0 ? `${formatMoney(carryforward)} of Section 179 carries forward` : undefined,
       });
       onClose();
     } catch (err) {
@@ -840,11 +832,7 @@ export function DisposeAssetModal({ open, onClose, asset }: DisposeAssetModalPro
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Disposed of ${asset.name} for Form 4797 (${formatMoney(saleProceeds)})`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -1152,11 +1140,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Registered the ${lenderName.trim() || "new"} ${loanKind === "operating_loc" ? "operating line of credit" : "term loan"}`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -1187,8 +1171,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Register Equipment Loan or Operating LOC"
-      subtitle="Term loans, real estate mortgages, and revolving operating lines of credit"
+      title="Add a loan"
       width="md"
       testId="register-loan-drawer"
       footer={
@@ -1204,15 +1187,19 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
             data-testid="submit-register-loan-btn"
           >
             <Landmark size={13} />
-            <span>{submitting ? "Registering…" : "Register Loan / LOC"}</span>
+            <span>{submitting ? "Adding…" : "Add loan"}</span>
           </button>
         </>
       }
     >
-      <form id="register-loan-form" onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div className="form-grid">
+      <form id="register-loan-form" onSubmit={(e) => void handleSubmit(e)} className="books-drawer-form">
+        <div className="books-check-lead">
           <div className="field">
-            <label htmlFor="ln-kind">Facility Type</label>
+            <label htmlFor="ln-lender">Lender</label>
+            <input id="ln-lender" className="input" placeholder="e.g. Farm Credit Services" value={lenderName} onChange={(e) => setLenderName(e.target.value)} required />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-kind">Kind</label>
             <select
               id="ln-kind"
               className="select"
@@ -1227,86 +1214,99 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
                 setIsMortgage(isMortgageAccountOption(nextLiab, liabilityAccountOptions));
               }}
             >
-              <option value="term_loan">Equipment / Term Loan</option>
-              <option value="operating_loc">Revolving Operating Line of Credit (LOC)</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="ln-lender">Lender Name</label>
-            <input id="ln-lender" className="input" placeholder="e.g. Farm Credit Services / John Deere Financial" value={lenderName} onChange={(e) => setLenderName(e.target.value)} required />
-          </div>
-          <div className="field">
-            <label htmlFor="ln-gl">Liability GL Account</label>
-            <select
-              id="ln-gl"
-              className="select mono"
-              value={liabilityAccount}
-              onChange={(e) => {
-                const nextCode = e.target.value;
-                setLiabilityAccount(nextCode);
-                setLiabilityAccountTouched(true);
-                setMortgageTouched(false);
-                setIsMortgage(isMortgageAccountOption(nextCode, liabilityAccountOptions));
-              }}
-            >
-              {liabilityAccountOptions.map((opt) => (
-                <option key={opt.code} value={opt.code}>{opt.label}</option>
-              ))}
+              <option value="term_loan">Loan</option>
+              <option value="operating_loc">Line of credit</option>
             </select>
           </div>
         </div>
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="ln-principal">Starting Principal ($)</label>
-            <input id="ln-principal" className="input mono num" placeholder={loanKind === "operating_loc" ? "e.g. 0.00" : "e.g. 75000.00"} value={originalPrincipal} onChange={(e) => setOriginalPrincipal(e.target.value)} required={loanKind === "term_loan"} data-testid="register-loan-principal-input" />
+            <label htmlFor="ln-principal">{loanKind === "operating_loc" ? "Owed on it today" : "Amount borrowed"}</label>
+            <input
+              id="ln-principal"
+              className="input num"
+              inputMode="decimal"
+              placeholder={loanKind === "operating_loc" ? "e.g. 0.00" : "e.g. 75000.00"}
+              value={originalPrincipal}
+              onChange={(e) => setOriginalPrincipal(e.target.value)}
+              required={loanKind === "term_loan"}
+              data-testid="register-loan-principal-input"
+            />
           </div>
           {loanKind === "operating_loc" && (
             <div className="field">
-              <label htmlFor="ln-limit">LOC Credit Limit ($)</label>
-              <input id="ln-limit" className="input mono num" placeholder="e.g. 250000.00" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} required data-testid="register-loan-limit-input" />
+              <label htmlFor="ln-limit">Credit limit</label>
+              <input id="ln-limit" className="input num" inputMode="decimal" placeholder="e.g. 250000.00" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} required data-testid="register-loan-limit-input" />
             </div>
           )}
           <div className="field">
-            <label htmlFor="ln-apr">APR (%)</label>
-            <input id="ln-apr" className="input mono num" placeholder="e.g. 6.75" value={aprPercent} onChange={(e) => setAprPercent(e.target.value)} required data-testid="register-loan-apr-input" />
-          </div>
-          <div className="field">
-            <label htmlFor="ln-freq">Payment Frequency</label>
-            <select id="ln-freq" className="select" value={paymentFrequency} onChange={(e) => setPaymentFrequency(e.target.value)}>
-              <option value="monthly">Monthly</option>
-              <option value="quarterly">Quarterly</option>
-              <option value="semi_annual">Semi-Annual</option>
-              <option value="annual">Annual</option>
-            </select>
+            <label htmlFor="ln-apr">Interest rate (APR %)</label>
+            <input
+              id="ln-apr"
+              className="input num"
+              inputMode="decimal"
+              placeholder="e.g. 6.75"
+              value={aprPercent}
+              onChange={(e) => setAprPercent(e.target.value)}
+              required
+              data-testid="register-loan-apr-input"
+            />
           </div>
         </div>
 
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="ln-orig">Origination Date</label>
-            <input id="ln-orig" type="date" className="input mono" value={originationDate} onChange={(e) => setOriginationDate(e.target.value)} required />
+            <label htmlFor="ln-freq">Payments</label>
+            <select id="ln-freq" className="select" value={paymentFrequency} onChange={(e) => setPaymentFrequency(e.target.value)}>
+              <option value="monthly">Monthly</option>
+              <option value="quarterly">Quarterly</option>
+              <option value="semi_annual">Twice a year</option>
+              <option value="annual">Yearly</option>
+            </select>
           </div>
           <div className="field">
-            <label htmlFor="ln-mat">Maturity Date</label>
-            <input id="ln-mat" type="date" className="input mono" value={maturityDate} onChange={(e) => setMaturityDate(e.target.value)} required />
+            <label htmlFor="ln-orig">Starts</label>
+            <input id="ln-orig" type="date" className="input" value={originationDate} onChange={(e) => setOriginationDate(e.target.value)} required />
+          </div>
+          <div className="field">
+            <label htmlFor="ln-mat">Ends</label>
+            <input id="ln-mat" type="date" className="input" value={maturityDate} onChange={(e) => setMaturityDate(e.target.value)} required />
           </div>
         </div>
 
         <div className="field">
-          <label htmlFor="ln-proc">Origination Proceeds GL (Optional)</label>
-          <select id="ln-proc" className="select mono" data-testid="register-loan-proceeds-select" value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}>
-            <option value="">Register Only — Already Booked / Opening Balance</option>
-            {proceedsAccountOptions.map((opt) => (
+          <label htmlFor="ln-gl">Loan account</label>
+          <select
+            id="ln-gl"
+            className="select"
+            value={liabilityAccount}
+            onChange={(e) => {
+              const nextCode = e.target.value;
+              setLiabilityAccount(nextCode);
+              setLiabilityAccountTouched(true);
+              setMortgageTouched(false);
+              setIsMortgage(isMortgageAccountOption(nextCode, liabilityAccountOptions));
+            }}
+          >
+            {liabilityAccountOptions.map((opt) => (
               <option key={opt.code} value={opt.code}>{opt.label}</option>
             ))}
           </select>
-          <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", lineHeight: 1.4 }}>
-            Leave as Register Only if this loan is an existing balance or proceeds were already recorded in your checkbook; select a bank account only when booking new cash proceeds.
-          </span>
         </div>
 
-        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div className="field">
+          <label htmlFor="ln-proc">Where the money went</label>
+          <select id="ln-proc" className="select" data-testid="register-loan-proceeds-select" value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}>
+            <option value="">Nowhere new — an existing loan, or already in the checkbook</option>
+            {proceedsAccountOptions.map((opt) => (
+              <option key={opt.code} value={opt.code}>Deposited in {opt.label}</option>
+            ))}
+          </select>
+          <span className="cell-muted">Choose a bank account only when the loan money is arriving now and isn't recorded yet.</span>
+        </div>
+
+        <label className="books-check-line">
           <input
             id="ln-mortgage"
             type="checkbox"
@@ -1317,19 +1317,12 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
               setMortgageTouched(true);
             }}
           />
-          <span>Farm / Real Estate Mortgage (Form 1098 / Line 21a)</span>
+          <span>A farm or real estate mortgage, reported on Form 1098</span>
         </label>
 
         <div className="field">
-          <label htmlFor="ln-notes">Notes (Optional)</label>
-          <input
-            id="ln-notes"
-            className="input"
-            data-testid="register-loan-notes-input"
-            placeholder="e.g. Collateral description, legal tract, or Form 1098 lender reference"
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-          />
+          <label htmlFor="ln-notes">What it's for</label>
+          <input id="ln-notes" className="input" data-testid="register-loan-notes-input" placeholder="e.g. Tractor and sprayer, 60 months" value={notes} onChange={(e) => setNotes(e.target.value)} />
         </div>
       </form>
     </DrawerModal>
@@ -1360,7 +1353,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
   const [principalOverride, setPrincipalOverride] = useState("");
   const [interestOverride, setInterestOverride] = useState("");
   const [useActual365, setUseActual365] = useState(false);
-  const [drawAmount, setDrawAmount] = useState("25000.00");
+  const [drawAmount, setDrawAmount] = useState("");
   const [bankAccount, setBankAccount] = useState("1100");
   const [memo, setMemo] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -1397,14 +1390,7 @@ export function LoanActivityModal({ open, onClose, loan }: LoanActivityModalProp
     if (!loan || tab === "amortization") return;
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title:
-          tab === "pay"
-            ? `Posted the ${loan.lender} loan payment (${formatMoney(totalPayment)})`
-            : `Posted the ${loan.lender} line of credit draw (${formatMoney(drawAmount)})`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }
@@ -1736,11 +1722,7 @@ export function RecordFuelPurchaseModal({
     };
 
     if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Logged ${gallons} gal fuel purchase (Est. Form 4136 credit ${formatMoney(estimatedCredit)})`,
-        detail: "Recorded in preview mode.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       onClose();
       return;
     }

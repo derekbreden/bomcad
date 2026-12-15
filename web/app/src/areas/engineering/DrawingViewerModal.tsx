@@ -1286,7 +1286,7 @@ export function DrawingViewerModal({
                       {selectedBalloonId ? `Edit Balloon #${draftBalloonNo}` : "Place / Add Inspection Balloon"}
                     </strong>
                     {draftX !== null && draftY !== null && (
-                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--accent)" }}>
+                      <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--accent-ink)" }}>
                         ({draftX.toFixed(1)}%, {draftY.toFixed(1)}%)
                       </span>
                     )}

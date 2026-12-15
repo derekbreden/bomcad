@@ -1,0 +1,134 @@
+import { useEffect } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AppStateProvider, useAppState } from "../state/AppStateContext";
+import { WelcomeSetupView } from "./WelcomeSetupView";
+import { jsonResp, makeTenant, type CapturedRequest } from "../test/liveView";
+
+function serve(status: Record<string, unknown>, requests: CapturedRequest[]) {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const body = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+    const method = init?.method ?? "GET";
+    requests.push({ method, path: url.pathname, search: url.search, body });
+    if (url.pathname === "/api/status") return jsonResp({ ok: true, data: { status: "ok", ...status } });
+    if (url.pathname === "/api/tenants" && method === "POST") {
+      return jsonResp({
+        ok: true,
+        data: { slug: body.slug, coa_accounts_seeded: 42, health: makeTenant(body.slug, body.business_profile) },
+      });
+    }
+    if (url.pathname === "/api/tenants/seed-sample") {
+      return jsonResp({ ok: true, data: { slug: "cedar-ridge-orchard", health: makeTenant("cedar-ridge-orchard", "ag_farm") } });
+    }
+    if (url.pathname === "/api/tenants") return jsonResp({ ok: true, data: { tenants: [] } });
+    if (url.pathname === "/api/auth/me") {
+      return jsonResp({ ok: true, data: { email: "ana@prairiefab.test", display_name: "Ana Ortiz" } });
+    }
+    return jsonResp({ ok: true, data: {} });
+  });
+}
+
+function Harness({ mode, firstPerson }: { mode: "auth" | "onboarding"; firstPerson: boolean }) {
+  const { setNeedsSetup } = useAppState();
+  useEffect(() => {
+    setNeedsSetup(firstPerson);
+  }, [firstPerson, setNeedsSetup]);
+  return <WelcomeSetupView mode={mode} />;
+}
+
+function renderWelcome(mode: "auth" | "onboarding", firstPerson = false) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <AppStateProvider>
+        <Harness mode={mode} firstPerson={firstPerson} />
+      </AppStateProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("first run", () => {
+  it("asks a team server's first person only for the administrator account", async () => {
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "multi_user", loopback_enabled: false, needs_setup: true }, requests);
+    renderWelcome("auth", true);
+
+    expect(await screen.findByRole("heading", { name: "Create the administrator account" })).toBeInTheDocument();
+    expect(screen.queryByText(/New here/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("welcome-token-disclosure")).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/on your computer/i);
+
+    fireEvent.change(screen.getByLabelText("Your name"), { target: { value: "Ana Ortiz" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ana@prairiefab.test" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path === "/api/auth/register" && r.method === "POST")).toBe(true);
+      expect(requests.some((r) => r.path === "/api/auth/login" && r.method === "POST")).toBe(true);
+    });
+    expect(requests.find((r) => r.path === "/api/auth/register")?.body).toMatchObject({
+      email: "ana@prairiefab.test",
+      display_name: "Ana Ortiz",
+    });
+  });
+
+  it("signs in by default once the server has people, with account creation and tokens one step away", async () => {
+    serve({ auth_mode: "multi_user", loopback_enabled: false, needs_setup: false }, []);
+    renderWelcome("auth");
+
+    expect(await screen.findByRole("heading", { name: "Sign in to Bomcad" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Your name")).not.toBeInTheDocument();
+    expect(screen.getByTestId("welcome-token-disclosure")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New here? Create an account" }));
+    expect(screen.getByRole("heading", { name: "Create an account" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Your name")).toBeInTheDocument();
+  });
+
+  it("starts with two choices and creates a company from its name and what it does", async () => {
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+
+    expect(screen.getByRole("heading", { name: "Start with your company or a sample" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Company name")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("seed-sample-ag_farm")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("onboarding-choice-own"));
+    fireEvent.change(screen.getByLabelText("Company name"), { target: { value: "Prairie Fab" } });
+    fireEvent.click(screen.getByTestId("onboarding-profile-cnc_job_shop"));
+    expect(screen.getByTestId("onboarding-profile-cnc_job_shop")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+
+    await waitFor(() => {
+      expect(requests.some((r) => r.path === "/api/tenants" && r.method === "POST")).toBe(true);
+    });
+    expect(requests.find((r) => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+      slug: "prairie-fab",
+      legal_name: "Prairie Fab",
+      business_profile: "cnc_job_shop",
+    });
+  });
+
+  it("opens a sample company from the second choice and can step back", async () => {
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+
+    fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
+    expect(screen.getAllByRole("button", { name: /Cedar Ridge Orchard|SunPulse|Redstone|Sparkline|Midwest/ })).toHaveLength(5);
+    fireEvent.click(screen.getByTestId("onboarding-back"));
+    expect(screen.getByTestId("onboarding-choice-own")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
+    fireEvent.click(screen.getByTestId("seed-sample-ag_farm"));
+    await waitFor(() => {
+      expect(requests.find((r) => r.path === "/api/tenants/seed-sample")?.body).toMatchObject({ sample: "ag_farm" });
+    });
+  });
+});

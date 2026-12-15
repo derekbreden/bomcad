@@ -97,7 +97,7 @@ export function OpsOverviewView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Operations overview", overviewQuery.error, liveAuthenticated);
+  useQueryErrorToast("the operations overview", overviewQuery.error, liveAuthenticated);
 
   const companiesQuery = useQuery({
     queryKey: ["master", activeTenant, "companies"],

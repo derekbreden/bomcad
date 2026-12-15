@@ -209,10 +209,11 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     const row = screen.getByText("PRT-SHAFT-90").closest("tr")!;
     expect(row.textContent).toContain("RW-01");
-    expect(row.textContent).toMatch(/Critical/i);
+    expect(row.previousElementSibling?.textContent).toContain("Critical · 1 part");
+    expect(row.textContent).not.toMatch(/Critical/i);
     expect(row.textContent).toContain("3 orders · 36 ea");
-    expect(row.textContent).toContain("Shortage · 2");
-    expect(row.textContent).not.toContain("G7 Shortage");
+    expect(row.textContent).toContain("Short ×2");
+    expect(row.textContent).not.toContain("G7");
 
     fireEvent.click(screen.getByRole("tab", { name: /^What-if$/i }));
     fireEvent.click(await screen.findByTestId("run-whatif-btn"));
@@ -232,7 +233,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(whatIfBody.deltas.some((d) => "work_center_outage" in d)).toBe(true);
   });
 
-  it("InventoryRemnantsView decodes restricted StockBucket { kind } variants honestly, flags Missing MTR, and sends order_id + saw_kerf_override_in on Cut", async () => {
+  it("InventoryRemnantsView names held stock by where it is, flags a missing MTR, and sends order_id + saw_kerf_override_in on Cut", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -324,28 +325,25 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveOps("ridgeway-cnc", "cnc_job_shop", <InventoryRemnantsView section="stock" />);
 
-    // Screen 1 is now plain "Parts & Stock on Shelf" with honest non-lying restricted bucket badges
     const shelfPanel = await screen.findByTestId("inv-shelf-panel");
     await waitFor(() => {
       expect(within(shelfPanel).getByTestId("shelf-row-PART-QUAR-1")).toBeInTheDocument();
     });
 
-    // Every restricted bucket decodes accurately and is NEVER mislabeled "Unrestricted"
+    // Stock that is held somewhere says where, and never reads as on the shelf.
     const quarRow = within(shelfPanel).getByTestId("shelf-row-PART-QUAR-1");
-    expect(quarRow.textContent).toContain("Quarantine");
-    expect(quarRow.textContent).not.toContain("Unrestricted");
+    expect(quarRow.textContent).toContain("12 in quarantine");
+    expect(quarRow.textContent).not.toContain("On the shelf");
 
     const estockRow = within(shelfPanel).getByTestId("shelf-row-PART-ESTOCK-2");
-    expect(estockRow.textContent).toContain("Sales Order E-Stock");
+    expect(estockRow.textContent).toContain("Reserved for a customer order");
     expect(estockRow.textContent).toContain("SO-7788");
-    expect(estockRow.textContent).not.toContain("Unrestricted");
 
     const subconRow = within(shelfPanel).getByTestId("shelf-row-PART-SUBCON-3");
-    expect(subconRow.textContent).toContain("At Subcontractor (O)");
+    expect(subconRow.textContent).toContain("At a subcontractor");
     expect(subconRow.textContent).toContain("V-ANODIZE");
-    expect(subconRow.textContent).not.toContain("Unrestricted");
 
-    // Switch to Bar Remnants tab to verify honest Missing MTR badge & saw-cut wire contract
+    // Bar remnants: a missing mill test report is flagged, and a cut sends what the server reads.
     fireEvent.click(screen.getByTestId("inv-tab-remnants"));
     const remnantsPanel = await screen.findByTestId("inv-remnants-panel");
     const noMtrRow = (await within(remnantsPanel).findByText("REM-NO-MTR")).closest("tr")!;
@@ -383,7 +381,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("ShopFloorMesView sends exact C8 ClockAction variants and ScrapAndRemakeInput { seq, scrap_qty, scrap_date, reason }", async () => {
+  it("ShopFloorMesView sends each ClockAction variant and ScrapAndRemakeInput { seq, scrap_qty, scrap_date, reason } as the server reads them", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -533,7 +531,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       started_at: expect.any(String),
     });
 
-    // C8: StartUnattendedSpindle takes NO station_id
+    // StartUnattendedSpindle takes no station_id.
     expect(clockBodies[2]).toMatchObject({
       action: "start_unattended_spindle",
       work_order_id: "WO-501",
@@ -542,7 +540,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(clockBodies[2]).not.toHaveProperty("station_id");
 
-    // C8: Pause requires paused_at + reason (NOT started_at)
+    // Pause takes paused_at and a reason.
     expect(clockBodies[3]).toMatchObject({
       action: "pause",
       work_order_id: "WO-501",
@@ -552,7 +550,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(clockBodies[3]).not.toHaveProperty("started_at");
 
-    // C8: Resume requires resumed_at
+    // Resume takes resumed_at.
     expect(clockBodies[4]).toMatchObject({
       action: "resume",
       work_order_id: "WO-502",
@@ -560,7 +558,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       resumed_at: expect.any(String),
     });
 
-    // C8: CompleteOperation requires completed_at + string good_qty & scrap_qty
+    // CompleteOperation takes completed_at and good_qty and scrap_qty as strings.
     expect(clockBodies[5]).toMatchObject({
       action: "complete_operation",
       work_order_id: "WO-501",
@@ -582,7 +580,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("PendingReviewView renders 4 honest states, calls batch-approve THEN execute, and wires all 3 deterministic analyzers with zero chatbot UI", async () => {
+  it("PendingReviewView shows four states, approves a batch before applying it, and runs each of the three checks", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -664,7 +662,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("proposal-status-PROP-PEND")).toBeInTheDocument();
     });
 
-    // Four states; an approved request that has not been applied never reads as applied.
+    // Four states; an approved request that has not been applied does not read as applied.
     expect(screen.getByTestId("proposal-status-PROP-PEND")).toHaveTextContent("Checks passed");
     const approvedBadge = screen.getByTestId("proposal-status-PROP-APPR");
     expect(approvedBadge).toHaveTextContent("Approved, not applied");
@@ -673,10 +671,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("proposal-status-PROP-EXEC")).toHaveTextContent("Applied");
     expect(screen.getByTestId("proposal-status-PROP-REJ")).toHaveTextContent("Rejected");
 
-    // Zero chatbot / AI-crutch UI anywhere in DOM
+    // No chat panel on the page.
     expect(document.body.textContent).not.toMatch(/Ask your agent|Copy Pick|Revision requests|Chat with AI/i);
 
-    // Batch Approve calls `/proposals/batch-approve` FIRST, then `/proposals/{id}/execute` SECOND
+    // Approving a batch calls /proposals/batch-approve, then /proposals/{id}/execute.
     fireEvent.click(screen.getByTestId("batch-approve-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/proposals/PROP-PEND/execute"))).toBe(true);
@@ -687,7 +685,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(executeIdx).toBeGreaterThan(approveIdx);
     expect(requests[approveIdx].body).toEqual({ proposal_ids: ["PROP-PEND"] });
 
-    // All 3 deterministic analyzer buttons wired cleanly
+    // Each check calls its own route.
     fireEvent.click(screen.getByTestId("run-shortage-analyzer-btn"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/analyzers/shortage"))).toBe(true);
@@ -709,7 +707,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("IntegrationsImportView enforces C10 (zero 'hdb' in HANA source dropdown) and 2-step Dry-Run -> Commit (commit: true)", async () => {
+  it("IntegrationsImportView checks a migration before committing it, and offers only the SAP sources the server reads", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -791,8 +789,9 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       expect((sapCalls[1].body as Record<string, unknown>).commit).toBe(true);
     });
 
-    // 3. C10: HANA Source dropdown has ZERO "hdb" option and exposes all 6 supported source kinds
+    // 3. The SAP connection offers the six sources the server reads, and no "hdb" driver.
     fireEvent.click(screen.getByTestId("hana-sandbox-tab"));
+    fireEvent.click(await screen.findByRole("button", { name: "More SAP actions" }));
     fireEvent.click(await screen.findByTestId("hana-connect-open-btn"));
     const sourceSelect = await screen.findByTestId("hana-source-kind-select");
     const optionValues = Array.from(sourceSelect.querySelectorAll("option")).map((o) => o.value);
@@ -807,7 +806,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     ]);
   });
 
-  it("PlanningApsView binds real CM25 peak_finite_load_pct (0% when idle, never fabricated 53%) with calendar axis and honest OMDU expedite status", async () => {
+  it("PlanningApsView shows the load the server reports (0% when idle) on a calendar, and an expedite as requested until the supplier confirms", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/mrp/md07")) {
@@ -923,7 +922,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       capabilities: { can_edit_planning_params: true },
     });
 
-    // 1. OMDU Expedite renders honest "Expedite requested" status (never claims vendor confirmed)
+    // 1. An expedite reads "Expedite requested" until the supplier confirms it.
     const expBtn = await screen.findByTestId("omdu-expedite-PO-2026-0099");
     fireEvent.click(expBtn);
     await waitFor(() => {
@@ -1027,7 +1026,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByTestId("wo-clock-in-btn-WO-REL-2")).not.toBeInTheDocument();
   });
 
-  it("InventoryRemnantsView filters stock per plant, offers Build / Create WO on Manufactured items, and routes Planner Draft POs to POST /procure/purchase-orders with status draft", async () => {
+  it("InventoryRemnantsView filters stock per plant, offers Build on made parts, and routes a planner's draft PO to POST /procure/purchase-orders with status draft", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1144,13 +1143,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("shelf-plant-breakdown-PRT-MAKE-1")).toHaveTextContent(
-        "US01-01: 12 · US01-02: 5",
+        "US01-01 12 · US01-02 5",
       );
     });
-    // Manufactured item exposes Build / Create WO CTA
-    expect(screen.getByTestId("shelf-build-wo-PRT-MAKE-1")).toHaveTextContent(/Build \/ Create WO/i);
+    expect(screen.getByTestId("shelf-build-wo-PRT-MAKE-1")).toHaveTextContent(/^Build$/);
 
-    // Filter to US01-02 -> On Hand updates honestly from 17 to 5
+    // Filtering to US01-02 shows 5 rather than 17.
     fireEvent.change(screen.getByTestId("shelf-plant-filter"), { target: { value: "US01-02" } });
     await waitFor(() => {
       expect(screen.getByTestId("shelf-row-PRT-MAKE-1")).toHaveTextContent("5 ea");
@@ -1278,7 +1276,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
     expect(screen.queryByText(/WO-8824/i)).not.toBeInTheDocument();
     const quarantineBadge = screen.getByTestId("ncr-quarantine-badge-NCR-2026-001");
-    expect(quarantineBadge).toHaveTextContent(/Quality Quarantine Hold/i);
+    expect(quarantineBadge).toHaveTextContent(/in quarantine/i);
     expect(quarantineBadge.textContent).not.toContain("SAP 322");
     act(() => setShowSapCodes(true));
     expect(screen.getByTestId("ncr-quarantine-badge-NCR-2026-001")).toHaveTextContent(/SAP 322/i);
@@ -1313,6 +1311,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
 
     // 3. Switch to CAPAs / 8D -> Edit 8D calls PATCH /quality/capas/{id}/8d
     fireEvent.click(screen.getByTestId("quality-tab-capas"));
+    fireEvent.click(await screen.findByRole("button", { name: "More for CAPA-2026-001" }));
     fireEvent.click(await screen.findByTestId("capa-edit-8d-btn-CAPA-2026-001"));
     fireEvent.change(await screen.findByTestId("capa-8d-d2-input"), {
       target: { value: "Bore diameter drifted out of tolerance on Op20" },
@@ -1333,28 +1332,25 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("MasterDataView defaults to Items / Parts, excludes Finance/GL entities, and moves creation into a modal", async () => {
+  it("MasterDataView opens on parts, leaves Books records to Books, and creates in a modal", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResp({ ok: true, data: { items: [] } }));
 
     renderLiveOps("ridgeway-cnc", "cnc_job_shop", <MasterDataView />, {
       capabilities: { can_edit_engineering_master: true },
     });
 
-    // Defaults to Items / Parts tab
-    expect(screen.getByTestId("md-tab-items")).toHaveAttribute("aria-selected", "true");
-    // Finance/GL entities excluded from Operations Master Data
-    expect(screen.queryByTestId("md-tab-fixed-assets")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("md-tab-loans")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("md-tab-tax-profiles")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("md-tab-bank-connections")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("md-tab-accounts")).not.toBeInTheDocument();
+    const picker = screen.getByTestId("md-record-picker") as HTMLSelectElement;
+    expect(picker.value).toBe("items");
+    const offered = Array.from(picker.options).map((o) => o.value);
+    for (const booksRecord of ["fixed-assets", "loans", "tax-profiles", "bank-connections", "accounts"]) {
+      expect(offered).not.toContain(booksRecord);
+    }
 
-    // Switching to Customers does NOT render an always-open create form; clicking New opens modal
-    fireEvent.click(screen.getByTestId("md-tab-customers"));
+    fireEvent.change(picker, { target: { value: "customers" } });
     expect(screen.queryByTestId("md-create-modal")).not.toBeInTheDocument();
   });
 
-  it("MasterDataView aligns Planner capabilities with backend routes, separates Master Data vs Transactions, and hides DB lock Version column", async () => {
+  it("MasterDataView offers a planner only what the server lets a planner change, groups records apart from orders, and shows no record version", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/master/items")) {
@@ -1417,8 +1413,11 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       },
     });
 
-    expect(screen.getByTestId("md-tab-group-master")).toBeInTheDocument();
-    expect(screen.getByTestId("md-tab-group-transactions")).toBeInTheDocument();
+    const picker = screen.getByTestId("md-record-picker") as HTMLSelectElement;
+    expect(Array.from(picker.querySelectorAll("optgroup")).map((g) => g.label)).toEqual([
+      "Records you keep",
+      "Orders and documents",
+    ]);
 
     await waitFor(() => {
       expect(screen.getByTestId("md-edit-btn-PRT-100")).toBeInTheDocument();
@@ -1427,19 +1426,19 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByTestId("md-archive-btn-PRT-100")).not.toBeInTheDocument();
     expect(screen.queryByRole("columnheader", { name: /^Version$/i })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("md-tab-boms"));
+    fireEvent.change(picker, { target: { value: "boms" } });
     expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("md-tab-plants"));
+    fireEvent.change(picker, { target: { value: "plants" } });
     expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("md-tab-customers"));
+    fireEvent.change(picker, { target: { value: "customers" } });
     expect(screen.queryByTestId("md-new-record-btn")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("md-tab-requisitions"));
+    fireEvent.change(picker, { target: { value: "requisitions" } });
     expect(screen.getByTestId("md-new-record-btn")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("md-tab-purchase-orders"));
+    fireEvent.change(picker, { target: { value: "purchase-orders" } });
     expect(screen.getByTestId("md-new-record-btn")).toHaveTextContent(/New Draft PO/i);
     await waitFor(() => {
       expect(screen.getByTestId("md-edit-btn-PO-DRAFT-10")).toBeInTheDocument();
@@ -1547,7 +1546,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.queryByTestId("omdu-cancel-PO-5001")).not.toBeInTheDocument();
   });
 
-  it("ShopFloorMesView renders Planner Reschedule/Rush actions, Sales Order/Priority/ECO Rev columns, bulk rush, and derives WO revision from item master", async () => {
+  it("ShopFloorMesView offers a planner Reschedule and Rush, shows the sales order, priority and revision, rushes in bulk, and takes a new work order's revision from the part", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1589,7 +1588,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     const row = await screen.findByTestId("wo-table-row-WO-REL-20");
     expect(within(row).getByText("SO-2026-088")).toBeInTheDocument();
     expect(within(row).getByText("Rev C")).toBeInTheDocument();
-    expect(within(row).getByText("High")).toBeInTheDocument();
+    expect(within(row).getByText("High priority")).toBeInTheDocument();
     expect(screen.getByTestId("wo-reschedule-btn-WO-REL-20")).toBeInTheDocument();
     expect(screen.getByTestId("wo-rush-toggle-WO-REL-20")).toBeInTheDocument();
 
@@ -1621,7 +1620,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("InventoryRemnantsView uses natural sort, omits stray separator dot, exposes Non-Stock PR in header, and derives Build WO revision", async () => {
+  it("InventoryRemnantsView uses natural sort, omits stray separator dot, and derives Build WO revision", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -1657,7 +1656,6 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(rows[0]).toHaveAttribute("data-testid", "shelf-row-VAR-2");
     expect(rows[1]).toHaveAttribute("data-testid", "shelf-row-VAR-10");
     expect(rows[0].textContent).not.toContain("· Manufactured");
-    expect(screen.getByTestId("shelf-new-non-stock-pr-btn")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("shelf-build-wo-VAR-10"));
     const submitBuildBtn = await screen.findByRole("button", { name: /Create Work Order/i });

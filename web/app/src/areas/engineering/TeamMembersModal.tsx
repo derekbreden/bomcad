@@ -305,7 +305,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)" }}>
-            <UserPlus size={14} style={{ color: "var(--accent)" }} />
+            <UserPlus size={14} style={{ color: "var(--accent-ink)" }} />
             <span>Add Workspace Member</span>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>

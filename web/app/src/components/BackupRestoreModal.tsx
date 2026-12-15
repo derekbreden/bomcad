@@ -69,7 +69,7 @@ export function BackupRestoreModal({ open, onClose }: BackupRestoreModalProps) {
       });
     } catch (err) {
       const formatted = formatApiError(err);
-      setError(`${formatted.title}: ${formatted.message}`);
+      setError(formatted.message);
       reportApiError("Download backup", err);
     } finally {
       setDownloading(false);
@@ -100,7 +100,7 @@ export function BackupRestoreModal({ open, onClose }: BackupRestoreModalProps) {
       onClose();
     } catch (err) {
       const formatted = formatApiError(err);
-      setError(`${formatted.title}: ${formatted.message}`);
+      setError(formatted.message);
       reportApiError("Restore backup", err);
     } finally {
       setRestoring(false);

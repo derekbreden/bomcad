@@ -4,12 +4,11 @@ import {
   Check,
   ListTree,
   Plus,
-  RefreshCw,
   Scale,
   Search,
   X,
 } from "lucide-react";
-import { bomcadApi, formatApiError } from "../../../api/client";
+import { bomcadApi } from "../../../api/client";
 import { useQueryErrorToast } from "../../../api/useQueryErrorToast";
 import { RowActionMenu } from "../../../components/RowActionMenu";
 import { DEMO_ACCOUNT_LINES } from "../../../data/demoWorkspace";
@@ -18,6 +17,7 @@ import { formatMoney, parseDecimal } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { ACCOUNT_ROLE_OPTIONS, SCHEDULE_F_TAX_LINES } from "./booksExportUtils";
 import { OpeningBalancesModal } from "./CompanyTaxInfoModal";
+import { LoadErrorBanner } from "./LoadErrorBanner";
 
 export interface CoaRow {
   code: string;
@@ -171,7 +171,7 @@ export function ChartOfAccountsPanel({
     retry: false,
   });
 
-  useQueryErrorToast("Chart of Accounts query", accountsQuery.error, liveAuthenticated);
+  useQueryErrorToast("the chart of accounts", accountsQuery.error, liveAuthenticated);
 
   const allRows = useMemo<CoaRow[]>(() => {
     if (isLiveServerConnected) {
@@ -633,13 +633,11 @@ export function ChartOfAccountsPanel({
 
       {liveAuthenticated && accountsQuery.error && (
         <div className="card-body">
-          <div className="banner banner-error" style={{ justifyContent: "space-between", alignItems: "center" }}>
-            <span>Unable to load Chart of Accounts — {formatApiError(accountsQuery.error).message}</span>
-            <button type="button" className="btn" onClick={() => void accountsQuery.refetch()}>
-              <RefreshCw size={12} />
-              <span>Retry</span>
-            </button>
-          </div>
+          <LoadErrorBanner
+            what="the chart of accounts"
+            error={accountsQuery.error}
+            onRetry={() => void accountsQuery.refetch()}
+          />
         </div>
       )}
 
@@ -734,9 +732,7 @@ export function ChartOfAccountsPanel({
                       )}
                     </td>
                     <td data-label="Type">
-                      <span className="badge badge-neutral">
-                        {ACCOUNT_TYPE_LABELS[acct.accountType]}
-                      </span>
+                      {ACCOUNT_TYPE_LABELS[acct.accountType]}
                     </td>
                     <td data-label="Tax / Schedule Line" onClick={(e) => e.stopPropagation()}>
                       <select
@@ -764,9 +760,7 @@ export function ChartOfAccountsPanel({
                       </select>
                     </td>
                     <td data-label="Status">
-                      <span className={`badge ${acct.active ? "badge-green" : "badge-neutral"}`}>
-                        {acct.active ? "Active" : "Inactive"}
-                      </span>
+                      <span className={acct.active ? undefined : "cell-muted"}>{acct.active ? "Active" : "Inactive"}</span>
                     </td>
                     <td data-label="Balance"
                       className={`align-right money ${

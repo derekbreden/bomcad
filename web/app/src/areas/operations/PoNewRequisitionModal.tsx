@@ -569,11 +569,11 @@ export function PoNewRequisitionModal({
     <DrawerModal
       open={open}
       onClose={onClose}
-      title={isNonStockMode ? "Non-Stock / Direct-Expense Requisition" : "New Purchase Requisition"}
+      title="Request a purchase"
       subtitle={
         isNonStockMode
-          ? "Direct-expense tooling, supplies, or services with CoA validation."
-          : "Request catalog inventory parts for buyer purchase order conversion."
+          ? "Tooling, supplies or services charged straight to an expense account."
+          : "Parts you keep in stock. A buyer turns the request into a purchase order."
       }
       variant="modal"
       width="md"
@@ -589,15 +589,13 @@ export function PoNewRequisitionModal({
             className="btn btn-primary"
             data-testid="submit-new-requisition-btn"
             disabled={submitting || !canCreateReq}
-            title={!canCreateReq ? "Requires requisition, planning, engineering, or procurement capability" : undefined}
+            title={!canCreateReq ? "Only buyers, planners and engineers can request purchases." : undefined}
           >
             <ClipboardCheck size={13} />
             <span>
               {submitting
                 ? "Creating…"
-                : isNonStockMode
-                  ? "Submit Non-Stock Requisition"
-                  : "Create Requisition"}
+                : "Send to buyer"}
             </span>
           </button>
         </div>
@@ -623,7 +621,7 @@ export function PoNewRequisitionModal({
               }}
             >
               <Package size={12} />
-              <span>Stock Item PR</span>
+              <span>Stock part</span>
             </button>
             <button
               type="button"
@@ -636,7 +634,7 @@ export function PoNewRequisitionModal({
               }}
             >
               <ReceiptText size={12} />
-              <span>Non-Stock / Direct Expense</span>
+              <span>Supplies or service</span>
             </button>
           </div>
 
@@ -794,7 +792,7 @@ export function PoNewRequisitionModal({
             {isNonStockMode && (
               <>
                 <div className="field" style={COMPACT_FIELD_STYLE}>
-                  <label htmlFor="new-req-expense">Expense Account (CoA)</label>
+                  <label htmlFor="new-req-expense">Expense account</label>
                   <input
                     id="new-req-expense"
                     className="input mono"

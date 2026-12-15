@@ -82,7 +82,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
     });
 
     const offlineBadge = page.getByTestId("offline-status-badge");
-    await expect(offlineBadge).toHaveText("Offline · 0 queued");
+    await expect(offlineBadge).toHaveText("Offline · 0 changes waiting");
 
     // Fill field visit notes and attach binary JPEG photo receipt
     await page
@@ -101,8 +101,8 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
     // Submit offline field visit into real IndexedDB (bomcad_offline_v1)
     await page.getByRole("button", { name: /Queue Visit Offline/i }).click();
 
-    // Verify header displays exact "Offline · 1 queued" badge and zero network calls fired
-    await expect(offlineBadge).toHaveText("Offline · 1 queued");
+    // One change waits, and nothing was sent
+    await expect(offlineBadge).toHaveText("Offline · 1 change waiting");
     expect(visitPosts).toHaveLength(0);
     expect(receiptPosts).toHaveLength(0);
 
@@ -131,7 +131,7 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
 
     // Reload WHILE STILL OFFLINE and verify IndexedDB persistence across remount
     await page.reload();
-    await expect(page.getByTestId("offline-status-badge")).toHaveText("Offline · 1 queued");
+    await expect(page.getByTestId("offline-status-badge")).toHaveText("Offline · 1 change waiting");
 
     // Reconnect browser context online and verify automatic HTTP POST flush
     await context.setOffline(false);

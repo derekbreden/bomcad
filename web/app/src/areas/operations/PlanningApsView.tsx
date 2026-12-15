@@ -6,13 +6,11 @@ import {
   ArrowDown,
   ArrowRightLeft,
   ArrowUp,
-  Ban,
   Calendar,
   CheckCircle2,
   Database,
   Flame,
   GitBranch,
-  PackageCheck,
   Play,
   Plus,
   RefreshCw,
@@ -236,14 +234,44 @@ interface Md04InboundTransferRow {
 }
 
 const EXCEPTION_GROUP_LABELS: Record<number, string> = {
-  1: "Time fence",
+  1: "Inside the frozen window",
   2: "Past due",
-  3: "Late receipt",
-  4: "Expedite",
-  5: "Defer",
-  6: "Cancel",
-  7: "Shortage",
-  8: "Safety",
+  3: "Arrives late",
+  4: "Pull in",
+  5: "Push out",
+  6: "Not needed",
+  7: "Short",
+  8: "Below safety stock",
+};
+
+/** What each line of supply and demand is, in a planner's words. */
+const MRP_ELEMENT_LABELS: Record<string, string> = {
+  Stock: "Stock",
+  DepReq: "Needed for an assembly",
+  PlannedOrder: "Planned order",
+  PurchaseOrder: "Purchase order",
+  WorkOrder: "Work order",
+  STO: "Transfer",
+  PurchaseReq: "Purchase request",
+  ScheduledReceipt: "Receipt",
+  SalesOrder: "Sales order",
+  Forecast: "Forecast",
+  WBS: "Project",
+};
+
+/** The order a planner reads problems in: what stops a shipment first. */
+const EXCEPTION_ORDER = [7, 2, 3, 8, 4, 1, 5, 6];
+
+const PRIORITY_HEADING: Record<"critical" | "warning" | "healthy", string> = {
+  critical: "Critical",
+  warning: "Warning",
+  healthy: "Covered",
+};
+
+const PRIORITY_SIGNAL: Record<"critical" | "warning" | "healthy", string> = {
+  critical: "err",
+  warning: "warn",
+  healthy: "ok",
 };
 
 type Md07SortKey =
@@ -314,6 +342,10 @@ function formatPlanningDocumentLabel(refId: string): {
   if (bucketMatch) {
     return { label: `Projected stock · ${formatShortDate(bucketMatch[1])}`, isCode: false };
   }
+  const plannedMatch = /^PLO-.*-(\d{4}-\d{2}-\d{2})-\d+$/i.exec(trimmed);
+  if (plannedMatch) {
+    return { label: `Planned order for ${formatShortDate(plannedMatch[1])}`, isCode: false };
+  }
   return { label: trimmed || "—", isCode: true };
 }
 
@@ -324,6 +356,7 @@ function isInitialStockRef(refId: string | undefined | null): boolean {
 
 function formatInlineExceptionDates(text: string): string {
   return text
+    .replace(/'([A-Z0-9][A-Za-z0-9_-]*)'/g, "$1")
     .replace(/\b(?:INITIAL_STOCK|OPENING_STOCK)\b/gi, "Opening stock")
     .replace(/['"]?BUCKET-(\d{4}-\d{2}-\d{2})['"]?/g, (_, d: string) => formatShortDate(d))
     .replace(
@@ -376,6 +409,20 @@ function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
     }
     return `Stock falls to ${proj} on ${dateStr} (${shortfall} below safety stock)${trailing}`;
   }
+  const lateStart =
+    /^Planned order\s+['"]?([^'"]+)['"]?\s+start\s+(\d{4}-\d{2}-\d{2})\s+precedes planning date\s+(\d{4}-\d{2}-\d{2})/i.exec(raw);
+  if (lateStart) {
+    return `Should have started ${formatShortDate(lateStart[2])}; the earliest start now is ${formatShortDate(lateStart[3])}`;
+  }
+  const leadTime =
+    /^Shortage on\s+(\d{4}-\d{2}-\d{2})\s+for\s+['"]?([^'"]+)['"]?:\s*lead time \((\d+)d\) pushes earliest receipt to\s+(\d{4}-\d{2}-\d{2})/i.exec(raw);
+  if (leadTime) {
+    return `Needed ${formatShortDate(leadTime[1])}; with a ${leadTime[3]}-day lead time it can arrive ${formatShortDate(leadTime[4])} at the earliest`;
+  }
+  const pastDueDemand = /^Demand\s+['"]?([^'"]+)['"]?\s+is past due\s+\((\d{4}-\d{2}-\d{2})\s*<\s*(\d{4}-\d{2}-\d{2})\)/i.exec(raw);
+  if (pastDueDemand) {
+    return `Was needed ${formatShortDate(pastDueDemand[2])}`;
+  }
   const deferMatch =
     /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
   if (deferMatch) {
@@ -413,19 +460,24 @@ function formatPlannedOrderConvertLabel(
   isTransferPartPlant = false,
 ): string {
   const kind = plannedOrder?.kind ?? (isTransferPartPlant ? "transfer" : undefined);
-  const target =
-    kind === "transfer"
-      ? "STO"
-      : kind === "buy" || kind === "subcontract"
-        ? "PO"
-        : kind === "make"
-          ? "WO"
-          : "planned order";
+  const verb =
+    kind === "transfer" ? "Transfer" : kind === "buy" || kind === "subcontract" ? "Buy" : kind === "make" ? "Build" : "Order";
   const qty =
     plannedOrder?.qty !== undefined && plannedOrder.qty > 0
       ? Number(plannedOrder.qty.toFixed(3))
       : undefined;
-  return qty !== undefined ? `Convert ${target} (${qty} ea)` : `Convert ${target}`;
+  return qty !== undefined ? `${verb} ${qty}` : verb;
+}
+
+/** What an exception means to a planner, in their words. */
+function exceptionKindLabel(kind: string): string {
+  const k = kind.toLowerCase();
+  if (k.includes("short")) return "Short";
+  if (k.includes("past_due")) return "Past due";
+  if (k.includes("reschedule_in") || k.includes("expedite") || k.includes("pull")) return "Needed sooner";
+  if (k.includes("reschedule_out") || k.includes("defer") || k.includes("push")) return "Needed later";
+  if (k.includes("cancel") || k.includes("excess")) return "Not needed";
+  return formatEnumLabel(kind);
 }
 
 function resolveExceptionTriageMeta(
@@ -452,7 +504,7 @@ function resolveExceptionTriageMeta(
   if (isNegativeProjectedStockException(exc)) {
     return {
       badgeClass: "badge-red",
-      badgeLabel: "Shortage",
+      badgeLabel: "Short",
       primaryLabel: createOrConvertLabel,
       primaryVerb: "create_order",
     };
@@ -460,7 +512,7 @@ function resolveExceptionTriageMeta(
   if (k.includes("safety")) {
     return {
       badgeClass: "badge-amber",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: "Below safety stock",
       primaryLabel: createOrConvertLabel,
       primaryVerb: "create_order",
     };
@@ -468,7 +520,7 @@ function resolveExceptionTriageMeta(
   if (isBucketRef) {
     return {
       badgeClass: "badge-red",
-      badgeLabel: "Shortage",
+      badgeLabel: "Short",
       primaryLabel: "Create order",
       primaryVerb: "create_order",
     };
@@ -476,7 +528,7 @@ function resolveExceptionTriageMeta(
   if (k.includes("defer") || k.includes("reschedule_out") || k.includes("push")) {
     return {
       badgeClass: "badge-neutral",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: "Needed later",
       primaryLabel: recDate ? `Push to ${formatShortDate(recDate)}` : "Push out",
       primaryVerb: "defer",
     };
@@ -484,7 +536,7 @@ function resolveExceptionTriageMeta(
   if (k.includes("cancel") || k.includes("excess")) {
     return {
       badgeClass: "badge-neutral",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: "Not needed",
       primaryLabel: "Cancel order",
       primaryVerb: "cancel",
     };
@@ -492,7 +544,7 @@ function resolveExceptionTriageMeta(
   if (k.includes("past_due")) {
     return {
       badgeClass: "badge-red",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: "Past due",
       primaryLabel: "Reschedule",
       primaryVerb: "expedite",
     };
@@ -500,7 +552,7 @@ function resolveExceptionTriageMeta(
   if (isPushOut && recDate) {
     return {
       badgeClass: "badge-red",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: exceptionKindLabel(exc.kind),
       primaryLabel: `Push to ${formatShortDate(recDate)}`,
       primaryVerb: "defer",
     };
@@ -508,14 +560,14 @@ function resolveExceptionTriageMeta(
   if (isPullIn) {
     return {
       badgeClass: "badge-red",
-      badgeLabel: formatEnumLabel(exc.kind),
+      badgeLabel: exceptionKindLabel(exc.kind),
       primaryLabel: "Expedite",
       primaryVerb: "expedite",
     };
   }
   return {
     badgeClass: "badge-red",
-    badgeLabel: formatEnumLabel(exc.kind),
+    badgeLabel: exceptionKindLabel(exc.kind),
     primaryLabel:
       !recDate && (k.includes("expedite") || k.includes("reschedule_in"))
         ? "Expedite"
@@ -1710,10 +1762,10 @@ export function PlanningApsView() {
     retry: false,
   });
 
-  useQueryErrorToast("Supply & demand", md04Query.error, liveAuthenticated && subtab === "md04");
-  useQueryErrorToast("Planning exceptions", md07Query.error, liveAuthenticated && subtab === "md07");
-  useQueryErrorToast("HANA MRP explosion query", hanaMrpQuery.error, liveAuthenticated && subtab === "hana-mrp");
-  useQueryErrorToast("HANA procurement orders query", hanaProcureQuery.error, liveAuthenticated && subtab === "hana-mrp");
+  useQueryErrorToast("supply and demand", md04Query.error, liveAuthenticated && subtab === "md04");
+  useQueryErrorToast("planning exceptions", md07Query.error, liveAuthenticated && subtab === "md07");
+  useQueryErrorToast("the SAP MRP run", hanaMrpQuery.error, liveAuthenticated && subtab === "hana-mrp");
+  useQueryErrorToast("SAP purchase orders", hanaProcureQuery.error, liveAuthenticated && subtab === "hana-mrp");
 
   const availablePlants = useMemo<string[]>(() => {
     const set = new Set<string>();
@@ -2241,19 +2293,6 @@ export function PlanningApsView() {
   // Dynamic HANA MRP KPI summaries
   const liveHanaMrpStats = useMemo(() => {
     const live = (hanaMrpQuery.data ?? {}) as Record<string, unknown>;
-    const phantomCount = Number(live.phantom_planned_order_count ?? 0);
-    const blownPhantoms = Array.isArray(live.blown_through_phantoms)
-      ? (live.blown_through_phantoms as unknown[]).map(String)
-      : [];
-    const alpgrAllocs = Array.isArray(live.combined_alt_item_allocations)
-      ? (live.combined_alt_item_allocations as Array<Record<string, unknown>>)
-      : [];
-    const quotaAllocs = Array.isArray(live.quota_allocations)
-      ? (live.quota_allocations as Array<Record<string, unknown>>)
-      : [];
-    const dateExplosions = Array.isArray(live.date_effective_explosions)
-      ? (live.date_effective_explosions as Array<Record<string, unknown>>)
-      : [];
     const openReqs = Array.isArray(live.open_requisitions ?? live.eban)
       ? ((live.open_requisitions ?? live.eban) as Array<Record<string, unknown>>)
       : [];
@@ -2264,17 +2303,7 @@ export function PlanningApsView() {
       ? ((live.pirs ?? live.pbim) as Array<Record<string, unknown>>)
       : [];
     const asOfDate = String(live.as_of_date ?? hanaMeta.asOfDate ?? "");
-    return {
-      phantomCount,
-      blownPhantoms,
-      alpgrAllocs,
-      quotaAllocs,
-      dateExplosions,
-      openReqs,
-      openPlafs,
-      pirs,
-      asOfDate,
-    };
+    return { openReqs, openPlafs, pirs, asOfDate };
   }, [hanaMrpQuery.data, hanaMeta.asOfDate]);
 
   const hanaWmPmQm = useMemo(() => {
@@ -2633,7 +2662,7 @@ export function PlanningApsView() {
         pushToast({
           tone: "ok",
           title: `Split ${splittingRow.docRef} (${total - splitNum} + ${splitNum} EA)`,
-          detail: `Preview split scheduled for ${splitSecondDueDate || splittingRow.date}.`,
+          detail: `The second part is due ${formatShortDate(splitSecondDueDate || splittingRow.date)}.`,
         });
       }
       setSplittingRow(null);
@@ -2818,7 +2847,7 @@ export function PlanningApsView() {
             ? `${exc.partId} moved to ${formatShortDate(updatedStart)} – ${formatShortDate(updatedDue)}.`
             : action !== "cancel" && updatedDue
               ? `${exc.partId} rescheduled to ${formatShortDate(updatedDue)}.`
-              : `${exc.partId} updated cleanly.`;
+              : `${exc.partId} cancelled.`;
         pushToast({
           tone: "ok",
           title: `${formatEnumLabel(action)} applied to ${exc.referenceId}`,
@@ -3050,7 +3079,7 @@ export function PlanningApsView() {
             : Math.max(0, plannedOrdersDelta);
 
         const recParts = [
-          `Evaluated ${deltas.length} scenario change${deltas.length === 1 ? "" : "s"} without modifying workspace records.`,
+          `With ${countOf(deltas.length, "change")}, nothing saved:`,
           `Planned orders: ${baselineOrders} → ${scenarioOrders} (${plannedOrdersDelta >= 0 ? `+${plannedOrdersDelta}` : plannedOrdersDelta}).`,
           `Exceptions: ${baselineExceptions} → ${scenarioExceptions}.`,
           spendDeltaStr ? `Estimated spend delta: ${spendDeltaStr}.` : "",
@@ -3068,11 +3097,7 @@ export function PlanningApsView() {
           deltasApplied: deltas.length,
           recommendation: recParts.join(" "),
         });
-        pushToast({
-          tone: "ok",
-          title: "What-If simulation completed",
-          detail: `Evaluated ${countOf(deltas.length, "scenario change")} in an isolated planning copy.`,
-        });
+        pushToast({ tone: "ok", title: "What-if is ready", detail: "Your plan is unchanged." });
       } catch (err) {
         reportApiError("What-if simulation", err);
       } finally {
@@ -3182,6 +3207,19 @@ export function PlanningApsView() {
       }
     });
   }, [liveMd07Cockpit, partFilter, md07Sort, showAllMd07PlannedOrders]);
+
+  const selectedMd07Row = filteredSortedMd07Rows.find((r) => r.id === selectedId) ?? null;
+  const shownExceptions = selectedMd07Row
+    ? liveExceptions.filter((e) => e.partId === selectedMd07Row.partId && e.plant === selectedMd07Row.plantId)
+    : liveExceptions;
+
+  const md07Groups = useMemo(
+    () =>
+      (["critical", "warning", "healthy"] as const)
+        .map((priority) => ({ priority, rows: filteredSortedMd07Rows.filter((r) => r.actionPriority === priority) }))
+        .filter((g) => g.rows.length > 0),
+    [filteredSortedMd07Rows],
+  );
 
   const sortMd04Rows = (input: PlanningMd04Row[]): PlanningMd04Row[] => {
     if (!md04Sort) return input;
@@ -3476,11 +3514,11 @@ export function PlanningApsView() {
                     </td>
                     <td className="nowrap">
                       <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "nowrap" }}>
-                        <span className="badge badge-neutral">{r.mrpElement}</span>
+                        <span>{MRP_ELEMENT_LABELS[r.mrpElement] ?? r.mrpElement}</span>
                         {r.plannedOrderKind && r.mrpElement === "PlannedOrder" && (
-                          <span className="badge badge-blue">{formatEnumLabel(r.plannedOrderKind)}</span>
+                          <span className="cell-muted">· {formatEnumLabel(r.plannedOrderKind).toLowerCase()}</span>
                         )}
-                        {r.firmed && <span className="badge badge-amber">Firmed</span>}
+                        {r.firmed && <span className="cell-muted">· firmed</span>}
                       </div>
                     </td>
                     <td className={docDisplay.isCode ? "mono nowrap" : "nowrap"}>
@@ -3747,7 +3785,7 @@ export function PlanningApsView() {
             data-testid="hana-mrp-tab"
           >
             <Database size={13} />
-            <span>SAP HANA MRP</span>
+            <span>SAP Planning</span>
           </button>
         )}
       </div>
@@ -4472,9 +4510,8 @@ export function PlanningApsView() {
               <div className="table-wrap">
                 <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
-                    <col style={{ width: 82 }} />
                     <col style={{ width: 54 }} />
-                    <col style={{ width: 158 }} />
+                    <col style={{ width: 200 }} />
                     <col style={{ width: 92 }} />
                     <col style={{ width: 84 }} />
                     <col style={{ width: 102 }} />
@@ -4484,13 +4521,6 @@ export function PlanningApsView() {
                   </colgroup>
                   <thead>
                     <tr>
-                      <th className="sortable" onClick={() => toggleMd07Sort("actionPriority")}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          Priority
-                          {md07Sort?.key === "actionPriority" &&
-                            (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
-                        </span>
-                      </th>
                       <th className="sortable" onClick={() => toggleMd07Sort("plantId")}>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           Plant
@@ -4545,15 +4575,15 @@ export function PlanningApsView() {
                             (md07Sort.dir === "asc" ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
                         </span>
                       </th>
-                      <th>Exceptions</th>
-                      <th className="align-right">Actions</th>
+                      <th>What is wrong</th>
+                      <th className="align-right" aria-label="Actions" />
                     </tr>
                   </thead>
                   <tbody>
                     {filteredSortedMd07Rows.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={9}
+                          colSpan={8}
                           style={{ textAlign: "center", padding: "24px 12px", color: "var(--text-muted)", cursor: "default" }}
                         >
                           {plantFilter || controllerFilter || partFilter
@@ -4566,8 +4596,20 @@ export function PlanningApsView() {
                         </td>
                       </tr>
                     ) : (
-                      filteredSortedMd07Rows.map((row) => {
-                        const excEntries = Object.entries(row.exceptionGroupCounts);
+                      md07Groups.flatMap(({ priority, rows }) => [
+                        <tr key={`group-${priority}`} className="planning-group-row">
+                          <td colSpan={8}>
+                            <span className={`status-signal ${PRIORITY_SIGNAL[priority]}`}>
+                              <span className="dot" aria-hidden="true" />
+                              <span>{PRIORITY_HEADING[priority]}</span>
+                            </span>
+                            <span className="cell-muted num"> · {countOf(rows.length, "part")}</span>
+                          </td>
+                        </tr>,
+                        ...rows.map((row) => {
+                        const excEntries = Object.entries(row.exceptionGroupCounts).sort(
+                          ([a], [b]) => EXCEPTION_ORDER.indexOf(Number(a)) - EXCEPTION_ORDER.indexOf(Number(b)),
+                        );
                         const partName = partNameById.get(row.partId);
                         const md04Ctx = md04ContextByPartPlant.get(`${row.plantId}::${row.partId}`);
                         const needDateLabel = md04Ctx?.needDate ? `Need ${formatShortDate(md04Ctx.needDate)}` : "";
@@ -4582,8 +4624,8 @@ export function PlanningApsView() {
                           overflow.push({
                             label:
                               row.convertibleWoOrderIds.length > 1
-                                ? `Convert to WO (${row.convertibleWoOrderIds.length})`
-                                : "Convert to WO",
+                                ? `Build all ${row.convertibleWoOrderIds.length}`
+                                : "Build",
                             title: showSapCodes
                               ? "Convert planned orders to work orders (CO41)"
                               : "Convert planned orders to work orders",
@@ -4594,8 +4636,8 @@ export function PlanningApsView() {
                           overflow.push({
                             label:
                               row.convertiblePrOrderIds.length > 1
-                                ? `Convert to PR (${row.convertiblePrOrderIds.length})`
-                                : "Convert to PR",
+                                ? `Request all ${row.convertiblePrOrderIds.length} purchases`
+                                : "Request the purchase",
                             title: showSapCodes
                               ? "Convert planned orders to purchase requisitions (MD14)"
                               : "Convert planned orders to purchase requisitions",
@@ -4606,8 +4648,8 @@ export function PlanningApsView() {
                           overflow.push({
                             label:
                               row.convertibleStoOrderIds.length > 1
-                                ? `Convert to STO (${row.convertibleStoOrderIds.length})`
-                                : "Convert to STO",
+                                ? `Transfer all ${row.convertibleStoOrderIds.length}`
+                                : "Transfer",
                             title: "Convert planned stock transfers to stock transfer orders",
                             onClick: () => void handleCollectiveMd07Convert(row.convertibleStoOrderIds, "sto"),
                           });
@@ -4667,26 +4709,6 @@ export function PlanningApsView() {
                               });
                             }}
                           >
-                            <td className="nowrap">
-                              <span
-                                className={`status-signal ${
-                                  row.actionPriority === "critical"
-                                    ? "err"
-                                    : row.actionPriority === "warning"
-                                      ? "warn"
-                                      : "ok"
-                                }`}
-                              >
-                                <span className="dot" aria-hidden="true" />
-                                <span>
-                                  {row.actionPriority === "critical"
-                                    ? "Critical"
-                                    : row.actionPriority === "warning"
-                                      ? "Warning"
-                                      : "Covered"}
-                                </span>
-                              </span>
-                            </td>
                             <td className="nowrap" data-label="Plant">
                               {row.plantId}
                             </td>
@@ -4769,55 +4791,33 @@ export function PlanningApsView() {
                                 </div>
                               )}
                             </td>
-                            <td>
+                            <td data-label="What is wrong">
                               {excEntries.length === 0 ? (
                                 row.actionPriority === "critical" ? (
-                                  <span className="status-signal err">
-                                    <span className="dot" aria-hidden="true" />
-                                    <span>Action required</span>
-                                  </span>
+                                  <span style={{ color: "var(--err-ink)" }}>Needs a decision</span>
                                 ) : (
-                                  <span className="cell-muted">None</span>
+                                  <span className="cell-muted">Nothing</span>
                                 )
                               ) : (
-                                <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-                                  {excEntries.map(([g, cnt]) => {
+                                <span>
+                                  {excEntries.map(([g, cnt], i) => {
                                     const gNum = Number(g);
                                     const isSevere = gNum === 2 || gNum === 3 || gNum === 7;
-                                    const isWarn = gNum === 8;
                                     return (
-                                      <span
-                                        key={g}
-                                        className="num"
-                                        style={{
-                                          display: "inline-flex",
-                                          alignItems: "center",
-                                          padding: "1px 6px",
-                                          borderRadius: 4,
-                                          fontSize: 11,
-                                          fontWeight: 500,
-                                          whiteSpace: "nowrap",
-                                          background: isSevere
-                                            ? "var(--status-red-bg)"
-                                            : isWarn
-                                              ? "rgba(217, 119, 6, 0.13)"
-                                              : "var(--bg-subtle)",
-                                          color: isSevere
-                                            ? "var(--err-ink)"
-                                            : isWarn
-                                              ? "var(--warn-ink)"
-                                              : "var(--ink-secondary)",
-                                          border:
-                                            isSevere || isWarn
-                                              ? "1px solid transparent"
-                                              : "1px solid var(--line-default)",
-                                        }}
-                                      >
-                                        {EXCEPTION_GROUP_LABELS[gNum] ?? `Group ${g}`} · {cnt}
+                                      <span key={g}>
+                                        {i > 0 && <span className="cell-muted">, </span>}
+                                        <span
+                                          style={{
+                                            color: isSevere ? "var(--err-ink)" : gNum === 8 ? "var(--warn-ink)" : "var(--ink-secondary)",
+                                          }}
+                                        >
+                                          {(i === 0 ? EXCEPTION_GROUP_LABELS[gNum] : EXCEPTION_GROUP_LABELS[gNum]?.toLowerCase()) ?? `Group ${g}`}
+                                          {cnt > 1 ? ` ×${cnt}` : ""}
+                                        </span>
                                       </span>
                                     );
                                   })}
-                                </div>
+                                </span>
                               )}
                             </td>
                             <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -4840,7 +4840,8 @@ export function PlanningApsView() {
                             </td>
                           </tr>
                         );
-                      })
+                      }),
+                      ])
                     )}
                   </tbody>
                 </table>
@@ -4848,9 +4849,18 @@ export function PlanningApsView() {
 
               {liveExceptions.length > 0 && (
                 <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-                    <h2 className="card-title">Rescheduling actions</h2>
-                    <span className="cell-muted num">{liveExceptions.length}</span>
+                  <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+                    <h2 className="card-title">
+                      {selectedMd07Row
+                        ? `Suggested changes for ${selectedMd07Row.partId} at ${selectedMd07Row.plantId}`
+                        : "Suggested changes"}
+                    </h2>
+                    <span className="cell-muted num">{shownExceptions.length}</span>
+                    {selectedMd07Row && (
+                      <button type="button" className="btn-link" onClick={() => setSelectedId(null)}>
+                        Show every part
+                      </button>
+                    )}
                   </div>
                   <div className="table-wrap">
                     <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
@@ -4865,9 +4875,9 @@ export function PlanningApsView() {
                       </colgroup>
                       <thead>
                         <tr>
-                          <th>Part / Plant</th>
-                          <th>Document</th>
-                          <th>Exception</th>
+                          <th>Part</th>
+                          <th>Order</th>
+                          <th>What is wrong</th>
                           <th title="Scheduled / Recommended date">Date</th>
                           <th className="align-right">Qty</th>
                           <th>Status</th>
@@ -4875,7 +4885,7 @@ export function PlanningApsView() {
                         </tr>
                       </thead>
                       <tbody>
-                        {liveExceptions.map((exc) => {
+                        {shownExceptions.map((exc) => {
                           const triageStatus = resolveTriageStatus(exc);
                           const omduState = omduStatusByRef[exc.triageKey] ?? omduStatusByRef[exc.referenceId];
                           const trimmedRef = exc.referenceId.trim();
@@ -5031,11 +5041,21 @@ export function PlanningApsView() {
                                   </span>
                                 )}
                               </td>
-                              <td style={{ minWidth: 0 }}>
-                                <span className={`badge ${triageMeta.badgeClass}`}>
+                              <td style={{ minWidth: 0 }} data-label="What is wrong">
+                                <div
+                                  style={{
+                                    fontWeight: 600,
+                                    color:
+                                      triageMeta.badgeClass === "badge-red"
+                                        ? "var(--err-ink)"
+                                        : triageMeta.badgeClass === "badge-amber"
+                                          ? "var(--warn-ink)"
+                                          : "var(--ink-primary)",
+                                  }}
+                                >
                                   {triageMeta.badgeLabel}
-                                </span>
-                                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+                                </div>
+                                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 1 }}>
                                   {humanMessage}
                                 </div>
                               </td>
@@ -5261,21 +5281,21 @@ export function PlanningApsView() {
             <div className="card">
               <div className="card-body" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
                 <div className="field" style={{ minWidth: 150 }}>
-                  <label htmlFor="hana-mrp-plant">HANA Plant (WERKS)</label>
+                  <label htmlFor="hana-mrp-plant">Plant</label>
                   <select
                     id="hana-mrp-plant"
                     className="input mono"
                     value={hanaPlant}
                     onChange={(e) => setHanaPlant(e.target.value)}
                   >
-                    <option value="">All Snapshot Plants</option>
+                    <option value="">Every plant</option>
                     {hanaAvailablePlants.map((p) => (
                       <option key={p} value={p}>Plant {p}</option>
                     ))}
                   </select>
                 </div>
                 <div className="field" style={{ minWidth: 150 }}>
-                  <label htmlFor="hana-mrp-asof">As-Of Date</label>
+                  <label htmlFor="hana-mrp-asof">As of</label>
                   <input
                     id="hana-mrp-asof"
                     type="date"
@@ -5296,121 +5316,33 @@ export function PlanningApsView() {
             </div>
           )}
 
-          {/* KPI strip: live HANA stats when connected, sample snapshot offline */}
-          {isLiveServerConnected ? (
-            <div className="kpi-grid">
-              <div className="kpi-card">
-                <span className="kpi-label">Phantom Planned Orders</span>
-                <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                  {liveHanaMrpStats.phantomCount} Phantom Orders
-                </span>
-                <span className="kpi-sub">
-                  {liveHanaMrpStats.blownPhantoms.length > 0
-                    ? `${liveHanaMrpStats.blownPhantoms.join(", ")} (SOBSL 50) blown through`
-                    : "No phantom blow-through parts in current filter"}
-                </span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">ALPGR Alternate Item Splits</span>
-                <span className="kpi-value mono num">
-                  {countOf(liveHanaMrpStats.alpgrAllocs.length, "Split Line")}
-                </span>
-                <span className="kpi-sub">
-                  {liveHanaMrpStats.alpgrAllocs.length > 0
-                    ? liveHanaMrpStats.alpgrAllocs
-                        .slice(0, 3)
-                        .map((a) => `${String(a.part_id ?? "")}: ${String(a.allocated_qty ?? "0")}`)
-                        .join(" · ")
-                    : "EWAHR usage probability netting active"}
-                </span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">EQUK / EQUP Quota Splits</span>
-                <span className="kpi-value mono num">
-                  {countOf(liveHanaMrpStats.quotaAllocs.length, "Quota Arrangement")}
-                </span>
-                <span className="kpi-sub">
-                  {liveHanaMrpStats.quotaAllocs.length > 0
-                    ? liveHanaMrpStats.quotaAllocs
-                        .slice(0, 2)
-                        .map((q) => `${String(q.part_id ?? "")} (${String(q.requested_qty ?? "0")})`)
-                        .join(" · ")
-                    : "No active quota arrangements in filter"}
-                </span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">Date-Effective BOM Explosions</span>
-                <span className="kpi-value mono num">
-                  {countOf(hanaMrpRows.length, "Requirement Row")}
-                </span>
-                <span className="kpi-sub">
-                  {countOf(liveHanaMrpStats.dateExplosions.length, "parent demand explosion")} evaluated
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="kpi-grid">
-              <div className="kpi-card">
-                <span className="kpi-label">Phantom Planned Orders</span>
-                <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                  0 Phantom Orders
-                </span>
-                <span className="kpi-sub">BK-PHANTOM-HARNESS (SOBSL 50) blown through</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">ALPGR G1 Encoder Split</span>
-                <span className="kpi-value mono num">14 + 6 = 20 EA</span>
-                <span className="kpi-sub">70% Heidenhain / 30% Renishaw</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">EQUK / EQUP Quota Split</span>
-                <span className="kpi-value mono num">60 / 40 (12 + 8)</span>
-                <span className="kpi-sub">VEND-DE-FOUNDRY 12 · VEND-CZ-CAST 8</span>
-              </div>
-              <div className="kpi-card">
-                <span className="kpi-label">AENR 5000000412 Cutover</span>
-                <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
-                  June OLD → July CERAMIC
-                </span>
-                <span className="kpi-sub">DATUV 2026-07-01 preserved per demand date</span>
-              </div>
-            </div>
-          )}
-
-          {/* HANA MD04 Multi-Level Date-Effective Explosion Table */}
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">
-                <Activity size={14} />
-                <span>
-                  {isLiveServerConnected
-                    ? `HANA MD04 Date-Effective Explosion${hanaPlant ? ` (Plant ${hanaPlant})` : ""}`
-                    : "HANA MD04 Explosion — BK-ACT-4000 (Plant 2010 · Demands 2026-06-22 & 2026-07-15)"}
-                </span>
+                What SAP's planning run asks for{isLiveServerConnected && hanaPlant ? ` at plant ${hanaPlant}` : ""}
               </h2>
-              <span className="badge badge-teal mono">
+              <span className="cell-muted num" style={{ fontSize: "var(--text-xs)" }}>
                 {isLiveServerConnected
-                  ? `As Of ${liveHanaMrpStats.asOfDate || "Snapshot"} · MANDT ${hanaMeta.mandt || "—"}`
-                  : "As Of 2026-06-15 · MANDT 100"}
+                  ? liveHanaMrpStats.asOfDate
+                    ? `As of ${formatShortDate(liveHanaMrpStats.asOfDate, true)}`
+                    : ""
+                  : "As of Jun 15, 2026"}
               </span>
             </div>
             {hanaMrpRows.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                {hanaMrpQuery.isLoading
-                  ? "Loading live HANA MRP explosion…"
-                  : "No date-effective BOM explosions returned for this plant filter."}
+              <div className="card-body cell-muted">
+                {hanaMrpQuery.isLoading ? "Loading SAP's planning run…" : "SAP's planning run asks for nothing here."}
               </div>
             ) : (
               <div className="table-wrap">
                 <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
-                      <th>Demand Date</th>
-                      <th>Component</th>
-                      <th>Parent / Level</th>
-                      <th>SAP MRP Rule</th>
-                      <th className="align-right">Net Req</th>
-                      <th>PR / Source Allocation</th>
+                      <th>Needed</th>
+                      <th>Part</th>
+                      <th>Why</th>
+                      <th className="align-right">Quantity</th>
+                      <th>From</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -5422,62 +5354,55 @@ export function PlanningApsView() {
                           setSelectedId(row.id);
                           inspect({
                             id: `${row.component}@${row.demandDate}`,
-                            kind: "HANA MD04 Explosion",
+                            kind: "SAP planning run",
                             area: "operations",
                             title: `${row.component} (${row.reqQty} ${row.unit})`,
                             status: { label: row.ruleTag, tone: "teal" },
                             deepLink: `bomcad://${activeTenant}/operations/planning/hana/${row.id}`,
-                            hanaLineageRef: isLiveServerConnected
-                              ? { entity: "material", id: row.component }
-                              : undefined,
+                            hanaLineageRef: isLiveServerConnected ? { entity: "material", id: row.component } : undefined,
                             sapLineage: {
                               sourceTable: row.sapTable,
                               sapKey: row.sapKey,
                               mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
-                              zzExtensions: {
-                                DEMAND_DATE: row.demandDate,
-                                RULE: row.ruleTag,
-                              },
                             },
                             sections: [
                               {
-                                title: "Explosion Provenance",
+                                title: "Requirement",
                                 items: [
-                                  { label: "Parent", value: row.parentMaterial, mono: true },
-                                  { label: "Component", value: row.component, mono: true },
-                                  { label: "Requirement Qty", value: `${row.reqQty} ${row.unit}`, mono: true },
-                                  { label: "Allocation", value: `${row.plannedOrderOrPr} · ${row.vendorOrSource}` },
-                                  { label: "Rule Detail", value: row.note },
+                                  { label: "For", value: row.parentMaterial, mono: true },
+                                  { label: "Part", value: row.component, mono: true },
+                                  { label: "Quantity", value: `${row.reqQty} ${row.unit}`, mono: true },
+                                  { label: "From", value: `${row.vendorOrSource} · ${row.plannedOrderOrPr}` },
+                                  { label: "Why", value: row.note },
                                 ],
                               },
                             ],
                           });
                         }}
                       >
-                        <td className="mono date-cell">{row.demandDate}</td>
-                        <td data-label="Component" className="mono" style={{ fontWeight: 700 }}>{row.component}</td>
-                        <td data-label="Parent / Level" className="mono" style={{ fontSize: "var(--text-xs)" }}>{row.parentMaterial}</td>
-                        <td data-label="SAP MRP Rule">
-                          <span
-                            className={`badge ${
-                              row.ruleTag.includes("CERAMIC") || row.ruleTag.includes("ECO") || row.ruleTag.includes("5000000412")
-                                ? "badge-blue"
-                                : row.ruleTag.includes("ALPGR")
-                                  ? "badge-teal"
-                                  : row.ruleTag.includes("Quota") || row.ruleTag.includes("EQUK")
-                                    ? "badge-amber"
-                                    : "badge-green"
-                            }`}
-                          >
-                            {row.ruleTag}
-                          </span>
+                        <td className="num">{formatShortDate(row.demandDate, true)}</td>
+                        <td className="lead-on-phone">
+                          <div className="mono" style={{ fontWeight: 600 }}>
+                            {row.component}
+                          </div>
+                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                            for <span className="mono">{row.parentMaterial}</span>
+                          </div>
                         </td>
-                        <td data-label="Net Req" className="align-right mono num" style={{ fontWeight: 700 }}>
+                        <td data-label="Why">
+                          <div>{row.ruleTag}</div>
+                          {row.note && (
+                            <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                              {row.note}
+                            </div>
+                          )}
+                        </td>
+                        <td data-label="Quantity" className="align-right num">
                           {row.reqQty} {row.unit}
                         </td>
-                        <td data-label="PR / Source Allocation">
-                          <div className="mono" style={{ fontWeight: 600 }}>{row.vendorOrSource}</div>
-                          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                        <td data-label="From">
+                          <div>{row.vendorOrSource}</div>
+                          <div className="cell-muted mono" style={{ fontSize: "var(--text-xs)" }}>
                             {row.plannedOrderOrPr}
                           </div>
                         </td>
@@ -5489,181 +5414,125 @@ export function PlanningApsView() {
             )}
           </div>
 
-          {/* EKBE PO Execution History, EORD Blocked Vendor & 541/543 Subcontract Panel */}
           <div className="card" data-testid="hana-procure-panel">
             <div className="card-header">
-              <h2 className="card-title">
-                <PackageCheck size={14} />
-                <span>
-                  Procurement History
-                  {profileConfig.showHanaTabs ? " (EKBE · EORD · 541/543)" : ""}
+              <h2 className="card-title">Purchase orders</h2>
+              {overBilledPos.length > 0 && (
+                <span className="status-signal err">
+                  <span className="dot" />
+                  <span>
+                    {overBilledPos.length === 1
+                      ? `PO ${overBilledPos[0].ebeln} was invoiced for ${overBilledPos[0].grIrImbalanceQty} more than received`
+                      : `${overBilledPos.length} orders invoiced for more than received`}
+                  </span>
                 </span>
-              </h2>
-              {isLiveServerConnected ? (
-                overBilledPos.length > 0 ? (
-                  <span className="badge badge-red mono">
-                    {overBilledPos.length} Over-Billed PO ({overBilledPos[0].ebeln}: +{overBilledPos[0].grIrImbalanceQty} EA · {overBilledPos[0].grIrImbalanceValue})
-                  </span>
-                ) : (
-                  <span className="badge badge-green mono">
-                    {countOf(hanaProcureOrders.length, "PO")} · GR/IR Balanced
-                  </span>
-                )
-              ) : (
-                <span className="badge badge-red mono">PO 4500088104: +10 EA (¥125,000) Over-Billed</span>
               )}
             </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {hanaProcureOrders.length === 0 ? (
-                <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  {hanaProcureQuery.isLoading
-                    ? "Loading live HANA procurement orders…"
-                    : "No procurement orders imported in this HANA snapshot."}
-                </div>
-              ) : (
-                hanaProcureOrders.map((po) => (
-                  <div
-                    key={po.ebeln}
-                    data-testid={`hana-po-${po.ebeln}`}
-                    onClick={() =>
-                      inspect({
-                        id: `PO-${po.ebeln}`,
-                        kind: `SAP MM · ${po.pstyp}`,
-                        area: "operations",
-                        title: `${po.material} (${po.vendorId})`,
-                        status: {
-                          label: po.eordBlocked
-                            ? "EORD BLOCKED · GR/IR Imbalance"
-                            : po.grIrImbalanceQty > 0
-                              ? `GR/IR Imbalance +${po.grIrImbalanceQty} EA`
-                              : "Subcontract / EKBE Reconciled",
-                          tone: po.eordBlocked || po.grIrImbalanceQty > 0 ? "red" : "green",
-                        },
-                        deepLink: `bomcad://${activeTenant}/operations/planning/po/${po.ebeln}`,
-                        hanaLineageRef: isLiveServerConnected
-                          ? { entity: "purchase_order", id: po.ebeln }
-                          : undefined,
-                        sapLineage: {
-                          sourceTable: "EKKO / EKPO / EKBE / EORD",
-                          sapKey: `${po.company} / Plant ${po.plant} / PO ${po.ebeln}`,
-                          mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
-                          scalingNote: po.scalingNote,
-                          zzExtensions: {
-                            VENDOR: po.vendorId,
-                            ...(po.eordBlocked ? { EORD_NOTKZ: "X (BLOCKED)" } : {}),
-                            ...(po.fixedAlternativeVendor ? { EORD_FIXED_ALT: po.fixedAlternativeVendor } : {}),
-                          },
-                        },
-                        sections: [
-                          {
-                            title: "EKBE Execution & Reconciliation",
-                            items: [
-                              { label: "Ordered / Net Recv / Open GR", value: `${po.orderedQty} / ${po.netReceivedQty} / ${po.openGrQty} EA`, mono: true },
-                              { label: "Invoiced Qty", value: `${po.invoicedQty} EA`, mono: true },
+            {hanaProcureOrders.length === 0 ? (
+              <div className="card-body cell-muted">
+                {hanaProcureQuery.isLoading ? "Loading SAP purchase orders…" : "No purchase orders came across from SAP."}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table stack-on-phone">
+                  <thead>
+                    <tr>
+                      <th>Order</th>
+                      <th>Supplier</th>
+                      <th className="align-right">Ordered</th>
+                      <th className="align-right">Received</th>
+                      <th className="align-right">Invoiced</th>
+                      <th>What happened</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hanaProcureOrders.map((po) => (
+                      <tr
+                        key={po.ebeln}
+                        data-testid={`hana-po-${po.ebeln}`}
+                        onClick={() =>
+                          inspect({
+                            id: `PO-${po.ebeln}`,
+                            kind: `SAP purchase order · ${po.pstyp}`,
+                            area: "operations",
+                            title: `${po.material} from ${po.vendorName}`,
+                            status: {
+                              label: po.grIrImbalanceQty > 0 ? `Invoiced for ${po.grIrImbalanceQty} more than received` : "Received and invoiced alike",
+                              tone: po.grIrImbalanceQty > 0 ? "red" : "green",
+                            },
+                            deepLink: `bomcad://${activeTenant}/operations/planning/po/${po.ebeln}`,
+                            hanaLineageRef: isLiveServerConnected ? { entity: "purchase_order", id: po.ebeln } : undefined,
+                            sapLineage: {
+                              sourceTable: "EKKO / EKPO / EKBE / EORD",
+                              sapKey: `${po.company} / Plant ${po.plant} / PO ${po.ebeln}`,
+                              mandt: isLiveServerConnected ? hanaMeta.mandt || "—" : "100",
+                            },
+                            sections: [
                               {
-                                label: "GR/IR Imbalance",
-                                value: `${po.grIrImbalanceQty > 0 ? `+${po.grIrImbalanceQty} EA` : "0 EA"} (${po.grIrImbalanceValue})`,
-                                mono: true,
-                                tone: po.grIrImbalanceQty > 0 ? "red" : "green",
+                                title: "History",
+                                items: po.ekbeTimeline.map((step, i) => ({ label: `${i + 1}`, value: step })),
                               },
-                              { label: "EORD Status", value: po.eordNote },
-                              ...(po.subcontractSummary
-                                ? [{ label: "541/543 Subcontract", value: po.subcontractSummary }]
-                                : []),
                             ],
-                          },
-                        ],
-                      })
-                    }
-                    style={{
-                      padding: 12,
-                      borderRadius: "var(--radius-md)",
-                      border: `1px solid ${po.eordBlocked ? "rgba(229, 72, 77, 0.45)" : "var(--border-hairline)"}`,
-                      background: "var(--bg-panel)",
-                      cursor: "pointer",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <strong className="mono" style={{ fontSize: "var(--text-md)" }}>PO {po.ebeln}</strong>
-                        <span className="badge badge-teal mono">{po.material}</span>
-                        <span className="badge badge-neutral mono">{po.pstyp}</span>
-                        <span className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {po.vendorId} ({po.vendorName}) · {po.company}
-                        </span>
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {po.grIrImbalanceQty > 0 && (
-                          <span className="badge badge-red mono num">
-                            GR/IR Imbalance: +{po.grIrImbalanceQty} EA ({po.grIrImbalanceValue})
-                          </span>
-                        )}
-                        {po.eordBlocked && (
-                          <span className="badge badge-red" data-testid={`eord-blocked-${po.ebeln}`}>
-                            <Ban size={11} />
-                            <span>EORD BLOCKED ({po.vendorId})</span>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="kpi-grid">
-                      <div className="kpi-card">
-                        <span className="kpi-label">Ordered / Unit Price</span>
-                        <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
-                          {po.orderedQty} EA @ {po.unitPrice}
-                        </span>
-                        <span className="kpi-sub mono">Total {po.poTotal} ({po.scalingNote})</span>
-                      </div>
-                      <div className="kpi-card">
-                        <span className="kpi-label">Net Received / Open GR</span>
-                        <span className="kpi-value mono num" style={{ fontSize: "var(--text-md)" }}>
-                          {po.netReceivedQty} Recv · {po.openGrQty} Open GR
-                        </span>
-                        <span className="kpi-sub mono">Invoiced: {po.invoicedQty} EA</span>
-                      </div>
-                      <div className="kpi-card">
-                        <span className="kpi-label">Source List / Subcon Status</span>
-                        <span
-                          className="kpi-value"
-                          style={{
-                            fontSize: "var(--text-sm)",
-                            color: po.eordBlocked ? "var(--status-red)" : "var(--status-green)",
-                          }}
+                          })
+                        }
+                      >
+                        <td className="lead-on-phone">
+                          <div className="mono" style={{ fontWeight: 600 }}>
+                            PO {po.ebeln}
+                          </div>
+                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                            <span className="mono">{po.material}</span> · {po.pstyp} · {po.company}
+                          </div>
+                        </td>
+                        <td data-label="Supplier">
+                          <div>{po.vendorName}</div>
+                          <div className="cell-muted mono" style={{ fontSize: "var(--text-xs)" }}>
+                            {po.vendorId}
+                          </div>
+                        </td>
+                        <td data-label="Ordered" className="align-right num">
+                          <div>{po.orderedQty} EA</div>
+                          <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                            {po.unitPrice} each
+                          </div>
+                        </td>
+                        <td data-label="Received" className="align-right num">
+                          {po.netReceivedQty} EA
+                        </td>
+                        <td
+                          data-label="Invoiced"
+                          className="align-right num"
+                          style={{ color: po.grIrImbalanceQty > 0 ? "var(--err-ink)" : undefined }}
                         >
-                          {po.eordBlocked
-                            ? `Routed → ${po.fixedAlternativeVendor ?? "Alternate Vendor"}`
-                            : po.subcontractSummary
-                              ? "Subcontract 541/543 Reconciled"
-                              : "EORD Active"}
-                        </span>
-                        <span className="kpi-sub">{po.subcontractSummary ?? po.eordNote}</span>
-                      </div>
-                    </div>
-
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {po.ekbeTimeline.map((step, sIdx) => (
-                        <span key={`${po.ebeln}-ekbe-${sIdx}`} className="badge badge-neutral mono">
-                          {step}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
+                          {po.invoicedQty} EA
+                        </td>
+                        <td data-label="What happened" style={{ fontSize: "var(--text-sm)" }}>
+                          {po.eordBlocked ? (
+                            <div style={{ color: "var(--err-ink)" }} data-testid={`eord-blocked-${po.ebeln}`}>
+                              {po.eordNote}
+                            </div>
+                          ) : (
+                            <div>{po.subcontractSummary ?? po.eordNote}</div>
+                          )}
+                          {po.ekbeTimeline.map((step, sIdx) => (
+                            <div key={`${po.ebeln}-ekbe-${sIdx}`} className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                              {step}
+                            </div>
+                          ))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
-          {/* Live HANA WM Bins (LQUA), PM Equipment Outages (EQUI/AFIH) & Open EBAN/PLAF/PBIM */}
           {isLiveServerConnected && (
             <div className="grid-2" data-testid="hana-wm-pm-qm-panel">
               <div className="card">
                 <div className="card-header">
-                  <h2 className="card-title">WM Warehouse Bins (LQUA)</h2>
-                  <span className="badge badge-teal mono">{countOf(hanaWmPmQm.warehouseBins.length, "bin")}</span>
+                  <h2 className="card-title">Storage bins</h2>
                 </div>
                 {hanaWmPmQm.warehouseBins.length === 0 ? (
                   <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
@@ -5703,7 +5572,7 @@ export function PlanningApsView() {
 
               <div className="card">
                 <div className="card-header">
-                  <h2 className="card-title">PM Equipment Outages (EQUI / AFIH) &amp; QM</h2>
+                  <h2 className="card-title">Machines down and inspections</h2>
                   <span className="badge badge-orange mono">
                     {hanaWmPmQm.maintenanceOrders.length} PM · {hanaWmPmQm.qualityNotifications.length} QM
                   </span>
@@ -5749,7 +5618,7 @@ export function PlanningApsView() {
               {(openEbanRows.length > 0 || openPlafRows.length > 0 || openPbimRows.length > 0) && (
                 <div className="card" style={{ gridColumn: "1 / -1" }}>
                   <div className="card-header">
-                    <h2 className="card-title">Open SAP Planning Documents (EBAN / PLAF / PBIM)</h2>
+                    <h2 className="card-title">Open requests, planned orders and forecasts in SAP</h2>
                     <span className="badge badge-neutral mono">
                       {openEbanRows.length} EBAN · {openPlafRows.length} PLAF · {openPbimRows.length} PBIM
                     </span>
@@ -5941,7 +5810,7 @@ export function PlanningApsView() {
               .map((r) => (
                 <div key={r.id} className="kpi-card">
                   <span className="kpi-label mono">
-                    {r.mrpElement} · {formatPlanningDocumentLabel(r.docRef).label}
+                    {MRP_ELEMENT_LABELS[r.mrpElement] ?? r.mrpElement} · {formatPlanningDocumentLabel(r.docRef).label}
                   </span>
                   <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
                     {r.partId} → {r.peggedTo}

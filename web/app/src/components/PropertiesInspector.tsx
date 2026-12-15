@@ -350,10 +350,12 @@ export function PropertiesInspector() {
                 <span className="mono" data-testid="inspector-record-id">
                   {inspected.id}
                 </span>
-                <span className={statusSignalClass(inspected.status.tone)}>
-                  <span className="dot" />
-                  <span>{inspected.status.label}</span>
-                </span>
+                {inspected.status && (
+                  <span className={statusSignalClass(inspected.status.tone)}>
+                    <span className="dot" />
+                    <span>{inspected.status.label}</span>
+                  </span>
+                )}
               </div>
               <h2 className="drawer-title">{inspected.title}</h2>
               <div
@@ -403,13 +405,13 @@ export function PropertiesInspector() {
             {shouldFetchLiveLineage && liveLineageQuery.isLoading && !resolvedLineage && (
               <section
                 className="inspector-sap-lineage"
-                aria-label="Loading SAP Source Lineage"
+                aria-label="Loading where this came from in SAP"
                 data-testid="inspector-sap-lineage-loading"
               >
                 <div className="inspector-sap-lineage-title">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                     <Database size={12} />
-                    <span>Loading SAP HANA Lineage…</span>
+                    <span>Loading where this came from in SAP…</span>
                   </span>
                 </div>
               </section>
@@ -579,8 +581,8 @@ export function PropertiesInspector() {
                     type="button"
                     className="icon-btn"
                     onClick={handleCopyDeepLink}
-                    title="Copy canonical deep-link route"
-                    aria-label="Copy canonical deep-link route"
+                    title="Copy link"
+                    aria-label="Copy link"
                     style={{ width: 22, height: 22 }}
                   >
                     {copied ? <Check size={12} /> : <Copy size={12} />}

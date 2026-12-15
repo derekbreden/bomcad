@@ -2,14 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
-  AlertTriangle,
   Check,
   Landmark,
   Lock,
   LogIn,
   Plus,
   Printer,
-  RefreshCw,
   Search,
   Trash2,
   Unlock,
@@ -18,9 +16,9 @@ import {
 import { DataTable } from "../../components/DataTable";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
-import { bomcadApi, formatApiError } from "../../api/client";
+import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
-import { DEMO_BANK_LINES, type DemoBankLine } from "../../data/demoWorkspace";
+import { DEMO_BANK_LINES } from "../../data/demoWorkspace";
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   countOf,
@@ -37,15 +35,20 @@ import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
 import {
-  cleanCheckbookMemo,
-  cleanCheckbookText,
-  splitCheckbookPayeeAndMemo,
   exportRowsToCsv,
   formatCheckbookRef,
   getHumanEntryDescription,
   printLedgerTable,
   type JournalEntryWithHumanDesc,
 } from "./components/booksExportUtils";
+import {
+  extractCheckRows,
+  extractLiveBankLines,
+  resolveRegisterPayeeAndMemo,
+  type BankFeedLine,
+  type CheckbookCheckRow,
+  type RegisterEntryWithPayee,
+} from "./components/checkbookRecords";
 import {
   CheckbookRecordDepositModal,
   CheckbookTransferModal,
@@ -57,84 +60,8 @@ import {
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 import { JournalEntrySelect } from "./components/JournalEntrySelect";
+import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { pickDefaultAccount } from "./components/SearchSelect";
-
-type RegisterEntryWithPayee = JournalEntryWithHumanDesc & {
-  payee_name?: string | null;
-};
-
-function stripRedundantPayeePrefix(text: string, payee: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  if (trimmed.toLowerCase() === payee.toLowerCase()) return "";
-  const escaped = payee.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const prefixRe = new RegExp(
-    `^(?:Check\\s*#?\\S+\\s+to\\s+)?${escaped}\\s*[—–:-]\\s*(.*)$`,
-    "i",
-  );
-  const match = prefixRe.exec(trimmed);
-  if (match) {
-    const rest = match[1].trim();
-    return rest.toLowerCase() === payee.toLowerCase() ? "" : rest;
-  }
-  return trimmed;
-}
-
-function resolveRegisterPayeeAndMemo(
-  entry: RegisterEntryWithPayee,
-  offsetLines: JournalEntryView["lines"],
-  liveCheckPayee?: string,
-): { payee: string; memo?: string; humanDesc: string } {
-  const humanDesc = getHumanEntryDescription(entry);
-  const displayDesc = cleanCheckbookText(humanDesc);
-  const distinctMemoRaw = offsetLines
-    .map((l) => l.memo?.trim() ?? "")
-    .find((m) => m && m.toLowerCase() !== humanDesc.toLowerCase());
-  const baseMemo = cleanCheckbookMemo(distinctMemoRaw, displayDesc);
-  const explicitPayee =
-    (typeof entry.payee_name === "string" ? entry.payee_name.trim() : "") ||
-    (liveCheckPayee?.trim() ?? "");
-
-  if (explicitPayee) {
-    const cleanedDescMemo = stripRedundantPayeePrefix(displayDesc, explicitPayee);
-    const cleanedLineMemo = baseMemo ? stripRedundantPayeePrefix(baseMemo, explicitPayee) : "";
-    let combinedMemo: string | undefined;
-    if (cleanedDescMemo && cleanedLineMemo) {
-      if (cleanedLineMemo.toLowerCase().includes(cleanedDescMemo.toLowerCase())) {
-        combinedMemo = cleanedLineMemo;
-      } else if (cleanedDescMemo.toLowerCase().includes(cleanedLineMemo.toLowerCase())) {
-        combinedMemo = cleanedDescMemo;
-      } else {
-        combinedMemo = `${cleanedDescMemo} · ${cleanedLineMemo}`;
-      }
-    } else {
-      combinedMemo = cleanedDescMemo || cleanedLineMemo || undefined;
-    }
-    return { payee: explicitPayee, memo: combinedMemo, humanDesc };
-  }
-
-  const split = splitCheckbookPayeeAndMemo(
-    displayDesc,
-    baseMemo,
-    offsetLines.map((l) => l.account_name || ""),
-  );
-  return { payee: split.payee, memo: split.memo, humanDesc };
-}
-
-interface MatchCandidateView {
-  journal_entry_id: string;
-  posting_date: string;
-  reference: string;
-  memo: string;
-  signed_account_impact: string;
-  confidence: string;
-  reason: string;
-}
-
-interface BankFeedLine extends DemoBankLine {
-  matchedJournalId?: string;
-  suggestedMatches: MatchCandidateView[];
-}
 
 interface CoaAccountOption {
   code: string;
@@ -308,100 +235,6 @@ function extractUndepositedReceipts(raw: unknown): UndepositedReceiptItem[] {
     }));
 }
 
-function extractLiveBankLines(raw: unknown, fallbackAccount: string): BankFeedLine[] | null {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).lines)
-      ? ((raw as Record<string, unknown>).lines as unknown[])
-      : null;
-  if (!list) return null;
-
-  return (list as Array<Record<string, unknown>>).map((l, idx) => {
-    const rawStatus = String(l.status ?? "unmatched").toLowerCase();
-    const status: DemoBankLine["status"] = rawStatus.includes("split")
-      ? "Split"
-      : rawStatus.includes("undeposited")
-        ? "Undeposited Batch"
-        : rawStatus.includes("unmatch") || rawStatus.includes("unreconcil")
-          ? "Unmatched"
-          : rawStatus.includes("match") || rawStatus.includes("reconcil")
-            ? "Matched"
-            : "Unmatched";
-    const rawSuggestions = Array.isArray(l.suggested_matches)
-      ? (l.suggested_matches as Array<Record<string, unknown>>)
-      : [];
-    const suggestedMatches: MatchCandidateView[] = rawSuggestions
-      .filter((s) => s && typeof s.journal_entry_id === "string")
-      .map((s) => ({
-        journal_entry_id: String(s.journal_entry_id),
-        posting_date: String(s.posting_date ?? ""),
-        reference: String(s.reference ?? ""),
-        memo: String(s.memo ?? ""),
-        signed_account_impact: String(s.signed_account_impact ?? "0.00"),
-        confidence: String(s.confidence ?? "medium"),
-        reason: String(s.reason ?? s.label ?? "Suggested GL match"),
-      }));
-    const firstSuggestion = suggestedMatches[0];
-    const suggestedRule = firstSuggestion
-      ? `Suggested: ${firstSuggestion.memo || firstSuggestion.reference || "a posted entry"}${firstSuggestion.reason ? ` (${firstSuggestion.reason})` : ""}`
-      : undefined;
-
-    return {
-      id: String(l.line_id ?? l.id ?? `BANK-${idx + 1}`),
-      date: String(l.date ?? ""),
-      account: String(l.account_code ?? fallbackAccount),
-      payee: String(l.description ?? l.payee ?? "Bank Transaction"),
-      memo: typeof l.memo === "string" ? l.memo : "",
-      amount: String(l.amount ?? "0.00"),
-      status,
-      suggestedRule,
-      matchedJournalId: typeof l.matched_journal_id === "string" ? l.matched_journal_id : undefined,
-      suggestedMatches,
-    };
-  });
-}
-
-interface CheckbookCheckRow {
-  check_id: string;
-  check_number: string;
-  date: string;
-  payee_name: string;
-  bank_account_code: string;
-  amount: string;
-  memo: string;
-  status: string;
-  journal_entry_id?: string;
-  printed: boolean;
-  voided: boolean;
-}
-
-function extractCheckRows(raw: unknown): CheckbookCheckRow[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).checks)
-      ? ((raw as Record<string, unknown>).checks as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>)
-    .filter((c) => c && typeof c.check_id === "string")
-    .map((c) => {
-      const rawStatus = String(c.status ?? (c.voided ? "voided" : c.printed ? "printed" : "open"));
-      const lower = rawStatus.toLowerCase();
-      return {
-        check_id: String(c.check_id),
-        check_number: String(c.check_number ?? c.check_id),
-        date: String(c.date ?? c.check_date ?? ""),
-        payee_name: String(c.payee_name ?? c.payee ?? "Payee"),
-        bank_account_code: String(c.bank_account_code ?? "1100"),
-        amount: String(c.total_amount ?? c.amount ?? "0.00"),
-        memo: String(c.memo ?? ""),
-        status: rawStatus,
-        journal_entry_id: typeof c.journal_entry_id === "string" ? c.journal_entry_id : undefined,
-        printed: Boolean(c.printed || lower === "printed" || lower === "cleared"),
-        voided: Boolean(c.voided || lower.includes("void")),
-      };
-    });
-}
-
 export function BankingReconView() {
   const {
     activeTenant,
@@ -435,7 +268,9 @@ export function BankingReconView() {
   const [regFilterChip, setRegFilterChip] = useState<
     "all" | "uncleared" | "splits" | "payments" | "deposits"
   >("all");
-  const [showQuickEntry, setShowQuickEntry] = useState(true);
+  const [showQuickEntry, setShowQuickEntry] = useState(
+    () => typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches,
+  );
   const [showDateFilter, setShowDateFilter] = useState(false);
   const [regSearch, setRegSearch] = useState("");
   const [regFrom, setRegFrom] = useState("");
@@ -485,6 +320,13 @@ export function BankingReconView() {
     if (action === "write-check") {
       setActiveTab("register");
       setWriteCheckOpen(true);
+    } else if (action === "deposit") {
+      setActiveTab("register");
+      setRecordDepositOpen(true);
+    } else if (action === "feed") {
+      setActiveTab("feed");
+    } else if (action === "reconcile") {
+      setActiveTab("paper");
     }
   });
 
@@ -667,7 +509,7 @@ export function BankingReconView() {
   }, [allChecks, liveAuthenticated]);
 
   useQueryErrorToast(
-    "Checkbook register query",
+    "the checkbook register",
     registerQuery.error,
     liveAuthenticated && activeTab === "register",
   );
@@ -744,7 +586,7 @@ export function BankingReconView() {
     retry: false,
   });
 
-  useQueryErrorToast("Bank statement feed query", statementsQuery.error, liveAuthenticated);
+  useQueryErrorToast("the bank feed", statementsQuery.error, liveAuthenticated);
 
   const plaidConfigured = useMemo(() => {
     const fromCreds = credentialsQuery.data?.credentials?.some(
@@ -1133,7 +975,7 @@ export function BankingReconView() {
     reason: string,
   ): Promise<boolean> => {
     if (!isLiveServerConnected) {
-      pushToast({ tone: "warn", title: `Voided ${check.check_number} (preview)` });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return true;
     }
     setVoidingEntryId(check.check_id);
@@ -1186,11 +1028,7 @@ export function BankingReconView() {
           ),
         };
       });
-      pushToast({
-        tone: "warn",
-        title: matchedCheckId ? `Voided ${entry.reference || entry.id}` : `Reversed ${entry.id}`,
-        detail: "Preview mode — connect to your workspace to post reversing entries.",
-      });
+      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
       return true;
     }
 
@@ -1649,8 +1487,8 @@ export function BankingReconView() {
       await invalidateBankingQueries();
       pushToast({
         tone: "ok",
-        title: `Locked Statement Reconciliation ${reconId}`,
-        detail: `Account ${activeAccountCode} reconciled to ${formatMoney(reconEndingBal)} ($0.00 difference).`,
+        title: `Reconciled ${registerAccountMeta?.name ?? activeAccountCode} through ${formatShortDate(reconCutoffDate, true)}`,
+        detail: `Ending balance ${formatMoney(reconEndingBal)}`,
       });
       setReconcileDrawerOpen(false);
     } catch (err) {
@@ -1734,12 +1572,7 @@ export function BankingReconView() {
     }
 
     setActiveTab("feed");
-    const sizeLabel = file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`;
-    pushToast({
-      tone: "ok",
-      title: `Imported bank statement ${file.name} (${format.toUpperCase()})`,
-      detail: `${sizeLabel} parsed for account ${targetAccount} in preview mode.`,
-    });
+    pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
   const openMatchModal = (line: BankFeedLine) => {
@@ -1946,15 +1779,18 @@ export function BankingReconView() {
         header: "Recon Status",
         cell: ({ row }) => (
           <span
-            className={`badge ${
-              row.original.status === "Matched" || row.original.status === "Split"
-                ? "badge-green"
-                : row.original.status === "Undeposited Batch"
-                  ? "badge-teal"
-                  : "badge-orange"
+            className={`status-signal ${
+              row.original.status === "Unmatched" ? "warn" : "ok"
             }`}
           >
-            {row.original.status}
+            <span className="dot" />
+            <span>
+              {row.original.status === "Unmatched"
+                ? "To match"
+                : row.original.status === "Undeposited Batch"
+                  ? "Deposit"
+                  : row.original.status}
+            </span>
           </span>
         ),
       },
@@ -2235,7 +2071,7 @@ export function BankingReconView() {
             onChange={(e) => setSelectedAccount(e.target.value)}
           >
             {!isLiveServerConnected && activeTab === "feed" && (
-              <option value="ALL">All feed accounts (preview)</option>
+              <option value="ALL">All accounts</option>
             )}
             {reconcilableAccounts.map((acct) => (
               <option key={acct.code} value={acct.code}>
@@ -2471,25 +2307,17 @@ export function BankingReconView() {
           data-testid="checkbook-register-view"
         >
           {liveAuthenticated && registerQuery.error && (
-            <div
-              className="banner banner-error"
-              data-testid="checkbook-error-banner"
-              style={{ justifyContent: "space-between", alignItems: "center" }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-                <div>
-                  <strong>Unable to load checkbook register</strong> —{" "}
-                  {formatApiError(registerQuery.error).message}
-                </div>
-              </div>
-              <button type="button" className="btn" onClick={() => void registerQuery.refetch()}>
-                <RefreshCw size={13} />
-                <span>Retry</span>
-              </button>
-            </div>
+            <LoadErrorBanner
+              what="the checkbook register"
+              error={registerQuery.error}
+              testId="checkbook-error-banner"
+              onRetry={() => void registerQuery.refetch()}
+            />
           )}
 
+          {(registerModel.entries.length > 0 ||
+            Boolean(regSearch || regFrom || regTo || regIncludeReversed) ||
+            regFilterChip !== "all") && (
           <div className="filter-bar">
             <div className="segmented" role="group" aria-label="Register filter">
               {(
@@ -2595,6 +2423,7 @@ export function BankingReconView() {
               )}
             </div>
           </div>
+          )}
 
           {(showDateFilter || regFrom || regTo) && (
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -2858,16 +2687,15 @@ export function BankingReconView() {
                 {liveAuthenticated && registerQuery.isLoading && registerModel.entries.length === 0 ? (
                   <tr>
                     <td colSpan={7} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
-                      Loading checkbook register for {registerAccountCode}…
+                      Loading…
                     </td>
                   </tr>
                 ) : filteredRegisterEntries.length === 0 ? (
                   <tr>
                     <td colSpan={7} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 24 }}>
-                      No transactions found in {registerAccountCode}
                       {regSearch || regFrom || regTo || regFilterChip !== "all"
-                        ? " matching your current filters."
-                        : "."}
+                        ? "Nothing here matches these filters."
+                        : `No checks or deposits in ${registerAccountMeta?.name ?? "this account"} yet.`}
                     </td>
                   </tr>
                 ) : (
@@ -2939,16 +2767,8 @@ export function BankingReconView() {
                           }}
                         >
                           <div style={{ overflowWrap: "anywhere" }}>{displayRef}</div>
-                          {entry.is_reversed && (
-                            <span className="badge badge-orange" style={{ marginTop: 2, fontSize: 10 }}>
-                              Reversed
-                            </span>
-                          )}
-                          {entry.reverses_entry_id && !entry.is_reversed && (
-                            <span className="badge badge-amber" style={{ marginTop: 2, fontSize: 10 }}>
-                              Reversal
-                            </span>
-                          )}
+                          {entry.is_reversed && <div className="cell-muted">Reversed</div>}
+                          {entry.reverses_entry_id && !entry.is_reversed && <div className="cell-muted">Reversal</div>}
                         </td>
                         <td
                           className="register-payee"
@@ -3328,20 +3148,9 @@ export function BankingReconView() {
                           <td className="num">{chk.bank_account_code}</td>
                           <td className="align-right money">{formatMoney(chk.amount)}</td>
                           <td>
-                            <span
-                              className={`badge ${
-                                chk.voided
-                                  ? "badge-orange"
-                                  : chk.printed
-                                    ? "badge-green"
-                                    : "badge-amber"
-                              }`}
-                            >
-                              {chk.voided
-                                ? "Voided"
-                                : chk.printed
-                                  ? "Printed"
-                                  : formatStatusLabel(chk.status)}
+                            <span className={`status-signal ${chk.voided ? "neutral" : chk.printed ? "ok" : "warn"}`}>
+                              <span className="dot" />
+                              <span>{chk.voided ? "Voided" : chk.printed ? "Printed" : "Not printed"}</span>
                             </span>
                           </td>
                           <td className="align-right">
@@ -3401,23 +3210,12 @@ export function BankingReconView() {
       {activeTab === "feed" && (
         <>
           {liveAuthenticated && statementsQuery.error && (
-            <div
-              className="banner banner-error"
-              data-testid="banking-error-banner"
-              style={{ justifyContent: "space-between", alignItems: "center" }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-                <div>
-                  <strong>Failed to load bank statement feed ({formatApiError(statementsQuery.error).title})</strong> —{" "}
-                  {formatApiError(statementsQuery.error).message}
-                </div>
-              </div>
-              <button type="button" className="btn" onClick={() => void statementsQuery.refetch()}>
-                <RefreshCw size={13} />
-                <span>Retry</span>
-              </button>
-            </div>
+            <LoadErrorBanner
+              what="the bank feed"
+              error={statementsQuery.error}
+              testId="banking-error-banner"
+              onRetry={() => void statementsQuery.refetch()}
+            />
           )}
 
           {liveAuthenticated && reconReport && activeAccountCode !== "ALL" && (
@@ -3445,26 +3243,19 @@ export function BankingReconView() {
                   Difference:{" "}
                   <strong className="money">{formatMoney(reconReport.reconciliation_difference)}</strong>
                 </span>
-                <span
-                  className={`badge ${
-                    Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                      ? "badge-green"
-                      : "badge-amber"
-                  }`}
-                >
-                  {reconReport.closed_reconciliation_id
-                    ? `Locked (${reconReport.closed_reconciliation_id})`
-                    : Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                      ? "Balanced ($0.00)"
-                      : "In Progress"}
-                </span>
+                {reconReport.closed_reconciliation_id && (
+                  <span className="status-signal ok">
+                    <span className="dot" />
+                    <span>Reconciled</span>
+                  </span>
+                )}
               </div>
               <button
                 type="button"
                 className="btn"
                 onClick={() => setReconcileDrawerOpen(true)}
               >
-                {reconReport.closed_reconciliation_id ? "View / Reopen Lock" : "Close & Lock Statement"}
+                {reconReport.closed_reconciliation_id ? "View or reopen" : "Finish reconciling"}
               </button>
             </div>
           )}
@@ -3481,13 +3272,9 @@ export function BankingReconView() {
               </h2>
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 {liveAuthenticated && undepositedReceipts.length > 0 && (
-                  <span className="badge badge-teal mono">
-                    {undepositedReceipts.length} in GL 1120
-                  </span>
+                  <span className="cell-muted">{countOf(undepositedReceipts.length, "payment")} waiting to deposit</span>
                 )}
-                <span className="badge badge-neutral num">
-                  {unmatchedCount} unmatched
-                </span>
+                <span className="cell-muted">{unmatchedCount} to match</span>
               </div>
             </div>
             <DataTable
@@ -3630,7 +3417,7 @@ export function BankingReconView() {
                         <div className="money" style={{ fontWeight: 700 }}>
                           {formatMoney(cand.signed_account_impact)}
                         </div>
-                        <span className="badge badge-teal">{cand.confidence}</span>
+                        <span className="cell-muted">{formatStatusLabel(cand.confidence)} match</span>
                       </div>
                     </button>
                   );
@@ -3792,11 +3579,9 @@ export function BankingReconView() {
                 <Plus size={13} />
                 <span>Add Split Line</span>
               </button>
-              <span
-                className={`badge mono ${Math.abs(splitRemaining) < 0.01 ? "badge-green" : "badge-orange"}`}
-              >
-                Sum {formatMoney(splitCurrentSum)} / Target {formatMoney(splitTargetAmt)} (Δ{" "}
-                {formatMoney(splitRemaining)})
+              <span className={`num ${Math.abs(splitRemaining) < 0.01 ? "cell-muted" : "money-neg"}`}>
+                {formatMoney(splitCurrentSum)} of {formatMoney(splitTargetAmt)}
+                {Math.abs(splitRemaining) >= 0.01 ? ` · ${formatMoney(Math.abs(splitRemaining))} left to split` : ""}
               </span>
             </div>
           </div>
@@ -3886,11 +3671,9 @@ export function BankingReconView() {
                 })}
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
                   <span
-                    className={`badge mono ${
-                      Math.abs(batchSelectedSum - batchTargetAmt) < 0.01 ? "badge-green" : "badge-orange"
-                    }`}
+                    className={`num ${Math.abs(batchSelectedSum - batchTargetAmt) < 0.01 ? "cell-muted" : "money-neg"}`}
                   >
-                    Selected {formatMoney(batchSelectedSum)} / Deposit {formatMoney(batchTargetAmt)}
+                    {formatMoney(batchSelectedSum)} chosen of the {formatMoney(batchTargetAmt)} deposit
                   </span>
                 </div>
               </div>
@@ -4086,8 +3869,8 @@ export function BankingReconView() {
       <DrawerModal
         open={reconcileDrawerOpen}
         onClose={() => setReconcileDrawerOpen(false)}
-        title={`Statement Reconciliation Close — GL ${activeAccountCode}`}
-        subtitle="Verify ending balance vs cleared balance ($0.00 difference required to lock statement)"
+        title={`Finish reconciling ${registerAccountMeta?.name ?? activeAccountCode}`}
+        subtitle="The statement's ending balance has to match what has cleared."
         width="md"
         testId="banking-reconcile-drawer"
         footer={

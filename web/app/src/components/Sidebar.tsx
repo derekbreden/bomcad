@@ -255,25 +255,22 @@ export function Sidebar() {
           type="button"
           className="icon-btn"
           style={{ width: 22, height: 22, minWidth: 22, padding: 0, flexShrink: 0, opacity: 0.72 }}
-          title="New company"
-          aria-label="Create Company or Tenant"
+          title="Add a company"
+          aria-label="Add a company"
           onClick={() => setCreateTenantOpen(true)}
         >
           <Plus size={13} />
         </button>
       </div>
 
-      {/* HANA Sandbox Context Pill — rendered ONLY when live/offline HANA sandbox is genuinely active */}
+      {/* The SAP system a company's copy came from, for companies that have one. */}
       {hanaMeta.active && (
         <div className="sidebar-hana-strip">
-          <span className="badge badge-teal mono" data-testid="sidebar-hana-mandt">
+          <span className="mono" data-testid="sidebar-hana-mandt">
             {hanaMeta.sourceSystem} · MANDT {hanaMeta.mandt}
           </span>
-          <span
-            className={`badge ${hanaMeta.piiMasked ? "badge-green" : "badge-orange"}`}
-            data-testid="sidebar-pii-masked"
-          >
-            {hanaMeta.piiMasked ? "PII MASKED" : "PII UNMASKED"}
+          <span data-testid="sidebar-pii-masked" className={hanaMeta.piiMasked ? undefined : "sidebar-hana-warn"}>
+            {hanaMeta.piiMasked ? "Personal data masked" : "Personal data shown"}
           </span>
         </div>
       )}

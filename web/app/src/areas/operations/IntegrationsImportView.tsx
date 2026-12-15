@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   CheckCircle2,
   Database,
   FileSpreadsheet,
@@ -10,9 +9,7 @@ import {
   Link2,
   Plug,
   RefreshCw,
-  RotateCcw,
   Search,
-  ShieldCheck,
   Table2,
   Upload,
 } from "lucide-react";
@@ -31,7 +28,7 @@ import {
   type HanaTableCoverageItem,
 } from "../../data/hanaSandboxData";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { fileToBase64, todayIsoDate } from "../../lib/format";
+import { fileToBase64, formatShortDate, todayIsoDate } from "../../lib/format";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaImportRequest, HanaSourceKind } from "../../types/domain";
@@ -96,22 +93,21 @@ const VAULT_PROVIDERS: VaultProviderDef[] = [
   },
 ];
 
-// Supported HANA source kinds (native hdb driver is excluded)
 const HANA_SOURCE_KIND_OPTIONS: Array<{ value: HanaSourceKind; label: string }> = [
-  { value: "http_sql", label: "SAP HANA Cloud / XSA SQL Gateway (HTTPS)" },
-  { value: "postgres", label: "PostgreSQL HANA Mirror" },
-  { value: "sqlite", label: "SQLite HANA Mirror File" },
-  { value: "csv_dir", label: "HANA CSV Export Directory" },
-  { value: "csv_tables", label: "Inline CSV Tables Upload" },
-  { value: "bkq_fixture", label: "Reference BKQ Fixture" },
+  { value: "http_sql", label: "SAP HANA Cloud SQL gateway (HTTPS)" },
+  { value: "postgres", label: "A PostgreSQL copy of SAP" },
+  { value: "sqlite", label: "An SQLite copy of SAP" },
+  { value: "csv_dir", label: "A folder of CSV exports" },
+  { value: "csv_tables", label: "CSV files you upload" },
+  { value: "bkq_fixture", label: "Bomcad's SAP sample company" },
 ];
 
 const PREVIEW_CONNECTORS: ConnectorItem[] = [
-  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Configured", detail: "Preview mode" },
-  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Configured", detail: "Preview mode" },
-  { id: "conn-sap-odata", name: "SAP S/4HANA OData v4 Bridge", category: "ERP Bridge", status: "Configured", detail: "OData sync" },
-  { id: "conn-hana-sql", name: "SAP HANA 2.0 Read-Only SQL Sandbox", category: "HANA SQL", status: "Configured", detail: "MANDT 100 · PII Masked" },
-  { id: "conn-gusto", name: "Gusto / ADP Payroll Register", category: "Payroll (2230)", status: "Available", detail: "CSV import active" },
+  { id: "conn-plaid", name: "Plaid / Finicity Bank Feeds", category: "Banking", status: "Configured", detail: "Bank feeds" },
+  { id: "conn-stripe", name: "Stripe Payments & Payouts", category: "Payments", status: "Configured", detail: "Payments and payouts" },
+  { id: "conn-sap-odata", name: "SAP S/4HANA", category: "ERP", status: "Configured", detail: "Orders and stock" },
+  { id: "conn-hana-sql", name: "SAP HANA copy", category: "ERP", status: "Configured", detail: "Read only" },
+  { id: "conn-gusto", name: "Gusto / ADP Payroll Register", category: "Payroll", status: "Available", detail: "Import from CSV" },
 ];
 
 function extractMigrationWarnings(report: Record<string, unknown>): string[] {
@@ -309,17 +305,17 @@ export function IntegrationsImportView() {
   const isCoverage404 =
     hanaCoverageQuery.error instanceof BomcadApiError && hanaCoverageQuery.error.status === 404;
   useQueryErrorToast(
-    "HANA coverage query",
+    "what your SAP system holds",
     isCoverage404 ? null : hanaCoverageQuery.error,
     liveAuthenticated && activeTab === "hana",
   );
   useQueryErrorToast(
-    "HANA source comparison",
+    "the SAP comparison",
     isCoverage404 ? null : hanaCompareQuery.error,
     liveAuthenticated && activeTab === "hana" && liveHanaHasData,
   );
   useQueryErrorToast(
-    "HANA extension search",
+    "SAP extensions",
     isCoverage404 ? null : hanaSearchQuery.error,
     liveAuthenticated && activeTab === "hana" && liveHanaHasData,
   );
@@ -373,67 +369,19 @@ export function IntegrationsImportView() {
         schema: BKQ_COVERAGE_SUMMARY.schema,
         mandt: BKQ_COVERAGE_SUMMARY.mandt,
         asOfDate: BKQ_COVERAGE_SUMMARY.asOfDate,
-        readOnlyUser: BKQ_COVERAGE_SUMMARY.readOnlyUser,
         piiMasked: BKQ_COVERAGE_SUMMARY.piiMasked,
-        tablesDiscovered: BKQ_COVERAGE_SUMMARY.tablesDiscovered,
-        tablesMapped: BKQ_COVERAGE_SUMMARY.tablesMapped,
-        tablesPreservedRaw: BKQ_COVERAGE_SUMMARY.tablesPreservedRaw,
-        columnsMappedFirstClass: BKQ_COVERAGE_SUMMARY.columnsMappedFirstClass,
-        columnsPreservedExtensions: BKQ_COVERAGE_SUMMARY.columnsPreservedExtensions,
-        columnsSilentlyDropped: BKQ_COVERAGE_SUMMARY.tablesSilentDrops,
-        columnsTotal: BKQ_COVERAGE_SUMMARY.columnsTotal,
-        columnCoveragePct: BKQ_COVERAGE_SUMMARY.columnCoveragePct,
-        excludedClients: ["000", "200"],
-        decoyRowsFiltered: 4,
-        tcurxNote: BKQ_COVERAGE_SUMMARY.tcurxNote,
-        tcurrNote: BKQ_COVERAGE_SUMMARY.tcurrNote,
-        bpDualRoleNote: BKQ_COVERAGE_SUMMARY.bpDualRoleNote,
-        tieOutNotes: [] as string[],
-        jpyTcurxVerified: true,
-        mandtIsolated: true,
-        acdoca0lBalanced: true,
-        acdoca2lBalanced: true,
       };
     }
 
     const live = hanaCoverageQuery.data as Record<string, unknown> | undefined;
     if (!live || !isHanaActiveFromCoverage(live)) return null;
 
-    const discovered = Number(live.tables_discovered ?? 0);
-    const mapped = Number(live.tables_mapped_first_class ?? live.tables_imported ?? 0);
-    const customZCount = Number(live.tables_custom_z ?? 0);
-    const rawCount = Number(live.tables_preserved_raw ?? 0);
-    const customTablesArr = Array.isArray(live.custom_tables) ? live.custom_tables : [];
-    const preservedRawTotal =
-      customZCount + rawCount > 0
-        ? customZCount + rawCount
-        : customTablesArr.length > 0
-          ? customTablesArr.length
-          : Math.max(0, discovered - mapped);
-    const firstClass = Number(live.columns_mapped_first_class ?? 0);
-    const extCols = Number(live.columns_preserved_as_extensions ?? 0);
-    const colsTotal = Number(live.columns_discovered ?? firstClass + extCols);
-    const silentDrops = Number(live.columns_silently_dropped ?? 0);
-    const pctNum =
-      typeof live.column_coverage_pct === "number"
-        ? live.column_coverage_pct
-        : colsTotal > 0
-          ? ((colsTotal - silentDrops) / colsTotal) * 100
-          : 100;
-
-    const tie = (live.tie_out_checks ?? {}) as Record<string, unknown>;
-    const excludedClients = Array.isArray(tie.excluded_clients)
-      ? tie.excluded_clients.map((c) => String(c))
-      : [];
-    const decoyRowsFiltered = Number(tie.decoy_rows_filtered ?? 0);
-    const tieOutNotes = Array.isArray(tie.notes) ? tie.notes.map((n) => String(n)) : [];
-
     const sid = String(
       live.sid ??
         live.source_system ??
         (hanaMeta.active && hanaMeta.sid ? hanaMeta.sid : "") ??
         live.sandbox_id ??
-        "HANA",
+        "SAP",
     );
 
     return {
@@ -441,30 +389,7 @@ export function IntegrationsImportView() {
       schema: String(live.schema ?? hanaMeta.schema ?? "SAPHANADB"),
       mandt: String(live.mandt ?? hanaMeta.mandt ?? "—"),
       asOfDate: String(live.as_of_date ?? hanaMeta.asOfDate ?? ""),
-      readOnlyUser: String(live.source_label ?? live.source_kind ?? "READ-ONLY"),
       piiMasked: Boolean(live.pii_masked),
-      tablesDiscovered: discovered,
-      tablesMapped: mapped,
-      tablesPreservedRaw: preservedRawTotal,
-      columnsMappedFirstClass: firstClass,
-      columnsPreservedExtensions: extCols,
-      columnsSilentlyDropped: silentDrops,
-      columnsTotal: colsTotal,
-      columnCoveragePct: `${pctNum.toFixed(1)}%`,
-      excludedClients,
-      decoyRowsFiltered,
-      tcurxNote: tie.jpy_tcurx_verified
-        ? "TCURX currency decimal scaling verified against the HANA snapshot."
-        : "TCURX currency decimal scaling active.",
-      tcurrNote: `TCURR/TCURF exchange rates loaded as of ${String(live.as_of_date ?? "snapshot date")}.`,
-      bpDualRoleNote: Boolean(live.pii_masked)
-        ? "PII anonymization active across partner bank, tax, and contact columns."
-        : "PII masking disabled for this snapshot.",
-      tieOutNotes,
-      jpyTcurxVerified: Boolean(tie.jpy_tcurx_verified ?? true),
-      mandtIsolated: Boolean(tie.mandt_isolated ?? true),
-      acdoca0lBalanced: Boolean(tie.acdoca_0l_balanced ?? true),
-      acdoca2lBalanced: Boolean(tie.acdoca_2l_balanced ?? true),
     };
   }, [hanaCoverageQuery.data, hanaMeta, isLiveServerConnected]);
 
@@ -511,7 +436,7 @@ export function IntegrationsImportView() {
       }
     }
 
-    // 2. C13: Merge `custom_tables[]` reading `ct.sap_table ?? ct.table_name`
+    // Custom tables the coverage list does not already name.
     if (Array.isArray(live.custom_tables)) {
       for (const ct of live.custom_tables as Array<Record<string, unknown>>) {
         const sapTable = String(ct.sap_table ?? ct.table_name ?? "").trim();
@@ -558,14 +483,6 @@ export function IntegrationsImportView() {
     return Array.from(byTable.values());
   }, [hanaCoverageQuery.data, isLiveServerConnected]);
 
-  const bucketCounts = useMemo(
-    () => ({
-      mapped: tableCoverageRows.filter((r) => r.bucket === "mapped").length,
-      rawCustom: tableCoverageRows.filter((r) => r.bucket === "raw_custom").length,
-      unmapped: tableCoverageRows.filter((r) => r.bucket === "unmapped").length,
-    }),
-    [tableCoverageRows],
-  );
 
   const filteredTableCoverage = useMemo(() => {
     if (coverageFilter === "all") return tableCoverageRows;
@@ -595,7 +512,6 @@ export function IntegrationsImportView() {
     for (let idx = 0; idx < matchesArr.length; idx++) {
       const m = matchesArr[idx];
       const table = String(m.sap_table ?? m.table ?? "SAP");
-      // C13: Read `matched_field ?? column` and `matched_value ?? value`
       const column = String(m.matched_field ?? m.column ?? m.field ?? "ZZ_*");
       const value = String(m.matched_value ?? m.value ?? "");
       const entityKind = String(m.entity_kind ?? m.entity ?? "Entity");
@@ -629,7 +545,6 @@ export function IntegrationsImportView() {
       : [];
     for (let idx = 0; idx < customArr.length; idx++) {
       const c = customArr[idx];
-      // C13: Read `sap_table ?? table_name`
       const table = String(c.sap_table ?? c.table_name ?? c.table ?? "Z*");
       const matchedField = String(c.matched_field ?? c.column ?? `CUSTOM_TABLE (${String(c.row_count ?? 0)} rows)`);
       const matchedValue = String(c.matched_value ?? c.value ?? c.summary ?? `${String(c.row_count ?? 0)} rows`);
@@ -657,25 +572,6 @@ export function IntegrationsImportView() {
     return out;
   }, [coverageSummary?.schema, hanaSearchQuery.data, isLiveServerConnected, submittedExtQuery]);
 
-  const extensionQuickChips = useMemo<string[]>(() => {
-    if (!isLiveServerConnected) {
-      return ["2B201", "XV-4401A", "ZBK_ECO_REDLINE", "HL-JP-88412", "ACTUATORS"];
-    }
-    const chips: string[] = [];
-    for (const row of tableCoverageRows) {
-      if (row.bucket === "raw_custom" && !chips.includes(row.table)) {
-        chips.push(row.table);
-      }
-      if (chips.length >= 4) break;
-    }
-    for (const m of extensionMatches) {
-      if (m.value && m.value.length <= 24 && !chips.includes(m.value)) {
-        chips.push(m.value);
-      }
-      if (chips.length >= 6) break;
-    }
-    return chips;
-  }, [extensionMatches, isLiveServerConnected, tableCoverageRows]);
 
   // Compare-vs-source parity checksums sourced from server when connected
   const parityChecksums = useMemo<LiveParityRow[]>(() => {
@@ -721,15 +617,6 @@ export function IntegrationsImportView() {
     return [];
   }, [hanaCompareQuery.data, isLiveServerConnected]);
 
-  const compareVarianceLabel = useMemo(() => {
-    if (!isLiveServerConnected) return "0.00";
-    const live = hanaCompareQuery.data as Record<string, unknown> | undefined;
-    if (!live) return "—";
-    if (live.variance !== undefined && live.variance !== null) return String(live.variance);
-    if (live.ingestion_variance_zero === true) return "0.00";
-    if (live.ingestion_variance_zero === false) return "NONZERO";
-    return "0.00";
-  }, [hanaCompareQuery.data, isLiveServerConnected]);
 
   const activeDeltas = useMemo(() => {
     const live = hanaCompareQuery.data;
@@ -786,8 +673,7 @@ export function IntegrationsImportView() {
       ]);
       pushToast({
         tone: "ok",
-        title: `Encrypted credentials saved for ${credDrawerProvider.label}`,
-        detail: "Stored in per-tenant encrypted vault (secrets are never returned to the browser).",
+        title: `Saved the ${credDrawerProvider.label} keys`,
       });
       setCredDrawerProvider(null);
       setCredApiKey("");
@@ -852,11 +738,7 @@ export function IntegrationsImportView() {
     setSyncingHana(true);
     try {
       if (!isLiveServerConnected) {
-        pushToast({
-          tone: "ok",
-          title: "BKQ HANA Sandbox snapshot verified (MANDT 100)",
-          detail: "Preview mode — connect to your workspace to sync external HANA sources.",
-        });
+        pushToast({ tone: "info", title: "Connect to your company to bring in its SAP records." });
         setHanaConnectOpen(false);
         return;
       }
@@ -901,11 +783,7 @@ export function IntegrationsImportView() {
       const res = await bomcadApi.hanaImport(activeTenant, payload);
       if (!commit) {
         setHanaDryRunReport(res);
-        pushToast({
-          tone: "info",
-          title: "HANA Dry-Run Preview completed (0 rows committed)",
-          detail: `Source: ${hanaSourceKind} · MANDT ${payload.mandt}`,
-        });
+        pushToast({ tone: "info", title: "Checked the SAP copy; nothing was brought in yet." });
       } else {
         setHanaDryRunReport(null);
         setHanaConnectOpen(false);
@@ -923,14 +801,10 @@ export function IntegrationsImportView() {
         const sc = (res.scorecard ?? {}) as Record<string, unknown>;
         const imported = Number(sc.tables_imported ?? 0);
         const discovered = Number(sc.tables_discovered ?? imported);
-        pushToast({
-          tone: "ok",
-          title: `HANA snapshot committed (MANDT ${String(res.mandt ?? payload.mandt)})`,
-          detail: `${imported}/${discovered} tables imported cleanly into this workspace.`,
-        });
+        pushToast({ tone: "ok", title: `Brought in ${imported} of ${discovered} SAP tables` });
       }
     } catch (err) {
-      reportApiError(commit ? "HANA SQL Sandbox sync" : "HANA Dry-Run preview", err);
+      reportApiError(commit ? "Bringing in SAP records" : "Checking the SAP copy", err);
     } finally {
       setSyncingHana(false);
     }
@@ -940,9 +814,9 @@ export function IntegrationsImportView() {
     setRecomparing(true);
     try {
       await hanaCompareQuery.refetch();
-      pushToast({ tone: "ok", title: "Re-compared sandbox parity against HANA source" });
+      pushToast({ tone: "ok", title: "Compared with SAP again" });
     } catch (err) {
-      reportApiError("Compare vs Source", err);
+      reportApiError("Comparing with SAP", err);
     } finally {
       setRecomparing(false);
     }
@@ -960,21 +834,13 @@ export function IntegrationsImportView() {
           queryClient.invalidateQueries({ queryKey: ["hana-sales-orders", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["hana-coverage", activeTenant] }),
         ]);
-        pushToast({
-          tone: "ok",
-          title: `Reset to HANA ${sidLabel} Snapshot complete`,
-          detail: "0 Local Sandbox Deltas · Baseline parity restored (read-only against HANA).",
-        });
+        pushToast({ tone: "ok", title: `Started over from the ${sidLabel} copy`, detail: "Changes made here since are gone." });
       } else {
         resetHanaSandboxPreview();
-        pushToast({
-          tone: "ok",
-          title: "Reset to HANA BKQ Snapshot complete",
-          detail: "0 Local Sandbox Deltas · All simulated credit releases reverted to baseline.",
-        });
+        pushToast({ tone: "ok", title: `Started over from the ${sidLabel} copy`, detail: "Changes made here since are gone." });
       }
     } catch (err) {
-      reportApiError("Reset HANA Snapshot", err);
+      reportApiError("Starting over from SAP", err);
     } finally {
       setResettingSnapshot(false);
     }
@@ -1097,9 +963,9 @@ export function IntegrationsImportView() {
           firstFile.size < 1024 ? `${firstFile.size} B` : `${(firstFile.size / 1024).toFixed(1)} KB`;
         setImportLog({
           tone: "info",
-          text: `Validated ${firstFile.name} (${sizeLabel}) in Preview mode. Connect to your workspace to commit this ${kind === "quickbooks" ? "QuickBooks" : "SAP LTMC"} import.`,
+          text: `Checked ${firstFile.name} (${sizeLabel}). Connect to your company to bring it in.`,
         });
-        pushToast({ tone: "info", title: `Validated ${firstFile.name} for ${kind} migration (Preview)` });
+        pushToast({ tone: "info", title: `Checked ${firstFile.name}` });
       }
     } finally {
       setImporting(false);
@@ -1163,12 +1029,7 @@ export function IntegrationsImportView() {
     setCustomTableOffset(0);
   };
 
-  const hanaTabLabel =
-    isLiveServerConnected && coverageSummary
-      ? `HANA SQL Production Sandbox (${coverageSummary.sid})`
-      : !isLiveServerConnected && isBkqTenant
-        ? "HANA SQL Production Sandbox (BKQ)"
-        : "HANA SQL Production Sandbox";
+  const hanaTabLabel = coverageSummary ? `SAP ${coverageSummary.sid}` : "SAP";
 
   return (
     <>
@@ -1181,33 +1042,32 @@ export function IntegrationsImportView() {
             <button
               type="button"
               className="btn"
-              data-testid="hana-connect-open-btn"
-              disabled={!canManageIntegrations}
-              onClick={() => setHanaConnectOpen(true)}
-            >
-              <Plug size={13} />
-              <span>Configure HANA Source</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void handleRecompareSource()}
-              disabled={recomparing || (isLiveServerConnected && !coverageSummary)}
               data-testid="hana-recompare-btn"
+              onClick={() => void handleRecompareSource()}
+              disabled={recomparing || !coverageSummary}
             >
               <GitCompare size={13} />
-              <span>{recomparing ? "Comparing…" : "Compare vs Source"}</span>
+              <span>{recomparing ? "Comparing…" : "Compare with SAP"}</span>
             </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="hana-reset-snapshot-btn"
-              onClick={() => void handleResetSnapshot()}
-              disabled={!canManageIntegrations || resettingSnapshot || (isLiveServerConnected && !coverageSummary)}
-            >
-              <RotateCcw size={13} />
-              <span>{resettingSnapshot ? "Resetting…" : "Reset to HANA Snapshot"}</span>
-            </button>
+            <RowActionMenu
+              menuLabel="More SAP actions"
+              overflow={[
+                {
+                  label: "Connection settings",
+                  testId: "hana-connect-open-btn",
+                  disabled: !canManageIntegrations,
+                  onClick: () => setHanaConnectOpen(true),
+                },
+                {
+                  label: resettingSnapshot ? "Starting over…" : "Start over from the SAP copy",
+                  testId: "hana-reset-snapshot-btn",
+                  tone: "danger",
+                  dividerBefore: true,
+                  disabled: !canManageIntegrations || resettingSnapshot || !coverageSummary,
+                  onClick: () => void handleResetSnapshot(),
+                },
+              ]}
+            />
           </div>
         ) : (
           <div className="page-actions">
@@ -1240,7 +1100,7 @@ export function IntegrationsImportView() {
           onClick={() => setActiveTab("adapters")}
         >
           <Link2 size={13} />
-          <span>Adapters, Vault &amp; File Migration</span>
+          <span>Connections and imports</span>
         </button>
         {showHanaTab && (
           <button
@@ -1613,466 +1473,125 @@ export function IntegrationsImportView() {
 
       {showHanaTab && activeTab === "hana" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* Empty setup state when no HANA snapshot has been imported yet */}
           {isLiveServerConnected && !coverageSummary ? (
-            <div className="card" data-testid="hana-setup-empty-card">
-              <div className="card-header">
-                <h2 className="card-title">
-                  <Database size={14} />
-                  <span>Connect SAP HANA Read-Only Production Source</span>
-                </h2>
-                <span className="badge badge-neutral">No Snapshot Imported Yet</span>
-              </div>
-              <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {hanaCoverageQuery.isLoading ? (
-                  <div style={{ color: "var(--text-secondary)" }}>
-                    Checking SAP HANA snapshot coverage for <span className="mono">{activeTenant}</span>…
-                  </div>
-                ) : hanaCoverageQuery.error && !isCoverage404 ? (
-                  <div className="banner banner-error">
-                    <AlertTriangle size={15} />
-                    <span>
-                      {formatApiError(hanaCoverageQuery.error).title}: {formatApiError(hanaCoverageQuery.error).message}
-                    </span>
-                  </div>
-                ) : (
-                  <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                    Import a read-only SAP HANA snapshot via HTTPS SQL Gateway, PostgreSQL HANA Mirror, SQLite Mirror, CSV export directory, or inline CSV tables. Changes stay isolated in this workspace without writing back to SAP.
+            <div className="ops-empty" data-testid="hana-setup-empty-card">
+              {hanaCoverageQuery.isLoading ? (
+                <p className="ops-empty-text">Looking for your SAP copy…</p>
+              ) : (
+                <>
+                  <h2 className="ops-empty-title">Bring in your SAP records</h2>
+                  <p className="ops-empty-text">
+                    Bomcad reads a copy of your SAP system and never writes back to it. Point it at a database copy, an
+                    SQL gateway or a folder of CSV exports.
                   </p>
-                )}
-                <div>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => setHanaConnectOpen(true)}
-                  >
-                    <Plug size={13} />
-                    <span>Connect & Import HANA Source</span>
-                  </button>
-                </div>
-              </div>
+                  {hanaCoverageQuery.error && !isCoverage404 && (
+                    <p className="ops-empty-text" style={{ color: "var(--err-ink)" }}>
+                      {formatApiError(hanaCoverageQuery.error).message}
+                    </p>
+                  )}
+                  <div className="ops-empty-actions">
+                    <button type="button" className="btn btn-primary" onClick={() => setHanaConnectOpen(true)}>
+                      <Plug size={13} />
+                      <span>Connect SAP</span>
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             coverageSummary && (
               <>
-                {/* Read-Only Sandbox Isolation Banner */}
-                <div
-                  className="banner banner-info"
-                  style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <ShieldCheck size={16} style={{ color: "var(--accent)" }} />
-                    <strong>
-                      SANDBOX ISOLATED · HANA {coverageSummary.sid} READ-ONLY ({coverageSummary.readOnlyUser})
-                    </strong>
-                    <span className="badge badge-teal mono">MANDT={coverageSummary.mandt}</span>
-                    {coverageSummary.piiMasked && (
-                      <span className="badge badge-green" data-testid="hana-pii-masked-badge">
-                        PII MASKED
-                      </span>
-                    )}
-                    <span className="badge badge-green mono">
-                      {coverageSummary.columnsSilentlyDropped} Silent Drops
-                    </span>
-                  </div>
-                  <span className="mono num" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                    Schema {coverageSummary.schema}
-                    {coverageSummary.asOfDate ? ` · As Of ${coverageSummary.asOfDate}` : ""}
-                  </span>
-                </div>
+                <p className="cell-muted" style={{ margin: 0, fontSize: "var(--text-sm)" }}>
+                  Reading SAP system <span className="mono">{coverageSummary.sid}</span>, client{" "}
+                  <span className="mono">{coverageSummary.mandt}</span>
+                  {coverageSummary.asOfDate ? `, as of ${formatShortDate(coverageSummary.asOfDate, true)}` : ""}. Nothing
+                  is written back to SAP
+                  {coverageSummary.piiMasked ? <span data-testid="hana-pii-masked-badge">, and bank and tax numbers are masked</span> : null}.
+                </p>
 
-                {/* 1. Coverage Scorecard KPIs */}
-                <div className="kpi-grid" data-testid="hana-coverage-scorecard">
-                  <div
-                    className="kpi-card"
-                    onClick={() =>
-                      inspect({
-                        id: `${coverageSummary.sid}-COVERAGE`,
-                        kind: "HANA Coverage Scorecard",
-                        area: "operations",
-                        title: `${coverageSummary.tablesMapped}/${coverageSummary.tablesDiscovered} Mapped · ${coverageSummary.tablesPreservedRaw}/${coverageSummary.tablesDiscovered} Preserved Raw · ${coverageSummary.columnsSilentlyDropped} Silent Drops`,
-                        status: { label: `${coverageSummary.columnCoveragePct} Column Representation`, tone: "green" },
-                        deepLink: `bomcad://${activeTenant}/operations/integrations/hana-coverage`,
-                        sapLineage: {
-                          sourceTable: "SYS.TABLE_COLUMNS / T000 / T001",
-                          sapKey: `${coverageSummary.schema} / ${coverageSummary.sid} / MANDT ${coverageSummary.mandt}`,
-                          mandt: coverageSummary.mandt,
-                          scalingNote: coverageSummary.tcurxNote,
-                          rawColumnCount: coverageSummary.columnsTotal,
-                        },
-                        sections: [
-                          {
-                            title: "Ingestion Completeness",
-                            items: [
-                              { label: "Tables Mapped", value: `${coverageSummary.tablesMapped}/${coverageSummary.tablesDiscovered}`, mono: true },
-                              { label: "Preserved Raw / Z*", value: `${coverageSummary.tablesPreservedRaw}/${coverageSummary.tablesDiscovered}`, mono: true },
-                              { label: "Silent Column Drops", value: String(coverageSummary.columnsSilentlyDropped), mono: true, tone: "green" },
-                              { label: "PII Masking", value: coverageSummary.piiMasked ? "PII Anonymized" : "Off", tone: coverageSummary.piiMasked ? "green" : "orange" },
-                            ],
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    <span className="kpi-label">Coverage Scorecard</span>
-                    <span className="kpi-value mono num">
-                      {coverageSummary.tablesMapped}/{coverageSummary.tablesDiscovered} Mapped
-                    </span>
-                    <span className="kpi-sub">
-                      {coverageSummary.tablesPreservedRaw}/{coverageSummary.tablesDiscovered} Preserved Raw · {coverageSummary.columnsSilentlyDropped} Silent Drops
-                    </span>
-                  </div>
-
-                  <div className="kpi-card">
-                    <span className="kpi-label">Column Representation</span>
-                    <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                      {isLiveServerConnected ? coverageSummary.columnCoveragePct : "100%"}
-                    </span>
-                    <span className="kpi-sub mono num">
-                      {coverageSummary.columnsMappedFirstClass} first-class + {coverageSummary.columnsPreservedExtensions}{" "}
-                      {profileConfig.showHanaTabs ? "ZZ_* / ext" : "extensions"}
-                    </span>
-                  </div>
-
-                  <div className="kpi-card">
-                    <span className="kpi-label">Client Isolation</span>
-                    <span className="kpi-value mono num">MANDT={coverageSummary.mandt}</span>
-                    <span className="kpi-sub">
-                      {!isLiveServerConnected
-                        ? "000 (999 EA) & 200 (€500k) excluded"
-                        : coverageSummary.excludedClients.length > 0
-                          ? `Excluded clients: ${coverageSummary.excludedClients.join(", ")} (${coverageSummary.decoyRowsFiltered} rows filtered)`
-                          : "Strict MANDT SQL filter active"}
-                    </span>
-                  </div>
-
-                  <div className="kpi-card">
-                    <span className="kpi-label">Basis Currency & FX</span>
-                    <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
-                      {!isLiveServerConnected ? "TCURX JPY ×100" : coverageSummary.jpyTcurxVerified ? "TCURX Verified" : "TCURX Active"}
-                    </span>
-                    <span className="kpi-sub mono num">
-                      {!isLiveServerConnected
-                        ? "TCURR 79739384 → 2026-06-15"
-                        : coverageSummary.asOfDate
-                          ? `TCURR FX As Of ${coverageSummary.asOfDate}`
-                          : "TCURR / TCURF Loaded"}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Basis Verification Details */}
-                <div className="card">
+                <div className="card" data-testid="hana-compare-source">
                   <div className="card-header">
-                    <h2 className="card-title">
-                      <ShieldCheck size={14} />
-                      <span>Basis Correctness Verification (TCURX · TCURR · BUT000 Dual-Role · PII Mask)</span>
-                    </h2>
-                    <span className="badge badge-green">
-                      {coverageSummary.acdoca0lBalanced && coverageSummary.acdoca2lBalanced
-                        ? "All Basis Checks Verified"
-                        : "Check Tie-Out Diagnostics"}
-                    </span>
-                  </div>
-                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: "var(--text-sm)" }}>
-                    <div className="inspector-zz-row">
-                      <span className="inspector-zz-key">TCURX Currency Scaling</span>
-                      <span className="inspector-zz-val">{coverageSummary.tcurxNote}</span>
-                    </div>
-                    <div className="inspector-zz-row">
-                      <span className="inspector-zz-key">TCURR / TCURF FX Table</span>
-                      <span className="inspector-zz-val">{coverageSummary.tcurrNote}</span>
-                    </div>
-                    <div className="inspector-zz-row">
-                      <span className="inspector-zz-key">BUT000 Unified BP & PII Mask</span>
-                      <span className="inspector-zz-val">{coverageSummary.bpDualRoleNote}</span>
-                    </div>
-                    {coverageSummary.tieOutNotes.map((note, idx) => (
-                      <div key={idx} className="inspector-zz-row">
-                        <span className="inspector-zz-key">Tie-Out Note {idx + 1}</span>
-                        <span className="inspector-zz-val">{note}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 2. Custom field and extension table search */}
-                <div className="card" data-testid="hana-extension-search">
-                  <div className="card-header">
-                    <h2 className="card-title">
-                      <Search size={14} />
+                    <h2 className="card-title">Totals checked against SAP</h2>
+                    <span
+                      className={`status-signal ${parityChecksums.every((r) => r.passed) ? "ok" : "err"}`}
+                      data-testid="hana-local-delta-count"
+                    >
+                      <span className="dot" />
                       <span>
-                        Custom Field &amp; Extension Table Search
-                        {profileConfig.showHanaTabs ? " (ZZ_* / Z*)" : ""}
+                        {parityChecksums.every((r) => r.passed) ? "Every total matches" : "Some totals differ"}
+                        {localDeltaCount > 0 ? ` · ${localDeltaCount} changed here since the copy` : ""}
                       </span>
-                    </h2>
-                    {extensionQuickChips.length > 0 && (
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {extensionQuickChips.map((chip) => (
-                          <button
-                            key={chip}
-                            type="button"
-                            className={`btn mono${submittedExtQuery === chip ? " btn-primary" : ""}`}
-                            style={{ fontSize: "var(--text-xs)", padding: "3px 8px" }}
-                            onClick={() => handleRunExtensionSearch(chip)}
-                          >
-                            {chip}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                    </span>
                   </div>
-                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <input
-                        type="text"
-                        className="input mono"
-                        aria-label={
-                          profileConfig.showHanaTabs
-                            ? "Search custom fields (ZZ_*) and extension tables (Z*)"
-                            : "Search custom fields and extension tables"
-                        }
-                        data-testid="hana-ext-search-input"
-                        placeholder={
-                          profileConfig.showHanaTabs
-                            ? "Search custom fields (ZZ_*) or extension tables (Z*)…"
-                            : "Search custom fields or extension table values…"
-                        }
-                        value={extQueryInput}
-                        onChange={(e) => setExtQueryInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") handleRunExtensionSearch();
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        data-testid="hana-ext-search-btn"
-                        onClick={() => handleRunExtensionSearch()}
-                      >
-                        <Search size={13} />
-                        <span>Search Extensions</span>
-                      </button>
+                  {parityChecksums.length === 0 ? (
+                    <div className="card-body cell-muted">
+                      {hanaCompareQuery.isLoading ? "Comparing with SAP…" : "No totals to compare yet."}
                     </div>
-
+                  ) : (
                     <div className="table-wrap">
-                      <table className="data-table">
+                      <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
-                            <th>SAP Table.Column</th>
-                            <th>Matched Value</th>
-                            <th>Target Entity</th>
-                            <th>Summary</th>
+                            <th>What</th>
+                            <th>Company</th>
+                            <th className="align-right">In SAP</th>
+                            <th className="align-right">In Bomcad</th>
+                            <th className="align-right">Difference</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {extensionMatches.length === 0 ? (
-                            <tr>
-                              <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                                {hanaSearchQuery.isLoading
-                                  ? "Searching custom fields and extension tables…"
-                                  : `No custom fields or extension table rows match "${submittedExtQuery}".`}
+                          {parityChecksums.map((row) => (
+                            <tr key={row.id}>
+                              <td className="lead-on-phone">{row.tableGroup}</td>
+                              <td data-label="Company">{row.scope}</td>
+                              <td data-label="In SAP" className="align-right money">
+                                {row.sourceTotal}
+                              </td>
+                              <td data-label="In Bomcad" className="align-right money">
+                                {row.sandboxTotal}
+                              </td>
+                              <td
+                                data-label="Difference"
+                                className="align-right money"
+                                style={{ color: row.passed ? "var(--ink-muted)" : "var(--err-ink)" }}
+                              >
+                                {row.passed ? "—" : row.variance}
                               </td>
                             </tr>
-                          ) : (
-                            extensionMatches.map((m) => (
-                              <tr
-                                key={m.id}
-                                onClick={() =>
-                                  inspect({
-                                    id: m.entityId,
-                                    kind: `SAP ${m.entityKind}`,
-                                    area: "operations",
-                                    title: `${m.table}.${m.column} = ${m.value}`,
-                                    status: { label: "Stored in Workspace", tone: "teal" },
-                                    deepLink: `bomcad://${activeTenant}/operations/integrations/lineage/${encodeURIComponent(m.entityId)}`,
-                                    hanaLineageRef: {
-                                      entity: m.entityKind === "Custom Z* Table" ? "table" : m.entityKind,
-                                      id: m.entityId,
-                                    },
-                                    sapLineage: {
-                                      sourceTable: m.table,
-                                      sapKey: m.sapKey,
-                                      mandt: coverageSummary.mandt,
-                                      zzExtensions: m.zzExtensions,
-                                    },
-                                    sections: [
-                                      {
-                                        title: "Search Match",
-                                        items: [
-                                          { label: "Field", value: `${m.table}.${m.column}`, mono: true },
-                                          { label: "Value", value: m.value, mono: true, tone: "green" },
-                                          { label: "Target Record", value: m.entityId, mono: true },
-                                          { label: "Description", value: m.summary },
-                                        ],
-                                      },
-                                    ],
-                                  })
-                                }
-                              >
-                                <td className="mono" style={{ fontWeight: 650 }}>
-                                  {m.table}.{m.column}
-                                </td>
-                                <td className="mono" style={{ color: "var(--accent)", fontWeight: 700 }}>
-                                  {m.value}
-                                </td>
-                                <td>
-                                  <span className="badge badge-teal mono">{m.entityId}</span>
-                                </td>
-                                <td style={{ color: "var(--text-secondary)" }}>{m.summary}</td>
-                              </tr>
-                            ))
-                          )}
+                          ))}
                         </tbody>
                       </table>
                     </div>
-                  </div>
-                </div>
-
-                {/* 3. Compare vs. HANA Source Parity & Local Sandbox Deltas (C4) */}
-                <div className="card" data-testid="hana-compare-source">
-                  <div className="card-header">
-                    <h2 className="card-title">
-                      <GitCompare size={14} />
-                      <span>Compare vs. HANA Source Parity Checksums & Local Sandbox Deltas</span>
-                    </h2>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span
-                        className={`badge mono ${compareVarianceLabel === "0.00" ? "badge-green" : "badge-orange"}`}
-                      >
-                        Ingestion Variance: {compareVarianceLabel}
-                      </span>
-                      <span
-                        className={`badge mono num ${localDeltaCount > 0 ? "badge-orange" : "badge-teal"}`}
-                        data-testid="hana-local-delta-count"
-                      >
-                        {localDeltaCount} Local Sandbox {localDeltaCount === 1 ? "Delta" : "Deltas"}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Company Scope</th>
-                          <th>Table Group</th>
-                          <th className="align-right">HANA Source Total</th>
-                          <th className="align-right">Sandbox Total</th>
-                          <th className="align-right">Variance</th>
-                          <th>Basis / FX Verification</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {parityChecksums.length === 0 ? (
-                          <tr>
-                            <td colSpan={6} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                              {hanaCompareQuery.isLoading
-                                ? "Comparing sandbox totals against source snapshot…"
-                                : `Source parity verified (variance=${compareVarianceLabel}).`}
-                            </td>
-                          </tr>
-                        ) : (
-                          parityChecksums.map((row) => (
-                            <tr
-                              key={row.id}
-                              onClick={() =>
-                                inspect({
-                                  id: row.id.toUpperCase(),
-                                  kind: "HANA Source Parity Checksum",
-                                  area: "operations",
-                                  title: `${row.scope} · ${row.tableGroup}`,
-                                  status: {
-                                    label: `Variance ${row.variance}`,
-                                    tone: row.passed ? "green" : "red",
-                                  },
-                                  deepLink: `bomcad://${activeTenant}/operations/integrations/compare/${row.id}`,
-                                  sapLineage: {
-                                    sourceTable: row.tableGroup,
-                                    sapKey: `${coverageSummary.sid} / ${row.company || "GROUP"} / ${row.currency || "LOCAL"}`,
-                                    mandt: coverageSummary.mandt,
-                                    scalingNote: row.scalingNote,
-                                  },
-                                  sections: [
-                                    {
-                                      title: "Tie-Out Totals",
-                                      items: [
-                                        { label: "HANA Source", value: row.sourceTotal, mono: true },
-                                        { label: "Bomcad Sandbox", value: row.sandboxTotal, mono: true },
-                                        {
-                                          label: "Variance",
-                                          value: row.variance,
-                                          mono: true,
-                                          tone: row.passed ? "green" : "red",
-                                        },
-                                      ],
-                                    },
-                                  ],
-                                })
-                              }
-                            >
-                              <td className="mono" style={{ fontWeight: 650 }}>{row.scope}</td>
-                              <td>{row.tableGroup}</td>
-                              <td className="align-right money">{row.sourceTotal}</td>
-                              <td className="align-right money" style={{ fontWeight: 700 }}>{row.sandboxTotal}</td>
-                              <td
-                                className={`align-right money ${row.passed ? "money-pos" : "money-neg"}`}
-                                style={{ fontWeight: 700 }}
-                              >
-                                {row.variance}
-                              </td>
-                              <td className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                                {row.scalingNote}
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-
+                  )}
                   {activeDeltas.length > 0 && (
-                    <div className="card-body" style={{ borderTop: "1px solid var(--border-hairline)" }}>
-                      <div style={{ fontWeight: 650, fontSize: "var(--text-sm)", marginBottom: 8 }}>
-                        Active Local Sandbox Deltas (Read-Only vs. HANA {coverageSummary.sid})
+                    <div className="card-body" style={{ borderTop: "1px solid var(--line-subtle)" }}>
+                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)", marginBottom: 4 }}>
+                        Changed here since the copy
                       </div>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        {activeDeltas.map((delta) => (
-                          <div
-                            key={delta.id}
-                            className="banner banner-warn"
-                            style={{ justifyContent: "space-between", alignItems: "center" }}
-                          >
-                            <span>
-                              <strong className="mono">{delta.entity} {delta.recordId}</strong> — {delta.detail}
-                            </span>
-                            <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                              {delta.timestamp}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
+                      {activeDeltas.map((delta) => (
+                        <div key={delta.id} className="capa-action-row">
+                          <span>
+                            <span className="mono">{delta.recordId}</span> {delta.detail}
+                          </span>
+                          <span className="cell-muted num" style={{ fontSize: "var(--text-xs)" }}>
+                            {delta.timestamp}
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
 
-                {/* 4. Transparent Table Coverage Explorer (100% Live + Custom Z* Pagination Drawer) */}
                 <div className="card">
                   <div className="card-header">
-                    <h2 className="card-title">
-                      <Database size={14} />
-                      <span>{coverageSummary.schema} Table & Column Coverage Explorer</span>
-                    </h2>
-                    <div className="segmented" role="group" aria-label="Filter table coverage">
+                    <h2 className="card-title">What came across</h2>
+                    <div className="segmented" role="group" aria-label="Show">
                       {(
                         [
-                          ["all", `All Buckets (${tableCoverageRows.length})`],
-                          ["mapped", `Mapped (${isLiveServerConnected ? bucketCounts.mapped : coverageSummary.tablesMapped})`],
-                          [
-                            "raw_custom",
-                            `Preserved Raw / Z* (${isLiveServerConnected ? bucketCounts.rawCustom : coverageSummary.tablesPreservedRaw})`,
-                          ],
-                          ["unmapped", "Explicitly Excluded"],
+                          ["all", "All"],
+                          ["mapped", "Brought in"],
+                          ["raw_custom", "Your own tables"],
+                          ["unmapped", "Left in SAP"],
                         ] as const
                       ).map(([key, label]) => (
                         <button
@@ -2087,96 +1606,42 @@ export function IntegrationsImportView() {
                     </div>
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
-                          <th>SAP Table(s)</th>
-                          <th>Domain</th>
-                          <th>Bucket</th>
+                          <th>Records</th>
                           <th className="align-right">Rows</th>
-                          <th className="align-right">Columns</th>
-                          <th>App Representation / Business-Need Reason</th>
-                          <th className="align-right" style={{ width: 112 }}>Explore</th>
+                          <th>Where they are</th>
+                          <th className="align-right" aria-label="Actions" />
                         </tr>
                       </thead>
                       <tbody>
                         {filteredTableCoverage.length === 0 ? (
                           <tr>
-                            <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 16 }}>
-                              No tables in this coverage bucket.
+                            <td colSpan={4} className="cell-muted" style={{ textAlign: "center", padding: 16 }}>
+                              Nothing here.
                             </td>
                           </tr>
                         ) : (
                           filteredTableCoverage.map((row) => (
-                            <tr
-                              key={row.table}
-                              onClick={() =>
-                                inspect({
-                                  id: row.table,
-                                  kind: `HANA Table · ${row.domain}`,
-                                  area: "operations",
-                                  title: row.table,
-                                  status: {
-                                    label:
-                                      row.bucket === "mapped"
-                                        ? "First-Class Mapped"
-                                        : row.bucket === "raw_custom"
-                                          ? "Preserved Raw / Z*"
-                                          : "Explicitly Excluded",
-                                    tone:
-                                      row.bucket === "mapped"
-                                        ? "green"
-                                        : row.bucket === "raw_custom"
-                                          ? "blue"
-                                          : "orange",
-                                  },
-                                  deepLink: `bomcad://${activeTenant}/operations/integrations/table/${encodeURIComponent(row.table)}`,
-                                  hanaLineageRef: { entity: "table", id: row.table },
-                                  sapLineage: {
-                                    sourceTable: row.table,
-                                    sapKey: `${coverageSummary.schema} / MANDT ${coverageSummary.mandt}`,
-                                    mandt: coverageSummary.mandt,
-                                    rawColumnCount: row.columnsTotal,
-                                  },
-                                  sections: [
-                                    {
-                                      title: "Coverage Metrics",
-                                      items: [
-                                        { label: "Rows Synced", value: String(row.rows), mono: true },
-                                        { label: "Mapped Columns", value: String(row.columnsMapped), mono: true },
-                                        { label: "Extension Columns", value: String(row.columnsExtension), mono: true },
-                                        { label: "Destination / Note", value: row.reason ?? row.destination },
-                                      ],
-                                    },
-                                  ],
-                                })
-                              }
-                            >
-                              <td className="mono" style={{ fontWeight: 650 }}>{row.table}</td>
-                              <td>{row.domain}</td>
-                              <td>
-                                <span
-                                  className={`badge ${
-                                    row.bucket === "mapped"
-                                      ? "badge-green"
-                                      : row.bucket === "raw_custom"
-                                        ? "badge-blue"
-                                        : "badge-orange"
-                                  }`}
-                                >
-                                  {row.bucket === "mapped"
-                                    ? "Mapped"
-                                    : row.bucket === "raw_custom"
-                                      ? "Preserved Raw"
-                                      : "Unmapped (Explicit)"}
-                                </span>
+                            <tr key={row.table}>
+                              <td className="lead-on-phone">
+                                <div>{row.domain}</div>
+                                <div className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                  {row.table}
+                                </div>
                               </td>
-                              <td className="align-right mono num">{row.rows}</td>
-                              <td className="align-right mono num">{row.columnsTotal}</td>
-                              <td style={{ color: "var(--text-secondary)", fontSize: "var(--text-xs)" }}>
-                                {row.reason ?? row.destination}
+                              <td data-label="Rows" className="align-right num">
+                                {row.rows.toLocaleString()}
                               </td>
-                              <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                              <td
+                                data-label="Where they are"
+                                className={row.bucket === "mapped" ? undefined : "cell-muted"}
+                                style={{ fontSize: "var(--text-sm)" }}
+                              >
+                                {row.reason ? `${row.destination}: ${row.reason}` : row.destination}
+                              </td>
+                              <td className="align-right row-actions">
                                 {row.bucket === "raw_custom" && (
                                   <button
                                     type="button"
@@ -2196,6 +1661,77 @@ export function IntegrationsImportView() {
                     </table>
                   </div>
                 </div>
+
+                <div className="card" data-testid="hana-extension-search">
+                  <div className="card-header">
+                    <h2 className="card-title">Find a custom field</h2>
+                  </div>
+                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <input
+                        type="text"
+                        className="input"
+                        style={{ flex: "1 1 240px" }}
+                        aria-label="A value in one of your custom fields"
+                        data-testid="hana-ext-search-input"
+                        placeholder="A tag number, export code, heat lot…"
+                        value={extQueryInput}
+                        onChange={(e) => setExtQueryInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") handleRunExtensionSearch();
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="hana-ext-search-btn"
+                        onClick={() => handleRunExtensionSearch()}
+                      >
+                        <Search size={13} />
+                        <span>Find</span>
+                      </button>
+                    </div>
+                    {submittedExtQuery && (
+                      <div className="table-wrap">
+                        <table className="data-table stack-on-phone">
+                          <thead>
+                            <tr>
+                              <th>Found in</th>
+                              <th>Value</th>
+                              <th>Record</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {extensionMatches.length === 0 ? (
+                              <tr>
+                                <td colSpan={3} className="cell-muted" style={{ textAlign: "center", padding: 14 }}>
+                                  {hanaSearchQuery.isLoading ? "Looking…" : `Nothing holds "${submittedExtQuery}".`}
+                                </td>
+                              </tr>
+                            ) : (
+                              extensionMatches.map((m) => (
+                                <tr key={m.id}>
+                                  <td className="lead-on-phone">
+                                    <div>{m.summary}</div>
+                                    <div className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                      {m.table}.{m.column}
+                                    </div>
+                                  </td>
+                                  <td data-label="Value" className="mono">
+                                    {m.value}
+                                  </td>
+                                  <td data-label="Record" className="mono">
+                                    {m.entityId}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </>
             )
           )}
@@ -2207,7 +1743,7 @@ export function IntegrationsImportView() {
         open={credDrawerProvider !== null}
         onClose={() => setCredDrawerProvider(null)}
         title={`Configure ${credDrawerProvider?.label ?? ""} Credentials`}
-        subtitle="Encrypted at rest in tenant credential vault. Secret values are write-only and never returned to the browser."
+        subtitle="Keys are stored encrypted and cannot be read back once saved."
         variant="drawer"
         width="sm"
         testId="credential-vault-drawer"
@@ -2224,7 +1760,7 @@ export function IntegrationsImportView() {
               data-testid="save-credential-btn"
             >
               <KeyRound size={13} />
-              <span>{savingCred ? "Encrypting & Saving…" : "Save Encrypted Credentials"}</span>
+              <span>{savingCred ? "Saving…" : "Save keys"}</span>
             </button>
           </>
         }
@@ -2286,8 +1822,8 @@ export function IntegrationsImportView() {
       <DrawerModal
         open={hanaConnectOpen}
         onClose={() => setHanaConnectOpen(false)}
-        title="Connect & Sync SAP HANA Sandbox Source"
-        subtitle="Read-only SQL/CSV mirror ingestion into this workspace with PII masking and MANDT isolation."
+        title="Connect SAP"
+        subtitle="Bomcad reads a copy of your SAP system; it never writes back."
         variant="drawer"
         width="md"
         testId="hana-connect-drawer"
@@ -2516,7 +2052,7 @@ export function IntegrationsImportView() {
         open={customTableDrawer !== null}
         onClose={() => setCustomTableDrawer(null)}
         title={`Custom SAP Table Explorer · ${customTableDrawer ?? ""}`}
-        subtitle="Preserved raw rows stored in this workspace (paginated 50 rows/page)."
+        subtitle="Kept exactly as it is in SAP."
         variant="drawer"
         width="xl"
         testId="hana-custom-table-drawer"

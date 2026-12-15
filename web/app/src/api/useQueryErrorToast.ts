@@ -8,16 +8,16 @@ export interface QueryErrorToastOptions {
 }
 
 /**
- * Surfaces an honest red error toast whenever a live TanStack Query fails with a 4xx/5xx error.
- * Deduplicates by error reference so re-renders never spam duplicate toasts.
+ * Says "Couldn't load <what>" once for each failed load of a live query. `what` names the records
+ * in a person's words, in lower case: "fixed assets", "the checkbook register".
  */
 export function useQueryErrorToast(
-  actionLabel: string,
+  what: string,
   error: unknown,
   enabled: boolean,
   options?: QueryErrorToastOptions,
 ): void {
-  const { reportApiError } = useAppState();
+  const { reportLoadError } = useAppState();
   const lastReportedRef = useRef<unknown>(null);
   const ignored = options?.ignoreStatuses;
 
@@ -36,7 +36,7 @@ export function useQueryErrorToast(
     }
     if (lastReportedRef.current !== error) {
       lastReportedRef.current = error;
-      reportApiError(actionLabel, error);
+      reportLoadError(what, error);
     }
-  }, [actionLabel, enabled, error, ignored, reportApiError]);
+  }, [what, enabled, error, ignored, reportLoadError]);
 }

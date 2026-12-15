@@ -57,6 +57,7 @@ import {
   todayIsoDate,
 } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomRecord,
@@ -594,7 +595,7 @@ function buildOfflineBkqSapLineage(part: StagePart): SapSourceLineage | undefine
       sourceTable: "MARA / MARC / T141",
       sapKey: "2010 / BK-SEAL-VITON-70 · MMSTA=04 · REVLV=03",
       mandt: "100",
-      scalingNote: "PLM-CROSS-PLANT-REVLV-DRIFT (2010 Rev 03 vs 1010 Rev 01)",
+      scalingNote: "Plant 2010 has Rev 03; plant 1010 still has Rev 01",
       zzExtensions: {
         MARC_MMSTA_2010: "04 (Blocked)",
         MARC_REVLV_2010: "03",
@@ -723,9 +724,9 @@ function parseLiveDriftFindings(
   if (!raw || !Array.isArray(raw.revlv_drift_findings)) return [];
   return (raw.revlv_drift_findings as Array<Record<string, unknown>>).map((f, idx) => ({
     code: String(f.code ?? "PLM-CROSS-PLANT-REVLV-DRIFT"),
-    objectId: String(f.object_id ?? f.part_id ?? `DRIFT-${idx + 1}`),
+    objectId: String(f.object_id ?? f.part_id ?? idx + 1),
     plant: f.plant ? String(f.plant) : undefined,
-    message: String(f.message ?? f.summary ?? "Cross-plant revision mismatch detected."),
+    message: String(f.message ?? f.summary ?? "Plants hold different revisions of this part."),
   }));
 }
 
@@ -790,7 +791,7 @@ export function PartsStageView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-  useQueryErrorToast("Master items query", itemsQuery.error, liveAuthenticated);
+  useQueryErrorToast("parts", itemsQuery.error, liveAuthenticated);
 
   const bomsQuery = useQuery({
     queryKey: ["master", activeTenant, "boms"],
@@ -833,7 +834,7 @@ export function PartsStageView() {
     enabled: liveAuthenticated && showHanaPlm,
     retry: false,
   });
-  useQueryErrorToast("HANA PLM query", hanaPlmQuery.error, liveAuthenticated && showHanaPlm);
+  useQueryErrorToast("SAP product records", hanaPlmQuery.error, liveAuthenticated && showHanaPlm);
 
   // The lot on the shelf, read from the stock ledger
   const lotByPart = useMemo(() => {
@@ -1098,6 +1099,10 @@ export function PartsStageView() {
   const [validatorTouched, setValidatorTouched] = useState(false);
   const [orderBlockMsg, setOrderBlockMsg] = useState<string | null>(null);
   const [orderAllowedMsg, setOrderAllowedMsg] = useState<string | null>(null);
+  const [showSapCodes] = useShowSapCodes();
+  const plantCols = showSapCodes
+    ? { material: "Material (MATNR)", plant: "Plant (WERKS)", status: "MARC.MMSTA", rule: "T141 rule", since: "Since (MMSTD)", rev: "MARC.REVLV", orders: "Orders" }
+    : { material: "Material", plant: "Plant", status: "Status", rule: "What it allows", since: "Since", rev: "Revision", orders: "Orders" };
   const [validatingOrder, setValidatingOrder] = useState(false);
   const [selectedClassIdx, setSelectedClassIdx] = useState(0);
 
@@ -1398,7 +1403,7 @@ export function PartsStageView() {
               { label: "Plant 2010 Stuttgart", value: "MARC.MMSTA=04 (Blocked) · REVLV 03", mono: true, tone: "red" },
               { label: "Plant 1010 Milwaukee", value: "Unblocked · REVLV 01 (Drift)", mono: true, tone: "red" },
               { label: "Plant 3010 Nagoya", value: "MMSTA=02 (Spares Only) · REVLV 02", mono: true, tone: "orange" },
-              { label: "Shadow Audit Rule", value: "PLM-CROSS-PLANT-REVLV-DRIFT", mono: true, tone: "red" },
+              { label: "Revisions", value: "Plants hold different revisions", tone: "red" },
             ],
           });
         }
@@ -1451,14 +1456,14 @@ export function PartsStageView() {
         title: part.revision ? `${part.name} (Rev ${part.revision})` : part.name,
         status: {
           label: isBlockedPart
-            ? "Plant Status Blocked"
+            ? "Blocked in a plant"
             : part.fitStatus === "in_range"
-              ? "Fit In Range"
+              ? "Fits"
               : part.fitStatus === "tight"
-                ? "Tight Clearance"
+                ? "Tight fit"
                 : part.fitStatus === "unverified"
-                  ? "Unverified"
-                  : "Interference",
+                  ? "Fit not checked"
+                  : "Overlaps",
           tone: isBlockedPart
             ? "red"
             : part.fitStatus === "in_range"
@@ -1872,29 +1877,20 @@ export function PartsStageView() {
           qty: validatorQty || "10",
         });
         const warnings = Array.isArray(res.warnings) ? (res.warnings as string[]) : [];
-        const msg =
+        setOrderAllowedMsg(
           warnings.length > 0
-            ? `Order allowed for ${mat} in Plant ${plt} with warnings: ${warnings.join("; ")}`
-            : `Order allowed for ${mat} in Plant ${plt} (${validatorOrderType} qty ${validatorQty || "10"}).`;
-        setOrderAllowedMsg(msg);
-        pushToast({
-          tone: "ok",
-          title: `Plant ${plt} Validation Passed`,
-          detail: msg,
-        });
+            ? `${mat} can be ordered in plant ${plt}, with warnings: ${warnings.join("; ")}`
+            : `${mat} can be ordered in plant ${plt}.`,
+        );
       } else {
-        const msg = `Blocked by MARC.MMSTA = 04 (T141: Blocked for Procurement & Production, effective 2026-05-01) for ${mat} in Plant ${plt}.`;
-        setOrderBlockMsg(msg);
-        pushToast({
-          tone: "error",
-          title: "Order Creation Blocked (MARC.MMSTA=04)",
-          detail: msg,
-        });
+        setOrderBlockMsg(
+          `${mat} is blocked for purchasing and production in plant ${plt} since 2026-05-01${showSapCodes ? " (MARC.MMSTA 04, T141)" : ""}.`,
+        );
       }
     } catch (err) {
       const formatted = formatApiError(err);
       setOrderBlockMsg(formatted.message);
-      reportApiError(`Validate Plant ${plt} Order (${mat})`, err);
+      reportApiError(`Check an order for ${mat} in plant ${plt}`, err);
     } finally {
       setValidatingOrder(false);
     }
@@ -2085,7 +2081,7 @@ export function PartsStageView() {
       return { cls: "warn", label: formatPdmState(activeLinkedFile.pdm_state) };
     }
     if (selectedPart.fitStatus === "tight") return { cls: "warn", label: "Tight clearance" };
-    if (selectedPart.fitStatus === "in_range") return { cls: "ok", label: "Fit verified" };
+    if (selectedPart.fitStatus === "in_range") return { cls: "ok", label: "Fits its assembly" };
     if (!isPartUnreleased && selectedPart.revision) return { cls: "ok", label: "Released" };
     return { cls: "neutral", label: "In work" };
   }, [activeLinkedFile?.pdm_state, selectedPart]);
@@ -2422,15 +2418,17 @@ export function PartsStageView() {
             <h2 className="card-title">
               <ShieldAlert size={14} style={{ color: "var(--err-ink)" }} />
               <span>
-                Cross-Plant Status (MARC.MMSTA) &amp; REVLV Drift Governance
-                {validatorMaterial ? ` — ${validatorMaterial}` : ""}
+                {showSapCodes ? "Plant status (MARC.MMSTA) and revisions (REVLV)" : "Plant status and revisions"}
+                {validatorMaterial ? ` · ${validatorMaterial}` : ""}
               </span>
             </h2>
-            <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
-              {isOfflineBkq
-                ? `MARA.MSTAE: ${BKQ_PLANT_GOVERNANCE.maraMstae} · Plant-level release status controls active`
-                : `${hanaMeta.sid || "HANA"} · Client ${hanaMeta.mandt || "—"} · Plant-level release status controls active`}
-            </div>
+            {showSapCodes && (
+              <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 2 }}>
+                {isOfflineBkq
+                  ? `MARA.MSTAE ${BKQ_PLANT_GOVERNANCE.maraMstae}`
+                  : `${hanaMeta.sid || "HANA"} · client ${hanaMeta.mandt || "—"}`}
+              </div>
+            )}
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             <input
@@ -2485,7 +2483,7 @@ export function PartsStageView() {
               <span>
                 {validatingOrder
                   ? "Validating…"
-                  : `Test Create ${validatorOrderType} in Plant ${validatorPlant || "—"}`}
+                  : `Check a ${validatorOrderType === "PO" ? "purchase order" : validatorOrderType === "WO" ? "work order" : "sales order"} in plant ${validatorPlant || "—"}`}
               </span>
             </button>
           </div>
@@ -2500,7 +2498,8 @@ export function PartsStageView() {
             >
               <AlertTriangle size={16} style={{ color: "var(--err-ink)", flexShrink: 0 }} />
               <span>
-                <strong className="mono">{finding.code}:</strong> {finding.message}
+                {showSapCodes && <strong className="mono">{finding.code}: </strong>}
+                {finding.message}
               </span>
             </div>
           ))}
@@ -2521,20 +2520,20 @@ export function PartsStageView() {
 
           {displayedPlantStatuses.length === 0 ? (
             <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
-              No plant material status rows returned in this snapshot. Enter any Material and Plant above to validate plant release status rules.
+              No plant holds a status for this part. Enter a material and plant above to check an order.
             </div>
           ) : (
             <div className="table-wrap">
               <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
-                    {isLiveServerConnected && <th>Material (MATNR)</th>}
-                    <th>Plant (WERKS)</th>
-                    <th>MARC.MMSTA</th>
-                    <th>T141 Rule Description</th>
-                    <th>Effective (MMSTD)</th>
-                    <th>MARC.REVLV</th>
-                    <th>PO / WO Creation</th>
+                    {isLiveServerConnected && <th>{plantCols.material}</th>}
+                    <th>{plantCols.plant}</th>
+                    <th>{plantCols.status}</th>
+                    <th>{plantCols.rule}</th>
+                    <th>{plantCols.since}</th>
+                    <th>{plantCols.rev}</th>
+                    <th>{plantCols.orders}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2555,16 +2554,16 @@ export function PartsStageView() {
                       {isLiveServerConnected && (
                         <td className="mono cell-focal">{pl.matnr}</td>
                       )}
-                      <td data-label="Plant (WERKS)" className="mono cell-focal">{pl.werks}</td>
-                      <td data-label="MARC.MMSTA" className="mono">{pl.mmsta || "—"}</td>
-                      <td data-label="T141 Rule Description">{pl.t141Text}</td>
-                      <td data-label="Effective (MMSTD)" className="mono">{pl.mmstd}</td>
-                      <td data-label="MARC.REVLV" className="mono">{formatRevDisplay(pl.revlv === "—" ? null : pl.revlv)}</td>
-                      <td data-label="PO / WO Creation">
+                      <td data-label={plantCols.plant} className="mono cell-focal">{pl.werks}</td>
+                      <td data-label={plantCols.status} className="mono">{pl.mmsta || "—"}</td>
+                      <td data-label={plantCols.rule}>{pl.t141Text}</td>
+                      <td data-label={plantCols.since} className="mono">{pl.mmstd}</td>
+                      <td data-label={plantCols.rev} className="mono">{formatRevDisplay(pl.revlv === "—" ? null : pl.revlv)}</td>
+                      <td data-label={plantCols.orders}>
                         {pl.orderAllowed ? (
                           <span className="status-signal warn">
                             <span className="dot" />
-                            <span>{isOfflineBkq ? "Unblocked (Drift Risk)" : "Allowed"}</span>
+                            <span>{isOfflineBkq ? "Allowed, on an older revision" : "Allowed"}</span>
                           </span>
                         ) : (
                           <span className="status-signal err">
@@ -3581,7 +3580,7 @@ export function PartsStageView() {
                 </div>
                 {whereUsedQuery.isLoading ? (
                   <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
-                    Tracing multi-level parent assemblies…
+                    Finding the assemblies that use it…
                   </div>
                 ) : !Array.isArray(whereUsedQuery.data?.parents) || whereUsedQuery.data.parents.length === 0 ? (
                   <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>

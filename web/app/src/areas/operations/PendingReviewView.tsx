@@ -18,11 +18,9 @@ import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
-import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
-import { getProfileConfig } from "../../lib/profiles";
 import { holdsRole, isReadOnlyMember, normalizeRoleKey } from "../../lib/permissions";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { BomcadArea, EcoRecordDto, StatusTone } from "../../types/domain";
@@ -56,7 +54,6 @@ interface NormalizedProposal {
   impactValue: string;
   status: ProposalLifecycleStatus;
   version: number;
-  evidenceDigest: string;
   deepLink: string;
   company?: string;
   plant?: string;
@@ -79,11 +76,11 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
   "PROP-2026-0184": {
     diffSummary: "Reschedule PO-4418 due date 4 days earlier (+18 pcs PRT-CVR-402) to clear EX-904.",
     checks: [
-      { code: "PO_EXISTS", label: "PO Record Found", passed: true, message: "PO-4418 is issued on Vendor V-MIDWEST-SS." },
-      { code: "PLANT_SCOPE", label: "Plant Scope", passed: true, message: "Plant US01-01 matches actor scope." },
-      { code: "MRP_PEGGING", label: "Supply Pegging Valid", passed: true, message: "Eliminates -3 EA shortage on WO-8821." },
-      { code: "VENDOR_ACTIVE", label: "Vendor Approved", passed: true, message: "No active supplier source-list block." },
-      { code: "BUDGET_GUARD", label: "Price Unchanged", passed: true, message: "Unit cost $52.10 within 0.0% tolerance." },
+      { code: "PO_EXISTS", label: "Purchase order", passed: true, message: "PO-4418 is open with V-MIDWEST-SS." },
+      { code: "PLANT_SCOPE", label: "Plant", passed: true, message: "US01-01 is a plant you buy for." },
+      { code: "MRP_PEGGING", label: "Shortage", passed: true, message: "Covers the 3-piece shortage on WO-8821." },
+      { code: "VENDOR_ACTIVE", label: "Supplier", passed: true, message: "Approved to supply this part." },
+      { code: "BUDGET_GUARD", label: "Price", passed: true, message: "Unit cost stays at $52.10." },
     ],
     payload: {
       po_id: "PO-4418",
@@ -101,10 +98,10 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
   "PROP-2026-0185": {
     diffSummary: "Reclassify 11 matched Chase Ink 2050 card charges to GL 5120 Shop Supplies ($2,418.42).",
     checks: [
-      { code: "GL_BALANCED", label: "Debits == Credits", passed: true, message: "$2,418.42 Dr == $2,418.42 Cr." },
-      { code: "COA_VALID", label: "Active GL Accounts", passed: true, message: "GL 5120 and GL 2050 exist and are active." },
-      { code: "RECEIPT_MATCH", label: "Receipt Evidence", passed: true, message: "11/11 card lines have SHA-256 receipt attachments." },
-      { code: "PERIOD_OPEN", label: "Open Fiscal Period", passed: true, message: "2026-05 is open for posting." },
+      { code: "GL_BALANCED", label: "Balanced", passed: true, message: "$2,418.42 in debits and $2,418.42 in credits." },
+      { code: "COA_VALID", label: "Accounts", passed: true, message: "5120 Shop Supplies and 2050 Chase Ink are both open." },
+      { code: "RECEIPT_MATCH", label: "Receipts", passed: true, message: "All 11 card charges have a receipt attached." },
+      { code: "PERIOD_OPEN", label: "Period", passed: true, message: "May 2026 is open." },
     ],
     payload: {
       op: "books.journal.post",
@@ -120,12 +117,12 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
   "PROP-2026-0186": {
     diffSummary: "Bump PRT-SHF-405 Rev D -> Rev E (+0.08 mm shoulder clearance) and release rework traveler on 4 WIP units.",
     checks: [
-      { code: "CAD_DIFF_VERIFIED", label: "3D Geometry Delta", passed: true, message: "Removed volume 412 mm³; interference resolved (+0.04 mm net gap)." },
-      { code: "WIP_REWORKABLE", label: "Subtractive Rework Check", passed: true, message: "Material removal only; 4/4 WIP units reworkable at Op 20." },
-      { code: "BOM_CONSISTENT", label: "BOM Integrity", passed: true, message: "Parent assembly references updated cleanly." },
-      { code: "NC_DIGEST_FLAG", label: "Stale NC Program Flag", passed: true, message: "O04010 flagged for CAM repost on Rev E." },
-      { code: "COST_ESTIMATE", label: "Rework Cost Bound", passed: true, message: "Estimated rework delta $475.00." },
-      { code: "SERIAL_TRACE", label: "Serial Traceability", passed: true, message: "Lot HT-174PH-2091 serials SN-405-001..004 tracked." },
+      { code: "CAD_DIFF_VERIFIED", label: "Model", passed: true, message: "Removes 412 mm³; the parts now clear by 0.04 mm." },
+      { code: "WIP_REWORKABLE", label: "Parts in progress", passed: true, message: "Only material comes off, so all 4 can be reworked at Op 20." },
+      { code: "BOM_CONSISTENT", label: "Bill of materials", passed: true, message: "Every parent assembly points to Rev E." },
+      { code: "NC_DIGEST_FLAG", label: "NC program", passed: true, message: "O04010 is marked to be posted again for Rev E." },
+      { code: "COST_ESTIMATE", label: "Rework cost", passed: true, message: "About $475.00." },
+      { code: "SERIAL_TRACE", label: "Serial numbers", passed: true, message: "SN-405-001 to SN-405-004 from lot HT-174PH-2091 keep their history." },
     ],
     payload: {
       eco_id: "ECO-2026-09",
@@ -139,11 +136,11 @@ const PREVIEW_PROPOSAL_EXTRAS: Record<
     },
   },
   "PROP-2026-0187": {
-    diffSummary: "Blocked: cannot release Certificate of Conformance without recorded physical QA measurements.",
+    diffSummary: "The certificate of conformance waits for inspection measurements on WO-8824.",
     checks: [
-      { code: "LOT_FOUND", label: "Heat Lot Present", passed: true, message: "Lot HT-174PH-2091 matched to WO-8824." },
-      { code: "MTR_ATTACHED", label: "Mill Test Report", passed: true, message: "MTR-2026-508 verified on file." },
-      { code: "COC_EVIDENCE_MISSING", label: "Physical QA Inspections", passed: false, message: "0 physical CMM/QA inspections recorded on WO-8824 (inspection required before release)." },
+      { code: "LOT_FOUND", label: "Heat lot", passed: true, message: "HT-174PH-2091 belongs to WO-8824." },
+      { code: "MTR_ATTACHED", label: "Mill test report", passed: true, message: "MTR-2026-508 is on file." },
+      { code: "COC_EVIDENCE_MISSING", label: "Inspection", passed: false, message: "No measurements are recorded on WO-8824 yet." },
     ],
     payload: {
       shipment_id: "SHP-902",
@@ -167,9 +164,9 @@ function demoToNormalized(p: DemoProposal): NormalizedProposal {
     extra?.checks ??
     Array.from({ length: Math.max(1, p.checksTotal) }, (_, idx) => ({
       code: `CHECK_${idx + 1}`,
-      label: `Verification Check ${idx + 1}`,
+      label: `Check ${idx + 1}`,
       passed: idx < p.checksPassed,
-      message: idx < p.checksPassed ? "Passed automated verification." : "Failed automated verification.",
+      message: "",
     }));
 
   return {
@@ -187,7 +184,6 @@ function demoToNormalized(p: DemoProposal): NormalizedProposal {
     impactValue: p.impactValue,
     status,
     version: p.version,
-    evidenceDigest: p.evidenceDigest,
     deepLink: p.deepLink,
     requiredRoles: ["Admin", "Accountant", "Buyer"],
     payload: extra?.payload ?? {},
@@ -246,7 +242,7 @@ function sumPayloadLinesImpact(payload: Record<string, unknown>): number | null 
 }
 
 function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): NormalizedProposal {
-  const id = String(raw.id ?? "PROP-UNKNOWN");
+  const id = String(raw.id ?? "");
   const areaRaw = String(raw.area ?? "operations").toLowerCase();
   const area: BomcadArea =
     areaRaw === "engineering" ? "engineering" : areaRaw === "books" ? "books" : "operations";
@@ -280,8 +276,8 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): No
       continue;
     }
     const cleanCode = rawCode && !isSyntheticCheckCode(rawCode) ? rawCode : "";
-    const label = rawName || (cleanCode ? humanizeCheckCode(cleanCode) : "Verification Check");
-    const message = String(c.message ?? c.detail ?? c.reason ?? (passed ? "Verified" : "Failed check"));
+    const label = rawName || (cleanCode ? humanizeCheckCode(cleanCode) : "Check");
+    const message = String(c.message ?? c.detail ?? c.reason ?? "");
     checks.push({ code: cleanCode, label, passed, message });
   }
 
@@ -387,7 +383,7 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): No
     kind: String(raw.kind ?? "proposal"),
     title: String(raw.title ?? id),
     summary: String(raw.summary ?? ""),
-    sourceHarness: String(raw.proposed_by ?? raw.source ?? "Automated Check"),
+    sourceHarness: String(raw.proposed_by ?? raw.source ?? "Bomcad"),
     createdAt: String(raw.proposed_at ?? raw.created_at ?? ""),
     checksPassed,
     checksTotal: Math.max(checksTotal, checksPassed),
@@ -396,7 +392,6 @@ function normalizeLiveProposal(raw: Record<string, unknown>, tenant: string): No
     impactValue,
     status,
     version: Number(raw.version ?? 1),
-    evidenceDigest: String(verification?.digest ?? raw.evidence_digest ?? id),
     deepLink,
     company: raw.company ? String(raw.company) : undefined,
     plant: raw.plant ? String(raw.plant) : undefined,
@@ -431,6 +426,61 @@ function statusMeta(p: NormalizedProposal): { label: string; tone: StatusTone; b
   }
 }
 
+/** What a request asks for, by the kind the server gives it. */
+const PROPOSAL_KIND_LABELS: Record<string, string> = {
+  bank_categorizations: "Card charges",
+  vendor_bill: "Supplier bill",
+  quote: "Quote",
+  batch_invoices: "Invoices",
+  journal: "Journal entry",
+  journal_post: "Journal entry",
+  build: "Build",
+  purchase_order: "Purchase order",
+  po_draft: "Purchase order",
+  stock_transfer: "Stock transfer",
+  bom_substitute: "Part swap",
+  invoice_three_way_block: "Held supplier bill",
+  sap_repair: "Record fix",
+  reschedule_po: "Purchase order date",
+  cancel_po: "Cancel a purchase order",
+  reschedule_wo: "Work order date",
+  credit_release: "Credit release",
+  block_release: "Order release",
+  pricing_approval: "Price",
+  eco_proposal: "Engineering change",
+  eco_draft: "Engineering change",
+  expedite_po: "Expedite a purchase order",
+  bank_rule_batch: "Card charges",
+  rev_bump: "Revision change",
+  coc_release: "Certificate release",
+};
+
+const proposalKindLabel = (kind: string) => {
+  const key = kind.toLowerCase().replace(/[.-]/g, "_");
+  return PROPOSAL_KIND_LABELS[key] ?? PROPOSAL_KIND_LABELS[key.split("_").slice(1).join("_")] ?? formatEnumLabel(kind);
+};
+
+const PAYLOAD_FIELD_LABELS: Record<string, string> = {
+  po_id: "Purchase order",
+  vendor_id: "Supplier",
+  plant_id: "Plant",
+  expedite_days: "Days earlier",
+  total_amount: "Total",
+  eco_id: "Change order",
+  part_id: "Part",
+  from_rev: "From revision",
+  to_rev: "To revision",
+  process_kind: "Process",
+  rework_cost: "Rework cost",
+  serial_start: "First serial",
+  serial_end: "Last serial",
+  shipment_id: "Shipment",
+  work_order_id: "Work order",
+  lot_id: "Lot",
+  recorded_inspections: "Inspections recorded",
+};
+const HIDDEN_PAYLOAD_FIELDS = new Set(["op", "block_code", "currency", "company", "tenant"]);
+
 function renderPayloadPreview(p: NormalizedProposal) {
   const payload = p.payload ?? {};
   const lines = Array.isArray(payload.lines)
@@ -447,6 +497,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
   const scalarEntries = Object.entries(payload).filter(
     ([k, v]) =>
       k !== "lines" &&
+      !HIDDEN_PAYLOAD_FIELDS.has(k) &&
       v !== null &&
       v !== undefined &&
       (typeof v === "string" || typeof v === "number" || typeof v === "boolean") &&
@@ -465,7 +516,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {p.diffSummary && (
         <div className="banner banner-info" style={{ fontSize: "var(--text-xs)" }}>
-          <strong>Impact Summary:</strong>&nbsp;{p.diffSummary}
+          <strong>What changes:</strong>&nbsp;{p.diffSummary}
         </div>
       )}
 
@@ -492,17 +543,8 @@ function renderPayloadPreview(p: NormalizedProposal) {
 
       {/* Checks run before the request reached this list */}
       <div>
-        <div
-          style={{
-            fontSize: "var(--text-xs)",
-            fontWeight: 700,
-            textTransform: "uppercase",
-            letterSpacing: "0.04em",
-            color: "var(--text-muted)",
-            marginBottom: 6,
-          }}
-        >
-          Checks ({p.checksPassed}/{p.checksTotal} passed)
+        <div className="proposal-section-label">
+          {p.checksPassed === p.checksTotal ? "Checks passed" : `${p.checksTotal - p.checksPassed} of ${p.checksTotal} checks failed`}
         </div>
         {p.checks.length === 0 ? (
           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -526,17 +568,12 @@ function renderPayloadPreview(p: NormalizedProposal) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                  <span className={`badge mono ${chk.passed ? "badge-green" : "badge-red"}`}>
-                    {chk.passed ? "PASS" : "FAIL"}
-                  </span>
-                  <span style={{ fontWeight: 650 }}>{chk.label}</span>
-                  {chk.code &&
-                    chk.code.toLowerCase() !== chk.label.toLowerCase() &&
-                    !isSyntheticCheckCode(chk.code) && (
-                      <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                        {chk.code}
-                      </span>
-                    )}
+                  {chk.passed ? (
+                    <CheckCircle2 size={12} aria-label="Passed" style={{ color: "var(--ok-ink)", flexShrink: 0 }} />
+                  ) : (
+                    <XCircle size={12} aria-label="Failed" style={{ color: "var(--err-ink)", flexShrink: 0 }} />
+                  )}
+                  <span style={{ fontWeight: 650, color: chk.passed ? undefined : "var(--err-ink)" }}>{chk.label}</span>
                   {chk.message && chk.message !== chk.label && (
                     <span style={{ color: "var(--text-secondary)" }}>{chk.message}</span>
                   )}
@@ -550,16 +587,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
       {/* Structured GL Journal Lines Diff */}
       {isGlLines && (
         <div>
-          <div
-            style={{
-              fontSize: "var(--text-xs)",
-              fontWeight: 700,
-              textTransform: "uppercase",
-              letterSpacing: "0.04em",
-              color: "var(--text-muted)",
-              marginBottom: 6,
-            }}
-          >
+          <div className="proposal-section-label">
             Proposed General Ledger Journal Impact ({ccy})
           </div>
           <div className="table-wrap">
@@ -605,16 +633,7 @@ function renderPayloadPreview(p: NormalizedProposal) {
       {/* Structured Operational / Document Line Items */}
       {isDocLines && (
         <div>
-          <div
-            style={{
-              fontSize: "var(--text-xs)",
-              fontWeight: 700,
-              textTransform: "uppercase",
-              letterSpacing: "0.04em",
-              color: "var(--text-muted)",
-              marginBottom: 6,
-            }}
-          >
+          <div className="proposal-section-label">
             Proposed Order / Stock Line Items
           </div>
           <div className="table-wrap">
@@ -667,37 +686,17 @@ function renderPayloadPreview(p: NormalizedProposal) {
                 background: "var(--bg-card)",
               }}
             >
-              <div style={{ fontSize: 10, color: "var(--text-muted)", textTransform: "uppercase" }}>
-                {k}
+              <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                {PAYLOAD_FIELD_LABELS[k] ?? formatEnumLabel(k)}
               </div>
-              <div className="mono" style={{ fontSize: "var(--text-xs)", fontWeight: 600, wordBreak: "break-word" }}>
-                {String(v)}
+              <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, wordBreak: "break-word" }}>
+                {/^[a-z]+(_[a-z]+)+$/.test(String(v)) ? formatEnumLabel(String(v)) : String(v)}
               </div>
             </div>
           ))}
         </div>
       )}
 
-      <details style={{ fontSize: "var(--text-xs)" }}>
-        <summary style={{ cursor: "pointer", color: "var(--text-secondary)", fontWeight: 600 }}>
-          Raw Proposal Payload (JSON)
-        </summary>
-        <pre
-          className="mono"
-          style={{
-            marginTop: 6,
-            padding: 10,
-            borderRadius: "var(--radius-sm)",
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-hairline)",
-            overflowX: "auto",
-            maxHeight: 220,
-            fontSize: 11,
-          }}
-        >
-          {JSON.stringify(payload, null, 2)}
-        </pre>
-      </details>
     </div>
   );
 }
@@ -707,7 +706,6 @@ export function PendingReviewView() {
     activeTenant,
     activeTenantObj,
     activeRoles,
-    hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
     navigate,
@@ -721,13 +719,6 @@ export function PendingReviewView() {
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const activeCompany = activeTenantObj?.companies?.[0];
-  const profileConfig = getProfileConfig(activeTenantObj?.business_profile, {
-    isLive: isLiveServerConnected,
-    hasHanaSandbox: hanaMeta.active,
-    isOfflineHanaTenant: isHanaSandboxTenant(activeTenant),
-  });
-  const showHanaTabs = profileConfig.showHanaTabs;
-  const auditAnalyzerLabel = showHanaTabs ? "SAP Shadow Audit" : "Data Audit";
 
   const normalizedUserRoles = useMemo(
     () => activeRoles.map(normalizeRoleKey).filter(Boolean),
@@ -854,7 +845,7 @@ export function PendingReviewView() {
     navigate("eng.eco");
   };
 
-  useQueryErrorToast("Approvals queue", proposalsQuery.error, liveAuthenticated);
+  useQueryErrorToast("the approvals", proposalsQuery.error, liveAuthenticated);
 
   const liveProposals = useMemo<NormalizedProposal[] | null>(() => {
     if (!liveAuthenticated || !proposalsQuery.data) return null;
@@ -920,6 +911,12 @@ export function PendingReviewView() {
     [proposals],
   );
 
+  const areasInQueue = (["engineering", "operations", "books"] as const).filter((a) =>
+    proposals.some((p) => p.area === a),
+  );
+  const queueEmpty =
+    proposals.length === 0 && !(canSignEcos && pendingEcos.length > 0) && !proposalsQuery.isLoading;
+
   const invalidateAfterProposalMutation = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["proposals", activeTenant] }),
@@ -940,7 +937,7 @@ export function PendingReviewView() {
     const meta = statusMeta(p);
     inspect({
       id: p.id,
-      kind: `Proposal · ${formatEnumLabel(p.kind)}`,
+      kind: proposalKindLabel(p.kind),
       area: p.area,
       title: p.title,
       status: {
@@ -952,27 +949,25 @@ export function PendingReviewView() {
       updatedAt: p.createdAt,
       sections: [
         {
-          title: "Verification & Audit",
+          title: "Request",
           items: [
-            { label: "Submitted By", value: p.sourceHarness, mono: true },
+            { label: "From", value: p.sourceHarness },
             {
-              label: "Checks Passed",
-              value: `${p.checksPassed} / ${p.checksTotal}`,
-              mono: true,
+              label: "Checks",
+              value: `${p.checksPassed} of ${p.checksTotal} passed`,
               tone: p.checksPassed === p.checksTotal ? "green" : "red",
             },
             { label: "Impact", value: p.impactValue, mono: true },
             ...(p.requiredRoles.length > 0
               ? [
                   {
-                    label: "Required Roles",
+                    label: "Who can approve",
                     value: p.requiredRoles
                       .map((r) => formatEnumLabel(normalizeRoleKey(r)))
                       .join(", "),
                   },
                 ]
               : []),
-            { label: "Evidence SHA", value: p.evidenceDigest, mono: true },
             ...(p.approvedBy
               ? [
                   {
@@ -1249,9 +1244,8 @@ export function PendingReviewView() {
       if (!isLiveServerConnected) {
         setAnalyzerBanner({
           tone: "info",
-          text: "Shortage Check reviews inventory and supply pegging once your workspace is connected.",
+          text: "Connect to your company to check stock and incoming orders for shortages.",
         });
-        pushToast({ tone: "info", title: "Shortage Check (Preview mode)" });
         return;
       }
       const res = await bomcadApi.runShortageAnalyzer(activeTenant, {
@@ -1268,14 +1262,13 @@ export function PendingReviewView() {
           : recs;
       setAnalyzerBanner({
         tone: "ok",
-        text: `Shortage check: ${recs} ${recs === 1 ? "recommendation" : "recommendations"}, ${staged} added below for approval.`,
-      });
-      pushToast({
-        tone: "ok",
-        title: `Shortage Check complete (${recs} recommendations)`,
+        text:
+          recs === 0
+            ? "No shortages: stock and incoming orders cover every open need."
+            : `${recs} ${recs === 1 ? "shortage" : "shortages"} found; ${staged} ${staged === 1 ? "order is" : "orders are"} below for approval.`,
       });
     } catch (err) {
-      reportApiError("Shortage Check", err);
+      reportApiError("Shortage check", err);
     } finally {
       setRunningAnalyzer(null);
     }
@@ -1311,9 +1304,8 @@ export function PendingReviewView() {
         setInvoiceMatchOpen(false);
         setAnalyzerBanner({
           tone: "info",
-          text: "3-Way Invoice Match checks supplier bills against purchase orders and receipts once connected.",
+          text: "Connect to your company to match supplier bills against purchase orders and receipts.",
         });
-        pushToast({ tone: "info", title: "3-Way Invoice Match (Preview mode)" });
         return;
       }
       const reqBody: Record<string, unknown> = {
@@ -1339,14 +1331,10 @@ export function PendingReviewView() {
       setInvoiceMatchOpen(false);
       setAnalyzerBanner({
         tone: blocked > 0 ? "warn" : "ok",
-        text: `3-way match: ${analyzed} ${analyzed === 1 ? "bill" : "bills"} checked, ${matched} matched, ${blocked} held, ${staged} added below for approval.`,
-      });
-      pushToast({
-        tone: blocked > 0 ? "warn" : "ok",
-        title: `3-Way Invoice Match complete (${matched} matched, ${blocked} blocked)`,
+        text: `${analyzed} ${analyzed === 1 ? "bill" : "bills"} checked: ${matched} matched, ${blocked} held${staged > 0 ? `, ${staged} below for approval` : ""}.`,
       });
     } catch (err) {
-      reportApiError("3-Way Invoice Match", err);
+      reportApiError("Bill matching", err);
     } finally {
       setRunningAnalyzer(null);
     }
@@ -1359,9 +1347,8 @@ export function PendingReviewView() {
       if (!isLiveServerConnected) {
         setAnalyzerBanner({
           tone: "info",
-          text: `${auditAnalyzerLabel} checks master and inventory records once your workspace is connected.`,
+          text: "Connect to your company to audit part and stock records.",
         });
-        pushToast({ tone: "info", title: `${auditAnalyzerLabel} (Preview mode)` });
         return;
       }
       const res = await bomcadApi.runSapAuditAnalyzer(activeTenant, {
@@ -1373,18 +1360,59 @@ export function PendingReviewView() {
       const staged = Array.isArray(res.staged_proposals) ? res.staged_proposals.length : 0;
       setAnalyzerBanner({
         tone: anomaliesCount > 0 ? "warn" : "ok",
-        text: `${auditAnalyzerLabel}: ${anomaliesCount} ${anomaliesCount === 1 ? "problem" : "problems"} found, ${staged} ${staged === 1 ? "fix" : "fixes"} added below for approval.`,
-      });
-      pushToast({
-        tone: "ok",
-        title: `${auditAnalyzerLabel} complete (${anomaliesCount} anomalies)`,
+        text:
+          anomaliesCount === 0
+            ? "Part and stock records audited; nothing needs fixing."
+            : `${anomaliesCount} ${anomaliesCount === 1 ? "problem" : "problems"} found in part and stock records; ${staged} ${staged === 1 ? "fix is" : "fixes are"} below for approval.`,
       });
     } catch (err) {
-      reportApiError(auditAnalyzerLabel, err);
+      reportApiError("Record audit", err);
     } finally {
       setRunningAnalyzer(null);
     }
   };
+
+  const checkButtons = [
+    canRunSimulationAnalyzers && (
+      <button
+        key="shortage"
+        type="button"
+        className="btn"
+        data-testid="run-shortage-analyzer-btn"
+        disabled={runningAnalyzer !== null}
+        onClick={() => void handleRunShortageAnalyzer()}
+      >
+        {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
+        <span>Check for shortages</span>
+      </button>
+    ),
+    canRunInvoiceMatchStaging && (
+      <button
+        key="bills"
+        type="button"
+        className="btn"
+        data-testid="run-invoice-match-btn"
+        disabled={runningAnalyzer !== null}
+        onClick={() => setInvoiceMatchOpen(true)}
+      >
+        <FileSearch size={13} />
+        <span>Match supplier bills</span>
+      </button>
+    ),
+    canRunSimulationAnalyzers && (
+      <button
+        key="audit"
+        type="button"
+        className="btn"
+        data-testid="run-sap-audit-btn"
+        disabled={runningAnalyzer !== null}
+        onClick={() => void handleRunSapAuditAnalyzer()}
+      >
+        {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
+        <span>Audit records</span>
+      </button>
+    ),
+  ].filter(Boolean);
 
   return (
     <>
@@ -1425,81 +1453,63 @@ export function PendingReviewView() {
         </div>
       </div>
 
-      {/* Automated Checks Strip */}
-      <div className="filter-bar" data-testid="deterministic-analyzers-toolbar">
-        <div className="chip-group" role="group" aria-label="Filter proposals by lifecycle status">
-          {(
-            [
-              ["all", "All", proposals.length],
-              ["pending_approval", "Pending", statusCounts.pending],
-              ["approved", "Approved", statusCounts.approved],
-              ["executed", "Applied", statusCounts.executed],
-              ["rejected", "Rejected", statusCounts.rejected],
-            ] as const
-          ).map(([key, label, count]) => (
-            <button
-              key={key}
-              type="button"
-              className={`filter-chip${statusFilter === key ? " active" : ""}`}
-              onClick={() => setStatusFilter(key)}
-            >
-              <span>{label}</span>
-              <span className="num cell-muted">{count}</span>
-            </button>
-          ))}
+      {queueEmpty ? (
+        <div className="ops-empty" data-testid="approvals-empty">
+          <h2 className="ops-empty-title">Nothing is waiting for approval</h2>
+          <p className="ops-empty-text">
+            Purchase orders, journal entries and engineering changes that need someone&apos;s sign-off wait here.
+          </p>
+          {checkButtons.length > 0 && <div className="ops-empty-actions">{checkButtons}</div>}
         </div>
-
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          <div className="segmented" role="group" aria-label="Filter proposals by area">
-            {(["all", "engineering", "operations", "books"] as const).map((a) => (
-              <button
-                key={a}
-                type="button"
-                className={areaFilter === a ? "active" : ""}
-                onClick={() => setAreaFilter(a)}
-              >
-                {a === "all" ? "All Areas" : a.charAt(0).toUpperCase() + a.slice(1)}
-              </button>
-            ))}
+      ) : (
+        <div className="filter-bar" data-testid="approvals-filter-bar">
+          {proposals.length > 0 && (
+          <div className="chip-group" role="group" aria-label="Filter by status">
+            {(
+              [
+                ["all", "All", proposals.length],
+                ["pending_approval", "Pending", statusCounts.pending],
+                ["approved", "Approved", statusCounts.approved],
+                ["executed", "Applied", statusCounts.executed],
+                ["rejected", "Rejected", statusCounts.rejected],
+              ] as const
+            )
+              .filter(([key, , count]) => key === "all" || count > 0 || statusFilter === key)
+              .map(([key, label, count]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`filter-chip${statusFilter === key ? " active" : ""}`}
+                  onClick={() => setStatusFilter(key)}
+                >
+                  <span>{label}</span>
+                  <span className="num cell-muted">{count}</span>
+                </button>
+              ))}
           </div>
-          {canRunSimulationAnalyzers && (
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-shortage-analyzer-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => void handleRunShortageAnalyzer()}
-            >
-              {runningAnalyzer === "shortage" ? <RefreshCw size={13} /> : <Zap size={13} />}
-              <span>Shortage Check</span>
-            </button>
           )}
-          {canRunInvoiceMatchStaging && (
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-invoice-match-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => setInvoiceMatchOpen(true)}
-            >
-              <FileSearch size={13} />
-              <span>3-Way Invoice Match</span>
-            </button>
-          )}
-          {canRunSimulationAnalyzers && (
-            <button
-              type="button"
-              className="btn"
-              data-testid="run-sap-audit-btn"
-              disabled={runningAnalyzer !== null}
-              onClick={() => void handleRunSapAuditAnalyzer()}
-            >
-              {runningAnalyzer === "sap-audit" ? <RefreshCw size={13} /> : <ShieldCheck size={13} />}
-              <span>{showHanaTabs ? "SAP Audit" : "Data Audit"}</span>
-            </button>
-          )}
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {areasInQueue.length > 1 && (
+              <div className="segmented" role="group" aria-label="Filter by area">
+                {(["all", ...areasInQueue] as const).map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    className={areaFilter === a ? "active" : ""}
+                    onClick={() => setAreaFilter(a)}
+                  >
+                    {a === "all" ? "All areas" : a.charAt(0).toUpperCase() + a.slice(1)}
+                  </button>
+                ))}
+              </div>
+            )}
+            <span className="ops-hide-on-phone" style={{ display: "contents" }}>
+              {checkButtons}
+            </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {analyzerBanner && (
         <div
@@ -1516,13 +1526,12 @@ export function PendingReviewView() {
         </div>
       )}
 
-      {/* Pending ECO CCB Sign-Offs */}
       {showPendingEcosSection && (
         <div className="card" data-testid="pending-eco-ccb-section">
           <div className="card-header">
             <h2 className="card-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <GitCompare size={14} />
-              <span>Pending ECO CCB Sign-Offs</span>
+              <span>Change orders waiting for sign-off</span>
             </h2>
             <span className="cell-muted num">{pendingEcos.length} in review</span>
           </div>
@@ -1547,7 +1556,7 @@ export function PendingReviewView() {
                   const isOverdue = eco.is_overdue === true;
                   const metaLine = [
                     stageNames ? `Stage: ${stageNames}` : "",
-                    eco.lane ? formatEnumLabel(eco.lane) : "CCB Review",
+                    eco.lane ? formatEnumLabel(eco.lane) : "",
                     eco.due_date ? `Due ${eco.due_date}` : "",
                   ].filter(Boolean).join(" · ");
                   const revTag = eco.from_rev || eco.to_rev ? ` (${eco.from_rev || "—"} → ${eco.to_rev || "—"})` : "";
@@ -1567,12 +1576,12 @@ export function PendingReviewView() {
                       <td data-label="Status">
                         <span className={`status-signal ${isOverdue ? "err" : "warn"}`}>
                           <span className="dot" />
-                          <span>{isOverdue ? "Overdue CCB" : "Awaiting Sign-Off"}</span>
+                          <span>{isOverdue ? "Overdue" : "Waiting for sign-off"}</span>
                         </span>
                       </td>
                       <td className="r" onClick={(e) => e.stopPropagation()}>
                         <RowActionMenu
-                          primary={{ label: "Review & Sign Off", testId: `pending-eco-review-btn-${eco.eco_id}`, onClick: () => openEcoSignoff(eco.eco_id) }}
+                          primary={{ label: "Review", testId: `pending-eco-review-btn-${eco.eco_id}`, onClick: () => openEcoSignoff(eco.eco_id) }}
                           menuLabel={`Actions for ECO ${eco.eco_id}`}
                         />
                       </td>
@@ -1585,7 +1594,7 @@ export function PendingReviewView() {
         </div>
       )}
 
-      {/* Pending drafts table with expandable payload preview */}
+      {(proposals.length > 0 || proposalsQuery.isLoading) && (
       <div className="card">
         <div className="table-wrap">
           <table className="data-table stack-on-phone">
@@ -1594,7 +1603,7 @@ export function PendingReviewView() {
                 <th style={{ width: 28 }} aria-label="Expand" />
                 <th style={{ width: 28 }} aria-label="Select" />
                 <th style={{ width: 148 }}>Request</th>
-                <th>Action &amp; Summary</th>
+                <th>What it does</th>
                 <th style={{ width: 72, whiteSpace: "nowrap" }}>Checks</th>
                 <th className="r" style={{ width: 108, whiteSpace: "nowrap" }}>Impact</th>
                 <th style={{ width: 196 }}>Status</th>
@@ -1605,11 +1614,7 @@ export function PendingReviewView() {
               {visible.length === 0 ? (
                 <tr>
                   <td colSpan={8} style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
-                    {proposalsQuery.isLoading
-                      ? "Loading…"
-                      : statusFilter === "all" && areaFilter === "all"
-                        ? "Nothing is waiting for approval."
-                        : "Nothing matches these filters."}
+                    {proposalsQuery.isLoading ? "Loading…" : "Nothing matches these filters."}
                   </td>
                 </tr>
               ) : (
@@ -1673,14 +1678,16 @@ export function PendingReviewView() {
                             {p.id}
                           </div>
                           <div className="cell-muted" style={{ fontSize: "11.5px" }}>
-                            {formatEnumLabel(p.area)} · {formatEnumLabel(p.kind)}
+                            {proposalKindLabel(p.kind)}
                           </div>
                         </td>
                         <td style={{ minWidth: 180 }}>
-                          <div className="payee-cell">
-                            <span className="payee-name">{p.title}</span>
-                            {p.summary && <span className="payee-memo">{p.summary}</span>}
-                          </div>
+                          <div className="cell-focal">{p.title}</div>
+                          {p.summary && (
+                            <div className="cell-muted" style={{ fontSize: "var(--text-xs)", marginTop: 1 }}>
+                              {p.summary}
+                            </div>
+                          )}
                         </td>
                         <td className="mono num" data-label="Checks" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>
                           <span
@@ -1757,11 +1764,11 @@ export function PendingReviewView() {
                             }
                             overflow={[
                               {
-                                label: expanded ? "Hide diff preview" : "Show diff preview",
+                                label: expanded ? "Hide what changes" : "Show what changes",
                                 onClick: () => toggleExpand(p.id),
                               },
                               {
-                                label: "Inspect details",
+                                label: "Show details",
                                 onClick: () => selectProposal(p),
                               },
                             ]}
@@ -1792,6 +1799,7 @@ export function PendingReviewView() {
           </table>
         </div>
       </div>
+      )}
 
       {/* Reject Proposal Drawer with Custom Rejection Reason */}
       <DrawerModal

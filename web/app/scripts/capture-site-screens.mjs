@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Captures the pictures of the app that bomcad.com shows (docs/images/app/) from the app as it is
-// now: an empty workspace opened the way the desktop app opens it, then the five sample companies,
-// light and dark, 1280 wide and phone.
+// now: the five sample companies opened the way the desktop app opens them, light and dark, 1280
+// wide and phone.
 //
 //   (cd web/app && npm run build) && cargo build -p bomcad
 //   node web/app/scripts/capture-site-screens.mjs            # every picture
-//   node web/app/scripts/capture-site-screens.mjs sales-mobile onboarding   # only these
+//   node web/app/scripts/capture-site-screens.mjs sales-mobile books-mobile   # only these
 //
 // Needs Google Chrome and python3 with Pillow. Runs one server and one browser at a time.
 
@@ -117,9 +117,6 @@ try {
       await context.close();
     }
   }
-
-  await shoot("onboarding", DESKTOP);
-  await shoot("onboarding-mobile", PHONE);
 
   const slugs = {};
   for (const profile of ["hardware_d2c", "ag_farm", "cnc_job_shop", "local_service", "enterprise_mfg"]) {

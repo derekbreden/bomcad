@@ -27,7 +27,7 @@ export function ToastStack() {
             ) : t.tone === "warn" ? (
               <TriangleAlert size={15} style={{ color: "var(--status-orange)", marginTop: 2, flexShrink: 0 }} />
             ) : (
-              <Info size={15} style={{ color: "var(--accent)", marginTop: 2, flexShrink: 0 }} />
+              <Info size={15} style={{ color: "var(--accent-ink)", marginTop: 2, flexShrink: 0 }} />
             )}
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 600 }}>{t.title}</div>

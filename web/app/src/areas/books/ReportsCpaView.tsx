@@ -15,10 +15,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  Archive,
-  ArrowLeftRight,
   Building2,
-  CheckCircle2,
   Download,
   FileBarChart2,
   FilePlus2,
@@ -29,20 +26,20 @@ import {
   LogIn,
   Plus,
   Printer,
-  RefreshCw,
   RotateCcw,
   Scale,
   ShieldCheck,
   Trash2,
   Upload,
 } from "lucide-react";
-import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
+import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils";
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
-import { CompanyTaxInfoModal } from "./components/CompanyTaxInfoModal";
+import { LoadErrorBanner } from "./components/LoadErrorBanner";
+import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
 import { JournalEntrySelect } from "./components/JournalEntrySelect";
 import { pickDefaultAccount } from "./components/SearchSelect";
@@ -72,6 +69,7 @@ import {
   triggerBlobDownload,
   yearStartIsoDate,
 } from "../../lib/format";
+import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { HanaTenantMeta } from "../../types/domain";
@@ -934,58 +932,26 @@ function YearEndStep({
   title,
   detail,
   below,
-  last = false,
   children,
 }: {
   step: number;
   title: string;
   detail: ReactNode;
   below?: ReactNode;
-  last?: boolean;
   children?: ReactNode;
 }) {
   return (
-    <div
-      data-testid={`year-end-step-${step}`}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 16,
-        padding: "14px var(--card-pad)",
-        borderBottom: last ? undefined : "1px solid var(--line-subtle)",
-        flexWrap: "wrap",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
-        <span
-          className="num"
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: "50%",
-            border: "1px solid var(--line-control)",
-            color: "var(--ink-secondary)",
-            fontSize: 11.5,
-            fontWeight: 600,
-            display: "grid",
-            placeItems: "center",
-            flexShrink: 0,
-            marginTop: 1,
-          }}
-        >
-          {step}
-        </span>
-        <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-          <div>
-            <div style={{ fontWeight: 560, color: "var(--ink-primary)" }}>{title}</div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>{detail}</div>
-          </div>
-          {below}
-        </div>
+    <li className="setup-step" data-testid={`year-end-step-${step}`}>
+      <span className="setup-step-number num" aria-hidden="true">
+        {step}
+      </span>
+      <div className="setup-step-text">
+        <div className="setup-step-title">{title}</div>
+        <div className="setup-step-detail">{detail}</div>
+        {below && <div className="setup-step-below">{below}</div>}
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>{children}</div>
-    </div>
+      {children && <div className="setup-step-actions">{children}</div>}
+    </li>
   );
 }
 
@@ -998,13 +964,19 @@ export function ReportsCpaView() {
     liveAuthenticated,
     authUser,
     setAuthModalOpen,
-    inspect,
+    inspect: inspectRecord,
+    navigate,
     pushToast,
     reportApiError,
   } = appState;
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const isBkqTenant = isHanaSandboxTenant(activeTenant);
+  const [showSapCodes] = useShowSapCodes();
+  /** An SAP name in words, with its SAP code beside it when the person has asked to see codes. */
+  const sapName = (words: string, code: string) => (showSapCodes ? `${words} (${code})` : words);
+  const inspect: typeof inspectRecord = (record) =>
+    inspectRecord(showSapCodes ? record : { ...record, sapLineage: undefined, hanaLineageRef: undefined });
 
   const ctxHanaMeta = (appState as { hanaMeta?: HanaTenantMeta | null }).hanaMeta;
   const hanaCoverageProbe = useQuery({
@@ -1016,6 +988,7 @@ export function ReportsCpaView() {
 
   const activeTenantObj = tenants.find((t) => t.slug === activeTenant);
   const activeCompany = activeTenantObj?.companies?.[0];
+  const companyName = activeTenantObj?.legal_name?.trim() || activeTenant;
   const liveHanaActive =
     ctxHanaMeta !== undefined
       ? Boolean(ctxHanaMeta?.active)
@@ -1081,7 +1054,6 @@ export function ReportsCpaView() {
   const [fromDate, setFromDate] = useState(yearStartIsoDate);
   const [toDate, setToDate] = useState(todayIsoDate);
   const [downloadingZip, setDownloadingZip] = useState(false);
-  const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(booksDefaults.cpaExtendedSchedules);
   const [cpaImportPeriod13, setCpaImportPeriod13] = useState(false);
 
@@ -1118,8 +1090,7 @@ export function ReportsCpaView() {
 
   // Tax-year lock & Backup restore confirmation state
   const [lockingTaxYear, setLockingTaxYear] = useState(false);
-  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
-  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [closeYear, setCloseYear] = useState(priorTaxYear);
 
   useEffect(() => {
     setBasis(booksDefaults.basis);
@@ -1421,14 +1392,14 @@ export function ReportsCpaView() {
     retry: false,
   });
 
-  useQueryErrorToast("Financial statements query", statementsQuery.error, liveAuthenticated && reportTab !== "hana-finance");
-  useQueryErrorToast("Dimension P&L query", dimensionPnlQuery.error, liveAuthenticated && reportTab === "dimension");
-  useQueryErrorToast("Trial balance query", trialBalanceQuery.error, liveAuthenticated && reportTab === "trial-balance");
-  useQueryErrorToast("HANA dual-ledger query", hanaLedgersQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA GR/IR & MRBR query", hanaGrIrQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA controlling query", hanaControllingQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
-  useQueryErrorToast("HANA treasury query", hanaTreasuryQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "treasury");
-  useQueryErrorToast("HANA change audit query", hanaChangeAuditQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "change-audit");
+  useQueryErrorToast("the financial statements", statementsQuery.error, liveAuthenticated && reportTab !== "hana-finance");
+  useQueryErrorToast("the P&L by dimension", dimensionPnlQuery.error, liveAuthenticated && reportTab === "dimension");
+  useQueryErrorToast("the trial balance", trialBalanceQuery.error, liveAuthenticated && reportTab === "trial-balance");
+  useQueryErrorToast("the SAP ledgers", hanaLedgersQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("SAP GR/IR clearing", hanaGrIrQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("SAP controlling", hanaControllingQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance");
+  useQueryErrorToast("SAP treasury", hanaTreasuryQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "treasury");
+  useQueryErrorToast("the SAP change log", hanaChangeAuditQuery.error, liveAuthenticated && showHanaTab && reportTab === "hana-finance" && hanaSubView === "change-audit");
 
   // Enrich company dropdown with any companies returned by live consolidation entities
   const hanaCompanyOptions = useMemo<string[]>(() => {
@@ -1945,78 +1916,76 @@ export function ReportsCpaView() {
   }, [isLiveServerConnected, trialBalanceQuery.data, model]);
 
   const renderLiveStateCardBody = (
-    label: string,
+    what: string,
     query: { isLoading: boolean; error: unknown; refetch: () => Promise<unknown> },
   ) => {
     if (!authUser) {
       return (
         <div className="card-body">
-          <div
-            className="banner banner-warn"
-            data-testid="reports-auth-banner"
-            style={{ justifyContent: "space-between", alignItems: "center" }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
-              <div>
-                <strong>Sign in to view {label}</strong> for{" "}
-                <span className="mono">{activeTenant}</span>.
-              </div>
-            </div>
+          <div className="banner banner-warn" data-testid="reports-auth-banner">
+            <LogIn size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+            <div style={{ flex: 1 }}>Sign in to see {what}.</div>
             <button type="button" className="btn btn-primary" onClick={() => setAuthModalOpen(true)}>
-              Sign In
+              Sign in
             </button>
           </div>
         </div>
       );
     }
     if (query.error) {
-      const formatted = formatApiError(query.error);
-      const isAuthErr = query.error instanceof BomcadApiError && query.error.status === 401;
       return (
         <div className="card-body">
-          <div
-            className="banner banner-error"
-            data-testid="reports-error-banner"
-            style={{ justifyContent: "space-between", alignItems: "center" }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <AlertTriangle size={16} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-              <div>
-                <strong>
-                  Unable to load {label} ({formatted.title})
-                </strong>{" "}
-                — {formatted.message}
-              </div>
-            </div>
-            <div style={{ display: "flex", gap: 6 }}>
-              {isAuthErr && (
-                <button type="button" className="btn btn-primary" onClick={() => setAuthModalOpen(true)}>
-                  Sign In
-                </button>
-              )}
-              <button type="button" className="btn" onClick={() => void query.refetch()}>
-                <RefreshCw size={13} />
-                <span>Retry</span>
-              </button>
-            </div>
-          </div>
+          <LoadErrorBanner
+            what={what}
+            error={query.error}
+            testId="reports-error-banner"
+            onRetry={() => void query.refetch()}
+          />
         </div>
       );
     }
     if (query.isLoading) {
       return (
-        <div className="card-body" data-testid="reports-loading-state" style={{ color: "var(--text-secondary)" }}>
-          Loading {label} ({fromDate} → {toDate})…
+        <div className="card-body cell-muted" data-testid="reports-loading-state">
+          Loading…
         </div>
       );
     }
     return (
-      <div className="card-body" style={{ color: "var(--text-muted)" }}>
-        No {label} data recorded for {fromDate} → {toDate}.
+      <div className="card-body cell-muted">
+        Nothing recorded from {formatShortDate(fromDate, true)} to {formatShortDate(toDate, true)}.
       </div>
     );
   };
+
+  const reportTabs: Array<{ id: ReportTabId; label: string; testId?: string }> = [
+    ...(booksDefaults.scheduleF ? [{ id: "schedule-f" as const, label: "Schedule F", testId: "tab-schedule-f" }] : []),
+    { id: "pnl", label: "Profit & Loss", testId: "tab-pnl" },
+    { id: "balance-sheet", label: "Balance Sheet" },
+    { id: "cash-flow", label: "Cash Flow" },
+    { id: "dimension", label: "By Enterprise" },
+    { id: "trial-balance", label: "Trial Balance" },
+    { id: "chart-of-accounts", label: "Accounts", testId: "tab-chart-of-accounts" },
+    { id: "general-ledger", label: "General Ledger", testId: "tab-general-ledger" },
+    { id: "cpa-close", label: "Year-end close", testId: "tab-cpa-close" },
+    ...(showHanaTab ? [{ id: "hana-finance" as const, label: "SAP HANA", testId: "hana-finance-tab" }] : []),
+  ];
+
+  const nothingRecorded =
+    isLiveServerConnected &&
+    model !== null &&
+    [model.totalAssets, model.totalLiabilities, model.totalEquity, model.totalRevenue, model.totalCogs, model.totalOpex].every(
+      (amount) => Math.abs(amount) < 0.005,
+    );
+
+  const renderNothingRecorded = () => (
+    <div className="card-body books-nothing-recorded" data-testid="reports-nothing-recorded">
+      <span>No entries yet. Reports fill in as checks, deposits and bills are recorded.</span>
+      <button type="button" className="btn" onClick={() => navigate("books.overview")}>
+        Set up your books
+      </button>
+    </div>
+  );
 
   const inspectGlLine = (line: StatementLine, group: string) => {
     inspect({
@@ -2069,7 +2038,7 @@ export function ReportsCpaView() {
     }
     if (!isLiveServerConnected) {
       setEditingAcresKey(null);
-      pushToast({ tone: "ok", title: `Updated ${enterprise} to ${acresNum} acres (preview)` });
+      pushToast({ tone: "info", title: "Connect to your company to save acres" });
       return;
     }
     setSavingAcresKey(enterprise);
@@ -2097,59 +2066,21 @@ export function ReportsCpaView() {
     }
   };
 
-  const handleLockPriorTaxYear = async () => {
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "ok",
-        title: `Locked tax year ${priorTaxYear} (preview)`,
-      });
-      return;
-    }
+  const handleLockTaxYear = async () => {
+    if (!isLiveServerConnected) return;
     setLockingTaxYear(true);
     try {
-      const res = await bomcadApi.lockTaxYear(
-        activeTenant,
-        priorTaxYear,
-        activeTenantObj?.companies?.[0],
-      );
+      const res = await bomcadApi.lockTaxYear(activeTenant, closeYear, activeTenantObj?.companies?.[0]);
       await invalidateFinanceQueries();
       pushToast({
         tone: "ok",
-        title: `Locked Tax Year ${res.year}`,
-        detail: `Closed ${countOf(res.locked_periods.length, "month")} (${res.already_closed_periods.length} already closed).`,
+        title: `Locked ${res.year}`,
+        detail: `Nothing more posts into ${res.year}.`,
       });
     } catch (err) {
-      reportApiError(`Lock tax year ${priorTaxYear}`, err);
+      reportApiError(`Lock ${closeYear}`, err);
     } finally {
       setLockingTaxYear(false);
-    }
-  };
-
-  const handleConfirmRestoreBackup = async () => {
-    if (!pendingRestoreFile) return;
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: "Connect to your workspace to restore a backup",
-        detail: `Selected ${pendingRestoreFile.name}. Sign in to restore your backup archive.`,
-      });
-      setPendingRestoreFile(null);
-      return;
-    }
-    setRestoringBackup(true);
-    try {
-      const res = await bomcadApi.restoreTenantBackup(activeTenant, pendingRestoreFile);
-      setPendingRestoreFile(null);
-      await queryClient.invalidateQueries();
-      pushToast({
-        tone: "ok",
-        title: `Restored Backup Successfully`,
-        detail: `${countOf(res.event_count, "ledger event")} & ${countOf(res.restored_attachments, "attachment")} restored. Pre-restore safety backup saved (${res.pre_restore_snapshot.filename}).`,
-      });
-    } catch (err) {
-      reportApiError("Restore local backup", err);
-    } finally {
-      setRestoringBackup(false);
     }
   };
 
@@ -2232,7 +2163,7 @@ export function ReportsCpaView() {
     ];
     printLedgerTable({
       title: `IRS Schedule F (Form 1040) — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
-      subtitle: `${activeTenant} · ${scheduleFModel.from || fromDate} to ${scheduleFModel.to || toDate}`,
+      subtitle: `${companyName} · ${formatShortDate(scheduleFModel.from || fromDate, true)} to ${formatShortDate(scheduleFModel.to || toDate, true)}`,
       headers: ["Line / Code", "Description", "Amount"],
       rows,
       rightAlignCols: [2],
@@ -2298,7 +2229,7 @@ export function ReportsCpaView() {
     ];
     printLedgerTable({
       title: `Profit & Loss Statement — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
-      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      subtitle: `${companyName} · ${formatShortDate(fromDate, true)} to ${formatShortDate(toDate, true)}`,
       headers: ["GL Code", "Account Name", "Amount"],
       rows,
       rightAlignCols: [2],
@@ -2346,8 +2277,8 @@ export function ReportsCpaView() {
       ["", "Total Liabilities & Equity", formatMoney(model.totalLiabilities + model.totalEquity)],
     ];
     printLedgerTable({
-      title: `Balance Sheet (${bsBasisLabel}) — As Of ${toDate}`,
-      subtitle: `${activeTenant} · ${bsBasisLabel} · ${model.isBalanced ? "Balanced" : "Imbalance Detected"}`,
+      title: `Balance sheet as of ${formatShortDate(toDate, true)}`,
+      subtitle: `${companyName} · ${bsBasisLabel}`,
       headers: ["GL Code", "Account", "Balance"],
       rows,
       rightAlignCols: [2],
@@ -2389,7 +2320,7 @@ export function ReportsCpaView() {
     ]);
     printLedgerTable({
       title: `${DIMENSION_HUMAN_LABELS[dimensionKey] ?? "By Enterprise"} P&L — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
-      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      subtitle: `${companyName} · ${formatShortDate(fromDate, true)} to ${formatShortDate(toDate, true)}`,
       headers: ["Enterprise", "Acres", "Net $/Acre", "Revenue", "COGS", "OpEx", "Net Income"],
       rows,
       rightAlignCols: [1, 2, 3, 4, 5, 6],
@@ -2429,7 +2360,7 @@ export function ReportsCpaView() {
     ];
     printLedgerTable({
       title: "Statement of Cash Flows",
-      subtitle: `${activeTenant} · ${fromDate} to ${toDate}`,
+      subtitle: `${companyName} · ${formatShortDate(fromDate, true)} to ${formatShortDate(toDate, true)}`,
       headers: ["Cash Flow Activity", "Amount"],
       rows,
       rightAlignCols: [1],
@@ -2469,64 +2400,31 @@ export function ReportsCpaView() {
       ["", "Trial Balance Totals", "", formatMoney(trialBalanceModel.totalDebits), formatMoney(trialBalanceModel.totalCredits)],
     ];
     printLedgerTable({
-      title: `Trial Balance — As Of ${toDate}`,
-      subtitle: `${activeTenant} · ${trialBalanceModel.isBalanced ? "Debits == Credits" : "Imbalance"}`,
+      title: `Trial balance as of ${formatShortDate(toDate, true)}`,
+      subtitle: companyName,
       headers: ["GL", "Account", "Type", "Debit", "Credit"],
       rows,
       rightAlignCols: [3, 4],
     });
   };
 
-  const handleDownloadBackup = async () => {
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: "Connect to your workspace to download a backup",
-        detail: "Sign in to export a complete backup archive of your books.",
-      });
-      return;
-    }
-    setDownloadingBackup(true);
-    try {
-      const res = await bomcadApi.downloadTenantBackup(activeTenant);
-      triggerBlobDownload(res.blob, res.filename);
-      pushToast({
-        tone: "ok",
-        title: `Downloaded Backup (${res.filename})`,
-        detail: "Complete workspace backup saved locally.",
-      });
-    } catch (err) {
-      reportApiError("Download local backup", err);
-    } finally {
-      setDownloadingBackup(false);
-    }
-  };
-
-  const handleDownloadCpaZip = async () => {
+  const handleDownloadCpaZip = async (range: { from: string; to: string } = { from: fromDate, to: toDate }) => {
     setDownloadingZip(true);
     const cpaProfileParam = profileConfig.cpaZipProfileParam;
     try {
       const res = await bomcadApi.downloadCpaZip(activeTenant, {
-        from: fromDate,
-        to: toDate,
+        from: range.from,
+        to: range.to,
         profile: cpaProfileParam,
         ...(extendedZip ? { extended: true } : {}),
       });
       triggerBlobDownload(res.blob, res.filename);
-      pushToast({
-        tone: "ok",
-        title: `Downloaded CPA Accountant Package (${res.filename})`,
-        detail: `${profileConfig.copy.taxScheduleLabel}${extendedZip ? " · Extended schedules included" : ""}`,
-      });
+      pushToast({ tone: "ok", title: "Downloaded the package for your CPA", detail: res.filename });
     } catch (err) {
       if (isLiveServerConnected) {
-        reportApiError("CPA .zip export", err);
+        reportApiError("Download the package for your CPA", err);
       } else {
-        pushToast({
-          tone: "info",
-          title: "Connect to your workspace to export the CPA package",
-          detail: `Preview mode — ready to export ${profileConfig.copy.taxScheduleLabel} once connected.`,
-        });
+        pushToast({ tone: "info", title: "Connect to your company to send your books to a CPA" });
       }
     } finally {
       setDownloadingZip(false);
@@ -2549,18 +2447,13 @@ export function ReportsCpaView() {
       await invalidateFinanceQueries();
       pushToast({
         tone: "ok",
-        title: `Posted ${countOf(res.posted_count, "CPA adjusting entry", "CPA adjusting entries")}${cpaImportPeriod13 ? " to Period 13" : ""}`,
+        title: `Posted ${countOf(res.posted_count, "adjusting entry", "adjusting entries")} from your CPA${cpaImportPeriod13 ? " in period 13" : ""}`,
       });
     } catch (err) {
       if (isLiveServerConnected) {
-        reportApiError("CPA CSV import", err);
+        reportApiError("Import your CPA's adjustments", err);
       } else {
-        const lineCount = Math.max(1, csvText.trim().split(/\r?\n/).length - 1);
-        pushToast({
-          tone: "info",
-          title: `Parsed ${countOf(lineCount, "CPA adjusting line")} from ${file.name}${cpaImportPeriod13 ? " for Period 13" : ""}`,
-          detail: "Preview mode — connect to your workspace to post adjusting entries.",
-        });
+        pushToast({ tone: "info", title: "Connect to your company to post your CPA's adjustments" });
       }
     }
   };
@@ -2640,11 +2533,7 @@ export function ReportsCpaView() {
 
       if (!isLiveServerConnected) {
         setManualJeOpen(false);
-        pushToast({
-          tone: "info",
-          title: `Journal entry validated (${formatMoney(jeTotals.dr)})`,
-          detail: "Preview mode — connect to your workspace to post this journal entry.",
-        });
+        pushToast({ tone: "info", title: "Connect to your company to post journal entries" });
         return;
       }
 
@@ -2654,8 +2543,8 @@ export function ReportsCpaView() {
       const entryId = String(entryObj.id ?? entryObj.entry_id ?? "JE");
       pushToast({
         tone: "ok",
-        title: `Posted Manual Journal Entry ${entryId}`,
-        detail: `${formatMoney(jeTotals.dr)} Dr == ${formatMoney(jeTotals.cr)} Cr${jePeriod13 ? " · Period 13" : ""}`,
+        title: `Posted journal entry ${entryId}`,
+        detail: `${formatMoney(jeTotals.dr)}${jePeriod13 ? " in period 13" : ""}`,
       });
       setManualJeOpen(false);
       setJeReference("");
@@ -2675,11 +2564,7 @@ export function ReportsCpaView() {
     try {
       if (!isLiveServerConnected) {
         setReverseJeOpen(false);
-        pushToast({
-          tone: "info",
-          title: "Reversal checked",
-          detail: "Preview mode — connect to your workspace to post.",
-        });
+        pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
         return;
       }
       await bomcadApi.reverseJournal(activeTenant, reverseEntryId.trim(), {
@@ -2714,11 +2599,7 @@ export function ReportsCpaView() {
           status: periodAction === "close" ? "closed" : "open",
           preview: true,
         });
-        pushToast({
-          tone: "info",
-          title: `Period ${periodYm} ${periodAction} previewed`,
-          detail: "Connect to your workspace to lock the fiscal period.",
-        });
+        pushToast({ tone: "info", title: "Connect to your company to close or reopen a month" });
         return;
       }
 
@@ -2738,12 +2619,9 @@ export function ReportsCpaView() {
         tone: "ok",
         title:
           periodAction === "close"
-            ? `Closed fiscal period ${String(res.period ?? periodYm)}`
-            : `Reopened fiscal period ${String(res.period ?? periodYm)}`,
-        detail:
-          periodAction === "close"
-            ? "Fiscal period locked and trial balance verified."
-            : reopenReason.trim(),
+            ? `Closed ${String(res.period ?? periodYm)}`
+            : `Reopened ${String(res.period ?? periodYm)}`,
+        detail: periodAction === "close" ? "Nothing more posts into it until it's reopened." : reopenReason.trim(),
       });
     } catch (err) {
       reportApiError(`${periodAction === "close" ? "Close" : "Reopen"} period ${periodYm}`, err);
@@ -2776,18 +2654,14 @@ export function ReportsCpaView() {
       setConsolResult(res);
       pushToast({
         tone: "ok",
-        title: `Group Consolidation computed across ${countOf(consolSlugs.length, "company", "companies")}`,
-        detail: `Reporting currency: ${consolCurrency} · As of ${consolAsOf}`,
+        title: `Consolidated ${countOf(consolSlugs.length, "company", "companies")}`,
+        detail: `In ${consolCurrency} as of ${formatShortDate(consolAsOf, true)}`,
       });
     } catch (err) {
       if (isLiveServerConnected) {
-        reportApiError("Group Consolidation", err);
+        reportApiError("Consolidate companies", err);
       } else {
-        pushToast({
-          tone: "info",
-          title: "Connect to your workspace to run consolidation",
-          detail: "Preview mode — combines selected companies with intercompany elimination once connected.",
-        });
+        pushToast({ tone: "info", title: "Connect to your company to consolidate companies" });
       }
     } finally {
       setSubmittingConsol(false);
@@ -2807,6 +2681,8 @@ export function ReportsCpaView() {
           <h1 className="page-title">Reports &amp; CPA</h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap", gap: 6 }}>
+          {reportTab !== "cpa-close" && (
+          <>
           <div
             className="segmented"
             role="group"
@@ -2866,22 +2742,12 @@ export function ReportsCpaView() {
           >
             {formatShortDate(fromDate)} – {formatShortDate(toDate, true)}
           </button>
-          {reportTab !== "cpa-close" && caps.can_download_backup && (
+          </>
+          )}
+          {reportTab !== "cpa-close" && caps.can_export_financials && !nothingRecorded && (
             <button
               type="button"
               className="btn"
-              onClick={() => void handleDownloadBackup()}
-              disabled={downloadingBackup}
-              data-testid="books-download-backup-btn"
-              title="Download a complete local backup of your company workspace"
-            >
-              {downloadingBackup ? "Saving backup…" : "Back up"}
-            </button>
-          )}
-          {reportTab !== "cpa-close" && caps.can_export_financials && (
-            <button
-              type="button"
-              className="btn btn-primary"
               onClick={() => void handleDownloadCpaZip()}
               disabled={downloadingZip}
               data-testid="books-download-cpa-zip-btn"
@@ -2929,122 +2795,33 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      <div
-        className="subtabs"
-        role="tablist"
-        style={{ flexWrap: "nowrap", gap: 14, overflowX: "auto" }}
-      >
-        {booksDefaults.scheduleF && (
+      <div className="subtabs books-report-tabs" role="tablist">
+        {reportTabs.map((t) => (
           <button
+            key={t.id}
             type="button"
             role="tab"
-            aria-selected={reportTab === "schedule-f"}
-            className={`subtab${reportTab === "schedule-f" ? " active" : ""}`}
-            style={{ fontSize: 12.5 }}
-            onClick={() => setReportTab("schedule-f")}
-            data-testid="tab-schedule-f"
+            aria-selected={reportTab === t.id}
+            className={`subtab${reportTab === t.id ? " active" : ""}`}
+            onClick={() => setReportTab(t.id)}
+            data-testid={t.testId}
           >
-            Schedule F
+            {t.label}
           </button>
-        )}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "pnl"}
-          className={`subtab${reportTab === "pnl" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("pnl")}
-          data-testid="tab-pnl"
-        >
-          Profit &amp; Loss
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "balance-sheet"}
-          className={`subtab${reportTab === "balance-sheet" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("balance-sheet")}
-        >
-          Balance Sheet
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "cash-flow"}
-          className={`subtab${reportTab === "cash-flow" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("cash-flow")}
-        >
-          Cash Flow
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "dimension"}
-          className={`subtab${reportTab === "dimension" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("dimension")}
-        >
-          By Enterprise
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "trial-balance"}
-          className={`subtab${reportTab === "trial-balance" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("trial-balance")}
-        >
-          Trial Balance
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "chart-of-accounts"}
-          className={`subtab${reportTab === "chart-of-accounts" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("chart-of-accounts")}
-          data-testid="tab-chart-of-accounts"
-        >
-          Accounts
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "general-ledger"}
-          className={`subtab${reportTab === "general-ledger" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("general-ledger")}
-          data-testid="tab-general-ledger"
-        >
-          General Ledger
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={reportTab === "cpa-close"}
-          className={`subtab${reportTab === "cpa-close" ? " active" : ""}`}
-          style={{ fontSize: 12.5 }}
-          onClick={() => setReportTab("cpa-close")}
-          data-testid="tab-cpa-close"
-        >
-          Year-end close
-        </button>
-        {showHanaTab && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={reportTab === "hana-finance"}
-            className={`subtab${reportTab === "hana-finance" ? " active" : ""}`}
-            style={{ fontSize: 12.5 }}
-            onClick={() => setReportTab("hana-finance")}
-            data-testid="hana-finance-tab"
-          >
-            SAP HANA
-          </button>
-        )}
+        ))}
       </div>
+      <select
+        className="select books-report-picker"
+        aria-label="Report"
+        value={reportTab}
+        onChange={(e) => setReportTab(e.target.value as ReportTabId)}
+      >
+        {reportTabs.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.label}
+          </option>
+        ))}
+      </select>
 
       {/* Chart of Accounts */}
       {reportTab === "chart-of-accounts" && (
@@ -3071,18 +2848,15 @@ export function ReportsCpaView() {
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
           data-testid="cpa-close-panel"
         >
-          <div className="card">
+          <section className="card">
             <div className="card-header">
-              <h2 className="card-title">
-                <Lock size={14} />
-                <span>Close the year</span>
-              </h2>
-              <span className="badge badge-neutral">{profileConfig.copy.taxScheduleLabel}</span>
+              <h2 className="card-title">Close the year</h2>
+              <TaxYearSelect value={closeYear} onChange={setCloseYear} ariaLabel="Year to close" testId="close-year-select" />
             </div>
-            <div style={{ display: "flex", flexDirection: "column" }} data-testid="books-close-actions-bar">
+            <ol className="setup-steps" data-testid="books-close-actions-bar">
               <YearEndStep
                 step={1}
-                title="Adjust the year"
+                title={`Adjust ${closeYear}`}
                 detail="Post adjusting entries, reverse mistakes without erasing them, and close each month."
               >
                 {caps.can_post_journal && (
@@ -3094,7 +2868,7 @@ export function ReportsCpaView() {
                       data-testid="open-manual-je-btn"
                     >
                       <FilePlus2 size={13} />
-                      <span>Post Manual JE</span>
+                      <span>Journal entry</span>
                     </button>
                     <button
                       type="button"
@@ -3103,7 +2877,7 @@ export function ReportsCpaView() {
                       data-testid="open-reverse-je-btn"
                     >
                       <RotateCcw size={13} />
-                      <span>Reverse JE</span>
+                      <span>Reverse an entry</span>
                     </button>
                   </>
                 )}
@@ -3118,7 +2892,7 @@ export function ReportsCpaView() {
                     data-testid="open-period-close-btn"
                   >
                     <Lock size={13} />
-                    <span>Close / Reopen Period</span>
+                    <span>Close a month</span>
                   </button>
                 )}
                 {caps.can_export_financials && tenants.length > 1 && (
@@ -3129,31 +2903,23 @@ export function ReportsCpaView() {
                     data-testid="open-consolidation-btn"
                   >
                     <Building2 size={13} />
-                    <span>Group Consolidation</span>
+                    <span>Consolidate companies</span>
                   </button>
                 )}
               </YearEndStep>
               <YearEndStep
                 step={2}
-                title="Send the year to your CPA"
-                detail={
-                  <>
-                    A balanced tax package covering <span className="num">{formatShortDate(fromDate)}</span> to{" "}
-                    <span className="num">{formatShortDate(toDate, true)}</span>.
-                  </>
-                }
+                title={`Send ${closeYear} to your CPA`}
+                detail={`${profileConfig.copy.taxScheduleLabel} and the statements behind it, Jan 1 to Dec 31, ${closeYear}.`}
                 below={
-                  <label
-                    style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}
-                    title="Supplemental CPA schedules: Cash-to-Accrual Bridge, Form 4136 Fuel Credit, payroll, and loan and line of credit interest"
-                  >
+                  <label className="books-check-line">
                     <input
                       type="checkbox"
                       checked={extendedZip}
                       onChange={(e) => setExtendedZip(e.target.checked)}
                       data-testid="cpa-zip-extended-toggle"
                     />
-                    <span>Include extended schedules (cash-accrual bridge, fuel, payroll &amp; interest)</span>
+                    <span>Include the cash-to-accrual bridge, fuel credit, payroll and loan interest</span>
                   </label>
                 }
               >
@@ -3165,22 +2931,21 @@ export function ReportsCpaView() {
                     data-testid="reports-company-tax-info-btn"
                   >
                     <Building2 size={13} />
-                    <span>{isAgFarm ? "Farm Tax Info (EIN)" : "Company Tax Info (EIN)"}</span>
+                    <span>{isAgFarm ? "Farm tax info" : "Company tax info"}</span>
                   </button>
                 )}
-                <button type="button" className="btn" onClick={() => setReportTab("cash-accrual-bridge")}>
-                  Compare Cash vs Accrual
-                </button>
                 {caps.can_export_financials && (
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => void handleDownloadCpaZip()}
+                    onClick={() =>
+                      void handleDownloadCpaZip({ from: `${closeYear}-01-01`, to: `${closeYear}-12-31` })
+                    }
                     disabled={downloadingZip}
                     data-testid="books-download-cpa-zip-btn"
                   >
                     <Download size={13} />
-                    <span>{downloadingZip ? "Preparing package…" : "Send to CPA"}</span>
+                    <span>{downloadingZip ? "Preparing…" : "Send to CPA"}</span>
                   </button>
                 )}
               </YearEndStep>
@@ -3190,23 +2955,20 @@ export function ReportsCpaView() {
                   title="Post your CPA's adjustments"
                   detail="Import the adjusting entries your CPA sends back as a CSV file."
                   below={
-                    <label
-                      style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}
-                      title="Post the imported entries into fiscal Period 13 so months 01–12 stay closed"
-                    >
+                    <label className="books-check-line">
                       <input
                         type="checkbox"
                         checked={cpaImportPeriod13}
                         onChange={(e) => setCpaImportPeriod13(e.target.checked)}
                         data-testid="cpa-import-period-13-toggle"
                       />
-                      <span>Post as Period 13 (year-end CPA audit adjustment)</span>
+                      <span>Post them after December, in period 13, so the months stay closed</span>
                     </label>
                   }
                 >
                   <label className="btn" style={{ cursor: "pointer" }}>
                     <Upload size={13} />
-                    <span>Import CPA CSV</span>
+                    <span>Import CSV</span>
                     <input
                       type="file"
                       accept=".csv,text/csv"
@@ -3223,105 +2985,29 @@ export function ReportsCpaView() {
               )}
               <YearEndStep
                 step={caps.can_post_journal ? 4 : 3}
-                title="Lock the tax year"
-                detail={`Once your CPA signs off on ${priorTaxYear}, lock it so nothing more posts into it.`}
+                title={`Lock ${closeYear}`}
+                detail={`Once your CPA signs off, lock ${closeYear} so nothing more posts into it.`}
                 below={
-                  <div
-                    style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
-                    data-testid="closed-periods-list"
-                  >
-                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                      {closedPeriods.length === 0 ? "No months closed yet" : "Closed:"}
-                    </span>
-                    {closedPeriods.map((period) => (
-                      <span key={period} className="badge badge-green mono" data-testid={`closed-period-${period}`}>
-                        <Lock size={10} style={{ marginRight: 3 }} />
-                        {period}
-                      </span>
-                    ))}
+                  <div className="cell-muted" data-testid="closed-periods-list">
+                    {closedPeriods.length === 0 ? "No months closed yet." : `Closed: ${closedPeriods.join(", ")}`}
                   </div>
                 }
-                last
               >
                 {caps.can_close_period && (
                   <button
                     type="button"
                     className="btn"
-                    disabled={lockingTaxYear}
-                    onClick={() => void handleLockPriorTaxYear()}
+                    disabled={lockingTaxYear || !isLiveServerConnected}
+                    onClick={() => void handleLockTaxYear()}
                     data-testid="lock-prior-tax-year-btn"
                   >
                     <ShieldCheck size={13} />
-                    <span>
-                      {lockingTaxYear ? `Locking ${priorTaxYear}…` : `Lock ${priorTaxYear}`}
-                    </span>
+                    <span>{lockingTaxYear ? `Locking ${closeYear}…` : `Lock ${closeYear}`}</span>
                   </button>
                 )}
               </YearEndStep>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <Archive size={14} />
-                <span>
-                  {caps.can_restore_backup ? "Complete Local Backup & Restore" : "Complete Local Backup"}
-                </span>
-              </h2>
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <p style={{ margin: 0, fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                {caps.can_restore_backup ? (
-                  <>
-                    Download a complete <span className="mono">.tar.gz</span> backup archive
-                    of your company ledger and attached receipts, or restore a saved backup archive (a
-                    safety snapshot is saved automatically before restoring).
-                  </>
-                ) : (
-                  <>
-                    Download a complete <span className="mono">.tar.gz</span> backup archive
-                    of your company ledger and attached receipts for offline safekeeping.
-                  </>
-                )}
-              </p>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {caps.can_download_backup && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleDownloadBackup()}
-                    disabled={downloadingBackup}
-                    data-testid="cpa-download-backup-btn"
-                  >
-                    <Archive size={13} />
-                    <span>{downloadingBackup ? "Saving backup…" : "Download backup"}</span>
-                  </button>
-                )}
-                {caps.can_restore_backup && (
-                  <label
-                    className="btn"
-                    style={{ cursor: "pointer" }}
-                    data-testid="restore-backup-btn"
-                  >
-                    <Upload size={13} />
-                    <span>Restore backup</span>
-                    <input
-                      type="file"
-                      accept=".tar.gz,.tgz,application/gzip,application/x-gzip"
-                      hidden
-                      data-testid="restore-backup-file-input"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0] ?? null;
-                        e.currentTarget.value = "";
-                        if (file) setPendingRestoreFile(file);
-                      }}
-                    />
-                  </label>
-                )}
-              </div>
-            </div>
-          </div>
+            </ol>
+          </section>
         </div>
       )}
 
@@ -3406,28 +3092,34 @@ export function ReportsCpaView() {
               >
                 {hideZeroScheduleFLines ? "Show all lines" : "Hide empty lines"}
               </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!scheduleFModel}
-                onClick={handleExportScheduleFCsv}
-                data-testid="schedule-f-export-csv-btn"
-              >
-                Export CSV
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!scheduleFModel}
-                onClick={handlePrintScheduleF}
-                data-testid="schedule-f-print-btn"
-              >
-                Print
-              </button>
+              {!nothingRecorded && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!scheduleFModel}
+                    onClick={handleExportScheduleFCsv}
+                    data-testid="schedule-f-export-csv-btn"
+                  >
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!scheduleFModel}
+                    onClick={handlePrintScheduleF}
+                    data-testid="schedule-f-print-btn"
+                  >
+                    Print
+                  </button>
+                </>
+              )}
             </div>
           </div>
           {!scheduleFModel ? (
-            renderLiveStateCardBody("IRS Schedule F", scheduleFQuery)
+            renderLiveStateCardBody("the Schedule F", scheduleFQuery)
+          ) : nothingRecorded ? (
+            renderNothingRecorded()
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -3699,37 +3391,38 @@ export function ReportsCpaView() {
       {reportTab === "pnl" && (
         <div className="card" data-testid="pnl-statement">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">
-              Income Statement (P&amp;L) — {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
-            </h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-teal num">
-                {fromDate} – {toDate}
-              </span>
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handleExportPnlCsv}
-                data-testid="pnl-export-csv-btn"
-              >
-                <Download size={12} />
-                <span>Export CSV</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handlePrintPnl}
-                data-testid="pnl-print-btn"
-              >
-                <Printer size={12} />
-                <span>Print</span>
-              </button>
+            <h2 className="card-title">Profit and loss</h2>
+            <div className="card-header-side">
+              {!nothingRecorded && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handleExportPnlCsv}
+                    data-testid="pnl-export-csv-btn"
+                  >
+                    <Download size={12} />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handlePrintPnl}
+                    data-testid="pnl-print-btn"
+                  >
+                    <Printer size={12} />
+                    <span>Print</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
           {!model ? (
-            renderLiveStateCardBody("Income Statement (P&L)", statementsQuery)
+            renderLiveStateCardBody("the profit and loss", statementsQuery)
+          ) : nothingRecorded ? (
+            renderNothingRecorded()
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -3858,50 +3551,48 @@ export function ReportsCpaView() {
       {reportTab === "balance-sheet" && (
         <div className="card" data-testid="balance-sheet-statement">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">Full Expanded Balance Sheet (As Of {toDate})</h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              {model && (
-                <span
-                  className={`badge ${model.balanceSheetBasis === "cash" ? "badge-teal" : "badge-neutral"}`}
-                  data-testid="bs-basis-badge"
-                >
-                  {model.balanceSheetBasis === "cash" ? "Cash Basis" : "Accrual Basis"}
-                </span>
+            <h2 className="card-title">
+              Balance sheet <span className="cell-muted">as of {formatShortDate(toDate, true)}</span>
+            </h2>
+            <div className="card-header-side">
+              {!nothingRecorded && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handleExportBalanceSheetCsv}
+                    data-testid="bs-export-csv-btn"
+                  >
+                    <Download size={12} />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handlePrintBalanceSheet}
+                    data-testid="bs-print-btn"
+                  >
+                    <Printer size={12} />
+                    <span>Print</span>
+                  </button>
+                </>
               )}
-              {model && (
-                <span className={`badge ${model.isBalanced ? "badge-green" : "badge-red"}`}>
-                  <CheckCircle2 size={12} />
-                  <span>
-                    {model.isBalanced
-                      ? "Balanced: Assets == Liabilities + Equity"
-                      : "Imbalance Detected"}
-                  </span>
-                </span>
-              )}
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handleExportBalanceSheetCsv}
-                data-testid="bs-export-csv-btn"
-              >
-                <Download size={12} />
-                <span>Export CSV</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handlePrintBalanceSheet}
-                data-testid="bs-print-btn"
-              >
-                <Printer size={12} />
-                <span>Print</span>
-              </button>
             </div>
           </div>
+          {model && !model.isBalanced && (
+            <div className="card-body">
+              <div className="banner banner-error" data-testid="bs-out-of-balance">
+                Assets and liabilities plus equity are{" "}
+                {formatMoney(Math.abs(model.totalAssets - (model.totalLiabilities + model.totalEquity)))} apart.
+              </div>
+            </div>
+          )}
           {!model ? (
-            renderLiveStateCardBody("Balance Sheet", statementsQuery)
+            renderLiveStateCardBody("the balance sheet", statementsQuery)
+          ) : nothingRecorded ? (
+            renderNothingRecorded()
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -4028,8 +3719,8 @@ export function ReportsCpaView() {
       {reportTab === "dimension" && (
         <div className="card" data-testid="dimension-pnl-statement">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">Enterprise &amp; Profit Center P&amp;L</h2>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <h2 className="card-title">Profit and loss by {(DIMENSION_HUMAN_LABELS[dimensionKey] ?? "enterprise").replace(/^By /, "").toLowerCase()}</h2>
+            <div className="card-header-side">
               <select
                 className="select"
                 style={{ width: 150 }}
@@ -4043,10 +3734,6 @@ export function ReportsCpaView() {
                 <option value="cost_center">Cost Center</option>
                 <option value="wbs">Project / WBS</option>
               </select>
-              <span className="badge badge-teal" data-testid="dimension-basis-pill">
-                {DIMENSION_HUMAN_LABELS[dimensionKey] ?? "By Enterprise"} ·{" "}
-                {basis === "cash" ? "Cash Basis" : "Accrual Basis"}
-              </span>
               <button
                 type="button"
                 className="btn"
@@ -4070,7 +3757,7 @@ export function ReportsCpaView() {
             </div>
           </div>
           {dimensionRows === null ? (
-            renderLiveStateCardBody("Enterprise P&L", dimensionPnlQuery)
+            renderLiveStateCardBody("the P&L by enterprise", dimensionPnlQuery)
           ) : (() => {
             const hasPhysicalMetrics = dimensionRows.some(
               (r) => r.physicalQty != null || r.avgPricePerUnit != null,
@@ -4340,37 +4027,44 @@ export function ReportsCpaView() {
       {reportTab === "cash-flow" && (
         <div className="card" data-testid="cash-flow-statement">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">Multi-Bank Statement of Cash Flows</h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              {model && (
-                <span className={`badge ${model.cashFlow.reconcilesToGl ? "badge-green" : "badge-red"}`}>
-                  {model.cashFlow.reconcilesToGl ? "Reconciles to GL" : "GL Reconciliation Mismatch"}
+            <h2 className="card-title">Cash flow</h2>
+            <div className="card-header-side">
+              {model && !model.cashFlow.reconcilesToGl && (
+                <span className="status-signal err">
+                  <span className="dot" />
+                  <span>Doesn't agree with the cash accounts</span>
                 </span>
               )}
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handleExportCashFlowCsv}
-                data-testid="cf-export-csv-btn"
-              >
-                <Download size={12} />
-                <span>Export CSV</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!model}
-                onClick={handlePrintCashFlow}
-                data-testid="cf-print-btn"
-              >
-                <Printer size={12} />
-                <span>Print</span>
-              </button>
+              {!nothingRecorded && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handleExportCashFlowCsv}
+                    data-testid="cf-export-csv-btn"
+                  >
+                    <Download size={12} />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!model}
+                    onClick={handlePrintCashFlow}
+                    data-testid="cf-print-btn"
+                  >
+                    <Printer size={12} />
+                    <span>Print</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
           {!model ? (
-            renderLiveStateCardBody("Statement of Cash Flows", statementsQuery)
+            renderLiveStateCardBody("the cash flow statement", statementsQuery)
+          ) : nothingRecorded ? (
+            renderNothingRecorded()
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -4432,15 +4126,11 @@ export function ReportsCpaView() {
       {reportTab === "cash-accrual-bridge" && (
         <div className="card" data-testid="cash-accrual-bridge-statement">
           <div className="card-header">
-            <h2 className="card-title">
-              <ArrowLeftRight size={14} />
-              <span>Cash-to-Accrual P&L Bridge ({fromDate} → {toDate})</span>
-            </h2>
-            <span className="badge badge-teal mono">Schedule M-1 / CPA Tax Tie-Out</span>
+            <h2 className="card-title">Cash to accrual</h2>
           </div>
           {!bridgeModels.accrual || !bridgeModels.cash ? (
             renderLiveStateCardBody(
-              "Cash-to-Accrual Bridge",
+              "the cash-to-accrual bridge",
               bridgeAccrualQuery.error ? bridgeAccrualQuery : bridgeCashQuery,
             )
           ) : (
@@ -4489,7 +4179,7 @@ export function ReportsCpaView() {
                         <tr key={`${row.section}-${row.code}`}>
                           <td className="mono">{row.code}</td>
                           <td>{row.name}</td>
-                          <td><span className="badge badge-neutral">{row.section}</span></td>
+                          <td className="cell-muted">{row.section}</td>
                           <td className="align-right money">{formatMoney(row.accrual)}</td>
                           <td className="align-right money">{formatMoney(row.cash)}</td>
                           <td className={`align-right money ${Math.abs(diff) > 0.005 ? (diff > 0 ? "money-pos" : "money-neg") : ""}`}>
@@ -4518,37 +4208,49 @@ export function ReportsCpaView() {
       {reportTab === "trial-balance" && (
         <div className="card" data-testid="trial-balance-statement">
           <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-            <h2 className="card-title">Trial Balance ({toDate})</h2>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              {trialBalanceModel && (
-                <span className={`badge ${trialBalanceModel.isBalanced ? "badge-green" : "badge-red"}`}>
-                  {trialBalanceModel.isBalanced ? "Debits == Credits" : "Trial Balance Imbalance"}
+            <h2 className="card-title">
+              Trial balance <span className="cell-muted">as of {formatShortDate(toDate, true)}</span>
+            </h2>
+            <div className="card-header-side">
+              {trialBalanceModel && !trialBalanceModel.isBalanced && (
+                <span className="status-signal err">
+                  <span className="dot" />
+                  <span>
+                    Debits and credits are{" "}
+                    {formatMoney(Math.abs(trialBalanceModel.totalDebits - trialBalanceModel.totalCredits))} apart
+                  </span>
                 </span>
               )}
-              <button
-                type="button"
-                className="btn"
-                disabled={!trialBalanceModel}
-                onClick={handleExportTrialBalanceCsv}
-                data-testid="tb-export-csv-btn"
-              >
-                <Download size={12} />
-                <span>Export CSV</span>
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!trialBalanceModel}
-                onClick={handlePrintTrialBalance}
-                data-testid="tb-print-btn"
-              >
-                <Printer size={12} />
-                <span>Print</span>
-              </button>
+              {!nothingRecorded && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!trialBalanceModel}
+                    onClick={handleExportTrialBalanceCsv}
+                    data-testid="tb-export-csv-btn"
+                  >
+                    <Download size={12} />
+                    <span>Export CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!trialBalanceModel}
+                    onClick={handlePrintTrialBalance}
+                    data-testid="tb-print-btn"
+                  >
+                    <Printer size={12} />
+                    <span>Print</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
           {!trialBalanceModel ? (
-            renderLiveStateCardBody("Trial Balance", trialBalanceQuery)
+            renderLiveStateCardBody("the trial balance", trialBalanceQuery)
+          ) : nothingRecorded ? (
+            renderNothingRecorded()
           ) : (
             <div className="table-wrap">
               <table className="data-table">
@@ -4569,7 +4271,7 @@ export function ReportsCpaView() {
                     >
                       <td className="mono">{r.code}</td>
                       <td>{r.name}</td>
-                      <td><span className="badge badge-neutral">{r.type}</span></td>
+                      <td className="cell-muted">{r.type}</td>
                       <td className="align-right money">{r.dr > 0 ? formatMoney(r.dr) : "—"}</td>
                       <td className="align-right money">{r.cr > 0 ? formatMoney(r.cr) : "—"}</td>
                     </tr>
@@ -4732,24 +4434,23 @@ export function ReportsCpaView() {
                           : "Compare 0L IFRS vs 2L US GAAP"}
                     </span>
                   </h2>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <span className="badge badge-green mono num" data-testid="hana-tb-delta-badge">
-                      <CheckCircle2 size={12} />
+                  {(Math.abs(hanaLedgerTotals.deltaHsl) >= 0.005 || Math.abs(hanaLedgerTotals.deltaKsl) >= 0.005) && (
+                    <span className="status-signal err" data-testid="hana-tb-delta">
+                      <span className="dot" />
                       <span>
-                        Trial Balance Δ = {hanaLedgerTotals.deltaHsl.toFixed(2)} (HSL & KSL)
+                        Debits and credits are {formatMoney(Math.abs(hanaLedgerTotals.deltaHsl), hanaFunctionalCurrency)} apart
                       </span>
                     </span>
-                    <span className="badge badge-teal mono">Single-Ledger Reconciled</span>
-                  </div>
+                  )}
                 </div>
                 {isLiveServerConnected && !hanaLedgersQuery.data ? (
-                  renderLiveStateCardBody("HANA Dual-Ledger Trial Balance", hanaLedgersQuery)
+                  renderLiveStateCardBody("the SAP ledgers", hanaLedgersQuery)
                 ) : (
                   <div className="table-wrap">
                     <table className="data-table">
                       <thead>
                         <tr>
-                          <th>RACCT</th>
+                          <th>{sapName("Account", "RACCT")}</th>
                           <th>Account Name</th>
                           <th>Type</th>
                           {hanaLedger === "compare" ? (
@@ -4787,10 +4488,9 @@ export function ReportsCpaView() {
                                   onClick={() =>
                                     inspect({
                                       id: `ACDOCA-${hanaLedger}-${row.racct}`,
-                                      kind: `ACDOCA · Ledger ${hanaLedger}`,
+                                      kind: `Ledger ${hanaLedger} account`,
                                       area: "books",
                                       title: `${row.racct} ${row.name}`,
-                                      status: { label: "Trial Balance Δ = 0.00", tone: "green" },
                                       deepLink: `bomcad://${activeTenant}/books/reports/hana/${effectiveHanaCompany}/${hanaLedger}/${row.racct}`,
                                       hanaLineageRef: { entity: "journal_entry", id: row.docRef || row.racct },
                                       sapLineage: {
@@ -4848,16 +4548,16 @@ export function ReportsCpaView() {
                             {hanaLedger !== "compare" && (
                               <tr className="stmt-grand-row">
                                 <td />
-                                <td colSpan={2}>
-                                  Ledger {hanaLedger} Debits == Credits ({formatMoney(hanaLedgerTotals.drHsl, hanaFunctionalCurrency)})
+                                <td colSpan={2}>Ledger {hanaLedger} total debits</td>
+                                <td className="align-right money">
+                                  {formatMoney(hanaLedgerTotals.drHsl, hanaFunctionalCurrency)}
                                 </td>
-                                <td className="align-right money money-pos">
-                                  Δ {formatMoney(hanaLedgerTotals.deltaHsl, hanaFunctionalCurrency)}
+                                <td className="align-right money">
+                                  {Math.abs(hanaLedgerTotals.deltaKsl) >= 0.005
+                                    ? `${formatMoney(Math.abs(hanaLedgerTotals.deltaKsl), hanaGroupCurrency)} apart`
+                                    : ""}
                                 </td>
-                                <td className="align-right money money-pos">
-                                  Δ {formatMoney(hanaLedgerTotals.deltaKsl, hanaGroupCurrency)}
-                                </td>
-                                <td className="mono" style={{ fontSize: "var(--text-xs)" }}>Single-Ledger Reconciled</td>
+                                <td />
                               </tr>
                             )}
                           </>
@@ -4877,9 +4577,6 @@ export function ReportsCpaView() {
                         <Building2 size={14} />
                         <span>0L IFRS Group Consolidated Balance Sheet (USD · RASSC Intercompany Elimination)</span>
                       </h2>
-                      <span className="badge badge-green mono">
-                        Consolidated Δ = {BKQ_CONSOLIDATED_BS_0L.balanceDeltaUsd} (Assets == Liab + Eq)
-                      </span>
                     </div>
                     <div className="card-body kpi-grid">
                       <div className="kpi-card">
@@ -4891,7 +4588,7 @@ export function ReportsCpaView() {
                       </div>
                       <div className="kpi-card">
                         <span className="kpi-label">Unrealized IC Profit Eliminated</span>
-                        <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                        <span className="kpi-value mono num" style={{ color: "var(--accent-ink)" }}>
                           {BKQ_CONSOLIDATED_BS_0L.icProfitEliminatedUsd}
                         </span>
                         <span className="kpi-sub">{BKQ_CONSOLIDATED_BS_0L.icUnrealizedProfitDetail}</span>
@@ -4904,11 +4601,9 @@ export function ReportsCpaView() {
                         </span>
                       </div>
                       <div className="kpi-card">
-                        <span className="kpi-label">CTA 3200 & Tie-Out</span>
-                        <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                          Δ {BKQ_CONSOLIDATED_BS_0L.balanceDeltaUsd}
-                        </span>
-                        <span className="kpi-sub mono">CTA 3200: {BKQ_CONSOLIDATED_BS_0L.cta3200Usd} · FX 1.085</span>
+                        <span className="kpi-label">Translation adjustment (3200)</span>
+                        <span className="kpi-value mono num">{BKQ_CONSOLIDATED_BS_0L.cta3200Usd}</span>
+                        <span className="kpi-sub mono">At 1.085 to the euro</span>
                       </div>
                     </div>
                   </>
@@ -4922,11 +4617,15 @@ export function ReportsCpaView() {
                           {liveHanaConsolidation.entities.join(", ") || effectiveHanaCompany})
                         </span>
                       </h2>
-                      <span
-                        className={`badge mono ${liveHanaConsolidation.isBalanced ? "badge-green" : "badge-red"}`}
-                      >
-                        Consolidated Δ = {formatMoney(liveHanaConsolidation.balanceDiff, liveHanaConsolidation.reportingCurrency)} (Assets == Liab + Eq)
-                      </span>
+                      {!liveHanaConsolidation.isBalanced && (
+                        <span className="status-signal err">
+                          <span className="dot" />
+                          <span>
+                            Assets and liabilities plus equity are{" "}
+                            {formatMoney(liveHanaConsolidation.balanceDiff, liveHanaConsolidation.reportingCurrency)} apart
+                          </span>
+                        </span>
+                      )}
                     </div>
                     <div className="card-body kpi-grid">
                       <div className="kpi-card">
@@ -4940,7 +4639,7 @@ export function ReportsCpaView() {
                       </div>
                       <div className="kpi-card">
                         <span className="kpi-label">Unrealized IC Profit Eliminated</span>
-                        <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                        <span className="kpi-value mono num" style={{ color: "var(--accent-ink)" }}>
                           {formatMoney(liveHanaConsolidation.icProfitTotal, liveHanaConsolidation.reportingCurrency)}
                         </span>
                         <span className="kpi-sub mono">
@@ -4958,12 +4657,9 @@ export function ReportsCpaView() {
                         </span>
                       </div>
                       <div className="kpi-card">
-                        <span className="kpi-label">CTA 3200 & Tie-Out</span>
-                        <span className="kpi-value mono num" style={{ color: "var(--status-green)" }}>
-                          Δ {formatMoney(liveHanaConsolidation.balanceDiff, liveHanaConsolidation.reportingCurrency)}
-                        </span>
-                        <span className="kpi-sub mono">
-                          CTA 3200: {formatMoney(liveHanaConsolidation.ctaTotal, liveHanaConsolidation.reportingCurrency)}
+                        <span className="kpi-label">Translation adjustment (3200)</span>
+                        <span className="kpi-value mono num">
+                          {formatMoney(liveHanaConsolidation.ctaTotal, liveHanaConsolidation.reportingCurrency)}
                         </span>
                       </div>
                     </div>
@@ -4987,9 +4683,9 @@ export function ReportsCpaView() {
                   <div className="card-header">
                     <h2 className="card-title">
                       <Layers size={14} />
-                      <span>FBL1N AP Open & Residual Items — BK-JP (3000 · JPY · TCURX ×100 Verified)</span>
+                      <span>Vendor open items — BK-JP, company code 3000, in yen</span>
                     </h2>
-                    <span className="badge badge-teal mono">Residual Open: $4,000.00 / ¥617,000</span>
+                    <span className="cell-muted num">$4,000.00 (¥617,000) still open</span>
                   </div>
                   <div className="table-wrap">
                     <table className="data-table">
@@ -5107,7 +4803,7 @@ export function ReportsCpaView() {
                     </div>
                   </div>
                   {!liveOpenItemsReport ? (
-                    renderLiveStateCardBody("HANA Open Items", hanaLedgersQuery)
+                    renderLiveStateCardBody("SAP open items", hanaLedgersQuery)
                   ) : (
                     <div className="table-wrap">
                       <table className="data-table">
@@ -5215,25 +4911,25 @@ export function ReportsCpaView() {
                       <h2 className="card-title">
                         <AlertTriangle size={14} style={{ color: "var(--status-red)" }} />
                         <span>
-                          MRBR Blocked MIRO Invoice {BKQ_MRBR_BLOCKED_INVOICE.belnr} — {BKQ_MRBR_BLOCKED_INVOICE.vendorName} ({BKQ_MRBR_BLOCKED_INVOICE.vendorId})
+                          Invoice {BKQ_MRBR_BLOCKED_INVOICE.belnr} from {BKQ_MRBR_BLOCKED_INVOICE.vendorName}, blocked for payment
                         </span>
                       </h2>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <span className="badge badge-red mono">RBSTAT 5 · ZLSPR R</span>
-                        <span className="badge badge-orange mono">SPGRP + SPGRM Active</span>
-                      </div>
+                      <span className="status-signal err">
+                        <span className="dot" />
+                        <span>{showSapCodes ? "Price and quantity differ (RBSTAT 5 · ZLSPR R)" : "Price and quantity differ"}</span>
+                      </span>
                     </div>
                     <div className="table-wrap">
                       <table className="data-table">
                         <thead>
                           <tr>
-                            <th>RSEG Line</th>
-                            <th>PO / Item</th>
+                            <th>Line</th>
+                            <th>Purchase order</th>
                             <th>Material</th>
-                            <th className="align-right">PO / GR / Inv Qty</th>
-                            <th className="align-right">PO vs Inv Price</th>
-                            <th>3-Way Match Block Reason</th>
-                            <th className="align-right">Variance</th>
+                            <th className="align-right">Ordered / received / billed</th>
+                            <th className="align-right">Order vs invoice price</th>
+                            <th>Why it's blocked</th>
+                            <th className="align-right">Difference</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -5243,10 +4939,10 @@ export function ReportsCpaView() {
                               onClick={() =>
                                 inspect({
                                   id: `MIRO-${BKQ_MRBR_BLOCKED_INVOICE.belnr}/${line.buzei}`,
-                                  kind: `MRBR · ${line.blockCode}`,
+                                  kind: showSapCodes ? `Blocked invoice line · ${line.blockCode}` : "Blocked invoice line",
                                   area: "books",
                                   title: `${line.material} (PO ${line.poRef})`,
-                                  status: { label: line.blockCode, tone: "red" },
+                                  status: { label: "Blocked", tone: "red" },
                                   deepLink: `bomcad://${activeTenant}/books/reports/mrbr/${BKQ_MRBR_BLOCKED_INVOICE.belnr}/${line.buzei}`,
                                   sapLineage: {
                                     sourceTable: "RBKP / RSEG",
@@ -5260,12 +4956,12 @@ export function ReportsCpaView() {
                                   },
                                   sections: [
                                     {
-                                      title: "3-Way Match Breakdown",
+                                      title: "Order, receipt and invoice",
                                       items: [
-                                        { label: "PO / GR / Inv Qty", value: `${line.poQty} / ${line.grQty} / ${line.invQty}`, mono: true },
-                                        { label: "PO vs Inv Price", value: `${line.poPrice} vs ${line.invPrice}`, mono: true },
-                                        { label: "Block Reason", value: line.blockLabel, tone: "red" },
-                                        { label: "Variance", value: line.varianceAmount, mono: true, tone: "red" },
+                                        { label: "Ordered / received / billed", value: `${line.poQty} / ${line.grQty} / ${line.invQty}`, mono: true },
+                                        { label: "Order vs invoice price", value: `${line.poPrice} vs ${line.invPrice}`, mono: true },
+                                        { label: "Why it's blocked", value: line.blockLabel, tone: "red" },
+                                        { label: "Difference", value: line.varianceAmount, mono: true, tone: "red" },
                                       ],
                                     },
                                   ],
@@ -5277,7 +4973,7 @@ export function ReportsCpaView() {
                               <td className="mono">{line.material}</td>
                               <td className="align-right mono num">{line.poQty} / {line.grQty} / {line.invQty}</td>
                               <td className="align-right mono num">{line.poPrice} vs {line.invPrice}</td>
-                              <td><span className="badge badge-red mono">{line.blockLabel}</span></td>
+                              <td className="money-neg">{line.blockLabel}</td>
                               <td className="align-right money money-neg" style={{ fontWeight: 700 }}>{line.varianceAmount}</td>
                             </tr>
                           ))}
@@ -5289,12 +4985,11 @@ export function ReportsCpaView() {
                   <div className="card" data-testid="hana-wrx-aging">
                     <div className="card-header">
                       <h2 className="card-title">
-                        <span>GL {BKQ_WRX_AGING.glAccount} ({BKQ_WRX_AGING.ktosl}) PO-Level GR/IR Clearing Aging</span>
+                        <span>GR/IR clearing by purchase order, account {BKQ_WRX_AGING.glAccount}</span>
                       </h2>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <span className="badge badge-teal mono">Total {BKQ_WRX_AGING.totalAmount} ({BKQ_WRX_AGING.poLineCount} PO lines)</span>
-                        <span className="badge badge-green mono">ACDOCA Tie-Out Δ {BKQ_WRX_AGING.acdocaTieOutDelta}</span>
-                      </div>
+                      <span className="cell-muted num">
+                        {BKQ_WRX_AGING.totalAmount} across {BKQ_WRX_AGING.poLineCount} PO lines
+                      </span>
                     </div>
                     <div className="card-body kpi-grid">
                       {BKQ_WRX_AGING.buckets.map((b) => (
@@ -5314,7 +5009,7 @@ export function ReportsCpaView() {
                 </>
               ) : !liveMrbrAndWrx ? (
                 <div className="card" data-testid="hana-mrbr-panel">
-                  {renderLiveStateCardBody("HANA MRBR & WRX GR/IR", hanaGrIrQuery)}
+                  {renderLiveStateCardBody("SAP GR/IR clearing", hanaGrIrQuery)}
                 </div>
               ) : (
                 <>
@@ -5355,10 +5050,10 @@ export function ReportsCpaView() {
                                   onClick={() =>
                                     inspect({
                                       id: `MIRO-${inv.belnr}/${line.buzei}`,
-                                      kind: `MRBR · ${line.reasons}`,
+                                      kind: showSapCodes ? `Blocked invoice line · ${line.reasons}` : "Blocked invoice line",
                                       area: "books",
                                       title: `${line.matnr} (PO ${line.ebeln}/${line.ebelp})`,
-                                      status: { label: line.reasons, tone: "red" },
+                                      status: { label: "Blocked", tone: "red" },
                                       deepLink: `bomcad://${activeTenant}/books/reports/mrbr/${inv.belnr}/${line.buzei}`,
                                       hanaLineageRef: { entity: "purchase_order", id: line.ebeln },
                                       sapLineage: {
@@ -5373,12 +5068,12 @@ export function ReportsCpaView() {
                                       },
                                       sections: [
                                         {
-                                          title: "3-Way Match Variance",
+                                          title: "Order, receipt and invoice",
                                           items: [
                                             { label: "Vendor", value: `${inv.vendorName} (${inv.lifnr})` },
-                                            { label: "GR / Inv Qty", value: `${line.grQty} / ${line.invoicedQty}`, mono: true },
-                                            { label: "Price Variance", value: line.priceVariance, mono: true, tone: "red" },
-                                            { label: "Qty Variance", value: line.qtyVariance, mono: true },
+                                            { label: "Received / billed", value: `${line.grQty} / ${line.invoicedQty}`, mono: true },
+                                            { label: "Price difference", value: line.priceVariance, mono: true, tone: "red" },
+                                            { label: "Quantity difference", value: line.qtyVariance, mono: true },
                                           ],
                                         },
                                       ],
@@ -5407,15 +5102,22 @@ export function ReportsCpaView() {
                   <div className="card" data-testid="hana-wrx-aging">
                     <div className="card-header">
                       <h2 className="card-title">
-                        <span>GL 2110 (WRX) PO-Level GR/IR Clearing Aging — {activeHanaCompanyLabel}</span>
+                        <span>GR/IR clearing by purchase order, account 2110 — {activeHanaCompanyLabel}</span>
                       </h2>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <span className="badge badge-teal mono">
-                          Total {formatMoney(liveMrbrAndWrx.wrx.totalNet, liveMrbrAndWrx.wrx.currency)} ({liveMrbrAndWrx.wrx.openPoLineCount} PO lines)
+                      <div className="card-header-side">
+                        <span className="cell-muted num">
+                          {formatMoney(liveMrbrAndWrx.wrx.totalNet, liveMrbrAndWrx.wrx.currency)} across{" "}
+                          {liveMrbrAndWrx.wrx.openPoLineCount} PO lines
                         </span>
-                        <span className={`badge mono ${liveMrbrAndWrx.wrx.reconcilesToGl ? "badge-green" : "badge-red"}`}>
-                          ACDOCA Tie-Out Δ {formatMoney(liveMrbrAndWrx.wrx.reconciliationDelta, liveMrbrAndWrx.wrx.currency)}
-                        </span>
+                        {!liveMrbrAndWrx.wrx.reconcilesToGl && (
+                          <span className="status-signal err">
+                            <span className="dot" />
+                            <span>
+                              {formatMoney(liveMrbrAndWrx.wrx.reconciliationDelta, liveMrbrAndWrx.wrx.currency)} off the
+                              ledger
+                            </span>
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="card-body kpi-grid">
@@ -5466,7 +5168,7 @@ export function ReportsCpaView() {
                   </div>
                 </div>
                 {isLiveServerConnected && !hanaControllingQuery.data ? (
-                  renderLiveStateCardBody("HANA Controlling P&L", hanaControllingQuery)
+                  renderLiveStateCardBody("SAP controlling", hanaControllingQuery)
                 ) : (
                   <div className="table-wrap">
                     <table className="data-table">
@@ -5560,10 +5262,10 @@ export function ReportsCpaView() {
                       onClick={() =>
                         inspect({
                           id: BKQ_DUAL_BOOK_ASSET.anln1,
-                          kind: "Dual-Book Fixed Asset (ANLA/ANLC)",
+                          kind: showSapCodes ? "Fixed asset in two books (ANLA/ANLC)" : "Fixed asset in two books",
                           area: "books",
                           title: BKQ_DUAL_BOOK_ASSET.name,
-                          status: { label: `Basis Δ ${BKQ_DUAL_BOOK_ASSET.deferredTaxDelta}`, tone: "blue" },
+                          status: { label: `Books differ by ${BKQ_DUAL_BOOK_ASSET.deferredTaxDelta}`, tone: "blue" },
                           deepLink: `bomcad://${activeTenant}/books/reports/assets/${BKQ_DUAL_BOOK_ASSET.anln1}`,
                           sapLineage: {
                             sourceTable: "ANLA / ANLB / ANLC",
@@ -5576,12 +5278,12 @@ export function ReportsCpaView() {
                           },
                           sections: [
                             {
-                              title: "Parallel Depreciation Areas",
+                              title: "Depreciation in each book",
                               items: [
                                 { label: "Acquisition Cost", value: BKQ_DUAL_BOOK_ASSET.acquisitionCost, mono: true },
-                                { label: BKQ_DUAL_BOOK_ASSET.area01Label, value: `NBV ${BKQ_DUAL_BOOK_ASSET.area01Nbv}`, mono: true },
-                                { label: BKQ_DUAL_BOOK_ASSET.area30Label, value: `NBV ${BKQ_DUAL_BOOK_ASSET.area30Nbv}`, mono: true },
-                                { label: "Deferred-Tax Basis Delta", value: BKQ_DUAL_BOOK_ASSET.deferredTaxDelta, mono: true, tone: "orange" },
+                                { label: `${BKQ_DUAL_BOOK_ASSET.area01Label} book value`, value: BKQ_DUAL_BOOK_ASSET.area01Nbv, mono: true },
+                                { label: `${BKQ_DUAL_BOOK_ASSET.area30Label} book value`, value: BKQ_DUAL_BOOK_ASSET.area30Nbv, mono: true },
+                                { label: "Difference for deferred tax", value: BKQ_DUAL_BOOK_ASSET.deferredTaxDelta, mono: true, tone: "orange" },
                               ],
                             },
                           ],
@@ -5589,8 +5291,8 @@ export function ReportsCpaView() {
                       }
                     >
                       <div className="card-header">
-                        <h2 className="card-title">Dual-Book Fixed Asset (ANLA / ANLC)</h2>
-                        <span className="badge badge-teal mono">{BKQ_DUAL_BOOK_ASSET.anln1}</span>
+                        <h2 className="card-title">{sapName("Fixed asset in two books", "ANLA / ANLC")}</h2>
+                        <span className="cell-muted num">Asset {BKQ_DUAL_BOOK_ASSET.anln1}</span>
                       </div>
                       <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div style={{ fontWeight: 700 }}>{BKQ_DUAL_BOOK_ASSET.name}</div>
@@ -5666,13 +5368,12 @@ export function ReportsCpaView() {
                           </div>
                           <div className="kpi-card">
                             <span className="kpi-label">Actual PUP (PVPRS)</span>
-                            <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                            <span className="kpi-value mono num" style={{ color: "var(--accent-ink)" }}>
                               PUP {BKQ_MATERIAL_LEDGER_CKM3N.pupPvprs}
                             </span>
                             <span className="kpi-sub mono">Total Price Diff {BKQ_MATERIAL_LEDGER_CKM3N.totalPriceDiff}</span>
                           </div>
                         </div>
-                        <div className="banner banner-ok">{BKQ_MATERIAL_LEDGER_CKM3N.glTieOut}</div>
                       </div>
                     </div>
                   </>
@@ -5704,10 +5405,10 @@ export function ReportsCpaView() {
                               onClick={() =>
                                 inspect({
                                   id: asset.anln1,
-                                  kind: "Dual-Book Fixed Asset (ANLA/ANLC)",
+                                  kind: showSapCodes ? "Fixed asset in two books (ANLA/ANLC)" : "Fixed asset in two books",
                                   area: "books",
                                   title: asset.description,
-                                  status: { label: `Basis Δ ${asset.basisDelta}`, tone: "blue" },
+                                  status: { label: `Books differ by ${asset.basisDelta}`, tone: "blue" },
                                   deepLink: `bomcad://${activeTenant}/books/reports/assets/${asset.anln1}`,
                                   hanaLineageRef: { entity: "fixed_asset", id: asset.anln1 },
                                   sapLineage: {
@@ -5717,12 +5418,12 @@ export function ReportsCpaView() {
                                   },
                                   sections: [
                                     {
-                                      title: "Parallel Depreciation Areas",
+                                      title: "Depreciation in each book",
                                       items: [
                                         { label: "Acquisition Cost", value: asset.acquisitionCost, mono: true },
-                                        { label: `Area ${asset.bookArea} (${asset.bookLedger}) NBV`, value: asset.bookNbv, mono: true },
-                                        { label: `Area ${asset.taxArea} (${asset.taxLedger}) NBV`, value: asset.taxNbv, mono: true },
-                                        { label: "Basis Delta", value: asset.basisDelta, mono: true, tone: "orange" },
+                                        { label: `Area ${asset.bookArea} (${asset.bookLedger}) book value`, value: asset.bookNbv, mono: true },
+                                        { label: `Area ${asset.taxArea} (${asset.taxLedger}) book value`, value: asset.taxNbv, mono: true },
+                                        { label: "Difference between the books", value: asset.basisDelta, mono: true, tone: "orange" },
                                       ],
                                     },
                                   ],
@@ -5731,7 +5432,7 @@ export function ReportsCpaView() {
                             >
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                                 <strong>{asset.description}</strong>
-                                <span className="badge badge-teal mono">{asset.anln1}</span>
+                                <span className="cell-muted num">Asset {asset.anln1}</span>
                               </div>
                               <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", margin: "4px 0 8px" }}>
                                 {asset.bukrs} · Cap {asset.capDate} · Acq {asset.acquisitionCost}
@@ -5825,7 +5526,7 @@ export function ReportsCpaView() {
                                 </div>
                                 <div className="kpi-card">
                                   <span className="kpi-label">Actual PUP (PVPRS)</span>
-                                  <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                                  <span className="kpi-value mono num" style={{ color: "var(--accent-ink)" }}>
                                     PUP {m.pup}
                                   </span>
                                   <span className="kpi-sub mono">Ending Actual {m.endingActual}</span>
@@ -5833,11 +5534,11 @@ export function ReportsCpaView() {
                               </div>
                             </div>
                           ))}
-                          <div className={`banner ${liveMaterialLedger.tiesToInventory ? "banner-ok" : "banner-warn"}`}>
-                            {liveMaterialLedger.tiesToInventory
-                              ? "CKM3N Periodic Unit Price ties cleanly to ending inventory valuation."
-                              : "CKM3N ending inventory tie-out variance detected."}
-                          </div>
+                          {!liveMaterialLedger.tiesToInventory && (
+                            <div className="banner banner-warn">
+                              Ending inventory at the periodic unit price differs from the inventory accounts.
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -5866,7 +5567,7 @@ export function ReportsCpaView() {
                 </div>
               ) : !hanaTreasuryQuery.data ? (
                 <div className="card">
-                  {renderLiveStateCardBody("HANA Treasury & Fiscal", hanaTreasuryQuery)}
+                  {renderLiveStateCardBody("SAP treasury", hanaTreasuryQuery)}
                 </div>
               ) : (
                 <>
@@ -5982,7 +5683,6 @@ export function ReportsCpaView() {
                     <option value="MARA">MARA (Material)</option>
                     <option value="SKA1">SKA1 (COA)</option>
                   </select>
-                  <span className="badge badge-green">PII Mask Enforced</span>
                 </div>
               </div>
               {!isLiveServerConnected ? (
@@ -5992,7 +5692,7 @@ export function ReportsCpaView() {
                   </div>
                 </div>
               ) : !hanaChangeAuditQuery.data ? (
-                renderLiveStateCardBody("HANA Change Audit (CDHDR/CDPOS)", hanaChangeAuditQuery)
+                renderLiveStateCardBody("the SAP change log", hanaChangeAuditQuery)
               ) : (
                 <div className="table-wrap">
                   <table className="data-table">
@@ -6026,7 +5726,7 @@ export function ReportsCpaView() {
                                 area: "books",
                                 title: `${chg.tabname}.${chg.fname} (${chg.objectid})`,
                                 status: {
-                                  label: chg.pii_masked ? "PII Masked" : "Audit Recorded",
+                                  label: chg.pii_masked ? "Personal data hidden" : "Changed",
                                   tone: chg.pii_masked ? "green" : "teal",
                                 },
                                 deepLink: `bomcad://${activeTenant}/books/reports/change-audit/${chg.changenr}`,
@@ -6058,11 +5758,7 @@ export function ReportsCpaView() {
                             <td className="mono" style={{ color: "var(--text-secondary)" }}>{chg.value_old || "—"}</td>
                             <td className="mono" style={{ fontWeight: 650 }}>{chg.value_new || "—"}</td>
                             <td>
-                              {chg.pii_masked ? (
-                                <span className="badge badge-green">PII MASKED</span>
-                              ) : (
-                                <span className="badge badge-neutral">Non-PII</span>
-                              )}
+                              {chg.pii_masked ? <span className="cell-muted">Hidden personal data</span> : null}
                             </td>
                           </tr>
                         ))
@@ -6080,16 +5776,15 @@ export function ReportsCpaView() {
       <DrawerModal
         open={manualJeOpen}
         onClose={() => setManualJeOpen(false)}
-        title="Post Manual Journal Entry"
-        subtitle="Double-entry balanced General Journal posting with optional dimension tags & Period 13 year-end adjustment."
+        title="Journal entry"
         variant="drawer"
         width="lg"
         testId="manual-je-drawer"
         footer={
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
-            <span className={`badge mono ${jeTotals.balanced ? "badge-green" : "badge-orange"}`}>
-              Dr {formatMoney(jeTotals.dr)} · Cr {formatMoney(jeTotals.cr)}
-              {jeTotals.balanced ? " · Balanced" : ` · Out by ${formatMoney(jeTotals.diff)}`}
+            <span className={`num ${jeTotals.diff >= 0.005 ? "money-neg" : "cell-muted"}`}>
+              Debits {formatMoney(jeTotals.dr)} · credits {formatMoney(jeTotals.cr)}
+              {jeTotals.diff >= 0.005 ? ` · ${formatMoney(jeTotals.diff)} apart` : ""}
             </span>
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn" onClick={() => setManualJeOpen(false)}>
@@ -6319,8 +6014,8 @@ export function ReportsCpaView() {
       <DrawerModal
         open={reverseJeOpen}
         onClose={() => setReverseJeOpen(false)}
-        title="Reverse Journal Entry"
-        subtitle="Posts a balanced reversing entry and keeps the original in the audit history."
+        title="Reverse an entry"
+        subtitle="The entry stays in the books with its reversal beside it."
         variant="modal"
         width="sm"
         testId="reverse-je-drawer"
@@ -6608,16 +6303,16 @@ export function ReportsCpaView() {
                   </div>
                   <div className="kpi-card">
                     <span className="kpi-label">IC AR/AP Eliminated</span>
-                    <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+                    <span className="kpi-value mono num" style={{ color: "var(--accent-ink)" }}>
                       {formatMoney(cbs.intercompany_arap_eliminated as string, repCcy)}
                     </span>
                   </div>
                 </div>
-                <div className={`banner ${cbs.is_balanced !== false ? "banner-ok" : "banner-error"}`}>
-                  {cbs.is_balanced !== false
-                    ? `Consolidated Balance Sheet Balanced (Δ = ${formatMoney(cbs.balance_difference as string, repCcy)})`
-                    : `Out of balance by ${formatMoney(cbs.balance_difference as string, repCcy)}`}
-                </div>
+                {cbs.is_balanced === false && (
+                  <div className="banner banner-error">
+                    Assets and liabilities plus equity are {formatMoney(cbs.balance_difference as string, repCcy)} apart.
+                  </div>
+                )}
                 <div className="table-wrap">
                   <table className="data-table">
                     <thead>
@@ -6659,63 +6354,6 @@ export function ReportsCpaView() {
       </DrawerModal>
 
       <CompanyTaxInfoModal open={taxInfoOpen} onClose={() => setTaxInfoOpen(false)} />
-
-      <DrawerModal
-        open={Boolean(pendingRestoreFile)}
-        onClose={() => {
-          if (!restoringBackup) setPendingRestoreFile(null);
-        }}
-        title="Confirm Restore Workspace Backup"
-        subtitle="Replaces the active workspace database and attachments with the selected backup archive."
-        width="md"
-        testId="restore-backup-confirm-modal"
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              disabled={restoringBackup}
-              onClick={() => setPendingRestoreFile(null)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={restoringBackup}
-              onClick={() => void handleConfirmRestoreBackup()}
-              data-testid="confirm-restore-backup-btn"
-            >
-              <Upload size={13} />
-              <span>{restoringBackup ? "Restoring Backup…" : "Confirm Restore Backup"}</span>
-            </button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="banner banner-warn">
-            <AlertTriangle size={16} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
-            <div>
-              <strong>This replaces your current books with the selected archive.</strong> A pre-restore
-              safety snapshot of your current workspace will be saved automatically before any data changes.
-            </div>
-          </div>
-          {pendingRestoreFile && (
-            <div className="inspector-kv">
-              <span className="inspector-k">Workspace</span>
-              <span className="inspector-v mono">{activeTenant}</span>
-              <span className="inspector-k">Backup File</span>
-              <span className="inspector-v mono">{pendingRestoreFile.name}</span>
-              <span className="inspector-k">Archive Size</span>
-              <span className="inspector-v mono">
-                {pendingRestoreFile.size < 1024
-                  ? `${pendingRestoreFile.size} B`
-                  : `${(pendingRestoreFile.size / 1024).toFixed(1)} KB`}
-              </span>
-            </div>
-          )}
-        </div>
-      </DrawerModal>
     </>
   );
 }

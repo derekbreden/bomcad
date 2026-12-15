@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit3, Plus, Search, UserCheck, Users } from "lucide-react";
-import { bomcadApi, formatApiError } from "../../../api/client";
+import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { countOf } from "../../../lib/format";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { CustomerRecord, Form1099Type, VendorRecord } from "../../../types/domain";
+import { LoadErrorBanner } from "./LoadErrorBanner";
 
 export interface MasterContactItem {
   id: string;
@@ -176,7 +177,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
-  const [termsDays, setTermsDays] = useState("30");
+  const [termsDays, setTermsDays] = useState("");
   const [taxExempt, setTaxExempt] = useState(false);
   const [track1099, setTrack1099] = useState(false);
   const [form1099Type, setForm1099Type] = useState<Form1099Type>("nec");
@@ -219,7 +220,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
     setName("");
     setEmail("");
     setPhone("");
-    setTermsDays("30");
+    setTermsDays("");
     setTaxExempt(booksDefaults.customerTaxExempt && !isVendors);
     setTrack1099(false);
     setForm1099Type("nec");
@@ -239,7 +240,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
     setName(item.name);
     setEmail(item.email);
     setPhone(item.phone);
-    setTermsDays(item.paymentTermsDays != null ? String(item.paymentTermsDays) : "30");
+    setTermsDays(item.paymentTermsDays ? String(item.paymentTermsDays) : "");
     setTaxExempt(Boolean(item.taxExempt));
     setTrack1099(Boolean(item.track1099));
     setForm1099Type(item.form1099Type && item.form1099Type !== "none" ? item.form1099Type : "nec");
@@ -262,6 +263,8 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
     }
     const resolvedId = editing?.id ?? (code.trim() || makeSlugId(isVendors ? "V" : "CUST", cleanName));
     const resolvedCode = code.trim() || resolvedId;
+    const parsedTerms = Number.parseInt(termsDays, 10);
+    const terms = Number.isFinite(parsedTerms) && parsedTerms > 0 ? parsedTerms : undefined;
     const addressObj =
       street.trim() || city.trim() || stateCode.trim() || postalCode.trim()
         ? {
@@ -284,7 +287,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
           ...(email.trim() ? { email: email.trim() } : {}),
           ...(phone.trim() ? { phone: phone.trim() } : {}),
           ...(addressObj ? { address: addressObj } : {}),
-          payment_terms_days: Number(termsDays) || 30,
+          ...(terms ? { payment_terms_days: terms } : {}),
           track_1099: track1099,
           form_1099_type: track1099 ? form1099Type : "none",
           ...(taxIdTin.trim() ? { tax_id_tin: taxIdTin.trim() } : {}),
@@ -300,9 +303,11 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
           ...(email.trim() ? { email: email.trim() } : {}),
           ...(phone.trim() ? { phone: phone.trim() } : {}),
           ...(addressObj ? { billing_address: addressObj } : {}),
-          payment_terms_days: Number(termsDays) || 30,
+          ...(terms ? { payment_terms_days: terms } : {}),
           tax_exempt: taxExempt,
         } satisfies Partial<CustomerRecord> & Record<string, unknown>);
+
+    if (!terms) delete payload.payment_terms_days;
 
     if (!isLiveServerConnected) {
       const nextItem: MasterContactItem = {
@@ -312,7 +317,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
         name: cleanName,
         email: email.trim(),
         phone: phone.trim(),
-        paymentTermsDays: Number(termsDays) || 30,
+        paymentTermsDays: terms,
         taxExempt,
         track1099,
         form1099Type: track1099 ? form1099Type : "none",
@@ -423,10 +428,11 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
 
       {liveAuthenticated && listQuery.error && (
         <div className="card-body">
-          <div className="banner banner-error">
-            Unable to load {isVendors ? "vendors" : "customers"} —{" "}
-            {formatApiError(listQuery.error).message}
-          </div>
+          <LoadErrorBanner
+            what={isVendors ? "vendors" : "customers"}
+            error={listQuery.error}
+            onRetry={() => void listQuery.refetch()}
+          />
         </div>
       )}
 
@@ -524,14 +530,12 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
                       </div>
                     )}
                   </td>
-                  <td className="mono">Net {c.paymentTermsDays ?? 30}</td>
+                  <td className="num">{c.paymentTermsDays ? `Net ${c.paymentTermsDays}` : "—"}</td>
                   <td>
                     {isVendors ? (
                       c.track1099 ? (
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span className="badge badge-amber">
-                            {c.form1099Type === "misc_rent" ? "1099-MISC" : "1099-NEC"}
-                          </span>
+                          <span>{c.form1099Type === "misc_rent" ? "1099-MISC" : "1099-NEC"}</span>
                           <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
                             {c.taxIdTin || "TIN needed"}
                           </span>
@@ -540,9 +544,7 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
                         <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>—</span>
                       )
                     ) : (
-                      <span className={`badge ${c.taxExempt ? "badge-teal" : "badge-neutral"}`}>
-                        {c.taxExempt ? "Tax Exempt" : "Taxable"}
-                      </span>
+                      <span>{c.taxExempt ? "Tax exempt" : "Taxable"}</span>
                     )}
                   </td>
                   <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -690,11 +692,13 @@ export function ContactsBookPanel({ kind, title }: ContactsBookPanelProps) {
 
           <div className="form-grid">
             <div className="field">
-              <label htmlFor={`ct-terms-${kind}`}>Payment Terms (Days)</label>
+              <label htmlFor={`ct-terms-${kind}`}>Payment terms (days)</label>
               <input
                 id={`ct-terms-${kind}`}
                 type="number"
-                className="input mono num"
+                min={0}
+                className="input num"
+                placeholder="None"
                 value={termsDays}
                 onChange={(e) => setTermsDays(e.target.value)}
               />

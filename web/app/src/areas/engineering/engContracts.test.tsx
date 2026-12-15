@@ -11,7 +11,6 @@ import type { AuthMeResponse } from "../../api/client";
 import { ToastStack } from "../../components/ToastStack";
 import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { requiresServerCadConversion } from "../../components/BomcadViewer3D";
-import { WelcomeSetupView } from "../../components/WelcomeSetupView";
 import { setShowSapCodes } from "../../lib/preferences";
 import { MrpItemMasterModal } from "../operations/MrpItemMasterModal";
 import { SalesAtpModal } from "../operations/SalesAtpModal";
@@ -249,6 +248,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     });
 
     // First analyze -> reads `res.analysis.tools` + `res.staleness` (stale)
+    fireEvent.change(screen.getByLabelText("G-code program"), { target: { value: "O09999\nT7 M6\nM30" } });
     fireEvent.click(screen.getByRole("button", { name: /Analyze Program/i }));
 
     await waitFor(() => {
@@ -304,7 +304,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { files: [] } });
       }
       if (url.pathname.endsWith("/ecm/ecos")) {
-        return jsonResp({ ok: true, data: { ecos: [] } });
+        return jsonResp({ ok: true, data: { ecos: [{ eco_id: "ECO-77", part_id: "PRT-SHF-405", from_rev: "D", to_rev: "E", title: "Shoulder relief", status: "approved", process_kind: "subtractive_cnc" }] } });
       }
       if (url.pathname.endsWith("/cad/compare-eco")) {
         return jsonResp({
@@ -358,7 +358,8 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
     renderLiveEng("ridgeway-cnc", "cnc_job_shop", <ChangesEcoView />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Change impact/i }));
+    fireEvent.click(await screen.findByLabelText("Actions for ECO-77"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Change impact/i }));
 
     const resultCard = await screen.findByTestId("live-eco-blast-radius-result");
     expect(resultCard.textContent).toContain("$640.00");
@@ -969,7 +970,6 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
       // Verify SLA & workflow metadata in Review Queue
       const row = await screen.findByTestId("eco-row-ECO-2026-42");
-      expect(row.textContent).toContain("v3");
       expect(row.textContent).toContain("Manufacturing Sign-Off");
       expect(screen.getByTestId("eco-overdue-badge-ECO-2026-42")).toBeInTheDocument();
       expect(screen.getByTestId("eco-escalation-badge-ECO-2026-42")).toBeInTheDocument();
@@ -977,9 +977,9 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       // Open Detail Drawer -> verify SLA strip and download ECO Packet PDF
       fireEvent.click(screen.getByTestId("eco-open-detail-btn-ECO-2026-42"));
       const slaStrip = await screen.findByTestId("eco-detail-sla-strip");
-      expect(slaStrip.textContent).toContain("Workflow v3");
+      expect(slaStrip.textContent).toContain("version 3");
       expect(slaStrip.textContent).toContain("Manufacturing Sign-Off");
-      expect(slaStrip.textContent).toContain("Overdue SLA");
+      expect(slaStrip.textContent).toContain("Overdue");
 
       fireEvent.click(screen.getByTestId("eco-detail-download-pdf-btn"));
       await waitFor(() => {
@@ -1622,60 +1622,6 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(pdmInput.accept).not.toContain(".mesh");
   });
 
-  it("WelcomeSetupView demotes access token on first launch, adapts quick-start actions by business type, and keeps sample pills inline", () => {
-    const qcAuth = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const authRender = render(
-      <QueryClientProvider client={qcAuth}>
-        <AppStateProvider>
-          <WelcomeSetupView mode="auth" />
-        </AppStateProvider>
-      </QueryClientProvider>,
-    );
-
-    const authTabs = screen.getAllByRole("tab");
-    expect(authTabs.map((t) => t.textContent)).toEqual(["Create Account", "Sign In"]);
-    const tokenDisclosure = screen.getByTestId("welcome-token-disclosure") as HTMLDetailsElement;
-    expect(tokenDisclosure.open).toBe(false);
-    expect(tokenDisclosure.textContent).toContain("Have an access token?");
-    authRender.unmount();
-
-    const qcOnboard = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qcOnboard}>
-        <AppStateProvider>
-          <WelcomeSetupView mode="onboarding" />
-        </AppStateProvider>
-      </QueryClientProvider>,
-    );
-
-    // Default hardware_d2c profile shows CAD upload and manufacturing CSV import
-    expect(screen.getByTestId("quick-jump-upload-cad")).toHaveTextContent("Upload 3D CAD Files");
-    expect(screen.getByTestId("quick-jump-import-mfg-csv")).toHaveTextContent(
-      "Import Parts / BOM / Stock CSV",
-    );
-
-    // Switching to Farm / Agriculture hides CAD upload and shows PcMars / QuickBooks import
-    fireEvent.click(screen.getByTestId("onboarding-profile-ag_farm"));
-    expect(screen.queryByTestId("quick-jump-upload-cad")).toBeNull();
-    expect(screen.queryByTestId("quick-jump-import-mfg-csv")).toBeNull();
-    expect(screen.getByTestId("quick-jump-import-books")).toHaveTextContent(
-      "Import PcMars / QuickBooks",
-    );
-
-    // Switching to CNC Job Shop restores manufacturing CSV and CAD quick starts
-    fireEvent.click(screen.getByTestId("onboarding-profile-cnc_job_shop"));
-    expect(screen.getByTestId("quick-jump-upload-cad")).toBeInTheDocument();
-    expect(screen.getByTestId("quick-jump-import-mfg-csv")).toBeInTheDocument();
-
-    // Sample company headers stay single-line with bottom breathing room
-    const mfgHeader = screen.getByTestId("sample-card-header-enterprise_mfg");
-    expect(mfgHeader.style.flexWrap).toBe("nowrap");
-    expect(mfgHeader.textContent).toContain("Midwest Hydraulic Controls");
-    expect(mfgHeader.textContent).toContain("Multi-Plant MRP");
-    const onboardingShell = screen.getByTestId("welcome-onboarding-view");
-    expect(parseInt(onboardingShell.style.paddingBottom, 10)).toBeGreaterThanOrEqual(32);
-  });
-
   it("PdmVaultPanel supports Linked ECO on upload and prompts for an Approved/Implemented ECO before releasing a revision", async () => {
     const requests: CapturedRequest[] = [];
     const draftEco = { eco_id: "ECO-DRAFT-1", part_id: "PRT-VLV-10", from_rev: "A", to_rev: "B", title: "Draft Valve Relief", status: "draft" };
@@ -1802,8 +1748,8 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     // Submit with missing artifacts opens inline confirmation rather than firing /submit immediately
     fireEvent.click(await screen.findByTestId("eco-detail-submit-btn"));
     const confirmBanner = await screen.findByTestId("eco-submit-missing-artifacts-confirm");
-    expect(confirmBanner.textContent).toContain("3D CAD Model");
-    expect(confirmBanner.textContent).toContain("2D Drawing PDF");
+    expect(confirmBanner.textContent).toContain("3D CAD model");
+    expect(confirmBanner.textContent).toContain("2D drawing PDF");
     expect(requests.some((r) => r.path.endsWith("/submit"))).toBe(false);
 
     // Upload Artifact First opens inline uploader accepting CAD and PDF formats
