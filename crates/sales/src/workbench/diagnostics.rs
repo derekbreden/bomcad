@@ -70,6 +70,8 @@ pub struct SalesOrderLineAvailability {
 pub struct SalesOrderBlocker {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_no: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_for: Option<NaiveDate>,
     pub code: String,
     pub severity: String,
     pub department: String,
@@ -732,6 +734,7 @@ fn evaluate_order_with_snapshot(
         };
         blockers.push(SalesOrderBlocker {
             line_no: None,
+            scheduled_for: None,
             code: code.to_string(),
             severity: severity.to_string(),
             department: department.to_string(),
@@ -1483,6 +1486,9 @@ fn evaluate_order_with_snapshot(
             );
             if let Some(issue) = blockers.last_mut() {
                 issue.line_no = Some(line.line_no);
+                if availability.short_by_date.is_zero() {
+                    issue.scheduled_for = availability.expected_receipts.last().map(|wo| wo.due_date);
+                }
             }
         }
         line_availability.push(availability);
@@ -1648,7 +1654,9 @@ fn evaluate_order_with_snapshot(
         }
     }
 
-    blockers.sort_by_key(|b| matches!(b.code.as_str(), "STOCK_SHORTAGE" | "STOCK_PARTIAL_SHORTAGE"));
+    blockers.sort_by_key(|b| {
+        (b.scheduled_for.is_some(), matches!(b.code.as_str(), "STOCK_SHORTAGE" | "STOCK_PARTIAL_SHORTAGE"))
+    });
     let error_count = blockers.iter().filter(|b| b.severity == "error").count();
     let warning_count = blockers.iter().filter(|b| b.severity == "warning").count();
     let can_ship = error_count == 0;
@@ -1657,7 +1665,7 @@ fn evaluate_order_with_snapshot(
         company: snap.company.as_str().to_string(),
         order: order.clone(),
         customer: customer_summary,
-        awaiting_production_until: awaiting_production_until(&line_availability, &blockers),
+        awaiting_production_until: awaiting_production_until(&blockers),
         line_availability,
         blockers,
         can_ship,
@@ -1771,6 +1779,7 @@ pub fn get_sales_orders_readiness_summary(
                 "awaiting_production_until": diag.awaiting_production_until,
                 "can_release": diag.can_release,
                 "error_count": diag.error_count,
+                "scheduled_count": diag.blockers.iter().filter(|b| b.scheduled_for.is_some()).count(),
                 "warning_count": diag.warning_count,
                 "top_blocker_code": top_blocker.map(|b| b.code.as_str()),
                 "top_blocker_department": top_blocker.map(|b| b.department.as_str()),

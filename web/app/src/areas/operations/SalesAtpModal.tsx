@@ -14,7 +14,7 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { useSalesCheck } from "./useSalesCheck";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
-import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -141,8 +141,11 @@ function SalesAvailability({
       sales_order_id: salesOrderId?.trim() || undefined,
     };
   }, [company, isLiveServerConnected, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId]);
-  const check = useSalesCheck(tenant, request, bomcadApi.evaluateSalesAtp, "open");
+  const check = useSalesCheck(tenant, request, bomcadApi.evaluateSalesAtp, allowCtp ? "capacity" : "stock");
   const { result, checking: evaluating } = check;
+  const shortage = parseDecimal(result?.shortage_qty);
+  const coveredBy = result?.legs?.map((leg) => asText(leg.available_date, "")).sort().at(-1);
+  const onSchedule = result?.can_promise_on_time && !result.ctp_date;
 
   const [stoFromPlant, setStoFromPlant] = useState("");
   const [stoQty, setStoQty] = useState("");
@@ -191,11 +194,11 @@ function SalesAvailability({
       setStaged({ proposal: res, result });
       onToast({
         tone: "info",
-        title: `Rescue Transfer Proposal ${res.proposal_id} staged`,
+        title: `Transfer ${res.proposal_id} sent for approval`,
         detail: res.message || `Transfer ${stoQty} of ${result.part_id} from ${stoFromPlant} to ${result.requested_plant} is ready in Approvals.`,
       });
     } catch (err) {
-      onError("Stage rescue transfer proposal", err);
+      onError("Request a stock transfer", err);
     } finally {
       setStagingSto(false);
     }
@@ -216,7 +219,7 @@ function SalesAvailability({
       subtitle={
         initial?.description
           ? `${initial.partId} — ${initial.description}`
-          : "Check local stock, sibling plant transfers, incoming PO/WO receipts, and finite-capacity build dates."
+          : "Check stock, incoming orders and transfers before you give the customer a date."
       }
       footer={
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -231,7 +234,8 @@ function SalesAvailability({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            check.run();
+            if (allowCtp) setAllowCtp(false);
+            else check.run();
           }}
           className="card"
         >
@@ -335,24 +339,10 @@ function SalesAvailability({
                 gap: 10,
               }}
             >
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: "var(--text-xs)" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={allowSplit}
-                    onChange={(e) => setAllowSplit(e.target.checked)}
-                  />
-                  <span>Allow multi-plant split shipments</span>
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={allowCtp}
-                    onChange={(e) => setAllowCtp(e.target.checked)}
-                  />
-                  <span>Include a potential build in unused shop capacity</span>
-                </label>
-              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+                <input type="checkbox" checked={allowSplit} onChange={(e) => setAllowSplit(e.target.checked)} />
+                <span>Combine stock from multiple plants</span>
+              </label>
               <button
                 type="submit"
                 className="btn btn-primary"
@@ -360,7 +350,7 @@ function SalesAvailability({
                 disabled={evaluating || !request}
               >
                 <RefreshCw size={13} />
-                <span>{evaluating ? "Checking Multi-Plant ATP…" : "Check Multi-Plant ATP"}</span>
+                <span>{evaluating ? "Checking…" : allowCtp && result ? "Return to stock and orders" : "Check availability"}</span>
               </button>
             </div>
           </div>
@@ -369,7 +359,7 @@ function SalesAvailability({
         {!isLiveServerConnected && (
           <div className="blocker-banner blocker-banner--warning">
             <span className="blocker-banner-detail">
-              Connect to your live workspace to check real-time inventory across plants and stage rescue transfers.
+              Connect to the server to check stock or request a transfer.
             </span>
           </div>
         )}
@@ -378,87 +368,38 @@ function SalesAvailability({
         {evaluating && !result && (
           <div className="card">
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-              Evaluating stock across plants, scheduled PO/WO receipts, transfer lanes, and finite work-center capacity…
+              {allowCtp ? "Checking available production time…" : "Checking stock and incoming orders…"}
             </div>
           </div>
         )}
 
         {result && (
           <div data-testid="atp-results-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-            {/* Delivery Promise Verdict Banner */}
             <div
-              className={`blocker-banner ${
-                result.can_promise_on_time && !result.ctp_date
-                  ? "blocker-banner--ok"
-                  : parseDecimal(result.shortage_qty) > 0
-                    ? "blocker-banner--error"
-                    : "blocker-banner--warning"
-              }`}
+              className={`blocker-banner ${onSchedule ? "blocker-banner--ok" : shortage ? "blocker-banner--error" : "blocker-banner--warning"}`}
               data-testid="atp-verdict-banner"
+              role="status"
+              style={{ flexWrap: "wrap", alignItems: "center" }}
             >
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: 1 }}>
-                {result.can_promise_on_time && !result.ctp_date ? (
-                  <CheckCircle2 size={16} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
-                ) : (
-                  <AlertTriangle
-                    size={16}
-                    style={{
-                      color:
-                        parseDecimal(result.shortage_qty) > 0
-                          ? "var(--status-red)"
-                          : "var(--status-orange)",
-                      marginTop: 2,
-                      flexShrink: 0,
-                    }}
-                  />
-                )}
-                <div>
-                  <div className="blocker-banner-title">
-                    {result.can_promise_on_time
-                      ? result.ctp_date
-                        ? `${result.promised_qty} by ${result.promised_date} if the extra build is scheduled`
-                        : `${result.promised_qty} available by ${result.promised_date}`
-                      : parseDecimal(result.shortage_qty) > 0
-                        ? `Short ${result.shortage_qty} · ${result.promised_qty} of ${result.qty_requested} covered`
-                        : `Available ${result.promised_date}, after the requested date`}
-                  </div>
+              {onSchedule ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+              <div style={{ flex: "1 1 16rem" }}>
+                <div className="blocker-banner-title" data-testid="atp-promised-date">
+                  {shortage > 0
+                    ? `Short ${result.shortage_qty} · ${result.promised_qty} of ${result.qty_requested} covered${coveredBy ? ` by ${formatShortDate(coveredBy)}` : ""}`
+                    : `${result.promised_qty} ${result.ctp_date ? "by" : "available by"} ${formatShortDate(result.promised_date)}${result.ctp_date ? " if the extra build is scheduled" : ""}`}
+                </div>
+                <div className="blocker-banner-detail">
+                  Requested {formatShortDate(result.requested_date, true)} · {result.local_available} on hand at {result.requested_plant}
+                  {result.ctp_date
+                    ? ` · Estimated build completion ${formatShortDate(result.ctp_date)}`
+                    : allowCtp && !onSchedule && " · No earlier build date available"}
                 </div>
               </div>
-            </div>
-
-            {/* 4 Key ATP Metrics */}
-            <div className="kpi-grid">
-              <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Earliest ship date</span>
-                <span className="kpi-value mono" data-testid="atp-promised-date">
-                  {result.promised_date || "Not covered"}
-                </span>
-                <span className="kpi-sub mono">Requested {result.requested_date}</span>
-              </div>
-              <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Local Available ({result.requested_plant})</span>
-                <span className="kpi-value mono num">{result.local_available}</span>
-                <span className="kpi-sub">Immediate ship without transfer</span>
-              </div>
-              <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Quantity covered</span>
-                <span className="kpi-value mono num">
-                  {result.promised_qty}
-                  {parseDecimal(result.shortage_qty) > 0 && (
-                    <span style={{ color: "var(--status-red)", fontSize: "var(--text-sm)", marginLeft: 6 }}>
-                      (-{result.shortage_qty})
-                    </span>
-                  )}
-                </span>
-                <span className="kpi-sub mono">Requested {result.qty_requested}</span>
-              </div>
-              <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Potential build</span>
-                <span className="kpi-value mono" data-testid="atp-ctp-date">
-                  {result.ctp_date || (allowCtp ? parseDecimal(result.shortage_qty) > 0 ? "None found" : "Not needed" : "Excluded")}
-                </span>
-                <span className="kpi-sub">Estimated completion</span>
-              </div>
+              {!allowCtp && !onSchedule && (
+                <button type="button" className="btn" onClick={() => setAllowCtp(true)}>
+                  {shortage > 0 ? `Check capacity for ${result.shortage_qty} more` : "Check for an earlier build"}
+                </button>
+              )}
             </div>
 
             {/* Rescue STO Staging Card */}
@@ -577,7 +518,7 @@ function SalesAvailability({
                           onClick={() => void handleStageRescueSto()}
                         >
                           <Send size={13} />
-                          <span>{stagingSto ? "Staging Proposal…" : "Stage Rescue STO Proposal"}</span>
+                          <span>{stagingSto ? "Requesting…" : "Request transfer"}</span>
                         </button>
                       </div>
                     </>
@@ -592,19 +533,19 @@ function SalesAvailability({
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                     <Factory size={13} />
-                    <span>Stock Across Plants</span>
+                    <span>Stock by plant</span>
                   </h3>
                   <span className="badge badge-neutral mono">
                     {(result.plant_stocks ?? []).length} plant{(result.plant_stocks ?? []).length === 1 ? "" : "s"}
                   </span>
                 </div>
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Plant</th>
                         <th className="align-right">Available Now</th>
-                        <th className="align-right">Incoming PO/WO</th>
+                        <th className="align-right">Incoming</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -613,14 +554,14 @@ function SalesAvailability({
                         const isReq = plantCode === result.requested_plant;
                         return (
                           <tr key={plantCode} style={{ cursor: "default" }}>
-                            <td className="mono" style={{ fontWeight: isReq ? 700 : 500 }}>
+                            <td data-label="Plant" className="mono" style={{ fontWeight: isReq ? 700 : 500 }}>
                               {plantCode}{" "}
                               {isReq && <span className="badge badge-teal">Requested</span>}
                             </td>
-                            <td className="align-right mono num" style={{ fontWeight: 650 }}>
+                            <td data-label="Available now" className="align-right mono num" style={{ fontWeight: 650 }}>
                               {asText(ps.available, "0")}
                             </td>
-                            <td className="align-right mono num">
+                            <td data-label="Incoming" className="align-right mono num">
                               {asText(ps.scheduled_receipt_qty, "0")}
                             </td>
                           </tr>
@@ -644,7 +585,7 @@ function SalesAvailability({
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Source Plant</th>
@@ -658,10 +599,10 @@ function SalesAvailability({
                           const meta = describeLegKind(leg);
                           return (
                             <tr key={idx} style={{ cursor: "default" }}>
-                              <td className="mono" style={{ fontWeight: 650 }}>
+                              <td data-label="Plant" className="mono" style={{ fontWeight: 650 }}>
                                 {asText(leg.source_plant)}
                               </td>
-                              <td>
+                              <td data-label="Source">
                                 <span className={`badge ${meta.badge}`}>{meta.label}</span>
                                 {meta.detail && (
                                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
@@ -669,10 +610,10 @@ function SalesAvailability({
                                   </div>
                                 )}
                               </td>
-                              <td className="align-right mono num" style={{ fontWeight: 650 }}>
+                              <td data-label="Quantity" className="align-right mono num" style={{ fontWeight: 650 }}>
                                 {asText(leg.qty, "0")}
                               </td>
-                              <td className="mono date-cell">{asText(leg.available_date)}</td>
+                              <td data-label="Available" className="mono date-cell">{asText(leg.available_date)}</td>
                             </tr>
                           );
                         })}
@@ -689,14 +630,14 @@ function SalesAvailability({
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                     <Calendar size={13} />
-                    <span>Scheduled PO &amp; Work Order Receipts</span>
+                    <span>Incoming orders</span>
                   </h3>
                   <span className="badge badge-neutral mono">
                     {(result.scheduled_receipts ?? []).length} incoming
                   </span>
                 </div>
                 <div className="table-wrap">
-                  <table className="data-table" data-testid="atp-scheduled-receipts-table">
+                  <table className="data-table stack-on-phone" data-testid="atp-scheduled-receipts-table">
                     <thead>
                       <tr>
                         <th>Receipt / Order</th>
@@ -709,21 +650,21 @@ function SalesAvailability({
                     <tbody>
                       {(result.scheduled_receipts ?? []).map((rcpt, idx) => (
                         <tr key={idx} style={{ cursor: "default" }}>
-                          <td className="mono" style={{ fontWeight: 650 }}>
+                          <td data-label="Order" className="mono" style={{ fontWeight: 650 }}>
                             {asText(rcpt.receipt_id ?? rcpt.id ?? rcpt.order_id)}
                           </td>
-                          <td>
+                          <td data-label="Source">
                             <span className="badge badge-neutral">
                               {formatReceiptSource(
                                 rcpt.source ?? rcpt.source_kind ?? rcpt.kind ?? "Scheduled Receipt",
                               )}
                             </span>
                           </td>
-                          <td className="mono">{asText(rcpt.plant)}</td>
-                          <td className="align-right mono num" style={{ fontWeight: 650 }}>
+                          <td data-label="Plant" className="mono">{asText(rcpt.plant)}</td>
+                          <td data-label="Open quantity" className="align-right mono num" style={{ fontWeight: 650 }}>
                             {asText(rcpt.qty)}
                           </td>
-                          <td className="mono date-cell">
+                          <td data-label="Expected" className="mono date-cell">
                             {asText(rcpt.due_date ?? rcpt.available_date ?? rcpt.date)}
                           </td>
                         </tr>

@@ -26,6 +26,7 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
     if (path.endsWith("/configurator/families")) {
       return ok({ families: [{
         family_id: "VALVE", name: "Valve", revision: "A", currency: "USD", base_price: "665",
+        super_bom_items: 5, super_routing_ops: 3,
         characteristics: [{
           name: "seal_kit", label: "Seal", characteristic: { type: "enum", domain: ["Buna", "Viton"] }, default: "Buna",
         }],
@@ -40,8 +41,12 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
         description: `Valve — Seal: ${seal}`, qty: body.qty, unit_price: String(price), extended_price: String(price * body.qty),
         currency: "USD", customer_id: body.customer_id, customer_name: body.customer_id && "Badger",
         configuration: { family_id: "VALVE" }, lead_days: 8,
+        bom_lines: [{ part_id: "SEAL", description: "Seal", qty: { value: "1", unit: "ea" } }],
+        routing: { plant: "DE01", operations: [{ seq: 10, description: "Fit seal" }] },
         component_atp: {
-          recommended_plant_id: "DE01", earliest_ship_date: "2027-01-10", all_components_available: false,
+          production_plant_id: "DE01", estimated_ship_date: "2027-01-10", all_components_available: false,
+          total_lead_time_days: 8, material_lead_time_days: 5, shop_lead_time_days: 3,
+          quote_note: "Estimated lead time at DE01 is 8 calendar days. Shipment depends on receiving the missing components.",
           per_component: [{
             part_id: "SEAL", required_qty: "3", available_at_plant: "2", shortage_qty: "1",
             component_ready: false, item_lead_time_days: 5,
@@ -61,6 +66,10 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
   });
   fireEvent.click(await screen.findByTestId("sales-tab-configurator"));
   expect(await screen.findByTestId("configurator-save-quote-btn")).toBeDisabled();
+  const options = screen.getByTestId("configurator-options-card");
+  expect(options).toHaveTextContent("Seal · Default");
+  expect(options).toHaveTextContent("1 component · 1 operation");
+  expect(options).not.toHaveTextContent("5 BOM parts");
   fireEvent.change(screen.getByTestId("configurator-customer-select"), { target: { value: "C1" } });
   await waitFor(() => expect(screen.getByTestId("configurator-save-quote-btn")).toBeEnabled());
   const quantity = screen.getByTestId("configurator-qty-input");
@@ -74,6 +83,9 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
   fireEvent.click(screen.getByTestId("configurator-run-btn"));
   expect(await screen.findByTestId("configurator-sku")).toHaveTextContent("V-Viton-3");
   await act(async () => releaseOldPrice!());
+  expect(options).not.toHaveTextContent("Seal · Default");
+  expect(screen.getByTestId("configurator-production")).toHaveTextContent("DE01");
+  expect(screen.getByTestId("configurator-production")).toHaveTextContent("Need 1 × SEAL");
   const stock = screen.getByTestId("configurator-component-atp-card");
   expect(stock).toHaveTextContent("Parts needed at DE01");
   expect(stock).toHaveTextContent("2 at US01");
@@ -84,14 +96,18 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
     customer_id: "C1",
     lines: [{
       item_id: "V-Viton-3", qty: "3", description: "Valve — Seal: Viton", unit_price: "720", line_total: "2160",
-      configuration_json: { selections: { seal_kit: "Viton" } },
+      configuration_json: { selections: { seal_kit: "Viton" }, lead_days: 8, estimated_ship_date: "2027-01-10" },
+      configured_routing_json: { plant: "DE01" },
     }],
   });
+  expect(quote!.notes).toBe(screen.getByTestId("configurator-atp-ship-date").textContent);
+  expect(quote!.notes).toContain("Shipment depends on receiving the missing components");
   expect(quote!.notes).not.toContain("seal_kit");
   fireEvent.click(screen.getByTestId("configurator-create-order-btn"));
   expect(await screen.findByTestId("so-modal-customer-select")).toBeDisabled();
   expect(screen.getByTestId("so-line-mto-badge-0").closest("tr")).toHaveTextContent("Valve — Seal: Viton");
   expect(screen.getByLabelText("Fulfillment Plant")).toHaveValue("DE01");
+  expect(screen.getByLabelText("Fulfillment Plant")).toBeDisabled();
   expect(screen.getByTestId("so-modal-req-date-input")).toHaveValue("2027-01-10");
   fireEvent.click(within(screen.getByTestId("sales-order-modal")).getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByRole("button", { name: "View in Quotes" }));
@@ -103,6 +119,7 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
   expect(drawer).toHaveTextContent("3 ea × $720.00");
   expect(drawer).toHaveTextContent("Valve — Seal: Viton");
   expect(within(drawer).getByLabelText("Fulfillment plant")).toHaveValue("DE01");
+  expect(within(drawer).getByLabelText("Fulfillment plant")).toBeDisabled();
 });
 
 it("keeps build capacity separate from scheduled supply and retires the promise after an edit", async () => {
@@ -112,7 +129,10 @@ it("keeps build capacity separate from scheduled supply and retires the promise 
       ...body, promised_date: body.allow_ctp ? "2027-01-15" : null, local_available: "14", qty_requested: "30",
       promised_qty: body.allow_ctp ? "30" : "26", shortage_qty: body.allow_ctp ? "0" : "4",
       can_promise_on_time: body.allow_ctp, ctp_date: body.allow_ctp ? "2027-01-15" : null,
-      legs: [{ kind: { kind: "local_scheduled_receipt", receipt_id: "PO-01" }, qty: "12" }],
+      legs: [
+        { kind: { kind: "local_unrestricted" }, available_date: "2027-01-05", qty: "14" },
+        { kind: { kind: "local_scheduled_receipt", receipt_id: "PO-01" }, available_date: "2027-01-12", qty: "12" },
+      ],
     });
   });
   const noop = () => {};
@@ -122,11 +142,12 @@ it("keeps build capacity separate from scheduled supply and retires the promise 
       items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
   ));
   expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("Short 4");
-  expect(screen.getByTestId("atp-promised-date")).toHaveTextContent("Not covered");
-  fireEvent.click(screen.getByLabelText(/Include a potential build/));
+  expect(screen.getByTestId("atp-promised-date")).toHaveTextContent("26 of 30 covered by Jan 12");
+  fireEvent.click(screen.getByRole("button", { name: "Check capacity for 4 more" }));
   expect(screen.queryByTestId("atp-results-panel")).toBeNull();
-  fireEvent.click(screen.getByTestId("atp-evaluate-btn"));
   expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("if the extra build is scheduled");
+  fireEvent.click(screen.getByRole("button", { name: "Return to stock and orders" }));
+  expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("Short 4");
   fireEvent.change(screen.getByTestId("atp-qty-input"), { target: { value: "35" } });
   expect(screen.queryByTestId("atp-results-panel")).toBeNull();
 });
@@ -235,6 +256,17 @@ it("uses scheduled production for the escalation and exports only outstanding sa
   fireEvent.click(screen.getByTestId("so-mobile-card-SO-MH-8001"));
   const issue = await screen.findByTestId("so-blocker-STOCK_PARTIAL_SHORTAGE");
   expect(issue).toHaveTextContent("4 ea short");
+  fireEvent.click(within(issue).getByText(/Split line/));
+  const retained = screen.getByTestId("rescue-ship-now-input");
+  expect(retained).toHaveValue(26);
+  expect(screen.getByTestId("rescue-bo-date-input")).toHaveValue("2026-12-29");
+  const destination = screen.getByLabelText("Put the remaining 4 ea on");
+  expect(destination).toHaveDisplayValue("A new line on SO-MH-8001");
+  fireEvent.change(destination, { target: { value: "separate" } });
+  expect(screen.getByTestId("so-line-rescue-submit-btn")).toHaveTextContent("Create backorder");
+  fireEvent.change(retained, { target: { value: "30" } });
+  expect(screen.getByTestId("so-line-rescue-submit-btn")).toBeDisabled();
+  fireEvent.click(within(retained.closest('[role="dialog"]') as HTMLElement).getByRole("button", { name: "Cancel" }));
   fireEvent.click(within(issue).getByRole("button", { name: "Log escalation" }));
   expect(screen.getByTestId("so-esc-dept-select")).toHaveValue("operations");
   const draft = (screen.getByTestId("so-esc-summary-input") as HTMLTextAreaElement).value;
@@ -266,7 +298,8 @@ it("counts each incoming valve once across split lines and checks the cumulative
       ],
       blockers: ["STOCK_PARTIAL_SHORTAGE", "STOCK_SHORTAGE"].map((code, i) => ({
         code, severity: "error", department: "Operations", target_id: "VALVE",
-        line_no: i + 1, title: i === 0 ? "VALVE · Awaiting stock" : "VALVE · 4 ea short by Jan 12",
+        line_no: i + 1, scheduled_for: i === 0 ? "2026-12-21" : undefined,
+        title: i === 0 ? "VALVE · Awaiting stock" : "VALVE · 4 ea short by Jan 12",
         detail: i === 0 ? "14 available now and 12 in production for this line (WO1 · 12 due Dec 21)" : "0 available now.",
         suggested_action: "Review",
       })),
@@ -278,6 +311,9 @@ it("counts each incoming valve once across split lines and checks the cumulative
   const first = await screen.findByTestId("so-blocker-STOCK_PARTIAL_SHORTAGE");
   const second = await screen.findByTestId("so-blocker-STOCK_SHORTAGE");
   expect(first).toHaveTextContent("14 available now and 12 in production");
+  expect(first).toHaveTextContent("Scheduled");
+  expect(first).not.toHaveTextContent("Blocker");
+  expect(screen.getByTestId("sales-order-detail-panel")).toHaveTextContent("1 blocker");
   expect(second).toHaveTextContent("4 ea short");
   expect(second).not.toHaveTextContent("WO1");
   fireEvent.click(within(second).getByText(/Check other plants/));
@@ -314,7 +350,7 @@ it("distinguishes scheduled supply from stock on hand while retaining the open e
       }],
       blockers: [{
         code: "STOCK_PARTIAL_SHORTAGE", severity: "error", department: "Operations", target_id: "VALVE",
-        line_no: 1, title: "VALVE · Awaiting stock",
+        line_no: 1, scheduled_for: "2026-12-21", title: "VALVE · Awaiting stock",
         detail: "14 available now and 16 in production for this line (RUSH · 14 due Dec 18, WO1 · 2 of 12 due Dec 21).",
       }],
     });

@@ -2453,6 +2453,7 @@ export interface SalesOrderLineAvailability {
 
 export interface SalesOrderBlocker {
   line_no?: number;
+  scheduled_for?: string;
   code: string;
   severity: "error" | "warning" | string;
   department: "Finance" | "Engineering" | "Operations" | "Sales" | string;
@@ -3272,6 +3273,7 @@ export interface ItemWhereUsedResponse {
 
 export interface SalesOrderReadinessEntry {
   awaiting_production_until?: string | null;
+  scheduled_count?: number;
   can_ship: boolean;
   error_count: number;
   warning_count: number;

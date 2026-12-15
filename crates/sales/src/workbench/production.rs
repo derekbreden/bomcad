@@ -81,22 +81,12 @@ impl<'a> Production<'a> {
     }
 }
 
-pub(crate) fn awaiting_production_until(
-    lines: &[SalesOrderLineAvailability],
-    blockers: &[SalesOrderBlocker],
-) -> Option<NaiveDate> {
-    if blockers.iter().any(|b| {
-        b.severity == "error"
-            && !matches!(b.code.as_str(), "STOCK_SHORTAGE" | "STOCK_PARTIAL_SHORTAGE")
-    }) || lines.iter().any(|l| !l.short_by_date.is_zero())
-    {
-        return None;
+pub(crate) fn awaiting_production_until(blockers: &[SalesOrderBlocker]) -> Option<NaiveDate> {
+    let mut latest = None;
+    for issue in blockers.iter().filter(|b| b.severity == "error") {
+        latest = latest.max(Some(issue.scheduled_for?));
     }
-    lines
-        .iter()
-        .flat_map(|l| &l.expected_receipts)
-        .map(|wo| wo.due_date)
-        .max()
+    latest
 }
 
 pub(super) struct StockIssue {
@@ -308,6 +298,19 @@ mod tests {
         assert!(diag.blockers[0].title.contains("4 ea short"));
         assert!(diag.blockers[0].suggested_action.contains("remaining 4 ea"));
         assert!(diag.awaiting_production_until.is_none());
+        let mut split = order.clone();
+        split.lines[0].qty_ordered = Decimal::from(26);
+        let mut rest = split.lines[0].clone();
+        rest.line_no = 2;
+        rest.qty_ordered = Decimal::from(4);
+        split.lines.push(rest);
+        let mixed = check(&split);
+        assert!(!mixed.can_ship);
+        assert_eq!(mixed.error_count, 2);
+        assert!(mixed.awaiting_production_until.is_none());
+        assert_eq!(mixed.blockers[0].line_no, Some(2));
+        assert!(mixed.blockers[0].scheduled_for.is_none());
+        assert_eq!(mixed.blockers[1].scheduled_for, Some(existing.due_date));
         db.with_writer_tx(|tx| {
             MasterStore::create(tx, &work_order("WO2", "14", 3))?;
             Ok(())
@@ -338,6 +341,7 @@ mod tests {
             existing.due_date.to_string()
         );
         assert_eq!(summary["ready_to_ship"], 0);
+        assert_eq!(summary["by_order"]["SO1"]["scheduled_count"], 1);
         order.delivery_block = Some("credit_hold".into());
         assert!(check(&order).awaiting_production_until.is_none());
         receive(16, "PO2");
