@@ -2269,16 +2269,17 @@ export function PlanningApsView() {
     );
     const nextRush = !currentlyRush;
     const nextPriority = nextRush ? "rush" : "normal";
+    const priorityNotice = {
+      tone: "ok" as const,
+      title: nextRush ? `Marked ${woId} as rush` : `Cleared rush priority on ${woId}`,
+      detail: bar.dueDate
+        ? `Still due ${formatShortDate(bar.dueDate)}. Reschedule in Work Orders to change the date.`
+        : "Dispatch priority changed.",
+    };
 
     if (!isLiveServerConnected) {
       setPreviewRushOverrides((prev) => ({ ...prev, [woId]: nextRush }));
-      pushToast({
-        tone: "ok",
-        title: nextRush ? `Promoted ${woId} to Rush` : `Cleared Rush priority on ${woId}`,
-        detail: nextRush
-          ? "Pinned to the top of the dispatch queue."
-          : "Returned to normal schedule sequence.",
-      });
+      pushToast(priorityNotice);
       return;
     }
 
@@ -2308,15 +2309,7 @@ export function PlanningApsView() {
         });
       }
       await invalidatePlanningQueries();
-      pushToast({
-        tone: "ok",
-        title: nextRush ? `Promoted ${woId} to Rush` : `Cleared Rush priority on ${woId}`,
-        detail: nextRush
-          ? showSapCodes
-            ? "Work order moved to top of CM25 dispatch queue and MRP schedules refreshed."
-            : "Work order moved to the top of the dispatch queue and planning schedules refreshed."
-          : "Work order returned to normal priority.",
-      });
+      pushToast(priorityNotice);
     } catch (err) {
       reportApiError(`Toggle Rush on ${woId}`, err);
     } finally {

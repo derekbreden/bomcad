@@ -1194,7 +1194,7 @@ export function ShopFloorMesView() {
         pushToast({
           tone: "ok",
           title: `Marked ${updated} work order${updated === 1 ? "" : "s"} as Rush`,
-          detail: "Pinned selected orders to the top of the dispatch queue.",
+          detail: "The selected orders have rush priority. Their due dates are unchanged.",
         });
       }
       setSelectedCohvIds(new Set());
@@ -1316,10 +1316,8 @@ export function ShopFloorMesView() {
           ? `Marked ${job.workOrderId} as Rush`
           : `Cleared Rush priority on ${job.workOrderId}`,
         detail: nextRush
-          ? showHanaCodes
-            ? "Pinned to top of CM25 dispatch board and MRP queues."
-            : "Pinned to the top of the dispatch queue and planning schedules."
-          : "Returned work order to normal schedule priority.",
+          ? `${job.targetQty} ${job.partId}${job.dueDate ? ` still due ${formatShortDate(job.dueDate)}` : ""}. Use Reschedule to change the date.`
+          : "Returned to normal priority.",
       });
     } catch (err) {
       reportApiError(`Toggle Rush on ${job.workOrderId}`, err);
@@ -2409,10 +2407,17 @@ export function ShopFloorMesView() {
     const plannerItems: RowActionItem[] = [];
     if (canEditPlanning && !promotedRush) {
       plannerItems.push({
-        label: isTogglingRush ? "Updating Rush…" : job.isRush ? "Clear Rush" : "Toggle Rush",
+        label: isTogglingRush ? "Updating Rush…" : job.isRush ? "Clear Rush" : "Mark as rush",
         disabled: isTogglingRush,
         testId: `wo-rush-toggle-${job.workOrderId}`,
         onClick: () => void handleToggleWoRush(job),
+      });
+    }
+    if (canEditPlanning && !promotedReschedule) {
+      plannerItems.push({
+        label: "Reschedule",
+        testId: `wo-reschedule-btn-${job.workOrderId}`,
+        onClick: () => openRescheduleModal(job),
       });
     }
     if (canReleaseProduction) {
@@ -2428,13 +2433,6 @@ export function ShopFloorMesView() {
           onClick: () => openSplitWoModal(job),
         });
       }
-    }
-    if (canEditPlanning && !promotedReschedule) {
-      plannerItems.push({
-        label: "Reschedule",
-        testId: `wo-reschedule-btn-${job.workOrderId}`,
-        onClick: () => openRescheduleModal(job),
-      });
     }
     if (plannerItems.length > 0) {
       if (overflow.length > 0) plannerItems[0].dividerBefore = true;
@@ -2819,7 +2817,9 @@ export function ShopFloorMesView() {
                                     navigate("eng.eco");
                                   }}
                                 >
-                                  {activeEco.toRev ? `Rev ${activeEco.toRev} coming` : activeEco.ecoId}
+                                  {activeEco.toRev && activeEco.toRev !== job.revision
+                                    ? `Rev ${activeEco.toRev} coming`
+                                    : activeEco.ecoId}
                                 </button>
                               </>
                             )}
