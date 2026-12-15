@@ -7,12 +7,17 @@ export function ToastStack() {
   useEffect(() => {
     const confirmations = toasts.filter(t => t.tone === "ok");
     if (!confirmations.length) return;
-    const onNextAction = (event: MouseEvent) => {
+    const onNextAction = (event: PointerEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent && event.key !== "Enter" && event.key !== " ") return;
       if (event.target instanceof Element && event.target.closest(".toast-stack")) return;
       confirmations.forEach(t => dismissToast(t.id));
     };
-    document.addEventListener("click", onNextAction, true);
-    return () => document.removeEventListener("click", onNextAction, true);
+    document.addEventListener("pointerdown", onNextAction, true);
+    document.addEventListener("keydown", onNextAction, true);
+    return () => {
+      document.removeEventListener("pointerdown", onNextAction, true);
+      document.removeEventListener("keydown", onNextAction, true);
+    };
   }, [toasts, dismissToast]);
   if (toasts.length === 0) return null;
 
