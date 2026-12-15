@@ -2,18 +2,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bomcad_books::{
-    ActionSignOff, CreateInvoiceV2Request, DepreciationMethod, FuelKind, GrainBinDepositRequest,
-    ImportStatementRequest, InvoiceLineV2, LivestockClass, LoanKind, ManualJournalLineV2Input,
-    OpeningBalanceLine, OpeningBalanceRequest, PayBillRequest, PaymentFrequency,
+    ActionSignOff, CheckSplitLine, CreateInvoiceV2Request, DepreciationMethod, FuelKind,
+    GrainBinDepositRequest, ImportStatementRequest, InvoiceLineV2, LivestockClass, LoanKind,
+    ManualJournalLineV2Input, OpeningBalanceLine, OpeningBalanceRequest, PaymentFrequency,
     PostManualJournalV2Request, RawStatementLine, RecordBillV2Request,
     RecordCustomerPaymentRequest, RecordFuelPurchaseRequest, RecordGrainScaleTicketRequest,
     RecordLoanPaymentRequest, RecordPatronageDividendRequest, RegisterFixedAssetV2Request,
     RegisterLoanRequest, SetEnterpriseAcresRequest, StatementFormat, StatementSignConvention,
-    create_customer_invoice, import_statement, pay_vendor_bill, post_manual_journal_v2,
-    record_customer_payment, record_fuel_purchase, record_grain_bin_deposit,
-    record_grain_scale_ticket, record_loan_payment, record_opening_balances,
-    record_patronage_dividend, record_vendor_bill, register_fixed_asset_v2, register_loan,
-    set_enterprise_acres,
+    WriteCheckRequest, WriteCheckV2Request, create_customer_invoice, import_statement,
+    post_manual_journal_v2, record_customer_payment, record_fuel_purchase,
+    record_grain_bin_deposit, record_grain_scale_ticket, record_loan_payment,
+    record_opening_balances, record_patronage_dividend, record_vendor_bill,
+    register_fixed_asset_v2, register_loan, set_enterprise_acres, write_check,
 };
 use bomcad_erp_core::{
     AccountCode, Actor, CompanyCode, Currency, CustomerId, DimensionTags, PlantId, VendorId,
@@ -498,43 +498,7 @@ pub(crate) fn seed_ag_farm_workspace(
         },
     )?;
 
-    post_manual_journal_v2(
-        &ws,
-        PostManualJournalV2Request {
-            entry_id: "JE-CRO-CIDER-SUP".to_string(),
-            date: recent_ytd_date(today, 7),
-            reference: "CIDER-JUGS-01".to_string(),
-            memo: "Cider press food-grade 1-gal jugs, caps & press cloths".to_string(),
-            period_13_adjustment: false,
-            lines: vec![
-                ManualJournalLineV2Input {
-                    account: "6280".to_string(),
-                    debit: Some(dec("640.00")),
-                    credit: None,
-                    memo: "Cider bottling jugs, caps & press cloths".to_string(),
-                    dimensions: Some(cider_dims.clone()),
-                    cost_center: None,
-                    wbs: None,
-                    quantity: None,
-                    unit: None,
-                },
-                ManualJournalLineV2Input {
-                    account: "1100".to_string(),
-                    debit: None,
-                    credit: Some(dec("640.00")),
-                    memo: "Check #1419 — Orchard Packaging Supply".to_string(),
-                    dimensions: Some(cider_dims.clone()),
-                    cost_center: None,
-                    wbs: None,
-                    quantity: None,
-                    unit: None,
-                },
-            ],
-            sign_off: sign_off.clone(),
-        },
-    )?;
-
-    record_vendor_bill(
+    let seed_bill = record_vendor_bill(
         &ws,
         RecordBillV2Request {
             bill_id: "BILL-CRO-2000".to_string(),
@@ -545,8 +509,7 @@ pub(crate) fn seed_ag_farm_workspace(
             printed_reference: "COOP-88104".to_string(),
             receipt_id: None,
             offset_account: Some("6260".to_string()),
-            description: "Cover crop seed & spring orchard soil amendments (paid check #1418)"
-                .to_string(),
+            description: "Cover crop seed & spring orchard soil amendments".to_string(),
             amount: Some(dec("3450.00")),
             lines: Vec::new(),
             dimensions: Some(orchard_dims.clone()),
@@ -555,16 +518,44 @@ pub(crate) fn seed_ag_farm_workspace(
             sign_off: sign_off.clone(),
         },
     )?;
-    pay_vendor_bill(
+    write_check(
         &ws,
-        PayBillRequest {
-            payment_id: "PAY-BILL-CRO-2000".to_string(),
-            bill_id: "BILL-CRO-2000".to_string(),
-            vendor_id: Some("V-COOP".to_string()),
+        WriteCheckV2Request {
+            check_id: None,
+            check_number: Some("1418".to_string()),
+            bank_account_code: "1100".to_string(),
             date: recent_ytd_date(today, 8),
-            amount: dec("3450.00"),
-            pay_from_account: "1100".to_string(),
-            reference: "CHK-1418".to_string(),
+            payee_vendor_id: Some(seed_bill.vendor_id),
+            payee_name: seed_bill.vendor_name,
+            memo: format!(
+                "Cover crop seed & soil amendments · {}",
+                seed_bill.printed_reference
+            ),
+            lines: Vec::new(),
+            apply_to_bills: Vec::new(),
+            apply_to_bill_ids: vec![seed_bill.bill_id],
+            payee_address_lines: Vec::new(),
+            bank_name: None,
+            micr: None,
+            sign_off: sign_off.clone(),
+        },
+    )?;
+    write_check(
+        &ws,
+        WriteCheckRequest {
+            check_id: None,
+            check_number: Some("1419".to_string()),
+            bank_account_code: "1100".to_string(),
+            date: recent_ytd_date(today, 7),
+            payee_vendor_id: None,
+            payee_name: "Orchard Packaging Supply".to_string(),
+            memo: "Cider bottling jugs, caps & press cloths".to_string(),
+            lines: vec![CheckSplitLine {
+                account_code: "6280".to_string(),
+                amount: dec("640.00"),
+                memo: "Cider bottling jugs, caps & press cloths".to_string(),
+                dimensions: Some(cider_dims.clone()),
+            }],
             sign_off: sign_off.clone(),
         },
     )?;
@@ -776,4 +767,84 @@ pub(crate) fn seed_ag_farm_workspace(
         }),
         Vec::new(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{resolve_sample_spec, seed_sample_workspace_db};
+    use bomcad_books::{
+        AccountingBasis, ChecksBatchRequest, build_schedule_f_report, checks_batch,
+        list_vendor_bills, next_check_number,
+    };
+
+    #[test]
+    fn farm_checks_print_from_the_same_entries_that_pay_the_bill_and_buy_supplies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(tmp.path().join("workspace.sqlite")).unwrap());
+        let spec = resolve_sample_spec("ag_farm").unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        seed_sample_workspace_db(
+            spec,
+            spec.default_slug,
+            tmp.path(),
+            None,
+            &db,
+            spec.default_legal_name,
+            "owner",
+            "Pat Turner",
+            Some(today),
+        )
+        .unwrap();
+        let ws =
+            open_books_workspace(tmp.path(), &db, &CompanyCode::new(spec.company_code)).unwrap();
+        let batch = checks_batch(
+            &ws,
+            ChecksBatchRequest {
+                bank_account_code: Some("1100".into()),
+                include_pdf: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(batch.count, 2);
+        assert_eq!(batch.total_amount, dec("4090.00"));
+        assert!(batch.pdf_base64.unwrap().starts_with("JVBER"));
+        let seed = &batch.checks[0].check;
+        assert_eq!(seed.check_number, "1418");
+        assert_eq!(seed.payee_name, "Heartland Ag Co-op");
+        assert_eq!(seed.total_amount, dec("3450.00"));
+        let bill = list_vendor_bills(&ws, today)
+            .unwrap()
+            .bills
+            .into_iter()
+            .find(|bill| bill.bill_id == "BILL-CRO-2000")
+            .unwrap();
+        assert!(bill.open_amount.is_zero());
+        assert_eq!(seed.applied_bill_ids, [bill.internal_bill_id]);
+        let supplies = &batch.checks[1].check;
+        assert_eq!(supplies.check_number, "1419");
+        assert_eq!(supplies.payee_name, "Orchard Packaging Supply");
+        assert_eq!(supplies.lines[0].account_code, "6280");
+        assert_eq!(supplies.total_amount, dec("640.00"));
+        assert_eq!(next_check_number(&ws, "1100").unwrap(), "1420");
+
+        let report = build_schedule_f_report(
+            &ws,
+            today.with_ordinal(1).unwrap(),
+            today,
+            AccountingBasis::Cash,
+        )
+        .unwrap();
+        let expense = |number: &str| {
+            report
+                .part_ii_expenses
+                .iter()
+                .find(|line| line.line == number)
+                .unwrap()
+                .amount
+        };
+        assert_eq!(expense("26"), seed.total_amount);
+        assert_eq!(expense("28"), supplies.total_amount);
+    }
 }
