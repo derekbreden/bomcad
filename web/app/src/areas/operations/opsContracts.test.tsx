@@ -1786,7 +1786,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(await screen.findByTestId("vk11-price-list-editor")).toBeInTheDocument();
   });
 
-  it("SalesCpqView renders mobile sales order cards with Order, Customer, Total, Resolve button and empty Escalations CTA", async () => {
+  it("keeps order resolution separate from the quote configurator", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/master/sales-orders")) return jsonResp({ ok: true, data: { items: [{ id: "SO-2026-104", version: 1, archived: false, data: { id: "SO-2026-104", customer_id: "CUST-1", plant_id: "US01-01", order_date: "2026-06-10", requested_date: "2026-06-20", currency: "USD", status: "open", delivery_block: "credit_hold", lines: [{ line_no: 1, item_id: "PRT-1", description: "Valve", qty_ordered: "10", unit_price: "250.00", unit: "ea" }] } }] } });
@@ -1798,7 +1798,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/configurator/configure")) return jsonResp({ ok: true, data: { status: "verified", family_id: "MHC-VLV-CFG", configured_sku: "MHC-VLV-CFG-316", solid_count: 5, triangle_count: 312, qty: 1, currency: "USD", unit_price: "520.00", mesh_url: "/api/tenants/ridgeway-cnc/cad/models/m1" } });
       return jsonResp({ ok: true, data: { items: [], quotes: [], families: [], positions: [], members: [], pruned: [] } });
     });
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, { capabilities: { can_write_sales: true, can_configure_quote: true } });
+    const orders = renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView workspace="orders" />, { capabilities: { can_write_sales: true, can_configure_quote: true } });
     const mobileCards = await screen.findByTestId("sales-orders-mobile-cards");
     const card = within(mobileCards).getByTestId("so-mobile-card-SO-2026-104");
     expect(card.textContent).toMatch(/SO-2026-104.*Blocked.*Acme Robotics.*\$2,500\.00/s);
@@ -1806,8 +1806,11 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(resolveBtn).toHaveTextContent(/^Resolve$/);
     fireEvent.click(resolveBtn);
     expect(await screen.findByTestId("so-escalations-section")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Sales & Orders");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Orders");
     expect(screen.getByTestId("sales-tab-price-lists")).toBeInTheDocument();
+    expect(screen.queryByTestId("sales-tab-configurator")).not.toBeInTheDocument();
+    orders.unmount();
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView workspace="quotes" />, { capabilities: { can_write_sales: true, can_configure_quote: true } });
     fireEvent.click(screen.getByTestId("sales-tab-configurator"));
     expect((await screen.findByTestId("cfg-opt-body")).tagName).toBe("DIV");
     expect(screen.getByTestId("cfg-pill-body-316SS")).toBeInTheDocument();

@@ -1,3 +1,5 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -116,20 +118,25 @@ function SalesAvailability({
   onError,
 }: SalesAtpModalProps) {
   const caps = useCapabilities();
+  const client = useQueryClient();
+  const sample = inBrowserSample
+    ? client.getQueryData<Record<string, SalesAtpResponse>>(["sales-sample-stock", tenant])
+    : undefined;
+  const example = sample?.["30"];
   const [showSapCodes] = useShowSapCodes();
   const canStageSto =
     caps.can_write_sales || caps.can_write_draft || caps.can_edit_planning_params || caps.is_admin;
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
-  const [partId, setPartId] = useState(initial?.partId || items[0]?.data?.id || items[0]?.id || "");
-  const [requestedPlant, setRequestedPlant] = useState(initial?.requestedPlant || defaultPlant);
-  const [qtyRequested, setQtyRequested] = useState(initial?.qtyRequested || "1");
-  const [requestedDate, setRequestedDate] = useState(initial?.requestedDate || todayIsoDate());
+  const [partId, setPartId] = useState(initial?.partId || example?.part_id || items[0]?.data?.id || items[0]?.id || "");
+  const [requestedPlant, setRequestedPlant] = useState(initial?.requestedPlant || example?.requested_plant || defaultPlant);
+  const [qtyRequested, setQtyRequested] = useState(initial?.qtyRequested || example?.qty_requested || "1");
+  const [requestedDate, setRequestedDate] = useState(initial?.requestedDate || example?.requested_date || todayIsoDate());
   const salesOrderId = initial?.salesOrderId;
   const [allowSplit, setAllowSplit] = useState(true);
   const [allowCtp, setAllowCtp] = useState(false);
   const request = useMemo(() => {
     const qty = Number(qtyRequested);
-    if (!isLiveServerConnected || !partId.trim() || !Number.isFinite(qty) || qty <= 0 || !requestedDate) return null;
+    if ((!isLiveServerConnected && !sample) || !partId.trim() || !Number.isFinite(qty) || qty <= 0 || !requestedDate) return null;
     return {
       company,
       part_id: partId.trim(),
@@ -140,8 +147,10 @@ function SalesAvailability({
       allow_ctp: allowCtp,
       sales_order_id: salesOrderId?.trim() || undefined,
     };
-  }, [company, isLiveServerConnected, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId]);
-  const check = useSalesCheck(tenant, request, bomcadApi.evaluateSalesAtp, allowCtp ? "capacity" : "stock");
+  }, [company, isLiveServerConnected, sample, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId]);
+  const check = useSalesCheck(tenant, request, sample
+    ? async (_tenant, body) => sample[body.allow_ctp ? "capacity" : String(body.qty_requested)]
+    : bomcadApi.evaluateSalesAtp, allowCtp ? "capacity" : "stock");
   const { result, checking: evaluating } = check;
   const shortage = parseDecimal(result?.shortage_qty);
   const localStock = result?.plant_stocks?.find((stock) => stock.plant === result.requested_plant);
@@ -233,7 +242,7 @@ function SalesAvailability({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-        {/* ATP Query Bar */}
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -243,6 +252,22 @@ function SalesAvailability({
           className="card"
         >
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {sample ? (
+              <div className="form-grid">
+                <div className="field"><strong>{partId} · {requestedPlant}</strong>
+                  <span>Requested {formatShortDate(requestedDate, true)}</span>
+                </div>
+                <div className="field">
+                  <label htmlFor="atp-qty-input">Quantity to check</label>
+                  <select id="atp-qty-input" data-testid="atp-qty-input" className="select" value={qtyRequested}
+                    onChange={(e) => { setQtyRequested(e.target.value); setAllowCtp(false); }}>
+                    <option value="30">30 · Full order</option>
+                    <option value="26">26 · First shipment</option>
+                    <option value="14">14 · Available now</option>
+                  </select>
+                </div>
+              </div>
+            ) : (
             <div className="form-grid">
               <div className="field">
                 <label htmlFor="atp-part-input">Part / SKU</label>
@@ -332,6 +357,7 @@ function SalesAvailability({
                 />
               </div>
             </div>
+            )}
 
             <div
               style={{
@@ -342,10 +368,10 @@ function SalesAvailability({
                 gap: 10,
               }}
             >
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
+              {!sample && <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
                 <input type="checkbox" checked={allowSplit} onChange={(e) => setAllowSplit(e.target.checked)} />
                 <span>Combine stock from multiple plants</span>
-              </label>
+              </label>}
               <button
                 type="submit"
                 className="btn btn-primary"
@@ -353,13 +379,13 @@ function SalesAvailability({
                 disabled={evaluating || !request}
               >
                 <RefreshCw size={13} />
-                <span>{evaluating ? "Checking…" : allowCtp && result ? "Return to stock and orders" : "Check availability"}</span>
+                <span>{evaluating ? "Checking…" : allowCtp && result ? "Show confirmed supply only" : "Check availability"}</span>
               </button>
             </div>
           </div>
         </form>
 
-        {!isLiveServerConnected && (
+        {!isLiveServerConnected && !sample && (
           <div className="blocker-banner blocker-banner--warning">
             <span className="blocker-banner-detail">
               Connect to the server to check stock or request a transfer.
@@ -396,7 +422,7 @@ function SalesAvailability({
                   {earlierDemand > 0 && ` · ${earlierDemand} needed for earlier orders`}
                   {parseDecimal(onHand) !== parseDecimal(result.local_available) && ` · ${result.local_available} available now`}
                   {result.ctp_date
-                    ? ` · Estimated build completion ${formatShortDate(result.ctp_date)}`
+                    ? ` · Possible build ${formatShortDate(result.ctp_date)} · no work order yet`
                     : allowCtp && !onSchedule && " · No earlier build date available"}
                 </div>
               </div>

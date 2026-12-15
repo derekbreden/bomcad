@@ -62,13 +62,11 @@ import type {
   ItemRecord,
   PlantRecord,
   PostalAddress,
-  QuoteLineRecord,
   SalesOrderBlocker,
   SalesOrderDiagnosticsResponse,
   SalesOrderLineAvailability,
   SalesOrderLineRecord,
   SalesOrderNoteRecord,
-  SalesPriceLookupResponse,
   ShipSalesOrderRequest,
   StatusTone,
 } from "../../types/domain";
@@ -84,10 +82,26 @@ import { SalesCustomer360Panel } from "./SalesCustomer360Panel";
 import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
 import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
+import { SalesQuotes } from "./SalesQuotes";
+import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
+import { SalesQuoteEditor } from "./SalesQuoteEditor";
+import { SalesQuoteReview } from "./SalesQuoteReview";
+import { inBrowserSample } from "../../lib/browserSample";
+import "./SalesQuotes.css";
 import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
 type SalesSubtab = "orders" | "customers" | "quotes" | "configurator" | "hana-sd";
-type QuoteBuilderMode = "standard" | "cnc";
+type SalesWorkspaceName = "quotes" | "orders";
+function salesPage() {
+  const [path, query] = window.location.hash.split("?");
+  if (path === "#configurator") return "configurator";
+  return new URLSearchParams(query).get("tab");
+}
+
+function salesLink(to: SalesWorkspaceName, focus: string, value: string, navigate: (dest: DestinationId) => void) {
+  try { sessionStorage.setItem(`bomcad.sales.${focus}`, value); } catch { /* Storage is optional. */ }
+  navigate(to === "quotes" ? "ops.quotes" : "ops.sales");
+}
 type OrdersFilter = "all" | "blocked" | "awaiting" | "needs_review" | "ready" | "open" | "closed";
 type OrderSortColumn = "default" | "order" | "customer" | "plant" | "ship_date" | "status" | "total";
 
@@ -166,36 +180,6 @@ interface StandardQuoteDraftLine {
   qty: string;
   unit: string;
   unit_price: string;
-}
-
-interface UnifiedQuoteRow {
-  id: string;
-  source: "sales_quote" | "books_estimate";
-  customerId: string;
-  customerName: string;
-  title: string;
-  date: string;
-  validUntil?: string;
-  mode: "standard_lines" | "mutually_exclusive_qty_breaks";
-  status: string;
-  totalDisplay: string;
-  convertedSoId?: string;
-  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string }>;
-  lines: Array<{
-    line_no: number;
-    item_id?: string;
-    description: string;
-    qty: string;
-    unit: string;
-    unit_price: string;
-    configuration_json?: Record<string, unknown> | null;
-    configured_sku?: string | null;
-    configured_file_id?: string | null;
-    is_configured_mto?: boolean;
-    configured_bom_json?: Record<string, unknown> | null;
-    configured_routing_json?: Record<string, unknown> | null;
-  }>;
-  notes?: string;
 }
 
 function quoteItems(quote: UnifiedQuoteRow) {
@@ -586,15 +570,6 @@ function formatQuoteStatusDisplay(status: string): string {
   if (lower === "expired") return "Expired";
   if (lower === "declined") return "Declined";
   return formatStatusLabel(status);
-}
-
-function quoteInspectorTone(status: string, alreadyConverted: boolean): StatusTone {
-  const lower = status.trim().toLowerCase();
-  if (alreadyConverted || lower === "accepted" || lower === "approved") return "green";
-  if (lower === "expired") return "amber";
-  if (lower === "declined") return "red";
-  if (lower === "superseded") return "neutral";
-  return "teal";
 }
 
 function isEngineeringBlockText(text?: string | null): boolean {
@@ -1661,7 +1636,11 @@ function normalizeSalesRoleKey(raw: string): string {
 // Main View Component
 // ============================================================================
 
-export function SalesCpqView() {
+export function SalesCpqView({ workspace = "orders" }: { workspace?: SalesWorkspaceName }) {
+  return <SalesWorkspace key={workspace} workspace={workspace} />;
+}
+
+function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const {
     activeTenant,
     activeTenantObj,
@@ -1693,7 +1672,7 @@ export function SalesCpqView() {
     ((normalizedUserRoles.length > 0 && normalizedUserRoles.every((r) => r === "auditor")) ||
       (!caps.is_agent && !caps.can_write_draft));
   const isReadOnlySalesUser =
-    caps.is_agent ||
+    inBrowserSample || caps.is_agent ||
     isAuditor ||
     (!caps.can_write_sales &&
       !caps.can_write_draft &&
@@ -1705,7 +1684,7 @@ export function SalesCpqView() {
     !isAuditor &&
     (caps.can_write_sales || caps.can_write_draft || caps.can_manage_credit_and_blocks || caps.is_admin);
   const canLogEscalation =
-    !caps.is_agent &&
+    !inBrowserSample && !caps.is_agent &&
     !isAuditor &&
     (caps.can_write_sales ||
       caps.can_write_draft ||
@@ -1747,19 +1726,7 @@ export function SalesCpqView() {
     profileConfig.showHanaTabs &&
     (isOfflineBkq || (isLiveServerConnected && hanaMeta.active));
 
-  const [subtab, setSubtab] = useState<SalesSubtab>(() => {
-    try {
-      const hint = sessionStorage.getItem("bomcad.sales.tab");
-      if (hint === "orders") return "orders";
-      if (hint === "customers" || hint === "customer360") return "customers";
-      if (hint === "quotes" || hint === "price-lists") return "quotes";
-      if (hint === "configurator") return "configurator";
-      if (hint === "atp") return "orders";
-    } catch {
-      // ignore storage access issues
-    }
-    return shouldDefaultHana ? "hana-sd" : "orders";
-  });
+  const [subtab, setSubtab] = useState<SalesSubtab>(workspace === "orders" && shouldDefaultHana ? "hana-sd" : workspace);
 
   // --------------------------------------------------------------------------
   // Tab 1: Front-Line Sales Orders state
@@ -1836,10 +1803,6 @@ export function SalesCpqView() {
     setEscPriority("normal");
   }, [activeTenant, activeCompany, selectedSoId]);
 
-  const selectSubtab = useCallback((next: SalesSubtab) => {
-    setSubtab(next);
-    emitNavHints({ "bomcad.sales.tab": next });
-  }, []);
   const openNewEscalationInHub = useCallback(
     (dept?: string | null) => {
       setOrderDrawerOpen(false);
@@ -1929,36 +1892,9 @@ export function SalesCpqView() {
   const [submittingRevision, setSubmittingRevision] = useState(false);
 
   // --------------------------------------------------------------------------
-  // Tab 2: Quotes state (Standard Multi-Line OR CNC Quantity-Break)
-  // --------------------------------------------------------------------------
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
-  const [quoteMode, setQuoteMode] = useState<QuoteBuilderMode>(
-    activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard",
-  );
-
-  // Standard Multi-Line Quote Builder state
-  const [stdQuoteNumber, setStdQuoteNumber] = useState("");
-  const [stdCustomerId, setStdCustomerId] = useState("");
-  const [stdCustomerName, setStdCustomerName] = useState("");
-  const [stdTitle, setStdTitle] = useState("");
-  const [stdValidUntil, setStdValidUntil] = useState(() => addDaysIso(todayIsoDate(), 30));
-  const [stdNotes, setStdNotes] = useState("");
-  const [stdLines, setStdLines] = useState<StandardQuoteDraftLine[]>([
-    {
-      key: "sq-1",
-      line_no: 10,
-      item_id: "",
-      description: "",
-      qty: "1",
-      unit: "ea",
-      unit_price: "0.00",
-    },
-  ]);
-  const [stdLinePriceLookups, setStdLinePriceLookups] = useState<
-    Record<string, SalesPriceLookupResponse>
-  >({});
-  const stdPriceLookupSeqRef = useRef<Record<string, number>>({});
-  const [savingStdQuote, setSavingStdQuote] = useState(false);
+  const [editingQuote, setEditingQuote] = useState<QuoteStart | null>(null);
+  const canStartQuote = inBrowserSample || caps.can_write_sales;
 
   // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("");
@@ -1986,10 +1922,14 @@ export function SalesCpqView() {
   const [awardQuoteTarget, setAwardQuoteTarget] = useState<UnifiedQuoteRow | null>(null);
   const [awardPlant, setAwardPlant] = useState("");
   const [awardPartId, setAwardPartId] = useState("");
-  const needsAwardPart = awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks" && !awardQuoteTarget.lines[0]?.item_id;
+  const missingAwardItems = awardQuoteTarget?.source === "sales_quote"
+    ? awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku)
+    : [];
+  const needsAwardPart = missingAwardItems.length > 0 ||
+    (awardQuoteTarget?.mode === "mutually_exclusive_qty_breaks" && !awardQuoteTarget.lines.length);
   const [awardSelectedQty, setAwardSelectedQty] = useState("50");
   const [awardCustomerPo, setAwardCustomerPo] = useState("");
-  const [awardCreateWo, setAwardCreateWo] = useState(true);
+  const [awardCreateWo, setAwardCreateWo] = useState(false);
   const [awardDepositPct, setAwardDepositPct] = useState("0");
   const [submittingAward, setSubmittingAward] = useState(false);
 
@@ -2014,39 +1954,65 @@ export function SalesCpqView() {
   const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
 
-  // Reactively consume ⌘K navigation hints on mount AND while already on ops.sales
+  const openOrder = (id: string) => {
+    if (workspace !== "orders") return salesLink("orders", "focusOrderId", id, navigate);
+    pendingFocusOrderRef.current = id;
+    setSelectedSoId(id);
+    setOrderDrawerOpen(true);
+    setSubtab("orders");
+  };
+  const openQuote = (id: string) => {
+    if (workspace !== "quotes") return salesLink("quotes", "focusQuoteId", id, navigate);
+    setEditingQuote(null);
+    setFocusedQuoteId(id);
+    setSubtab("quotes");
+  };
+  const openSalesPage = useCallback((page: string) => {
+    if (inBrowserSample && page === "configurator") {
+      setSubtab("quotes");
+      setEditingQuote("design");
+    } else if (page === "price-lists") {
+      setPriceListsOpen(true);
+    } else if (page === "atp") {
+      setAtpInitial(null);
+      setAtpModalOpen(true);
+    } else if (page === "customers" || page === "customer360") {
+      setSubtab("customers");
+    } else if (page === "configurator") {
+      setSubtab("configurator");
+    } else {
+      setFocusedQuoteId(null);
+      setEditingQuote(page === "new" && workspace === "quotes" ? "blank" : null);
+      setSubtab(workspace);
+    }
+  }, [workspace]);
+  useEffect(() => {
+    const onRoute = () => openSalesPage(salesPage() || workspace);
+    if (salesPage()) onRoute();
+    window.addEventListener("hashchange", onRoute);
+    return () => window.removeEventListener("hashchange", onRoute);
+  }, [openSalesPage, workspace]);
   useNavHintListener(() => {
-    const hintTab = consumeNavHint("bomcad.sales.tab");
-    const focusOrder = consumeNavHint("bomcad.sales.focusOrderId");
-    const focusCust = consumeNavHint("bomcad.sales.focusCustomerId");
-    const focusQuote = consumeNavHint("bomcad.sales.focusQuoteId");
-
-    if (hintTab) {
-      if (hintTab === "orders") setSubtab("orders");
-      else if (hintTab === "customers" || hintTab === "customer360") setSubtab("customers");
-      else if (hintTab === "quotes") setSubtab("quotes");
-      else if (hintTab === "price-lists") {
-        setPriceListsOpen(true);
-      } else if (hintTab === "configurator") {
-        setSubtab("configurator");
-      } else if (hintTab === "atp") {
-        setAtpInitial(null);
-        setAtpModalOpen(true);
-      }
+    let hint = "";
+    try { hint = sessionStorage.getItem("bomcad.sales.tab") ?? ""; } catch { /* No session storage. */ }
+    const isOrderHint = hint === "orders" || hint === "atp";
+    const isQuoteHint = hint === "quotes" || hint === "configurator" || hint === "new";
+    if ((isQuoteHint && workspace !== "quotes") || (isOrderHint && workspace !== "orders")) return;
+    if (hint) {
+      consumeNavHint("bomcad.sales.tab");
+      openSalesPage(hint);
     }
-    if (focusOrder) {
-      pendingFocusOrderRef.current = focusOrder;
-      setSelectedSoId(focusOrder);
-      setOrderDrawerOpen(true);
-      setSubtab("orders");
-    }
-    if (focusCust) {
-      setSelectedCustomerId(focusCust);
+    const customerId = consumeNavHint("bomcad.sales.focusCustomerId");
+    if (customerId) {
+      setSelectedCustomerId(customerId);
       setSubtab("customers");
     }
-    if (focusQuote) {
-      setFocusedQuoteId(focusQuote);
-      setSubtab("quotes");
+    if (workspace === "orders") {
+      const id = consumeNavHint("bomcad.sales.focusOrderId");
+      if (id) openOrder(id);
+    } else {
+      const id = consumeNavHint("bomcad.sales.focusQuoteId");
+      if (id) openQuote(id);
     }
   });
 
@@ -2062,8 +2028,8 @@ export function SalesCpqView() {
       profileConfig.showHanaTabs &&
       ((!isLiveServerConnected && isHanaSandboxTenant(activeTenant)) ||
         (isLiveServerConnected && hanaMeta.active));
-    setSubtab(wantHana ? "hana-sd" : "orders");
-    setQuoteMode(activeTenantProfile === "cnc_job_shop" ? "cnc" : "standard");
+    setSubtab(workspace === "orders" && wantHana ? "hana-sd" : workspace);
+    setEditingQuote(null);
     pendingFocusOrderRef.current = null;
     setSelectedSoId(null);
     setSelectedCustomerId(null);
@@ -2077,10 +2043,6 @@ export function SalesCpqView() {
     setQuoteBuilderOpen(false);
     setSoModalOpen(false);
     setCustomer("");
-    setStdCustomerId("");
-    setStdCustomerName("");
-    stdPriceLookupSeqRef.current = {};
-    setStdLinePriceLookups({});
     setSelectedFamilyId("");
     setConfigCustomerId("");
     setConfigQty("1");
@@ -2090,7 +2052,7 @@ export function SalesCpqView() {
     setCreatedEcoBanner(null);
     setPreviewOrders(buildPreviewSalesOrders(activeCompany));
     setQtyBreaksInput(isLiveServerConnected ? "1, 10, 50, 250" : "10, 25, 50, 100");
-  }, [activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, hanaMeta.active, profileConfig.showHanaTabs]);
+  }, [workspace, activeTenant, activeCompany, activeTenantProfile, isLiveServerConnected, hanaMeta.active, profileConfig.showHanaTabs]);
 
   useEffect(() => {
     if (subtab === "hana-sd" && !profileConfig.showHanaTabs) {
@@ -2328,7 +2290,7 @@ export function SalesCpqView() {
   });
 
   const itemsQuery = useQuery({
-    queryKey: ["master-items-sales", activeTenant],
+    queryKey: inBrowserSample ? ["master", activeTenant, "items"] : ["master-items-sales", activeTenant],
     queryFn: () =>
       bomcadApi.listMaster<ItemRecord>(activeTenant, "items", {
         company: activeCompany,
@@ -2339,7 +2301,7 @@ export function SalesCpqView() {
   });
 
   const plantsQuery = useQuery({
-    queryKey: ["master-plants-sales", activeTenant],
+    queryKey: inBrowserSample ? ["master", activeTenant, "plants"] : ["master-plants-sales", activeTenant],
     queryFn: () =>
       bomcadApi.listMaster<PlantRecord>(activeTenant, "plants", {
         company: activeCompany,
@@ -2352,7 +2314,7 @@ export function SalesCpqView() {
   const quotesQuery = useQuery({
     queryKey: ["sales-quotes", activeTenant, activeCompany],
     queryFn: () => bomcadApi.listSalesQuotes(activeTenant, { company: activeCompany }),
-    enabled: liveAuthenticated && (subtab === "quotes" || subtab === "orders"),
+    enabled: liveAuthenticated && (workspace === "quotes" || subtab === "orders"),
     retry: false,
   });
 
@@ -2365,7 +2327,7 @@ export function SalesCpqView() {
         return { estimates: [] };
       }
     },
-    enabled: liveAuthenticated && subtab === "quotes",
+    enabled: liveAuthenticated && workspace === "quotes",
     retry: false,
   });
 
@@ -2437,7 +2399,7 @@ export function SalesCpqView() {
 
   // Sales orders entries from the server when connected, or preview orders when offline
   const salesOrderEntries = useMemo(() => {
-    if (!isLiveServerConnected) {
+    if (!isLiveServerConnected && !inBrowserSample) {
       return previewOrders.map((ord, i) => ({
         id: ord.id,
         version: i + 1,
@@ -2490,7 +2452,7 @@ export function SalesCpqView() {
 
   const activeDiagnostics = useMemo<SalesOrderDiagnosticsResponse | null>(() => {
     if (!selectedSoEntry) return null;
-    if (isLiveServerConnected) {
+    if (isLiveServerConnected || inBrowserSample) {
       return diagnosticsQuery.data ?? null;
     }
     return synthesizePreviewDiagnostics(
@@ -2551,7 +2513,7 @@ export function SalesCpqView() {
 
   const orderKpis = useMemo(() => {
     const primaryCurrency = salesOrderEntries[0]?.data?.currency || "USD";
-    if (isLiveServerConnected && readinessSummaryQuery.data) {
+    if ((isLiveServerConnected || inBrowserSample) && readinessSummaryQuery.data) {
       const rs = readinessSummaryQuery.data;
       const awaitingCount = Object.values(rs.by_order ?? {}).filter((row) => row.awaiting_production_until).length;
       return {
@@ -4214,31 +4176,24 @@ export function SalesCpqView() {
 
   const handleQuoteLifecycleAction = async (
     quoteId: string,
-    action: "revise" | "send" | "accept" | "expire",
+    action: "send" | "accept" | "expire",
     recipientEmail?: string,
+    notes?: string,
   ) => {
     setQuoteLifecycleBusyId(quoteId);
     try {
-      if (action === "revise") {
-        const res = await bomcadApi.reviseQuote(activeTenant, quoteId, { company: activeCompany });
-        const revObj = (res.quote ?? res.revised_quote ?? {}) as Record<string, unknown>;
-        const revId = typeof revObj.id === "string" ? revObj.id : typeof res.quote_id === "string" ? res.quote_id : "";
-        pushToast({
-          tone: "ok",
-          title: revId ? `Created revision ${revId}` : `Revised quote ${quoteId}`,
-          detail: "Prior quote marked superseded.",
-        });
-      } else if (action === "send") {
+      if (action === "send") {
         await bomcadApi.sendQuote(activeTenant, quoteId, {
           company: activeCompany,
           recipient_email: recipientEmail || undefined,
+          notes,
         });
         pushToast({ tone: "ok", title: `Marked quote ${quoteId} as sent` });
       } else if (action === "accept") {
-        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany });
+        await bomcadApi.acceptQuote(activeTenant, quoteId, { company: activeCompany, notes });
         pushToast({ tone: "ok", title: `Quote ${quoteId} accepted` });
       } else {
-        await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany });
+        await bomcadApi.expireQuote(activeTenant, quoteId, { company: activeCompany, notes });
         pushToast({ tone: "ok", title: `Quote ${quoteId} marked expired` });
       }
       await Promise.all([
@@ -4322,148 +4277,11 @@ export function SalesCpqView() {
   };
 
   // --------------------------------------------------------------------------
-  // Tab 2: Quotes (Standard Multi-Line + CNC Quantity-Break + Unified List)
-  // --------------------------------------------------------------------------
-  const stdQuoteGrandTotal = useMemo(
-    () =>
-      stdLines.reduce(
-        (sum, l) => sum + Math.max(0, parseDecimal(l.qty)) * Math.max(0, parseDecimal(l.unit_price)),
-        0,
-      ),
-    [stdLines],
-  );
-
-  const lookupStandardQuoteLinePrice = async (
-    lineKey: string,
-    partCode: string,
-    qtyStr: string,
-    custId: string,
-    autoApplyNetPrice = true,
-    proposedPriceStr?: string,
-  ) => {
-    const cleanPart = partCode.trim();
-    const qtyNum = parseDecimal(qtyStr);
-    const seq = (stdPriceLookupSeqRef.current[lineKey] ?? 0) + 1;
-    stdPriceLookupSeqRef.current[lineKey] = seq;
-    setStdLinePriceLookups((prev) => {
-      if (!(lineKey in prev)) return prev;
-      const next = { ...prev };
-      delete next[lineKey];
-      return next;
-    });
-    if (!isLiveServerConnected || !cleanPart || qtyNum <= 0) return;
-
-    try {
-      const res = await bomcadApi.lookupSalesPrice(activeTenant, {
-        company: activeCompany,
-        customer_id: custId.trim() || undefined,
-        part_id: cleanPart,
-        qty: qtyNum,
-        proposed_unit_price:
-          !autoApplyNetPrice && proposedPriceStr !== undefined && proposedPriceStr.trim() !== ""
-            ? parseDecimal(proposedPriceStr).toFixed(2)
-            : undefined,
-      });
-      if (stdPriceLookupSeqRef.current[lineKey] !== seq) return;
-      setStdLinePriceLookups((prev) => ({ ...prev, [lineKey]: res }));
-      if (autoApplyNetPrice && parseDecimal(res.net_unit_price) > 0) {
-        setStdLines((prev) =>
-          prev.map((row) =>
-            row.key === lineKey
-              ? { ...row, unit_price: parseDecimal(res.net_unit_price).toFixed(2) }
-              : row,
-          ),
-        );
-      }
-    } catch {
-      // Custom/uncataloged items skip price-list auto-pricing silently.
-    }
-  };
-
-  /** Saves the standard quote and answers its id, or null when it could not be saved. */
-  const handleSaveStandardQuote = async (): Promise<string | null> => {
-    const cid = stdCustomerId.trim();
-    if (!cid) {
-      pushToast({ tone: "error", title: "Choose the customer this quote is for." });
-      return null;
-    }
-    const filledLines = stdLines.filter((l) => l.description.trim() || l.item_id.trim());
-    if (filledLines.some((l) => parseDecimal(l.qty) <= 0 || !l.unit_price.trim() || parseDecimal(l.unit_price) < 0)) {
-      pushToast({ tone: "error", title: "Enter a positive quantity and a price of zero or more for each line." });
-      return null;
-    }
-    const validLines: QuoteLineRecord[] = filledLines.map((l, idx) => {
-        const qty = parseDecimal(l.qty);
-        const unitPrice = parseDecimal(l.unit_price);
-        return {
-          line_no: (idx + 1) * 10,
-          item_id: l.item_id.trim() || undefined,
-          description: l.description.trim() || l.item_id.trim() || `Line ${idx + 1}`,
-          qty: String(qty),
-          unit: normalizeOrderUnit(l.unit),
-          unit_price: unitPrice.toFixed(2),
-          line_total: (qty * unitPrice).toFixed(2),
-          taxable: true,
-        };
-      });
-
-    if (validLines.length === 0) {
-      pushToast({ tone: "error", title: "Add at least one line item before saving the quote." });
-      return null;
-    }
-
-    if (!isLiveServerConnected) {
-      pushToast({
-        tone: "info",
-        title: `Quote ${stdQuoteNumber} ready in preview`,
-        detail: "Connect to your workspace to save quotes and convert to orders.",
-      });
-      return null;
-    }
-
-    setSavingStdQuote(true);
-    try {
-      const today = todayIsoDate();
-      const title =
-        stdTitle.trim() ||
-        `${validLines[0].description}${validLines.length > 1 ? ` + ${validLines.length - 1} more` : ""}`;
-      const res = await bomcadApi.createSalesQuote(activeTenant, {
-        id: stdQuoteNumber.trim() || undefined,
-        company: activeCompany,
-        customer_id: cid,
-        title,
-        quote_date: today,
-        valid_until: stdValidUntil || addDaysIso(today, 30),
-        mode: "standard_lines",
-        lines: validLines,
-        notes: stdNotes.trim() || undefined,
-      });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
-      ]);
-      const savedId = String(
-        (res.quote as Record<string, unknown> | undefined)?.id ?? res.id ?? stdQuoteNumber,
-      );
-      pushToast({
-        tone: "ok",
-        title: `Saved Quote ${savedId}`,
-        detail: `${countOf(validLines.length, "line")} totaling ${formatMoney(stdQuoteGrandTotal)}.`,
-      });
-      setQuoteBuilderOpen(false);
-      return savedId;
-    } catch (err) {
-      reportApiError("Save standard quote", err);
-      return null;
-    } finally {
-      setSavingStdQuote(false);
-    }
-  };
-
+  // Quantity breaks
   const matrixCustomer = liveCustomers.find((c) => c.id === customer.trim() || c.data.name === customer.trim());
   const matrixRequest = useMemo(() => {
     const quantities = [...new Set(qtyBreaksInput.trim().split(/[,\s]+/).map(Number))].sort((a, b) => a - b);
-    if (!quoteBuilderOpen || quoteMode !== "cnc" || !isLiveServerConnected ||
+    if (!quoteBuilderOpen || !isLiveServerConnected ||
         !partId.trim() || !revision.trim() || !Number.isSafeInteger(leadDaysBase) || leadDaysBase < 0 ||
         quantities.some((n) => !Number.isSafeInteger(n) || n < 1 || n > 4294967295)) return null;
     const setupRate = Math.max(1, machineRatePerHr);
@@ -4484,7 +4302,7 @@ export function SalesCpqView() {
       lead_days_base: leadDaysBase,
       quantities,
     };
-  }, [quoteBuilderOpen, quoteMode, isLiveServerConnected, activeTenant, activeCompany, customer,
+  }, [quoteBuilderOpen, isLiveServerConnected, activeTenant, activeCompany, customer,
       partId, revision, partDescription, materialSpec, finishSpec, qtyBreaksInput, leadDaysBase, machineRatePerHr,
       materialPerPc, setupCost, camNreFlat, cycleMinutesPerPc, outsideMinLot, outsidePerPc, scrapPct, marginPct]);
   const matrix = useSalesCheck(activeTenant, matrixRequest, bomcadApi.postQuoteMatrix);
@@ -4556,6 +4374,7 @@ export function SalesCpqView() {
         detail: `${countOf(tiers.length, "quantity break")} saved.`,
       });
       setQuoteBuilderOpen(false);
+      openQuote(savedId);
       return savedId;
     } catch (err) {
       reportApiError("Save quote", err);
@@ -4580,7 +4399,7 @@ export function SalesCpqView() {
   };
 
   const handleSaveAndDownloadQuote = async () => {
-    const savedId = quoteMode === "cnc" ? await handleSaveCncQuote() : await handleSaveStandardQuote();
+    const savedId = await handleSaveCncQuote();
     if (savedId) await downloadSavedQuotePdf(savedId);
   };
 
@@ -4762,47 +4581,18 @@ export function SalesCpqView() {
     return Array.from(byId.values());
   }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
 
-  const showQuote = useCallback((q: UnifiedQuoteRow) => {
-    const alreadyConverted =
-      q.status.toLowerCase() === "converted" || Boolean(q.convertedSoId);
-    inspect({
-      id: q.id,
-      kind: q.source === "books_estimate" ? "Customer Estimate" : "Sales Quote",
-      area: "operations",
-      title: q.title,
-      subtitle: q.customerName,
-      status: {
-        label: formatQuoteStatusDisplay(q.status),
-        tone: quoteInspectorTone(q.status, alreadyConverted),
-      },
-      deepLink: `bomcad://${activeTenant}/operations/sales/quotes/${q.id}`,
-      sections: [
-        {
-          title: "Quote Details",
-          items: [
-            { label: "Customer", value: q.customerName },
-            { label: "Quote Date", value: q.date || "—", mono: true },
-            { label: "Valid Until", value: q.validUntil || "—", mono: true },
-            { label: "Pricing", value: q.totalDisplay, mono: true },
-            ...(q.convertedSoId
-              ? [{ label: "Linked Sales Order", value: q.convertedSoId, mono: true }]
-              : []),
-          ],
-        },
-        {
-          title: q.qtyOptions.length > 0 ? "Quantity options" : "Line items",
-          items: quoteItems(q),
-        },
-        ...(q.notes ? [{ title: "Notes", items: [{ label: "Terms", value: q.notes }] }] : []),
-      ],
-    });
-  }, [activeTenant, inspect]);
-
-  useEffect(() => {
-    if (subtab !== "quotes" || !focusedQuoteId) return;
-    const quote = unifiedQuotes.find((row) => row.id === focusedQuoteId);
-    if (quote) showQuote(quote);
-  }, [subtab, focusedQuoteId, unifiedQuotes, showQuote]);
+  const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
+  const beginOrder = (q: UnifiedQuoteRow) => {
+    if (!isLiveServerConnected || getQuoteAwardBlockReason(q, todayIsoDate())) return;
+    setAwardQuoteTarget(q);
+    setAwardPartId("");
+    const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
+    setAwardPlant(typeof plant === "string" ? plant : "");
+    setAwardCustomerPo("");
+    setAwardDepositPct("0");
+    setAwardSelectedQty(q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
+    setAwardCreateWo(false);
+  };
 
   const handleAwardQuote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -4917,11 +4707,7 @@ export function SalesCpqView() {
           .join(" · "),
       });
       setAwardQuoteTarget(null);
-      if (createdSoId) {
-        setSelectedSoId(createdSoId);
-        setOrderDrawerOpen(true);
-        setSubtab("orders");
-      }
+      if (createdSoId) openOrder(createdSoId);
     } catch (err) {
       reportApiError(`Award quote ${awardQuoteTarget.id}`, err);
     } finally {
@@ -5442,12 +5228,74 @@ export function SalesCpqView() {
   // ==========================================================================
   return (
     <>
-        <div className="page-header">
-          <div className="page-header-left">
-            <h1 className="page-title">Sales &amp; Orders</h1>
-          </div>
-          <div className="page-actions">
-            {subtab === "orders" && salesOrderEntries.length > 0 && (
+      <div className="page-header sq-heading">
+        <div className="page-header-left">
+          {subtab !== workspace || editingQuote || focusedQuoteId ? (
+            <div className="sq-crumb">
+              <button type="button" className="btn-link" onClick={() => openSalesPage(workspace)}>
+                {workspace === "quotes" ? `Quotes (${unifiedQuotes.length})` : "Orders"}
+              </button>
+              <span aria-hidden="true"> / </span>
+            </div>
+          ) : null}
+          <h1 className="page-title">
+            {subtab === "customers" ? "Customers" : subtab === "configurator" ? "Configure a product"
+              : subtab === "hana-sd" ? "SAP sales" : subtab === "orders" ? "Orders"
+                : editingQuote ? "New quote" : focusedQuoteId ? focusedQuoteId : "Quotes"}
+          </h1>
+        </div>
+        <div className="sq-actions">
+          {subtab !== "customers" && !editingQuote && !focusedQuoteId && !inBrowserSample && (
+            <button type="button" className="btn" data-testid="sales-tab-customers" onClick={() => setSubtab("customers")}>
+              <Users size={14} /> Customers
+            </button>
+          )}
+          {!inBrowserSample && !focusedQuoteId && (
+            <button type="button" className="btn" data-testid="sales-tab-price-lists" onClick={() => setPriceListsOpen(true)}>
+              <Tag size={14} /> Price lists
+            </button>
+          )}
+          {subtab === "orders" && (
+            <button
+              type="button"
+              className="btn"
+              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+              data-testid="sales-tab-atp"
+              onClick={() => {
+                if (activeSelectedOrder) checkOrderStock(activeSelectedOrder);
+                else if (inBrowserSample && salesOrderEntries.length) checkOrderStock(salesOrderEntries[0].data);
+                else {
+                  setAtpInitial(null);
+                  setAtpModalOpen(true);
+                }
+              }}
+            >
+              <Calendar size={12} />
+              <span>Check availability</span>
+            </button>
+          )}
+          {profileConfig.showHanaTabs && subtab === "orders" && (
+            <button type="button" className="btn" data-testid="sales-tab-hana" onClick={() => setSubtab("hana-sd")}>SAP sales</button>
+          )}
+          {subtab === "orders" && caps.can_write_sales && !noOrdersYet && !inBrowserSample && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="new-sales-order-btn"
+                onClick={() => {
+                  setEditingOrderEntry(null);
+                  setSoPrefill(null);
+                  setSoModalOpen(true);
+                }}
+              >
+                <Plus size={14} />
+                <span>New order</span>
+              </button>
+            )}
+        </div>
+      </div>
+      {subtab === "orders" && salesOrderEntries.length > 0 && (
+        <div className="sq-order-tools">
               <div className="inline-metric">
                 <span>Open backlog ({orderKpis.openCount})</span>
                 <strong className="num">
@@ -5465,134 +5313,7 @@ export function SalesCpqView() {
                   </>
                 )}
               </div>
-            )}
-
-            {subtab === "quotes" && caps.can_write_sales && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="new-quote-btn"
-                onClick={() => setQuoteBuilderOpen(true)}
-              >
-                <Plus size={14} />
-                <span>New Quote</span>
-              </button>
-            )}
-
-            {subtab !== "quotes" && caps.can_write_sales && !(subtab === "orders" && noOrdersYet) && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                data-testid="new-sales-order-btn"
-                onClick={() => {
-                  setEditingOrderEntry(null);
-                  setSoPrefill(null);
-                  setSoModalOpen(true);
-                }}
-              >
-                <Plus size={14} />
-                <span>New Sales Order</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-      {/* Hairline Subtabs + Secondary Modal Actions */}
-      <div className="subtabs sales-subtabs-bar">
-        <div
-          role="tablist"
-          aria-label="Sales sections"
-          className="sales-subtabs-list"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "orders"}
-            className={`subtab${subtab === "orders" ? " active" : ""}`}
-            data-testid="sales-tab-orders"
-            onClick={() => selectSubtab("orders")}
-          >
-            <span>Orders</span>
-            {salesOrderEntries.length > 0 && <span className="tab-count">{salesOrderEntries.length}</span>}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "quotes"}
-            className={`subtab${subtab === "quotes" ? " active" : ""}`}
-            data-testid="sales-tab-quotes"
-            onClick={() => selectSubtab("quotes")}
-          >
-            <span>Quotes</span>
-            {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "configurator"}
-            className={`subtab${subtab === "configurator" ? " active" : ""}`}
-            data-testid="sales-tab-configurator"
-            onClick={() => selectSubtab("configurator")}
-          >
-            <span>Configurator</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subtab === "customers"}
-            className={`subtab${subtab === "customers" ? " active" : ""}`}
-            data-testid="sales-tab-customers"
-            onClick={() => selectSubtab("customers")}
-          >
-            <span>Customer 360</span>
-            {liveCustomers.length > 0 && <span className="tab-count">{liveCustomers.length}</span>}
-          </button>
-
-          {profileConfig.showHanaTabs && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subtab === "hana-sd"}
-              className={`subtab${subtab === "hana-sd" ? " active" : ""}`}
-              data-testid="sales-tab-hana"
-              onClick={() => selectSubtab("hana-sd")}
-            >
-              <span>SAP Orders</span>
-            </button>
-          )}
-        </div>
-
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, paddingBottom: 6 }}>
-            <button
-              type="button"
-              className="btn"
-              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
-              data-testid="sales-tab-atp"
-              onClick={() => {
-                if (activeSelectedOrder) checkOrderStock(activeSelectedOrder);
-                else {
-                  setAtpInitial(null);
-                  setAtpModalOpen(true);
-                }
-              }}
-            >
-              <Calendar size={12} />
-              <span>Check availability</span>
-            </button>
-
-            <button
-              type="button"
-              className="btn"
-              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
-              data-testid="sales-tab-price-lists"
-              onClick={() => setPriceListsOpen(true)}
-            >
-              <Tag size={12} />
-              <span>Price Lists</span>
-            </button>
+          <div className="sq-actions">
             {subtab === "orders" && filteredOrderEntries.length > 0 && !orderDrawerOpen && (
               <SalesOrderPrint
                 company={activeTenantObj?.legal_name || activeCompany}
@@ -5625,8 +5346,8 @@ export function SalesCpqView() {
               </button>
             )}
           </div>
-      </div>
-
+        </div>
+      )}
       {/* =====================================================================
        * TAB 1: SALES ORDERS (STRIPE + MERCURY EXCEPTION-FIRST WORKBENCH)
        * ===================================================================== */}
@@ -6151,6 +5872,9 @@ export function SalesCpqView() {
                             {formatMoney(total, ord.currency)}
                           </td>
                           <td className="r" onClick={(e) => e.stopPropagation()}>
+                            {inBrowserSample ? (
+                              <button className="btn-link" onClick={() => openOrderDrawer(ord)}>View order</button>
+                            ) : (
                             <RowActionMenu
                               primary={
                                 cls.blocked
@@ -6245,6 +5969,7 @@ export function SalesCpqView() {
                               ]}
                               menuLabel={`Actions for ${ord.id}`}
                             />
+                             )}
                           </td>
                         </tr>
                       );
@@ -6928,6 +6653,7 @@ export function SalesCpqView() {
                           </button>
                         )}
 
+                      {!inBrowserSample && <>
                       <button
                         type="button"
                         className="btn"
@@ -7029,6 +6755,7 @@ export function SalesCpqView() {
                         ]}
                         menuLabel={`More actions for ${activeSelectedOrder.id}`}
                       />
+                      </>}
                     </div>
 
                     {/* Staged Approval / ECO / MTO WO Feedback */}
@@ -7489,7 +7216,7 @@ export function SalesCpqView() {
                                               : "Request margin approval →"}
                                           </button>
                                         )}
-                                        {stockAvailForBlocker?.expected_receipts?.map((wo) => (
+                                        {!inBrowserSample && stockAvailForBlocker?.expected_receipts?.map((wo) => (
                                           <button key={wo.id} type="button" className="btn-link" onClick={() => openProductionOrder(wo.id)}>
                                             {wo.id} →
                                           </button>
@@ -7896,6 +7623,7 @@ export function SalesCpqView() {
                       </div>
                     </div>
 
+                    {!inBrowserSample && <>
                     <hr className="drawer-divider" />
 
                     {/* Unified Escalations Hub Tickets & Composer inside Order Drawer */}
@@ -8277,6 +8005,7 @@ export function SalesCpqView() {
                         </details>
                       )}
                     </div>
+                    </>}
                   </div>
                 </aside>
               </>
@@ -8296,15 +8025,8 @@ export function SalesCpqView() {
           customers={liveCustomers}
           customerId={selectedCustomerId}
           onSelectCustomer={setSelectedCustomerId}
-          onOpenOrder={(orderId) => {
-            setSelectedSoId(orderId);
-            setOrderDrawerOpen(true);
-            selectSubtab("orders");
-          }}
-          onOpenQuote={(quoteId) => {
-            setFocusedQuoteId(quoteId);
-            setSubtab("quotes");
-          }}
+          onOpenOrder={openOrder}
+          onOpenQuote={openQuote}
           onCreateOrderForCustomer={(custId) => {
             setEditingOrderEntry(null);
             setSoPrefill({ customerId: custId, lines: [] });
@@ -8377,25 +8099,66 @@ export function SalesCpqView() {
         />
       )}
 
-      {/* =====================================================================
-       * TAB 2: QUOTES (STANDARD MULTI-LINE OR CNC QUANTITY-BREAK + UNIFIED LIST)
-       * ===================================================================== */}
       {subtab === "quotes" && (
-        <div
-          data-testid="sales-quotes-panel"
-          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
-        >
+        <>
+          {editingQuote && canStartQuote ? (
+            <SalesQuoteEditor
+              source={editingQuote}
+              tenant={activeTenant}
+              company={activeCompany}
+              live={isLiveServerConnected}
+              customers={liveCustomers.filter((c) => !c.archived).map((c) => ({ ...c.data, id: c.id }))}
+              items={liveItems.filter((item) => !item.archived).map((item) => ({ ...item.data, id: item.id }))}
+              onConfigure={() => setSubtab("configurator")}
+              onCancel={() => setEditingQuote(null)}
+              onSaved={openQuote}
+            />
+          ) : focusedQuote ? (
+            <SalesQuoteReview
+              key={focusedQuote.id}
+              quote={focusedQuote}
+              tenant={activeTenant}
+              company={activeCompany}
+              seller={activeTenantObj?.legal_name || activeCompany}
+              email={customerMap.get(focusedQuote.customerId)?.email ?? ""}
+              live={isLiveServerConnected}
+              canWrite={!caps.is_agent && (caps.can_write_sales || caps.is_admin)}
+              canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
+              canOrder={caps.can_write_sales && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
+              busy={quoteLifecycleBusyId === focusedQuote.id}
+              onRecord={(action, email, notes) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes)}
+              onRevise={() => openQuoteReviseModal(focusedQuote)}
+              onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
+              onOrder={() => beginOrder(focusedQuote)}
+              onOpenOrder={openOrder}
+            />
+          ) : (
+            <SalesQuotes
+              quotes={unifiedQuotes}
+              live={isLiveServerConnected}
+              canWrite={canStartQuote}
+              loading={quotesQuery.isLoading}
+              error={quotesQuery.isError}
+              onRetry={() => void quotesQuery.refetch()}
+              start={(source) => {
+                if (source === "tiers") setQuoteBuilderOpen(true);
+                else if (source === "design" && isLiveServerConnected) setSubtab("configurator");
+                else setEditingQuote(source);
+              }}
+              onOpen={(q) => openQuote(q.id)}
+            />
+          )}
           <DrawerModal
             open={quoteBuilderOpen}
             onClose={() => setQuoteBuilderOpen(false)}
-            title="New quote"
-            subtitle={quoteMode === "cnc" ? quoteNumber : stdQuoteNumber}
+            title="Quote quantity breaks"
+            subtitle={quoteNumber}
             variant="drawer"
             width="xl"
             testId="quote-builder-drawer"
             footer={
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
-                {quoteMode === "cnc" && isLiveServerConnected && (
+                {isLiveServerConnected && (
                   <button
                     type="button"
                     className="btn"
@@ -8407,31 +8170,31 @@ export function SalesCpqView() {
                     <span>{matrix.checking ? "Evaluating…" : "Evaluate Matrix"}</span>
                   </button>
                 )}
-                {caps.can_write_sales && (quoteMode === "standard" || isLiveServerConnected) && (
+                {caps.can_write_sales && isLiveServerConnected && (
                   <button
                     type="button"
                     className="btn"
                     data-testid="save-download-quote-pdf-btn"
-                    disabled={quoteMode === "cnc" ? savingQuote || !canSaveMatrix : savingStdQuote}
+                    disabled={savingQuote || !canSaveMatrix}
                     onClick={() => void handleSaveAndDownloadQuote()}
                   >
                     <Download size={13} />
                     <span>Save and download PDF</span>
                   </button>
                 )}
-                {caps.can_write_sales && (quoteMode === "standard" || isLiveServerConnected) && (
+                {caps.can_write_sales && isLiveServerConnected && (
                   <button
                     type="button"
                     className="btn btn-primary"
-                    data-testid={quoteMode === "cnc" ? "save-quote-btn" : "save-standard-quote-btn"}
-                    disabled={quoteMode === "cnc" ? savingQuote || !canSaveMatrix : savingStdQuote}
+                    data-testid="save-quote-btn"
+                    disabled={savingQuote || !canSaveMatrix}
                     onClick={() =>
-                      void (quoteMode === "cnc" ? handleSaveCncQuote() : handleSaveStandardQuote())
+                      void handleSaveCncQuote()
                     }
                   >
                     <Save size={13} />
                     <span>
-                      {(quoteMode === "cnc" ? savingQuote : savingStdQuote) ? "Saving…" : "Save Quote"}
+                      {savingQuote ? "Saving…" : "Save and review"}
                     </span>
                   </button>
                 )}
@@ -8439,467 +8202,6 @@ export function SalesCpqView() {
             }
           >
             <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {/* Quote Mode Toggle */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: 10,
-            }}
-          >
-            <div className="segmented" role="group" aria-label="Quote builder mode">
-              <button
-                type="button"
-                className={quoteMode === "standard" ? "active" : undefined}
-                data-testid="quote-mode-standard"
-                onClick={() => setQuoteMode("standard")}
-              >
-                <FileText size={13} />
-                <span>Standard Multi-Line Quote</span>
-              </button>
-              <button
-                type="button"
-                className={quoteMode === "cnc" ? "active" : undefined}
-                data-testid="quote-mode-cnc"
-                onClick={() => setQuoteMode("cnc")}
-              >
-                <Calculator size={13} />
-                <span>CNC Quantity-Break Quote</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Standard Multi-Line Quote Builder */}
-          {quoteMode === "standard" && (
-            <div data-testid="standard-quote-builder">
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="std-quote-no">Quote Number</label>
-                    <input
-                      id="std-quote-no"
-                      className="input mono"
-                      placeholder="Assigned on save"
-                      value={stdQuoteNumber}
-                      onChange={(e) => setStdQuoteNumber(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="std-quote-customer">Customer</label>
-                    {liveCustomers.length > 0 ? (
-                      <select
-                        id="std-quote-customer"
-                        data-testid="std-quote-customer-select"
-                        className="select"
-                        value={stdCustomerId}
-                        onChange={(e) => {
-                          const nextCustId = e.target.value;
-                          setStdCustomerId(nextCustId);
-                          const c = customerMap.get(nextCustId);
-                          if (c) setStdCustomerName(c.name);
-                          if (isLiveServerConnected) {
-                            for (const row of stdLines) {
-                              if (row.item_id.trim()) {
-                                void lookupStandardQuoteLinePrice(
-                                  row.key,
-                                  row.item_id,
-                                  row.qty,
-                                  nextCustId,
-                                  true,
-                                );
-                              }
-                            }
-                          }
-                        }}
-                      >
-                        <option value="">Select customer…</option>
-                        {liveCustomers.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.data.name} ({c.data.code || c.id})
-                            {c.data.customer_tier ? ` · ${c.data.customer_tier}` : ""}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <input
-                        id="std-quote-customer"
-                        className="input"
-                        value={stdCustomerName}
-                        onChange={(e) => {
-                          setStdCustomerName(e.target.value);
-                          setStdCustomerId(e.target.value);
-                        }}
-                        placeholder="Customer name or ID"
-                      />
-                    )}
-                  </div>
-                  <div className="field">
-                    <label htmlFor="std-quote-title">Quote Title / Reference</label>
-                    <input
-                      id="std-quote-title"
-                      className="input"
-                      value={stdTitle}
-                      onChange={(e) => setStdTitle(e.target.value)}
-                      placeholder="e.g. Q3 Spare Parts Package"
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor="std-quote-valid">Valid Until</label>
-                    <input
-                      id="std-quote-valid"
-                      type="date"
-                      className="input mono"
-                      value={stdValidUntil}
-                      onChange={(e) => setStdValidUntil(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <div className="table-wrap">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th style={{ minWidth: 165 }}>Part (Optional)</th>
-                        <th style={{ minWidth: 195 }}>Description</th>
-                        <th className="align-right" style={{ width: 84 }}>Qty</th>
-                        <th style={{ width: 80 }}>Unit</th>
-                        <th className="align-right" style={{ width: 110 }}>Unit Price</th>
-                        <th className="align-right" style={{ width: 110 }}>Extended</th>
-                        <th style={{ width: 40 }} aria-label="Remove line" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {stdLines.map((l, idx) => {
-                        const ext = parseDecimal(l.qty) * parseDecimal(l.unit_price);
-                        const lookup = stdLinePriceLookups[l.key];
-                        const enteredPriceNum = parseDecimal(l.unit_price);
-                        const floorNum = lookup ? parseDecimal(lookup.floor_unit_price) : 0;
-                        const breachesFloor =
-                          Boolean(lookup) &&
-                          (lookup.below_margin_floor ||
-                            lookup.requires_pricing_approval ||
-                            (floorNum > 0 && enteredPriceNum > 0 && enteredPriceNum < floorNum));
-                        const appliedDiscPct = lookup
-                          ? parseDecimal(lookup.applied_discount_pct)
-                          : 0;
-                        const selectedStdCustomer = stdCustomerId
-                          ? customerMap.get(stdCustomerId)
-                          : undefined;
-
-                        return (
-                          <tr key={l.key} style={{ cursor: "default" }}>
-                            <td>
-                              {liveItems.length > 0 ? (
-                                <select
-                                  className="select"
-                                  aria-label={`Quote line ${idx + 1} part`}
-                                  data-testid={`std-quote-line-item-${idx}`}
-                                  value={l.item_id}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    const found = liveItems.find(
-                                      (it) => it.id === val || it.data.sku === val,
-                                    );
-                                    const nextPartId = found ? found.data.id || found.id : val;
-                                    setStdLines((prev) =>
-                                      prev.map((row) =>
-                                        row.key !== l.key
-                                          ? row
-                                          : found
-                                            ? {
-                                                ...row,
-                                                item_id: nextPartId,
-                                                description: found.data.name || found.data.sku,
-                                                unit: normalizeOrderUnit(found.data.base_unit),
-                                                unit_price:
-                                                  parseDecimal(found.data.default_sell_price) > 0
-                                                    ? parseDecimal(
-                                                        found.data.default_sell_price,
-                                                      ).toFixed(2)
-                                                    : row.unit_price,
-                                              }
-                                            : { ...row, item_id: val },
-                                      ),
-                                    );
-                                    void lookupStandardQuoteLinePrice(l.key, nextPartId, l.qty, stdCustomerId);
-                                  }}
-                                >
-                                  <option value="">Custom item…</option>
-                                  {liveItems.map((it) => (
-                                    <option key={it.id} value={it.data.id || it.id}>
-                                      {it.data.sku || it.id} — {it.data.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <input
-                                  className="input mono"
-                                  value={l.item_id}
-                                  onChange={(e) =>
-                                    setStdLines((prev) =>
-                                      prev.map((row) =>
-                                        row.key === l.key
-                                          ? { ...row, item_id: e.target.value }
-                                          : row,
-                                      ),
-                                    )
-                                  }
-                                  placeholder="Part / SKU"
-                                />
-                              )}
-                            </td>
-                            <td>
-                              <input
-                                className="input"
-                                value={l.description}
-                                onChange={(e) =>
-                                  setStdLines((prev) =>
-                                    prev.map((row) =>
-                                      row.key === l.key
-                                        ? { ...row, description: e.target.value }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                                placeholder="Product or service description"
-                              />
-                            </td>
-                            <td className="align-right">
-                              <input
-                                type="number"
-                                min={0.01}
-                                step="any"
-                                className="input mono num"
-                                data-testid={`std-quote-line-qty-${idx}`}
-                                value={l.qty}
-                                onChange={(e) => {
-                                  const nextQty = e.target.value;
-                                  setStdLines((prev) =>
-                                    prev.map((row) =>
-                                      row.key === l.key ? { ...row, qty: nextQty } : row,
-                                    ),
-                                  );
-                                  if (l.item_id.trim() && isLiveServerConnected) {
-                                    void lookupStandardQuoteLinePrice(
-                                      l.key,
-                                      l.item_id,
-                                      nextQty,
-                                      stdCustomerId,
-                                      true,
-                                    );
-                                  }
-                                }}
-                              />
-                            </td>
-                            <td>
-                              <input
-                                className="input mono"
-                                value={l.unit}
-                                onChange={(e) =>
-                                  setStdLines((prev) =>
-                                    prev.map((row) =>
-                                      row.key === l.key ? { ...row, unit: e.target.value } : row,
-                                    ),
-                                  )
-                                }
-                              />
-                            </td>
-                            <td className="align-right">
-                              <input
-                                type="number"
-                                min={0}
-                                step="0.01"
-                                className="input mono num"
-                                data-testid={`std-quote-line-price-${idx}`}
-                                value={l.unit_price}
-                                onChange={(e) => {
-                                  const nextPrice = e.target.value;
-                                  setStdLines((prev) =>
-                                    prev.map((row) =>
-                                      row.key === l.key
-                                        ? { ...row, unit_price: nextPrice }
-                                        : row,
-                                    ),
-                                  );
-                                  if (l.item_id.trim() && isLiveServerConnected) {
-                                    void lookupStandardQuoteLinePrice(
-                                      l.key,
-                                      l.item_id,
-                                      l.qty,
-                                      stdCustomerId,
-                                      false,
-                                      nextPrice,
-                                    );
-                                  }
-                                }}
-                              />
-                              {lookup && (
-                                <div style={{ marginTop: 4, textAlign: "right" }}>
-                                  {breachesFloor ? (
-                                    <div
-                                      data-testid={`std-quote-line-margin-alert-${idx}`}
-                                      style={{
-                                        display: "inline-flex",
-                                        flexDirection: "column",
-                                        alignItems: "flex-end",
-                                        gap: 2,
-                                      }}
-                                    >
-                                      <span className="badge badge-red mono">
-                                        Below floor (
-                                        {formatMoney(lookup.floor_unit_price, lookup.currency)})
-                                      </span>
-                                      <button
-                                        type="button"
-                                        className="btn btn-ghost"
-                                        style={{ fontSize: "11px", padding: "1px 4px" }}
-                                        onClick={() =>
-                                          setStdLines((prev) =>
-                                            prev.map((row) =>
-                                              row.key === l.key
-                                                ? {
-                                                    ...row,
-                                                    unit_price: parseDecimal(
-                                                      lookup.net_unit_price,
-                                                    ).toFixed(2),
-                                                  }
-                                                : row,
-                                            ),
-                                          )
-                                        }
-                                      >
-                                        Use {formatMoney(lookup.net_unit_price, lookup.currency)}
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <span
-                                      className={`badge ${
-                                        appliedDiscPct > 0 || lookup.price_list_id
-                                          ? "badge-teal"
-                                          : "badge-neutral"
-                                      } mono`}
-                                      data-testid={`std-quote-line-vk11-${idx}`}
-                                      style={{ fontSize: "10.5px", padding: "1px 6px" }}
-                                      title={
-                                        lookup.applied_rules.length > 0
-                                          ? `${showSapCodes ? "VK11 " : ""}Applied: ${lookup.applied_rules
-                                              .map((r) =>
-                                                showSapCodes
-                                                  ? r
-                                                  : r.replace(/^VK11:\s*/i, ""),
-                                              )
-                                              .join(", ")}`
-                                          : lookup.price_list_id
-                                            ? `Price List ${lookup.price_list_id}`
-                                            : showSapCodes
-                                              ? "VK11 Pricing Lookup"
-                                              : "Price List Lookup"
-                                      }
-                                    >
-                                      <Tag size={9} />
-                                      <span>
-                                        {[
-                                          lookup.price_list_id ||
-                                            (showSapCodes ? "VK11" : "Price List"),
-                                          selectedStdCustomer?.customer_tier || "",
-                                          appliedDiscPct > 0
-                                            ? `-${lookup.applied_discount_pct}%`
-                                            : "",
-                                          lookup.applied_rules[0] && appliedDiscPct === 0
-                                            ? showSapCodes
-                                              ? lookup.applied_rules[0]
-                                              : lookup.applied_rules[0].replace(/^VK11:\s*/i, "")
-                                            : "",
-                                          `${parseDecimal(lookup.margin_pct).toFixed(0)}% GM`,
-                                        ]
-                                          .filter(Boolean)
-                                          .join(" · ")}
-                                      </span>
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                            </td>
-                            <td className="align-right money" style={{ fontWeight: 650 }}>
-                              {formatMoney(ext)}
-                            </td>
-                            <td className="align-right">
-                              {caps.can_write_sales && (
-                                <button
-                                  type="button"
-                                  className="btn btn-icon btn-ghost"
-                                  disabled={stdLines.length <= 1}
-                                  onClick={() =>
-                                    setStdLines((prev) =>
-                                      prev.length > 1 ? prev.filter((row) => row.key !== l.key) : prev,
-                                    )
-                                  }
-                                  aria-label="Remove quote line"
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                    <tfoot>
-                      <tr>
-                        <td colSpan={2}>
-                          {caps.can_write_sales && (
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() =>
-                                setStdLines((prev) => [
-                                  ...prev,
-                                  {
-                                    key: `sq-${Date.now()}`,
-                                    line_no: (prev.length + 1) * 10,
-                                    item_id: "",
-                                    description: "",
-                                    qty: "1",
-                                    unit: "ea",
-                                    unit_price: "0.00",
-                                  },
-                                ])
-                              }
-                            >
-                              <Plus size={12} />
-                              <span>Add Line</span>
-                            </button>
-                          )}
-                        </td>
-                        <td colSpan={3} style={{ textAlign: "right", color: "var(--text-secondary)" }}>
-                          Quote Total
-                        </td>
-                        <td className="align-right money">{formatMoney(stdQuoteGrandTotal)}</td>
-                        <td />
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="std-quote-notes">Customer Scope Notes (Optional)</label>
-                  <input
-                    id="std-quote-notes"
-                    className="input"
-                    value={stdNotes}
-                    onChange={(e) => setStdNotes(e.target.value)}
-                    placeholder="Lead time, shipping terms, or special notes shown on the PDF"
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* CNC quantity-break quote builder */}
-          {quoteMode === "cnc" && (
-            <>
               <div className="card">
                 <div className="card-header">
                   <h2 className="card-title">
@@ -9173,246 +8475,9 @@ export function SalesCpqView() {
                   </table>
                 </div>
               </div>
-            </>
-          )}
-
             </div>
           </DrawerModal>
-
-          {/* Unified Quotes & Mirrored Books Estimates Table */}
-          <div className="card" data-testid="unified-quotes-card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <FileText size={14} />
-                <span>Saved Quotes &amp; Customer Estimates</span>
-              </h2>
-              <span className="badge badge-teal mono">{unifiedQuotes.length} total</span>
-            </div>
-            {unifiedQuotes.length === 0 ? (
-              <div
-                className="card-body"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 12,
-                }}
-              >
-                <span style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  No quotes yet. Estimates written in Books → Money In show here too.
-                </span>
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table stack-on-phone">
-                  <thead>
-                    <tr>
-                      <th>Quote #</th>
-                      <th>Customer &amp; Title</th>
-                      <th>Type</th>
-                      <th className="align-right">Value / Tiers</th>
-                      <th>Status</th>
-                      <th className="align-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {unifiedQuotes.map((q) => {
-                      const todayIso = todayIsoDate();
-                      const statusLower = q.status.trim().toLowerCase();
-                      const alreadyConverted =
-                        statusLower === "converted" || Boolean(q.convertedSoId);
-                      const isSuperseded = statusLower === "superseded";
-                      const isDeclined = statusLower === "declined";
-                      const isExpired =
-                        statusLower === "expired" ||
-                        (!alreadyConverted &&
-                          !isSuperseded &&
-                          !isDeclined &&
-                          isIsoDateStrictlyBefore(q.validUntil, todayIso));
-                      const isAccepted =
-                        !isExpired && (statusLower === "accepted" || statusLower === "approved");
-                      const displayStatusLabel = isExpired
-                        ? "Expired"
-                        : formatQuoteStatusDisplay(q.status);
-                      const awardBlockReason = getQuoteAwardBlockReason(q, todayIso);
-                      return (
-                        <tr
-                          key={q.id}
-                          className={q.id === focusedQuoteId ? "selected" : undefined}
-                          data-testid={`quote-row-${q.id}`}
-                          onClick={() => {
-                            if (focusedQuoteId === q.id) showQuote(q);
-                            else setFocusedQuoteId(q.id);
-                          }}
-                        >
-                          <td className="mono" style={{ fontWeight: 700 }}>
-                            {q.id}
-                          </td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{q.title}</div>
-                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              {q.customerName}
-                              {q.date ? (
-                                <>
-                                  {" · "}
-                                  <span className="date-cell">{q.date}</span>
-                                </>
-                              ) : null}
-                              {q.convertedSoId ? ` · Order ${q.convertedSoId}` : ""}
-                            </div>
-                          </td>
-                          <td data-label="Type">
-                            <span
-                              className={`badge ${
-                                q.source === "books_estimate"
-                                  ? "badge-blue"
-                                  : q.mode === "mutually_exclusive_qty_breaks"
-                                    ? "badge-teal"
-                                    : "badge-neutral"
-                              }`}
-                            >
-                              {q.source === "books_estimate"
-                                ? "Books Estimate"
-                                : q.mode === "mutually_exclusive_qty_breaks"
-                                  ? "Qty-Break Quote"
-                                  : "Standard Quote"}
-                            </span>
-                          </td>
-                          <td className="align-right mono money" data-label="Value">
-                            {q.totalDisplay}
-                          </td>
-                          <td data-label="Status">
-                            <span
-                              className={`status-signal ${
-                                alreadyConverted || isAccepted
-                                  ? "ok"
-                                  : isExpired
-                                    ? "warn"
-                                    : isDeclined
-                                      ? "err"
-                                      : "neutral"
-                              }`}
-                              data-testid={`quote-status-${q.id}`}
-                            >
-                              <span
-                                className={`dot${
-                                  alreadyConverted || isAccepted ? "" : " hollow"
-                                }`}
-                              />
-                              <span>{displayStatusLabel}</span>
-                            </span>
-                          </td>
-                          <td className="r" onClick={(e) => e.stopPropagation()}>
-                            <RowActionMenu
-                              primary={
-                                caps.can_write_sales
-                                  ? {
-                                      label: "Award",
-                                      testId: `quote-award-${q.id}`,
-                                      disabled: Boolean(awardBlockReason) || !isLiveServerConnected,
-                                      title:
-                                        awardBlockReason ??
-                                        (!isLiveServerConnected
-                                          ? "Connect to your workspace to award quotes"
-                                          : undefined),
-                                      onClick: () => {
-                                        if (awardBlockReason || !isLiveServerConnected) return;
-                                        clearInspected();
-                                        setFocusedQuoteId(null);
-                                        setAwardQuoteTarget(q);
-                                        setAwardPartId(q.lines[0]?.item_id ?? "");
-                                        const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
-                                        setAwardPlant(typeof plant === "string" ? plant : "");
-                                        setAwardCustomerPo("");
-                                        setAwardDepositPct("0");
-                                        if (q.qtyOptions[0]) setAwardSelectedQty(q.qtyOptions[0].qty);
-                                        else setAwardSelectedQty(q.lines[0]?.qty ?? "1");
-                                        setAwardCreateWo(q.mode === "mutually_exclusive_qty_breaks");
-                                      },
-                                    }
-                                  : undefined
-                              }
-                              secondary={{ label: "PDF", onClick: () => void downloadSavedQuotePdf(q.id, q.source) }}
-                              overflow={
-                                q.source === "sales_quote" && isLiveServerConnected
-                                  ? [
-                                      ...(!caps.is_agent &&
-                                      (caps.can_write_sales ||
-                                        caps.can_configure_quote ||
-                                        caps.is_admin)
-                                        ? [
-                                            {
-                                              label: "Revise",
-                                              disabled:
-                                                quoteLifecycleBusyId === q.id ||
-                                                alreadyConverted ||
-                                                isSuperseded ||
-                                                isAccepted,
-                                              testId: `quote-revise-${q.id}`,
-                                              onClick: () => openQuoteReviseModal(q),
-                                            },
-                                          ]
-                                        : []),
-                                      ...(!caps.is_agent && (caps.can_write_sales || caps.is_admin)
-                                        ? [
-                                            {
-                                              label: "Mark sent",
-                                              disabled:
-                                                quoteLifecycleBusyId === q.id ||
-                                                q.status.toLowerCase() !== "draft",
-                                              testId: `quote-send-${q.id}`,
-                                              onClick: () =>
-                                                void handleQuoteLifecycleAction(
-                                                  q.id,
-                                                  "send",
-                                                  customerMap.get(q.customerId)?.email,
-                                                ),
-                                            },
-                                            {
-                                              label: "Mark accepted",
-                                              disabled: quoteLifecycleBusyId === q.id || statusLower !== "sent" || isExpired,
-                                              testId: `quote-accept-${q.id}`,
-                                              onClick: () =>
-                                                void handleQuoteLifecycleAction(q.id, "accept"),
-                                            },
-                                            {
-                                              label: "Expire",
-                                              tone: "danger" as const,
-                                              disabled:
-                                                quoteLifecycleBusyId === q.id ||
-                                                alreadyConverted ||
-                                                isExpired ||
-                                                ["accepted", "approved", "expired", "declined", "superseded"].includes(
-                                                  statusLower,
-                                                ),
-                                              testId: `quote-expire-${q.id}`,
-                                              onClick: () =>
-                                                void handleQuoteLifecycleAction(q.id, "expire"),
-                                            },
-                                          ]
-                                        : []),
-                                      {
-                                        label: "Revision History",
-                                        dividerBefore: true,
-                                        testId: `quote-revisions-${q.id}`,
-                                        onClick: () => setQuoteRevisionsModalId(q.id),
-                                      },
-                                    ]
-                                  : []
-                              }
-                              menuLabel={`Actions for quote ${q.id}`}
-                            />
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
+        </>
       )}
 
       {/* =====================================================================
@@ -9423,6 +8488,17 @@ export function SalesCpqView() {
           data-testid="sales-configurator-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
+          {liveItems.some(({data}) => data.cad_file || data.cad_part_id) && canStartQuote && (
+            <div>
+              <button type="button" className="btn" onClick={() => {
+                setFocusedQuoteId(null);
+                setEditingQuote("design");
+                setSubtab("quotes");
+              }}>
+                <FileText size={14} /> Quote a catalog drawing
+              </button>
+            </div>
+          )}
           {!isLiveServerConnected ? (
             <div className="card">
               <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
@@ -9816,14 +8892,14 @@ export function SalesCpqView() {
                         {configResult &&
                           (configResult.status === "verified" ? (
                             <div
-                              className="blocker-banner blocker-banner--ok"
+                              className={componentAtp && !componentAtp.all_components_available ? "blocker-banner blocker-banner--warn" : "blocker-banner blocker-banner--ok"}
                               data-testid="configurator-verdict-verified"
                             >
                               <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 240px" }}>
-                                <ShieldCheck size={16} style={{ color: "var(--status-green)", flexShrink: 0 }} />
+                                {componentAtp && !componentAtp.all_components_available ? <AlertTriangle size={16} /> : <ShieldCheck size={16} />}
                                 <div>
                                   <div className="blocker-banner-title">
-                                    This configuration fits:{" "}
+                                    {componentAtp && !componentAtp.all_components_available ? "Design fits · Components needed for " : "Design verified · "}
                                     <span className="mono" data-testid="configurator-sku">
                                       {configResult.configured_sku}
                                     </span>
@@ -9939,12 +9015,10 @@ export function SalesCpqView() {
                                 type="button"
                                 className="btn btn-primary"
                                 onClick={() => {
-                                  clearInspected();
-                                  setFocusedQuoteId(savedConfigQuote.quoteId);
-                                  setSubtab("quotes");
+                                  openQuote(savedConfigQuote.quoteId);
                                 }}
                               >
-                                <span>View in Quotes</span>
+                                <span>Review and share quote</span>
                                 <ArrowRight size={12} />
                               </button>
                             </div>
@@ -11387,9 +10461,7 @@ export function SalesCpqView() {
               queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
             ]);
           }
-          setSelectedSoId(savedOrder.id);
-          setOrderDrawerOpen(true);
-          setSubtab("orders");
+          openOrder(savedOrder.id);
           pushToast({
             tone: "ok",
             title: isEdit
@@ -11756,7 +10828,7 @@ export function SalesCpqView() {
       <DrawerModal
         open={Boolean(awardQuoteTarget)}
         onClose={() => setAwardQuoteTarget(null)}
-        title={`Award Quote ${awardQuoteTarget?.id ?? ""}`}
+        title={`Order from ${awardQuoteTarget?.id ?? ""}`}
         subtitle={awardQuoteTarget?.title}
         width="sm"
         testId="award-quote-drawer"
@@ -11781,10 +10853,10 @@ export function SalesCpqView() {
               <Award size={13} />
               <span>
                 {submittingAward
-                  ? "Awarding…"
+                  ? "Creating order…"
                   : awardCreateWo
-                    ? "Award & Create SO + WO"
-                    : "Award & Create Sales Order"}
+                    ? "Create sales and work orders"
+                    : "Create sales order"}
               </span>
             </button>
           </div>
@@ -11794,7 +10866,14 @@ export function SalesCpqView() {
           {awardQuoteTarget && <QuoteSummary quote={awardQuoteTarget} />}
           {needsAwardPart && (
             <div className="field" style={{ gridColumn: "1 / -1" }}>
-              <label htmlFor="award-part">Catalog part for this order</label>
+              <label htmlFor="award-part">
+                {missingAwardItems.length === 1
+                  ? `Catalog part for ${missingAwardItems[0].description}`
+                  : missingAwardItems.length > 1
+                    ? `One catalog part for lines ${missingAwardItems.map((l) => l.line_no).join(", ")}`
+                    : "Catalog part for this order"}
+              </label>
+              {missingAwardItems.length > 1 && <small>For different parts, revise the quote before creating the order.</small>}
               <select id="award-part" className="select" value={awardPartId} required onChange={(e) => setAwardPartId(e.target.value)}>
                 <option value="">Choose a part…</option>
                 {liveItems.map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
@@ -11864,7 +10943,7 @@ export function SalesCpqView() {
               data-testid="award-deposit-finance-note"
             >
               <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                Customer deposits are posted by Finance after order award.
+                Finance can post the deposit after the order is created.
               </span>
             </div>
           )}
@@ -11876,7 +10955,7 @@ export function SalesCpqView() {
                 checked={awardCreateWo}
                 onChange={(e) => setAwardCreateWo(e.target.checked)}
               />
-              <span>Create linked Work Order on award</span>
+              <span>Also create a work order</span>
             </label>
           </div>
         </form>

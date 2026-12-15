@@ -1,0 +1,124 @@
+import { useState } from "react";
+import { ArrowRight, Box, Calculator, ChevronRight, FilePlus2, FileSpreadsheet, Mail, Search } from "lucide-react";
+import { formatShortDate } from "../../lib/format";
+import { formatStatusLabel } from "../../lib/enumLabels";
+import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
+
+const starts = [
+  { id: "blank", label: "Blank quote", detail: "Add items and prices", icon: FilePlus2, test: "new-quote-btn" },
+  { id: "design", label: "Design", detail: "Choose a product or drawing", icon: Box, test: "sales-tab-configurator" },
+  { id: "sheet", label: "Spreadsheet", detail: "Paste rows or open CSV", icon: FileSpreadsheet, test: "quote-from-sheet" },
+  { id: "inquiry", label: "Customer inquiry", detail: "Start with a message", icon: Mail, test: "quote-from-inquiry" },
+  { id: "tiers", label: "Quantity breaks", detail: "Price a production run", icon: Calculator, test: "quote-mode-cnc" },
+] as const;
+
+const groups = [
+  { id: "all", title: "All" },
+  { id: "draft", title: "Drafts" },
+  { id: "sent", title: "Awaiting reply" },
+  { id: "accepted", title: "Accepted" },
+  { id: "converted", title: "Ordered" },
+  { id: "closed", title: "Closed" },
+];
+
+export function quoteStage(quote: UnifiedQuoteRow) {
+  if (quote.convertedSoId) return "converted";
+  const status = quote.status.toLowerCase();
+  if (status === "approved") return "accepted";
+  if (["expired", "declined", "superseded"].includes(status)) return "closed";
+  return status;
+}
+
+export function salesQuoteLabel(quote: UnifiedQuoteRow) {
+  const stage = quoteStage(quote);
+  if (stage === "accepted") return "Accepted";
+  if (stage === "converted") return "Ordered";
+  return formatStatusLabel(quote.status);
+}
+
+function nextAction(quote: UnifiedQuoteRow) {
+  if (quote.source === "books_estimate") return "View estimate";
+  switch (quoteStage(quote)) {
+    case "draft": return "Review quote";
+    case "sent": return "Record reply";
+    case "accepted": return "Create order";
+    case "converted": return "View order";
+    default: return "View quote";
+  }
+}
+
+export function SalesQuotes({ quotes, canWrite, live, loading, error, start, onOpen, onRetry }: {
+  quotes: UnifiedQuoteRow[];
+  canWrite: boolean;
+  live: boolean;
+  loading: boolean;
+  error: boolean;
+  start: (source: QuoteStart) => void;
+  onOpen: (quote: UnifiedQuoteRow) => void;
+  onRetry: () => void;
+}) {
+  const [group, setGroup] = useState("all");
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const filtered = quotes.filter((q) => !query || [
+    q.id, q.title, q.customerName, q.convertedSoId, ...q.lines.flatMap((l) => [l.description, l.item_id]),
+  ].some((s) => s?.toLowerCase().includes(query)));
+  const rows = filtered.filter((q) => group === "all" || quoteStage(q) === group)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id, undefined, { numeric: true }));
+  return (
+    <div className="sq-desk" data-testid="sales-quotes-panel">
+      {canWrite && (
+        <section aria-label="Start a quote" className="sq-starts">
+          {starts.filter((s) => live || s.id !== "tiers").map(({ id, label, detail, icon: Icon, test }) => (
+            <button key={id} type="button" data-testid={test} className="sq-start" onClick={() => start(id)}>
+              <Icon size={21} strokeWidth={1.7} />
+              <span><strong>{!live && id === "design" ? "30 valves" : label}</strong><small>{!live && id === "design" ? "From a catalog drawing" : detail}</small></span>
+            </button>
+          ))}
+        </section>
+      )}
+      <section className="sq-register" data-testid="unified-quotes-card">
+        <div className="sq-register-top">
+          <div className="sq-filters" role="group" aria-label="Quote status">
+            {groups.map(({ id, title }) => {
+              const count = id === "all" ? filtered.length : filtered.filter((q) => quoteStage(q) === id).length;
+              if (!count && group !== id && id !== "all") return null;
+              return (
+                <button key={id} type="button" aria-pressed={group === id} onClick={() => setGroup(id)}>
+                  {title} <span data-testid={`quote-count-${id}`}>{count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <label className="sq-search">
+            <Search aria-hidden size={14} />
+            <input className="input" type="search" placeholder="Find a quote, customer or part" aria-label="Find a quote" value={search} onChange={(e) => setSearch(e.target.value)} />
+          </label>
+        </div>
+        {loading ? <p className="sq-empty" role="status">Loading quotes…</p>
+          : error ? <p className="sq-empty" role="alert">Couldn’t load quotes. <button type="button" className="btn-link" onClick={onRetry}>Try again</button></p>
+          : !rows.length ? <div className="sq-empty">
+            <strong>{quotes.length ? "No matching quotes" : "No quotes yet"}</strong>
+            {quotes.length ? <button type="button" className="btn-link" onClick={() => { setSearch(""); setGroup("all"); }}>Clear filters</button>
+              : canWrite && <button type="button" className="btn-link" onClick={() => start("blank")}>Create your first quote <ArrowRight size={13}/></button>}
+          </div>
+          : (
+            <div className="sq-list">
+              <div className="sq-row sq-labels" aria-hidden="true">
+                <span>Customer and quote</span><span>Valid until</span><span>Status</span><span className="sq-money">Amount</span><span />
+              </div>
+              {rows.map((q) => (
+                <button type="button" className="sq-row sq-record" key={q.id} data-testid={`quote-row-${q.id}`} onClick={() => onOpen(q)}>
+                  <span className="sq-subject"><strong>{q.customerName}</strong><small>{q.id} · {q.title}</small></span>
+                  <span className="sq-valid">{q.validUntil ? formatShortDate(q.validUntil, true) : "—"}</span>
+                  <span className={`sq-status is-${quoteStage(q)}`} data-testid={`quote-status-${q.id}`}>{salesQuoteLabel(q)}</span>
+                  <strong className="sq-money">{q.totalDisplay}</strong>
+                  <span className="sq-next">{canWrite ? nextAction(q) : "View quote"} <ChevronRight size={14} /></span>
+                </button>
+              ))}
+            </div>
+          )}
+      </section>
+    </div>
+  );
+}

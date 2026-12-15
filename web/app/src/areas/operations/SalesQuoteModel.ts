@@ -1,0 +1,35 @@
+import type { CustomerRecord, ItemRecord } from "../../types/domain";
+
+export type QuoteStart = "blank" | "sheet" | "inquiry" | "design" | "tiers";
+export type SalesCustomer = Pick<CustomerRecord, "id" | "name" | "email">;
+export type SalesItem = Pick<ItemRecord, "id" | "sku" | "name" | "base_unit" | "default_sell_price" | "standard_unit_cost_6dp" | "cad_file" | "cad_part_id">;
+
+export interface UnifiedQuoteRow {
+  id: string;
+  source: "sales_quote" | "books_estimate";
+  customerId: string;
+  customerName: string;
+  title: string;
+  date: string;
+  validUntil?: string;
+  mode: "standard_lines" | "mutually_exclusive_qty_breaks";
+  status: string;
+  totalDisplay: string;
+  convertedSoId?: string;
+  qtyOptions: Array<{ qty: string; unitPrice: string; setupFee: string; totalPrice: string; label?: string }>;
+  lines: Array<{
+    line_no: number;
+    item_id?: string;
+    description: string;
+    qty: string;
+    unit: string;
+    unit_price: string;
+    configuration_json?: Record<string, unknown> | null;
+    configured_sku?: string | null;
+    configured_file_id?: string | null;
+    is_configured_mto?: boolean;
+    configured_bom_json?: Record<string, unknown> | null;
+    configured_routing_json?: Record<string, unknown> | null;
+  }>;
+  notes?: string;
+}

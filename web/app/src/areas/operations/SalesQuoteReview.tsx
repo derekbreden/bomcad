@@ -1,0 +1,188 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ArrowRight, Check, Download, FileText, History, Mail, Share2 } from "lucide-react";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { formatMoney, formatShortDate, triggerBlobDownload } from "../../lib/format";
+import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+import { quoteStage, salesQuoteLabel } from "./SalesQuotes";
+import { quoteDraft, sampleQuoteDocument } from "./SalesQuoteDocument";
+
+type RecordAction = "send" | "accept" | "expire";
+interface ReviewProps {
+  tenant: string;
+  company: string;
+  seller: string;
+  quote: UnifiedQuoteRow;
+  email: string;
+  live: boolean;
+  canWrite: boolean;
+  canRevise: boolean;
+  canOrder: boolean;
+  busy: boolean;
+  onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<void>;
+  onOrder: () => void;
+  onOpenOrder: (id: string) => void;
+  onRevise: () => void;
+  onHistory: () => void;
+}
+
+export function SalesQuoteReview({ tenant, company, seller, quote, email, live, canWrite, canRevise, canOrder, busy, onRecord, onOrder, onOpenOrder, onRevise, onHistory }: ReviewProps) {
+  const [recipient, setRecipient] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<RecordAction | null>(null);
+  const [notes, setNotes] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [preview, setPreview] = useState(false);
+  const stage = quoteStage(quote);
+  const estimate = quote.source === "books_estimate";
+  const active = live && !estimate;
+  const address = (recipient ?? email).trim();
+  const doc = useQuery({
+    queryKey: ["sales-quote-document", tenant, company, quote.source, quote.id, quote.status],
+    queryFn: () => !live ? sampleQuoteDocument(quote, seller) : estimate
+      ? bomcadApi.downloadBooksEstimatePdf(tenant, quote.id, { company })
+      : bomcadApi.downloadSalesQuotePdf(tenant, quote.id, { company }),
+    staleTime: Infinity, gcTime: 0, retry: false,
+  });
+  const saved = doc.data;
+  useEffect(() => {
+    if (!saved || typeof URL.createObjectURL !== "function") return;
+    const url = URL.createObjectURL(saved.blob);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [saved]);
+  const file = active && saved && typeof navigator.canShare === "function"
+    ? new File([saved.blob], saved.filename, { type: "application/pdf" }) : null;
+  const draft = async () => {
+    if (!active || !saved) return;
+    try {
+      setError("");
+      const message = await quoteDraft(quote, address, seller, saved.blob);
+      triggerBlobDownload(message, `${quote.id}.eml`);
+      setNotice("Email draft saved with PDF attached. Open the file in your mail app.");
+    } catch (err) { setError(formatApiError(err).message); }
+  };
+  const share = async () => {
+    if (!file) return;
+    try {
+      setError("");
+      await navigator.share({ files: [file], title: quote.title });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) setError("Couldn’t share this file. Download the PDF instead.");
+    }
+  };
+  const label = stage === "sent" ? "Awaiting reply" : salesQuoteLabel(quote);
+  const steps = ["draft", "sent", "accepted", "converted"];
+  return (
+    <div className="sq-review" data-testid={`quote-review-${quote.id}`}>
+      <section className="sq-review-main">
+        <div className="sq-document-bar">
+          <span className={`sq-status is-${stage}`} data-testid={`quote-status-${quote.id}`}>{label}</span>
+          {active && <button type="button" className="btn-link" onClick={onHistory}><History size={14}/> History</button>}
+          {active && canRevise && stage !== "converted" && stage !== "accepted" && quote.status !== "superseded" && (
+            <button type="button" className="btn-link" data-testid={`quote-revise-${quote.id}`} onClick={onRevise}>Revise quote</button>
+          )}
+          {saved && previewUrl && (
+            <button type="button" className="btn" onClick={() => setPreview(!preview)}>
+              <FileText size={14}/>{preview ? "View details" : live ? "Preview PDF" : "Preview document"}
+            </button>
+          )}
+        </div>
+        {preview && saved && previewUrl ? (
+          <iframe title="Customer document" className="sq-preview" src={previewUrl}/>
+        ) : (
+          <div className="sq-paper">
+            <div className="sq-document-id">
+              <strong>{seller}</strong><span>{estimate ? "Estimate" : "Quote"} {quote.id}</span>
+            </div>
+            <div className="sq-address">
+              <div><small>Prepared for</small><h2>{quote.customerName}</h2></div>
+              <dl>
+                <dt>Issued</dt><dd>{formatShortDate(quote.date, true)}</dd>
+                {quote.validUntil && <><dt>Valid until</dt><dd>{formatShortDate(quote.validUntil, true)}</dd></>}
+              </dl>
+            </div>
+            <h3>{quote.title}</h3>
+            {quote.qtyOptions.length ? (
+              <div className="sq-tiers">
+                {quote.qtyOptions.map((o) => <div key={o.qty}>
+                  <span>{o.qty} × {formatMoney(o.unitPrice)} + {formatMoney(o.setupFee)} setup</span>
+                  <strong>{formatMoney(o.totalPrice)}</strong>
+                </div>)}
+              </div>
+            ) : (
+              <div className="sq-contents">
+                {quote.lines.map((line) => <div key={line.line_no}>
+                  <span>{line.description}<small>{line.configured_sku || line.item_id}</small></span>
+                  <span>{line.qty} {line.unit} × {formatMoney(line.unit_price)}</span>
+                  <strong>{formatMoney(Number(line.qty) * Number(line.unit_price))}</strong>
+                </div>)}
+                <div className="sq-sum"><span>{estimate ? "Estimate" : "Total before tax"}</span><strong>{quote.totalDisplay}</strong></div>
+              </div>
+            )}
+            {quote.notes && <p className="sq-terms">{quote.notes}</p>}
+          </div>
+        )}
+      </section>
+      <aside className="sq-summary">
+        {active && steps.includes(stage) && (
+          <ol className="sq-steps">
+            {["Draft", "Sent", "Accepted", "Order"].map((step, index) => (
+              <li key={step} className={index <= steps.indexOf(stage) ? "reached" : ""} aria-current={index === steps.indexOf(stage) ? "step" : undefined}>{step}</li>
+            ))}
+          </ol>
+        )}
+        <h2>{!live ? "Sample document" : estimate ? "Customer estimate"
+          : stage === "draft" ? "Share with customer" : stage === "sent" ? "Customer reply"
+            : stage === "accepted" ? "Ready for an order" : stage === "converted" ? "Order created" : label}</h2>
+        {active && stage === "draft" && <label className="sq-field">Email address
+          <input className="input" type="email" value={recipient ?? email} placeholder="Optional" onChange={(e) => setRecipient(e.target.value)}/>
+        </label>}
+        {doc.isError ? <p role="alert">Couldn’t load the document. <button className="btn-link" onClick={() => void doc.refetch()}>Try again</button></p>
+          : <button type="button" className={stage === "draft" ? "btn btn-primary" : "btn"} disabled={!saved}
+              onClick={() => { if (saved) triggerBlobDownload(saved.blob, saved.filename); }}>
+            <Download size={14} />{!saved ? "Preparing document…" : live ? "Download PDF" : "Download printable quote"}
+          </button>}
+        {active && stage === "draft" && (
+          <>
+            <button type="button" className="btn" disabled={!saved} onClick={() => void draft()}><Mail size={14}/> Save email draft with PDF</button>
+            {file && navigator.canShare({files: [file]}) && <button type="button" className="btn" onClick={() => void share()}><Share2 size={14}/> Share PDF…</button>}
+            <small role="status">{notice || "Open the draft in your mail app to send it."}</small>
+          </>
+        )}
+        {!live && <small>Print the downloaded file or save it as a PDF. This quote stays in the sample.</small>}
+        {error && <p role="alert">{error}</p>}
+        {active && canWrite && (stage === "draft" || stage === "sent") && (
+          <div className="sq-record-action">
+            {confirm ? (
+              <>
+                <label className="sq-field">{confirm === "accept" ? "Customer reference or PO" : confirm === "send" ? "Delivery details" : "Reason for closing"}
+                  <input className="input" placeholder="Optional" value={notes} onChange={(e) => setNotes(e.target.value)} />
+                </label>
+                <button type="button" className="btn btn-primary" disabled={busy} onClick={async () => {
+                  await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined);
+                  setNotes("");
+                  setConfirm(null);
+                }}><Check size={14}/>{confirm === "send" ? "I sent this quote" : confirm === "accept" ? "Customer accepted" : "Expire this quote"}</button>
+                <button className="btn-link" disabled={busy} onClick={() => { setConfirm(null); setNotes(""); }}>Cancel</button>
+              </>
+            ) : stage === "draft" ? (
+              <button className="btn" data-testid={`quote-send-${quote.id}`} onClick={() => setConfirm("send")}>Record as sent</button>
+            ) : (
+              <>
+                <button className="btn btn-primary" data-testid={`quote-accept-${quote.id}`} onClick={() => setConfirm("accept")}>Record acceptance</button>
+                <button className="btn-link" onClick={() => setConfirm("expire")}>Expire quote</button>
+              </>
+            )}
+          </div>
+        )}
+        {live && canOrder && !confirm && <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
+            data-testid={`quote-award-${quote.id}`} onClick={onOrder}>Create order <ArrowRight size={14}/></button>}
+        {quote.convertedSoId && <button type="button" className="btn btn-primary" onClick={() => onOpenOrder(quote.convertedSoId!)}>
+          Open {quote.convertedSoId} <ArrowRight size={14}/>
+        </button>}
+      </aside>
+    </div>
+  );
+}

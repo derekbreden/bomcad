@@ -88,9 +88,9 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(page.locator("main")).toContainText("PCL2");
 
     // =========================================================================
-    // 2. ELENA (Sales SD) — Operations -> Sales & Orders
+    // 2. ELENA (Sales SD) — Orders
     // =========================================================================
-    await opsNav.getByRole("button", { name: /Sales & Orders/i }).click();
+    await page.evaluate(() => { location.hash = "operations/orders"; });
     const salesPanel = page.getByTestId("hana-sales-panel");
     await expect(salesPanel).toBeVisible();
 

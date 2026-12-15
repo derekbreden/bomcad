@@ -224,12 +224,9 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     // =========================================================================
     // 2. SalesCpqView — Evaluate Qty-Break Quote + Save + Award to SO/WO
     // =========================================================================
-    await page.getByRole("tab", { name: "Operations" }).click();
-    await page.getByRole("button", { name: /Sales & CPQ|Quotes & Sales/i }).click();
-    await expect(page.getByRole("heading", { name: /Sales|CPQ|Quotes/i }).first()).toBeVisible();
-
-    await page.getByTestId("sales-tab-quotes").click();
-    await page.getByTestId("new-quote-btn").click();
+    await page.evaluate(() => { location.hash = "operations/quotes"; });
+    await expect(page.getByRole("heading", { level: 1, name: "Quotes" })).toBeVisible();
+    await page.getByTestId("quote-mode-cnc").click();
     await page.locator("#cpq-quote-no").fill("QT-2026-0088");
     await page.locator("#cpq-customer").fill("Helios Robotics Inc.");
     await page.locator("#cpq-part").fill("ACT-HSG-204");
@@ -252,15 +249,15 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     ]);
     expect(saveQRes.status()).toBe(201);
 
-    const quoteRow = page.locator("tr", { hasText: "QT-2026-0088" });
-    await expect(quoteRow).toBeVisible();
-    await quoteRow.getByRole("button", { name: /^Award$/i }).click();
+    await expect(page.getByTestId("quote-review-QT-2026-0088")).toBeVisible();
+    await page.getByTestId("quote-award-QT-2026-0088").click();
 
     const awardDrawer = page.getByTestId("award-quote-drawer");
     await expect(awardDrawer).toBeVisible();
     await awardDrawer.locator("#award-qty").selectOption("50");
     await awardDrawer.locator("#award-po").fill("PO-HR-9042");
     await awardDrawer.locator("#award-deposit").fill("50");
+    await awardDrawer.getByLabel("Also create a work order").check();
 
     const [awardRes] = await Promise.all([
       page.waitForResponse(
@@ -268,7 +265,7 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
           res.url().includes(`/tenants/${tenant}/sales/quotes/QT-2026-0088/award`) &&
           res.request().method() === "POST",
       ),
-      awardDrawer.getByRole("button", { name: /Award & Create SO \+ WO/i }).click(),
+      awardDrawer.getByRole("button", { name: "Create sales and work orders" }).click(),
     ]);
     expect(awardRes.status()).toBe(201);
     const awardJson = (await awardRes.json()) as {
@@ -284,7 +281,8 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     const woPartId = awardJson.data.work_order?.item_id ?? "ACT-HSG-204";
     const woFromRev = awardJson.data.work_order?.revision ?? "A";
     await expect(awardDrawer).toBeHidden();
-    await expect(page.getByText("PO-HR-9042")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Orders" })).toBeVisible();
+    await expect(page.getByText(/PO-HR-9042/).first()).toBeVisible();
 
     // =========================================================================
     // 3. InventoryRemnantsView — Receive 6061-T6 Bar Stock + Honest MTR + Cut

@@ -1,0 +1,400 @@
+{
+  "diagnostics": {
+    "awaiting_production_until": null,
+    "blockers": [
+      {
+        "code": "STOCK_PARTIAL_SHORTAGE",
+        "department": "Operations",
+        "detail": "Line 1 needs 30 ea by Dec 29. P100 has 14 available now and 12 in production for this line (WO-MH-3001 · 12 due Dec 21).",
+        "line_no": 1,
+        "owner_name": "Operations & Fulfillment",
+        "owner_role": "planner",
+        "severity": "error",
+        "suggested_action": "Can Operations source the remaining 4 ea by Dec 29 or confirm a later ship date?",
+        "target_id": "MHC-VALVE-ASSY",
+        "target_route": "ops.planning",
+        "title": "MHC-VALVE-ASSY · 4 ea short by Dec 29"
+      }
+    ],
+    "can_release": false,
+    "can_ship": false,
+    "company": "MH01",
+    "customer": {
+      "credit_hold": false,
+      "credit_limit": "250000",
+      "exemption_cert_no": "WI-OEM-77201",
+      "id": "C-NORTHSTAR",
+      "name": "Northstar Heavy Equipment Inc.",
+      "open_ar_estimate": "0",
+      "open_so_backlog": "17700.00",
+      "order_total": "17700.00",
+      "other_open_so_backlog": "0",
+      "payer_id": "C-NORTHSTAR",
+      "payer_name": "Northstar Heavy Equipment Inc.",
+      "tax_exempt": true,
+      "this_order_open_value": "17700.00",
+      "total_exposure": "17700.00"
+    },
+    "error_count": 1,
+    "line_availability": [
+      {
+        "available": "14",
+        "description": "Proportional 4-Way Hydraulic Control Valve",
+        "expected_receipts": [
+          {
+            "due_date": "2026-12-21",
+            "id": "WO-MH-3001",
+            "qty": "12",
+            "remaining_qty": "12"
+          }
+        ],
+        "fulfillment_plant_id": "P100",
+        "is_configured_mto": false,
+        "item_id": "MHC-VALVE-ASSY",
+        "line_no": 1,
+        "on_hand": "14",
+        "part_id": "MHC-VALVE-ASSY",
+        "qty_open": "30",
+        "qty_ordered": "30",
+        "qty_shipped": "0",
+        "short_by_date": "4",
+        "shortfall": "16",
+        "status": "partial",
+        "unit": "ea"
+      }
+    ],
+    "order": {
+      "company": "MH01",
+      "currency": "USD",
+      "customer_id": "C-NORTHSTAR",
+      "customer_po": "NS-PO-2026-4418",
+      "id": "SO-MH-8001",
+      "lines": [
+        {
+          "description": "Proportional 4-Way Hydraulic Control Valve",
+          "is_configured_mto": false,
+          "item_id": "MHC-VALVE-ASSY",
+          "line_no": 1,
+          "qty_ordered": "30",
+          "qty_shipped": "0",
+          "requested_date": "2026-12-29",
+          "unit": "ea",
+          "unit_price": "590.00"
+        }
+      ],
+      "order_date": "2026-12-13",
+      "payment_terms_days": 45,
+      "plant_id": "P100",
+      "requested_date": "2026-12-29",
+      "status": "confirmed"
+    },
+    "warning_count": 0
+  },
+  "readiness": {
+    "by_order": {
+      "SO-MH-8001": {
+        "awaiting_production_until": null,
+        "blocker_departments": [
+          "Operations"
+        ],
+        "can_release": false,
+        "can_ship": false,
+        "error_count": 1,
+        "scheduled_count": 0,
+        "shipment_holds": [
+          {
+            "line_no": 1,
+            "scheduled_for": null,
+            "title": "MHC-VALVE-ASSY · 4 ea short by Dec 29"
+          }
+        ],
+        "top_blocker_code": "STOCK_PARTIAL_SHORTAGE",
+        "top_blocker_department": "Operations",
+        "top_blocker_title": "MHC-VALVE-ASSY · 4 ea short by Dec 29",
+        "warning_count": 0
+      }
+    },
+    "company": "MH01",
+    "needs_attention": 1,
+    "open_order_value": "17700.00",
+    "open_orders": 1,
+    "ready_to_ship": 0
+  },
+  "customer": {
+    "id": "C-NORTHSTAR",
+    "version": 1,
+    "data": {
+      "code": "C-NORTHSTAR",
+      "company": "MH01",
+      "email": "supplychain@northstarheavy.example",
+      "id": "C-NORTHSTAR",
+      "name": "Northstar Heavy Equipment Inc.",
+      "payment_terms_days": 45,
+      "price_list_id": "PL-MH-OEM-2026",
+      "tax_exempt": true,
+      "shipping_address": {
+        "city": "Milwaukee",
+        "country_iso2": "US",
+        "postal_code": "53214",
+        "state": "WI",
+        "street": "4820 W Greenfield Ave",
+        "street2": "Bldg 4, Receiving Dock B"
+      },
+      "billing_address": {
+        "city": "Milwaukee",
+        "country_iso2": "US",
+        "postal_code": "53214",
+        "state": "WI",
+        "street": "4820 W Greenfield Ave",
+        "street2": "Bldg 4, Receiving Dock B"
+      }
+    }
+  },
+  "quotes": {
+    "company": "MH01",
+    "quotes": [
+      {
+        "company": "MH01",
+        "converted_invoice_ids": [],
+        "customer_id": "C-NORTHSTAR",
+        "id": "QT-MH-2026-01",
+        "lifecycle_status": "sent",
+        "lines": [
+          {
+            "configured_file_id": "FILE-000001",
+            "description": "Proportional 4-Way Hydraulic Control Valve (SAE-10, 24V DC, Viton FKM)",
+            "is_configured_mto": false,
+            "item_id": "MHC-VALVE-ASSY",
+            "line_no": 1,
+            "line_total": "8400.00",
+            "qty": "15",
+            "taxable": false,
+            "unit": "ea",
+            "unit_price": "560.00"
+          },
+          {
+            "description": "Spare 24VDC Proportional Solenoid Coil (IP67 Field Service Kit)",
+            "is_configured_mto": false,
+            "item_id": "MHC-SOL-01",
+            "line_no": 2,
+            "line_total": "780.00",
+            "qty": "10",
+            "taxable": false,
+            "unit": "ea",
+            "unit_price": "78.00"
+          }
+        ],
+        "mode": "standard_lines",
+        "notes": "Priced per 2026 Industrial OEM Price List (PL-MH-OEM-2026). FOB Milwaukee (P100); 350-bar hydrostatic proof test certificates included.",
+        "qty_options": [],
+        "quote_date": "2026-12-14",
+        "status": "sent",
+        "tax_amount": "0",
+        "title": "Excavator Boom Proportional Valve Package (SAE-10 / Viton FKM)",
+        "valid_until": "2027-01-14"
+      }
+    ]
+  },
+  "stock": {
+    "can_promise_on_time": false,
+    "company": "MH01",
+    "cross_plant_legs": [],
+    "ctp_date": null,
+    "fulfillment_path": "split",
+    "legs": [
+      {
+        "available_date": "2026-12-15",
+        "kind": {
+          "kind": "local_unrestricted"
+        },
+        "qty": "14",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      },
+      {
+        "available_date": "2026-12-21",
+        "kind": {
+          "kind": "local_scheduled_receipt",
+          "receipt_id": "WO-MH-3001"
+        },
+        "qty": "12",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      }
+    ],
+    "local_available": "14",
+    "part_id": "MHC-VALVE-ASSY",
+    "plant_stocks": [
+      {
+        "available": "14",
+        "earlier_demand": "0",
+        "on_hand": "14",
+        "plant": "P100",
+        "scheduled_receipt_qty": "12"
+      },
+      {
+        "available": "0",
+        "earlier_demand": "0",
+        "on_hand": "0",
+        "plant": "P200",
+        "scheduled_receipt_qty": "0"
+      }
+    ],
+    "promised_date": null,
+    "promised_qty": "26",
+    "qty_requested": "30",
+    "recommended_rescue_sto": null,
+    "requested_date": "2026-12-29",
+    "requested_plant": "P100",
+    "rescue_sto_recommended": false,
+    "scheduled_receipts": [
+      {
+        "due_date": "2026-12-21",
+        "id": "WO-MH-3001",
+        "plant": "P100",
+        "qty": "12",
+        "source": "work_order"
+      }
+    ],
+    "shortage_qty": "4",
+    "source_plant": "P100"
+  },
+  "onHand": {
+    "can_promise_on_time": true,
+    "fulfillment_path": "local_stock",
+    "legs": [
+      {
+        "available_date": "2026-12-15",
+        "kind": {
+          "kind": "local_unrestricted"
+        },
+        "qty": "14",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      }
+    ],
+    "promised_date": "2026-12-15",
+    "promised_qty": "14",
+    "qty_requested": "14",
+    "shortage_qty": "0"
+  },
+  "scheduled": {
+    "can_promise_on_time": true,
+    "fulfillment_path": "local_stock",
+    "promised_date": "2026-12-21",
+    "qty_requested": "26",
+    "shortage_qty": "0"
+  },
+  "capacity": {
+    "can_promise_on_time": true,
+    "ctp_date": "2026-12-15",
+    "legs": [
+      {
+        "available_date": "2026-12-15",
+        "kind": {
+          "kind": "local_unrestricted"
+        },
+        "qty": "14",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      },
+      {
+        "available_date": "2026-12-21",
+        "kind": {
+          "kind": "local_scheduled_receipt",
+          "receipt_id": "WO-MH-3001"
+        },
+        "qty": "12",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      },
+      {
+        "available_date": "2026-12-15",
+        "kind": {
+          "bottleneck_work_center": "WC-ASM-01",
+          "finite_start_date": "2026-12-15",
+          "kind": "finite_ctp_make",
+          "mfg_completion_date": "2026-12-15",
+          "planned_order_id": "PLO-P100-MHC-VALVE-ASSY-2026-12-15-01",
+          "transit_days": 0
+        },
+        "qty": "4",
+        "source_company": "MH01",
+        "source_plant": "P100"
+      }
+    ],
+    "promised_date": "2026-12-21",
+    "promised_qty": "30",
+    "shortage_qty": "0"
+  },
+  "prices": [
+    {
+      "applied_discount_pct": "0",
+      "applied_rules": [],
+      "below_margin_floor": false,
+      "company": "MH01",
+      "currency": "USD",
+      "customer_id": "C-NORTHSTAR",
+      "floor_unit_price": "501.50",
+      "list_price": "590.00",
+      "margin_floor_pct": "51.15",
+      "margin_pct": "58.47",
+      "max_discount_pct": "15",
+      "net_unit_price": "590.00",
+      "part_id": "MHC-VALVE-ASSY",
+      "price_list_id": "PL-MH-OEM-2026",
+      "proposed_unit_price": null,
+      "qty": "1",
+      "requires_pricing_approval": false,
+      "unit_cost": "245.00",
+      "volume_tier_price": "590.00"
+    },
+    {
+      "applied_discount_pct": "5",
+      "applied_rules": [
+        "OEM Contract Volume Rebate"
+      ],
+      "below_margin_floor": false,
+      "company": "MH01",
+      "currency": "USD",
+      "customer_id": "C-NORTHSTAR",
+      "floor_unit_price": "476.00",
+      "list_price": "590.00",
+      "margin_floor_pct": "48.53",
+      "margin_pct": "53.95",
+      "max_discount_pct": "15",
+      "net_unit_price": "532.00",
+      "part_id": "MHC-VALVE-ASSY",
+      "price_list_id": "PL-MH-OEM-2026",
+      "proposed_unit_price": null,
+      "qty": "10",
+      "requires_pricing_approval": false,
+      "unit_cost": "245.00",
+      "volume_tier_price": "560.00"
+    },
+    {
+      "applied_discount_pct": "8",
+      "applied_rules": [
+        "OEM Contract Volume Rebate",
+        "Valve Assembly Fleet Commitment"
+      ],
+      "below_margin_floor": false,
+      "company": "MH01",
+      "currency": "USD",
+      "customer_id": "C-NORTHSTAR",
+      "floor_unit_price": "450.50",
+      "list_price": "590.00",
+      "margin_floor_pct": "45.62",
+      "margin_pct": "49.75",
+      "max_discount_pct": "15",
+      "net_unit_price": "487.60",
+      "part_id": "MHC-VALVE-ASSY",
+      "price_list_id": "PL-MH-OEM-2026",
+      "proposed_unit_price": null,
+      "qty": "30",
+      "requires_pricing_approval": false,
+      "unit_cost": "245.00",
+      "volume_tier_price": "530.00"
+    }
+  ]
+}

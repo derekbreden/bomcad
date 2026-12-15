@@ -62,7 +62,7 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
     }
     return ok({ items: [], quotes: quote ? [quote] : [], families: [], positions: [], members: [], pruned: [], escalations: [] });
   });
-  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, {
+  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView workspace="quotes" />, {
     capabilities: { can_write_sales: true, can_configure_quote: true },
   });
   fireEvent.click(await screen.findByTestId("sales-tab-configurator"));
@@ -111,9 +111,9 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
   expect(screen.getByLabelText("Fulfillment Plant")).toBeDisabled();
   expect(screen.getByTestId("so-modal-req-date-input")).toHaveValue("2027-01-10");
   fireEvent.click(within(screen.getByTestId("sales-order-modal")).getByRole("button", { name: "Cancel" }));
-  fireEvent.click(screen.getByRole("button", { name: "View in Quotes" }));
-  const savedRow = await screen.findByTestId("quote-row-Q42");
-  expect(savedRow).toHaveClass("selected");
+  fireEvent.click(screen.getByRole("button", { name: "Review and share quote" }));
+  const savedRow = await screen.findByTestId("quote-review-Q42");
+  expect(screen.getByRole("button", { name: "Quotes (1)" })).toBeInTheDocument();
   expect(savedRow).toHaveTextContent("Draft");
   fireEvent.click(screen.getByTestId("quote-award-Q42"));
   const drawer = await screen.findByTestId("award-quote-drawer");
@@ -147,7 +147,7 @@ it("keeps build capacity separate from scheduled supply and retires the promise 
   fireEvent.click(screen.getByRole("button", { name: "Check capacity for 4 more" }));
   expect(screen.queryByTestId("atp-results-panel")).toBeNull();
   expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("if the extra build is scheduled");
-  fireEvent.click(screen.getByRole("button", { name: "Return to stock and orders" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show confirmed supply only" }));
   expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("Short 4");
   fireEvent.change(screen.getByTestId("atp-qty-input"), { target: { value: "35" } });
   expect(screen.queryByTestId("atp-results-panel")).toBeNull();
@@ -178,12 +178,10 @@ it("saves the priced part with one setup fee and awards it independently of late
     }
     return ok({ items: [], quotes: quote ? [quote] : [], families: [], positions: [], members: [], pruned: [], escalations: [] });
   });
-  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, {
+  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView workspace="quotes" />, {
     capabilities: { can_write_sales: true, can_configure_quote: true },
   });
-  fireEvent.click(await screen.findByTestId("sales-tab-quotes"));
-  fireEvent.click(screen.getByTestId("new-quote-btn"));
-  fireEvent.click(screen.getByTestId("quote-mode-cnc"));
+  fireEvent.click(await screen.findByTestId("quote-mode-cnc"));
   fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "Badger" } });
   fireEvent.change(screen.getByLabelText("Part ID"), { target: { value: "V1" } });
   fireEvent.change(screen.getByLabelText(/Quantity Breaks/), { target: { value: "10" } });
@@ -205,8 +203,8 @@ it("saves the priced part with one setup fee and awards it independently of late
   const drawer = await screen.findByTestId("award-quote-drawer");
   expect(drawer).toHaveTextContent("Badger");
   expect(drawer).toHaveTextContent("10 × $20.00 + $50.00 setup");
-  fireEvent.click(screen.getByRole("button", { name: /Award & Create SO/ }));
-  await waitFor(() => expect(award).toMatchObject({ selected_qty: "10", company: "US01" }));
+  fireEvent.click(screen.getByRole("button", { name: /Create sales order/ }));
+  await waitFor(() => expect(award).toMatchObject({ selected_qty: "10", company: "US01", create_work_order: false }));
   expect(award).not.toHaveProperty("part_id");
 });
 
