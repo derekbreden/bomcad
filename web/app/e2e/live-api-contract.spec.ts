@@ -231,7 +231,7 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
 
     // Boot directly onto #books/reports with live server
     await page.goto("/#books/reports");
-    await expect(page.getByText("Saved locally")).toBeVisible();
+    await expect(page.getByTestId("dock-sync-status")).toHaveText("Saved");
 
     // Verify live Dimension P&L & Cash Flow (zero hardcoded demo numbers)
     await page.getByRole("tab", { name: /^By Enterprise$/i }).click();
@@ -256,7 +256,7 @@ test.describe("Live Server API Contract, Fail-Closed Error Toasts & Desktop Rout
     await expect(page.locator("html")).toHaveAttribute("data-density", "dense");
 
     // A batch approval the server refuses shows its reason in a red toast, never a green one
-    await expect(page.getByText("PROP-E2E-1")).toBeVisible();
+    await expect(page.getByText("Live E2E Material Purchase").first()).toBeVisible();
     await page.getByTestId("batch-approve-btn").click();
     const errToast = page.getByTestId("toast-error").first();
     await expect(errToast).toBeVisible();

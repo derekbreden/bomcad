@@ -65,15 +65,12 @@ test.describe("Offline IndexedDB PWA — Field Service Visit Queue, Reload Persi
     // Field visits belong to the local service company
     await page.getByLabel("Company scope selector").selectOption("greenline-lawn");
 
-    // Navigate to Books -> Money In -> Offline Field Visits logger
     await page
       .getByRole("navigation", { name: "Books destinations" })
       .getByRole("button", { name: /Money In/i })
       .click();
-    await page.getByRole("button", { name: /Offline Field Visits/i }).click();
-    await expect(
-      page.getByText(/Log Field Service Visit \(Offline PWA Ready\)/i),
-    ).toBeVisible();
+    await page.getByRole("button", { name: "Field visits" }).click();
+    await expect(page.getByRole("heading", { name: "Log Field Service Visit" })).toBeVisible();
 
     // Go offline in real browser context
     await context.setOffline(true);

@@ -382,7 +382,7 @@ export async function startLiveBomcadServer(
         ? `${url}/${initialHash.startsWith("#") ? initialHash : `#${initialHash}`}`
         : url;
       await page.goto(target, { waitUntil: "domcontentloaded" });
-      await expect(page.getByRole("tablist", { name: "Bomcad Areas" })).toBeVisible();
+      await expect(page.getByRole("combobox", { name: "Company scope selector" })).toBeVisible();
     };
 
     return {

@@ -7,9 +7,6 @@ import {
   type LiveBomcadServer,
 } from "./helpers/liveServer";
 
-// Workaround for local Playwright installs without ffmpeg-1013 while playwright.live.config.ts sets video: "retain-on-failure".
-test.use({ video: "off" });
-
 const TENANT_SLUG = "apex-visual-audit";
 
 async function assertVisualIntegrity(page: Page, label: string): Promise<void> {
@@ -20,8 +17,6 @@ async function assertVisualIntegrity(page: Page, label: string): Promise<void> {
       innerWidth: window.innerWidth,
       scrollWidth: docEl.scrollWidth,
       bodyScrollWidth: document.body.scrollWidth,
-      theme: docEl.getAttribute("data-theme"),
-      density: docEl.getAttribute("data-density"),
       hasBacktick: bodyText.includes("`"),
       hasObjectObject: bodyText.includes("[object Object]"),
       hasAskAgent: /Ask your agent/i.test(bodyText),
@@ -60,7 +55,6 @@ test.describe("Live Visual Audit — Desktop & Mobile across Light/Dark x Comfor
       country_iso2: "US",
     });
 
-    // Seed real live records so Overview, Inventory, Planning, and Books render live non-empty data.
     await server.apiFetch(`/tenants/${TENANT_SLUG}/master/items`, {
       method: "POST",
       body: {
@@ -111,100 +105,68 @@ test.describe("Live Visual Audit — Desktop & Mobile across Light/Dark x Comfor
       allowHttpStatuses: [{ urlPattern: /\/hana\/coverage$/, status: 404 }],
     });
 
-    // ------------------------------------------------------------------
-    // 1. Desktop (1440 x 900) — Light/Dark x Comfortable/Dense matrix
-    // ------------------------------------------------------------------
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await server.authenticatePage(page, `#${TENANT_SLUG}/operations/ops.overview`);
+    const html = page.locator("html");
+    const company = page.getByRole("combobox", { name: "Company scope selector" });
+    await server.authenticatePage(page, `#${TENANT_SLUG}/operations/overview`);
+    await expect(company).toHaveValue(TENANT_SLUG);
+    await expect(page.getByTestId("dock-sync-status")).toHaveText("Saved");
 
-    await expect(page.getByRole("heading", { name: "Operations overview" })).toBeVisible();
-    await expect(page.getByText(/Apex Fluid & Turbine Co\./i).first()).toBeVisible();
-    await expect(page.getByText("Live SSE")).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator(".kpi-card").filter({ hasText: "6-dp Bar Remnants" })).toContainText("1");
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.goto(`${server.url}/#${TENANT_SLUG}/operations/overview`);
+      await expect(page.getByRole("heading", { name: "Operations overview" })).toBeVisible();
+      await expect(page.getByText(/Apex Fluid & Turbine Co\./i).last()).toBeVisible();
+      const mobile = width === 390;
+      const account = page.getByRole("button", { name: "Account", exact: true });
+      for (const theme of ["light", "dark"]) {
+        for (const density of ["comfortable", "dense"]) {
+          for (const [setting, value, command] of [
+            ["theme", theme, theme === "light" ? "Light appearance" : "Dark appearance"],
+            ["density", density, density === "dense" ? "Dense layout" : "Comfortable layout"],
+          ]) {
+            const attr = `data-${setting}`;
+            if (await html.getAttribute(attr) !== value) {
+              if (mobile) {
+                await account.click();
+                await page.getByRole("menuitem", { name: command }).click();
+              } else {
+                await page.getByTestId(`${setting}-toggle-btn`).click();
+              }
+            }
+            await expect(html).toHaveAttribute(attr, value);
+          }
+          const label = `${width}x${height} ${theme} ${density}`;
+          await assertVisualIntegrity(page, label);
+          if ((theme === "light") === (density === "comfortable")) {
+            const shot = await captureVisualProof(page, mobile ? "phone" : "visual", `${theme}-${density}`);
+            expect(fs.statSync(shot).size).toBeGreaterThan(10_000);
+          }
+        }
+      }
 
-    const lightBtn = page.getByRole("button", { name: "Light theme" });
-    const darkBtn = page.getByRole("button", { name: "Dark theme" });
-    const comfortableBtn = page.getByRole("button", { name: "Comfortable" });
-    const denseBtn = page.getByRole("button", { name: "Dense" });
-
-    // 1a. Desktop Light + Comfortable -> capture visual-light-comfortable.png
-    await lightBtn.click();
-    await comfortableBtn.click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-    await expect(page.locator("html")).toHaveAttribute("data-density", "comfortable");
-    await assertVisualIntegrity(page, "Desktop 1440x900 Light+Comfortable (Overview)");
-    const lightShot = await captureVisualProof(page, "visual", "light-comfortable");
-    expect(fs.statSync(lightShot).size).toBeGreaterThan(10_000);
-
-    // 1b. Desktop Light + Dense
-    await denseBtn.click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-    await expect(page.locator("html")).toHaveAttribute("data-density", "dense");
-    await assertVisualIntegrity(page, "Desktop 1440x900 Light+Dense (Overview)");
-
-    // 1c. Desktop Dark + Comfortable
-    await darkBtn.click();
-    await comfortableBtn.click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-    await expect(page.locator("html")).toHaveAttribute("data-density", "comfortable");
-    await assertVisualIntegrity(page, "Desktop 1440x900 Dark+Comfortable (Overview)");
-
-    // 1d. Desktop Dark + Dense -> capture visual-dark-dense.png
-    await denseBtn.click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-    await expect(page.locator("html")).toHaveAttribute("data-density", "dense");
-    await assertVisualIntegrity(page, "Desktop 1440x900 Dark+Dense (Overview)");
-    const darkShot = await captureVisualProof(page, "visual", "dark-dense");
-    expect(fs.statSync(darkShot).size).toBeGreaterThan(10_000);
-
-    // 1e. Sweep major views on Desktop (Engineering, Operations, Books)
-    for (const view of [
-      { hash: `#${TENANT_SLUG}/engineering/eng.parts`, label: "Desktop eng.parts" },
-      { hash: `#${TENANT_SLUG}/operations/ops.inventory`, label: "Desktop ops.inventory" },
-      { hash: `#${TENANT_SLUG}/operations/ops.planning`, label: "Desktop ops.planning" },
-      { hash: `#${TENANT_SLUG}/books/books.reports`, label: "Desktop books.reports" },
-    ]) {
-      await page.goto(`${server.url}/${view.hash}`, { waitUntil: "domcontentloaded" });
-      await expect(page.locator(".view-title").first()).toBeVisible();
-      await assertVisualIntegrity(page, view.label);
+      for (const [studio, route, id] of [
+        ["BOM", "engineering/materials", "eng.materials"], ["CAD", "engineering/parts", "eng.parts"],
+        ["Books", "books/reports", "books.reports"], ["Work", "work/jobs", "work.jobs"],
+        ["Inventory", "operations/inventory", "ops.inventory"], ["Inventory", "operations/planning", "ops.planning"],
+        ["Orders", "operations/orders", "ops.sales"], ["Quotes", "operations/quotes", "ops.quotes"],
+      ]) {
+        await page.goto(`${server.url}/#${TENANT_SLUG}/${route}`);
+        const navigation = page.getByRole("button", { name: /Open navigation for Apex Fluid/ });
+        if (mobile) {
+          await expect(navigation).toContainText(studio);
+          await navigation.click();
+        }
+        await expect(page.getByTestId(`sidebar-${id}`)).toHaveAttribute("aria-current", "page");
+        await expect(page.getByTestId("studio-switcher")).toContainText(studio);
+        if (mobile) await page.getByTestId(`sidebar-${id}`).click();
+        await expect(page.getByRole("main")).not.toBeEmpty();
+        if (id === "ops.inventory") {
+          await page.getByRole("tab", { name: "Bar Remnants" }).click();
+          await expect(page.getByText(/HT-316L-9021/).first()).toBeVisible();
+        }
+        await assertVisualIntegrity(page, `${width}x${height} ${route}`);
+      }
     }
-
-    // ------------------------------------------------------------------
-    // 2. Mobile (390 x 844) — Light/Dark x Comfortable/Dense matrix
-    // ------------------------------------------------------------------
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${server.url}/#${TENANT_SLUG}/operations/ops.overview`, {
-      waitUntil: "domcontentloaded",
-    });
-    await expect(page.locator(".topbar")).toBeVisible();
-
-    // Ensure sidebar overlay isn't obstructing content if open on narrow mobile viewport
-    const sidebarToggle = page.getByRole("button", { name: "Toggle navigation sidebar" });
-    if (await page.locator(".sidebar").isVisible().catch(() => false)) {
-      await sidebarToggle.click();
-    }
-
-    for (const combo of [
-      { theme: "light" as const, density: "comfortable" as const },
-      { theme: "light" as const, density: "dense" as const },
-      { theme: "dark" as const, density: "comfortable" as const },
-      { theme: "dark" as const, density: "dense" as const },
-    ]) {
-      await page.evaluate(
-        ({ t, d }) => {
-          document.documentElement.setAttribute("data-theme", t);
-          document.documentElement.setAttribute("data-density", d);
-        },
-        { t: combo.theme, d: combo.density },
-      );
-      await expect(page.locator("html")).toHaveAttribute("data-theme", combo.theme);
-      await expect(page.locator("html")).toHaveAttribute("data-density", combo.density);
-      await assertVisualIntegrity(
-        page,
-        `Mobile 390x844 ${combo.theme}+${combo.density} (Overview)`,
-      );
-    }
-
     await auditor.assertClean(page);
   });
 });
