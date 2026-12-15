@@ -1188,6 +1188,7 @@ pub fn implement_eco(
     let before_scene_opt = eco
         .before_file_id
         .as_deref()
+        .filter(|_| eco.after_file_id.is_some())
         .and_then(|fid| read_tenant_file_bytes(caller.host_roots, db, &company, fid).ok())
         .and_then(|(m, b)| load_scene_from_bytes(&b, &m.filename).ok());
     let after_scene_opt = eco

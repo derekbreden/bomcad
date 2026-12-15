@@ -13,7 +13,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import { BomcadApiError, bomcadApi } from "../../api/client";
+import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   isLocalDirectCadFormat,
@@ -653,6 +653,7 @@ export function ChangesEcoView() {
   const [savingEco, setSavingEco] = useState(false);
   const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
   const [implementingEco, setImplementingEco] = useState<EcoRecordDto | null>(null);
+  const [implementationError, setImplementationError] = useState("");
   const [implPlaceMesHold, setImplPlaceMesHold] = useState(true);
   const [implBumpItemRev, setImplBumpItemRev] = useState(true);
   const [implementResult, setImplementResult] = useState<ExtendedImplementEcoResponse | null>(null);
@@ -1332,6 +1333,7 @@ export function ChangesEcoView() {
   };
 
   const openImplementModal = (eco: EcoRecordDto) => {
+    setImplementationError("");
     setImplementingEco(eco);
     setImplPlaceMesHold(true);
     setImplBumpItemRev(true);
@@ -1353,6 +1355,7 @@ export function ChangesEcoView() {
   const handleConfirmImplementEco = async () => {
     if (!implementingEco) return;
     const id = implementingEco.eco_id;
+    setImplementationError("");
     setBusyEcoId(id);
     try {
       const res = (await bomcadApi.implementEco(activeTenant, id, {
@@ -1400,7 +1403,7 @@ export function ChangesEcoView() {
         }${res.updated_item_rev ? ` · Rev bumped to ${res.updated_item_rev}` : ""}.`,
       });
     } catch (err) {
-      reportApiError(`Implement ECO ${id}`, err);
+      setImplementationError(formatApiError(err).message);
     } finally {
       setBusyEcoId(null);
     }
@@ -2911,6 +2914,9 @@ export function ChangesEcoView() {
           </div>
         }
       >
+        {implementationError && (
+          <div role="alert" className="banner banner-error">{implementationError}</div>
+        )}
         {implementingEco && (() => {
           const approvedBomChanges = implementingEco.bom_changes ?? [];
           const approvedRoutingChanges = implementingEco.routing_changes ?? [];

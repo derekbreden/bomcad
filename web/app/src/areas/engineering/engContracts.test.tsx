@@ -835,6 +835,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     const origRevokeObjectURL = URL.revokeObjectURL;
     URL.createObjectURL = vi.fn(() => "blob:mock-eco-packet");
     URL.revokeObjectURL = vi.fn();
+    let attempts = 0;
 
     try {
       vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -940,6 +941,12 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
           });
         }
         if (url.pathname.endsWith("/ecm/ecos/ECO-2026-42/implement")) {
+          if (++attempts === 1) {
+            return jsonResp({
+              ok: false,
+              error: { code: "VALIDATION", message: "Finish the fit check for PRT-HOUSING-1." },
+            }, 422);
+          }
           return jsonResp({
             ok: true,
             data: {
@@ -990,12 +997,16 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
         ).toBe(true);
       });
 
-      // Implement ECO -> verify wip_cutover_warnings surfaced clearly
       fireEvent.click(screen.getByTestId("eco-detail-implement-btn"));
       const confirmBtn = await screen.findByTestId("confirm-implement-eco-btn");
       fireEvent.click(confirmBtn);
+      const alert = await screen.findByText("Finish the fit check for PRT-HOUSING-1.");
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(screen.getByTestId("implement-eco-modal").contains(alert)).toBe(true);
+      fireEvent.click(confirmBtn);
 
       const warningsBox = await screen.findByTestId("eco-wip-cutover-warnings");
+      expect(screen.queryByText("Finish the fit check for PRT-HOUSING-1.")).toBeNull();
       expect(warningsBox.textContent).toContain("WO-901 already past Op 20");
     } finally {
       URL.createObjectURL = origCreateObjectURL;
