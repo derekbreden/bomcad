@@ -44,7 +44,10 @@ import type {
   WorkOrderRecord,
 } from "../../types/domain";
 import { EcoDetailDrawer } from "./EcoDetailDrawer";
-import { draftsToEcoRoutingChanges, EcoProcessField, type RoutingRedlineDraft } from "./ecoDraft";
+import {
+  draftsToEcoRoutingChanges, EcoProcessField, nextRevisionLabel, proposalKey,
+  type BomRedlineAction, type BomRedlineDraft, type ChangeProposal, type RoutingRedlineDraft,
+} from "./ecoDraft";
 import { EcoEtoProjectsTab } from "./EcoEtoProjectsTab";
 import { EcoQueue } from "./EcoQueue";
 import {
@@ -56,30 +59,7 @@ import {
 import { EcoWorkflowBuilderModal } from "./EcoWorkflowBuilderModal";
 import { TeamMembersModal } from "./TeamMembersModal";
 
-type BomRedlineAction = "add" | "remove" | "change_qty" | "replace_part";
-
-interface BomRedlineDraft {
-  action: BomRedlineAction;
-  part_id: string;
-  replacement_part_id: string;
-  qty_per: string;
-  unit: string;
-  note: string;
-}
-
 const BOM_REDLINE_UNITS = ["ea", "in", "ft", "mm", "lb", "kg", "set", "pack"] as const;
-
-function nextRevisionLabel(fromRev: string): string {
-  const trimmed = fromRev.trim().toUpperCase();
-  if (/^[A-Y]$/.test(trimmed)) {
-    return String.fromCharCode(trimmed.charCodeAt(0) + 1);
-  }
-  const num = Number(trimmed);
-  if (/^\d+$/.test(trimmed) && Number.isFinite(num)) {
-    return String(num + 1);
-  }
-  return trimmed === "Z" ? "AA" : "B";
-}
 
 function formatVaultFileOptionLabel(file: TenantFileMeta): string {
   const rev = (file.revision ?? "").trim();
@@ -600,6 +580,7 @@ export function ChangesEcoView() {
   // Persisted ECO lifecycle state
   const [createOpen, setCreateOpen] = useState(false);
   const [newEcoTitle, setNewEcoTitle] = useState("");
+  const [studyPart, setStudyPart] = useState("");
   const [newEcoReason, setNewEcoReason] = useState("Customer engineering revision");
   const [newEcoLane, setNewEcoLane] = useState("standard_ccb");
   const [newEcoWorkflowId, setNewEcoWorkflowId] = useState("");
@@ -609,6 +590,19 @@ export function ChangesEcoView() {
   const [newEcoEffectiveDate, setNewEcoEffectiveDate] = useState("");
   const [newEcoBomChanges, setNewEcoBomChanges] = useState<BomRedlineDraft[]>([]);
   const [newEcoRoutingChanges, setNewEcoRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
+  function clearProposal() {
+    setStudyPart("");
+    setNewEcoTitle("");
+    setNewEcoEffectiveDate("");
+    setNewEcoReason("Customer engineering revision");
+    setNewEcoBomChanges([]);
+    setNewEcoRoutingChanges([]);
+  }
+
+  function closeDraft() {
+    if (studyPart) clearProposal();
+    setCreateOpen(false);
+  }
   const [savingEco, setSavingEco] = useState(false);
   const [busyEcoId, setBusyEcoId] = useState<string | null>(null);
   const [implementingEco, setImplementingEco] = useState<EcoRecordDto | null>(null);
@@ -647,7 +641,16 @@ export function ChangesEcoView() {
         setFromRev(reviseFromRev);
         setToRev(nextRevisionLabel(reviseFromRev));
       }
-      setNewEcoTitle(`Revise BOM for ${revisePartId}`);
+      const key = proposalKey(activeTenant, activeCompany, revisePartId, reviseFromRev ?? "");
+      const study = queryClient.getQueryData<ChangeProposal>(key);
+      if (study) queryClient.removeQueries({ queryKey: key, exact: true });
+      setNewEcoTitle(study?.title ?? `Revise BOM for ${revisePartId}`);
+      setStudyPart(study ? revisePartId : "");
+      setNewEcoBomChanges(study?.redline ? [study.redline] : []);
+      setNewEcoRoutingChanges([]);
+      setNewEcoReason(study?.reason ?? "Customer engineering revision");
+      setNewEcoEffectiveDate(study?.effectiveDate ?? "");
+      if (study) setToRev(study.toRevision);
       if (canEditEng) {
         setCreateOpen(true);
       }
@@ -662,6 +665,7 @@ export function ChangesEcoView() {
     setSubtab(showHanaEcm && !isLiveServerConnected ? "hana-ecm" : "cnc-eco");
     setCompareResult(null);
     setImplementResult(null);
+    clearProposal();
     setCreateOpen(false);
     setDetailEcoId(null);
     setSelectedHanaIdx(0);
@@ -910,7 +914,7 @@ export function ChangesEcoView() {
       const preferred =
         (ctxSelectedPartId ? liveItems.find((it) => it.id === ctxSelectedPartId) : undefined) ??
         liveItems[0];
-      if (preferred) setPartId(preferred.id);
+      if (preferred) setPartId(current => current === partId ? preferred.id : current);
     }
   }, [createOpen, ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
 
@@ -1263,9 +1267,7 @@ export function ChangesEcoView() {
         detail: `${created.eco.part_id} Rev ${created.eco.from_rev} → ${created.eco.to_rev} (${formatEcoStatus(created.eco.status)})${bomChanges.length > 0 ? ` · ${countOf(bomChanges.length, "BOM redline")}` : ""}${routingChanges.length > 0 ? ` · ${countOf(routingChanges.length, "routing change")}` : ""}.`,
       });
       setCreateOpen(false);
-      setNewEcoTitle("");
-      setNewEcoBomChanges([]);
-      setNewEcoRoutingChanges([]);
+      clearProposal();
       setBeforeFileTouched(false);
       setAfterFileTouched(false);
       setDetailEcoId(created.eco.eco_id);
@@ -1728,7 +1730,7 @@ export function ChangesEcoView() {
                           )
                         }
                       >
-                        {BOM_REDLINE_UNITS.map((u) => (
+                        {Array.from(new Set([...BOM_REDLINE_UNITS, row.unit])).map((u) => (
                           <option key={u} value={u}>
                             {u}
                           </option>
@@ -2588,7 +2590,7 @@ export function ChangesEcoView() {
       {/* Create Persisted ECO Drawer */}
       <DrawerModal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={closeDraft}
         title="Create Engineering Change Order"
         subtitle="Save a new engineering change order with approval and shop-floor stop-work holds."
         variant="drawer"
@@ -2596,7 +2598,7 @@ export function ChangesEcoView() {
         testId="create-eco-drawer"
         footer={
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn" onClick={() => setCreateOpen(false)}>
+            <button type="button" className="btn" onClick={closeDraft}>
               Cancel
             </button>
             <button
@@ -2627,6 +2629,7 @@ export function ChangesEcoView() {
               <input
                 className="input mono"
                 list="eco-part-options"
+                readOnly={Boolean(studyPart)}
                 value={partId}
                 onChange={(e) => setPartId(e.target.value)}
               />
@@ -2642,7 +2645,7 @@ export function ChangesEcoView() {
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <label className="form-field">
               <span>From Revision</span>
-              <input className="input mono" value={fromRev} onChange={(e) => setFromRev(e.target.value)} />
+              <input className="input mono" readOnly={Boolean(studyPart)} value={fromRev} onChange={(e) => setFromRev(e.target.value)} />
             </label>
             <label className="form-field">
               <span>To Revision</span>
@@ -2740,7 +2743,7 @@ export function ChangesEcoView() {
                 onChange={(e) => setNewEcoAssignee(e.target.value)}
               />
             </label>
-            <EcoProcessField key={partId} inputRef={processInput} required />
+            <EcoProcessField key={partId} inputRef={processInput} initial={studyPart && studyPart === partId ? "assembly" : undefined} required />
           </div>
           {partOperations.length > 0 && (
             <label className="form-field">

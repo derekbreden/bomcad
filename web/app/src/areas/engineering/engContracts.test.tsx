@@ -664,11 +664,17 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByTestId("studio-axis-triad")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("Studio Stage");
     expect(document.querySelector(".view-subtitle")).toBeNull();
+    fireEvent.click(screen.getByTestId("studio-tab-fit"));
+    expect(await screen.findByRole("button", { name: "Check clearance" })).toBeVisible();
+    expect(screen.getByText(/PRT-WITH-CAD.glb · Rev B/)).toBeVisible();
+    fireEvent.click(screen.getByTestId("studio-tab-3d"));
 
     // Switch to PRT-NO-CAD: CPQ quote mesh is excluded and previous part's 3D mesh does not bleed over.
     fireEvent.click(screen.getByTestId("rail-part-PRT-NO-CAD"));
     await screen.findByTestId("cad-stage-empty-dropzone");
     expect(screen.queryByTestId("webgl-3d-stage-card")).toBeNull();
+    fireEvent.click(screen.getByTestId("studio-tab-fit"));
+    expect(screen.queryByRole("button", { name: "Check clearance" })).toBeNull();
   });
 
   it("PdmVaultPanel blocks direct upload into Released, wires Undo Check-Out, Force Unlock, and Contains/Where-Used references", async () => {

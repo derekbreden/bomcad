@@ -1,0 +1,157 @@
+import { parseDecimal } from "../../lib/format";
+import type { BomLineRecord, BomRecord, ItemRecord } from "../../types/domain";
+
+export interface PlantStock {
+  onHand: number | null;
+  projected: number;
+  transferable: number;
+  details: [string, number][];
+}
+
+export interface PartStock {
+  byPlant: Map<string, PlantStock>;
+  suggestedTransfers: Map<string, { from: string; qty: number }>;
+}
+
+export interface BuildData {
+  bomByParent: ReadonlyMap<string, BomRecord>;
+  itemById: ReadonlyMap<string, ItemRecord>;
+  stockByPart: ReadonlyMap<string, PartStock>;
+  date: string;
+}
+
+interface Requirement {
+  key: string;
+  id: string;
+  plantId: string;
+  name: string;
+  level: number;
+  makeOrBuy: "Make" | "Buy" | null;
+  unit: string;
+  qtyPerAssembly: number;
+  scrapPct: number;
+  requiredQty: number;
+  unitCost: number | null;
+  /** Only occurrences not already priced by a parent assembly. */
+  rollupQty: number;
+}
+
+export interface BomExplosionLine extends Requirement {
+  stock: PlantStock | null;
+  suggestedTransfer: { from: string; qty: number } | null;
+  elsewhere: { plant: string; qty: number } | null;
+  usableQty: number;
+  shortageQty: number;
+  moqRoundedOrderQty: number;
+}
+
+export const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+export function standardCost(value: string | number | null | undefined): number | null {
+  if (value == null || String(value).trim() === "") return null;
+  const cost = Number(value);
+  return Number.isFinite(cost) ? cost : null;
+}
+
+export function materialCost(lines: BomExplosionLine[]): number | null {
+  let total = 0;
+  for (const { rollupQty, unitCost } of lines) {
+    if (rollupQty === 0) continue;
+    if (unitCost === null) return null;
+    total += rollupQty * unitCost;
+  }
+  return total;
+}
+
+export function stillValid(line: BomLineRecord & { effective_to?: string }, date: string) {
+  const to = (line.effective_to ?? line.valid_to ?? "").trim();
+  return !to || date <= to;
+}
+
+export function effectiveOn(line: BomLineRecord & { effective_from?: string; effective_to?: string }, date: string) {
+  const from = (line.effective_from ?? line.valid_from ?? "").trim();
+  return (!from || from <= date) && stillValid(line, date);
+}
+
+function source(item?: ItemRecord): Requirement["makeOrBuy"] {
+  if (!item) return null;
+  return ["purchased", "raw_bar_stock", "service"].includes(item.kind) ? "Buy" : "Make";
+}
+
+function supply(need: Requirement, { stockByPart, itemById }: BuildData): BomExplosionLine {
+  const { id, plantId } = need;
+  const part = stockByPart.get(id);
+  const stock = part?.byPlant.get(plantId) ?? null;
+  let elsewhere: BomExplosionLine["elsewhere"] = null;
+  for (const [plant, position] of part?.byPlant ?? []) {
+    if (plant !== plantId && position.transferable > (elsewhere?.qty ?? 0)) {
+      elsewhere = { plant, qty: position.transferable };
+    }
+  }
+  const usable = Math.max(0, stock?.projected ?? 0);
+  const shortage = Math.max(0, Math.ceil((need.requiredQty - usable) * 1000) / 1000);
+  const planning = itemById.get(id)?.plant_mrp?.[plantId];
+  const lot = parseDecimal(planning?.min_lot_size);
+  const multiple = parseDecimal(planning?.rounding_value);
+  const purchase = shortage > 0 ? Math.max(shortage, lot) : 0;
+  return {
+    ...need,
+    stock,
+    suggestedTransfer: part?.suggestedTransfers.get(plantId) ?? null,
+    elsewhere,
+    usableQty: round3(usable),
+    shortageQty: round3(shortage),
+    moqRoundedOrderQty: round3(multiple > 0 ? Math.ceil(purchase / multiple) * multiple : purchase),
+  };
+}
+
+/** Both the released assembly and the proposed revision use this same plant and cost basis. */
+export function buildPlan(root: BomRecord, quantity: number, data: BuildData) {
+  const needs = new Map<string, Requirement>();
+  const path = new Set<string>();
+  let inactiveDatuvCount = 0;
+  const expand = (bom: BomRecord, perAssembly: number, included: boolean, fixedBatch = false) => {
+    path.add(bom.parent_item_id);
+    const plantId = bom.plant_id?.trim() || root.plant_id?.trim() || "";
+    const base = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
+    for (const line of bom.lines) {
+      if (line.is_by_product) continue;
+      if (!effectiveOn(line, data.date)) {
+        inactiveDatuvCount++;
+        continue;
+      }
+      const raw = parseDecimal(line.qty_per) / base;
+      if (raw <= 0) continue;
+      const id = line.component_item_id;
+      const scrapPct = parseDecimal(line.component_scrap_pct);
+      const per = line.fixed_qty ? raw : raw * (1 + scrapPct / 100) * perAssembly;
+      const fixed = fixedBatch || !!line.fixed_qty;
+      const child = path.has(id) || path.size >= 6 ? undefined : data.bomByParent.get(id);
+      if (line.is_phantom && child) {
+        expand(child, per, included, fixed);
+        continue;
+      }
+      const item = data.itemById.get(id);
+      const unitCost = standardCost(item?.standard_unit_cost_6dp);
+      const pricedParent = unitCost !== null && unitCost > 0;
+      const contributes = !included && (!child || pricedParent || unitCost === null);
+      const demand = Math.ceil((fixed ? per : per * quantity) * 1000) / 1000;
+      const key = plantId + "|" + id;
+      const prior = needs.get(key);
+      needs.set(key, {
+        key, plantId, id, unitCost, scrapPct,
+        name: item?.name || id,
+        makeOrBuy: source(item),
+        unit: (line.unit || item?.base_unit || "ea").trim().toLowerCase(),
+        level: Math.min(prior?.level ?? path.size, path.size),
+        qtyPerAssembly: round3((prior?.qtyPerAssembly ?? 0) + per),
+        requiredQty: round3((prior?.requiredQty ?? 0) + demand),
+        rollupQty: round3((prior?.rollupQty ?? 0) + (contributes ? demand : 0)),
+      });
+      if (child) expand(child, per, included || pricedParent, fixed);
+    }
+    path.delete(bom.parent_item_id);
+  };
+  expand(root, 1, false);
+  return { lines: Array.from(needs.values(), need => supply(need, data)), inactiveDatuvCount };
+}

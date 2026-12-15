@@ -20,39 +20,8 @@ import type {
   PlantRecord,
   VendorRecord,
 } from "../../types/domain";
-
-interface BomExplosionLine {
-  /** One line per component and plant: `${plantId}|${id}`. */
-  key: string;
-  id: string;
-  name: string;
-  level: number;
-  /** The plant of the BOM this line belongs to, where the component is consumed. */
-  plantId: string;
-  makeOrBuy: "Make" | "Buy" | null;
-  unit: string;
-  qtyPerAssembly: number;
-  scrapPct: number;
-  requiredQty: number;
-  stock: PlantStock | null;
-  /** The transfer planning recommends into the line's plant. */
-  suggestedTransfer: { from: string; qty: number } | null;
-  /** Stock the other plant can send after its own commitments. */
-  elsewhere: { plant: string; qty: number } | null;
-  /** What this build can draw on at the line's plant. */
-  usableQty: number;
-  shortageQty: number;
-  moqRoundedOrderQty: number;
-  unitCost: number | null;
-  /** Quantity not already priced as part of a parent assembly. */
-  rollupQty: number;
-}
-
-function standardCost(value: string | number | null | undefined): number | null {
-  if (value == null || String(value).trim() === "") return null;
-  const cost = Number(value);
-  return Number.isFinite(cost) ? cost : null;
-}
+import { ChangeStudy, changeableLines } from "./ChangeStudy";
+import { buildPlan, materialCost, round3, standardCost, type BomExplosionLine, type PartStock, type PlantStock } from "./buildPlan";
 
 function formatCost(unitCost: number | null, qty = 1) {
   return unitCost === null ? "Pending" : formatMoney(unitCost * qty);
@@ -62,20 +31,8 @@ function priced(line: BomExplosionLine): line is BomExplosionLine & { unitCost: 
   return line.unitCost !== null;
 }
 
-interface PlantStock {
-  onHand: number | null;
-  projected: number;
-  transferable: number;
-  details: [string, number][];
-}
-
 function stockDetails(...fields: PlantStock["details"]) {
   return fields.filter(([, qty]) => qty > 0);
-}
-
-interface PartStock {
-  byPlant: Map<string, PlantStock>;
-  suggestedTransfers: Map<string, { from: string; qty: number }>;
 }
 
 function asRows(raw: unknown): Array<Record<string, unknown>> {
@@ -119,8 +76,6 @@ function parseMultiPlantStock(raw: Record<string, unknown> | undefined): Map<str
   }
   return map;
 }
-
-const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 /** The open orders a where-used parent carries: their references when known, else their count. */
 function WhereUsedOrders({
@@ -183,6 +138,13 @@ function addDaysIso(days: number): string {
   return `${y}-${m}-${day}`;
 }
 
+function setStudyAddress(open: boolean) {
+  const hash = "#engineering/materials" + (open ? "?tab=change" : "");
+  if (window.location.hash === hash) return;
+  window.history.replaceState(window.history.state, "", hash);
+  window.dispatchEvent(new Event("bomcad:sample-address"));
+}
+
 export function MaterialsBomView() {
   const queryClient = useQueryClient();
   const caps = useCapabilities();
@@ -218,6 +180,7 @@ export function MaterialsBomView() {
   const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [study, setStudy] = useState<{ tenant: string; component?: string }>();
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poVendorId, setPoVendorId] = useState("");
   const [poExpectedDate, setPoExpectedDate] = useState(() => addDaysIso(14));
@@ -314,8 +277,28 @@ export function MaterialsBomView() {
   }, [activeTenant]);
 
   useNavHintListener(() => {
-    if (consumeNavHint("bomcad.materials.tab") === "where-used") setWhereUsedOpen(true);
+    const tab = consumeNavHint("bomcad.materials.tab");
+    if (tab === "where-used") setWhereUsedOpen(true);
+    if (tab === "change") {
+      const bom = consumeNavHint("bomcad.materials.assembly");
+      if (bom) {
+        setSelectedBomId(bom);
+        setBomSelectionTouched(true);
+      }
+      setStudy({ tenant: activeTenant, component: consumeNavHint("bomcad.materials.component") || undefined });
+    }
   });
+
+  useEffect(() => {
+    if (!inBrowserSample || study?.tenant !== activeTenant) return;
+    const timer = window.setTimeout(() => setStudyAddress(true), 0);
+    return () => window.clearTimeout(timer);
+  }, [study, activeTenant]);
+
+  const closeStudy = () => {
+    setStudy(undefined);
+    if (inBrowserSample) setStudyAddress(false);
+  };
 
   const itemById = useMemo(() => {
     const map = new Map<string, ItemRecord>();
@@ -400,6 +383,10 @@ export function MaterialsBomView() {
 
   const bomPlantId = (activeBom?.plant_id ?? "").trim();
 
+  const planData = useMemo(() => ({
+    bomByParent, itemById, stockByPart, date: datuv || todayIsoDate(),
+  }), [bomByParent, itemById, stockByPart, datuv]);
+
   const { lines, inactiveDatuvCount } = useMemo<{
     lines: BomExplosionLine[];
     inactiveDatuvCount: number;
@@ -441,153 +428,11 @@ export function MaterialsBomView() {
         }),
       };
     }
-    if (!activeBom || activeBom.lines.length === 0) return { lines: [], inactiveDatuvCount: 0 };
-
-    // Every component is needed at the plant of the BOM it is a line of, and its stock is
-    // read there: other plants' stock is a transfer, never free stock.
-    type Requirement = Omit<
-      BomExplosionLine,
-      | "stock"
-      | "suggestedTransfer"
-      | "elsewhere"
-      | "usableQty"
-      | "shortageQty"
-      | "moqRoundedOrderQty"
-    >;
-    const requirements = new Map<string, Requirement>();
-    const effDate = datuv || todayIsoDate();
-    let inactiveCount = 0;
-
-    const isLineEffectiveOn = (line: BomRecord["lines"][number]): boolean => {
-      const ext = line as BomRecord["lines"][number] & {
-        effective_from?: string | null;
-        effective_to?: string | null;
-      };
-      const from = String(ext.effective_from ?? line.valid_from ?? "").trim();
-      const to = String(ext.effective_to ?? line.valid_to ?? "").trim();
-      if (from && from > effDate) return false;
-      if (to && to < effDate) return false;
-      return true;
-    };
-
-    const explode = (
-      bom: BomRecord,
-      multiplier: number,
-      level: number,
-      visited: Set<string>,
-      ancestorHasCost: boolean,
-    ) => {
-      const plantId = (bom.plant_id ?? "").trim() || bomPlantId;
-      const bBase = Math.max(0.0001, parseDecimal(bom.base_qty) || 1);
-      for (const line of bom.lines) {
-        if (line.is_by_product) continue;
-        if (!isLineEffectiveOn(line)) {
-          inactiveCount += 1;
-          continue;
-        }
-        const rawQtyPer = parseDecimal(line.qty_per) / bBase;
-        if (rawQtyPer <= 0) continue;
-        const scrapPct = parseDecimal(line.component_scrap_pct ?? "0");
-        const effectivePer = line.fixed_qty
-          ? rawQtyPer
-          : rawQtyPer * (1 + scrapPct / 100) * multiplier;
-        const compId = line.component_item_id;
-        const subBom = bomByParent.get(compId);
-        const canRecurse = Boolean(subBom && !visited.has(compId) && level < 6);
-
-        if (line.is_phantom && canRecurse && subBom) {
-          const nextVisited = new Set(visited);
-          nextVisited.add(compId);
-          explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost);
-          continue;
-        }
-
-        const item = itemById.get(compId);
-        const unitCost = standardCost(item?.standard_unit_cost_6dp);
-        const pricedAssembly = unitCost !== null && unitCost > 0;
-        const reqRounded = Math.ceil((line.fixed_qty ? rawQtyPer : effectivePer * buildQty) * 1000) / 1000;
-        const key = `${plantId}|${compId}`;
-        const existing = requirements.get(key);
-        const totalReq = (existing?.requiredQty ?? 0) + reqRounded;
-        const totalPer = (existing?.qtyPerAssembly ?? 0) + (line.fixed_qty ? rawQtyPer : effectivePer);
-        const isBuy =
-          item?.kind === "purchased" || item?.kind === "raw_bar_stock" || item?.kind === "service";
-        const occurrenceContributesCost = !ancestorHasCost && (!canRecurse || pricedAssembly || unitCost === null);
-
-        requirements.set(key, {
-          key,
-          id: compId,
-          name: item?.name || compId,
-          level: existing ? Math.min(existing.level, level) : level,
-          plantId,
-          makeOrBuy: !item ? null : isBuy ? "Buy" : "Make",
-          unit: normalizeRustUnit(line.unit || item?.base_unit),
-          qtyPerAssembly: round3(totalPer),
-          scrapPct,
-          requiredQty: round3(totalReq),
-          unitCost,
-          rollupQty: (existing?.rollupQty ?? 0) + (occurrenceContributesCost ? reqRounded : 0),
-        });
-
-        if (canRecurse && subBom) {
-          const nextVisited = new Set(visited);
-          nextVisited.add(compId);
-          explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost || pricedAssembly);
-        }
-      }
-    };
-
-    explode(activeBom, 1, 1, new Set<string>([activeBom.parent_item_id]), false);
-
-    const withStock = (req: Requirement): BomExplosionLine => {
-      const part = stockByPart.get(req.id);
-      const at = part?.byPlant.get(req.plantId);
-      let elsewhere: BomExplosionLine["elsewhere"] = null;
-      if (part) {
-        for (const [plant, stock] of part.byPlant) {
-          if (plant !== req.plantId && stock.transferable > (elsewhere?.qty ?? 0)) {
-            elsewhere = { plant, qty: stock.transferable };
-          }
-        }
-      }
-      const usable = at ? Math.max(0, at.projected) : 0;
-      const shortage = Math.max(0, Math.ceil((req.requiredQty - usable) * 1000) / 1000);
-      const plantMrp = itemById.get(req.id)?.plant_mrp?.[req.plantId];
-      const minLot = parseDecimal(plantMrp?.min_lot_size ?? "0");
-      const roundVal = parseDecimal(plantMrp?.rounding_value ?? "0");
-      let orderQty = shortage;
-      if (orderQty > 0 && minLot > 0) orderQty = Math.max(orderQty, minLot);
-      if (orderQty > 0 && roundVal > 0) orderQty = Math.ceil(orderQty / roundVal) * roundVal;
-      return {
-        ...req,
-        stock: at ?? null,
-        suggestedTransfer: part?.suggestedTransfers.get(req.plantId) ?? null,
-        elsewhere,
-        usableQty: round3(usable),
-        shortageQty: round3(shortage),
-        moqRoundedOrderQty: round3(orderQty),
-      };
-    };
-
-    return {
-      lines: Array.from(requirements.values()).map(withStock),
-      inactiveDatuvCount: inactiveCount,
-    };
-  }, [
-    activeBom,
-    bomByParent,
-    bomPlantId,
-    buildQty,
-    datuv,
-    hasRecords,
-    itemById,
-    stockByPart,
-  ]);
+    return activeBom ? buildPlan(activeBom, buildQty, planData) : { lines: [], inactiveDatuvCount: 0 };
+  }, [activeBom, buildQty, hasRecords, planData]);
 
   const costLines = lines.filter((l) => l.rollupQty > 0);
-  const totalCost = costLines.every(priced)
-    ? costLines.reduce((sum, l) => sum + l.rollupQty * l.unitCost, 0)
-    : null;
+  const totalCost = materialCost(lines);
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
   const buyShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Buy");
   const makeShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Make");
@@ -1046,6 +891,8 @@ export function MaterialsBomView() {
       ? `${activeBom.parent_item_id} · Rev ${activeBom.revision || "A"}`
       : "";
   const bomLoading = isLiveServerConnected && (bomsQuery.isLoading || itemsQuery.isLoading || multiPlantQuery.isLoading);
+  const studyLines = activeBom && changeableLines(activeBom, planData.date);
+  const canStudy = activeBom && studyLines && studyLines.length > 0;
   const showPoAction = canCreatePo && buyShortageLines.length > 0;
   const showProposeAction = isLiveServerConnected && canRunAnalyzer && !canCreatePo && buyShortageLines.length > 0;
 
@@ -1053,9 +900,14 @@ export function MaterialsBomView() {
     <>
       <div className="view-header">
         <h1 className="view-title">Materials &amp; Bill of Materials</h1>
-        {canEditBom && (activeBom || !isLiveServerConnected) && (
+        {(canStudy || (canEditBom && (activeBom || !isLiveServerConnected))) && (
           <div className="view-actions">
-            {isActiveBomReleased ? (
+            {canStudy && (
+              <button className="btn" type="button" onClick={() => setStudy({ tenant: activeTenant, component: selectedId ?? undefined })}>
+                <GitBranch size={13} /> Preview change
+              </button>
+            )}
+            {canEditBom && (isActiveBomReleased ? (
               <button
                 type="button"
                 className="btn"
@@ -1071,10 +923,26 @@ export function MaterialsBomView() {
                 <Pencil size={13} />
                 <span>Edit BOM</span>
               </button>
-            )}
+            ))}
           </div>
         )}
       </div>
+      {study?.tenant === activeTenant && activeBom && studyLines?.length && !bomLoading ? (
+        <ChangeStudy
+          key={activeTenant + ":" + activeBom.id}
+          bom={activeBom}
+          buildQty={buildQty}
+          data={planData}
+          components={studyLines}
+          selected={study.component}
+          canDraft={liveAuthenticated && caps.can_edit_engineering_master && activeCompany === activeBom.company}
+          onClose={closeStudy}
+          onDraft={() => {
+            setStudy(undefined);
+            handleReviseViaEco();
+          }}
+        />
+      ) : null}
 
       {(!isLiveServerConnected || liveBoms.length > 0) && (
       <div className="bom-build-line">
@@ -1393,6 +1261,9 @@ export function MaterialsBomView() {
                             onClick: () => openWhereUsedForPart(line.id),
                           }}
                           overflow={[
+                            ...(studyLines?.some(item => item.component_item_id === line.id)
+                              ? [{ label: "Preview change", onClick: () => setStudy({ tenant: activeTenant, component: line.id }) }]
+                              : []),
                             ...(line.makeOrBuy ? [{ label: "Open in Parts & 3D", onClick: () => openRecord("part", line.id) }] : []),
                             ...(canEditBom ? [{ label: "Start ECO", onClick: () => startEco(line.id) }] : []),
                             { label: "Inspect details", dividerBefore: true, onClick: () => handleInspectBomLine(line) },

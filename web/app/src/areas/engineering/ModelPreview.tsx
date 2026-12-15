@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BomcadViewer3D, isLocalDirectCadFormat,
@@ -8,6 +8,7 @@ import { DrawerModal } from "../../components/DrawerModal";
 import { countOf } from "../../lib/format";
 import type { ThemeMode } from "../../types/domain";
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
+import { ModelSpacing } from "./ModelSpacing";
 
 export const previewFormats = ".step,.stp,.iges,.igs,.brep,.mesh,.stl,.glb";
 
@@ -54,6 +55,10 @@ export function ModelPreview({ file, theme, onClose }: { file: File; theme: Them
     /\.glb$/i.test(file.name) ? "m" : /\.stl$/i.test(file.name) ? "mm" : undefined,
   );
   const size = boundsDimensionsMm(selection?.solid ? selection.bounds : info?.bounds);
+  const loadCopy = useCallback(async () => {
+    if (!model) throw Error("Missing model");
+    return model.bytes.slice().buffer;
+  }, [model]);
 
   return createPortal(
     <DrawerModal open onClose={onClose} variant="modal" width="xl" title={file.name}
@@ -82,6 +87,8 @@ export function ModelPreview({ file, theme, onClose }: { file: File; theme: Them
             <option value="mm">mm</option><option value="in">in</option>
           </select></label>
         </div>}
+        {/\.mesh$/i.test(model.name) && (info?.solids?.length ?? 0) > 1 &&
+          <ModelSpacing name={file.name} load={loadCopy} />}
       </>}
     </DrawerModal>, document.body,
   );

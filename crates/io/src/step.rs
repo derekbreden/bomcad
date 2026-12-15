@@ -57,10 +57,8 @@ fn host() -> (Arc<dyn StepConverter>, Option<PathBuf>) {
     match &*HOST.read().unwrap_or_else(|e| e.into_inner()) {
         Some(host) => (host.converter.clone(), host.cache.clone()),
         None => {
-            let explicit_node_helper =
-                std::env::var_os("BOMCAD_STEP_HELPER").is_some_and(|p| !p.is_empty());
             #[cfg(target_os = "macos")]
-            if !explicit_node_helper
+            if std::env::var_os("BOMCAD_STEP_HELPER").is_none_or(|p| p.is_empty())
                 && let Some(jsc) = crate::jsc_step::JscStepConverter::discover()
             {
                 return (Arc::new(jsc), Some(crate::step_cache::default_cache_dir()));

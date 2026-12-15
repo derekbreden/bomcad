@@ -1,0 +1,160 @@
+.studio-tabs-row .studio-change { margin-left: auto; flex-shrink: 0; }
+
+.change-study, .study-model {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.change-study h3, .study-model h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin: 0 0 3px;
+}
+
+.change-study p, .study-model p { margin: 0; }
+.change-study label, .study-model label {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  justify-content: flex-end;
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.change-study :is(.select, .input), .study-model :is(.select, .input) {
+  font-weight: 400;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+
+.change-study textarea.input { height: auto; resize: vertical; }
+.change-study strong, .study-model strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.change-study label > strong {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  font-size: 14px;
+}
+
+.study-fields, .study-components, .study-costs, .study-solids, .study-preview {
+  display: grid;
+  gap: 10px 16px;
+  align-items: stretch;
+}
+
+.study-fields, .study-costs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.study-quantity { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: end; }
+.study-quantity .btn { min-height: 34px; color: var(--accent-ink); background: var(--accent-tint); }
+.study-quantity label { grid-column: 1 / -1; }
+.study-components {
+  grid-template-columns: minmax(0, 2fr) minmax(112px, 1fr);
+  border-top: 1px solid var(--line-subtle);
+  padding-top: 12px;
+}
+
+.study-costs {
+  border: 1px solid var(--line-default);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  font-size: 12px;
+  padding: 12px;
+}
+
+.study-costs strong, .study-result strong {
+  display: block;
+  font-size: 17px;
+  margin-top: 2px;
+}
+
+.study-costs > div:last-child strong { color: var(--accent-ink); }
+.study-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  margin-top: 8px;
+}
+
+.study-table td, .study-table th {
+  padding: 7px 5px;
+  border-bottom: 1px solid var(--line-subtle);
+  text-align: right;
+  color: var(--ink-primary);
+}
+
+.study-table th { font-weight: 500; }
+.study-table th:first-child { text-align: left; }
+.study-table thead th, .study-table small {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.study-table small { display: block; }
+.study-table .study-short { color: var(--warn-ink); }
+.study-orders { display: flex; flex-wrap: wrap; gap: 6px; }
+.study-orders:not(:empty) { margin-top: 8px; }
+.study-model {
+  padding: 12px 0;
+  border-block: 1px solid var(--line-subtle);
+  gap: 10px;
+  container-type: inline-size;
+}
+
+.study-model-heading, .study-offsets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.study-solids { grid-template-columns: 1fr 1fr 0.52fr 0.7fr; }
+.study-preview { grid-template-columns: minmax(0, 1fr) minmax(236px, 0.9fr); }
+.study-viewer { overflow: hidden; border-radius: 6px; background: var(--bg-subtle); }
+.study-viewer[aria-busy="true"] { opacity: .45; }
+.study-result { display: flex; flex-direction: column; justify-content: space-evenly; gap: 6px; }
+.study-model .study-clash, .change-study [role="alert"] { color: var(--err-ink); }
+.study-offsets { justify-content: flex-start; }
+.study-offsets .btn { padding-inline: 8px; }
+
+@container (max-width: 490px) {
+  .study-solids { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .study-preview { grid-template-columns: minmax(0, 1fr); }
+  .study-result { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .study-offsets { grid-column: 1 / -1; }
+}
+
+@media (max-width: 540px) {
+  .change-study { gap: 12px; }
+  .study-fields, .study-components, .study-costs, .study-solids { gap: 8px; }
+  .study-costs { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px; }
+  .study-costs > div:last-child {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line-default);
+    padding-top: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .study-costs strong, .study-result strong { font-size: 15px; }
+  .study-components { grid-template-columns: minmax(0, 1fr) 107px; }
+  .study-table { font-size: 12px; }
+  .study-model .btn { min-height: 36px; }
+}

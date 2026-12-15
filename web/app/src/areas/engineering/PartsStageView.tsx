@@ -1,5 +1,7 @@
+import { cadFilenameStem, fileMatchesPartStrictly, findCadFileForPart, isCadModelFilename, isEngineeringVaultFile } from "./partFiles";
 import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
 import { ModelPreview, previewFormats } from "./ModelPreview";
+import { LinkedModelSpacing } from "./ModelSpacing";
 import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -59,7 +61,7 @@ import {
   parseDecimal,
   todayIsoDate,
 } from "../../lib/format";
-import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -190,80 +192,6 @@ interface LiveQmelRow {
   createdDate: string;
 }
 
-function isCadModelFilename(filename: string): boolean {
-  return isLocalDirectCadFormat(filename) || requiresServerCadConversion(filename);
-}
-
-const NON_ENGINEERING_ENTITY_KINDS = new Set([
-  "configurator_quote",
-  "escalation",
-  "receipt",
-  "bank_statement",
-  "invoice",
-  "sales_order",
-  "purchase_order",
-  "customer",
-  "vendor",
-  "remnant",
-  "check",
-  "visit_proof",
-]);
-
-function isEngineeringVaultFile(file: TenantFileMeta): boolean {
-  const kind = (file.linked_entity_kind ?? "").trim().toLowerCase();
-  return !NON_ENGINEERING_ENTITY_KINDS.has(kind);
-}
-
-function cadFilenameStem(filename: string): string {
-  const base = filename.trim().split("/").pop()?.split("\\").pop() ?? "";
-  const dotIdx = base.lastIndexOf(".");
-  return dotIdx > 0 ? base.slice(0, dotIdx) : base;
-}
-
-function matchesExplicitCadRef(file: TenantFileMeta, cadFileLower: string): boolean {
-  if (!cadFileLower) return false;
-  const fid = file.file_id.trim().toLowerCase();
-  const fname = file.filename.trim().toLowerCase();
-  const url = (file.url ?? "").trim().toLowerCase();
-  return fid === cadFileLower || fname === cadFileLower || (url !== "" && url === cadFileLower);
-}
-
-function isOwnedByDifferentPart(file: TenantFileMeta, partIdLower: string): boolean {
-  const linked = (file.linked_entity_id ?? "").trim().toLowerCase();
-  if (!linked || linked === partIdLower) return false;
-  const kind = (file.linked_entity_kind ?? "").trim().toLowerCase();
-  const ecoLower = (file.eco_id ?? "").trim().toLowerCase();
-  if (kind === "eco" || (ecoLower !== "" && linked === ecoLower)) return false;
-  return true;
-}
-
-function fileMatchesPartStrictly(
-  file: TenantFileMeta,
-  partIdLower: string,
-  cadFileLower = "",
-): boolean {
-  const linked = (file.linked_entity_id ?? "").trim().toLowerCase();
-  if (linked) {
-    if (linked === partIdLower) return true;
-    if (!isOwnedByDifferentPart(file, partIdLower) && matchesExplicitCadRef(file, cadFileLower)) {
-      return true;
-    }
-    return false;
-  }
-  const cadPartId = (
-    (file as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
-  )
-    .trim()
-    .toLowerCase();
-  if (cadPartId) {
-    return cadPartId === partIdLower;
-  }
-  if (matchesExplicitCadRef(file, cadFileLower)) {
-    return true;
-  }
-  return cadFilenameStem(file.filename).toLowerCase() === partIdLower;
-}
-
 function formatRevDisplay(rev?: string | null): string {
   const cleaned = (rev ?? "").trim();
   return cleaned ? `Rev ${cleaned}` : "—";
@@ -301,75 +229,6 @@ function extractAlloyLabel(raw: Record<string, unknown>): string {
   const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
   if (kind) return formatEnumLabel(kind);
   return "—";
-}
-
-/**
- * Resolves the CAD file strictly owned by `part`.
- */
-function findCadFileForPart(
-  part: StagePart | null,
-  cadFiles: TenantFileMeta[],
-): TenantFileMeta | null {
-  if (!part || cadFiles.length === 0) return null;
-  const partLower = part.id.trim().toLowerCase();
-  if (!partLower) return null;
-
-  const activeCadFiles = cadFiles.filter(
-    (f) => (f.pdm_state ?? "").trim().toLowerCase() !== "obsolete",
-  );
-  if (activeCadFiles.length === 0) return null;
-
-  const partRevLower = (part.revision ?? "").trim().toLowerCase();
-  const preferBest = (list: TenantFileMeta[]): TenantFileMeta => {
-    const isReleased = (f: TenantFileMeta) =>
-      (f.pdm_state ?? "").trim().toLowerCase() === "released";
-    const matchesRev = (f: TenantFileMeta) =>
-      partRevLower !== "" && (f.revision ?? "").trim().toLowerCase() === partRevLower;
-    return (
-      list.find((f) => matchesRev(f) && isReleased(f)) ??
-      list.find(isReleased) ??
-      list.find(matchesRev) ??
-      list[0]
-    );
-  };
-
-  // 1. Exact match on item cad_file (file_id, filename, or url) when not owned by another part
-  const cadFileLower = (part.cadFileName ?? "").trim().toLowerCase();
-  if (cadFileLower) {
-    const explicitMatches = activeCadFiles.filter(
-      (f) =>
-        matchesExplicitCadRef(f, cadFileLower) && !isOwnedByDifferentPart(f, partLower),
-    );
-    if (explicitMatches.length > 0) return preferBest(explicitMatches);
-  }
-
-  // 2. Direct linked_entity_id match (non-obsolete, preferring current revision and released state)
-  const linkedMatches = activeCadFiles.filter(
-    (f) => (f.linked_entity_id ?? "").trim().toLowerCase() === partLower,
-  );
-  if (linkedMatches.length > 0) return preferBest(linkedMatches);
-
-  // 3. Direct cad_part_id match on file metadata when not owned by another part
-  const cadPartMatches = activeCadFiles.filter((f) => {
-    if (isOwnedByDifferentPart(f, partLower)) return false;
-    const cadPartId = (
-      (f as TenantFileMeta & { cad_part_id?: string | null }).cad_part_id ?? ""
-    )
-      .trim()
-      .toLowerCase();
-    return cadPartId === partLower;
-  });
-  if (cadPartMatches.length > 0) return preferBest(cadPartMatches);
-
-  // 4. Exact filename stem match when linked_entity_id is absent
-  const stemMatches = activeCadFiles.filter(
-    (f) =>
-      !(f.linked_entity_id ?? "").trim() &&
-      cadFilenameStem(f.filename).toLowerCase() === partLower,
-  );
-  if (stemMatches.length > 0) return preferBest(stemMatches);
-
-  return null;
 }
 
 function formatStudioMass(
@@ -1313,6 +1172,9 @@ export function PartsStageView() {
     return best;
   }, [liveBoms, selectedPart]);
 
+  const studyBom = selectedPartBom ?? liveBoms.find(bom =>
+    bom.lines.some(line => line.component_item_id === selectedPart?.id && !line.is_by_product),
+  );
   const selectedPartActiveBomLines = useMemo(() => {
     if (!selectedPartBom) return [];
     const today = todayIsoDate();
@@ -2615,6 +2477,21 @@ export function PartsStageView() {
     </div>
   ) : null;
 
+  const previewChange = studyBom && (
+    <button type="button" className={inBrowserSample ? "btn studio-change" : "btn studio-action"}
+      aria-label="Preview change" title="Preview a change to this assembly" onClick={() => {
+        setCtxSelectedPartId(studyBom.parent_item_id);
+        emitNavHints({
+          "bomcad.materials.tab": "change",
+          "bomcad.materials.assembly": studyBom.id,
+          "bomcad.materials.component": selectedPartBom ? "" : selectedPart?.id ?? "",
+        });
+        navigate("eng.materials");
+      }}>
+      <GitBranch size={14} /><span className={inBrowserSample ? undefined : "studio-action-label"}>Preview change</span>
+    </button>
+  );
+
   return (
     <div className="studio-workspace" data-testid="parts-3d-studio">
       {/* Part identity and actions on top, view tabs below */}
@@ -2653,6 +2530,7 @@ export function PartsStageView() {
           </div>
 
           <div className="studio-bar-right">
+            {isLiveServerConnected && !inBrowserSample && previewChange}
             {inBrowserSample && <>
               <button type="button" className="btn btn-primary" onClick={() => openFile.current?.click()}>
                 Open model
@@ -2805,6 +2683,7 @@ export function PartsStageView() {
             </button>
             </>)}
           </div>
+          {inBrowserSample && previewChange}
         </div>
       </header>
 
@@ -3658,13 +3537,16 @@ export function PartsStageView() {
           <div style={{ flex: 1, minWidth: 0, overflowY: "auto", padding: "18px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
               <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>
-                Clearance &amp; Fit History · <span className="mono">{selectedPart?.id || "—"}</span>
+                Clearance &amp; Fit · <span className="mono">{selectedPart?.id || "—"}</span>
               </h2>
               <button type="button" className="btn btn-primary" onClick={() => handleHandoff("eng.fit")}>
                 <span>Run Fit &amp; Clash Scan</span>
                 <ArrowUpRight size={13} />
               </button>
             </div>
+            {activeLinkedFile && liveAuthenticated && (
+              <LinkedModelSpacing key={activeTenant + activeLinkedFile.file_id} file={activeLinkedFile} />
+            )}
 
             <div className="card">
               <div className="card-header">

@@ -50,3 +50,36 @@ export function draftsToEcoRoutingChanges(drafts: RoutingRedlineDraft[]): {
   }
   return { changes };
 }
+
+export type BomRedlineAction = "add" | "remove" | "change_qty" | "replace_part";
+
+export interface BomRedlineDraft {
+  action: BomRedlineAction;
+  part_id: string;
+  replacement_part_id: string;
+  qty_per: string;
+  unit: string;
+  note: string;
+}
+
+export function nextRevisionLabel(fromRev: string): string {
+  const trimmed = fromRev.trim().toUpperCase();
+  if (!trimmed) return "B";
+  if (/\d$/.test(trimmed)) {
+    return trimmed.replace(/\d+$/, digits => String(BigInt(digits) + 1n).padStart(digits.length, "0"));
+  }
+  const letters = /^([A-Z]*)([A-Y])(Z*)$/.exec(trimmed);
+  if (letters) return letters[1] + String.fromCharCode(letters[2].charCodeAt(0) + 1) + "A".repeat(letters[3].length);
+  return /^Z+$/.test(trimmed) ? "A".repeat(trimmed.length + 1) : "";
+}
+
+export interface ChangeProposal {
+  title: string;
+  reason: string;
+  effectiveDate: string;
+  toRevision: string;
+  redline?: BomRedlineDraft;
+}
+
+export const proposalKey = (tenant: string, company: string, part: string, revision: string) =>
+  ["assembly-change", tenant, company, part, revision] as const;
