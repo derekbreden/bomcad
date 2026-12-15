@@ -1270,7 +1270,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(screen.getByRole("tab", { name: /^Non-conformances/i })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tab", { name: /^Corrective actions/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /^Certificates & FAI$/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /^Inspection plans$/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /^Plans and gauges$/i })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("ncr-row-NCR-2026-001")).toBeInTheDocument();
     });

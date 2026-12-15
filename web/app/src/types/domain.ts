@@ -1748,6 +1748,7 @@ export interface CreateQualityGaugeRequest {
 }
 
 export interface QualityCharacteristicDto {
+  limits?: { minimum: string; maximum: string; unit: string };
   unit?: string;
   drawing_zone?: string;
   kind?: string;
@@ -2385,6 +2386,7 @@ export interface ConfigureVariantRequest {
 }
 
 export interface ConfigureVariantResponse {
+  description?: string;
   company: string;
   status: "verified" | "blocked_by_geometry" | "invalid_constraints" | string;
   family_id: string;

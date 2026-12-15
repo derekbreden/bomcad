@@ -403,6 +403,57 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
     })
     .unwrap();
 
+    let inspect = |body| json_req(Method::POST, "/api/tenants/qm-fresh/quality/inspections",
+        None, Some(&qa_cookie), Some(body));
+    let read_inspections = || json_req(Method::GET, "/api/tenants/qm-fresh/quality/inspections?company=QM01",
+        None, Some(&qa_cookie), None);
+    let certificate = |pdf: &str| json_req(Method::GET,
+        &format!("/api/tenants/qm-fresh/ops/work-orders/WO-9001/{pdf}.pdf?company=QM01"),
+        None, Some(&qa_cookie), None);
+    let (_, _, before) = send_json(&router, read_inspections()).await;
+    let sheet = &before["data"]["certificates"]["WO-9001"];
+    assert_eq!(sheet["ready"], false);
+    assert_eq!(sheet["drawing_plan"]["characteristics"][0]["id"], "BORE-1");
+    for measurements in [json!([]), json!([{
+        "characteristic_id":"BORE-1", "measured_value":"25.02", "gauge_id":"MIC-101"
+    }]), json!([{
+        "characteristic_id":"BORE-1", "measured_value":"25.02", "nominal_mm":"25", "tol_plus_mm":"0.05"
+    }])] {
+        let (status, _, response) = send_json(&router, inspect(json!({
+            "company":"QM01", "work_order_id":"WO-9001", "measurements":measurements
+        }))).await;
+        assert!(status.is_client_error(), "{response}");
+    }
+    let (st, _, other) = send_json(&router, inspect(json!({
+        "company":"QM01", "work_order_id":"WO-9001", "inspected_at":"2026-06-02",
+        "measurements":[{"characteristic_id":"BORE-1", "gauge_id":"MIC-101",
+            "measured_value":"25.08", "nominal_mm":"25", "tol_plus_mm":"0.1"}]
+    }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{other}");
+    assert_eq!(other["data"]["inspection"]["passed"], true);
+    for pdf in ["coc", "cert-packet"] {
+        let (st, _, response) = send_json(&router, certificate(pdf)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["error"]["code"], "COC_EVIDENCE_MISSING");
+        assert!(response["error"]["message"].as_str().unwrap().contains("#1"));
+    }
+
+    let limits = &sheet["drawing_plan"]["characteristics"][0]["limits"];
+    assert_eq!(limits, &json!({"minimum":"24.95","maximum":"25.05","unit":"mm"}));
+    for (reading, passed) in [("25.06", false), ("25.04", true)] {
+        let (status, _, result) = send_json(&router, inspect(json!({
+            "company":"QM01", "work_order_id":"WO-9001", "inspected_at":"2026-06-02",
+            "plan_id":sheet["drawing_plan"]["plan_id"],
+            "measurements":[{"characteristic_id":"BORE-1", "gauge_id":"MIC-101", "measured_value":reading}]
+        }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{result}");
+        assert_eq!(result["data"]["inspection"]["passed"], passed);
+        let (_, _, status) = send_json(&router, read_inspections()).await;
+        let summary = &status["data"]["certificates"]["WO-9001"];
+        assert_eq!(summary["ready"], passed, "{summary}");
+        assert_eq!(summary["measurement_count"], 2);
+    }
+
     let (st, _, r_plan) = send_json(
         &router,
         json_req(
@@ -445,7 +496,7 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{r_plans}");
-    assert_eq!(r_plans["data"]["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(r_plans["data"]["plans"].as_array().unwrap().len(), 3);
     assert_matches_openapi(
         &spec,
         "/api/tenants/{tenant}/quality/plans",
@@ -524,8 +575,14 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
     assert_eq!(st, StatusCode::OK, "{r_insp_list}");
     assert_eq!(
         r_insp_list["data"]["inspections"].as_array().unwrap().len(),
-        1
+        4
     );
+    assert_eq!(r_insp_list["data"]["certificates"]["WO-9001"]["ready"], true);
+    for pdf in ["coc", "cert-packet"] {
+        let (st, _, data) = common::send(&router, certificate(pdf)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&data));
+        assert!(data.starts_with(b"%PDF-"));
+    }
     assert_matches_openapi(
         &spec,
         "/api/tenants/{tenant}/quality/inspections",
@@ -555,6 +612,13 @@ async fn end_to_end_quality_management_planner_governance_and_live_overview() {
     assert_eq!(st, StatusCode::CREATED, "{r_ncr}");
     assert_eq!(r_ncr["data"]["ncr"]["opened_by_name"], "Quinn QA");
     assert_eq!(r_ncr["data"]["work_order_quality_hold_placed"], true);
+    let (_, _, held) = send_json(&router, read_inspections()).await;
+    assert_eq!(held["data"]["certificates"]["WO-9001"]["ready"], false);
+    for pdf in ["coc", "cert-packet"] {
+        let (st, _, response) = send_json(&router, certificate(pdf)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["error"]["code"], "COC_QUALITY_HOLD");
+    }
     let ncr_id = r_ncr["data"]["ncr"]["ncr_id"].as_str().unwrap().to_string();
     assert_matches_openapi(
         &spec,

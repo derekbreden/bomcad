@@ -2348,13 +2348,22 @@ pub(crate) fn quality_coc_status(tools: &Tools, arguments: &Map<String, Value>) 
             )
         })?;
 
-    let mut matching_insp_ids: BTreeSet<String> = BTreeSet::new();
+    let wo = list_all_master_safe::<WorkOrderRecord>(&resolved.db, &resolved.company)?
+        .into_iter()
+        .find(|wo| wo.id == work_order_id)
+        .ok_or_else(|| ToolResult::error(
+            format!("Work order {work_order_id} was not found."),
+            "Choose a work order in this company.",
+        ))?;
+    let sheet = bomcad_quality::service::certification::InspectionSheet::read(
+        &resolved.db, &qm, (&wo).into(),
+    ).map_err(|e| ToolResult::error(e.to_string(), "Check the work order and its drawing."))?;
+
     let matching_inspections: Vec<Value> = qm
         .inspections()
         .values()
         .filter(|insp| insp.work_order_id.as_deref() == Some(work_order_id))
         .map(|insp| {
-            matching_insp_ids.insert(insp.id.clone());
             json!({
                 "inspection_id": insp.id,
                 "part_id": insp.part_id.as_str(),
@@ -2372,9 +2381,11 @@ pub(crate) fn quality_coc_status(tools: &Tools, arguments: &Map<String, Value>) 
         .ncrs()
         .values()
         .filter(|n| {
-            n.inspection_record_id
-                .as_ref()
-                .is_some_and(|iid| matching_insp_ids.contains(iid))
+            n.status == bomcad_quality::NcrStatus::Open && (
+                n.work_order_id.as_deref() == Some(work_order_id)
+                || n.inspection_record_id.as_deref().and_then(|id| qm.inspection(id))
+                    .is_some_and(|record| record.work_order_id.as_deref() == Some(work_order_id))
+            )
         })
         .map(|n| {
             json!({
@@ -2386,46 +2397,26 @@ pub(crate) fn quality_coc_status(tools: &Tools, arguments: &Map<String, Value>) 
         })
         .collect();
 
-    match qm.validate_coc_readiness(work_order_id) {
-        Ok(report) => Ok(ToolResult::Json(json!({
-            "company": resolved.company.as_str(),
-            "tenant_slug": resolved.tenant_slug,
-            "work_order_id": work_order_id,
-            "ready": true,
-            "status": "ready",
-            "error_code": Value::Null,
-            "reason": Value::Null,
-            "report": report,
-            "inspections": matching_inspections,
-            "ncrs": open_ncrs,
-            "registered_gauges": qm.gauge_registry().len(),
-        }))),
-        Err(err) => {
-            let msg = err.to_string();
-            let error_code = if msg.contains("COC_EVIDENCE_MISSING") {
-                "COC_EVIDENCE_MISSING"
-            } else if msg.contains("COC_INSPECTION_FAILED") {
-                "COC_INSPECTION_FAILED"
-            } else if msg.contains("COC_GAUGE_EXPIRED") {
-                "COC_GAUGE_EXPIRED"
-            } else {
-                "COC_BLOCKED"
-            };
-            Ok(ToolResult::Json(json!({
-                "company": resolved.company.as_str(),
-                "tenant_slug": resolved.tenant_slug,
-                "work_order_id": work_order_id,
-                "ready": false,
-                "status": "blocked",
-                "error_code": error_code,
-                "reason": msg,
-                "report": Value::Null,
-                "inspections": matching_inspections,
-                "ncrs": open_ncrs,
-                "registered_gauges": qm.gauge_registry().len(),
-            })))
-        }
-    }
+    let ready = sheet.blocked.is_none();
+    let report = if ready {
+        Some(bomcad_quality::validate_coc_readiness(&sheet.inspections, work_order_id)
+            .map_err(|e| ToolResult::error(e.to_string(), "Check the recorded measurements."))?)
+    } else {
+        None
+    };
+    Ok(ToolResult::Json(json!({
+        "company": resolved.company.as_str(),
+        "tenant_slug": resolved.tenant_slug,
+        "work_order_id": work_order_id,
+        "ready": ready,
+        "status": if ready { "ready" } else { "blocked" },
+        "error_code": sheet.blocked.as_ref().map(|b| b.0),
+        "reason": sheet.blocked.as_ref().map(|b| &b.1),
+        "report": report,
+        "inspections": matching_inspections,
+        "ncrs": open_ncrs,
+        "registered_gauges": qm.gauge_registry().len(),
+    })))
 }
 
 // ============================================================================

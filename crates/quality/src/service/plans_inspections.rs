@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 
 use crate::{
     AttributeMeasurement, Characteristic, CharacteristicKind, DigitalCheckEvidence,
-    DigitalCheckKind, InspectionPlan, InspectionPlanId, InspectionRecord, PassFailVerdict,
-    PhysicalMeasurement, RecordInspectionInput,
+    DigitalCheckKind, InspectionPlan, InspectionPlanId, InspectionRecord, PhysicalMeasurement,
+    RecordInspectionInput,
 };
 
+use super::certification::{InspectionSheet, drawing_characteristic};
 use super::{
     EVENT_PLAN_REGISTERED, FlexDecimal, QUALITY_WRITER_ID, QualityCaller, QualityError,
     QualityOutcome, QualityResult, default_plant, enforce_quality_or_eng_write,
@@ -167,123 +168,6 @@ pub struct CreateInspectionBody {
     pub digital_checks: Vec<DigitalCheckEvidence>,
 }
 
-fn parse_first_decimal_token(s: &str) -> Option<Decimal> {
-    let mut start: Option<usize> = None;
-    let mut end: Option<usize> = None;
-    let mut seen_dot = false;
-    for (idx, ch) in s.char_indices() {
-        if start.is_none() {
-            if ch.is_ascii_digit() {
-                start = Some(idx);
-                end = Some(idx + ch.len_utf8());
-            }
-        } else if ch.is_ascii_digit() {
-            end = Some(idx + ch.len_utf8());
-        } else if ch == '.' && !seen_dot {
-            seen_dot = true;
-            end = Some(idx + ch.len_utf8());
-        } else {
-            break;
-        }
-    }
-    let slice = s.get(start?..end?)?;
-    slice.trim_end_matches('.').parse::<Decimal>().ok()
-}
-
-fn characteristic_from_drawing_balloon(
-    b: &DrawingBalloonRow,
-    seen_ids: &mut BTreeSet<String>,
-) -> Characteristic {
-    let base_id = b
-        .characteristic_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("B{}", b.balloon_no));
-    let mut ch_id = base_id.clone();
-    let mut suffix = 2u32;
-    while !seen_ids.insert(ch_id.clone()) {
-        ch_id = format!("{base_id}-{suffix}");
-        suffix += 1;
-    }
-
-    let label = b.label.trim();
-    let lower = label.to_ascii_lowercase();
-    let kind = if label.contains('Ø')
-        || label.contains('ø')
-        || lower.contains("dia")
-        || lower.contains("bore")
-    {
-        CharacteristicKind::Diameter
-    } else if lower.contains("ra ") || lower.starts_with("ra") || lower.contains("surface finish") {
-        CharacteristicKind::SurfaceFinishRa
-    } else if lower.contains("thread")
-        || lower.contains("unc")
-        || lower.contains("unf")
-        || lower.contains("go/no-go")
-    {
-        CharacteristicKind::ThreadPlugGoNoGo
-    } else if lower.contains("true position") || lower.contains("tp ") {
-        CharacteristicKind::TruePositionGdt
-    } else if lower.contains("flatness") {
-        CharacteristicKind::FlatnessGdt
-    } else if lower.contains("perpendicular") || lower.contains("perp") {
-        CharacteristicKind::PerpendicularityGdt
-    } else if lower.contains("runout") {
-        CharacteristicKind::RunoutGdt
-    } else {
-        CharacteristicKind::LinearDimension
-    };
-
-    let unit = if lower.contains(" in") || lower.ends_with("in") || label.contains('"') {
-        Unit::In
-    } else {
-        Unit::Mm
-    };
-
-    let (nominal, upper_tol, lower_tol) = if let Some((lhs, rhs)) = label
-        .split_once('±')
-        .or_else(|| label.split_once("+/-"))
-        .or_else(|| label.split_once("+-"))
-    {
-        let nom = parse_first_decimal_token(lhs).unwrap_or(Decimal::ZERO);
-        let tol = parse_first_decimal_token(rhs)
-            .map(|d| d.abs())
-            .unwrap_or_else(|| Decimal::new(5, 2));
-        (nom, tol, -tol)
-    } else {
-        let nom = parse_first_decimal_token(label).unwrap_or(Decimal::ZERO);
-        let default_tol = if unit == Unit::In {
-            Decimal::new(5, 3)
-        } else {
-            Decimal::new(5, 2)
-        };
-        (nom, default_tol, -default_tol)
-    };
-
-    Characteristic {
-        id: ch_id,
-        name: if label.is_empty() {
-            format!("Balloon #{}", b.balloon_no)
-        } else {
-            label.to_string()
-        },
-        kind,
-        nominal,
-        lower_tol,
-        upper_tol,
-        unit,
-        critical: lower.contains("critical") || lower.contains("ctq") || lower.contains("key"),
-        measurement_method: Some("Drawing balloon callout".to_string()),
-        datum_refs: Vec::new(),
-        drawing_zone: Some(format!(
-            "Balloon #{} (P{} @{:.0}%,{:.0}%)",
-            b.balloon_no, b.page, b.x_pct, b.y_pct
-        )),
-    }
-}
-
 pub fn list_plans(
     db: &TenantDb,
     caller: &QualityCaller,
@@ -416,10 +300,13 @@ pub fn create_plan(
         Vec::new()
     };
     for balloon in &drawing_balloons {
-        characteristics.push(characteristic_from_drawing_balloon(
-            balloon,
-            &mut seen_char_ids,
-        ));
+        let ch = drawing_characteristic(balloon, &mut seen_char_ids).ok_or_else(|| {
+            QualityError::Validation(format!(
+                "Balloon #{} needs a dimension and tolerance or a link to an inspection plan.",
+                balloon.balloon_no
+            ))
+        })?;
+        characteristics.push(ch);
         imported_balloon_count += 1;
     }
 
@@ -486,14 +373,28 @@ pub fn list_inspections(
     let mut records: Vec<&InspectionRecord> = qe
         .inspections()
         .values()
-        .filter(|rec| caller.actor.can_access_scope(&rec.company, Some(&rec.plant)))
+        .filter(|rec| {
+            caller
+                .actor
+                .can_access_scope(&rec.company, Some(&rec.plant))
+        })
         .filter(|rec| wo_filter.is_none_or(|wo| rec.work_order_id.as_deref() == Some(wo)))
         .collect();
     records.sort_by(|a, b| b.inspected_at.cmp(&a.inspected_at).then(a.id.cmp(&b.id)));
 
     let inspections: Vec<Value> = records.into_iter().map(serialize_inspection).collect();
+    let mut certificates = BTreeMap::new();
+    for wo in super::list_all_master::<WorkOrderRecord>(db, &company)? {
+        if caller.actor.can_access_scope(&company, Some(&wo.plant_id))
+            && wo_filter.is_none_or(|id| wo.id == id)
+        {
+            let sheet = InspectionSheet::read(db, &qe, (&wo).into())?;
+            certificates.insert(wo.id, sheet.summary());
+        }
+    }
     Ok(json!({
         "company": company.as_str(),
+        "certificates": certificates,
         "inspections": inspections,
     }))
 }
@@ -520,14 +421,41 @@ pub fn record_inspection(
     } else {
         None
     };
-    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let plant = match req
+        .plant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(p) => PlantId::new(p),
         None => match wo_rec.as_ref().map(|w| w.plant_id.clone()) {
             Some(p) => p,
             None => default_plant(db, &company, None)?,
         },
     };
-    let mut actor = enforce_quality_or_eng_write(caller, &company, Some(&plant))?;
+    let actor = enforce_quality_or_eng_write(caller, &company, Some(&plant))?;
+    if let Some(wo) = &wo_rec
+        && (wo.company != company || wo.plant_id != plant)
+    {
+        return Err(QualityError::Validation(format!(
+            "Work order {} belongs to a different company or plant.",
+            wo.id
+        )));
+    }
+    if req.measurements.is_empty() && req.attribute_measurements.is_empty() {
+        return Err(QualityError::Validation(
+            "Enter the inspection results before saving.".into(),
+        ));
+    }
+    if req
+        .inspector_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty() && id != actor.id && id != caller.display_name)
+    {
+        return Err(QualityError::Validation(
+            "Sign in as the person who made the inspection.".into(),
+        ));
+    }
 
     let mut qe = hydrate_quality_engine(db, &company, QUALITY_WRITER_ID)?;
     let gauge_meta = load_gauge_meta(db, &company)?;
@@ -537,22 +465,36 @@ pub fn record_inspection(
         || raw_plan_id.eq_ignore_ascii_case("PLAN-ADHOC")
         || raw_plan_id.to_ascii_uppercase().starts_with("PLAN-ADHOC-");
 
-    let mut attribute_measurements = req.attribute_measurements;
+    let attribute_measurements = req.attribute_measurements;
     let mut materialized_plan: Option<InspectionPlan> = None;
 
-    let (plan_id, plan) = if !raw_plan_id.is_empty()
+    let (plan_id, plan) = if let Some(wo) = &wo_rec
+        && raw_plan_id == format!("IP-DWG-{}", wo.id)
+    {
+        let plan = InspectionSheet::read(db, &qe, wo.into())?
+            .drawing_plan
+            .filter(|p| p.id.as_str() == raw_plan_id)
+            .ok_or_else(|| {
+                QualityError::Validation(
+                    "The drawing changed. Reopen the inspection to check its requirements.".into(),
+                )
+            })?;
+        if qe.plan(&plan.id) != Some(&plan) {
+            materialized_plan = Some(plan.clone());
+        }
+        (plan.id.clone(), plan)
+    } else if !raw_plan_id.is_empty()
         && let Some(existing) = qe.plan(&InspectionPlanId::new(raw_plan_id)).cloned()
     {
         (existing.id.clone(), existing)
     } else if is_adhoc_request {
-        let adhoc_plan_id = if raw_plan_id.is_empty()
-            || raw_plan_id.eq_ignore_ascii_case("PLAN-ADHOC")
-        {
-            let seq = db.next_sequence(&format!("PLAN-ADHOC-{}", company.as_str()))?;
-            InspectionPlanId::new(format!("PLAN-ADHOC-{seq:04}"))
-        } else {
-            InspectionPlanId::new(raw_plan_id)
-        };
+        let adhoc_plan_id =
+            if raw_plan_id.is_empty() || raw_plan_id.eq_ignore_ascii_case("PLAN-ADHOC") {
+                let seq = db.next_sequence(&format!("PLAN-ADHOC-{}", company.as_str()))?;
+                InspectionPlanId::new(format!("PLAN-ADHOC-{seq:04}"))
+            } else {
+                InspectionPlanId::new(raw_plan_id)
+            };
         let part_id = req
             .part_id
             .as_deref()
@@ -587,33 +529,25 @@ pub fn record_inspection(
                 Some(u) => Unit::parse(u)?,
                 None => Unit::Mm,
             };
-            let measured_val = m.measured_value.parse("measured_value")?;
-            let mut nominal = match m.nominal_mm.as_ref() {
-                Some(n) => n.parse("nominal_mm")?,
-                None => measured_val,
+            let missing_limits = || {
+                QualityError::Validation(format!(
+                    "Enter the nominal dimension and tolerances for {ch_id}, or select an inspection plan."
+                ))
             };
-            let (lower_tol, upper_tol) = if m.tol_plus_mm.is_some()
-                || m.tol_minus_mm.is_some()
-                || m.lower_tol.is_some()
-            {
-                let upper = match m.tol_plus_mm.as_ref() {
-                    Some(v) => v.parse("tol_plus_mm")?.abs(),
-                    None => Decimal::new(1, 1),
-                };
-                let lower = if let Some(lt) = m.lower_tol.as_ref() {
-                    let v = lt.parse("lower_tol")?;
-                    if v > Decimal::ZERO { -v } else { v }
-                } else if let Some(tm) = m.tol_minus_mm.as_ref() {
-                    -tm.parse("tol_minus_mm")?.abs()
-                } else {
-                    -upper
-                };
-                (lower, upper)
-            } else if m.passed == Some(false) && m.nominal_mm.is_none() {
-                nominal = measured_val + Decimal::ONE;
-                (Decimal::new(-1, 1), Decimal::new(1, 1))
-            } else {
-                (Decimal::new(-5, 2), Decimal::new(5, 2))
+            let nominal = m
+                .nominal_mm
+                .as_ref()
+                .ok_or_else(missing_limits)?
+                .parse("nominal")?;
+            let upper_tol = m
+                .tol_plus_mm
+                .as_ref()
+                .ok_or_else(missing_limits)?
+                .parse("upper tolerance")?
+                .abs();
+            let lower_tol = match m.lower_tol.as_ref().or(m.tol_minus_mm.as_ref()) {
+                Some(v) => -v.parse("lower tolerance")?.abs(),
+                None => -upper_tol,
             };
             let label = m
                 .label
@@ -638,24 +572,6 @@ pub fn record_inspection(
             }
         }
 
-        if characteristics.is_empty() {
-            characteristics.push(Characteristic::visual_finish(
-                "VISUAL-1",
-                "Ad-Hoc Visual & Dimensional Verification",
-                "Ad-hoc inspection sign-off",
-            ));
-            attribute_measurements.push(AttributeMeasurement {
-                characteristic_id: "VISUAL-1".to_string(),
-                sample_no: 1,
-                verdict: PassFailVerdict {
-                    passed: true,
-                    gauge_used: "VISUAL".to_string(),
-                    note: "Ad-hoc inspection sign-off".to_string(),
-                },
-                gauge_id: None,
-            });
-        }
-
         let adhoc_plan = InspectionPlan {
             id: adhoc_plan_id.clone(),
             part_id: part_id.clone(),
@@ -667,19 +583,6 @@ pub fn record_inspection(
             atex_certificate_ref: None,
         };
         adhoc_plan.validate()?;
-        qe.register_plan(adhoc_plan.clone())?;
-
-        let plan_env = EventEnvelope::new(
-            company.clone(),
-            Some(plant.clone()),
-            &caller.actor.id,
-            QUALITY_WRITER_ID,
-            "qm",
-            adhoc_plan.id.as_str(),
-            EVENT_PLAN_REGISTERED,
-            json!({ "plan": adhoc_plan }),
-        );
-        db.append(&[plan_env])?;
         materialized_plan = Some(adhoc_plan.clone());
         (adhoc_plan_id, adhoc_plan)
     } else {
@@ -688,7 +591,14 @@ pub fn record_inspection(
         )));
     };
 
-    let was_adhoc_materialized = materialized_plan.is_some();
+    if let Some(wo) = &wo_rec
+        && (plan.part_id != wo.item_id || plan.revision != wo.revision)
+    {
+        return Err(QualityError::Validation(format!(
+            "Choose an inspection plan for {} Rev {} on {}.",
+            wo.item_id, wo.revision, wo.id
+        )));
+    }
 
     if let Some(req_part) = req
         .part_id
@@ -698,7 +608,7 @@ pub fn record_inspection(
         && req_part != plan.part_id.as_str()
     {
         return Err(QualityError::Validation(format!(
-            "part_id '{req_part}' does not match inspection plan '{}' part '{}'",
+            "Part {req_part} does not match plan {} for {}.",
             plan.id, plan.part_id
         )));
     }
@@ -710,10 +620,12 @@ pub fn record_inspection(
 
     let mut measurements = Vec::with_capacity(req.measurements.len());
     let mut sample_counters: BTreeMap<String, u32> = BTreeMap::new();
-    let mut any_gauge_referenced = false;
+    qe.set_require_registered_gauges(
+        !req.measurements.is_empty() || !qe.gauge_registry().is_empty(),
+    );
 
     for (idx, m) in req.measurements.into_iter().enumerate() {
-        let ch_id = if m.characteristic_id.trim().is_empty() && was_adhoc_materialized {
+        let ch_id = if m.characteristic_id.trim().is_empty() && is_adhoc_request {
             format!("DIM-{}", idx + 1)
         } else {
             m.characteristic_id.trim().to_string()
@@ -727,11 +639,12 @@ pub fn record_inspection(
             .characteristic(&ch_id)
             .map(|c| c.unit)
             .unwrap_or(Unit::Mm);
-        let unit = match m.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(u) => Unit::parse(u)?,
-            None => default_unit,
-        };
         let val = m.measured_value.parse("measured_value")?;
+        let (val, unit) = match m.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some("µm" | "μm" | "um") => (val / Decimal::from(1000), Unit::Mm),
+            Some(u) => (val, Unit::parse(u)?),
+            None => (val, default_unit),
+        };
         let counter = sample_counters.entry(ch_id.clone()).or_insert(0);
         *counter += 1;
         let sample_no = m.sample_no.unwrap_or(*counter);
@@ -742,22 +655,35 @@ pub fn record_inspection(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        if let Some(ref gid) = gauge_id {
-            any_gauge_referenced = true;
-            if gauge_meta
+        let Some(ref gid) = gauge_id else {
+            return Err(QualityError::Validation(format!(
+                "Select the gauge used for {ch_id}."
+            )));
+        };
+        if gauge_meta
+            .get(gid)
+            .and_then(|gm| gm.calibrated_on)
+            .is_some_and(|date| date > inspected_at)
+            && qe
+                .gauge_registry()
                 .get(gid)
-                .and_then(|gm| gm.status.as_deref())
-                .is_some_and(|s| s.eq_ignore_ascii_case("out_of_service"))
-            {
-                return Err(QualityError::Custom {
-                    status_code: 422,
-                    code: "GAUGE_OUT_OF_SERVICE",
-                    message: format!(
-                        "gauge '{gid}' is marked out_of_service and cannot record measurements"
-                    ),
-                    details: json!({ "gauge_id": gid }),
-                });
-            }
+                .is_some_and(|g| !g.is_expired_on(inspected_at))
+        {
+            return Err(QualityError::Validation(format!(
+                "Gauge {gid} was calibrated after the inspection date."
+            )));
+        }
+        if gauge_meta
+            .get(gid)
+            .and_then(|gm| gm.status.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case("out_of_service"))
+        {
+            return Err(QualityError::Custom {
+                status_code: 422,
+                code: "GAUGE_OUT_OF_SERVICE",
+                message: format!("Gauge {gid} is out of service. Choose a calibrated gauge."),
+                details: json!({ "gauge_id": gid }),
+            });
         }
 
         measurements.push(PhysicalMeasurement {
@@ -771,8 +697,12 @@ pub fn record_inspection(
     }
 
     for am in &attribute_measurements {
-        if let Some(gid) = am.gauge_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            any_gauge_referenced = true;
+        if let Some(gid) = am
+            .gauge_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if gauge_meta
                 .get(gid)
                 .and_then(|gm| gm.status.as_deref())
@@ -781,17 +711,11 @@ pub fn record_inspection(
                 return Err(QualityError::Custom {
                     status_code: 422,
                     code: "GAUGE_OUT_OF_SERVICE",
-                    message: format!(
-                        "gauge '{gid}' is marked out_of_service and cannot record measurements"
-                    ),
+                    message: format!("Gauge {gid} is out of service. Choose a calibrated gauge."),
                     details: json!({ "gauge_id": gid }),
                 });
             }
         }
-    }
-
-    if any_gauge_referenced || (!was_adhoc_materialized && !qe.gauge_registry().is_empty()) {
-        qe.set_require_registered_gauges(true);
     }
 
     let inspection_id = match req
@@ -806,15 +730,6 @@ pub fn record_inspection(
             format!("INSP-{}-{seq:04}", inspected_at.format("%Y"))
         }
     };
-
-    if let Some(insp) = req
-        .inspector_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        actor.id = insp.to_string();
-    }
 
     let input = RecordInspectionInput {
         id: inspection_id,
@@ -857,7 +772,13 @@ pub fn record_inspection(
         measurements,
     };
 
-    let out = qe.record_inspection_with_attributes(db, &actor, input, attribute_measurements)?;
+    let out = qe.record_with_plan(
+        db,
+        &actor,
+        input,
+        attribute_measurements,
+        materialized_plan.as_ref(),
+    )?;
 
     Ok(QualityOutcome {
         data: json!({

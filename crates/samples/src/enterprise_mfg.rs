@@ -137,7 +137,7 @@ pub fn build_valve_assy_drawing_pdf_bytes() -> Vec<u8> {
     append_pdf_text(&mut stream, "F1", 8.0, 666.0, 581.5, "4");
 
     // Front orthographic schematic of MHC-VALVE-ASSY.
-    append_pdf_text(&mut stream, "F2", 10.0, 140.0, 535.0, "FRONT VIEW - SCALE 1:1");
+    append_pdf_text(&mut stream, "F2", 10.0, 140.0, 535.0, "FRONT VIEW - NOT TO SCALE");
     stream.push_str("1.5 w\n");
     // Subplate base flange.
     stream.push_str("145 240 270 28 re S\n");
@@ -1745,6 +1745,79 @@ mod tests {
         assert_eq!(balloons[0].balloon_no, 1);
         assert_eq!(balloons[1].balloon_no, 2);
         assert_eq!(balloons[2].balloon_no, 3);
+
+        use bomcad_quality::service::{QualityCaller, ListInspectionsQuery, create_gauge, list_inspections, record_inspection};
+        let caller = QualityCaller {
+            actor: Actor::system_admin("owner-1"),
+            user_id: "owner-1".into(),
+            display_name: "Kelly Engineer".into(),
+            is_agent: false,
+        };
+        let sheet = || {
+            let list = list_inspections(&db, &caller, &ListInspectionsQuery {
+                company: Some("MH01".into()),
+                work_order_id: Some("WO-MH-3001".into()),
+            }).unwrap();
+            list["certificates"]["WO-MH-3001"].clone()
+        };
+        let plan = sheet()["drawing_plan"].clone();
+        let features = plan["characteristics"].as_array().unwrap();
+        assert_eq!(features.len(), 3);
+        assert_eq!(features[0]["limits"], json!({"minimum":"129.95", "maximum":"130.05", "unit":"mm"}));
+        assert_eq!(features[1]["limits"], json!({"minimum":"35.98", "maximum":"36.02", "unit":"mm"}));
+        assert_eq!(features[2]["limits"], json!({"minimum":"0", "maximum":"0.8", "unit":"µm"}));
+
+        for (id, name) in [("CMM", "Coordinate measuring machine"), ("RA", "Profilometer")] {
+            let request = serde_json::from_value(json!({
+                "company": "MH01", "gauge_id": id, "name": name, "serial_no": format!("SN-{id}"),
+                "calibrated_on":"2026-05-01", "calibration_due":"2027-05-01"
+            })).unwrap();
+            create_gauge(&db, &caller, request).unwrap();
+        }
+        for (finish, passed) in [("0.81", false), ("0.75", true)] {
+            let request = serde_json::from_value(json!({
+                "company":"MH01", "work_order_id":"WO-MH-3001", "plan_id": plan["plan_id"],
+                "inspected_at":"2026-06-15", "measurements":[
+                    {"characteristic_id":"CH-VALVE-LEN","measured_value":"130.04","gauge_id":"CMM"},
+                    {"characteristic_id":"CH-SPOOL-BORE","measured_value":"35.99","gauge_id":"CMM"},
+                    {"characteristic_id":"CH-SPOOL-RA","measured_value":finish,"unit":"µm","gauge_id":"RA"}
+                ]
+            })).unwrap();
+            let result = record_inspection(&db, &caller, request).unwrap();
+            assert_eq!(result.data["inspection"]["passed"], passed);
+            let status = sheet();
+            assert_eq!(status["ready"], passed, "{status}");
+            assert_eq!(status["measurement_count"], 3);
+        }
+
+        use bomcad_ops::service::{OpsCaller, work_orders::{ListWorkOrdersQuery, list_work_orders}};
+        use bomcad_quality::service::{open_ncr, disposition_ncr};
+        let held = || {
+            let query = ListWorkOrdersQuery {
+                company: Some("MH01".into()),
+                plant: None,
+                status: Some("on_hold".into()),
+            };
+            let actor = OpsCaller { actor: &caller.actor, is_agent: false };
+            let list = list_work_orders(&db, actor, &query).unwrap();
+            list["work_orders"].as_array().unwrap().iter().any(|wo| wo["id"] == "WO-MH-3001")
+        };
+        assert!(!held());
+        let defect = serde_json::from_value(json!({
+            "company": "MH01", "work_order_id": "WO-MH-3001", "part_id": "MHC-VALVE-ASSY",
+            "severity": "major", "description": "Damaged thread on outlet port"
+        })).unwrap();
+        let ncr = open_ncr(&db, &caller, &[], defect).unwrap();
+        let id = ncr.data["ncr"]["ncr_id"].as_str().unwrap();
+        assert!(held());
+        let status = sheet();
+        assert_eq!(status["open_ncr_id"], id);
+        assert_eq!(status["ready"], false);
+        let disposition = serde_json::from_value(json!({
+            "company": "MH01", "disposition": "rework", "rationale": "Restore thread and reinspect outlet"
+        })).unwrap();
+        disposition_ncr(&db, &caller, &[], id, disposition).unwrap();
+        assert!(!held());
     }
 
     #[test]

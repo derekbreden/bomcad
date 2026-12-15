@@ -3313,6 +3313,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         wc_names.insert(wc.id, wc.name);
     }
     let traveler_ctx = TravelerContext {
+        on_hold: false,
+        is_rush: false,
         facility_name: "Home Soda Machine Workshop".into(),
         part_description: "Soda machine · as shipped (Batch 25 Production Run)".into(),
         part_dimensions: Some(PartDimensionsMm {
@@ -3677,6 +3679,8 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
         &wo,
         &routing,
         &TravelerContext {
+            on_hold: false,
+            is_rush: false,
             facility_name: "Synthetic Shop".into(),
             part_description: "Synthetic Batch 25 Unit".into(),
             part_dimensions: None,

@@ -1,4 +1,4 @@
-//! Shop-floor QR Production Traveler and Warehouse Pick List / Kitting Sheet PDFs.
+//! Shop-floor Production Traveler and Warehouse Pick List / Kitting Sheet PDFs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,7 +63,7 @@ pub fn render_traveler(
     let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
     let branding = company_branding_from_master(db, &company)?;
 
-    let (work_order, master_wo_opt): (WorkOrder, Option<WorkOrderRecord>) = {
+    let (work_order, master_wo_opt, on_hold) = {
         {
             let wo_id_str = req.work_order_id.trim();
             if wo_id_str.is_empty() {
@@ -71,12 +71,15 @@ pub fn render_traveler(
             }
             let wo_id = WorkOrderId::new(wo_id_str);
             let mut ops = OpsEngine::new("docs-traveler");
-            let _ = ops.replay_orders_from_store(db, Some(&company));
+            ops.replay_orders_from_store(db, Some(&company))?;
             let master_wo = db.with_reader(|conn| {
                 Ok(MasterStore::get::<WorkOrderRecord>(conn, wo_id_str)?.map(|s| s.data))
             })?;
             if let Some(live_wo) = ops.work_order(&wo_id).cloned() {
-                (live_wo, master_wo)
+                let on_hold = ops.on_quality_hold(&wo_id)
+                    || ops.eco_hold_for(&wo_id).is_some()
+                    || master_wo.as_ref().is_some_and(|w| w.status == MasterWorkOrderStatus::OnHold);
+                (live_wo, master_wo, on_hold)
             } else if let Some(rec) = master_wo {
                 if rec.company != company {
                     return Err(DocsError::NotFound(format!(
@@ -130,7 +133,8 @@ pub fn render_traveler(
                     variance_posted: Decimal::ZERO,
                     wip_functional_balance: Decimal::ZERO,
                 };
-                (synthesized, Some(rec))
+                let on_hold = rec.status == MasterWorkOrderStatus::OnHold;
+                (synthesized, Some(rec), on_hold)
             } else {
                 return Err(DocsError::NotFound(format!(
                     "work order '{wo_id_str}' not found"
@@ -237,6 +241,10 @@ pub fn render_traveler(
                 }
             }
             TravelerContext {
+                on_hold,
+                is_rush: master_wo_opt.as_ref().is_some_and(|w| {
+                    w.is_rush || w.priority.eq_ignore_ascii_case("rush")
+                }),
                 facility_name: branding.legal_name,
                 part_description: item_name,
                 part_dimensions: None,

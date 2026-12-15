@@ -136,6 +136,7 @@ pub struct QualityEngine {
     gauges: GaugeRegistry,
     require_registered_gauges: bool,
     inspections: BTreeMap<String, InspectionRecord>,
+    inspection_order: Vec<String>,
     ncrs: BTreeMap<NcrId, Ncr>,
     capas: BTreeMap<CapaId, Capa>,
     journal_seq: u64,
@@ -149,6 +150,7 @@ impl QualityEngine {
             gauges: GaugeRegistry::new(),
             require_registered_gauges: false,
             inspections: BTreeMap::new(),
+            inspection_order: Vec::new(),
             ncrs: BTreeMap::new(),
             capas: BTreeMap::new(),
             journal_seq: 0,
@@ -237,6 +239,10 @@ impl QualityEngine {
         self.inspections.get(id)
     }
 
+    pub(crate) fn inspections_in_recording_order(&self) -> impl Iterator<Item = &InspectionRecord> {
+        self.inspection_order.iter().filter_map(|id| self.inspections.get(id))
+    }
+
     pub fn inspections(&self) -> &BTreeMap<String, InspectionRecord> {
         &self.inspections
     }
@@ -304,6 +310,17 @@ impl QualityEngine {
         input: RecordInspectionInput,
         attribute_measurements: Vec<AttributeMeasurement>,
     ) -> ErpResult<InspectionOutcome> {
+        self.record_with_plan(store, actor, input, attribute_measurements, None)
+    }
+
+    pub(crate) fn record_with_plan(
+        &mut self,
+        store: &dyn EventStore,
+        actor: &Actor,
+        input: RecordInspectionInput,
+        attribute_measurements: Vec<AttributeMeasurement>,
+        new_plan: Option<&InspectionPlan>,
+    ) -> ErpResult<InspectionOutcome> {
         Authorizer::check(
             actor,
             Permission::ManageQuality,
@@ -316,7 +333,7 @@ impl QualityEngine {
                 input.id
             )));
         }
-        let plan = self.plans.get(&input.plan_id).ok_or_else(|| {
+        let plan = new_plan.or_else(|| self.plans.get(&input.plan_id)).ok_or_else(|| {
             ErpError::NotFound(format!("inspection plan '{}' not found", input.plan_id))
         })?;
 
@@ -344,7 +361,25 @@ impl QualityEngine {
         if let Some(sha) = &record.git_commit {
             ev = ev.with_git_commit(sha.clone());
         }
-        let appended = store.append(&[ev])?;
+        let mut batch = Vec::new();
+        if let Some(plan) = new_plan {
+            batch.push(EventEnvelope::new(
+                record.company.clone(),
+                Some(record.plant.clone()),
+                &actor.id,
+                &self.writer_id,
+                "qm",
+                plan.id.as_str(),
+                crate::service::EVENT_PLAN_REGISTERED,
+                serde_json::json!({ "plan": plan }),
+            ));
+        }
+        batch.push(ev);
+        let appended = store.append(&batch)?;
+        if let Some(plan) = new_plan {
+            self.plans.insert(plan.id.clone(), plan.clone());
+        }
+        self.inspection_order.push(record.id.clone());
         self.inspections.insert(record.id.clone(), record.clone());
 
         Ok(InspectionOutcome {
@@ -1011,6 +1046,7 @@ impl QualityEngine {
             company: company.cloned(),
             ..Default::default()
         })?;
+        let mut inspection_order = Vec::new();
         let mut inspections: BTreeMap<String, InspectionRecord> = BTreeMap::new();
         let mut gauges = GaugeRegistry::new();
         let mut ncrs: BTreeMap<NcrId, Ncr> = BTreeMap::new();
@@ -1024,6 +1060,22 @@ impl QualityEngine {
                 continue;
             }
             match ev.event_type.as_str() {
+                crate::service::EVENT_PLAN_REGISTERED => {
+                    if let Some(value) = ev.payload.get("plan")
+                        && let Ok(plan) = serde_json::from_value::<InspectionPlan>(value.clone())
+                        && plan.id.as_str() == ev.aggregate_id
+                    {
+                        self.register_plan(plan)?;
+                    }
+                }
+                crate::service::EVENT_NCR_META => {
+                    if let Some(ncr) = ncrs.get_mut(&NcrId::new(&ev.aggregate_id))
+                        && ncr.company == ev.company
+                        && let Some(id) = ev.payload["work_order_id"].as_str()
+                    {
+                        ncr.work_order_id = Some(id.to_string());
+                    }
+                }
                 "qm.gauge_registered" => {
                     let Ok(p) = serde_json::from_value::<GaugeRegisteredPayload>(ev.payload.clone())
                     else {
@@ -1047,6 +1099,7 @@ impl QualityEngine {
                     {
                         continue;
                     }
+                    inspection_order.push(p.record.id.clone());
                     inspections.insert(p.record.id.clone(), p.record);
                 }
                 "ncr.opened" => {
@@ -1193,6 +1246,7 @@ impl QualityEngine {
             }
         }
 
+        self.inspection_order = inspection_order;
         self.inspections = inspections;
         if !gauges.is_empty() {
             self.gauges = gauges;

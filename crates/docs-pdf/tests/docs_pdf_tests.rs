@@ -1374,7 +1374,9 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
     wc_names.insert(WorkCenterId::new("WC-ASM-01"), "Clean Assembly Cell".into());
     wc_names.insert(WorkCenterId::new("WC-QA-CMM"), "Zeiss CMM & Hi-Pot".into());
 
-    let trav_ctx = TravelerContext {
+    let mut trav_ctx = TravelerContext {
+        on_hold: false,
+        is_rush: true,
         facility_name: "BOMCAD Precision GmbH — Plant DE-01".into(),
         part_description: "ATEX Stator Housing Assembly 400V".into(),
         part_dimensions: Some(PartDimensionsMm {
@@ -1402,6 +1404,13 @@ fn generate_and_verify_all_six_industrial_pdfs_and_macos_rasterization() {
     assert!(count_vector_rect_fills(&trav_stats.decompressed_page_streams[0]) > 50);
     assert!(trav_all.contains("SHOP-FLOOR TRAVELER"));
     assert!(trav_all.contains("WO-2026-0042"));
+    assert!(trav_all.contains("RUSH PRIORITY"));
+    trav_ctx.on_hold = true;
+    let held = render_shop_floor_traveler_pdf(&work_order, &routing, &trav_ctx).unwrap();
+    let pages = assert_valid_pdf17_structure(&held).decompressed_page_streams.join("\n");
+    assert!(pages.contains("ON HOLD"));
+    assert!(!pages.contains("RUSH PRIORITY"));
+    assert!(!pages.contains("IN PROGRESS"));
     assert!(!trav_all.contains("http"), "a traveler carries no link");
     assert!(trav_all.contains("215.0 x 215.0 x 168.5 mm"));
     assert!(trav_all.contains("plates/retainer-revB.gcode.3mf"));
@@ -1940,6 +1949,8 @@ fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
         }],
     };
     let ctx = TravelerContext {
+        on_hold: false,
+        is_rush: false,
         facility_name: "BOMCAD Plant".into(),
         part_description: "Stator Assembly".into(),
         part_dimensions: None,
@@ -2707,6 +2718,8 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
         wip_functional_balance: Decimal::ZERO,
     };
     let trav_ctx = TravelerContext {
+        on_hold: false,
+        is_rush: false,
         facility_name: "BOMCAD Plant".into(),
         part_description: "Part".into(),
         part_dimensions: None,
@@ -3048,6 +3061,8 @@ fn rt5_p10_p1_03_traveler_aggregates_multishift_confirmations_and_renders_accura
     };
 
     let ctx = TravelerContext {
+        on_hold: false,
+        is_rush: false,
         facility_name: "BOMCAD Austin".into(),
         part_description: "Home Soda Machine Main Body".into(),
         part_dimensions: None,

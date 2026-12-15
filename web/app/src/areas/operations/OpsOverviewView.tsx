@@ -9,6 +9,7 @@ import {
 } from "../../data/demoWorkspace";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { countOf } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { departmentsOf } from "../../lib/permissions";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import { useAttentionCounts } from "../../state/attention";
@@ -156,6 +157,11 @@ export function OpsOverviewView() {
   const escalations = attention["ops.escalations"] ?? 0;
   const engineeringChanges = attention["eng.eco"] ?? 0;
 
+  const openAttention = (row: AttentionRow) => {
+    if (row.id === "coc-holds") emitNavHints({ "bomcad.quality.tab": "certs" });
+    if (row.destination) navigate(row.destination);
+  };
+
   const rows: AttentionRow[] = [];
   if (liveAlerts.length > 0) {
     liveAlerts.forEach((alert, idx) => {
@@ -179,8 +185,8 @@ export function OpsOverviewView() {
         severity: "err",
         severityLabel: "Blocked",
         area: "Quality",
-        title: `${countOf(blockedCoc, "certificate of conformance", "certificates of conformance")} held for inspection`,
-        detail: "Inspection measurements release them.",
+        title: `${countOf(blockedCoc, "certificate of conformance", "certificates of conformance")} blocked`,
+        detail: "",
         destination: "ops.quality",
         actionLabel: "Inspect",
       });
@@ -338,7 +344,7 @@ export function OpsOverviewView() {
                   className="attention-item"
                   data-testid={`ops-attention-${row.id}`}
                   onClick={() => {
-                    if (row.destination) navigate(row.destination);
+                    openAttention(row);
                   }}
                 >
                   <span className={`status-signal ${row.severity}`}>
@@ -358,7 +364,7 @@ export function OpsOverviewView() {
                       className="btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (row.destination) navigate(row.destination);
+                        openAttention(row);
                       }}
                     >
                       {row.actionLabel}

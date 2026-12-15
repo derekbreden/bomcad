@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use bomcad_docs_pdf::{
@@ -11,7 +10,7 @@ use bomcad_docs_pdf::{
     QaSignOff, merge_pdf_bytes, render_as9102_fai_pdf, render_coc_pdf, validate_coc_doc,
 };
 use bomcad_erp_core::{
-    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, PartId, Qty, Revision, Unit,
+    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, PartId, PlantId, Qty, Revision, Unit,
     WbsId,
 };
 use bomcad_ledger::{RemnantLedger, StockEventPayload};
@@ -20,9 +19,10 @@ use bomcad_master::{
     WorkOrderRecord,
 };
 use bomcad_ops::{OpsEngine, OutsideProcessRecord, WorkOrderId};
-use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
+use bomcad_platform_db::{TenantDb, TenantFileRow};
 use bomcad_quality::service::hydrate_quality_engine;
-use bomcad_quality::{Characteristic, InspectionPlanId, InspectionRecord, QualityEngine};
+use bomcad_quality::service::certification::{DrawingCheck, InspectionOrder, InspectionSheet};
+use bomcad_quality::QualityEngine;
 use chrono::Utc;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -37,6 +37,8 @@ use crate::{
 
 struct HydratedWorkOrderContext {
     wo_id: String,
+    plant: PlantId,
+    on_hold: bool,
     part_id: PartId,
     part_name: String,
     part_description: String,
@@ -79,14 +81,14 @@ fn hydrate_wo_context(
 
     let (plant, part_id, revision, sales_order_id, wbs_id) =
         match (ops_wo.as_ref(), master_wo.as_ref()) {
-            (Some(o), Some(m)) => (
-                o.plant.clone(),
-                o.part_id.clone(),
-                o.revision.clone(),
+            (Some(o), Some(m)) if m.company == *company => (
+                m.plant_id.clone(),
+                m.item_id.clone(),
+                m.revision.clone(),
                 m.sales_order_id.clone(),
                 o.wbs_id.clone().or_else(|| m.wbs_id.clone()),
             ),
-            (Some(o), None) => (
+            (Some(o), _) => (
                 o.plant.clone(),
                 o.part_id.clone(),
                 o.revision.clone(),
@@ -310,6 +312,9 @@ fn hydrate_wo_context(
 
     Ok(HydratedWorkOrderContext {
         wo_id: wo_id_str.to_string(),
+        plant,
+        on_hold: ops.on_quality_hold(&wo_id) || ops.eco_hold_for(&wo_id).is_some()
+            || master_wo.as_ref().is_some_and(|wo| wo.status == bomcad_master::WorkOrderStatus::OnHold),
         part_id,
         part_name,
         part_description,
@@ -328,312 +333,40 @@ fn hydrate_wo_context(
     })
 }
 
-fn collect_wo_inspections(
-    qe: &QualityEngine,
-    actor: &Actor,
-    wo_id: &str,
-) -> Vec<InspectionRecord> {
-    let mut records: Vec<InspectionRecord> = qe
-        .inspections()
-        .values()
-        .filter(|rec| actor.can_access_scope(&rec.company, Some(&rec.plant)))
-        .filter(|rec| rec.work_order_id.as_deref() == Some(wo_id))
-        .filter(|rec| !rec.measurements.is_empty() || !rec.evaluated_results.is_empty())
-        .cloned()
-        .collect();
-    records.sort_by(|a, b| a.inspected_at.cmp(&b.inspected_at).then(a.id.cmp(&b.id)));
-    records
-}
-
-fn enforce_wo_coc_readiness(qe: &QualityEngine, wo_id: &str) -> DocsResult<()> {
-    match qe.validate_coc_readiness(wo_id) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            let msg = err.to_string();
-            let code = if msg.contains("COC_INSPECTION_FAILED") {
-                "COC_INSPECTION_FAILED"
-            } else {
-                "COC_EVIDENCE_MISSING"
-            };
-            Err(DocsError::Unprocessable {
-                code,
-                message: msg,
-                details: Some(json!({ "work_order_id": wo_id })),
-            })
-        }
-    }
-}
-
-fn detect_balloon_unit(label: &str) -> String {
-    let lower = label.to_ascii_lowercase();
-    if lower.contains("µm") || lower.contains("μm") {
-        return "um".to_string();
-    }
-    if lower.contains('°') {
-        return "deg".to_string();
-    }
-    for raw_tok in lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
-        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if tok.is_empty() {
-            continue;
-        }
-        if tok == "mm"
-            || (tok.ends_with("mm")
-                && tok[..tok.len() - 2]
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_digit()))
-        {
-            return "mm".to_string();
-        }
-        if tok == "cm"
-            || (tok.ends_with("cm")
-                && tok[..tok.len() - 2]
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_digit()))
-        {
-            return "cm".to_string();
-        }
-        if tok == "um"
-            || (tok.ends_with("um")
-                && tok[..tok.len() - 2]
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_digit()))
-        {
-            return "um".to_string();
-        }
-        if tok == "in" || tok == "inch" || tok == "inches" {
-            return "in".to_string();
-        }
-        if tok == "deg" || tok == "degree" || tok == "degrees" {
-            return "deg".to_string();
-        }
-    }
-    "mm".to_string()
-}
-
-fn extract_unsigned_decimals(text: &str) -> Vec<(usize, usize, Decimal)> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            let mut seen_dot = false;
-            while i < bytes.len() {
-                if bytes[i].is_ascii_digit() {
-                    i += 1;
-                } else if bytes[i] == b'.'
-                    && !seen_dot
-                    && i + 1 < bytes.len()
-                    && bytes[i + 1].is_ascii_digit()
-                {
-                    seen_dot = true;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Ok(val) = Decimal::from_str(&text[start..i]) {
-                out.push((start, i, val));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn parse_balloon_dimension_spec(label: &str) -> (Decimal, Decimal, Decimal, String) {
-    let unit = detect_balloon_unit(label);
-    let normalized = label
-        .replace('±', " +/- ")
-        .replace('＋', "+")
-        .replace(['−', '–'], "-");
-
-    for sep in ["+/-", "+-"] {
-        if let Some(idx) = normalized.find(sep) {
-            let left = &normalized[..idx];
-            let right = &normalized[idx + sep.len()..];
-            let right_nums = extract_unsigned_decimals(right);
-            if let Some((_, _, tol)) = right_nums.first().copied() {
-                let left_nums = extract_unsigned_decimals(left);
-                let nominal = left_nums.last().map(|(_, _, v)| *v).unwrap_or(Decimal::ZERO);
-                return (nominal, tol.abs(), tol.abs(), unit);
-            }
-        }
-    }
-
-    for (slash_idx, _) in normalized.match_indices('/') {
-        let left_trim = normalized[..slash_idx].trim_end();
-        let right_trim = normalized[slash_idx + 1..].trim_start();
-        let left_nums = extract_unsigned_decimals(left_trim);
-        let right_nums = extract_unsigned_decimals(right_trim);
-        if let (Some(&(ls, le, lv)), Some(&(rs, _, rv))) = (left_nums.last(), right_nums.first())
-            && le == left_trim.len()
-            && ls > 0
-            && rs > 0
-        {
-            let left_sign = left_trim.as_bytes()[ls - 1];
-            let right_sign = right_trim.as_bytes()[rs - 1];
-            let right_prefix_clean = right_trim[..rs - 1].trim().is_empty();
-            if right_prefix_clean
-                && ((left_sign == b'+' && right_sign == b'-')
-                    || (left_sign == b'-' && right_sign == b'+'))
-            {
-                let (tol_plus, tol_minus) = if left_sign == b'+' {
-                    (lv.abs(), rv.abs())
-                } else {
-                    (rv.abs(), lv.abs())
-                };
-                let before_tol = &left_trim[..ls - 1];
-                let nominal = extract_unsigned_decimals(before_tol)
-                    .last()
-                    .map(|(_, _, v)| *v)
-                    .unwrap_or(Decimal::ZERO);
-                return (nominal, tol_plus, tol_minus, unit);
-            }
-        }
-    }
-
-    let nums = extract_unsigned_decimals(&normalized);
-    let nominal = nums.first().map(|(_, _, v)| *v).unwrap_or(Decimal::ZERO);
-    (nominal, Decimal::ZERO, Decimal::ZERO, unit)
-}
-
-fn collect_wo_drawing_balloons(
+fn inspection_sheet(
     db: &TenantDb,
     company: &CompanyCode,
-    part_id: &str,
-    wo_id: Option<&str>,
-) -> Vec<(TenantFileRow, DrawingBalloonRow)> {
-    let mut files: Vec<TenantFileRow> = Vec::new();
-    let mut seen_file_ids: BTreeSet<String> = BTreeSet::new();
-    let mut push_file = |row: TenantFileRow| {
-        if row.company == *company && seen_file_ids.insert(row.file_id.clone()) {
-            files.push(row);
-        }
-    };
-
-    if !part_id.trim().is_empty() {
-        for row in collect_entity_tenant_files(db, company, None, part_id.trim()) {
-            push_file(row);
-        }
-    }
-    if let Some(wid) = wo_id.map(str::trim).filter(|s| !s.is_empty()) {
-        for row in collect_entity_tenant_files(db, company, Some("work_order"), wid) {
-            push_file(row);
-        }
-        for row in collect_entity_tenant_files(db, company, None, wid) {
-            push_file(row);
-        }
-    }
-
-    files.sort_by(|a, b| a.file_id.cmp(&b.file_id));
-    let mut out: Vec<(TenantFileRow, DrawingBalloonRow)> = Vec::new();
-    for file in files {
-        let balloons = db
-            .list_drawing_balloons(company, &file.file_id)
-            .unwrap_or_default();
-        for b in balloons {
-            out.push((file.clone(), b));
-        }
-    }
-    out.sort_by(|a, b| {
-        a.1.balloon_no
-            .cmp(&b.1.balloon_no)
-            .then(a.1.page.cmp(&b.1.page))
-            .then(a.1.id.cmp(&b.1.id))
-    });
-    out
+    ctx: &HydratedWorkOrderContext,
+    qe: &QualityEngine,
+) -> DocsResult<InspectionSheet> {
+    Ok(InspectionSheet::read(db, qe, InspectionOrder {
+        id: &ctx.wo_id,
+        company,
+        plant: &ctx.plant,
+        part: &ctx.part_id,
+        revision: &ctx.revision,
+        on_hold: ctx.on_hold,
+    })?)
 }
 
-fn find_plan_characteristic_for_balloon<'a>(
-    qe: &'a QualityEngine,
-    balloon: &DrawingBalloonRow,
-) -> Option<&'a Characteristic> {
-    let cid = balloon.characteristic_id.as_deref()?.trim();
-    if cid.is_empty() {
-        return None;
-    }
-    if let Some(pid) = balloon
-        .plan_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(plan) = qe.plan(&InspectionPlanId(pid.to_string()))
-        && let Some(ch) = plan.characteristic(cid)
-    {
-        return Some(ch);
-    }
-    for plan in qe.plans().values() {
-        if let Some(ch) = plan.characteristic(cid) {
-            return Some(ch);
-        }
-    }
-    None
-}
-
-/// A ballooned drawing characteristic no inspection has measured yet.
-fn balloon_to_fai_characteristic(
-    file: &TenantFileRow,
-    balloon: &DrawingBalloonRow,
-    plan_char: Option<&Characteristic>,
-) -> As9102Characteristic {
-    let (nominal, tol_plus, tol_minus, unit, designator, req_desc) = match plan_char {
-        Some(c) => {
-            let desc = if balloon
-                .label
-                .to_ascii_lowercase()
-                .contains(&c.name.to_ascii_lowercase())
-            {
-                format!("{} ({})", balloon.label.trim(), c.format_requirement_spec())
-            } else {
-                format!(
-                    "{} — {} ({})",
-                    balloon.label.trim(),
-                    c.name,
-                    c.format_requirement_spec()
-                )
-            };
-            (
-                c.nominal,
-                c.upper_tol.abs(),
-                c.lower_tol.abs(),
-                c.unit.to_string(),
-                c.critical.then(|| "CRITICAL".to_string()),
-                desc,
-            )
-        }
-        None => {
-            let (nom, tp, tm, u) = parse_balloon_dimension_spec(&balloon.label);
-            (nom, tp, tm, u, None, balloon.label.trim().to_string())
-        }
-    };
-
+fn unmeasured(check: &DrawingCheck) -> As9102Characteristic {
+    let b = &check.balloon;
+    let ch = check.characteristic.as_ref();
     As9102Characteristic {
-        char_no: format!("#{}", balloon.balloon_no),
-        reference_location: format!(
-            "P{} ({:.0}%,{:.0}%)",
-            balloon.page, balloon.x_pct, balloon.y_pct
-        ),
-        characteristic_designator: designator,
-        requirement_description: req_desc,
-        nominal,
-        tolerance_plus: tol_plus,
-        tolerance_minus: tol_minus,
-        unit,
+        char_no: format!("#{}", b.balloon_no),
+        reference_location: format!("Page {}", b.page),
+        characteristic_designator: ch.filter(|c| c.critical).map(|_| "CRITICAL".into()),
+        requirement_description: b.label.clone(),
+        nominal: ch.map(|c| c.nominal).unwrap_or_default(),
+        tolerance_plus: ch.map(|c| c.upper_tol.abs()).unwrap_or_default(),
+        tolerance_minus: ch.map(|c| c.lower_tol.abs()).unwrap_or_default(),
+        unit: ch.map(|c| c.unit.to_string()).unwrap_or_default(),
         measured: None,
         gauge_id: None,
         gauge_description: None,
         calibration_expiry: None,
         non_conformance_number: None,
-        notes: Some(format!(
-            "Drawing {} Balloon #{} (Page {})",
-            file.filename, balloon.balloon_no, balloon.page
-        )),
+        notes: Some(check.filename.clone()),
     }
 }
 
@@ -643,10 +376,9 @@ fn build_hydrated_fai_doc(
     company: &CompanyCode,
     ctx: &HydratedWorkOrderContext,
     qe: &QualityEngine,
-    inspections: &[InspectionRecord],
+    sheet: &InspectionSheet,
 ) -> DocsResult<As9102FaiDoc> {
-    let drawing_balloons =
-        collect_wo_drawing_balloons(db, company, ctx.part_id.as_str(), Some(&ctx.wo_id));
+    let inspections = &sheet.inspections;
     let mut used_balloon_ids: BTreeSet<String> = BTreeSet::new();
 
     let mut characteristics = Vec::new();
@@ -662,64 +394,23 @@ fn build_hydrated_fai_doc(
             let tol_plus = (eval.max_limit - eval.nominal).abs();
             let tol_minus = (eval.nominal - eval.min_limit).abs();
 
-            let matched_balloon = drawing_balloons
-                .iter()
-                .find(|(_, b)| {
-                    !used_balloon_ids.contains(&b.id)
-                        && b.characteristic_id
-                            .as_deref()
-                            .is_some_and(|cid| cid.eq_ignore_ascii_case(&eval.characteristic_id))
-                        && b.plan_id
-                            .as_deref()
-                            .is_some_and(|pid| pid.eq_ignore_ascii_case(&rec.plan_id.0))
-                })
-                .or_else(|| {
-                    drawing_balloons.iter().find(|(_, b)| {
-                        !used_balloon_ids.contains(&b.id)
-                            && b.characteristic_id
-                                .as_deref()
-                                .is_some_and(|cid| cid.eq_ignore_ascii_case(&eval.characteristic_id))
-                    })
-                });
-
+            let matched = sheet.drawing.iter().find(|check| check.matches(rec, eval));
             let (char_no, reference_location, requirement_description, notes) =
-                if let Some((file, balloon)) = matched_balloon {
+                if let Some(check) = matched {
+                    let balloon = &check.balloon;
                     used_balloon_ids.insert(balloon.id.clone());
-                    let ref_loc = match plan_char.and_then(|c| c.drawing_zone.as_deref()) {
-                        Some(zone) if !zone.trim().is_empty() => {
-                            format!("{} / P{}", zone.trim(), balloon.page)
-                        }
-                        _ => format!(
-                            "P{} ({:.0}%,{:.0}%)",
-                            balloon.page, balloon.x_pct, balloon.y_pct
-                        ),
-                    };
-                    let req_desc = match plan_char {
-                        Some(c) => format!(
-                            "{} — {} ({})",
-                            balloon.label.trim(),
-                            c.name,
-                            c.format_requirement_spec()
-                        ),
-                        None => format!("{} ({})", balloon.label.trim(), eval.characteristic_id),
-                    };
                     (
                         format!("#{}", balloon.balloon_no),
-                        ref_loc,
-                        req_desc,
-                        Some(format!(
-                            "Drawing {} Balloon #{} (Page {})",
-                            file.filename, balloon.balloon_no, balloon.page
-                        )),
+                        format!("Page {}", balloon.page),
+                        balloon.label.clone(),
+                        Some(check.filename.clone()),
                     )
                 } else {
                     (
-                        format!("{char_counter}"),
-                        plan_char
-                            .and_then(|c| c.drawing_zone.clone())
+                        char_counter.to_string(),
+                        plan_char.and_then(|c| c.drawing_zone.clone())
                             .unwrap_or_else(|| eval.characteristic_id.clone()),
-                        plan_char
-                            .map(|c| format!("{} ({})", c.name, c.format_requirement_spec()))
+                        plan_char.map(|c| c.name.clone())
                             .unwrap_or_else(|| eval.characteristic_id.clone()),
                         None,
                     )
@@ -749,7 +440,7 @@ fn build_hydrated_fai_doc(
         return Err(DocsError::Unprocessable {
             code: "COC_EVIDENCE_MISSING",
             message: format!(
-                "COC_EVIDENCE_MISSING: zero physical QA inspection measurements recorded for work order '{}'; cannot generate AS9102 FAI report",
+                "Record measurements for {} before printing a first article inspection.",
                 ctx.wo_id
             ),
             details: Some(json!({
@@ -763,13 +454,9 @@ fn build_hydrated_fai_doc(
         .last()
         .expect("inspections checked non-empty above");
 
-    for (file, balloon) in &drawing_balloons {
-        if used_balloon_ids.contains(&balloon.id) {
-            continue;
-        }
-        let plan_char = find_plan_characteristic_for_balloon(qe, balloon);
-        characteristics.push(balloon_to_fai_characteristic(file, balloon, plan_char));
-    }
+    characteristics.extend(sheet.drawing.iter()
+        .filter(|c| !used_balloon_ids.contains(&c.balloon.id))
+        .map(unmeasured));
 
     let special_processes: Vec<As9102SpecialProcessRecord> = ctx
         .outside_processes
@@ -784,7 +471,7 @@ fn build_hydrated_fai_doc(
         .collect();
 
     let inspector = resolve_actor_id_label_opt(caller, &latest.inspector_id);
-    let drawing = part_drawing(db, company, ctx.part_id.as_str());
+    let drawing = part_drawing(db, company, ctx);
     Ok(As9102FaiDoc {
         branding: ctx.branding.clone(),
         customer: ctx.customer.clone(),
@@ -807,8 +494,12 @@ fn build_hydrated_fai_doc(
             } else {
                 "Detail".to_string()
             },
-            full_or_partial_fai: "Full FAI".to_string(),
-            reason_for_fai: None,
+            full_or_partial_fai: if sheet.blocked.is_some() || characteristics.iter().any(|c| c.measured.is_none()) {
+                "Partial FAI".to_string()
+            } else {
+                "Full FAI".to_string()
+            },
+            reason_for_fai: sheet.blocked.as_ref().map(|(_, reason)| reason.clone()),
             sub_assemblies: Vec::new(),
             prepared_by: inspector,
             prepared_date: latest.inspected_at,
@@ -831,9 +522,16 @@ fn build_hydrated_fai_doc(
 fn build_hydrated_coc_doc(
     caller: DocsCaller<'_>,
     ctx: &HydratedWorkOrderContext,
-    inspections: Vec<InspectionRecord>,
+    sheet: &InspectionSheet,
 ) -> DocsResult<CertificateOfConformanceData> {
-    let latest = inspections.last().ok_or_else(|| DocsError::Unprocessable {
+    if let Some((code, message)) = &sheet.blocked {
+        return Err(DocsError::Unprocessable {
+            code,
+            message: message.clone(),
+            details: Some(json!({ "work_order_id": ctx.wo_id })),
+        });
+    }
+    let latest = sheet.inspections.last().ok_or_else(|| DocsError::Unprocessable {
         code: "COC_EVIDENCE_MISSING",
         message: format!(
             "No inspection with measurements is recorded for work order '{}'.",
@@ -859,7 +557,7 @@ fn build_hydrated_coc_doc(
         manufacturer: ctx.manufacturer.clone(),
         customer: ctx.customer.clone(),
         as_built_genealogy: ctx.genealogy.clone(),
-        inspections,
+        inspections: sheet.inspections.clone(),
         conformance_statement: format!(
             "{} certifies that Part {} Rev {} produced under Work Order {} was manufactured, inspected, and tested in accordance with applicable drawings and specifications based on recorded physical inspection evidence.",
             ctx.branding.legal_name,
@@ -879,15 +577,13 @@ fn build_hydrated_coc_doc(
     })
 }
 
-/// The released drawing on file for the part, else any drawing for it with a document number.
-fn part_drawing(db: &TenantDb, company: &CompanyCode, part_id: &str) -> Option<TenantFileRow> {
-    let mut drawings: Vec<TenantFileRow> = collect_entity_tenant_files(db, company, None, part_id)
+fn part_drawing(db: &TenantDb, company: &CompanyCode, ctx: &HydratedWorkOrderContext) -> Option<TenantFileRow> {
+    collect_entity_tenant_files(db, company, None, ctx.part_id.as_str())
         .into_iter()
         .filter(|f| is_cad_or_drawing_file(f))
         .filter(|f| f.doc_number.as_deref().is_some_and(|n| !n.trim().is_empty()))
-        .collect();
-    drawings.sort_by_key(|f| is_blocked_pdm_state(&f.pdm_state));
-    drawings.into_iter().next()
+        .filter(|f| f.revision.as_deref().is_none_or(|rev| rev.is_empty() || rev == ctx.revision.as_str()))
+        .min_by_key(|f| (is_blocked_pdm_state(&f.pdm_state), !is_pdf_tenant_file(f)))
 }
 
 fn part_has_bom(db: &TenantDb, company: &CompanyCode, part_id: &str) -> bool {
@@ -928,8 +624,8 @@ pub fn render_work_order_fai(
     let ctx = hydrate_wo_context(db, caller.actor, &company, wo_id)?;
     let qe = hydrate_quality_engine(db, &company, "docs-fai")
         .map_err(|e| DocsError::Validation(e.to_string()))?;
-    let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
-    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &inspections)?;
+    let sheet = inspection_sheet(db, &company, &ctx, &qe)?;
+    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &sheet)?;
     let bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("fai-{wo_id}")))
@@ -945,9 +641,8 @@ pub fn render_work_order_coc(
     let ctx = hydrate_wo_context(db, caller.actor, &company, wo_id)?;
     let qe = hydrate_quality_engine(db, &company, "docs-coc")
         .map_err(|e| DocsError::Validation(e.to_string()))?;
-    enforce_wo_coc_readiness(&qe, wo_id)?;
-    let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
-    let coc = build_hydrated_coc_doc(caller, &ctx, inspections)?;
+    let sheet = inspection_sheet(db, &company, &ctx, &qe)?;
+    let coc = build_hydrated_coc_doc(caller, &ctx, &sheet)?;
     validate_coc(&coc)?;
     let bytes = render_coc_pdf(&coc)
         .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
@@ -965,15 +660,14 @@ pub fn render_work_order_cert_packet(
     let ctx = hydrate_wo_context(db, caller.actor, &company, wo_id)?;
     let qe = hydrate_quality_engine(db, &company, "docs-packet")
         .map_err(|e| DocsError::Validation(e.to_string()))?;
-    enforce_wo_coc_readiness(&qe, wo_id)?;
-    let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
+    let sheet = inspection_sheet(db, &company, &ctx, &qe)?;
 
-    let coc = build_hydrated_coc_doc(caller, &ctx, inspections.clone())?;
+    let coc = build_hydrated_coc_doc(caller, &ctx, &sheet)?;
     validate_coc(&coc)?;
     let coc_bytes = render_coc_pdf(&coc)
         .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
 
-    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &inspections)?;
+    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &sheet)?;
     let fai_bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
 
@@ -983,7 +677,10 @@ pub fn render_work_order_cert_packet(
     let mut collected_files: Vec<TenantFileRow> = Vec::new();
     let mut seen_file_ids: BTreeSet<String> = BTreeSet::new();
     let mut push_file = |row: TenantFileRow| {
-        if row.company == company && seen_file_ids.insert(row.file_id.clone()) {
+        if row.company == company
+            && !(is_cad_or_drawing_file(&row) && row.revision.as_deref()
+                .is_some_and(|rev| !rev.is_empty() && rev != ctx.revision.as_str()))
+            && seen_file_ids.insert(row.file_id.clone()) {
             collected_files.push(row);
         }
     };

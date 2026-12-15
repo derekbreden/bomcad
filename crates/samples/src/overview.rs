@@ -18,6 +18,7 @@ use bomcad_master::{
 use bomcad_mrp::{MrpExceptionKind, run_mrp_v2};
 use bomcad_platform_db::TenantDb;
 use bomcad_quality::QualityEngine;
+use bomcad_quality::service::certification::InspectionSheet;
 use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -199,8 +200,10 @@ pub fn compute_tenant_overview(
                     | WorkOrderStatus::Completed
             ) && actor.can_access_scope(&company, Some(&wo.data.plant_id))
         })
-        .filter(|wo| qm_engine.validate_coc_readiness(&wo.data.id).is_err())
-        .count();
+        .map(|wo| InspectionSheet::read(db.as_ref(), &qm_engine, (&wo.data).into()))
+        .try_fold(0usize, |count, sheet| {
+            sheet.map(|s| count + usize::from(s.blocked.is_some()))
+        })?;
 
     let resolved_triage_keys: BTreeSet<String> = db
         .list_mrp_exception_triage(&company)

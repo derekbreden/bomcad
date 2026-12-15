@@ -104,13 +104,9 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "apex-precision" } });
     fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
-    expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent(
-      "Inspection required",
-    );
-    expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveAttribute(
-      "data-status",
-      "COC_EVIDENCE_MISSING",
-    );
+    expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent("Pending");
+    expect(screen.queryByTestId("wo-cert-packet-btn-WO-8824")).not.toBeInTheDocument();
+    expect(screen.getByTestId("wo-cert-packet-btn-WO-8821")).toBeEnabled();
 
     fireEvent.click(screen.getByRole("button", { name: /^Approvals/i }));
     const approveBtn = screen.getByTestId("batch-approve-btn");

@@ -48,6 +48,8 @@ impl PartDimensionsMm {
 /// Shop-floor presentation context for rendering a [`WorkOrder`] + [`Routing`] traveler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TravelerContext {
+    pub on_hold: bool,
+    pub is_rush: bool,
     pub facility_name: String,
     pub part_description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +108,7 @@ pub fn render_shop_floor_traveler_pdf(
     let mut doc = PdfDocument::new(page_size, meta);
 
     let (status_label, status_style) = match work_order.status {
+        _ if ctx.on_hold => ("ON HOLD".into(), BadgeStyle::Fail),
         WorkOrderStatus::Released | WorkOrderStatus::Kitted => {
             (format_wo_status(work_order.status), BadgeStyle::Teal)
         }
@@ -126,6 +129,9 @@ pub fn render_shop_floor_traveler_pdf(
         (status_label.as_str(), status_style),
         (qty_badge.as_str(), BadgeStyle::Neutral),
     ];
+    if ctx.is_rush && !ctx.on_hold {
+        badges.push(("RUSH PRIORITY", BadgeStyle::Warn));
+    }
     if let Some(ref wb) = wbs_badge {
         badges.push((wb.as_str(), BadgeStyle::Teal));
     }

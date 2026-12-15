@@ -272,6 +272,7 @@ pub struct OpsEngine {
     cancelled_orders: BTreeMap<WorkOrderId, WorkOrderCancellation>,
     reschedule_history: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>>,
     eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold>,
+    quality_holds: BTreeSet<WorkOrderId>,
     qty_remake: BTreeMap<WorkOrderId, Decimal>,
     scrap_remake_records: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>>,
     remnant_returns: BTreeMap<WorkOrderId, Vec<RemnantReturnRecord>>,
@@ -294,6 +295,7 @@ impl OpsEngine {
             cancelled_orders: BTreeMap::new(),
             reschedule_history: BTreeMap::new(),
             eco_holds: BTreeMap::new(),
+            quality_holds: BTreeSet::new(),
             qty_remake: BTreeMap::new(),
             scrap_remake_records: BTreeMap::new(),
             remnant_returns: BTreeMap::new(),
@@ -338,6 +340,19 @@ impl OpsEngine {
 
     pub fn cancellation_for(&self, work_order_id: &WorkOrderId) -> Option<&WorkOrderCancellation> {
         self.cancelled_orders.get(work_order_id)
+    }
+
+    pub fn on_quality_hold(&self, id: &WorkOrderId) -> bool {
+        self.quality_holds.contains(id)
+    }
+
+    pub(crate) fn require_quality_release(&self, id: &WorkOrderId) -> ErpResult<()> {
+        if self.on_quality_hold(id) {
+            return Err(ErpError::Validation(format!(
+                "Work order {id} is on quality hold. Resolve the non-conformance in Quality before resuming work."
+            )));
+        }
+        Ok(())
     }
 
     pub fn eco_hold_for(&self, work_order_id: &WorkOrderId) -> Option<&WorkOrderEcoHold> {
@@ -991,6 +1006,7 @@ impl OpsEngine {
             &order.company,
             Some(&order.plant),
         )?;
+        self.require_quality_release(&order.id)?;
         if order.status != WorkOrderStatus::Planned {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' must be Planned to release, got {:?}",
@@ -1041,6 +1057,7 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        self.require_quality_release(&order.id)?;
         if !matches!(
             order.status,
             WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
@@ -1141,6 +1158,7 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        self.require_quality_release(&order.id)?;
         if !matches!(
             order.status,
             WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
@@ -1519,6 +1537,7 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        self.require_quality_release(&order.id)?;
         if !matches!(
             order.status,
             WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
@@ -2146,6 +2165,7 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{}' not found", input.work_order_id))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
+        self.require_quality_release(&order.id)?;
         if !matches!(
             order.status,
             WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
@@ -3182,6 +3202,7 @@ impl OpsEngine {
         let mut replayed_cancelled: BTreeMap<WorkOrderId, WorkOrderCancellation> = BTreeMap::new();
         let mut replayed_reschedules: BTreeMap<WorkOrderId, Vec<WorkOrderRescheduleRecord>> =
             BTreeMap::new();
+        let mut quality_holds = BTreeSet::new();
         let mut replayed_eco_holds: BTreeMap<WorkOrderId, WorkOrderEcoHold> = BTreeMap::new();
         let mut replayed_qty_remake: BTreeMap<WorkOrderId, Decimal> = BTreeMap::new();
         let mut replayed_scrap_remakes: BTreeMap<WorkOrderId, Vec<ScrapRemakeRecord>> =
@@ -3784,6 +3805,21 @@ impl OpsEngine {
                         o.planned_qty.value = parent_new_qty.normalize();
                     }
                 }
+                "wo.quality_hold_placed" | "wo.quality_hold_released" => {
+                    let id = WorkOrderId::new(&ev.aggregate_id);
+                    if ev.payload["work_order_id"].as_str() != Some(id.as_str())
+                        || replayed_orders.get(&id).is_some_and(|o| {
+                            ev.company != o.company || ev.plant.as_ref() != Some(&o.plant)
+                        })
+                    {
+                        continue;
+                    }
+                    if ev.event_type == "wo.quality_hold_placed" {
+                        quality_holds.insert(id);
+                    } else {
+                        quality_holds.remove(&id);
+                    }
+                }
                 "wo.eco_hold_placed" => {
                     let Ok(p) =
                         serde_json::from_value::<WoEcoHoldPlacedPayload>(ev.payload.clone())
@@ -3903,6 +3939,7 @@ impl OpsEngine {
         self.cancelled_orders = replayed_cancelled;
         self.reschedule_history = replayed_reschedules;
         self.eco_holds = replayed_eco_holds;
+        self.quality_holds = quality_holds;
         self.qty_remake = replayed_qty_remake;
         self.scrap_remake_records = replayed_scrap_remakes;
         self.remnant_returns = replayed_remnants;

@@ -455,7 +455,7 @@ pub fn map_ops_wo_status_to_master(ops: &OpsEngine, order: &WorkOrder) -> Master
     if ops.is_order_cancelled(&order.id) {
         return MasterWorkOrderStatus::Cancelled;
     }
-    if ops.eco_hold_for(&order.id).is_some() {
+    if ops.on_quality_hold(&order.id) || ops.eco_hold_for(&order.id).is_some() {
         return MasterWorkOrderStatus::OnHold;
     }
     match order.status {

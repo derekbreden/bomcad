@@ -118,7 +118,7 @@ pub fn create_gauge(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
             format!(
-                "NIST-{}-{}",
+                "Gauge {} · {}",
                 gauge_id,
                 calibrated_on.unwrap_or(calibration_due_date)
             )
@@ -133,7 +133,13 @@ pub fn create_gauge(
     };
 
     let mut qe = hydrate_quality_engine(db, &company, QUALITY_WRITER_ID)?;
-    qe.register_gauge(db, &qe_actor, company.clone(), plant.clone(), record.clone())?;
+    qe.register_gauge(
+        db,
+        &qe_actor,
+        company.clone(),
+        plant.clone(),
+        record.clone(),
+    )?;
 
     let meta = GaugeMetaRecord {
         gauge_id: gauge_id.clone(),
@@ -223,7 +229,13 @@ pub fn update_gauge(
             .unwrap_or(existing.cert_ref),
     };
 
-    qe.register_gauge(db, &qe_actor, company.clone(), plant.clone(), updated.clone())?;
+    qe.register_gauge(
+        db,
+        &qe_actor,
+        company.clone(),
+        plant.clone(),
+        updated.clone(),
+    )?;
 
     let meta = GaugeMetaRecord {
         gauge_id: gauge_id.to_string(),

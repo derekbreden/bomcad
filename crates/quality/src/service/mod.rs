@@ -2,6 +2,7 @@
 //! [`MasterStore`], and [`StockLedger`].
 
 pub mod capa;
+pub mod certification;
 pub mod gauges;
 pub mod ncr;
 pub mod plans_inspections;
@@ -272,7 +273,10 @@ pub(crate) fn resolve_company_code(
     Ok(CompanyCode::new("US01"))
 }
 
-pub(crate) fn enforce_tenant_read(caller: &QualityCaller, company: &CompanyCode) -> QualityResult<()> {
+pub(crate) fn enforce_tenant_read(
+    caller: &QualityCaller,
+    company: &CompanyCode,
+) -> QualityResult<()> {
     if !caller.actor.has_permission(Permission::ReadAll) {
         return Err(QualityError::Forbidden("Read permission required".into()));
     }
@@ -354,19 +358,6 @@ pub fn hydrate_quality_engine(
     writer_id: &str,
 ) -> QualityResult<QualityEngine> {
     let mut qe = QualityEngine::new(writer_id);
-    let plan_events = db.query(&EventFilter {
-        company: Some(company.clone()),
-        aggregate_type: Some("qm".to_string()),
-        event_type: Some(EVENT_PLAN_REGISTERED.to_string()),
-        ..Default::default()
-    })?;
-    for ev in plan_events {
-        if let Some(plan_val) = ev.payload.get("plan")
-            && let Ok(plan) = serde_json::from_value::<InspectionPlan>(plan_val.clone())
-        {
-            let _ = qe.register_plan(plan);
-        }
-    }
     qe.replay_from_store(db, Some(company))?;
     Ok(qe)
 }
@@ -403,10 +394,12 @@ pub(crate) fn load_ncr_meta(
     let mut out: BTreeMap<String, NcrMetaRecord> = BTreeMap::new();
     for ev in events {
         if let Ok(meta) = serde_json::from_value::<NcrMetaRecord>(ev.payload) {
-            let entry = out.entry(meta.ncr_id.clone()).or_insert_with(|| NcrMetaRecord {
-                ncr_id: meta.ncr_id.clone(),
-                ..Default::default()
-            });
+            let entry = out
+                .entry(meta.ncr_id.clone())
+                .or_insert_with(|| NcrMetaRecord {
+                    ncr_id: meta.ncr_id.clone(),
+                    ..Default::default()
+                });
             if meta.work_order_id.is_some() {
                 entry.work_order_id = meta.work_order_id;
             }
@@ -475,11 +468,13 @@ pub(crate) fn load_capa_meta(
     let mut out: BTreeMap<String, CapaMetaRecord> = BTreeMap::new();
     for ev in events {
         if let Ok(meta) = serde_json::from_value::<CapaMetaRecord>(ev.payload) {
-            let entry = out.entry(meta.capa_id.clone()).or_insert_with(|| CapaMetaRecord {
-                capa_id: meta.capa_id.clone(),
-                linked_eco_id: None,
-                action_types: BTreeMap::new(),
-            });
+            let entry = out
+                .entry(meta.capa_id.clone())
+                .or_insert_with(|| CapaMetaRecord {
+                    capa_id: meta.capa_id.clone(),
+                    linked_eco_id: None,
+                    action_types: BTreeMap::new(),
+                });
             if let Some(linked) = meta.linked_eco_id {
                 entry.linked_eco_id = Some(linked.trim().to_string());
             }
@@ -828,8 +823,22 @@ pub(crate) fn serialize_plan(plan: &InspectionPlan) -> Value {
         .characteristics
         .iter()
         .map(|c| {
+            let microns = c.unit == Unit::Mm
+                && c.name
+                    .to_lowercase()
+                    .split(|ch: char| !ch.is_alphabetic())
+                    .any(|w| matches!(w, "μm" | "µm" | "um"));
+            let limits = c.checked_limits().ok().and_then(|(min, max)| {
+                let factor = Decimal::from(if microns { 1000 } else { 1 });
+                Some(json!({
+                    "minimum": min.checked_mul(factor)?.normalize().to_string(),
+                    "maximum": max.checked_mul(factor)?.normalize().to_string(),
+                    "unit": if microns { "µm".to_owned() } else { c.unit.to_string() },
+                }))
+            });
             json!({
                 "id": c.id,
+                "limits": limits,
                 "label": c.name,
                 "name": c.name,
                 "kind": c.kind,
@@ -918,13 +927,13 @@ pub(crate) fn serialize_ncr(
         .and_then(|m| m.work_order_id.as_deref())
         .or(ncr.work_order_id.as_deref());
     let quarantined_in_stock_ledger = meta.map(|m| m.quarantined_in_stock_ledger).unwrap_or(false);
-    let quarantine_status = meta
-        .and_then(|m| m.quarantine_status.as_deref())
-        .unwrap_or(if quarantined_in_stock_ledger {
+    let quarantine_status = meta.and_then(|m| m.quarantine_status.as_deref()).unwrap_or(
+        if quarantined_in_stock_ledger {
             "quarantined"
         } else {
             "not_in_stock"
-        });
+        },
+    );
     let quarantined_value = meta
         .and_then(|m| m.quarantined_value.clone())
         .unwrap_or_else(|| {

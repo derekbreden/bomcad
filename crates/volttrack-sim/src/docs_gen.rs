@@ -496,6 +496,8 @@ pub fn generate_and_verify_pdf_docs(
     }
     let dims = compute_scene_envelope_mm(&input.vt_valid_quote.scene);
     let traveler_ctx = TravelerContext {
+        on_hold: false,
+        is_rush: false,
         facility_name: "VoltTrack Motion Systems — Plant US-01 (Omaha, NE)".into(),
         part_description: "VoltTrack ATEX Zone 1 Motorized Cable Reel 600mm (IEC100 / 8-Pole)".into(),
         part_dimensions: Some(dims),

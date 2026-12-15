@@ -16,7 +16,7 @@ use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
 };
 use crate::quote::branding_address_lines;
-use crate::{format_fixed, PartyAddress, PdfError, PdfResult};
+use crate::{format_measurement, PartyAddress, PdfError, PdfResult};
 
 /// Sub-assembly reference entry listed on AS9102 Form 1 (fields 15-18).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,11 +561,18 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             req_text.push_str(&format!("\n{}", notes.trim()));
         }
 
-        let tol_str = format!(
-            "+{} / -{}",
-            format_fixed(ch.tolerance_plus.abs(), 3),
-            format_fixed(ch.tolerance_minus.abs(), 3)
-        );
+        let (nominal, tol_str) = if ch.unit.is_empty() && ch.measured.is_none() {
+            ("—".to_owned(), "—".to_owned())
+        } else {
+            (
+                format!("{} {}", format_measurement(ch.nominal), ch.unit),
+                format!(
+                    "+{} / -{}",
+                    format_measurement(ch.tolerance_plus.abs()),
+                    format_measurement(ch.tolerance_minus.abs())
+                ),
+            )
+        };
         let gauge_cell = [
             ch.gauge_id.clone(),
             ch.gauge_description
@@ -584,7 +591,7 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             CharacteristicResult::NotMeasured => ("OPEN", BadgeStyle::Warn),
         };
         let measured_cell = match ch.measured {
-            Some(v) => format!("{} {}", format_fixed(v, 3), ch.unit),
+            Some(v) => format!("{} {}", format_measurement(v), ch.unit),
             None => "Not measured".to_string(),
         };
 
@@ -592,7 +599,7 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             CellContent::Bold(ch.char_no.clone()),
             CellContent::Monospace(ch.reference_location.clone()),
             CellContent::Text(req_text),
-            CellContent::Monospace(format!("{} {}", format_fixed(ch.nominal, 3), ch.unit)),
+            CellContent::Monospace(nominal),
             CellContent::Monospace(tol_str),
             CellContent::Monospace(measured_cell),
             CellContent::Monospace(gauge_cell),

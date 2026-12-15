@@ -298,6 +298,10 @@ pub(crate) fn format_qty(val: Decimal) -> String {
     norm.to_string()
 }
 
+pub(crate) fn format_measurement(value: Decimal) -> String {
+    format_fixed(value, value.normalize().scale().max(3))
+}
+
 /// Formats a fixed-precision engineering measurement (e.g. mm or kg).
 pub(crate) fn format_fixed(val: Decimal, dp: u32) -> String {
     let rounded = val.round_dp_with_strategy(dp, RoundingStrategy::MidpointNearestEven);

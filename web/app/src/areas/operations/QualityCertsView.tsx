@@ -21,7 +21,8 @@ import { LinkedIssues } from "../issues/LinkedIssues";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RecordLink, useOpenRecord } from "../../components/RecordLink";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
-import { BomcadApiError, bomcadApi } from "../../api/client";
+import { InspectionDrawer } from "./InspectionDrawer";
+import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
   DEMO_GAUGES,
@@ -52,7 +53,6 @@ import type {
   QualityCharacteristicDto,
   QualityCorrectiveActionDto,
   QualityGaugeDto,
-  QualityInspectionDto,
   QualityNcrDto,
   QualityPlanDto,
   TenantFileMeta,
@@ -189,9 +189,7 @@ interface QualityCertRow {
   workOrderId: string;
   partId: string;
   revision: string;
-  lotId: string;
-  customer: string;
-  qaInspectionCount: number;
+  openNcrId?: string;
   measurementCount: number;
   cocStatus: "PASS" | "COC_EVIDENCE_MISSING";
   faiStatus: string;
@@ -231,9 +229,6 @@ function mapDemoCerts(rows: DemoQualityCert[]): QualityCertRow[] {
     workOrderId: r.workOrderId,
     partId: r.partId,
     revision: "A",
-    lotId: r.lotId,
-    customer: r.customer,
-    qaInspectionCount: r.qaInspectionCount,
     measurementCount: r.qaInspectionCount,
     cocStatus: r.cocStatus,
     faiStatus: r.faiStatus,
@@ -454,50 +449,25 @@ export function QualityCertsView() {
   // Drawer 1: Register / Calibrate Gauge (`POST /quality/gauges` or `PUT /quality/gauges/{id}`)
   const [gaugeDrawerOpen, setGaugeDrawerOpen] = useState(false);
   const [editingGaugeId, setEditingGaugeId] = useState<string | null>(null);
-  const [gaugeIdInput, setGaugeIdInput] = useState("GAUGE-MIC-01");
-  const [gaugeName, setGaugeName] = useState("Mitutoyo 0-1 in Digital Micrometer");
-  const [gaugeSerial, setGaugeSerial] = useState("MIT-293-88412");
-  const [gaugeCalOn, setGaugeCalOn] = useState(todayIsoDate);
-  const [gaugeCalDue, setGaugeCalDue] = useState(() => addDaysIso(todayIsoDate(), 365));
+  const [gaugeIdInput, setGaugeIdInput] = useState("");
+  const [gaugeName, setGaugeName] = useState("");
+  const [gaugeSerial, setGaugeSerial] = useState("");
+  const [gaugeCalOn, setGaugeCalOn] = useState("");
+  const [gaugeCalDue, setGaugeCalDue] = useState("");
+  const [gaugeError, setGaugeError] = useState("");
   const [submittingGauge, setSubmittingGauge] = useState(false);
 
   // Drawer 2: Create Inspection Plan (`POST /quality/plans`)
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
-  const [planIdInput, setPlanIdInput] = useState("PLAN-001");
+  const [planIdInput, setPlanIdInput] = useState("");
   const [planPartId, setPlanPartId] = useState("");
   const [planRevision, setPlanRevision] = useState("A");
   const [planStage, setPlanStage] = useState("final");
   const [planImportDrawingFileId, setPlanImportDrawingFileId] = useState("");
-  const [planChars, setPlanChars] = useState<QualityCharacteristicDto[]>([
-    { id: "B1", label: "Main Bore Diameter", nominal_mm: "25.000", tol_plus_mm: "0.025", tol_minus_mm: "0.025" },
-    { id: "B2", label: "Overall Length", nominal_mm: "100.000", tol_plus_mm: "0.050", tol_minus_mm: "0.050" },
-  ]);
+  const [planChars, setPlanChars] = useState<QualityCharacteristicDto[]>([]);
   const [submittingPlan, setSubmittingPlan] = useState(false);
-
-  // Drawer 3: Record Physical Inspection Measurement (`POST /quality/inspections`)
-  const [inspDrawerOpen, setInspDrawerOpen] = useState(false);
-  const [inspWoId, setInspWoId] = useState("");
-  const [inspPartId, setInspPartId] = useState("");
-  const [inspPlant, setInspPlant] = useState("");
-  const [inspPlanId, setInspPlanId] = useState("");
-  const [inspSerialNo, setInspSerialNo] = useState("SN-0001");
-  const [inspInspectorId, setInspInspectorId] = useState(authUser?.display_name || "QA-Inspector");
-  const [inspDate, setInspDate] = useState(todayIsoDate);
-  const [inspMeasurements, setInspMeasurements] = useState<
-    Array<{ characteristic_id: string; label: string; nominal: string; tolPlus: string; tolMinus: string; gauge_id: string; measured_value: string; unit: string }>
-  >([
-    {
-      characteristic_id: "B1",
-      label: "Main Bore Diameter",
-      nominal: "25.000",
-      tolPlus: "0.025",
-      tolMinus: "0.025",
-      gauge_id: "",
-      measured_value: "25.004",
-      unit: "mm",
-    },
-  ]);
-  const [submittingInsp, setSubmittingInsp] = useState(false);
+  const [planError, setPlanError] = useState("");
+  const [inspection, setInspection] = useState<{ woId: string; planId?: string } | null>(null);
 
   // Drawer 4: Open NCR (`POST /quality/ncrs` — with quarantine quantity, lot, serial, unit cost & defect codes)
   const [ncrDrawerOpen, setNcrDrawerOpen] = useState(false);
@@ -577,8 +547,14 @@ export function QualityCertsView() {
   useQueryErrorToast("gauges", gaugesQuery.error, liveAuthenticated);
   useQueryErrorToast("inspections", inspectionsQuery.error, liveAuthenticated);
 
-  const livePlans: QualityPlanDto[] = plansQuery.data?.plans ?? [];
-  const liveInspections: QualityInspectionDto[] = inspectionsQuery.data?.inspections ?? [];
+  const certificates = inspectionsQuery.data?.certificates;
+  const livePlans = useMemo(() => {
+    const plans = new Map((plansQuery.data?.plans ?? []).map((p) => [p.plan_id, p]));
+    for (const { drawing_plan } of Object.values(certificates ?? {})) {
+      if (drawing_plan) plans.set(drawing_plan.plan_id, drawing_plan);
+    }
+    return Array.from(plans.values());
+  }, [plansQuery.data, certificates]);
   const liveNcrs: QualityNcrDto[] = ncrsQuery.data?.ncrs ?? [];
   const liveCapas: QualityCapaDto[] = capasQuery.data?.capas ?? [];
 
@@ -804,7 +780,7 @@ export function QualityCertsView() {
           (f.mime_type || "").toLowerCase().includes("pdf");
         if (!isPdf) return false;
         const kind = (f.linked_entity_kind ?? "").toLowerCase();
-        return kind !== "work_order";
+        return kind === "item" || kind === "part";
       }),
     [liveTenantFiles],
   );
@@ -868,10 +844,8 @@ export function QualityCertsView() {
     if (selectedWoId && liveWorkOrders.some((w) => w.id === selectedWoId)) return;
     if (liveWorkOrders.length > 0) {
       setSelectedWoId(liveWorkOrders[0].id);
-    } else if (liveInspections.length > 0) {
-      setSelectedWoId(liveInspections[0].work_order_id);
     }
-  }, [isLiveServerConnected, liveInspections, liveWorkOrders, selectedWoId]);
+  }, [isLiveServerConnected, liveWorkOrders, selectedWoId]);
 
   const gaugeRows = useMemo<GaugeRow[]>(() => {
     if (!isLiveServerConnected) return mapDemoGauges(DEMO_GAUGES);
@@ -880,74 +854,24 @@ export function QualityCertsView() {
 
   const certRows = useMemo<QualityCertRow[]>(() => {
     if (!isLiveServerConnected) return mapDemoCerts(DEMO_QUALITY_CERTS);
-    const byWo = new Map<string, QualityInspectionDto[]>();
-    for (const ins of liveInspections) {
-      const list = byWo.get(ins.work_order_id) ?? [];
-      list.push(ins);
-      byWo.set(ins.work_order_id, list);
-    }
-
-    const rows: QualityCertRow[] = liveWorkOrders.map((wo) => {
-      const matching = byWo.get(wo.id) ?? [];
-      const measurementCount = matching.reduce((acc, ins) => acc + (ins.measurements?.length ?? 0), 0);
-      const anyFailed = matching.some(
-        (ins) =>
-          ins.passed === false || (ins.measurements ?? []).some((m) => m.passed === false),
-      );
-      const passed = measurementCount > 0 && !anyFailed;
-      const woMtrs = mtrFilesByWo.get(wo.id) ?? [];
+    return liveWorkOrders.map((wo) => {
+      const sheet = certificates?.[wo.id];
+      const files = mtrFilesByWo.get(wo.id) ?? [];
       return {
         id: `CERT-${wo.id}`,
         workOrderId: wo.id,
         partId: wo.item_id,
-        revision: wo.revision || "A",
-        lotId: wo.sales_order_id ?? wo.wbs_id ?? wo.id,
-        customer: wo.sales_order_id ? `SO ${wo.sales_order_id}` : activeCompany,
-        qaInspectionCount: matching.length,
-        measurementCount,
-        cocStatus: passed ? "PASS" : "COC_EVIDENCE_MISSING",
-        faiStatus:
-          measurementCount > 0
-            ? anyFailed
-              ? "Out of Tolerance"
-              : `${measurementCount} ${measurementCount === 1 ? "dimension" : "dimensions"} in tolerance`
-            : "Waiting for measurements",
-        mtrAttached: woMtrs.length > 0,
-        mtrFileIds: woMtrs.map((f) => f.file_id),
-        mtrCount: woMtrs.length,
+        revision: wo.revision,
+        openNcrId: sheet?.open_ncr_id ?? undefined,
+        measurementCount: sheet?.measurement_count ?? 0,
+        cocStatus: sheet?.ready ? "PASS" : "COC_EVIDENCE_MISSING",
+        faiStatus: sheet ? sheet.reason ?? "Ready" : inspectionsQuery.isPending ? "Checking…" : "Inspection unavailable",
+        mtrAttached: files.length > 0,
+        mtrFileIds: files.map((f) => f.file_id),
+        mtrCount: files.length,
       };
     });
-
-    // Also include inspections logged against a work order ID not yet in master work-orders
-    const seenWos = new Set(liveWorkOrders.map((w) => w.id));
-    for (const [woId, matching] of byWo.entries()) {
-      if (seenWos.has(woId)) continue;
-      const first = matching[0];
-      const measurementCount = matching.reduce((acc, ins) => acc + (ins.measurements?.length ?? 0), 0);
-      const anyFailed = matching.some(
-        (ins) =>
-          ins.passed === false || (ins.measurements ?? []).some((m) => m.passed === false),
-      );
-      const woMtrs = mtrFilesByWo.get(woId) ?? [];
-      rows.push({
-        id: `CERT-${woId}`,
-        workOrderId: woId,
-        partId: first.part_id,
-        revision: "A",
-        lotId: first.serial_no ?? woId,
-        customer: activeCompany,
-        qaInspectionCount: matching.length,
-        measurementCount,
-        cocStatus: measurementCount > 0 && !anyFailed ? "PASS" : "COC_EVIDENCE_MISSING",
-        faiStatus: measurementCount > 0 ? `${measurementCount} ${measurementCount === 1 ? "dimension" : "dimensions"} in tolerance` : "Waiting for measurements",
-        mtrAttached: woMtrs.length > 0,
-        mtrFileIds: woMtrs.map((f) => f.file_id),
-        mtrCount: woMtrs.length,
-      });
-    }
-
-    return rows;
-  }, [isLiveServerConnected, liveWorkOrders, liveInspections, activeCompany, mtrFilesByWo]);
+  }, [isLiveServerConnected, liveWorkOrders, certificates, inspectionsQuery.isPending, mtrFilesByWo]);
 
   const blockedCertCount = useMemo(
     () => certRows.filter((c) => c.cocStatus !== "PASS").length,
@@ -1022,52 +946,26 @@ export function QualityCertsView() {
     }
   };
 
-  const openInspectionDrawerForWo = (woId?: string, partId?: string) => {
-    const targetWo = woId ?? liveWorkOrders[0]?.id ?? "WO-0001";
-    const woRec = liveWorkOrders.find((w) => w.id === targetWo);
-    const targetPart = partId ?? woRec?.item_id ?? livePlans[0]?.part_id ?? "";
-    const matchingPlan = livePlans.find((p) => p.part_id === targetPart) ?? livePlans[0];
-    const calibratedGauge = gaugeRows.find((g) => g.status !== "Overdue") ?? gaugeRows[0];
-
-    setInspWoId(targetWo);
-    setInspPartId(targetPart);
-    setInspPlant(woRec?.plant_id?.trim() || primaryPlantId);
-    setInspPlanId(matchingPlan?.plan_id ?? "");
-    if (matchingPlan && matchingPlan.characteristics.length > 0) {
-      setInspMeasurements(
-        matchingPlan.characteristics.map((c) => ({
-          characteristic_id: c.id,
-          label: c.label,
-          nominal: String(c.nominal_mm),
-          tolPlus: String(c.tol_plus_mm),
-          tolMinus: String(c.tol_minus_mm),
-          gauge_id: calibratedGauge?.id ?? "",
-          measured_value: String(c.nominal_mm),
-          unit: "mm",
-        })),
-      );
-    } else {
-      setInspMeasurements([
-        {
-          characteristic_id: "B1",
-          label: "Critical Dimension",
-          nominal: "25.000",
-          tolPlus: "0.025",
-          tolMinus: "0.025",
-          gauge_id: calibratedGauge?.id ?? "",
-          measured_value: "25.000",
-          unit: "mm",
-        },
-      ]);
-    }
-    setInspDrawerOpen(true);
+  const registerGauge = () => {
+    setEditingGaugeId(null);
+    setGaugeIdInput("");
+    setGaugeName("");
+    setGaugeSerial("");
+    setGaugeCalOn("");
+    setGaugeCalDue("");
+    setGaugeError("");
+    setGaugeDrawerOpen(true);
   };
+
+  const orderForPlan = (plan: QualityPlanDto) => liveWorkOrders.find((wo) =>
+    wo.item_id === plan.part_id && wo.revision === plan.revision &&
+    (!plan.plan_id.startsWith("IP-DWG-") || certificates?.[wo.id]?.drawing_plan?.plan_id === plan.plan_id));
 
   const handleSaveGauge = async (e: React.FormEvent) => {
     e.preventDefault();
     const gid = gaugeIdInput.trim();
     if (!gid || !gaugeName.trim() || !gaugeSerial.trim()) {
-      pushToast({ tone: "error", title: "Gauge ID, name, and serial number are required" });
+      setGaugeError("Enter the gauge ID, instrument name and serial number.");
       return;
     }
     const status = gaugeCalDue < todayIsoDate() ? "overdue" : "calibrated";
@@ -1076,6 +974,7 @@ export function QualityCertsView() {
       setGaugeDrawerOpen(false);
       return;
     }
+    setGaugeError("");
     setSubmittingGauge(true);
     try {
       if (editingGaugeId) {
@@ -1096,13 +995,13 @@ export function QualityCertsView() {
           calibration_due: gaugeCalDue,
           status,
         });
-        pushToast({ tone: "ok", title: `Registered calibrated gauge ${gid}` });
+        pushToast({ tone: "ok", title: `Registered gauge ${gid}` });
       }
       await queryClient.invalidateQueries({ queryKey: ["quality-gauges", activeTenant] });
       setGaugeDrawerOpen(false);
       setEditingGaugeId(null);
     } catch (err) {
-      reportApiError("Save inspection gauge", err);
+      setGaugeError(formatApiError(err).message);
     } finally {
       setSubmittingGauge(false);
     }
@@ -1111,10 +1010,7 @@ export function QualityCertsView() {
   const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!planIdInput.trim() || !planPartId.trim() || (planChars.length === 0 && !planImportDrawingFileId)) {
-      pushToast({
-        tone: "error",
-        title: "Plan ID, Part ID, and at least one characteristic (or a ballooned drawing) are required",
-      });
+      setPlanError("Enter a plan ID and part ID, then choose a drawing or add a feature.");
       return;
     }
     if (!isLiveServerConnected) {
@@ -1122,9 +1018,11 @@ export function QualityCertsView() {
       setPlanDrawerOpen(false);
       return;
     }
+    setPlanError("");
     setSubmittingPlan(true);
     try {
       const res = await bomcadApi.createQualityPlan(activeTenant, {
+        company: activeCompany,
         plan_id: planIdInput.trim(),
         part_id: planPartId.trim(),
         revision: planRevision.trim() || "A",
@@ -1140,7 +1038,10 @@ export function QualityCertsView() {
             tol_minus_mm: String(c.tol_minus_mm),
           })),
       });
-      await queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["quality-inspections", activeTenant] }),
+      ]);
       const totalChars = res.plan?.characteristics?.length ?? planChars.length;
       pushToast({
         tone: "ok",
@@ -1152,78 +1053,36 @@ export function QualityCertsView() {
       setPlanImportDrawingFileId("");
       setPlanDrawerOpen(false);
     } catch (err) {
-      reportApiError("Create inspection plan", err);
+      setPlanError(formatApiError(err).message);
     } finally {
       setSubmittingPlan(false);
     }
   };
 
-  const handleRecordInspection = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inspWoId.trim() || !inspPartId.trim() || inspMeasurements.length === 0) {
-      pushToast({ tone: "error", title: "Work Order ID, Part ID, and at least one measurement are required" });
-      return;
-    }
-    const missingGauge = inspMeasurements.some((m) => !m.gauge_id.trim());
-    if (missingGauge) {
-      pushToast({ tone: "error", title: "Select a calibrated gauge for every physical measurement" });
-      return;
-    }
-    const usedExpiredGauge = inspMeasurements.find((m) => {
-      const g = gaugeRows.find((gr) => gr.id === m.gauge_id);
-      return g?.status === "Overdue";
+  const refreshQuality = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["quality-inspections", activeTenant] }),
+    queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+    queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+    queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
+    queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+  ]);
+
+  const handleRecordInspection = async (request: CreateQualityInspectionRequest) => {
+    const { inspection } = await bomcadApi.createQualityInspection(activeTenant, request);
+    await Promise.all([
+      refreshQuality(),
+      queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] }),
+    ]);
+    setSelectedWoId(request.work_order_id);
+    setSelectedId(`CERT-${request.work_order_id}`);
+    setLastCocError(null);
+    setInspection(null);
+    setSubtab("certs");
+    pushToast({
+      tone: inspection.passed ? "ok" : "warn",
+      title: `Inspection recorded for ${request.work_order_id}`,
+      detail: inspection.passed ? undefined : "The inspection failed. Review the readings before release.",
     });
-    if (usedExpiredGauge) {
-      pushToast({
-        tone: "error",
-        title: `Gauge ${usedExpiredGauge.gauge_id} calibration is OVERDUE`,
-        detail: "Recalibrate gauge or select an in-calibration instrument before logging measurements.",
-      });
-      return;
-    }
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: `Preview physical inspection logged for ${inspWoId}` });
-      setInspDrawerOpen(false);
-      return;
-    }
-    setSubmittingInsp(true);
-    try {
-      const resolvedInspPlant = inspPlant.trim() || primaryPlantId;
-      const inspPayload: CreateQualityInspectionRequest & { company?: string; plant?: string } = {
-        company: activeCompany,
-        ...(resolvedInspPlant ? { plant: resolvedInspPlant } : {}),
-        plan_id: inspPlanId.trim() || "PLAN-ADHOC",
-        work_order_id: inspWoId.trim(),
-        part_id: inspPartId.trim(),
-        serial_no: inspSerialNo.trim() || undefined,
-        inspector_id: inspInspectorId.trim() || "QA-Inspector",
-        inspected_at: inspDate || todayIsoDate(),
-        measurements: inspMeasurements.map((m) => ({
-          characteristic_id: m.characteristic_id.trim(),
-          gauge_id: m.gauge_id.trim(),
-          measured_value: String(m.measured_value),
-          unit: m.unit || "mm",
-        })),
-      };
-      await bomcadApi.createQualityInspection(activeTenant, inspPayload);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["quality-inspections", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      setLastCocError(null);
-      pushToast({
-        tone: "ok",
-        title: `Logged ${inspMeasurements.length} physical measurement(s) on ${inspWoId.trim()}`,
-        detail: "Inspection recorded — signed CoC and Cert Packet PDFs are ready to download.",
-      });
-      setInspDrawerOpen(false);
-    } catch (err) {
-      reportApiError(`Record inspection for ${inspWoId}`, err);
-    } finally {
-      setSubmittingInsp(false);
-    }
   };
 
   const handleCreateNcr = async (e: React.FormEvent) => {
@@ -1280,7 +1139,7 @@ export function QualityCertsView() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        refreshQuality(),
       ]);
       const ncrData = res.ncr as Record<string, unknown> | undefined;
       const quarantined = Boolean(
@@ -1474,7 +1333,7 @@ export function QualityCertsView() {
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
+        refreshQuality(),
       ]);
       setMrbNcr(null);
       const dispLower = String(mrbDisposition).trim().toLowerCase();
@@ -1756,7 +1615,7 @@ export function QualityCertsView() {
       pushToast({
         tone: "info",
         title: `Certificate of Conformance ready for ${cert.workOrderId}`,
-        detail: "Connect to your workspace to download the signed PDF.",
+        detail: "Connect to your workspace to download the PDF.",
       });
       return;
     }
@@ -1766,12 +1625,11 @@ export function QualityCertsView() {
       });
       setLastCocError(null);
       triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: `Downloaded signed CoC PDF (${res.filename})` });
+      pushToast({ tone: "ok", title: `Downloaded CoC PDF (${res.filename})` });
     } catch (err) {
       if (err instanceof BomcadApiError && (err.code === "COC_EVIDENCE_MISSING" || err.status === 422)) {
-        const msg = `Inspection required: ${err.message}`;
-        setLastCocError(msg);
-        pushToast({ tone: "error", title: "Inspection Required", detail: err.message });
+        setLastCocError(err.message);
+        pushToast({ tone: "error", title: "Certificate unavailable", detail: err.message });
       } else {
         reportApiError(`CoC PDF for ${cert.workOrderId}`, err);
       }
@@ -1802,11 +1660,11 @@ export function QualityCertsView() {
       triggerBlobDownload(res.blob, res.filename);
       pushToast({
         tone: "ok",
-        title: `Downloaded Merged Cert Packet (${res.filename})`,
+        title: `Downloaded certificate packet (${res.filename})`,
         detail:
           cert.mtrCount > 0
-            ? `Includes the signed CoC, the AS9102 FAI, and ${countOf(cert.mtrCount, "mill test report")}.`
-            : "Includes signed CoC and AS9102 FAI.",
+            ? `Includes the CoC, the AS9102 FAI, and ${countOf(cert.mtrCount, "mill test report")}.`
+            : "Includes CoC and AS9102 FAI.",
       });
     } catch (err) {
       if (err instanceof BomcadApiError && err.code === "PDM_UNRELEASED_FILE") {
@@ -1817,9 +1675,8 @@ export function QualityCertsView() {
           detail: "Release all controlled drawings in Parts & 3D → PDM Vault before issuing an external Cert Packet.",
         });
       } else if (err instanceof BomcadApiError && (err.code === "COC_EVIDENCE_MISSING" || err.status === 422)) {
-        const msg = `Inspection required: ${err.message}`;
-        setLastCocError(msg);
-        pushToast({ tone: "error", title: "Inspection Required", detail: err.message });
+        setLastCocError(err.message);
+        pushToast({ tone: "error", title: "Certificate unavailable", detail: err.message });
       } else {
         reportApiError(`Cert Packet for ${cert.workOrderId}`, err);
       }
@@ -1841,63 +1698,18 @@ export function QualityCertsView() {
         accessorKey: "partId",
         header: "Part",
         cell: ({ row }) => (
-          <span
-            className="mono"
-            style={{
-              display: "inline-block",
-              maxWidth: 112,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              verticalAlign: "bottom",
-              fontSize: "var(--text-xs)",
-            }}
-            title={row.original.partId}
-          >
-            {row.original.partId}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "lotId",
-        header: "Lot",
-        cell: ({ row }) => (
-          <span
-            className="mono"
-            style={{
-              display: "inline-block",
-              maxWidth: 70,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              verticalAlign: "bottom",
-              fontSize: "var(--text-xs)",
-            }}
-            title={row.original.lotId}
-          >
-            {row.original.lotId}
+          <span className="mono" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
+            {row.original.partId} Rev {row.original.revision}
           </span>
         ),
       },
       {
         accessorKey: "measurementCount",
-        header: "Measured",
+        header: "Readings",
         meta: { align: "right" },
-        cell: ({ row }) => (
-          <span
-            className="mono num"
-            style={{
-              fontWeight: 700,
-              fontSize: "var(--text-xs)",
-              color: row.original.measurementCount === 0 ? "var(--status-red)" : "var(--status-green)",
-            }}
-          >
-            {row.original.measurementCount}
-          </span>
-        ),
       },
       {
-        accessorKey: "cocStatus",
+        accessorKey: "faiStatus",
         header: "Certificate",
         cell: ({ row }) =>
           row.original.cocStatus === "PASS" ? (
@@ -1906,29 +1718,11 @@ export function QualityCertsView() {
               <span>Ready</span>
             </span>
           ) : (
-            <span
-              className="status-signal err"
-              data-testid="coc-evidence-missing-badge"
-              data-status="COC_EVIDENCE_MISSING"
-              title="A certificate of conformance needs inspection measurements first"
-            >
+            <span className="status-signal err" data-testid="coc-evidence-missing-badge" style={{ whiteSpace: "normal" }}>
               <span className="dot" />
-              <span>Inspection required</span>
+              <span>{row.original.faiStatus}</span>
             </span>
           ),
-      },
-      {
-        accessorKey: "faiStatus",
-        header: "First article",
-        cell: ({ row }) => {
-          const shortFai =
-            row.original.faiStatus === "Waiting for measurements" ? "Waiting" : row.original.faiStatus;
-          return (
-            <span style={{ fontSize: "var(--text-xs)" }} title={row.original.faiStatus}>
-              {shortFai}
-            </span>
-          );
-        },
       },
       {
         id: "mtrs",
@@ -1971,50 +1765,32 @@ export function QualityCertsView() {
         meta: { align: "right" },
         cell: ({ row }) => {
           const cert = row.original;
-          const primary: RowActionItem =
-            cert.cocStatus === "PASS"
-              ? {
-                  label: "Certificate",
-                  testId: `wo-cert-packet-btn-${cert.workOrderId}`,
-                  onClick: () => void handleDownloadCertPacket(cert),
-                }
-              : isLiveServerConnected && canManageQuality
-                ? {
-                    label: "Measure",
-                    onClick: () => openInspectionDrawerForWo(cert.workOrderId, cert.partId),
-                  }
-                : {
-                    label: "Certificate",
-                    testId: `wo-cert-packet-btn-${cert.workOrderId}`,
-                    onClick: () => void handleDownloadCertPacket(cert),
-                  };
-          const overflow: RowActionItem[] = [
-            ...(cert.cocStatus === "PASS" && isLiveServerConnected && canManageQuality
-              ? [
-                  {
-                    label: "Log Measurement",
-                    onClick: () => openInspectionDrawerForWo(cert.workOrderId, cert.partId),
-                  },
-                ]
-              : []),
-            {
-              label: "Download AS9102 FAI PDF",
-              onClick: () => void handleDownloadFai(cert),
-            },
-            {
-              label: "Download Signed CoC PDF",
-              onClick: () => void handleDownloadCoc(cert),
-            },
-            ...(cert.cocStatus !== "PASS" && isLiveServerConnected && canManageQuality
-              ? [
-                  {
-                    label: "Download Cert Packet",
-                    testId: `wo-cert-packet-btn-${cert.workOrderId}`,
-                    onClick: () => void handleDownloadCertPacket(cert),
-                  },
-                ]
-              : []),
-          ];
+          const ready = cert.cocStatus === "PASS";
+          const measure = isLiveServerConnected && canManageQuality && certificates?.[cert.workOrderId]
+            ? { label: "Measure", onClick: () => setInspection({ woId: cert.workOrderId }) }
+            : undefined;
+          const primary = ready
+            ? {
+                label: "Certificate",
+                testId: `wo-cert-packet-btn-${cert.workOrderId}`,
+                onClick: () => void handleDownloadCertPacket(cert),
+              }
+            : cert.openNcrId
+              ? { label: "Review NCR", onClick: () => {
+                  setSubtab("ncrs");
+                  setDetailNcrId(cert.openNcrId ?? null);
+                } }
+              : measure;
+          const overflow: RowActionItem[] = [];
+          if (measure && primary !== measure) overflow.push(measure);
+          if (cert.measurementCount > 0) overflow.push({
+            label: "Download first article inspection PDF",
+            onClick: () => void handleDownloadFai(cert),
+          });
+          if (ready) overflow.push({
+            label: "Download certificate of conformance PDF",
+            onClick: () => void handleDownloadCoc(cert),
+          });
           return (
             <div onClick={(e) => e.stopPropagation()}>
               <RowActionMenu
@@ -2033,9 +1809,7 @@ export function QualityCertsView() {
       isLiveServerConnected,
       activeTenant,
       activeCompany,
-      liveWorkOrders,
-      livePlans,
-      gaugeRows,
+      certificates,
       canManageQuality,
     ],
   );
@@ -2101,8 +1875,9 @@ export function QualityCertsView() {
                         setGaugeIdInput(g.id);
                         setGaugeName(g.name);
                         setGaugeSerial(g.serial);
-                        setGaugeCalOn(todayIsoDate());
-                        setGaugeCalDue(addDaysIso(todayIsoDate(), 365));
+                        setGaugeCalOn("");
+                        setGaugeCalDue("");
+                        setGaugeError("");
                         setGaugeDrawerOpen(true);
                       },
                     }}
@@ -2235,16 +2010,17 @@ export function QualityCertsView() {
               <span>New corrective action</span>
             </button>
           )}
-          {canManageQuality && subtab === "certs" && (
+          {isLiveServerConnected && canManageQuality && subtab === "certs" && (
             <>
               <button
                 type="button"
                 className="btn btn-primary"
                 data-testid="log-inspection-btn"
-                onClick={() => openInspectionDrawerForWo()}
+                disabled={!certificates?.[activeSelectedWoId]}
+                onClick={() => setInspection({ woId: activeSelectedWoId })}
               >
                 <Ruler size={13} />
-                <span>Log Measurement</span>
+                <span>New inspection</span>
               </button>
               <label
                 className="btn"
@@ -2282,7 +2058,14 @@ export function QualityCertsView() {
                 className="btn btn-primary"
                 data-testid="create-plan-btn"
                 onClick={() => {
-                  if (!planPartId && liveWorkOrders[0]) setPlanPartId(liveWorkOrders[0].item_id);
+                  const selected = liveWorkOrders.find((wo) => wo.id === activeSelectedWoId);
+                  setPlanPartId(selected?.item_id ?? "");
+                  setPlanRevision(selected?.revision ?? "");
+                  setPlanIdInput("");
+                  setPlanStage("final");
+                  setPlanImportDrawingFileId("");
+                  setPlanChars([]);
+                  setPlanError("");
                   setPlanDrawerOpen(true);
                 }}
               >
@@ -2293,11 +2076,7 @@ export function QualityCertsView() {
                 type="button"
                 className="btn"
                 data-testid="register-gauge-btn"
-                onClick={() => {
-                  setEditingGaugeId(null);
-                  setGaugeIdInput(`GAUGE-${(gaugeRows.length + 1).toString().padStart(2, "0")}`);
-                  setGaugeDrawerOpen(true);
-                }}
+                onClick={registerGauge}
               >
                 <Gauge size={13} />
                 <span>Register Gauge</span>
@@ -2353,18 +2132,18 @@ export function QualityCertsView() {
           onClick={() => setSubtab("plans_gauges")}
         >
           <Gauge size={13} />
-          <span>Inspection plans</span>
+          <span>Plans and gauges</span>
           {livePlans.length + gaugeRows.length > 0 && (
             <span className="tab-count num">{livePlans.length + gaugeRows.length}</span>
           )}
         </button>
       </div>
 
-      {lastCocError && (
+      {subtab === "certs" && lastCocError && (
         <div className="banner banner-error" role="alert">
           <ShieldAlert size={16} style={{ color: "var(--status-red)", flexShrink: 0, marginTop: 2 }} />
           <div>
-            <strong>Inspection Evidence Required</strong>
+            <strong>Certificate unavailable</strong>
             <div style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
               {lastCocError}
             </div>
@@ -2602,7 +2381,7 @@ export function QualityCertsView() {
                         : 0;
                     const woStatus = ncr.work_order_id ? woStatusById.get(ncr.work_order_id) : undefined;
                     const woOnHold =
-                      Boolean(ncr.work_order_quality_hold_placed) ||
+                      (isOpen && Boolean(ncr.work_order_quality_hold_placed)) ||
                       (woStatus ?? "").toLowerCase() === "on_hold";
                     const defectCodes = Array.isArray(ncr.defect_codes) ? ncr.defect_codes : [];
 
@@ -3122,7 +2901,7 @@ export function QualityCertsView() {
               <span className="status-signal err" data-status="COC_EVIDENCE_MISSING">
                 <span className="dot" />
                 <span>
-                  {blockedCertCount} waiting for inspection
+                  {blockedCertCount} blocked
                 </span>
               </span>
             )}
@@ -3145,7 +2924,7 @@ export function QualityCertsView() {
                   area: "operations",
                   title: `${cert.workOrderId} · ${cert.partId}`,
                   status: {
-                    label: cert.cocStatus === "PASS" ? "Verified" : "Inspection Required",
+                    label: cert.cocStatus === "PASS" ? "Ready" : "Blocked",
                     tone: cert.cocStatus === "PASS" ? "green" : "red",
                   },
                   deepLink: `bomcad://${activeTenant}/operations/quality/${cert.workOrderId}`,
@@ -3153,15 +2932,14 @@ export function QualityCertsView() {
                     {
                       title: "Evidence & Traceability",
                       items: [
-                        { label: "Customer", value: cert.customer },
-                        { label: "Heat / Lot", value: cert.lotId, mono: true },
+                        { label: "Revision", value: cert.revision, mono: true },
                         {
                           label: "Recorded Physical Measurements",
                           value: String(cert.measurementCount),
                           mono: true,
-                          tone: cert.measurementCount === 0 ? "red" : "green",
+                          tone: cert.cocStatus === "PASS" ? "green" : "neutral",
                         },
-                        { label: "AS9102 FAI", value: cert.faiStatus },
+                        { label: "Certificate", value: cert.faiStatus },
                         {
                           label: "Mill test reports",
                           value: cert.mtrCount > 0 ? `${cert.mtrCount} linked in vault` : "None uploaded",
@@ -3187,7 +2965,7 @@ export function QualityCertsView() {
               <div className="card-header">
                 <h2 className="card-title">
                   <ClipboardCheck size={14} />
-                  <span>Ballooned Inspection Plans ({livePlans.length})</span>
+                  <span>Inspection plans ({livePlans.length})</span>
                 </h2>
               </div>
               {livePlans.length === 0 ? (
@@ -3228,10 +3006,13 @@ export function QualityCertsView() {
                           <td className="align-right">
                             <RowActionMenu
                               primary={
-                                canManageQuality
+                                canManageQuality && orderForPlan(p)
                                   ? {
-                                      label: "Log Measurement",
-                                      onClick: () => openInspectionDrawerForWo(undefined, p.part_id),
+                                      label: "Measure",
+                                      onClick: () => {
+                                        const order = orderForPlan(p);
+                                        if (order) setInspection({ woId: order.id, planId: p.plan_id });
+                                      },
                                     }
                                   : undefined
                               }
@@ -3293,6 +3074,21 @@ export function QualityCertsView() {
         </div>
       )}
 
+      {inspection && (
+        <InspectionDrawer
+          initial={inspection}
+          orders={liveWorkOrders}
+          plans={livePlans}
+          certificates={certificates ?? {}}
+          gauges={gaugesQuery.data?.gauges ?? []}
+          inspector={authUser?.display_name}
+          registeringGauge={gaugeDrawerOpen}
+          onRegisterGauge={registerGauge}
+          onClose={() => setInspection(null)}
+          onSave={handleRecordInspection}
+        />
+      )}
+
       {/* Drawer 1: Register / Recalibrate Gauge */}
       <DrawerModal
         open={gaugeDrawerOpen}
@@ -3300,8 +3096,7 @@ export function QualityCertsView() {
           setGaugeDrawerOpen(false);
           setEditingGaugeId(null);
         }}
-        title={editingGaugeId ? `Recalibrate Gauge ${editingGaugeId}` : "Register ISO 17025 Inspection Gauge"}
-        subtitle="Calibrated gauges are required to log physical dimensional measurements and unlock CoCs."
+        title={editingGaugeId ? `Recalibrate Gauge ${editingGaugeId}` : "Register gauge"}
         width="sm"
         testId="quality-gauge-drawer"
         footer={
@@ -3358,6 +3153,7 @@ export function QualityCertsView() {
             <label htmlFor="gauge-cal-on">Calibrated On</label>
             <input
               id="gauge-cal-on"
+              max={todayIsoDate()}
               type="date"
               className="input mono"
               required
@@ -3369,6 +3165,7 @@ export function QualityCertsView() {
             <label htmlFor="gauge-cal-due">Calibration Due</label>
             <input
               id="gauge-cal-due"
+              min={gaugeCalOn}
               type="date"
               className="input mono"
               required
@@ -3376,7 +3173,8 @@ export function QualityCertsView() {
               onChange={(e) => setGaugeCalDue(e.target.value)}
             />
           </div>
-          {gaugeCalDue < todayIsoDate() && (
+          {gaugeError && <div role="alert" className="banner banner-error" style={{ gridColumn: "1 / -1" }}>{gaugeError}</div>}
+          {gaugeCalDue && gaugeCalDue < todayIsoDate() && (
             <div className="banner banner-error" style={{ gridColumn: "1 / -1" }}>
               Calibration due date is in the past — this gauge will be marked Overdue and blocked from inspection logging.
             </div>
@@ -3388,8 +3186,7 @@ export function QualityCertsView() {
       <DrawerModal
         open={planDrawerOpen}
         onClose={() => setPlanDrawerOpen(false)}
-        title="Create Ballooned Inspection Plan"
-        subtitle="Defines drawing characteristics, nominals, and bilateral tolerances for AS9102 Form 3."
+        title="New inspection plan"
         width="lg"
         testId="quality-plan-drawer"
         footer={
@@ -3410,6 +3207,7 @@ export function QualityCertsView() {
         }
       >
         <form id="quality-plan-form" onSubmit={(e) => void handleCreatePlan(e)} className="form-grid">
+          {planError && <div role="alert" className="banner banner-error" style={{ gridColumn: "1 / -1" }}>{planError}</div>}
           <div className="field">
             <label htmlFor="plan-id">Plan ID</label>
             <input
@@ -3427,7 +3225,10 @@ export function QualityCertsView() {
               className="input mono"
               required
               value={planPartId}
-              onChange={(e) => setPlanPartId(e.target.value)}
+              onChange={(e) => {
+                setPlanPartId(e.target.value);
+                setPlanImportDrawingFileId("");
+              }}
               placeholder="e.g. PRT-MNT-401"
             />
           </div>
@@ -3438,7 +3239,10 @@ export function QualityCertsView() {
               className="input mono"
               required
               value={planRevision}
-              onChange={(e) => setPlanRevision(e.target.value)}
+              onChange={(e) => {
+                setPlanRevision(e.target.value);
+                setPlanImportDrawingFileId("");
+              }}
             />
           </div>
           <div className="field">
@@ -3465,9 +3269,8 @@ export function QualityCertsView() {
                 const fid = e.target.value;
                 setPlanImportDrawingFileId(fid);
                 const fileMeta = pdfDrawingFiles.find((f) => f.file_id === fid);
-                if (fileMeta?.linked_entity_id && !planPartId.trim()) {
-                  setPlanPartId(fileMeta.linked_entity_id);
-                }
+                if (fileMeta?.linked_entity_id) setPlanPartId(fileMeta.linked_entity_id);
+                if (fileMeta?.revision) setPlanRevision(fileMeta.revision);
               }}
               data-testid="plan-import-drawing-select"
             >
@@ -3485,7 +3288,9 @@ export function QualityCertsView() {
               <div style={{ fontSize: "var(--text-xs)", color: "var(--accent-ink)", marginTop: 4 }}>
                 {selectedDrawingBalloonsQuery.isLoading
                   ? "Reading the drawing's balloons…"
-                  : `${selectedDrawingBalloonsQuery.data?.balloons?.length ?? 0} balloon(s) will be imported automatically into this inspection plan and AS9102 Form 3.`}
+                  : selectedDrawingBalloonsQuery.isError
+                    ? "Couldn’t read this drawing."
+                    : countOf(selectedDrawingBalloonsQuery.data?.balloons?.length ?? 0, "drawing balloon")}
               </div>
             )}
           </div>
@@ -3501,10 +3306,10 @@ export function QualityCertsView() {
                     ...prev,
                     {
                       id: `B${prev.length + 1}`,
-                      label: `Feature ${prev.length + 1}`,
-                      nominal_mm: "10.000",
-                      tol_plus_mm: "0.025",
-                      tol_minus_mm: "0.025",
+                      label: "",
+                      nominal_mm: "",
+                      tol_plus_mm: "",
+                      tol_minus_mm: "",
                     },
                   ])
                 }
@@ -3524,6 +3329,7 @@ export function QualityCertsView() {
                   onChange={(e) =>
                     setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, id: e.target.value } : r)))
                   }
+                  required placeholder="Balloon ID"
                   aria-label="Balloon ID"
                 />
                 <input
@@ -3532,6 +3338,7 @@ export function QualityCertsView() {
                   onChange={(e) =>
                     setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, label: e.target.value } : r)))
                   }
+                  required placeholder="Characteristic label"
                   aria-label="Characteristic label"
                 />
                 <input
@@ -3540,6 +3347,7 @@ export function QualityCertsView() {
                   onChange={(e) =>
                     setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, nominal_mm: e.target.value } : r)))
                   }
+                  required placeholder="Nominal mm"
                   aria-label="Nominal mm"
                   title="Nominal (mm)"
                 />
@@ -3549,6 +3357,7 @@ export function QualityCertsView() {
                   onChange={(e) =>
                     setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, tol_plus_mm: e.target.value } : r)))
                   }
+                  required placeholder="Plus tolerance mm"
                   aria-label="Plus tolerance mm"
                   title="+Tol (mm)"
                 />
@@ -3558,6 +3367,7 @@ export function QualityCertsView() {
                   onChange={(e) =>
                     setPlanChars((prev) => prev.map((r, i) => (i === idx ? { ...r, tol_minus_mm: e.target.value } : r)))
                   }
+                  required placeholder="Minus tolerance mm"
                   aria-label="Minus tolerance mm"
                   title="-Tol (mm)"
                 />
@@ -3565,253 +3375,12 @@ export function QualityCertsView() {
                   type="button"
                   className="btn-icon"
                   aria-label="Remove characteristic"
-                  disabled={planChars.length <= 1}
                   onClick={() => setPlanChars((prev) => prev.filter((_, i) => i !== idx))}
                 >
                   <Trash2 size={13} />
                 </button>
               </div>
             ))}
-          </div>
-        </form>
-      </DrawerModal>
-
-      {/* Drawer 3: Record Physical Inspection Measurement */}
-      <DrawerModal
-        open={inspDrawerOpen}
-        onClose={() => setInspDrawerOpen(false)}
-        title="Record Physical QA Inspection Measurements"
-        subtitle="Logs calibrated physical measurements linked to a Work Order. Required before issuing a Certificate of Conformance."
-        width="lg"
-        testId="quality-inspection-drawer"
-        footer={
-          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-            <button type="button" className="btn" onClick={() => setInspDrawerOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              form="quality-inspection-form"
-              className="btn btn-primary"
-              disabled={submittingInsp}
-            >
-              <ShieldCheck size={13} />
-              <span>{submittingInsp ? "Recording…" : "Record Physical Inspection"}</span>
-            </button>
-          </div>
-        }
-      >
-        <form id="quality-inspection-form" onSubmit={(e) => void handleRecordInspection(e)} className="form-grid">
-          <div className="field">
-            <label htmlFor="insp-wo">Work Order ID</label>
-            <input
-              id="insp-wo"
-              list="quality-wo-list"
-              className="input mono"
-              required
-              value={inspWoId}
-              onChange={(e) => {
-                const val = e.target.value;
-                setInspWoId(val);
-                const found = liveWorkOrders.find((w) => w.id === val);
-                if (found) {
-                  setInspPartId(found.item_id);
-                  if (found.plant_id?.trim()) setInspPlant(found.plant_id.trim());
-                }
-              }}
-            />
-            <datalist id="quality-wo-list">
-              {liveWorkOrders.map((w) => (
-                <option key={w.id} value={w.id} />
-              ))}
-            </datalist>
-          </div>
-          <div className="field">
-            <label htmlFor="insp-part">Part ID</label>
-            <input
-              id="insp-part"
-              className="input mono"
-              required
-              value={inspPartId}
-              onChange={(e) => setInspPartId(e.target.value)}
-            />
-          </div>
-          {renderPlantField({
-            id: "insp-plant",
-            testId: "insp-plant-select",
-            value: inspPlant,
-            onChange: setInspPlant,
-          })}
-          <div className="field">
-            <label htmlFor="insp-plan">Inspection Plan</label>
-            <select
-              id="insp-plan"
-              className="input mono"
-              value={inspPlanId}
-              onChange={(e) => {
-                const pid = e.target.value;
-                setInspPlanId(pid);
-                const plan = livePlans.find((p) => p.plan_id === pid);
-                const calGauge = gaugeRows.find((g) => g.status !== "Overdue") ?? gaugeRows[0];
-                if (plan && plan.characteristics.length > 0) {
-                  setInspPartId(plan.part_id);
-                  setInspMeasurements(
-                    plan.characteristics.map((c) => ({
-                      characteristic_id: c.id,
-                      label: c.label,
-                      nominal: String(c.nominal_mm),
-                      tolPlus: String(c.tol_plus_mm),
-                      tolMinus: String(c.tol_minus_mm),
-                      gauge_id: calGauge?.id ?? "",
-                      measured_value: String(c.nominal_mm),
-                      unit: "mm",
-                    })),
-                  );
-                }
-              }}
-            >
-              <option value="">Ad-Hoc Dimensional Check</option>
-              {livePlans.map((p) => (
-                <option key={p.plan_id} value={p.plan_id}>
-                  {p.plan_id} ({p.part_id} Rev {p.revision})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="insp-serial">Serial / Sample #</label>
-            <input
-              id="insp-serial"
-              className="input mono"
-              value={inspSerialNo}
-              onChange={(e) => setInspSerialNo(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="insp-inspector">Inspector ID / Name</label>
-            <input
-              id="insp-inspector"
-              className="input"
-              required
-              value={inspInspectorId}
-              onChange={(e) => setInspInspectorId(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="insp-date">Inspection Date</label>
-            <input
-              id="insp-date"
-              type="date"
-              className="input mono"
-              value={inspDate}
-              onChange={(e) => setInspDate(e.target.value)}
-            />
-          </div>
-
-          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: "var(--text-sm)" }}>Physical Measurements</strong>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  const calGauge = gaugeRows.find((g) => g.status !== "Overdue") ?? gaugeRows[0];
-                  setInspMeasurements((prev) => [
-                    ...prev,
-                    {
-                      characteristic_id: `B${prev.length + 1}`,
-                      label: `Feature ${prev.length + 1}`,
-                      nominal: "25.000",
-                      tolPlus: "0.025",
-                      tolMinus: "0.025",
-                      gauge_id: calGauge?.id ?? "",
-                      measured_value: "25.000",
-                      unit: "mm",
-                    },
-                  ]);
-                }}
-              >
-                <Plus size={12} />
-                <span>Add Row</span>
-              </button>
-            </div>
-            {inspMeasurements.map((m, idx) => {
-              const nom = parseDecimal(m.nominal);
-              const tp = Math.abs(parseDecimal(m.tolPlus));
-              const tm = Math.abs(parseDecimal(m.tolMinus));
-              const val = parseDecimal(m.measured_value);
-              const inTol = val >= nom - tm && val <= nom + tp;
-              const selectedGauge = gaugeRows.find((g) => g.id === m.gauge_id);
-              const gaugeOverdue = selectedGauge?.status === "Overdue";
-              return (
-                <div
-                  key={`meas-${idx}`}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
-                    gap: 6,
-                    alignItems: "center",
-                  }}
-                >
-                  <input
-                    className="input mono"
-                    value={m.characteristic_id}
-                    onChange={(e) =>
-                      setInspMeasurements((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, characteristic_id: e.target.value } : r)),
-                      )
-                    }
-                    aria-label="Characteristic ID"
-                  />
-                  <span style={{ fontSize: "var(--text-xs)" }}>
-                    {m.label} ({m.nominal} +{m.tolPlus}/-{m.tolMinus})
-                  </span>
-                  <select
-                    className="input mono"
-                    value={m.gauge_id}
-                    onChange={(e) =>
-                      setInspMeasurements((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, gauge_id: e.target.value } : r)),
-                      )
-                    }
-                    aria-label={`Gauge for ${m.characteristic_id}`}
-                  >
-                    <option value="">Select Gauge…</option>
-                    {gaugeRows.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.id} ({g.status})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    className="input mono num"
-                    required
-                    value={m.measured_value}
-                    onChange={(e) =>
-                      setInspMeasurements((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, measured_value: e.target.value } : r)),
-                      )
-                    }
-                    aria-label={`Measured value for ${m.characteristic_id}`}
-                  />
-                  <input
-                    className="input mono"
-                    value={m.unit}
-                    onChange={(e) =>
-                      setInspMeasurements((prev) =>
-                        prev.map((r, i) => (i === idx ? { ...r, unit: e.target.value } : r)),
-                      )
-                    }
-                    aria-label="Measurement unit"
-                  />
-                  <span
-                    className={`badge ${gaugeOverdue || !inTol ? "badge-red" : "badge-green"}`}
-                  >
-                    {gaugeOverdue ? "CAL DUE" : inTol ? "PASS" : "OOT"}
-                  </span>
-                </div>
-              );
-            })}
           </div>
         </form>
       </DrawerModal>

@@ -5,7 +5,7 @@
  * Exercises live Haas `.nc` + `17-4PH` DFM, Qty-Break CPQ Quote + Award to SO/WO,
  * 6061-T6 bar stock receipt & remnant saw cut (honest MTR badge & stock buckets),
  * MES Setup/Run/Unattended Spindle + Scrap+Remake, Rev C ECO lifecycle,
- * and Fail-Closed Quality CoC (`422 COC_EVIDENCE_MISSING` -> gauge + plan + inspection -> `PASS · Verified` PDF)!
+ * and certificate release with recorded measurements.
  *
  * ZERO `page.route` API mocking — every single call hits the real compiled `bomcad serve` binary!
  */
@@ -189,7 +189,6 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     const auditor = attachLiveAuditor(page, {
       allowHttpStatuses: [
         { urlPattern: /\/hana\/coverage$/, status: 404 },
-        { urlPattern: /\/ops\/work-orders\/[^/]+\/coc\.pdf/, status: 422 },
       ],
     });
 
@@ -243,7 +242,7 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
       page.getByTestId("evaluate-quote-matrix-btn").click(),
     ]);
     expect(qmRes.status()).toBe(200);
-    await expect(page.getByText("Live Server Matrix")).toBeVisible();
+    await expect(page.getByText("Prices checked")).toBeVisible();
 
     const [saveQRes] = await Promise.all([
       page.waitForResponse(
@@ -447,28 +446,18 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await expect(implCard.getByText(/Item Rev Bumped → C/i)).toBeVisible();
 
     // =========================================================================
-    // 6. QualityCertsView — 422 COC_EVIDENCE_MISSING -> Gauge + Plan + Insp -> PASS PDF
+    // 6. Inspect the order and print its certificate
     // =========================================================================
     await page.getByRole("tab", { name: "Operations" }).click();
     await page.getByRole("button", { name: /Quality & Certs/i }).click();
-    await expect(page.getByRole("heading", { name: /Quality, Fail-Closed CoC & Cert Packets/i })).toBeVisible();
+    await page.getByTestId("quality-tab-certs").click();
 
     const certRow = page.locator("tr", { hasText: woId }).first();
     await expect(certRow).toBeVisible();
     await expect(certRow.getByTestId("coc-evidence-missing-badge")).toBeVisible();
 
-    // Trigger honest 422 COC_EVIDENCE_MISSING before physical inspection
-    const [coc422Res] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.url().includes(`/ops/work-orders/${woId}/coc.pdf`) && res.request().method() === "GET",
-      ),
-      certRow.getByRole("button", { name: /^CoC$/i }).click(),
-    ]);
-    expect(coc422Res.status()).toBe(422);
-    await expect(page.getByText(/COC_EVIDENCE_MISSING/i).first()).toBeVisible();
-    await expect(page.getByText("Honest Fail-Closed Compliance Guard Active")).toBeVisible();
-
-    // Register calibrated gauge (`GAUGE-MIT-BORE-01`)
+    await expect(certRow.getByTestId(`wo-cert-packet-btn-${woId}`)).toHaveCount(0);
+    await page.getByTestId("quality-tab-plans-gauges").click();
     await page.getByTestId("register-gauge-btn").click();
     const gaugeDrawer = page.getByTestId("quality-gauge-drawer");
     await expect(gaugeDrawer).toBeVisible();
@@ -487,13 +476,17 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await expect(gaugeDrawer).toBeHidden();
     await expect(page.getByText("GAUGE-MIT-BORE-01", { exact: true }).first()).toBeVisible();
 
-    // Create Inspection Plan (`IP-ACT-HSG-204-C`)
     await page.getByTestId("create-plan-btn").click();
     const planDrawer = page.getByTestId("quality-plan-drawer");
     await expect(planDrawer).toBeVisible();
-    await planDrawer.locator("#plan-id").fill("IP-ACT-HSG-204-C");
+    await planDrawer.locator("#plan-id").fill("IP-Bore");
     await planDrawer.locator("#plan-part").fill(woPartId);
-    await planDrawer.locator("#plan-rev").fill("C");
+    await planDrawer.locator("#plan-rev").fill(woFromRev);
+    await planDrawer.getByRole("button", { name: "Add Characteristic" }).click();
+    await planDrawer.getByLabel("Characteristic label").fill("Bore diameter");
+    await planDrawer.getByLabel("Nominal mm").fill("25");
+    await planDrawer.getByLabel("Plus tolerance mm").fill("0.02");
+    await planDrawer.getByLabel("Minus tolerance mm").fill("0.02");
     const [planRes] = await Promise.all([
       page.waitForResponse(
         (res) => res.url().includes(`/tenants/${tenant}/quality/plans`) && res.request().method() === "POST",
@@ -502,31 +495,36 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     ]);
     expect(planRes.status()).toBe(201);
     await expect(planDrawer).toBeHidden();
-    await expect(page.getByRole("cell", { name: "IP-ACT-HSG-204-C" })).toBeVisible();
+    await expect(page.getByRole("cell", { name: "IP-Bore" })).toBeVisible();
 
-    // Log Passing Physical Inspection (`POST /quality/inspections`)
-    await certRow.getByRole("button", { name: /Log Meas\./i }).click();
+    await page.getByTestId("quality-tab-certs").click();
+    await certRow.getByRole("button", { name: "Measure" }).click();
     const inspDrawer = page.getByTestId("quality-inspection-drawer");
     await expect(inspDrawer).toBeVisible();
-    await inspDrawer.locator("#insp-plan").selectOption("IP-ACT-HSG-204-C");
+    await inspDrawer.locator("#insp-plan").selectOption("IP-Bore");
+    const record = inspDrawer.getByRole("button", { name: "Record inspection" });
+    await expect(record).toBeDisabled();
+    await inspDrawer.locator("#insp-date").fill("2026-06-15");
+    await inspDrawer.getByLabel("Reading for B1 (mm)").fill("25.01");
+    await inspDrawer.getByLabel("Gauge for B1").selectOption("GAUGE-MIT-BORE-01");
     const [inspRes] = await Promise.all([
       page.waitForResponse(
         (res) =>
           res.url().includes(`/tenants/${tenant}/quality/inspections`) &&
           res.request().method() === "POST",
       ),
-      inspDrawer.getByRole("button", { name: /Record Physical Inspection/i }).click(),
+      record.click(),
     ]);
     expect(inspRes.status()).toBe(201);
     await expect(inspDrawer).toBeHidden();
 
-    // Verify CoC flips to PASS · Verified AND PDF downloads with real %PDF- bytes!
     await expect(certRow.getByTestId("coc-pass-verified-badge")).toBeVisible();
+    await certRow.getByRole("button", { name: `Certification exports for ${woId}` }).click();
     const [cocOkRes] = await Promise.all([
       page.waitForResponse(
         (res) => res.url().includes(`/ops/work-orders/${woId}/coc.pdf`) && res.request().method() === "GET",
       ),
-      certRow.getByRole("button", { name: /^CoC$/i }).click(),
+      page.getByRole("menuitem", { name: "Download certificate of conformance PDF" }).click(),
     ]);
     expect(cocOkRes.status()).toBe(200);
     expect(cocOkRes.headers()["content-type"]).toContain("application/pdf");

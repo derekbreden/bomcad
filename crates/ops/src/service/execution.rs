@@ -682,6 +682,7 @@ pub fn kit_work_order(
         scope_plant.as_ref(),
         Permission::PostStock,
     )?;
+    ops.require_quality_release(&wo_id)?;
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, None)?;
     enforce_write(
         lcaller,
@@ -1004,6 +1005,7 @@ pub fn outside_process_send(
         scope_plant.as_ref(),
         Permission::PostStock,
     )?;
+    ops.require_quality_release(&wo_id)?;
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, req.op_seq)?;
     enforce_write(
         lcaller,
@@ -1196,6 +1198,7 @@ pub fn confirm_work_order(
         scope_plant.as_ref(),
         Permission::PostStock,
     )?;
+    ops.require_quality_release(&wo_id)?;
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, req.seq)?;
     enforce_write(
         lcaller,
@@ -1296,6 +1299,7 @@ pub fn complete_work_order(
         scope_plant.as_ref(),
         Permission::PostStock,
     )?;
+    ops.require_quality_release(&wo_id)?;
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, &wo_id, None)?;
     enforce_write(
         lcaller,

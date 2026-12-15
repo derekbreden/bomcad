@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::pdf_writer::{
     Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
 };
-use crate::{format_fixed, format_qty, PartyAddress, PdfError, PdfResult};
+use crate::{format_measurement, format_qty, PartyAddress, PdfError, PdfResult};
 
 /// A component lot or serial consumed in building the certified unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,14 +306,14 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
             let unit_label = dc.unit.map(|u| u.code()).unwrap_or("mm");
             let measured_str = dc
                 .measured_value
-                .map(|v| format!("{} {unit_label}", format_fixed(v, 3)))
+                .map(|v| format!("{} {unit_label}", format_measurement(v)))
                 .unwrap_or_else(|| "-".into());
             let limits_str = match (dc.limit_min, dc.limit_max) {
                 (Some(lo), Some(hi)) => {
-                    format!("[{}, {}] {unit_label}", format_fixed(lo, 3), format_fixed(hi, 3))
+                    format!("[{}, {}] {unit_label}", format_measurement(lo), format_measurement(hi))
                 }
-                (Some(lo), None) => format!(">= {} {unit_label}", format_fixed(lo, 3)),
-                (None, Some(hi)) => format!("<= {} {unit_label}", format_fixed(hi, 3)),
+                (Some(lo), None) => format!(">= {} {unit_label}", format_measurement(lo)),
+                (None, Some(hi)) => format!("<= {} {unit_label}", format_measurement(hi)),
                 (None, None) => "-".into(),
             };
             let (badge_txt, badge_style) = match dc.verdict {
@@ -374,19 +374,19 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 CellContent::Monospace(format!("{}\n{}", rec.id, rec.inspected_at)),
                 CellContent::Monospace(r.characteristic_id.clone()),
                 CellContent::Text(sample_tag),
-                CellContent::Monospace(format!("{} {unit}", format_fixed(r.nominal, 3))),
+                CellContent::Monospace(format!("{} {unit}", format_measurement(r.nominal))),
                 CellContent::Monospace(format!(
                     "[{}, {}]",
-                    format_fixed(r.min_limit, 3),
-                    format_fixed(r.max_limit, 3)
+                    format_measurement(r.min_limit),
+                    format_measurement(r.max_limit)
                 )),
                 CellContent::Monospace(format!(
                     "{} {unit}",
-                    format_fixed(r.measured_in_plan_unit.value, 3)
+                    format_measurement(r.measured_in_plan_unit.value)
                 )),
                 CellContent::Monospace(format!(
                     "{dev_prefix}{}",
-                    format_fixed(r.deviation, 3)
+                    format_measurement(r.deviation)
                 )),
                 CellContent::Badge(badge_txt.into(), badge_style),
             ]));
@@ -402,9 +402,9 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
             delta_rows.push(TableRow::new(vec![
                 CellContent::Monospace(d.check_id.clone()),
                 CellContent::Monospace(d.characteristic_id.clone()),
-                CellContent::Monospace(format!("{} {u}", format_fixed(d.cad_value, 3))),
-                CellContent::Monospace(format!("{} {u}", format_fixed(d.physical_coupon_mean, 3))),
-                CellContent::Monospace(format!("{sign}{} {u}", format_fixed(d.offset, 3))),
+                CellContent::Monospace(format!("{} {u}", format_measurement(d.cad_value))),
+                CellContent::Monospace(format!("{} {u}", format_measurement(d.physical_coupon_mean))),
+                CellContent::Monospace(format!("{sign}{} {u}", format_measurement(d.offset))),
             ]));
         }
     }
@@ -455,7 +455,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         ("Quality Assurance Authority", authority),
         ("Inspected By", data.qa_sign_off.inspector_name.clone()),
         (
-            "QA Release Date",
+            if data.qa_sign_off.qa_engineer_name.is_some() { "QA Release Date" } else { "Inspection Date" },
             Some(data.qa_sign_off.signed_date.to_string()),
         ),
     ]);

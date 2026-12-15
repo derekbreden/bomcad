@@ -149,6 +149,7 @@ import type {
   PushEcoToWorkOrdersResponse,
   QualityCapaDto,
   QualityGaugeDto,
+  QualityCertificateDto,
   QualityInspectionDto,
   QualityNcrDto,
   QualityPlanDto,
@@ -2002,7 +2003,7 @@ export const bomcadApi = {
       { method: "POST", body: payload },
     ),
   listQualityInspections: (tenant: string, query?: { company?: string; work_order_id?: string }) =>
-    apiRequest<{ inspections: QualityInspectionDto[] }>(
+    apiRequest<{ inspections: QualityInspectionDto[]; certificates: Record<string, QualityCertificateDto> }>(
       `/tenants/${encodeURIComponent(tenant)}/quality/inspections`,
       { query },
     ),

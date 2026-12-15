@@ -1125,7 +1125,7 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "info",
         title: `Traveler PDF preview for ${countOf(selectedJobs.length, "work order")}`,
-        detail: "Connect to your workspace to download signed QR shop traveler PDFs.",
+        detail: "Connect to your workspace to download shop traveler PDFs.",
       });
       return;
     }
@@ -1147,7 +1147,7 @@ export function ShopFloorMesView() {
       if (downloaded > 0) {
         pushToast({
           tone: "ok",
-          title: `Downloaded ${countOf(downloaded, "QR Traveler PDF")}`,
+          title: `Downloaded ${countOf(downloaded, "traveler PDF")}`,
         });
       }
     } finally {
@@ -2152,7 +2152,7 @@ export function ShopFloorMesView() {
       pushToast({
         tone: "info",
         title: `Traveler PDF preview for ${job.workOrderId}`,
-        detail: "Connect to your workspace to download a signed QR shop traveler PDF.",
+        detail: "Connect to your workspace to download a shop traveler PDF.",
       });
       return;
     }
@@ -2162,7 +2162,7 @@ export function ShopFloorMesView() {
         work_order_id: job.workOrderId,
       });
       triggerBlobDownload(blob, filename || `traveler-${job.workOrderId}.pdf`);
-      pushToast({ tone: "ok", title: `Downloaded QR Traveler PDF for ${job.workOrderId}` });
+      pushToast({ tone: "ok", title: `Downloaded traveler PDF for ${job.workOrderId}` });
     } catch (err) {
       reportApiError(`Traveler PDF (${job.workOrderId})`, err);
     }
@@ -2171,7 +2171,7 @@ export function ShopFloorMesView() {
   const handleNativeBarcodeScan = async () => {
     try {
       const scanned = await scanBarcodeNative({
-        prompt: "Scan Work Order QR / Barcode Traveler",
+        prompt: "Scan traveler barcode",
       });
       if (!scanned?.value) return;
       const match = jobs.find(
@@ -2284,7 +2284,7 @@ export function ShopFloorMesView() {
     const isTogglingRush = togglingRushWoId === job.workOrderId;
     const isDownloadingPick = downloadingPickListWoId === job.workOrderId;
 
-    if (closed) {
+    if (closed || job.status === "QA Hold") {
       return {
         primary: {
           label: "Print Traveler",
@@ -2936,7 +2936,7 @@ export function ShopFloorMesView() {
                       <span className="dot" aria-hidden="true" />
                       <span>{statusBadge.label}</span>
                     </span>
-                    <span className="badge badge-teal">{formatPhaseLabel(job.phase)}</span>
+                    {job.status !== "QA Hold" && <span className="badge badge-teal">{formatPhaseLabel(job.phase)}</span>}
                     {job.dueDate && (
                       <span className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }} title={job.dueDate}>
                         Due {formatShortDate(job.dueDate)}
@@ -2947,7 +2947,7 @@ export function ShopFloorMesView() {
                     style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {canPostStock && !isClosedOrCancelled && (
+                    {canPostStock && !isClosedOrCancelled && job.status !== "QA Hold" && (
                       <>
                         <div className="segmented" role="group" aria-label={`Clock phase for ${job.workOrderId}`}>
                           <button
