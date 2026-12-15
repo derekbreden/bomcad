@@ -61,7 +61,10 @@ fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
     assert_eq!(customers.len(), 1);
     assert_eq!(customers[0].payment_terms_days, 0);
     assert!(customers[0].properties.is_empty());
-    let visit = schedule_visit(&ws, from_value(appointment()).unwrap()).unwrap();
+    let mut booking = appointment();
+    let today = chrono::Local::now().date_naive();
+    booking["visit_date"] = json!(today);
+    let visit = schedule_visit(&ws, from_value(booking).unwrap()).unwrap();
     assert_eq!(visit.customer_id, "HOME");
     let mut saved = account(&ws);
     assert_eq!(saved.properties.len(), 1);
@@ -77,7 +80,7 @@ fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
     let bills = batch_invoice_completed_visits(
         &ws,
         from_value(json!({
-            "batch_id":"LIGHTS", "invoice_date":"2026-12-16", "sign_off":owner()
+            "batch_id":"LIGHTS", "invoice_date":today, "sign_off":owner()
         }))
         .unwrap(),
     )
@@ -87,6 +90,59 @@ fn the_quoted_customer_keeps_their_account_and_terms_through_invoicing() {
     assert_eq!(bill.customer_id, "HOME");
     assert_eq!(bill.due_date, Some(visit.visit_date));
     assert_eq!(bill.grand_total, rust_decimal::Decimal::from(95));
+}
+
+#[test]
+fn only_a_visit_that_has_taken_place_can_reach_friday_billing() {
+    let (_dir, ws) = shop();
+    let today = chrono::Local::now().date_naive();
+    let tomorrow = today.succ_opt().unwrap();
+    let mut booking = appointment();
+    booking["visit_date"] = json!(tomorrow);
+    let visit = schedule_visit(&ws, from_value(booking.clone()).unwrap()).unwrap();
+    let finish = || {
+        complete_visit(
+            &ws,
+            from_value(json!({
+                "visit_id":visit.visit_id, "sign_off":owner()
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(finish().unwrap_err().to_string().contains("future"));
+    bomcad_books::move_visits(
+        &ws,
+        from_value(json!({
+            "visit_ids":[visit.visit_id], "from":tomorrow, "to":today, "sign_off":owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    finish().unwrap();
+    finish().unwrap();
+    let mut again = json!({"source":"route", "route_id":visit.route_id, "visit_date":today,
+        "start_time":"09:00:00", "crew_id":"North", "sign_off":owner()});
+    assert!(schedule_visit(&ws, from_value(again.clone()).unwrap()).is_err());
+    booking["visit_date"] = json!(today);
+    booking["crew_id"] = json!("North");
+    booking["name"] = json!("Kitchen   LIGHTS");
+    assert!(schedule_visit(&ws, from_value(booking).unwrap()).is_err());
+    again["start_time"] = json!("13:30:00");
+    schedule_visit(&ws, from_value(again).unwrap()).unwrap();
+    assert_eq!(list_jobs(&ws).unwrap().len(), 2);
+    let bills = batch_invoice_completed_visits(
+        &ws,
+        from_value(json!({
+            "batch_id":"FRIDAY", "invoice_date":today, "sign_off":owner()
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bills.invoice_count, 1);
+    assert_eq!(
+        bills.invoices[0].grand_total,
+        rust_decimal::Decimal::from(95)
+    );
 }
 
 #[test]

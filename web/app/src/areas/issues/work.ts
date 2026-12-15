@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { issuesApi } from "../../api/issuesClient";
 import { inBrowserSample } from "../../lib/browserSample";
-import { formatShortDate } from "../../lib/format";
+import { formatShortDate, todayIsoDate } from "../../lib/format";
 import { getProfileConfig } from "../../lib/profiles";
 import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -87,7 +87,10 @@ export function visitWhen(visit: Visit) {
 export function jobStatus({ visit, issues }: Job) {
   if (visit.billed_invoice_id) return "Invoiced";
   if (visit.status === "completed") return "Complete";
-  if (visit.status === "scheduled") return issues.some((issue) => issue.open) ? "On hold" : "Ready";
+  if (visit.status === "scheduled") {
+    if (issues.some((issue) => issue.open)) return "On hold";
+    return visit.visit_date > todayIsoDate() ? "Scheduled" : "Ready";
+  }
   return visit.status === "rescheduled" ? "Rescheduled" : "Skipped";
 }
 

@@ -16,12 +16,22 @@ export function browserWork() {
   const today = todayIsoDate();
   const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today);
   const customers = new Map<string, LiveServiceCustomer>();
+  const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const checkSlot = (job: Job, date: string) => {
     const { crew_id, appointment, route_id } = job.visit;
-    const match = jobs.find(({ visit }) => visit.visit_id !== job.visit.visit_id && visit.status === "scheduled" && visit.visit_date === date &&
-      visit.appointment?.start_time === appointment?.start_time &&
-      (visit.route_id === route_id || (appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase())));
-    if (match) throw new Error(`${match.name} (job ${match.visit.visit_id}) already occupies that slot on ${date}. Choose another time or crew.`);
+    for (const { visit, name } of jobs) {
+      if (visit.visit_id === job.visit.visit_id || visit.visit_date !== date ||
+          (visit.status !== "scheduled" && visit.status !== "completed")) continue;
+      const sameJob = visit.route_id === route_id || (visit.customer_id === job.visit.customer_id &&
+        visit.property_id === job.visit.property_id && key(name) === key(job.name));
+      const sameTime = visit.appointment?.start_time === appointment?.start_time;
+      if (sameJob && (!appointment?.start_time || sameTime)) {
+        throw new Error(`Job ${visit.visit_id} already has this visit on ${date}. Choose a different date or start time.`);
+      }
+      if (sameTime && appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase()) {
+        throw new Error(`${name} (job ${visit.visit_id}) already occupies that slot on ${date}. Choose another time or crew.`);
+      }
+    }
   };
   const move = (ids: string[], from: string, to: string, assignment?: VisitAssignment) => {
     const selected = jobs.filter(job => ids.includes(job.visit.visit_id));
@@ -47,7 +57,6 @@ export function browserWork() {
     const id = String(jobs.length + 101);
     const customerId = previous?.visit.customer_id ?? input.customer_id ?? "CUST-" + id;
     const existing = customers.get(customerId);
-    const key = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
     if (!existing && input.customer_id) throw new Error("Choose an active customer.");
     if (!existing && input.customer && [...customers.values()].some(c => key(c.name) === key(input.customer!))) {
       throw new Error(`Choose ${input.customer} from your existing customers.`);
@@ -147,8 +156,12 @@ export function browserWork() {
       (a.status === "scheduled" ? 1 : -1) * a.visit_date.localeCompare(b.visit_date) ||
       (a.appointment?.start_time ?? "24:00").localeCompare(b.appointment?.start_time ?? "24:00"))),
     complete: (id: string) => {
-      if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open issues before completing this visit.");
-      jobs.find((j) => j.visit.visit_id === id)!.visit.status = "completed";
+      const visit = jobs.find((j) => j.visit.visit_id === id)?.visit;
+      if (!visit) throw new Error("This visit could not be found.");
+      if (visit.status === "completed") return;
+      if (visit.visit_date > todayIsoDate()) throw new Error("This visit is in the future. If the crew went early, change the visit date first.");
+      if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open tickets before completing this visit.");
+      visit.status = "completed";
     },
   };
 }

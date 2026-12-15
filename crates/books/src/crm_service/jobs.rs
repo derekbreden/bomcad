@@ -119,13 +119,7 @@ fn clean(value: Option<String>) -> Option<String> {
 }
 
 fn same_name(a: &str, b: &str) -> bool {
-    let key = |text: &str| {
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    key(a) == key(b)
+    field::service_key(a) == field::service_key(b)
 }
 
 pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<RouteVisit> {
@@ -337,18 +331,34 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
 fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
     let time = visit.appointment.as_ref().and_then(|a| a.start_time);
     for other in others {
-        if other.status != VisitStatus::Scheduled
-            || other.visit_date != visit.visit_date
-            || other.appointment.as_ref().and_then(|a| a.start_time) != time
+        if !matches!(
+            other.status,
+            VisitStatus::Scheduled | VisitStatus::Completed
+        ) || other.visit_date != visit.visit_date
         {
             continue;
+        }
+        let other_time = other.appointment.as_ref().and_then(|a| a.start_time);
+        let same_job = other.route_id == visit.route_id
+            || (other.customer_id == visit.customer_id
+                && other.property_id == visit.property_id
+                && other
+                    .appointment
+                    .as_ref()
+                    .zip(visit.appointment.as_ref())
+                    .is_some_and(|(a, b)| same_name(&a.name, &b.name)));
+        if same_job && (time.is_none() || time == other_time) {
+            return Err(ErpError::Validation(format!(
+                "Job {} already has this visit on {}. Choose a different date or start time.",
+                other.visit_id, other.visit_date
+            )));
         }
         let same_crew = visit
             .crew_id
             .as_ref()
             .zip(other.crew_id.as_ref())
             .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-        if other.route_id == visit.route_id || (time.is_some() && same_crew) {
+        if time.is_some() && time == other_time && same_crew {
             return Err(ErpError::Validation(format!(
                 "{} (job {}) already occupies that slot on {}. Choose another time or crew.",
                 other
@@ -446,11 +456,22 @@ pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteV
     Ok(moved)
 }
 
+pub(super) fn check_completion_date(date: NaiveDate) -> ErpResult<()> {
+    if date > chrono::Local::now().date_naive() {
+        return Err(ErpError::Validation(
+            "This visit is in the future. If the crew went early, change the visit date first."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<RouteVisit> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "complete visit")?;
-    let mut visit = list_route_visits(ws)?
+    let (visits, versions) = visit_snapshot(ws)?;
+    let mut visit = visits
         .into_iter()
         .find(|v| v.visit_id == req.visit_id)
         .ok_or_else(|| ErpError::NotFound("This visit could not be found.".into()))?;
@@ -462,6 +483,12 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
             "Only scheduled visits can be completed.".into(),
         ));
     }
+    check_completion_date(visit.visit_date)?;
+    let expected = [(
+        "books_route_visit",
+        visit.visit_id.as_str(),
+        versions[&visit.visit_id],
+    )];
     let event = EventEnvelope::new(
         ws.company().clone(),
         None,
@@ -486,19 +513,11 @@ pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<Rout
                     blocker.key, blocker.title
                 )));
             }
-            let completed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE aggregate_type = 'books_route_visit'
-                 AND aggregate_id = ?1 AND event_type = 'books.route_visit_completed')",
-                [&visit.visit_id],
-                |row| row.get(0),
-            )?;
-            if !completed {
-                TenantDb::append_events_in_tx(tx, &[event])?;
-            }
+            TenantDb::append_expected_in_tx(tx, &expected, &[event])?;
             Ok(())
         })?;
     } else {
-        ws.store().append(&[event])?;
+        ws.store().append_expected_all(&expected, &[event])?;
     }
     visit.status = VisitStatus::Completed;
     Ok(visit)

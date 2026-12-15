@@ -41,6 +41,7 @@ export type ScheduleInput = {
   route_id?: string;
   name?: string;
   price?: string;
+  taxable?: boolean;
   customer_id?: string;
   property_id?: string;
   payment_terms_days?: number;
@@ -58,18 +59,19 @@ function customerLabel(customer: LiveServiceCustomer) {
   return customer.email || customer.phone || customer.billing_address?.street || customer.properties[0]?.label;
 }
 
-export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: {
+export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew, initialCadence, initialCustomerId, initialPropertyId }: {
   date?: string; crew?: string;
-  work: Work; previous?: Job; onClose: () => void; onSaved: (id: string) => void;
+  initialCadence?: VisitSeries["cadence"]; initialCustomerId?: string; initialPropertyId?: string;
+  work: Work; previous?: Job; onClose: () => void; onSaved: (id: string, visit: Visit) => void;
 }) {
   const { tenant, refresh } = work;
-  const [first, setFirst] = useState(() => date ?? todayIsoDate());
-  const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">("");
+  const [first, setFirst] = useState(() => date ?? (previous ? "" : todayIsoDate()));
+  const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">(initialCadence ?? "");
   const [count, setCount] = useState("4");
   const repeat = cadence ? { cadence, count: Number(count) } : undefined;
   const ready = !repeat || (Number.isInteger(repeat.count) && repeat.count >= 2 && repeat.count <= 52);
   const last = ready && first && repeat && first.length === 10 ? visitDates(first, repeat).at(-1) : undefined;
-  const [customerId, setCustomerId] = useState("");
+  const [customerId, setCustomerId] = useState(initialCustomerId ?? "");
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [terms, setTerms] = useState("15");
@@ -96,13 +98,13 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     if (e.target !== e.currentTarget) return;
     e.preventDefault();
-    if (!customerReady || busy) return;
+    if (!customerReady || !first || !ready || busy) return;
     const form = new FormData(e.currentTarget);
     const text = (name: string) => String(form.get(name) ?? "").trim();
     const time = text("time");
     const args: ScheduleInput = {
       ...(previous ? { source: "route", route_id: previous.visit.route_id } : {
-        source: "job", name: text("job"), price: text("price"),
+        source: "job", name: text("job"), price: text("price"), taxable: !!text("taxable"),
         location: text("location") || undefined,
         ...(customer ? { customer_id: customerId, property_id: text("property") || undefined } :
           { customer: newName.trim(), payment_terms_days: Number(terms) }),
@@ -114,14 +116,14 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: 
     try {
       const visit = sampleWork ? (await sampleWork).schedule(args) : await bomcadApi.booksOp<Visit>(tenant, "books.service.visits.schedule", args);
       await refresh();
-      onSaved(visit.visit_id);
+      onSaved(visit.visit_id, visit);
     } catch (err) {
       setError(formatApiError(err).message);
       setBusy(false);
     }
   };
   return (
-    <DrawerModal open onClose={() => !busy && onClose()} title={previous ? "Schedule another visit" : "New job"}
+    <DrawerModal open onClose={() => !busy && onClose()} title={previous ? "Schedule another visit" : initialCadence ? "Schedule visits" : "New job"}
       subtitle={previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
@@ -164,7 +166,8 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: 
                     {addSite ? "Saved locations" : "New location"}
                   </button>}
                 </div>
-                {sites.length && !addSite ? <select className="select" id={formId + "-site"} name="property" required>
+                {sites.length && !addSite ? <select className="select" id={formId + "-site"} name="property" required
+                  defaultValue={customerId === initialCustomerId ? initialPropertyId : undefined}>
                   {sites.length > 1 && <option value="">Choose a location</option>}
                   {sites.map(p => <option key={p.property_id} value={p.property_id}>{p.label}</option>)}
                 </select> : <input className="input" id={formId + "-site"} name="location" autoComplete="off"
@@ -173,6 +176,9 @@ export function ScheduleVisit({ work, previous, onClose, onSaved, date, crew }: 
               </div>}
             </>}
           <label className="field">Agreed price per visit<input type="number" min="0.01" step="0.01" className="input num" inputMode="decimal" name="price" required /></label>
+          {!sampleWork && <label className="work-row" style={{ justifyContent: "flex-start" }}>
+            <input type="checkbox" name="taxable" defaultChecked={!!initialCadence} /> Taxable service
+          </label>}
         </>}
         <div className="form-grid">
           <label className="field">Visit date<input className="input" name="date" type="date" value={first} onChange={event => setFirst(event.target.value)} required /></label>

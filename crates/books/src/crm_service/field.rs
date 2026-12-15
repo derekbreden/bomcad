@@ -29,7 +29,7 @@ pub struct RecordRouteVisitRequest {
     pub sign_off: ActionSignOff,
 }
 
-fn service_key(name: &str) -> String {
+pub(super) fn service_key(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -223,6 +223,9 @@ pub fn record_route_visit(
         ));
     }
 
+    if visit.status == VisitStatus::Completed {
+        jobs::check_completion_date(visit.visit_date)?;
+    }
     let name = service_key(&route.name);
     if visit.status == VisitStatus::Completed
         && visits.iter().any(|v| {

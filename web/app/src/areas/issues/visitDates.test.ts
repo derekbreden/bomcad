@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { visitDates } from "./visitDates";
+import { todayIsoDate } from "../../lib/format";
+import { dayAfter, visitDates } from "./visitDates";
 import { browserWork } from "./sampleWork";
 
 it("uses the original day rather than accumulating a February adjustment", () => {
@@ -18,7 +19,7 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   const onDay = (day: string) => board.jobs().filter(job => job.visit.visit_date === day).map(job => job.visit.visit_id);
   const ids = [early.visit_id, late.visit_id];
   expect(onDay(input.visit_date)).toEqual(ids);
-  expect(() => board.move(ids, input.visit_date, "2029-03-21")).toThrow(/slot/);
+  expect(() => board.move(ids, input.visit_date, "2029-03-21")).toThrow(/already has this visit/);
   expect(onDay(input.visit_date)).toEqual(ids);
   board.move(ids, input.visit_date, "2029-03-15");
   expect(onDay("2029-03-15")).toEqual(ids);
@@ -29,27 +30,27 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
 it("bills a completed visit once and keeps each payment with its own invoice", () => {
   const board = browserWork();
   const { visit_id: job } = board.schedule({
-    source: "job", name: "Storefront", customer: "Casa Verde", price: "240.00", visit_date: "2028-02-29",
+    source: "job", name: "Storefront", customer: "Casa Verde", price: "240.00", visit_date: "2024-02-29",
   });
-  expect(() => board.invoice(job, "2028-03-01")).toThrow();
+  expect(() => board.invoice(job, "2024-03-01")).toThrow();
   board.complete(job);
-  expect(() => board.invoice(job, "2028-02-28")).toThrow();
-  const id = board.invoice(job, "2028-02-29").invoices[0].invoice_id;
+  expect(() => board.invoice(job, "2024-02-28")).toThrow();
+  const id = board.invoice(job, "2024-02-29").invoices[0].invoice_id;
   expect(board.jobs().find(j => j.visit.visit_id === job)?.visit.billed_invoice_id).toBe(id);
-  expect(() => board.invoice(job, "2028-02-29")).toThrow();
-  expect(() => board.collect(id, "2028-02-28", "99")).toThrow();
-  board.collect(id, "2028-03-01", "99.99");
+  expect(() => board.invoice(job, "2024-02-29")).toThrow();
+  expect(() => board.collect(id, "2024-02-28", "99")).toThrow();
+  board.collect(id, "2024-03-01", "99.99");
   expect(board.invoices()).toMatchObject([{ status: "open", open_amount: "140.01" }]);
-  expect(() => board.collect(id, "2028-03-01", "140.02")).toThrow();
-  board.collect(id, "2028-03-04", "140.01");
+  expect(() => board.collect(id, "2024-03-01", "140.02")).toThrow();
+  board.collect(id, "2024-03-04", "140.01");
   expect(board.invoices()).toMatchObject([{ status: "paid", open_amount: "0.00",
-    payments: [{ date: "2028-03-01", amount: "99.99" }, { date: "2028-03-04", amount: "140.01" }] }]);
+    payments: [{ date: "2024-03-01", amount: "99.99" }, { date: "2024-03-04", amount: "140.01" }] }]);
   expect(browserWork().invoices()).toEqual([]);
 });
 
 it("keeps the chosen address and payment terms when one customer books another job", () => {
   const board = browserWork();
-  const work = { source: "job", name: "Kitchen lights", customer: "Jo Palmer", price: "95", visit_date: "2029-03-13" } as const;
+  const work = { source: "job", name: "Kitchen lights", customer: "Jo Palmer", price: "95", visit_date: todayIsoDate() } as const;
   const home = board.schedule({ ...work, location: "26 Oak", payment_terms_days: 0 });
   expect(() => board.schedule({ ...work, customer: "  JO   palmer" })).toThrow(/existing customers/);
   const visit = board.schedule({ ...work, customer: undefined, customer_id: home.customer_id, location: "47 Pine" });
@@ -66,9 +67,25 @@ it("changes one crew assignment without moving the rest of the booking", () => {
   const visit = board.schedule({ source: "job", customer: "Hillside", name: "Steeple", crew_id: "West",
     price: "85", visit_date: day, start_time: "09:00:00", repeat: { cadence: "weekly", count: 3 } });
   const series = () => board.jobs().filter(job => job.visit.route_id === visit.route_id).map(job => job.visit);
-  expect(() => board.move([visit.visit_id], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/slot/);
+  expect(() => board.move([visit.visit_id], day, "2029-04-09", { crew_id: "East", start_time: "09:00:00" })).toThrow(/already has this visit/);
   board.move([visit.visit_id], day, day, { crew_id: "East", start_time: "07:45:00" });
   expect(series().map(v => [v.crew_id, v.appointment?.start_time])).toEqual([
     ["East", "07:45:00"], ["West", "09:00:00"], ["West", "09:00:00"],
   ]);
+});
+
+it("keeps an early or duplicate booking out of drafts and allows a second stop", () => {
+  const board = browserWork();
+  const today = todayIsoDate();
+  const visit = board.schedule({ source: "job", customer: "June’s", name: "Exterior", crew_id: "East",
+    price: "85", visit_date: dayAfter(today, 7), start_time: "06:30:00" });
+  expect(() => board.complete(visit.visit_id)).toThrow(/future/);
+  board.move([visit.visit_id], visit.visit_date, today);
+  board.complete(visit.visit_id);
+  const again = { source: "route", route_id: visit.route_id, visit_date: today, start_time: visit.appointment?.start_time } as const;
+  expect(() => board.schedule(again)).toThrow(/already has this visit/);
+  expect(() => board.schedule({ ...again, crew_id: "West" })).toThrow(/already has this visit/);
+  const later = board.schedule({ ...again, start_time: "14:00:00" });
+  expect(board.jobs().some(j => j.visit.visit_id === later.visit_id && j.visit.status === "scheduled")).toBe(true);
+  expect(board.jobs().filter(j => j.visit.status === "completed").map(j => j.visit.visit_id)).toEqual([visit.visit_id]);
 });

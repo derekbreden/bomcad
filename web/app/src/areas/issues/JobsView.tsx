@@ -25,7 +25,10 @@ export function JobsView() {
   }, [tenant]);
   useNavHintListener(() => {
     const hint = consumeNavHint("bomcad.work.focusVisitId");
+    const day = consumeNavHint("bomcad.work.calendarDate");
+    const crew = consumeNavHint("bomcad.work.calendarCrew") ?? "";
     if (hint) { setCalendar(null); setSelected(hint); setSearch(""); setFilter("All jobs"); }
+    else if (day) { setCalendar({ day, crew }); setSelected(""); setSearch(""); setFilter("Upcoming"); }
   });
   const all = jobs.data ?? [];
   const shown = all.filter((job) => {
@@ -164,7 +167,7 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         </button>
       </div>)}
       {scheduled && !logging && <div className="work-row">
-        {!blocker && canFinish && <button className="btn btn-primary" disabled={saving} onClick={() => void finish()}>
+        {state === "Ready" && canFinish && !editing && <button className="btn btn-primary" disabled={saving} onClick={() => void finish()}>
           <Check size={15} />{saving ? "Completing…" : "Complete visit"}
         </button>}
         {canEditIssues && <button className="btn-link" disabled={saving} onClick={() => setLogging(true)}><Plus size={14} />Log blocker</button>}
