@@ -2703,6 +2703,14 @@ pub fn crop_share_landlord_statement(
     lease_id: &str,
     tax_year: i32,
 ) -> ErpResult<CropShareLandlordStatement> {
+    crop_share_statement(ws, lease_id, crate::types::calendar_year(tax_year)?)
+}
+
+pub(crate) fn crop_share_statement(
+    ws: &BooksWorkspace,
+    lease_id: &str,
+    dates: std::ops::RangeInclusive<NaiveDate>,
+) -> ErpResult<CropShareLandlordStatement> {
     let lease = list_crop_share_leases(ws)?
         .into_iter()
         .find(|l| l.lease_id == lease_id.trim())
@@ -2726,7 +2734,7 @@ pub fn crop_share_landlord_statement(
 
     for ev in events {
         let s: CropShareSplitRecord = serde_json::from_value(ev.payload)?;
-        if s.date.year() != tax_year {
+        if !dates.contains(&s.date) {
             continue;
         }
         match s.entry_kind {
@@ -2744,7 +2752,7 @@ pub fn crop_share_landlord_statement(
 
     Ok(CropShareLandlordStatement {
         lease,
-        tax_year,
+        tax_year: dates.end().year(),
         landlord_gross_crop_income: round_ccy(ll_rev, ccy),
         landlord_shared_input_expenses: round_ccy(ll_exp, ccy),
         landlord_net_form_4835_income: round_ccy(ll_rev - ll_exp, ccy),
@@ -3247,6 +3255,12 @@ mod tests {
         assert_eq!(stmt.landlord_shared_input_expenses, dec("6000.00"));
         assert_eq!(stmt.landlord_net_form_4835_income, dec("14000.00"));
         assert_eq!(stmt.operator_gross_crop_income, dec("20000.00"));
+
+        let april = d(2026, 4, 15);
+        let inputs = crop_share_statement(&ws, "CS-MILLER-50", april..=april).unwrap();
+        assert_eq!(inputs.landlord_net_form_4835_income, dec("-6000.00"));
+        assert_eq!(inputs.landlord_gross_crop_income, Decimal::ZERO);
+        assert_eq!(inputs.splits.len(), 1);
     }
 
     #[test]

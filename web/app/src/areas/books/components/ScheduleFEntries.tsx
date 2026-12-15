@@ -5,8 +5,8 @@ import type { Orchard } from "../sampleBooks";
 import { countOf, formatMoney, formatShortDate, parseDecimal } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
-import { resolveRegisterPayeeAndMemo } from "./checkbookRecords";
-import { formatCheckbookRef } from "./booksExportUtils";
+import { resolveRegisterPayeeAndMemo, type RegisterEntryWithPayee } from "./checkbookRecords";
+import { cleanCheckbookText, formatCheckbookRef, getHumanEntryDescription } from "./booksExportUtils";
 
 export interface AccountTrace {
   line: string;
@@ -15,26 +15,82 @@ export interface AccountTrace {
   amount: number;
 }
 
-function PostedEntry({ entry, account }: { entry: JournalEntryView; account: string }) {
-  const credits = entry.lines.filter((line) => parseDecimal(line.credit) > 0);
-  const debits = entry.lines.filter((line) => parseDecimal(line.debit) > 0);
-  const reference = formatCheckbookRef(entry.reference);
-  const { payee, memo } = resolveRegisterPayeeAndMemo(entry, entry.lines.filter((l) => l.account !== "1100"));
+interface Contribution {
+  entry: RegisterEntryWithPayee;
+  amount: string;
+}
+
+interface Posting extends Contribution {
+  sources: Contribution[];
+}
+
+type Basis = "cash" | "accrual";
+
+function samplePostings(sample: Orchard, account: string, basis: Basis, dates: { from: string; to: string }): Posting[] {
+  const revenue = sample.report[basis].part_i_income.some(line =>
+    line.accounts?.some(a => a.account_code === account));
+  const amount = (entry: JournalEntryView) => entry.lines
+    .filter(line => line.account === account)
+    .reduce((sum, line) => sum + (parseDecimal(line.debit) - parseDecimal(line.credit)) * (revenue ? -1 : 1), 0);
+  const entries = basis === "cash" ? sample.register : [...sample.register, ...sample.otherEntries];
+  const rows: Posting[] = [];
+  for (const entry of entries) {
+    if (entry.date < dates.from || entry.date > dates.to) continue;
+    const sources: Contribution[] = [];
+    let recognized = amount(entry);
+    if (basis === "cash") {
+      for (const link of sample.settlements.filter(s => s.payment === entry.id)) {
+        const source = sample.otherEntries.find(e => e.id === link.source);
+        if (!source || !amount(source)) continue;
+        sources.push({ entry: source, amount: amount(source).toFixed(2) });
+        recognized += amount(source);
+      }
+    }
+    if (!recognized) continue;
+    const payee_name = sample.checks.find(check => check.journal_entry_id === entry.id)?.payee_name;
+    rows.push({ entry: payee_name ? { ...entry, payee_name } : entry, amount: recognized.toFixed(2), sources });
+  }
+  return rows.sort((a, b) => b.entry.date.localeCompare(a.entry.date));
+}
+
+function JournalLines({ entry, account }: { entry: JournalEntryView; account: string }) {
+  return <dl>
+    {entry.lines.map((line, i) => {
+      const debit = parseDecimal(line.debit) > 0;
+      return <div key={i} className={line.account === account ? "is-source" : undefined}>
+        <dt>{line.account} · {line.account_name}</dt>
+        <dd className="num">{debit ? "Debit" : "Credit"} {formatMoney(debit ? line.debit : line.credit)}</dd>
+      </div>;
+    })}
+  </dl>;
+}
+
+function PostedEntry({ row, account }: { row: Posting; account: string }) {
+  const { entry, amount, sources } = row;
+  const reference = formatCheckbookRef(entry.reference).replace(/^CHK-/, "Check #");
+  const { payee, memo } = resolveRegisterPayeeAndMemo(entry, entry.lines.filter(l => l.account === account));
+  const description = memo?.replace(/^Pay AP Bill\s+/i, "Payment for bill ").replace(/\s*\(Check #\d+\)$/i, "");
   return (
     <article className="report-posting">
       <small>{formatShortDate(entry.date, true)}{reference !== "—" && ` · ${reference}`}</small>
-      <h3>{payee}</h3>
-      {memo && <span className="cell-muted">{memo}</span>}
-      {[credits, debits].map((lines, index) => (
-        <dl key={index}>
-          {lines.map((line, i) => (
-            <div key={i} className={line.account === account ? "is-source" : undefined}>
-              <dt>{line.account_name || line.account}</dt>
-              <dd className="num">{formatMoney(index ? line.debit : line.credit)}</dd>
-            </div>
-          ))}
-        </dl>
+      <h3>{payee}<span className="num">{formatMoney(amount)}</span></h3>
+      {description && <span className="cell-muted">{description}</span>}
+      {sources.map(({ entry: source, amount: applied }) => (
+        <div className="posting-source" key={source.id}>
+          <small>Original entry · {formatShortDate(source.date, true)}</small>
+          <div>{cleanCheckbookText(getHumanEntryDescription(source))}</div>
+          {(sources.length > 1 || parseDecimal(applied) !== parseDecimal(source.total_debit)) &&
+            <div>Included here · {formatMoney(applied)}</div>}
+        </div>
       ))}
+      <details>
+        <summary>Journal lines</summary>
+        <JournalLines entry={entry} account={account} />
+        {sources.map(({ entry: source }) => <div key={source.id}>
+          <small>Original entry · {formatShortDate(source.date, true)}</small>
+          <JournalLines entry={source} account={account} />
+        </div>)}
+      </details>
     </article>
   );
 }
@@ -43,35 +99,27 @@ export function ScheduleFEntries({ trace, dates, sample, basis, onClose }: {
   trace: AccountTrace;
   dates: { from: string; to: string };
   sample?: Orchard;
-  basis: "cash" | "accrual";
+  basis: Basis;
   onClose: () => void;
 }) {
   const { activeTenant, liveAuthenticated } = useAppState();
   const { accountCode, accountName, line, amount } = trace;
   const entries = useQuery({
-    queryKey: ["finance-journal", activeTenant, accountCode, dates.from, dates.to, "", false],
-    queryFn: () => bomcadApi.getFinanceJournal(activeTenant, {
-      account: accountCode, from: dates.from || undefined, to: dates.to || undefined,
-      include_reversed: false, order: "desc", limit: 200,
+    queryKey: ["statements", activeTenant, "account-activity", basis, dates.from, dates.to, accountCode],
+    queryFn: () => bomcadApi.booksOp<Posting[]>(activeTenant, "books.reports.account_activity", {
+      account: accountCode, from: dates.from, to: dates.to, basis,
     }),
     enabled: !sample && liveAuthenticated, retry: false,
   });
-  const rows = sample ? [...sample.register, ...sample.otherEntries]
-    .filter((e) => e.lines.some((l) => l.account === accountCode))
-    .sort((a, b) => b.date.localeCompare(a.date)) : entries.data?.entries ?? [];
-  const total = entries.data?.total ?? rows.length;
-  const ledger = Math.abs(rows.flatMap((e) => e.lines).reduce((sum, item) =>
-    item.account === accountCode ? sum + parseDecimal(item.debit) - parseDecimal(item.credit) : sum, 0));
+  const rows = sample ? samplePostings(sample, accountCode, basis, dates) : entries.data ?? [];
   return (
     <DrawerModal open variant="drawer" width="md" testId="schedule-f-entries" onClose={onClose}
       title={accountName || accountCode} subtitle={`Schedule F · Line ${line} · ${basis === "cash" ? "Cash" : "Accrual"} · ${formatMoney(amount)}`}>
-      {entries.isError ? <p role="alert">Couldn’t load the journal. <button className="btn-link" onClick={() => void entries.refetch()}>Try again</button></p>
+      {entries.isError ? <p role="alert">Couldn’t load entries. <button className="btn-link" onClick={() => void entries.refetch()}>Try again</button></p>
         : entries.isLoading ? <p>Loading entries…</p> : <>
-          <p className="cell-muted">
-            General ledger · {rows.length < total ? `Newest ${rows.length} of ${total} entries` : countOf(total, "entry", "entries")}
-            {rows.length === total && Math.abs(ledger - Math.abs(amount)) > 0.005 && ` · ${formatMoney(ledger)} posted`}
-          </p>
-          {rows.map((entry) => <PostedEntry key={entry.id} entry={entry} account={accountCode} />)}
+          <p className="cell-muted">{countOf(rows.length, "entry", "entries")} · {formatShortDate(dates.from, true)}
+            {dates.from !== dates.to && ` – ${formatShortDate(dates.to, true)}`}</p>
+          {rows.map(row => <PostedEntry key={row.entry.id} row={row} account={accountCode} />)}
         </>}
     </DrawerModal>
   );

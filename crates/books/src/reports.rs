@@ -2236,6 +2236,8 @@ fn compute_multi_bank_cash_flow(
 
 #[derive(Debug, Clone)]
 pub(crate) struct RecognizedPnlLine {
+    entry_id: String,
+    source_id: Option<String>,
     pub(crate) account: AccountCode,
     /// Revenue: `Cr - Dr`; Expense: `Dr - Cr`.
     pub(crate) signed_amount: Decimal,
@@ -2552,6 +2554,7 @@ fn evaluate_cash_basis_ledger(
     };
 
     let trace_originating = |out: &mut Vec<RecognizedPnlLine>,
+                             settlement: &JournalEntry,
                              orig_je: &JournalEntry,
                              settled_amt: Decimal,
                              orig_grand: Decimal,
@@ -2591,6 +2594,8 @@ fn evaluate_cash_basis_ledger(
                     }
                 });
                 out.push(RecognizedPnlLine {
+                    entry_id: settlement.id.clone(),
+                    source_id: Some(orig_je.id.clone()),
                     account: l.account.clone(),
                     signed_amount: sign * scaled,
                     dimensions: l.dimensions.clone(),
@@ -2617,6 +2622,8 @@ fn evaluate_cash_basis_ledger(
                     let is_rev = acct_type == AccountType::Revenue;
                     let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                     out.push(RecognizedPnlLine {
+                        entry_id: entry.id.clone(),
+                        source_id: None,
                         account: l.account.clone(),
                         signed_amount: signed,
                         dimensions: l.dimensions.clone(),
@@ -2731,7 +2738,7 @@ fn evaluate_cash_basis_ledger(
                 && let Some(&orig_je) = entries_by_id.get(orig_je_id)
             {
                 let mut inv_lines = Vec::new();
-                trace_originating(&mut inv_lines, orig_je, settled_amt, *orig_grand, sign);
+                trace_originating(&mut inv_lines, entry, orig_je, settled_amt, *orig_grand, sign);
                 if compute_bs {
                     let traced_inv_ni = pnl_lines_net_income(&inv_lines);
                     if !traced_inv_ni.is_zero() {
@@ -2746,6 +2753,7 @@ fn evaluate_cash_basis_ledger(
                         let mut basis_lines = Vec::new();
                         trace_originating(
                             &mut basis_lines,
+                            entry,
                             basis_je,
                             settled_amt,
                             *orig_grand,
@@ -2771,6 +2779,8 @@ fn evaluate_cash_basis_ledger(
                     let def_net = l.functional_credit - l.functional_debit;
                     if !def_net.is_zero() {
                         entry_cash_lines.push(RecognizedPnlLine {
+                            entry_id: entry.id.clone(),
+                            source_id: None,
                             account: resolve_prepayment_rev_acct(entry),
                             signed_amount: def_net,
                             dimensions: l.dimensions.clone(),
@@ -2805,7 +2815,7 @@ fn evaluate_cash_basis_ledger(
                 && let Some(&cn_je) = entries_by_id.get(cn_je_id)
             {
                 let mut cn_lines = Vec::new();
-                trace_originating(&mut cn_lines, cn_je, refunded_amt, *cn_grand, sign);
+                trace_originating(&mut cn_lines, entry, cn_je, refunded_amt, *cn_grand, sign);
                 if compute_bs {
                     let traced_cn_ni = pnl_lines_net_income(&cn_lines);
                     if !traced_cn_ni.is_zero() {
@@ -2835,7 +2845,7 @@ fn evaluate_cash_basis_ledger(
                     && let Some(&orig_je) = entries_by_id.get(orig_je_id)
                 {
                     let mut bill_lines = Vec::new();
-                    trace_originating(&mut bill_lines, orig_je, *paid_amt, *orig_grand, sign);
+                    trace_originating(&mut bill_lines, entry, orig_je, *paid_amt, *orig_grand, sign);
                     if compute_bs {
                         let traced_bill_ni = pnl_lines_net_income(&bill_lines);
                         if !traced_bill_ni.is_zero() {
@@ -2908,6 +2918,8 @@ fn evaluate_cash_basis_ledger(
                             let def_net = l.functional_credit - l.functional_debit;
                             if !def_net.is_zero() {
                                 entry_cash_lines.push(RecognizedPnlLine {
+                                    entry_id: entry.id.clone(),
+                                    source_id: None,
                                     account: resolve_prepayment_rev_acct(entry),
                                     signed_amount: def_net,
                                     dimensions: l.dimensions.clone(),
@@ -3091,6 +3103,8 @@ fn evaluate_cash_basis_ledger(
                             let (qty, unit) =
                                 extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                             entry_cash_lines.push(RecognizedPnlLine {
+                                entry_id: entry.id.clone(),
+                                source_id: None,
                                 account: l.account.clone(),
                                 signed_amount: signed,
                                 dimensions: l.dimensions.clone(),
@@ -3203,6 +3217,8 @@ fn collect_accrual_pnl_lines(
                 let is_rev = acct_type == AccountType::Revenue;
                 let (qty, unit) = extract_line_physical_qty(l.dimensions.as_ref(), is_rev);
                 out.push(RecognizedPnlLine {
+                    entry_id: entry.id.clone(),
+                    source_id: None,
                     account: l.account,
                     signed_amount: signed,
                     dimensions: l.dimensions,
@@ -3216,6 +3232,70 @@ fn collect_accrual_pnl_lines(
         }
     }
     Ok(out)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AccountActivityRequest {
+    account: AccountCode,
+    basis: AccountingBasis,
+    from: NaiveDate,
+    to: NaiveDate,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AccountPosting {
+    entry: JournalEntryView,
+    #[serde(with = "rust_decimal::serde::str")]
+    amount: Decimal,
+    sources: Vec<SettledSource>,
+}
+
+#[derive(Serialize)]
+struct SettledSource {
+    entry: JournalEntryView,
+    #[serde(with = "rust_decimal::serde::str")]
+    amount: Decimal,
+}
+
+/// The recognition date belongs to the payment. Its source bill or invoice may predate the report.
+pub(crate) fn account_activity(
+    ws: &BooksWorkspace,
+    req: AccountActivityRequest,
+) -> ErpResult<Vec<AccountPosting>> {
+    if req.to < req.from {
+        return Err(ErpError::Validation("Choose an end date on or after the start date.".into()));
+    }
+    let lines = match req.basis {
+        AccountingBasis::Cash => collect_cash_basis_pnl_lines(ws, req.from, req.to)?,
+        AccountingBasis::Accrual => collect_accrual_pnl_lines(ws, req.from, req.to)?,
+    };
+    let mut amounts: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut sources: BTreeMap<String, BTreeMap<String, Decimal>> = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for line in lines.into_iter().filter(|l| l.account == req.account) {
+        ids.insert(line.entry_id.clone());
+        *amounts.entry(line.entry_id.clone()).or_default() += line.signed_amount;
+        if let Some(id) = line.source_id {
+            ids.insert(id.clone());
+            *sources.entry(line.entry_id).or_default().entry(id).or_default() += line.signed_amount;
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries = journal_rows(ws, &JournalListRequest::default(), Some(&ids))?.entries;
+    let by_id: BTreeMap<_, _> = entries.iter().map(|e| (&e.id, e)).collect();
+    let mut postings = Vec::new();
+    for entry in &entries {
+        let Some(amount) = amounts.remove(&entry.id) else { continue };
+        let mut settled = Vec::new();
+        for (id, amount) in sources.remove(&entry.id).unwrap_or_default() {
+            let source = by_id.get(&id).ok_or_else(|| ErpError::NotFound(id.clone()))?;
+            settled.push(SettledSource { entry: (*source).clone(), amount });
+        }
+        postings.push(AccountPosting { entry: entry.clone(), amount, sources: settled });
+    }
+    Ok(postings)
 }
 
 fn extract_dimension_value(line: &RecognizedPnlLine, key: &str) -> String {
@@ -4139,6 +4219,19 @@ pub fn list_journal_entries(
     ws: &BooksWorkspace,
     req: JournalListRequest,
 ) -> ErpResult<JournalListResponse> {
+    let mut result = journal_rows(ws, &req, None)?;
+    result.entries = result.entries.into_iter()
+        .skip(req.offset.unwrap_or(0))
+        .take(req.limit.unwrap_or(200).min(2000))
+        .collect();
+    Ok(result)
+}
+
+fn journal_rows(
+    ws: &BooksWorkspace,
+    req: &JournalListRequest,
+    ids: Option<&BTreeSet<String>>,
+) -> ErpResult<JournalListResponse> {
     if let (Some(from), Some(to)) = (req.from, req.to)
         && to < from
     {
@@ -4196,6 +4289,9 @@ pub fn list_journal_entries(
     let mut matched_views: Vec<JournalEntryView> = Vec::new();
 
     for entry in &all_entries {
+        if ids.is_some_and(|wanted| !wanted.contains(&entry.id)) {
+            continue;
+        }
         let reversed_by_id = reversed_by.get(&entry.id).cloned();
         let is_reversed = reversed_by_id.is_some();
         if !include_reversed && (is_reversed || entry.reverses_entry_id.is_some()) {
@@ -4319,14 +4415,6 @@ pub fn list_journal_entries(
     }
 
     let total = matched_views.len();
-    let offset = req.offset.unwrap_or(0);
-    let limit = req.limit.unwrap_or(200).min(2000);
-    let entries: Vec<JournalEntryView> = matched_views
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect();
-
     let (opening_out, closing_out) = if account_filter.is_some() {
         let eff_opening = round_ccy(opening_balance + in_range_opening_balance, ccy);
         (Some(eff_opening), Some(running_balance))
@@ -4335,7 +4423,7 @@ pub fn list_journal_entries(
     };
 
     Ok(JournalListResponse {
-        entries,
+        entries: matched_views,
         total,
         account: account_filter,
         opening_balance: opening_out,
@@ -5331,6 +5419,24 @@ mod tests {
         assert_eq!(apr_cash.income_statement.total_revenue, dec("81000.00"));
         assert_eq!(apr_cash.income_statement.total_opex, dec("23020.00")); // 7,020 + 16,000
         assert_eq!(apr_cash.income_statement.net_income, dec("57980.00"));
+
+        let seeds = |basis, day| account_activity(&ws, AccountActivityRequest {
+            account: AccountCode::from("6320"), from: day, to: day, basis,
+        }).unwrap();
+        let paid = d(2026, 4, 10);
+        let billed = d(2026, 3, 20);
+        let cash = seeds(AccountingBasis::Cash, paid);
+        assert_eq!(cash.len(), 1);
+        assert_eq!(cash[0].amount, dec("16000.00"));
+        assert_eq!(cash[0].entry.date, paid);
+        assert_eq!(cash[0].sources.len(), 1);
+        assert_eq!(cash[0].sources[0].entry.date, billed);
+        assert_eq!(cash[0].sources[0].amount, cash[0].amount);
+        assert!(seeds(AccountingBasis::Cash, billed).is_empty());
+        assert!(seeds(AccountingBasis::Accrual, paid).is_empty());
+        let invoice = seeds(AccountingBasis::Accrual, billed);
+        assert_eq!(invoice.len(), 1);
+        assert_eq!(invoice[0].entry.id, cash[0].sources[0].entry.id);
 
         // Dimension P&L by `enterprise` under Cash Basis (April):
         // - corn: $81,000 rev - ($7,020 drying + $10,000 corn seed) = $63,980

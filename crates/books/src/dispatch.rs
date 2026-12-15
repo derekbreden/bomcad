@@ -141,6 +141,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.1099.summary"
             | "books.1099.iris_export"
             | "books.reports.statements"
+            | "books.reports.account_activity"
             | "books.reports.dimension_pnl"
             | "books.periods.list_closed"
             | "books.period.list_closed"
@@ -556,6 +557,7 @@ pub fn dispatch_json_with_workspace(
             };
             to_val(financial_statements(ws, from, to, basis)?)
         }
+        "books.reports.account_activity" => to_val(crate::reports::account_activity(ws, parse_req(&params)?)?),
         "books.reports.dimension_pnl" => {
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?

@@ -1656,6 +1656,16 @@ pub fn fuel_tax_credit_summary(
     ws: &BooksWorkspace,
     tax_year: i32,
 ) -> ErpResult<FuelTaxCreditSummary> {
+    let (summary, _) = fuel_activity(ws, crate::types::calendar_year(tax_year)?)?;
+    Ok(summary)
+}
+
+pub(crate) fn fuel_activity(
+    ws: &BooksWorkspace,
+    dates: std::ops::RangeInclusive<NaiveDate>,
+) -> ErpResult<(FuelTaxCreditSummary, Vec<FuelPurchaseRecord>)> {
+    let tax_year = dates.end().year();
+    let mut purchases = Vec::new();
     let mut dyed_diesel = Decimal::ZERO;
     let mut undyed_off_road_diesel = Decimal::ZERO;
     let mut off_road_gasoline = Decimal::ZERO;
@@ -1697,7 +1707,10 @@ pub fn fuel_tax_credit_summary(
         }
     };
 
-    for rec in list_fuel_purchases(ws, Some(tax_year))? {
+    for rec in list_fuel_purchases(ws, None)? {
+        if !dates.contains(&rec.date) {
+            continue;
+        }
         if let Some(ref je_id) = rec.linked_journal_id {
             if reversed_je_ids.contains(je_id) {
                 continue;
@@ -1715,6 +1728,7 @@ pub fn fuel_tax_credit_summary(
         );
         total_spend += rec.total_cost;
         purchase_count += 1;
+        purchases.push(rec);
     }
 
     // Also include any unreversed GL journal lines tagged with `fuel_kind` + `fuel_gallons`
@@ -1729,7 +1743,7 @@ pub fn fuel_tax_credit_summary(
         let Ok(je) = serde_json::from_value::<JournalEntry>(ev.payload) else {
             continue;
         };
-        if je.posting_date.year() != tax_year
+        if !dates.contains(&je.posting_date)
             || reversed_je_ids.contains(&je.id)
             || seen_je_ids.contains(&je.id)
         {
@@ -1781,7 +1795,7 @@ pub fn fuel_tax_credit_summary(
         + highway_gasoline)
         .round_dp(3);
 
-    Ok(FuelTaxCreditSummary {
+    let summary = FuelTaxCreditSummary {
         tax_year,
         dyed_off_road_diesel_gallons: dyed_diesel.round_dp(3),
         undyed_off_road_diesel_gallons: undyed_off_road_diesel.round_dp(3),
@@ -1795,7 +1809,8 @@ pub fn fuel_tax_credit_summary(
         estimated_form_4136_credit: credit,
         purchase_count,
         compliance_note: "IRS Form 4136: tax-paid undyed off-road diesel earns $0.243/gal and off-road gasoline $0.183/gal; the $0.001/gal LUST tax is not refundable. Dyed diesel is bought free of federal excise tax and earns no credit. Highway fuel is ineligible.".to_string(),
-    })
+    };
+    Ok((summary, purchases))
 }
 
 fn farm_employer_tax_account(

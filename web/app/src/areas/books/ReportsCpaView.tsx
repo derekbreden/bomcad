@@ -2731,7 +2731,7 @@ export function ReportsCpaView() {
               </button>
             ))}
           </div>}
-          <div className="segmented" role="group" aria-label="Accounting basis">
+          {reportTab !== "general-ledger" && <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
               className={!comparingBasis && basis === "cash" ? "active" : ""}
@@ -2757,7 +2757,7 @@ export function ReportsCpaView() {
                 Compare
               </button>
             )}
-          </div>
+          </div>}
           {!sample && <button
             type="button"
             className="btn num"
@@ -2884,6 +2884,10 @@ export function ReportsCpaView() {
       {/* General Ledger */}
       {reportTab === "general-ledger" && (
         <GeneralLedgerPanel
+          key={activeTenant}
+          dates={dates}
+          invalid={range.invalid}
+          companyName={companyName}
           selectedAccount={glAccountFilter}
           onSelectAccount={setGlAccountFilter}
         />

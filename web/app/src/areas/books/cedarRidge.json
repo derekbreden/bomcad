@@ -39,6 +39,10 @@
       "payee_name": "Orchard Packaging Supply"
     }
   ],
+  "settlements": [
+    { "payment": "CHK-JE-CHK-1100-1418", "source": "AP-INV-V-COOP::BILL-CRO-2000" },
+    { "payment": "AR-REC-PAY-CRO-1000", "source": "AR-INV-INV-CRO-1000" }
+  ],
   "register": [
     {
       "id": "LOAN-PAY-LPAY-CRO-001",

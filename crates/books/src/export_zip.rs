@@ -40,7 +40,7 @@ use crate::accounts::{
     load_accounts_catalog, require_active_account, resolve_account_in_catalog, small_biz_accounts,
 };
 use crate::ag_domain::{
-    GrainBinDepositRecord, GrainContractRecord, crop_share_landlord_statement,
+    GrainBinDepositRecord, GrainContractRecord, crop_share_statement,
     list_ccc_loan_settlements, list_ccc_loans, list_coop_equity_redemptions,
     list_crop_share_leases, list_crop_share_splits, list_grain_tickets, list_patronage_dividends,
 };
@@ -63,7 +63,7 @@ use crate::reports::{
     farm_template_hint, financial_statements, is_ag_farm_workspace, is_form_4797_account,
 };
 use crate::tax_payroll::{
-    FuelKind, PayrollImportSummary, fuel_tax_credit_summary, list_fuel_purchases,
+    FuelKind, PayrollImportSummary, fuel_activity,
 };
 use crate::types::{AccountingBasis, ActionSignOff, fmt_money_2, round_ccy};
 use crate::vault::{BooksWorkspace, sha256_hex};
@@ -250,7 +250,7 @@ pub fn build_accountant_zip_bytes_extended(
         ));
 
         // 12. IRS Form 4136 Fuel Tax Credit Schedule (+ NE state off-road refund estimate).
-        let fuel_csv = build_form_4136_fuel_csv(ws, to.year())?;
+        let fuel_csv = build_form_4136_fuel_csv(ws, from, to)?;
         ordered_files.push((
             "12_form_4136_fuel_credit.csv".into(),
             fuel_csv.into_bytes(),
@@ -1908,7 +1908,8 @@ fn build_1099_summary_csv(
     let mut counted_je_ids: BTreeSet<String> = BTreeSet::new();
 
     // 1. Pull canonical IRS 1099-NEC / 1099-MISC Box 1 & Box 6 summary from `assets_loans`.
-    if let Ok((summary_1099, summary_jes)) = collect_1099_summary_and_journals(ws, to.year()) {
+    {
+        let (summary_1099, summary_jes) = collect_1099_summary_and_journals(ws, from..=to)?;
         counted_je_ids.extend(summary_jes);
         let all_lines = summary_1099
             .nec_vendors
@@ -2514,9 +2515,12 @@ fn canonical_fuel_kind_label(kind: FuelKind) -> &'static str {
     }
 }
 
-fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<String> {
-    let summary = fuel_tax_credit_summary(ws, tax_year)?;
-    let purchases = list_fuel_purchases(ws, Some(tax_year))?;
+fn build_form_4136_fuel_csv(
+    ws: &BooksWorkspace,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> ErpResult<String> {
+    let (summary, purchases) = fuel_activity(ws, from..=to)?;
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
         "record_type",
@@ -2594,7 +2598,7 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     for (label, kind, gal, rate, cred) in summary_rows {
         wtr.write_record([
             "summary",
-            &format!("{tax_year}-12-31"),
+            &to.to_string(),
             "",
             label,
             canonical_fuel_kind_label(kind),
@@ -2607,7 +2611,7 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     }
     wtr.write_record([
         "total",
-        &format!("{tax_year}-12-31"),
+        &to.to_string(),
         "",
         &summary.compliance_note,
         "",
@@ -2717,11 +2721,13 @@ fn build_form_943_payroll_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
 
+    let annual = (from..=to) == crate::types::calendar_year(to.year())?;
+    let period = if annual { format!("TY{}", to.year()) } else { format!("{from} to {to}") };
     wtr.write_record([
-        "annual_total",
-        &format!("TY{}", to.year()),
+        if annual { "annual_total" } else { "period_total" },
+        &period,
         &format!("941:{form_941_count} / 943:{form_943_count}"),
-        "Annual Filing Summary",
+        if annual { "Annual Filing Summary" } else { "Payroll for period" },
         &fmt_money_2(total_gross),
         &fmt_money_2(total_fica),
         &fmt_money_2(total_h2a),
@@ -3096,7 +3102,7 @@ fn build_patronage_1099_patr_csv(
 
     for d in dividends
         .into_iter()
-        .filter(|d| (d.date >= from && d.date <= to) || (d.tax_year >= from.year() && d.tax_year <= to.year()))
+        .filter(|d| (from..=to).contains(&d.date))
     {
         total_cash += d.cash_amount;
         total_qual += d.qualified_retained_equity;
@@ -3152,8 +3158,8 @@ fn build_patronage_1099_patr_csv(
             "total",
             "",
             &to.to_string(),
-            &to.year().to_string(),
-            "Form 1099-PATR Annual Summary",
+            "",
+            &format!("Form 1099-PATR · {from} to {to}"),
             "",
             &fmt_money_2(total_cash),
             &fmt_money_2(total_qual),
@@ -3358,10 +3364,10 @@ fn build_form_4835_crop_share_csv(
     }
 
     for lease in &leases {
-        if let Ok(stmt) = crop_share_landlord_statement(ws, &lease.lease_id, to.year()) {
+        let stmt = crop_share_statement(ws, &lease.lease_id, from..=to)?;
+        if !stmt.splits.is_empty() {
             let summary_desc = format!(
-                "TY{} Form 4835 Summary — Gross Crop {}, Shared Inputs {}",
-                stmt.tax_year,
+                "{from} to {to} Form 4835 Summary — Gross Crop {}, Shared Inputs {}",
                 fmt_money_2(stmt.landlord_gross_crop_income),
                 fmt_money_2(stmt.landlord_shared_input_expenses)
             );
@@ -4719,6 +4725,44 @@ mod tests {
         assert!(fuel_csv.contains("summary,2026-12-31,,Undyed Off-Highway Diesel (Form 4136 Creditable),Undyed Off-Highway Diesel"), "{fuel_csv}");
         assert!(!fuel_csv.contains("undyed_off_road_diesel"), "{fuel_csv}");
         assert!(!fuel_csv.contains("UndyedOffRoadDiesel"), "{fuel_csv}");
+
+        let day = nd(2026, 6, 1);
+        let period = build_accountant_zip_bytes_extended(&ws, day, day, "ag_farm", true).unwrap();
+        let mut arc = ZipArchive::new(Cursor::new(period.zip_bytes.as_slice())).unwrap();
+        let vendors = String::from_utf8(read_zip_entry(&mut arc, "07_1099_summary.csv")).unwrap();
+        assert_eq!(vendors.lines().count(), 1);
+        let fuel = String::from_utf8(read_zip_entry(&mut arc, "12_form_4136_fuel_credit.csv")).unwrap();
+        assert!(!fuel.contains("FUEL-SSOT-1") && !fuel.contains("1750.00"), "{fuel}");
+        assert!(fuel.lines().skip(1).all(|row| row.contains(",2026-06-01,")));
+        let payroll = String::from_utf8(read_zip_entry(&mut arc, "13_form_943_payroll_summary.csv")).unwrap();
+        assert!(payroll.contains("period_total,2026-06-01 to 2026-06-01"));
+        let fuel_day = nd(2026, 6, 15);
+        let included = build_form_4136_fuel_csv(&ws, fuel_day, fuel_day).unwrap();
+        assert!(included.contains("FUEL-SSOT-1") && included.contains("1750.00"));
+
+        let payment = nd(2026, 6, 11);
+        crate::ag_domain::record_patronage_dividend(
+            &ws,
+            crate::ag_domain::RecordPatronageDividendRequest {
+                dividend_id: "PATR-COOP".into(),
+                date: payment,
+                tax_year: 2026,
+                coop_name: "Heartland Co-op".into(),
+                coop_tin: None,
+                cash_amount: dec("400.00"),
+                qualified_retained_equity: Decimal::ZERO,
+                nonqualified_retained_equity: Decimal::ZERO,
+                section_199a_g_dpad: Decimal::ZERO,
+                deposit_account: "1100".into(),
+                enterprise_tag: None,
+                notes: String::new(),
+                sign_off: owner,
+            },
+        ).unwrap();
+        let excluded = build_patronage_1099_patr_csv(&ws, day, day).unwrap();
+        assert_eq!(excluded.lines().count(), 1);
+        let included = build_patronage_1099_patr_csv(&ws, payment, payment).unwrap();
+        assert!(included.contains("PATR-COOP") && included.contains("400.00"));
     }
 
     #[test]

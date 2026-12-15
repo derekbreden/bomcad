@@ -1,0 +1,38 @@
+.ledger-paper { display: none; }
+
+@media print {
+  @page ledger { size: landscape; margin: 11mm; }
+  html:has(.ledger-paper),
+  body:has(.ledger-paper) {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    color-scheme: light;
+    background: white !important;
+  }
+  body:has(.ledger-paper) > :not(:has(.ledger-paper), .ledger-paper),
+  body :has(.ledger-paper) > :not(:has(.ledger-paper), .ledger-paper) { display: none !important; }
+  body :has(.ledger-paper) { display: contents !important; }
+  .ledger-paper {
+    page: ledger;
+    display: block;
+    color: #142335;
+    font-size: 10pt;
+    line-height: 1.25;
+  }
+  .ledger-paper h1 { font-size: 15pt; }
+  .ledger-paper p { margin: 4pt 0; }
+  .ledger-paper table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 9pt; }
+  .ledger-paper col:first-child { width: 13%; }
+  .ledger-paper col:nth-child(2) { width: 22%; }
+  .ledger-paper col:nth-child(n+4) { width: 13%; }
+  .ledger-paper tbody, .ledger-paper tr { break-inside: avoid; }
+  .ledger-paper th, .ledger-paper td {
+    text-align: left;
+    overflow-wrap: anywhere;
+    padding: 3pt;
+    vertical-align: top;
+  }
+  .ledger-paper th, .ledger-paper tbody { border-block-start: .6pt solid #bcc7d3; }
+  .ledger-paper th:nth-child(n+4), .ledger-paper td:nth-child(n+4) { text-align: right; font-variant-numeric: tabular-nums; }
+}

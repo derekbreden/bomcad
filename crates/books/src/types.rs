@@ -21,6 +21,12 @@ pub enum AccountingBasis {
     Cash,
 }
 
+pub(crate) fn calendar_year(year: i32) -> ErpResult<std::ops::RangeInclusive<NaiveDate>> {
+    let date = |month, day| NaiveDate::from_ymd_opt(year, month, day)
+        .ok_or_else(|| ErpError::Validation(format!("Invalid year {year}")));
+    Ok(date(1, 1)?..=date(12, 31)?)
+}
+
 /// Explicit sign-off metadata required for every mutating Books operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionSignOff {

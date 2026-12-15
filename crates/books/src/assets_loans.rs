@@ -4797,16 +4797,17 @@ fn sanitize_1099_vendor_slug(raw: &str) -> String {
 /// (IRC § 6050W) and excluding C-Corp / S-Corp entities unless attorney or medical/veterinary
 /// services apply (IRC § 6045(f) / Form 1099-MISC Box 6).
 pub fn compute_1099_summary(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Form1099Summary> {
-    let (summary, _) = collect_1099_summary_and_journals(ws, tax_year)?;
+    let (summary, _) = collect_1099_summary_and_journals(ws, crate::types::calendar_year(tax_year)?)?;
     Ok(summary)
 }
 
-/// Internal helper returning both the annual [`Form1099Summary`] and the set of journal entry IDs
+/// Returns the vendor summary for the requested dates and the set of journal entry IDs
 /// counted across all sources so `07_1099_summary.csv` avoids emitting duplicate rows.
 pub(crate) fn collect_1099_summary_and_journals(
     ws: &BooksWorkspace,
-    tax_year: i32,
+    dates: std::ops::RangeInclusive<NaiveDate>,
 ) -> ErpResult<(Form1099Summary, BTreeSet<String>)> {
+    let tax_year = dates.end().year();
     let profiles = list_vendor_tax_profiles(ws)?;
     let profile_by_id: BTreeMap<String, VendorTaxProfile> = profiles
         .iter()
@@ -5104,7 +5105,7 @@ pub(crate) fn collect_1099_summary_and_journals(
     })?;
     for ev in vpay_events {
         let rec: VendorPaymentRecord = serde_json::from_value(ev.payload)?;
-        if rec.date.year() != tax_year || reversed_je_ids.contains(&rec.journal_entry_id) {
+        if !dates.contains(&rec.date) || reversed_je_ids.contains(&rec.journal_entry_id) {
             continue;
         }
         let Some(pkey) = resolve_profile_key(&rec.vendor_id, "") else {
@@ -5154,7 +5155,7 @@ pub(crate) fn collect_1099_summary_and_journals(
         let Ok(pay_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
             continue;
         };
-        if pay_date.year() != tax_year
+        if !dates.contains(&pay_date)
             || reversed_je_ids.contains(je_id)
             || counted_je_ids.contains(je_id)
         {
@@ -5291,7 +5292,7 @@ pub(crate) fn collect_1099_summary_and_journals(
             .and_then(|v| v.as_str())
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
             .unwrap_or_else(|| ev.occurred_at.date_naive());
-        if pay_date.year() != tax_year {
+        if !dates.contains(&pay_date) {
             continue;
         }
         let vid = ev
@@ -5363,7 +5364,7 @@ pub(crate) fn collect_1099_summary_and_journals(
         let Some(je) = journals_by_id.get(je_id) else {
             continue;
         };
-        if je.posting_date.year() != tax_year {
+        if !dates.contains(&je.posting_date) {
             continue;
         }
         let approved_vendor = ev
@@ -5444,7 +5445,7 @@ pub(crate) fn collect_1099_summary_and_journals(
     // Source 5: Quick-Entry / direct cash, check, ACH, EFT, and Operating LOC journal payments
     // hitting 1099-eligible expense accounts (including unprofiled payees flagged for missing W-9).
     for je in journals_by_id.values() {
-        if je.posting_date.year() != tax_year
+        if !dates.contains(&je.posting_date)
             || je.reverses_entry_id.is_some()
             || reversed_je_ids.contains(&je.id)
             || counted_je_ids.contains(&je.id)
