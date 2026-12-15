@@ -21,12 +21,17 @@ import {
   yearStartIsoDate,
 } from "../../../lib/format";
 import { LOCAL_JURISDICTION_PRESETS, US_STATES_TAX_TABLE } from "../../../lib/states";
-import { useAppState } from "../../../state/AppStateContext";
+import { visitTerms } from "../../issues/visitDates";
+import { jobStatus, visitWhen, type Job } from "../../issues/work";
+import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import { SearchSelect } from "./SearchSelect";
 
 export interface LiveServiceCustomer {
   customer_id: string;
   name: string;
+  active?: boolean;
+  payment_terms_days?: number;
+  billing_address?: { street: string; street2?: string; city: string; state: string; postal_code: string };
   email?: string;
   phone?: string;
   default_tax_zone?: string;
@@ -47,31 +52,12 @@ export interface LiveServiceCustomer {
   }>;
 }
 
-export interface LiveRouteVisit {
-  visit_id: string;
-  route_id: string;
-  customer_id: string;
-  property_id: string;
-  visit_date: string;
-  status: string;
-  crew_id?: string;
-  duration_minutes: number;
-  mileage: string;
-  notes?: string;
-  billed_invoice_id?: string | null;
-  add_on_lines: Array<{
-    description: string;
-    quantity: string;
-    unit_price: string;
-    taxable?: boolean;
-  }>;
-}
-
 export interface LiveServiceRouteRaw {
   route_id: string;
   name: string;
   customer_id: string;
   property_id: string;
+  active?: boolean;
   cadence: string;
   day_of_week: number;
   start_date: string;
@@ -84,7 +70,8 @@ export interface LiveServiceRouteRaw {
 export interface ServiceCrmPanelProps {
   customers: LiveServiceCustomer[];
   routes: LiveServiceRouteRaw[];
-  visits: LiveRouteVisit[];
+  visits: Job[];
+  onVisit?: (id: string) => void;
 }
 
 function shiftIsoDays(iso: string, deltaDays: number): string {
@@ -95,7 +82,11 @@ function shiftIsoDays(iso: string, deltaDays: number): string {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
 
-export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelProps) {
+export function ServiceCrmPanel({ customers, routes, visits, onVisit }: ServiceCrmPanelProps) {
+  const caps = useCapabilities();
+  const canLog = !caps.is_agent && caps.can_post_journal;
+  const canManage = !caps.is_agent && (caps.can_write_sales || caps.can_post_invoice || caps.can_post_journal);
+  const history = visits.filter(job => job.visit.status !== "scheduled");
   const { activeTenant, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const queryClient = useQueryClient();
@@ -108,11 +99,11 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   const [attachingVisitId, setAttachingVisitId] = useState<string | null>(null);
 
   // Customer + Property form state
-  const [custId, setCustId] = useState(() => `CUST-${Date.now().toString().slice(-4)}`);
+  const [custId, setCustId] = useState(() => `CUST-${Date.now().toString(36).toUpperCase()}`);
   const [custName, setCustName] = useState("");
   const [custEmail, setCustEmail] = useState("");
   const [custPhone, setCustPhone] = useState("");
-  const [custTaxZone, setCustTaxZone] = useState("KS-OVERLAND-PARK");
+  const [custTaxZone, setCustTaxZone] = useState("");
   const [propLabel, setPropLabel] = useState("");
   const [propStreet, setPropStreet] = useState("");
   const [propCity, setPropCity] = useState("");
@@ -130,16 +121,15 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   const [billZip, setBillZip] = useState("");
 
   // Recurring Route form state
-  const [routeId, setRouteId] = useState(() => `RT-${Date.now().toString().slice(-4)}`);
-  const [routeName, setRouteName] = useState("Weekly Turf Maintenance");
+  const [routeId, setRouteId] = useState(() => `RT-${Date.now().toString(36).toUpperCase()}`);
+  const [routeName, setRouteName] = useState("");
   const [routeCustId, setRouteCustId] = useState("");
-  const [routePropId, setRoutePropId] = useState("PROP-01");
+  const [routePropId, setRoutePropId] = useState("");
   const [routeCadence, setRouteCadence] = useState<"weekly" | "biweekly" | "monthly">("weekly");
-  const [routeDayOfWeek, setRouteDayOfWeek] = useState(5);
   const [routeStartDate, setRouteStartDate] = useState(todayIsoDate);
-  const [routePrice, setRoutePrice] = useState("75.00");
+  const [routePrice, setRoutePrice] = useState("");
   const [routeTaxable, setRouteTaxable] = useState(true);
-  const [routeCrew, setRouteCrew] = useState("CREW-1");
+  const [routeCrew, setRouteCrew] = useState("");
 
   // Profitability date window
   const [profFrom, setProfFrom] = useState(yearStartIsoDate);
@@ -165,6 +155,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   const invalidateCrm = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["books-service-customers", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["books-service-profitability", activeTenant] }),
@@ -172,8 +163,9 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
   };
 
   const openNewCustomer = () => {
-    setCustId(`CUST-${Date.now().toString().slice(-4)}`);
+    setCustId(`CUST-${Date.now().toString(36).toUpperCase()}`);
     setCustName("");
+    setCustTaxZone("");
     setCustEmail("");
     setCustPhone("");
     setPropLabel("");
@@ -210,7 +202,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           }
         : undefined;
     const payload = {
-      customer_id: custId.trim() || `CUST-${Date.now().toString().slice(-4)}`,
+      customer_id: custId.trim() || `CUST-${Date.now().toString(36).toUpperCase()}`,
       name: custName.trim() || "Service Customer",
       email: custEmail.trim() || undefined,
       phone: custPhone.trim() || undefined,
@@ -258,19 +250,24 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
   const handleUpsertRoute = async (e: React.FormEvent) => {
     e.preventDefault();
-    const chosenCustomerId = routeCustId.trim() || customers[0]?.customer_id || "CUST-001";
+    const account = customers.find(c => c.customer_id === routeCustId && c.active !== false);
+    if (!account?.properties.some(p => p.property_id === routePropId)) {
+      pushToast({ tone: "warn", title: "Choose the customer and service location." });
+      return;
+    }
+    const first = new Date(routeStartDate + "T00:00:00");
     const payload = {
-      route_id: routeId.trim() || `RT-${Date.now().toString().slice(-4)}`,
+      route_id: routeId.trim() || `RT-${Date.now().toString(36).toUpperCase()}`,
       name: routeName.trim() || "Recurring Service Route",
-      customer_id: chosenCustomerId,
-      property_id: routePropId.trim() || "PROP-01",
+      customer_id: account.customer_id,
+      property_id: routePropId,
       cadence: routeCadence,
-      day_of_week: Math.max(1, Math.min(31, Number(routeDayOfWeek) || 5)),
+      day_of_week: routeCadence === "monthly" ? first.getDate() : first.getDay() || 7,
       start_date: routeStartDate,
       next_due_date: routeStartDate,
       price: parseDecimal(routePrice).toFixed(2),
       taxable: routeTaxable,
-      assigned_crew_id: routeCrew.trim() || "CREW-1",
+      assigned_crew_id: routeCrew.trim() || undefined,
       active: true,
     };
 
@@ -287,7 +284,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       pushToast({
         tone: "ok",
         title: `Saved the ${payload.name} route`,
-        detail: `${payload.cadence} · ${formatMoney(payload.price)} · Crew ${payload.assigned_crew_id}`,
+        detail: [account.name, formatMoney(payload.price), payload.assigned_crew_id].filter(Boolean).join(" · "),
       });
       setRouteDrawerOpen(false);
     } catch (err) {
@@ -320,15 +317,14 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           next_due_date: shiftIsoDays(r.next_due_date || todayIsoDate(), 1),
           price: parseDecimal(r.price).toFixed(2),
           taxable: Boolean(r.taxable),
-          assigned_crew_id: r.assigned_crew_id || "CREW-1",
+          assigned_crew_id: r.assigned_crew_id,
           active: true,
         });
       }
       await invalidateCrm();
       pushToast({
         tone: "ok",
-        title: `Rainout Shift Day: moved ${countOf(routes.length, "route")} forward +1 day`,
-        detail: "Rescheduled upcoming route dates forward by one day.",
+        title: `Moved ${countOf(routes.length, "route")} forward one day`,
       });
     } catch (err) {
       reportApiError("Rainout shift routes", err);
@@ -339,7 +335,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
   /** Attaches a proof-of-service photo to a visit. */
   const handleAttachVisitProofPhoto = async (visitId: string, file: File | null) => {
-    if (!file) return;
+    if (!file || !isLiveServerConnected) return;
     setAttachingVisitId(visitId);
     try {
       const contentBase64 = await fileToBase64(file);
@@ -350,7 +346,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           mime_type: file.type || "image/jpeg",
           content_base64: contentBase64,
         });
-        await queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] });
+        await queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
       }
       pushToast({
         tone: "ok",
@@ -371,9 +367,9 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         <div className="card-header">
           <h2 className="card-title">
             <Users size={14} />
-            <span>Service Customers, Properties & Recurring Routes ({countOf(customers.length, "customer")})</span>
+            <span>Service locations · {countOf(customers.length, "customer")}</span>
           </h2>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {canManage && <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn-primary"
@@ -386,12 +382,18 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
             <button
               type="button"
               className="btn"
+              disabled={!customers.some(c => c.properties.length && c.active !== false)}
               onClick={() => {
-                setRouteId(`RT-${Date.now().toString().slice(-4)}`);
-                if (!routeCustId && customers[0]) {
-                  setRouteCustId(customers[0].customer_id);
-                  setRoutePropId(customers[0].properties[0]?.property_id ?? "PROP-01");
+                setRouteId(`RT-${Date.now().toString(36).toUpperCase()}`);
+                const first = customers.find(c => c.properties.length && c.active !== false);
+                if (!customers.some(c => c.customer_id === routeCustId && c.properties.some(p => p.property_id === routePropId))) {
+                  setRouteCustId(first?.customer_id ?? "");
+                  setRoutePropId(first?.properties[0].property_id ?? "");
                 }
+                setRouteName("");
+                setRoutePrice("");
+                setRouteCrew("");
+                setRouteStartDate(todayIsoDate());
                 setRouteDrawerOpen(true);
               }}
               data-testid="add-recurring-route-btn"
@@ -406,9 +408,9 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               onClick={() => void handleRainoutShiftDay()}
             >
               <CalendarClock size={12} />
-              <span>Rainout Shift Day (+1d)</span>
+              <span>Move route dates one day</span>
             </button>
-          </div>
+          </div>}
         </div>
         <div className="table-wrap">
           <table className="data-table stack-on-phone">
@@ -417,14 +419,14 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                 <th>Customer</th>
                 <th>Property & Address</th>
                 <th>Tax Zone</th>
-                <th>Field Access & Turf Notes</th>
+                <th>Access and notes</th>
               </tr>
             </thead>
             <tbody>
               {customers.length === 0 ? (
                 <tr>
                   <td colSpan={4} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                    No service customers registered yet — click Add Customer / Property to begin.
+                    No service locations yet.
                   </td>
                 </tr>
               ) : (
@@ -438,7 +440,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                       <td>
                         <div style={{ fontWeight: 600 }}>{c.name}</div>
                         <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                          {c.customer_id}
+                          {c.payment_terms_days == null ? c.email : visitTerms(c.payment_terms_days)}
                         </div>
                       </td>
                       <td data-label="Property & Address">
@@ -451,7 +453,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                         </div>
                       </td>
                       <td data-label="Tax Zone" className="mono">{p.tax_zone || c.default_tax_zone || "—"}</td>
-                      <td data-label="Field Access & Turf Notes">
+                      <td data-label="Access and notes">
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           {p.gate_code && (
                             <span>
@@ -480,95 +482,59 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
         </div>
       </div>
 
-      {/* Persisted Visit History with C7 Proof Photo Attach */}
-      <div className="card">
-        <div className="card-header">
-          <h2 className="card-title">Recorded Field Visit History ({visits.length})</h2>
-        </div>
+      <section className="card">
+        <div className="card-header"><h2 className="card-title">Visit history · {history.length}</h2></div>
         <div className="table-wrap">
           <table className="data-table stack-on-phone">
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Route</th>
-                <th>Status</th>
-                <th className="align-right">Add-Ons</th>
-                <th>Invoice</th>
-                <th className="align-right">Proof Photo</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Visit</th><th>Customer and service</th><th>Crew</th><th>Status</th><th>Invoice</th><th>Photo</th></tr></thead>
             <tbody>
-              {visits.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>
-                    No visits logged yet.
+              {!history.length && <tr><td colSpan={6}>No completed or skipped visits yet.</td></tr>}
+              {history.map(job => {
+                const v = job.visit;
+                return <tr key={v.visit_id}>
+                  <td data-label="Visit">{visitWhen(v)}</td>
+                  <td data-label="Customer and service">
+                    <strong>{job.customer}</strong>
+                    <div>{[job.name, job.location].filter(Boolean).join(" · ")}</div>
+                    {v.notes && <div className="cell-muted" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{v.notes}</div>}
                   </td>
-                </tr>
-              ) : (
-                visits.map((v) => {
-                  const addOnTotal = v.add_on_lines.reduce(
-                    (s, l) => s + parseDecimal(l.quantity) * parseDecimal(l.unit_price),
-                    0,
-                  );
-                  return (
-                    <tr key={v.visit_id}>
-                      <td className="mono date-cell">{v.visit_date}</td>
-                      <td data-label="Route">{routes.find((r) => r.route_id === v.route_id)?.name ?? "Route"}</td>
-                      <td data-label="Status">
-                        <span className={`status-signal ${v.status === "completed" ? "ok" : "neutral"}`}>
-                          <span className="dot" />
-                          <span>
-                            {v.status === "completed"
-                              ? "Done"
-                              : v.status === "skipped_rain"
-                                ? "Rained out"
-                                : "Skipped, gate locked"}
-                          </span>
-                        </span>
-                      </td>
-                      <td data-label="Add-Ons" className="align-right money">
-                        {addOnTotal > 0 ? formatMoney(addOnTotal) : "—"}
-                      </td>
-                      <td data-label="Invoice" className="mono">
-                        {v.billed_invoice_id ? v.billed_invoice_id : <span className="cell-muted">Not billed yet</span>}
-                      </td>
-                      <td data-label="Proof Photo" className="align-right">
-                        <label className="btn btn-ghost" style={{ cursor: "pointer" }}>
-                          <Camera size={12} />
-                          <span>{attachingVisitId === v.visit_id ? "Uploading…" : "Attach Proof"}</span>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            hidden
-                            onChange={(e) => {
-                              const file = e.target.files?.[0] ?? null;
-                              e.currentTarget.value = "";
-                              void handleAttachVisitProofPhoto(v.visit_id, file);
-                            }}
-                          />
-                        </label>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
+                  <td data-label="Crew">{v.crew_id || "—"}
+                    {canLog && onVisit && v.status === "completed" && <div>
+                      <button type="button" className="btn-link" onClick={() => onVisit(v.visit_id)}>Crew notes</button>
+                    </div>}
+                  </td>
+                  <td data-label="Status">{jobStatus(job)}</td>
+                  <td data-label="Invoice">{v.billed_invoice_id ?? (v.status === "completed" ? "Draft" : "—")}</td>
+                  <td data-label="Photo">{!!v.photos?.length && countOf(v.photos.length, "photo")}
+                    {canLog && isLiveServerConnected && <label className="btn btn-ghost">
+                      <Camera size={12} />
+                      {attachingVisitId === v.visit_id ? "Uploading…" : "Add photo"}
+                      <input type="file" accept="image/*" hidden onChange={event => {
+                        const file = event.target.files?.[0] ?? null;
+                        event.currentTarget.value = "";
+                        void handleAttachVisitProofPhoto(v.visit_id, file);
+                      }} />
+                    </label>}
+                  </td>
+                </tr>;
+              })}
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
       {/* Job & Neighborhood Profitability */}
       <div className="card" data-testid="service-profitability-card">
         <div className="card-header">
           <h2 className="card-title">
             <TrendingUp size={14} />
-            <span>Job & Neighborhood Profitability</span>
+            <span>Profit by location</span>
           </h2>
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <input
               type="date"
               aria-label="Profitability from date"
-              className="input mono"
+              className="input mono" style={{ width: "auto" }}
               value={profFrom}
               onChange={(e) => setProfFrom(e.target.value)}
             />
@@ -576,7 +542,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
             <input
               type="date"
               aria-label="Profitability to date"
-              className="input mono"
+              className="input mono" style={{ width: "auto" }}
               value={profTo}
               onChange={(e) => setProfTo(e.target.value)}
             />
@@ -594,11 +560,15 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               <span className="money" style={{ fontWeight: 700 }}>
                 Gross Profit {formatMoney(String(profitabilityQuery.data.total_gross_profit ?? "0"))}
                 {profitabilityQuery.data.overall_margin_pct
-                  ? ` (${String(profitabilityQuery.data.overall_margin_pct)}%)`
+                  ? ` (${String(profitabilityQuery.data.overall_margin_pct)})`
                   : ""}
               </span>
             </div>
           )}
+          {profitabilityQuery.data && <small className="cell-muted">
+            {parseDecimal(String(profitabilityQuery.data.gl_direct_labor_pool ?? 0)) > 0 ? "Payroll" : "Estimated crew cost"} · {formatMoney(String(profitabilityQuery.data.crew_hourly_rate_used))}/hour
+            {" · "}{parseDecimal(String(profitabilityQuery.data.gl_fuel_pool ?? 0)) > 0 ? "Fuel" : "Estimated mileage"} · {formatMoney(String(profitabilityQuery.data.mileage_rate_used))}/mile
+          </small>}
           <div className="table-wrap">
             <table className="data-table stack-on-phone">
               <thead>
@@ -636,7 +606,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                         {formatMoney(String(row.gross_profit ?? "0"))}
                       </td>
                       <td data-label="Margin" className="align-right mono">
-                        {row.gross_margin_pct ? `${String(row.gross_margin_pct)}%` : "—"}
+                        {row.gross_margin_pct ? String(row.gross_margin_pct) : "—"}
                       </td>
                     </tr>
                   ))
@@ -735,6 +705,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                   }
                 }}
               >
+                <option value="">No tax zone selected</option>
                 {LOCAL_JURISDICTION_PRESETS.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.id} — {p.city}, {p.state} ({p.combinedRatePct.toFixed(3)}%)
@@ -894,8 +865,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
       <DrawerModal
         open={routeDrawerOpen}
         onClose={() => setRouteDrawerOpen(false)}
-        title="Add / Update Recurring Service Route"
-        subtitle="Links a customer property to a weekly, biweekly, or monthly billing and crew schedule"
+        title="New recurring route"
         width="md"
         testId="service-route-drawer"
         footer={
@@ -940,7 +910,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                   setRouteCustId(cust ?? "");
                   setRoutePropId(prop ?? "");
                 }}
-                options={customers.flatMap((c) =>
+                options={customers.filter(c => c.active !== false).flatMap((c) =>
                   c.properties.map((p) => ({
                     value: `${c.customer_id}::${p.property_id}`,
                     label: c.name,
@@ -957,7 +927,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
 
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="rt-cadence">Cadence</label>
+              <label htmlFor="rt-cadence">Repeat</label>
               <select
                 id="rt-cadence"
                 className="select"
@@ -978,21 +948,9 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
               </select>
             </div>
             <div className="field">
-              <label htmlFor="rt-dow">Day of Week (1=Mon..7=Sun)</label>
+              <label htmlFor="rt-start">First visit date</label>
               <input
-                id="rt-dow"
-                type="number"
-                min={1}
-                max={31}
-                className="input mono num"
-                value={routeDayOfWeek}
-                onChange={(e) => setRouteDayOfWeek(Number(e.target.value) || 1)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="rt-start">Start / Next Due Date</label>
-              <input
-                id="rt-start"
+                id="rt-start" required
                 type="date"
                 className="input mono"
                 value={routeStartDate}
@@ -1002,7 +960,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
             <div className="field">
               <label htmlFor="rt-price">Rate per Visit ($)</label>
               <input
-                id="rt-price"
+                id="rt-price" type="number" min="0" step="0.01"
                 className="input mono num"
                 value={routePrice}
                 onChange={(e) => setRoutePrice(e.target.value)}

@@ -158,10 +158,11 @@ export async function enqueueOfflineMutation(
 export async function enqueueOfflineServiceVisit(args: {
   tenant: string;
   visitId?: string;
+  existingVisitId?: string;
   routeId: string;
   propertyName: string;
   visitDate: string;
-  status?: VisitStatus;
+  status?: VisitStatus | "scheduled";
   addOnLines?: VisitAddOnInput[];
   crewId?: string;
   durationMinutes?: number;
@@ -170,9 +171,9 @@ export async function enqueueOfflineServiceVisit(args: {
   attachment?: OfflinePhotoAttachment;
   attachmentKind?: OfflineAttachmentKind;
 }): Promise<OfflineQueuedMutation> {
-  const visitId =
-    args.visitId?.trim() ||
-    `VIS-${args.visitDate.replace(/-/g, "")}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+  const entryId = args.visitId?.trim() ||
+    `VIS-${args.visitDate.replace(/-/g, "")}-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
+  const booked = args.existingVisitId?.trim();
 
   const resolvedAttachmentKind: OfflineAttachmentKind =
     args.attachmentKind ?? args.attachment?.kind ?? "receipt";
@@ -180,23 +181,24 @@ export async function enqueueOfflineServiceVisit(args: {
   const normalizedAddOns: VisitAddOnLine[] = (args.addOnLines ?? []).map(normalizeVisitAddOnLine);
 
   return enqueueOfflineMutation({
-    id: visitId,
+    id: entryId,
     tenant: args.tenant,
     tenantSlug: args.tenant,
     op: "books.service.visits.record",
     endpoint: `/tenants/${encodeURIComponent(args.tenant)}/books/op/books.service.visits.record`,
-    label: `Service visit · ${args.propertyName} (${args.routeId})`,
+    label: `${args.propertyName} · ${args.visitDate}`,
     payload: {
-      visit_id: visitId,
+      visit_id: booked || entryId,
+      field_entry_id: booked ? entryId : undefined,
       route_id: args.routeId,
       visit_date: args.visitDate,
       status: args.status ?? "completed",
-      crew_id: args.crewId || "CREW-1",
-      duration_minutes: args.durationMinutes ?? 45,
-      mileage: args.mileage ?? "4.2",
+      crew_id: args.crewId || undefined,
+      duration_minutes: args.durationMinutes,
+      mileage: args.mileage,
       notes: args.notes ?? "",
       add_on_lines: normalizedAddOns,
-      idempotency_key: visitId,
+      idempotency_key: entryId,
     },
     attachment: args.attachment
       ? {
@@ -206,6 +208,13 @@ export async function enqueueOfflineServiceVisit(args: {
       : undefined,
     attachmentKind: args.attachment ? resolvedAttachmentKind : undefined,
   });
+}
+
+export async function markQueueFailure(item: OfflineQueuedMutation, message: string) {
+  await runTx("readwrite", store => store.put({
+    ...item, status: "failed", attempts: item.attempts + 1,
+    lastAttemptAt: new Date().toISOString(), lastError: message,
+  }));
 }
 
 export async function removeQueuedMutation(id: string): Promise<void> {

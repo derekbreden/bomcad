@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { bomcadApi } from "../api/client";
-import type { VisitStatus } from "../types/domain";
+import { useQueryClient } from "@tanstack/react-query";
+import { bomcadApi, formatApiError } from "../api/client";
 import {
   enqueueOfflineServiceVisit,
   flushOfflineQueue,
   listQueuedMutations,
+  markQueueFailure,
   removeQueuedMutation,
   type FlushResult,
-  type OfflineAttachmentKind,
-  type OfflinePhotoAttachment,
   type OfflineQueuedMutation,
-  type VisitAddOnInput,
 } from "./queue";
 
 export interface OfflineSyncState {
@@ -19,20 +17,8 @@ export interface OfflineSyncState {
   queued: OfflineQueuedMutation[];
   lastFlush: FlushResult | null;
   refreshQueue: () => Promise<void>;
-  recordServiceVisit: (args: {
-    tenant: string;
-    routeId: string;
-    propertyName: string;
-    visitDate: string;
-    status?: VisitStatus;
-    addOnLines?: VisitAddOnInput[];
-    crewId?: string;
-    durationMinutes?: number;
-    mileage?: string;
-    notes?: string;
-    attachment?: OfflinePhotoAttachment;
-    attachmentKind?: OfflineAttachmentKind;
-  }) => Promise<{ mode: "online" | "offline-queued"; id: string }>;
+  recordServiceVisit: (args: Parameters<typeof enqueueOfflineServiceVisit>[0]) =>
+    Promise<{ mode: "online" | "offline-queued" | "failed"; id: string }>;
   flushNow: (tenant?: string) => Promise<FlushResult>;
   discardQueued: (id: string) => Promise<void>;
 }
@@ -45,6 +31,10 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
   const [isFlushing, setIsFlushing] = useState(false);
   const [lastFlush, setLastFlush] = useState<FlushResult | null>(null);
   const flushingRef = useRef(false);
+  const client = useQueryClient();
+  const refreshVisits = useCallback((tenant: string) =>
+    Promise.all(["service-jobs", "books-service-profitability", "books-visits"].map((name) =>
+      client.invalidateQueries({ queryKey: [name, tenant] }))), [client]);
 
   const refreshQueue = useCallback(async () => {
     try {
@@ -67,6 +57,7 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
       try {
         const result = await flushOfflineQueue(bomcadApi.deliverOfflineMutation, targetTenant);
         setLastFlush(result);
+        if (result.flushed) await refreshVisits(targetTenant);
         await refreshQueue();
         return result;
       } finally {
@@ -74,7 +65,7 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
         setIsFlushing(false);
       }
     },
-    [activeTenant, refreshQueue],
+    [activeTenant, refreshQueue, refreshVisits],
   );
 
   useEffect(() => {
@@ -98,20 +89,7 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
   }, [activeTenant, flushNow]);
 
   const recordServiceVisit = useCallback(
-    async (args: {
-      tenant: string;
-      routeId: string;
-      propertyName: string;
-      visitDate: string;
-      status?: VisitStatus;
-      addOnLines?: VisitAddOnInput[];
-      crewId?: string;
-      durationMinutes?: number;
-      mileage?: string;
-      notes?: string;
-      attachment?: OfflinePhotoAttachment;
-      attachmentKind?: OfflineAttachmentKind;
-    }): Promise<{ mode: "online" | "offline-queued"; id: string }> => {
+    async (args: Parameters<typeof enqueueOfflineServiceVisit>[0]): ReturnType<OfflineSyncState["recordServiceVisit"]> => {
       const item = await enqueueOfflineServiceVisit(args);
       await refreshQueue();
 
@@ -119,10 +97,15 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
         try {
           await bomcadApi.deliverOfflineMutation(item);
           await removeQueuedMutation(item.id);
-          await refreshQueue();
-          return { mode: "online", id: item.id };
-        } catch {
-          // Keep safely queued in IndexedDB for automatic retry once backend/network recovers.
+          await Promise.all([refreshQueue(), refreshVisits(item.tenant)]);
+          return { mode: "online", id: String(item.payload.visit_id) };
+        } catch (error) {
+          const { status, message } = formatApiError(error);
+          if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+            await markQueueFailure(item, message);
+            await Promise.all([refreshQueue(), refreshVisits(item.tenant)]);
+            return { mode: "failed", id: item.id };
+          }
           await refreshQueue();
           return { mode: "offline-queued", id: item.id };
         }
@@ -130,7 +113,7 @@ export function useOfflineSync(activeTenant: string): OfflineSyncState {
 
       return { mode: "offline-queued", id: item.id };
     },
-    [refreshQueue],
+    [refreshQueue, refreshVisits],
   );
 
   const discardQueued = useCallback(

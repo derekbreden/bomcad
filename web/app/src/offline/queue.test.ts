@@ -58,6 +58,22 @@ describe("Offline IndexedDB PWA Queue (bomcad_offline_v1)", () => {
     expect(queued[0].payload.notes).toBe("Updated note before reconnect");
   });
 
+  it("queues distinct crew notes and photos against the same booking without inventing miles or time", async () => {
+    const entry = {
+      tenant: "clear-river", routeId: "JOB-101", existingVisitId: "101",
+      visitDate: "2026-12-08", propertyName: "Juniper Diner",
+      status: "completed" as const, notes: "Crew finished by 6:40.",
+    };
+    const first = await enqueueOfflineServiceVisit(entry);
+    const other = await enqueueOfflineServiceVisit({ ...entry, notes: "Rosa closed the side door." });
+    expect(first.id).not.toBe(other.id);
+    expect((await listQueuedMutations(entry.tenant))).toHaveLength(2);
+    expect(first.payload).toMatchObject({ visit_id: "101", field_entry_id: first.id, notes: entry.notes });
+    expect(first.payload.duration_minutes).toBeUndefined();
+    expect(first.payload.mileage).toBeUndefined();
+    expect(first.payload.crew_id).toBeUndefined();
+  });
+
   it("flushes queued mutations in FIFO order when online and preserves failed items for retry", async () => {
     await enqueueOfflineServiceVisit({
       tenant: "greenline-lawn",

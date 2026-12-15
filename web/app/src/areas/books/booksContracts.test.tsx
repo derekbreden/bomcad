@@ -730,100 +730,45 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("MoneyInView Friday Batch sends batch_id, invoice_date, and filter_ids", async () => {
-    const requests: CapturedRequest[] = [];
+  it("Money In reviews the booked and recurring visits together and posts the exact selection", async () => {
+    const requests: Record<string, unknown>[] = [];
+    const jobs = ["VIS-101", "VIS-102", "VIS-103", "VIS-104"].map((id, index) => ({
+      visit: {
+        visit_id: id, route_id: index === 0 ? "JOB-101" : "RT-KS-1", visit_date: "2026-06-12",
+        status: index === 3 ? "scheduled" : "completed", billed_invoice_id: index === 2 ? "BILLED" : null,
+      },
+      customer: "Juniper Diner", location: "Front window", name: "Window cleaning",
+      subtotal: "85.00", total: "85.00", currency: "USD",
+    }));
+    const invoice = {
+      invoice_id: "BATCH-1", customer_name: "Juniper Diner", visit_ids: ["VIS-101", "VIS-102"],
+      grand_total: "170.00", due_date: "2026-06-12",
+    };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
-      const method = init?.method ?? "GET";
-      const parsedBody =
-        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
-      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
-
-      if (url.pathname.endsWith("/books/op/books.service.routes.list")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            routes: [
-              {
-                route_id: "RT-KS-1",
-                name: "Overland Park Lawn",
-                customer_id: "C-1",
-                property_id: "P-1",
-                cadence: "weekly",
-                price: "75.00",
-                taxable: true,
-                assigned_crew_id: "CREW-1",
-              },
-              {
-                route_id: "RT-MO-2",
-                name: "Kansas City Lawn",
-                customer_id: "C-2",
-                property_id: "P-2",
-                cadence: "weekly",
-                price: "65.00",
-                taxable: false,
-                assigned_crew_id: "CREW-2",
-              },
-            ],
-          },
-        });
-      }
-      if (url.pathname.endsWith("/books/op/books.service.visits.list")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            visits: [
-              {
-                visit_id: "VIS-101",
-                route_id: "RT-KS-1",
-                customer_id: "C-1",
-                property_id: "P-1",
-                visit_date: "2026-06-12",
-                status: "completed",
-                billed_invoice_id: null,
-                add_on_lines: [],
-              },
-              {
-                visit_id: "VIS-102",
-                route_id: "RT-MO-2",
-                customer_id: "C-2",
-                property_id: "P-2",
-                visit_date: "2026-06-12",
-                status: "completed",
-                billed_invoice_id: null,
-                add_on_lines: [],
-              },
-            ],
-          },
-        });
+      if (url.pathname.endsWith("/books/op/books.service.jobs.list")) {
+        return jsonResp({ ok: true, data: jobs });
       }
       if (url.pathname.endsWith("/books/op/books.service.batch_invoice")) {
-        return jsonResp({ ok: true, data: { invoiced_count: 2 } });
+        const body = JSON.parse(String(init?.body));
+        requests.push(body);
+        return jsonResp({ ok: true, data: { ...body, invoices: [invoice], total_subtotal: "170.00", total_tax: "0", total_grand_total: "170.00" } });
       }
-      return jsonResp({ ok: true, data: {} });
+      return jsonResp({ ok: true, data: [] });
     });
 
     renderLiveView("greenline-lawn", "local_service", <MoneyInView offlineSync={makeMockOfflineSync()} />);
-
-    const batchBtn = await screen.findByTestId("friday-batch-invoice-btn");
-    await waitFor(() => {
-      expect(batchBtn).not.toBeDisabled();
-      expect(batchBtn.textContent).toContain("2");
-    });
-
-    fireEvent.click(batchBtn);
-    const confirmBtn = await screen.findByTestId("confirm-friday-batch-btn");
-    fireEvent.click(confirmBtn);
-
-    await waitFor(() => {
-      expect(requests.some((r) => r.path.endsWith("/books/op/books.service.batch_invoice"))).toBe(true);
-    });
-    const batchReq = requests.find((r) => r.path.endsWith("/books/op/books.service.batch_invoice"))!;
-    expect(batchReq.body).toMatchObject({
-      batch_id: expect.stringMatching(/^BATCH-\d{8}-\d{4}$/),
+    fireEvent.click(await screen.findByRole("button", { name: "Bill 2 visits" }));
+    const confirm = await screen.findByRole("button", { name: "Post 1 invoice" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      batch_id: expect.stringMatching(/^BATCH-\d{8}-[A-Z0-9]+$/),
       invoice_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
-      filter_ids: ["VIS-101", "VIS-102"],
+      mode: "completed_visits", preview: true, filter_ids: ["VIS-101", "VIS-102"],
     });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]).toEqual({ ...requests[0], preview: false, reviewed_invoices: [invoice] });
   });
 
   it("AssetsLoansTaxView posts payroll as the payroll import takes it, shows each loan's current balance and lists a farm's open CCC loans with its loans", async () => {
@@ -3410,7 +3355,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       <Sidebar />,
     );
     fireEvent.click(screen.getByTestId("studio-switcher"));
-    fireEvent.click(screen.getByTestId("studio-work"));
+    fireEvent.click(screen.getByTestId("studio-tickets"));
     await waitFor(() => {
       const qualBtn = screen.getByRole("button", { name: /Quality/i });
       expect(qualBtn).toHaveTextContent("3");

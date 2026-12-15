@@ -1,22 +1,19 @@
 import { inBrowserSample } from "../../lib/browserSample";
-import { sampleWork } from "../issues/work";
+import { sampleWork, useJobs } from "../issues/work";
 import { RecordPaymentModal } from "./components/RecordPaymentModal";
+import { ServiceBilling } from "./components/ServiceBilling";
+import { ServiceFieldVisits } from "./components/ServiceFieldVisits";
 import { ServiceDrafts } from "./components/ServiceDrafts";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
-  Camera,
   CheckCheck,
-  CloudOff,
   FileText,
   Plus,
-  RefreshCw,
   Sprout,
-  Trash2,
   Truck,
   Users,
-  X,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
@@ -31,7 +28,6 @@ import {
 import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   countOf,
-  fileToBase64,
   formatMoney,
   formatShortDate,
   parseDecimal,
@@ -39,17 +35,13 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
-import { captureReceiptNative, hasNativeReceiptCamera } from "../../lib/nativeBridge";
 import { getProfileConfig, type BooksMoneyInTab } from "../../lib/profiles";
 import {
   loadOfflineRouteCache,
   saveOfflineRouteCache,
-  type OfflineAttachmentKind,
-  type OfflinePhotoAttachment,
 } from "../../offline/queue";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { VisitAddOnLine, VisitStatus } from "../../types/domain";
 import { ContactsBookPanel } from "./components/ContactsBookPanel";
 import { FarmRegistersPanel } from "./components/FarmRegistersPanel";
 import {
@@ -62,7 +54,6 @@ import {
 } from "./components/InvoiceModals";
 import {
   ServiceCrmPanel,
-  type LiveRouteVisit,
   type LiveServiceCustomer,
   type LiveServiceRouteRaw,
 } from "./components/ServiceCrmPanel";
@@ -71,7 +62,21 @@ interface MoneyInViewProps {
   offlineSync: OfflineSyncState;
 }
 
-interface RichInvoiceRow extends DemoInvoice {
+const invoiceStatuses = {
+  open: "Open", overdue: "Overdue", partial: "Partial", paid: "Paid",
+  credited: "Credited", settled: "Settled", credit_open: "Credit available",
+  applied: "Applied", refunded: "Refunded", warranty_exchange: "Exchanged",
+} as const;
+const activityLabels = {
+  payment: "Payment", credit: "Credit memo", applied_to: "Applied to", refund: "Refund",
+};
+interface RichInvoiceRow extends Omit<DemoInvoice, "status"> {
+  status: DemoInvoice["status"] | (typeof invoiceStatuses)[keyof typeof invoiceStatuses];
+  shipmentId?: string;
+  paid?: string;
+  credited?: string;
+  lines?: { part_id: string; description: string; quantity: string; unit_price: string }[];
+  activity?: { date: string; kind: keyof typeof activityLabels; reference: string; amount: string }[];
   payments?: { date: string; amount: string }[];
   customerId?: string;
   taxAmount?: string;
@@ -168,14 +173,6 @@ function resolveEstimateConversionState(
   return { validUntil: displayValidUntil, requestedShipDate, blockReason, isConverted, statusLabel, tone };
 }
 
-interface DraftAddOn {
-  id: string;
-  description: string;
-  quantity: string;
-  unit_price: string;
-  taxable: boolean;
-}
-
 function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): string {
   if (inv.visit_id) return "Job " + inv.visit_id;
   if (inv.estimate_id) return "Estimate";
@@ -189,10 +186,6 @@ function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): s
   return "Sales";
 }
 
-function formatFileSize(bytes: number): string {
-  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
-}
-
 function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!raw || typeof raw !== "object") return null;
   const list = Array.isArray(raw)
@@ -203,13 +196,7 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!list) return null;
   return (list as Array<Record<string, unknown>>).map((inv, idx) => {
     const rawStatus = String(inv.status ?? "open").toLowerCase();
-    const status: DemoInvoice["status"] = rawStatus === "paid"
-      ? "Paid"
-      : rawStatus.includes("overdue")
-        ? "Overdue"
-        : rawStatus.includes("credit")
-          ? "Credit Memo"
-          : "Open";
+    const status = invoiceStatuses[rawStatus as keyof typeof invoiceStatuses] ?? "Open";
     const id = String(inv.invoice_id ?? inv.id ?? `INV-${idx + 1}`);
     const total = String(inv.grand_total ?? inv.total ?? inv.subtotal ?? "0.00");
     return {
@@ -224,7 +211,12 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
         inv.open_amount ?? inv.balance_due ?? (status === "Paid" ? "0.00" : total),
       ),
       status,
-      source: formatInvoiceSource(inv, id),
+      source: status === "Exchanged" ? "Warranty exchange" : parseDecimal(total) < 0 ? "Credit memo" : formatInvoiceSource(inv, id),
+      shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
+      paid: inv.amount_paid != null ? String(inv.amount_paid) : undefined,
+      credited: inv.amount_credited != null ? String(inv.amount_credited) : undefined,
+      lines: Array.isArray(inv.lines) ? inv.lines : undefined,
+      activity: Array.isArray(inv.activity) ? inv.activity : undefined,
       payments: inBrowserSample && Array.isArray(inv.payments) ? inv.payments : undefined,
       paymentLinkUrl:
         typeof inv.payment_link_url === "string" ? inv.payment_link_url : undefined,
@@ -260,141 +252,6 @@ function extractLiveEstimates(raw: unknown): LiveEstimateRow[] {
         }))
       : [],
   }));
-}
-
-function extractLiveServiceCustomers(raw: unknown): LiveServiceCustomer[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).customers)
-      ? ((raw as Record<string, unknown>).customers as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((c, idx) => ({
-    customer_id: String(c.customer_id ?? c.id ?? `CUST-${idx + 1}`),
-    name: String(c.name ?? "Service Customer"),
-    email: typeof c.email === "string" ? c.email : undefined,
-    phone: typeof c.phone === "string" ? c.phone : undefined,
-    default_tax_zone: typeof c.default_tax_zone === "string" ? c.default_tax_zone : undefined,
-    default_revenue_account:
-      typeof c.default_revenue_account === "string" ? c.default_revenue_account : undefined,
-    properties: Array.isArray(c.properties)
-      ? (c.properties as Array<Record<string, unknown>>).map((p, pidx) => ({
-          property_id: String(p.property_id ?? `PROP-${pidx + 1}`),
-          label: String(p.label ?? "Primary Property"),
-          street: typeof p.street === "string" ? p.street : undefined,
-          city: typeof p.city === "string" ? p.city : undefined,
-          state: typeof p.state === "string" ? p.state : undefined,
-          postal_code: typeof p.postal_code === "string" ? p.postal_code : undefined,
-          lot_sqft: p.lot_sqft != null ? String(p.lot_sqft) : undefined,
-          gate_code: typeof p.gate_code === "string" ? p.gate_code : undefined,
-          dog_warning: Boolean(p.dog_warning),
-          mowing_height_in: p.mowing_height_in != null ? String(p.mowing_height_in) : undefined,
-          tax_zone: typeof p.tax_zone === "string" ? p.tax_zone : undefined,
-          notes: typeof p.notes === "string" ? p.notes : undefined,
-        }))
-      : [],
-  }));
-}
-
-function extractLiveVisits(raw: unknown): LiveRouteVisit[] {
-  const list = Array.isArray(raw)
-    ? raw
-    : raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).visits)
-      ? ((raw as Record<string, unknown>).visits as unknown[])
-      : [];
-  return (list as Array<Record<string, unknown>>).map((v, idx) => ({
-    visit_id: String(v.visit_id ?? v.id ?? `VIS-${idx + 1}`),
-    route_id: String(v.route_id ?? ""),
-    customer_id: String(v.customer_id ?? ""),
-    property_id: String(v.property_id ?? ""),
-    visit_date: String(v.visit_date ?? ""),
-    status: String(v.status ?? "completed").toLowerCase(),
-    crew_id: typeof v.crew_id === "string" ? v.crew_id : undefined,
-    duration_minutes: Number(v.duration_minutes ?? 0),
-    mileage: String(v.mileage ?? "0"),
-    notes: typeof v.notes === "string" ? v.notes : undefined,
-    billed_invoice_id:
-      typeof v.billed_invoice_id === "string" && v.billed_invoice_id.trim().length > 0
-        ? v.billed_invoice_id
-        : null,
-    add_on_lines: Array.isArray(v.add_on_lines)
-      ? (v.add_on_lines as Array<Record<string, unknown>>).map((a) => ({
-          description: String(a.description ?? ""),
-          quantity: String(a.quantity ?? "1"),
-          unit_price: String(a.unit_price ?? "0.00"),
-          taxable: Boolean(a.taxable),
-        }))
-      : [],
-  }));
-}
-
-function extractRawRoutes(raw: unknown): LiveServiceRouteRaw[] | null {
-  if (!raw) return null;
-  const list = Array.isArray(raw)
-    ? raw
-    : typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).routes)
-      ? ((raw as Record<string, unknown>).routes as unknown[])
-      : null;
-  if (!list) return null;
-  return (list as Array<Record<string, unknown>>).filter((r) => r.cadence !== "once").map((r, idx) => ({
-    route_id: String(r.route_id ?? r.id ?? `RT-${idx + 1}`),
-    name: String(r.name ?? r.customer_name ?? r.customer_id ?? "Recurring Customer"),
-    customer_id: String(r.customer_id ?? ""),
-    property_id: String(r.property_id ?? ""),
-    cadence: String(r.cadence ?? "weekly"),
-    day_of_week: Number(r.day_of_week ?? 5),
-    start_date: String(r.start_date ?? ""),
-    next_due_date: String(r.next_due_date ?? ""),
-    price: String(r.price ?? r.rate ?? "0.00"),
-    taxable: Boolean(r.taxable),
-    assigned_crew_id:
-      typeof r.assigned_crew_id === "string"
-        ? r.assigned_crew_id
-        : typeof r.crew_id === "string"
-          ? r.crew_id
-          : "",
-  }));
-}
-
-function buildRouteRowsFromLive(
-  rawRoutes: LiveServiceRouteRaw[],
-  visits: LiveRouteVisit[],
-  customers: LiveServiceCustomer[],
-): DemoRecurringRoute[] {
-  const customerMap = new Map(customers.map((c) => [c.customer_id, c]));
-  return rawRoutes.map((r) => {
-    const routeVisits = visits.filter((v) => v.route_id === r.route_id);
-    const unbilledCount = routeVisits.filter(
-      (v) => v.status === "completed" && v.visit_date <= todayIsoDate() && !v.billed_invoice_id,
-    ).length;
-    const latestVisitDate =
-      routeVisits
-        .filter((v) => v.status === "completed")
-        .map((v) => v.visit_date)
-        .filter(Boolean)
-        .sort()
-        .at(-1) ?? "";
-    const cust = customerMap.get(r.customer_id);
-    const prop = cust?.properties.find((p) => p.property_id === r.property_id);
-    const address = prop
-      ? [prop.street, prop.city, prop.state].filter(Boolean).join(", ") || prop.label
-      : r.property_id || "—";
-    const cadenceLabel =
-      r.cadence.toLowerCase() === "biweekly"
-        ? "Bi-Weekly"
-        : r.cadence.toLowerCase() === "monthly"
-          ? "Monthly"
-          : "Weekly";
-    return {
-      routeId: r.route_id,
-      customer: cust ? `${cust.name} — ${r.name}` : r.name,
-      propertyAddress: address,
-      frequency: cadenceLabel as DemoRecurringRoute["frequency"],
-      crewId: r.assigned_crew_id || "Unassigned",
-      rate: r.price,
-      lastVisitDate: latestVisitDate,
-      unbilledVisits: unbilledCount,
-    };
-  });
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
@@ -441,6 +298,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
   const [cachedOfflineCustomers, setCachedOfflineCustomers] = useState<LiveServiceCustomer[]>([]);
+  const [fieldVisitId, setFieldVisitId] = useState("");
   const [draftVisitId, setDraftVisitId] = useState("");
   const [postedInvoiceId, setPostedInvoiceId] = useState("");
   const [asOf, setAsOf] = useState(todayIsoDate);
@@ -451,6 +309,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     setSubtab(moneyInTabs[0]);
     setAsOf(todayIsoDate());
     setDraftVisitId("");
+    setFieldVisitId("");
     setPostedInvoiceId("");
   }, [activeTenant, moneyInTabs]);
 
@@ -458,6 +317,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     const requested = consumeNavHint("bomcad.books.moneyInTab");
     const tab = moneyInTabs.find((t) => t === requested);
     if (tab) setSubtab(tab);
+    const field = consumeNavHint("bomcad.books.fieldVisitId");
+    if (field && moneyInTabs.includes("visits")) { setFieldVisitId(field); setSubtab("visits"); }
     const visit = consumeNavHint("bomcad.books.focusVisitId");
     if (visit) { setDraftVisitId(visit); setSubtab("invoices"); }
     const posted = consumeNavHint("bomcad.books.focusInvoiceId");
@@ -543,36 +404,24 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     return { code, currency };
   }, [masterCompaniesQuery.data, activeTenantObj]);
 
+  const service = moneyInTabs.includes("visits");
+  const jobs = useJobs(service && subtab !== "invoices");
   const routesQuery = useQuery({
     queryKey: ["books-routes", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.routes.list", {}),
-    enabled: liveAuthenticated,
+    queryFn: () => bomcadApi.booksOp<LiveServiceRouteRaw[]>(activeTenant, "books.service.routes.list", {}),
+    enabled: liveAuthenticated && service,
     retry: false,
   });
-
-  const visitsQuery = useQuery({
-    queryKey: ["books-visits", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.visits.list", {}),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
   const customersQuery = useQuery({
     queryKey: ["books-service-customers", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.service.customers.list", {}),
-    enabled: liveAuthenticated,
+    queryFn: () => bomcadApi.booksOp<LiveServiceCustomer[]>(activeTenant, "books.service.customers.list", {}),
+    enabled: liveAuthenticated && service,
     retry: false,
   });
-
-  const liveRawRoutes = useMemo(() => extractRawRoutes(routesQuery.data), [routesQuery.data]);
-  const liveVisits = useMemo(() => {
-    const recurring = new Set(liveRawRoutes?.map((route) => route.route_id));
-    return extractLiveVisits(visitsQuery.data).filter((visit) => recurring.has(visit.route_id));
-  }, [visitsQuery.data, liveRawRoutes]);
-  const liveCustomers = useMemo(
-    () => extractLiveServiceCustomers(customersQuery.data),
-    [customersQuery.data],
-  );
+  const liveRawRoutes = useMemo(() => Array.isArray(routesQuery.data)
+    ? routesQuery.data.filter(route => route.active !== false && route.cadence !== "once") : undefined, [routesQuery.data]);
+  const liveCustomers = useMemo(() => Array.isArray(customersQuery.data)
+    ? customersQuery.data.filter(c => c.active !== false && c.properties?.length) : [], [customersQuery.data]);
   const liveEstimates = useMemo(
     () => extractLiveEstimates(estimatesQuery.data),
     [estimatesQuery.data],
@@ -588,20 +437,18 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     ).catch(() => {});
   }, [activeTenant, liveAuthenticated, liveRawRoutes, liveCustomers]);
 
-  // Hydrate cached offline routes when disconnected
   useEffect(() => {
-    if (liveAuthenticated) return;
-    void loadOfflineRouteCache(activeTenant).then((snap) => {
-      if (!snap) return;
-      const parsedRoutes = extractRawRoutes(snap.routes);
-      if (parsedRoutes && parsedRoutes.length > 0) {
-        setCachedOfflineRoutes(parsedRoutes);
-      }
-      if (snap.customers.length > 0) {
-        setCachedOfflineCustomers(extractLiveServiceCustomers(snap.customers));
-      }
-    });
-  }, [activeTenant, liveAuthenticated]);
+    setCachedOfflineRoutes([]);
+    setCachedOfflineCustomers([]);
+    if (liveAuthenticated || !service) return;
+    let current = true;
+    void loadOfflineRouteCache(activeTenant).then(snap => {
+      if (!current || !snap) return;
+      setCachedOfflineRoutes(snap.routes as unknown as LiveServiceRouteRaw[]);
+      setCachedOfflineCustomers(snap.customers as unknown as LiveServiceCustomer[]);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [activeTenant, liveAuthenticated, service]);
 
   const invoices = useMemo<RichInvoiceRow[]>(() => {
     const live = extractLiveInvoices(invoicesQuery.data);
@@ -615,38 +462,52 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       setDraftVisitId(inv.id);
       return;
     }
+    const memo = parseDecimal(inv.total) < 0;
+    const exchange = inv.status === "Exchanged";
+    const amount = (value: string) => formatMoney(Math.abs(parseDecimal(value)));
+    const kind = exchange ? "Warranty exchange" : memo ? "Credit memo" : "Customer invoice";
     inspect({
       id: inv.id,
-      kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
+      kind,
       area: "books",
       title: inv.customer,
       status: {
         label: inv.status,
-        tone:
-          inv.status === "Paid"
-            ? "green"
-            : inv.status === "Overdue"
-              ? "red"
-              : "teal",
+        tone: inv.status === "Paid" ? "green" : inv.status === "Overdue" ? "red" : "teal",
       },
       deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
       sections: [
         {
-          title: "Receivable Posting",
+          title: kind + " " + inv.id,
           items: [
-            { label: "GL Account", value: "1200 Accounts Receivable", mono: true },
-            { label: "Grand Total", value: formatMoney(inv.total), mono: true },
-            ...(inv.taxAmount
-              ? [{ label: "Sales Tax", value: formatMoney(inv.taxAmount), mono: true }]
-              : []),
-            { label: "Balance Due", value: formatMoney(inv.balanceDue), mono: true },
-            { label: "Due Date", value: inv.dueDate || "—", mono: true },
-            { label: "Source", value: inv.source },
-            ...(inv.paymentLinkUrl
-              ? [{ label: "Payment Link", value: inv.paymentLinkUrl }]
-              : []),
+            { label: "Issued", value: formatShortDate(inv.issueDate, true) },
+            { label: exchange ? "Customer charge" : memo ? "Credit issued" : "Invoice total", value: amount(inv.total), mono: true },
+            ...(inv.taxAmount && parseDecimal(inv.taxAmount)
+              ? [{ label: "Tax included", value: amount(inv.taxAmount), mono: true }] : []),
+            ...(!memo && !exchange ? [
+              { label: "Payments received", value: amount(inv.paid ?? "0"), mono: true },
+              { label: "Credits applied", value: amount(inv.credited ?? "0"), mono: true },
+              { label: "Due date", value: formatShortDate(inv.dueDate, true) },
+              { label: "Source", value: inv.source },
+            ] : []),
+            ...(!exchange ? [{ label: memo ? "Credit available" : "Balance due", value: amount(inv.balanceDue), mono: true }] : []),
+            ...(inv.paymentLinkUrl ? [{ label: "Payment link", value: inv.paymentLinkUrl }] : []),
           ],
         },
+        ...(inv.activity?.length ? [{
+          title: "Account activity",
+          items: inv.activity.map(entry => ({
+            label: formatShortDate(entry.date, true) + " · " + activityLabels[entry.kind] + " " + entry.reference,
+            value: amount(entry.amount),
+          })),
+        }] : []),
+        ...(inv.lines?.length ? [{
+          title: memo || exchange ? "Details" : "Invoice items",
+          items: inv.lines.map(line => ({
+            label: [line.part_id, line.description].filter(Boolean).join(" · "),
+            value: line.quantity + " × " + amount(line.unit_price),
+          })),
+        }] : []),
       ],
     });
   }, [activeTenant, inspect]);
@@ -669,128 +530,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     return cachedOfflineCustomers;
   }, [liveAuthenticated, liveCustomers, cachedOfflineCustomers]);
 
-  const routes = useMemo<DemoRecurringRoute[]>(() => {
-    if (liveRawRoutes) {
-      return buildRouteRowsFromLive(liveRawRoutes, liveVisits, liveCustomers);
-    }
-    if (liveAuthenticated) return [];
-    if (!offlineSync.isOnline && cachedOfflineRoutes.length > 0) {
-      return buildRouteRowsFromLive(cachedOfflineRoutes, [], cachedOfflineCustomers);
-    }
-    return previewRoutes;
-  }, [
-    liveRawRoutes,
-    liveVisits,
-    liveCustomers,
-    liveAuthenticated,
-    offlineSync.isOnline,
-    cachedOfflineRoutes,
-    cachedOfflineCustomers,
-    previewRoutes,
-  ]);
-
-  // Friday Batch Invoicing summary confirmation modal
-  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
-  const [batching, setBatching] = useState(false);
-
-  // Offline-first Field Crew Visit Logger
-  const [visitRouteId, setVisitRouteId] = useState("");
-  const [visitDate, setVisitDate] = useState(todayIsoDate);
-  const [visitStatus, setVisitStatus] = useState<VisitStatus>("completed");
-  const [visitCrew, setVisitCrew] = useState("");
-  const [visitDuration, setVisitDuration] = useState(45);
-  const [visitMileage, setVisitMileage] = useState("4.2");
-  const [visitNotes, setVisitNotes] = useState("");
-  const [addOns, setAddOns] = useState<DraftAddOn[]>([]);
-  const [epaProduct, setEpaProduct] = useState("");
-  const [epaRegNo, setEpaRegNo] = useState("");
-  const [epaRate, setEpaRate] = useState("");
-  const [visitPhoto, setVisitPhoto] = useState<OfflinePhotoAttachment | undefined>(undefined);
-  const [tagAsVisitProof, setTagAsVisitProof] = useState(false);
-  const [savingVisit, setSavingVisit] = useState(false);
-
-  useEffect(() => {
-    if (!routes.some((r) => r.routeId === visitRouteId)) setVisitRouteId(routes[0]?.routeId ?? "");
-  }, [routes, visitRouteId]);
-  useEffect(() => {
-    setVisitCrew(effectiveRawRoutes.find((r) => r.route_id === visitRouteId)?.assigned_crew_id ?? "");
-  }, [effectiveRawRoutes, visitRouteId]);
-
-  const unbilledCompletedVisits = useMemo(
-    () => liveVisits.filter((v) => v.status === "completed" && v.visit_date <= todayIsoDate() && !v.billed_invoice_id),
-    [liveVisits],
-  );
-  const unbilledVisitIds = useMemo(
-    () => unbilledCompletedVisits.map((v) => v.visit_id),
-    [unbilledCompletedVisits],
-  );
-  const unbilledRoutes = useMemo(() => routes.filter((r) => r.unbilledVisits > 0), [routes]);
-
-  const batchTotal = useMemo(() => {
-    if (liveAuthenticated && unbilledCompletedVisits.length > 0) {
-      const rateByRoute = new Map(routes.map((r) => [r.routeId, parseDecimal(r.rate)]));
-      return unbilledCompletedVisits.reduce((sum, v) => {
-        const base = rateByRoute.get(v.route_id) ?? 0;
-        const addOnSum = v.add_on_lines.reduce(
-          (s, a) => s + parseDecimal(a.quantity) * parseDecimal(a.unit_price),
-          0,
-        );
-        return sum + base + addOnSum;
-      }, 0);
-    }
-    return unbilledRoutes.reduce((sum, r) => sum + parseDecimal(r.rate) * r.unbilledVisits, 0);
-  }, [liveAuthenticated, unbilledCompletedVisits, routes, unbilledRoutes]);
-
-  const batchReadyCount = liveAuthenticated
-    ? unbilledVisitIds.length > 0
-      ? unbilledVisitIds.length
-      : unbilledRoutes.length
-    : unbilledRoutes.length;
-
-  const handleConfirmFridayBatch = async () => {
-    setBatching(true);
-    if (isLiveServerConnected) {
-      try {
-        const invDate = todayIsoDate();
-        const batchId = `BATCH-${invDate.replace(/-/g, "")}-${Date.now().toString().slice(-4)}`;
-        const filterIds =
-          unbilledVisitIds.length > 0
-            ? unbilledVisitIds
-            : unbilledRoutes.map((r) => r.routeId);
-        await bomcadApi.booksOp(activeTenant, "books.service.batch_invoice", {
-          batch_id: batchId,
-          invoice_prefix: batchId,
-          invoice_date: invDate,
-          through_date: invDate,
-          mode: unbilledVisitIds.length > 0 ? "completed_visits" : "recurring_due",
-          filter_ids: filterIds,
-          visit_ids: unbilledVisitIds,
-        });
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-        ]);
-        includePosting(invDate);
-        setBatchConfirmOpen(false);
-        pushToast({
-          tone: "ok",
-          title: `Batched ${countOf(filterIds.length, "completed visit")} (${formatMoney(batchTotal)})`,
-          detail: `Batch ${batchId} posted to customer invoices.`,
-        });
-      } catch (err) {
-        reportApiError("Friday batch invoicing", err);
-      } finally {
-        setBatching(false);
-      }
-      return;
-    }
-
-    const count = unbilledRoutes.length;
-    const total = batchTotal;
+  const previewBatch = (ids: string[], total: number) => {
+    const count = ids.length;
     const newInvoice: RichInvoiceRow = {
       id: `INV-BATCH-${todayIsoDate().replace(/-/g, "")}`,
       customer: `Friday Batch (${countOf(count, "recurring property", "recurring properties")})`,
@@ -801,10 +542,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       status: "Open",
       source: `Friday Batch (${countOf(count, "route")})`,
     };
-    setPreviewInvoices((prev) => [newInvoice, ...prev]);
-    setPreviewRoutes((prev) => prev.map((r) => ({ ...r, unbilledVisits: 0 })));
-    setBatchConfirmOpen(false);
-    setBatching(false);
+    setPreviewInvoices(prev => [newInvoice, ...prev]);
+    setPreviewRoutes(prev => prev.map(r => ids.includes(r.routeId) ? { ...r, unbilledVisits: 0 } : r));
     pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
   };
 
@@ -907,120 +646,17 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       const res = await bomcadApi.booksOp<Record<string, unknown>>(
         activeTenant,
         "books.invoices.pdf",
-        { invoice_id: inv.id },
+        { invoice_id: inv.id, as_of: asOf },
       );
       const b64 = typeof res.pdf_base64 === "string" ? res.pdf_base64 : "";
       if (b64) {
         const blob = base64ToBlob(b64, "application/pdf");
-        triggerBlobDownload(blob, String(res.filename ?? `invoice-${inv.id}.pdf`));
-        pushToast({ tone: "ok", title: `Downloaded Invoice PDF ${inv.id}` });
+        const prefix = inv.status === "Exchanged" ? "exchange" : parseDecimal(inv.total) < 0 ? "credit-memo" : "invoice";
+        triggerBlobDownload(blob, `${prefix}-${inv.id}.pdf`);
+        pushToast({ tone: "ok", title: `Downloaded PDF for ${inv.id}` });
       }
     } catch (err) {
-      reportApiError(`Download invoice PDF ${inv.id}`, err);
-    }
-  };
-
-  const handlePhotoUpload = async (file: File | null) => {
-    if (!file) return;
-    const contentBase64 = await fileToBase64(file);
-    setVisitPhoto({
-      filename: file.name,
-      mimeType: file.type || "image/jpeg",
-      sizeBytes: file.size,
-      contentBase64,
-    });
-    pushToast({
-      tone: "info",
-      title: `Attached photo: ${file.name}`,
-      detail: `${formatFileSize(file.size)} — ready to submit with this visit.`,
-    });
-  };
-
-  const handleNativeVisitCamera = async () => {
-    try {
-      const captured = await captureReceiptNative({ source: "camera" });
-      if (!captured) return;
-      setVisitPhoto({
-        filename: captured.filename,
-        mimeType: captured.mimeType || "image/jpeg",
-        sizeBytes: captured.byteLength,
-        contentBase64: captured.base64,
-      });
-      pushToast({
-        tone: "ok",
-        title: `Captured photo: ${captured.filename}`,
-        detail: `${formatFileSize(captured.byteLength)} — ready to submit with this visit.`,
-      });
-    } catch (err) {
-      reportApiError("Capture field visit photo", err);
-    }
-  };
-
-  const handleRecordVisit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const route = routes.find((r) => r.routeId === visitRouteId);
-    if (!route) return;
-    setSavingVisit(true);
-    try {
-      // C7: Exact VisitAddOnLine { description, quantity, unit_price, taxable }
-      const normalizedAddOns: VisitAddOnLine[] = addOns
-        .filter((a) => a.description.trim().length > 0 && parseDecimal(a.unit_price) > 0)
-        .map((a) => ({
-          description: a.description.trim(),
-          quantity: Math.max(1, parseDecimal(a.quantity)).toString(),
-          unit_price: parseDecimal(a.unit_price).toFixed(2),
-          taxable: a.taxable,
-        }));
-
-      const epaSummary =
-        epaProduct.trim().length > 0
-          ? `EPA Chem: ${epaProduct.trim()}${epaRegNo.trim() ? ` (Reg# ${epaRegNo.trim()})` : ""}${epaRate.trim() ? ` @ ${epaRate.trim()}` : ""}`
-          : "";
-      const fullNotes = [visitNotes.trim(), epaSummary].filter(Boolean).join(" | ");
-      const attachmentKind: OfflineAttachmentKind = tagAsVisitProof ? "visit_proof" : "receipt";
-
-      const res = await offlineSync.recordServiceVisit({
-        tenant: activeTenant,
-        routeId: route.routeId,
-        propertyName: route.customer,
-        visitDate,
-        status: visitStatus,
-        addOnLines: normalizedAddOns,
-        crewId: visitCrew,
-        durationMinutes: visitDuration,
-        mileage: visitMileage,
-        notes: fullNotes,
-        attachment: visitPhoto,
-        attachmentKind: visitPhoto ? attachmentKind : undefined,
-      });
-
-      if (res.mode === "online" && isLiveServerConnected) {
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
-          queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
-        ]);
-      }
-
-      setVisitNotes("");
-      setAddOns([]);
-      setEpaProduct("");
-      setEpaRegNo("");
-      setEpaRate("");
-      setVisitPhoto(undefined);
-      pushToast({
-        tone: res.mode === "online" ? "ok" : "warn",
-        title:
-          res.mode === "online"
-            ? `Saved visit ${res.id}`
-            : `Saved offline (${res.id})`,
-        detail:
-          res.mode === "online"
-            ? "Recorded and ready for billing."
-            : "Saved locally — syncs automatically when back online.",
-      });
-    } finally {
-      setSavingVisit(false);
+      reportApiError(`Download PDF for ${inv.id}`, err);
     }
   };
 
@@ -1028,7 +664,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     () => [
       {
         accessorKey: "id",
-        header: "Invoice",
+        header: "Number",
         cell: ({ row }) => (
           <div>
             <div className="mono nowrap" style={{ fontWeight: 700 }}>
@@ -1050,7 +686,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         header: "Due",
         cell: ({ row }) => (
           <div className="date-cell">
-            <div className="mono date-cell">{formatShortDate(row.original.dueDate, true)}</div>
+            {parseDecimal(row.original.total) > 0 &&
+              <div className="mono date-cell">{formatShortDate(row.original.dueDate, true)}</div>}
             <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
               Issued {formatShortDate(row.original.issueDate, true)}
             </div>
@@ -1064,15 +701,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         cell: ({ row }) => {
           const bal = parseDecimal(row.original.balanceDue);
           const tot = parseDecimal(row.original.total);
-          const showTotal = Math.abs(bal - tot) > 0.005 && row.original.status !== "Credit Memo";
+          const showTotal = Math.abs(bal - tot) > 0.005;
           return (
             <div style={{ whiteSpace: "nowrap" }}>
               <div className="money" style={{ fontWeight: 650 }}>
-                {formatMoney(row.original.status === "Credit Memo" ? row.original.total : row.original.balanceDue)}
+                {formatMoney(Math.abs(bal))}
               </div>
               {showTotal && (
                 <div className="money" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                  of {formatMoney(row.original.total)}
+                  of {formatMoney(Math.abs(tot))}
                 </div>
               )}
             </div>
@@ -1099,7 +736,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         meta: { align: "right" },
         cell: ({ row }) => {
           const inv = row.original;
-          const openForPayment = inv.status !== "Paid" && inv.status !== "Credit Memo";
+          const openForPayment = parseDecimal(inv.balanceDue) > 0;
           const openPaymentAction = () => {
             if (!canPostCashReceipt) return;
             setPaymentInvoice({
@@ -1116,6 +753,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             if (!canIssueCreditNote) return;
             setCreditInvoice({
               id: inv.id,
+              issueDate: inv.issueDate,
+              taxAmount: inv.taxAmount,
+              shipmentId: inv.shipmentId,
               customerId: inv.customerId,
               customer: inv.customer,
               total: inv.total,
@@ -1149,7 +789,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     onClick: () => void handleDownloadInvoicePdf(inv),
                   },
                   {
-                    label: isAgFarm ? "Issue Credit Memo" : "Issue Credit / RMA",
+                    label: isAgFarm ? "Credit memo" : "Credit memo or return",
                     disabled: !canIssueCreditNote,
                     dividerBefore: true,
                     onClick: openCreditAction,
@@ -1167,10 +807,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 onClick: () => void handleDownloadInvoicePdf(inv),
               }}
               overflow={
-                inv.status !== "Credit Memo"
+                inv.status === "Paid"
                   ? [
                       {
-                        label: isAgFarm ? "Issue Credit Memo" : "Issue Credit / RMA",
+                        label: isAgFarm ? "Credit memo" : "Credit memo or return",
                         disabled: !canIssueCreditNote,
                         onClick: openCreditAction,
                       },
@@ -1182,42 +822,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote],
+    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote, asOf],
   );
-
-  const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
-    () => [
-      {
-        accessorKey: "customer",
-        header: "Customer and property",
-        cell: ({ row }) => <span className="cell-focal">{row.original.customer}</span>,
-      },
-      {
-        accessorKey: "unbilledVisits",
-        header: "Visits to bill",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="num">{row.original.unbilledVisits}</span>,
-      },
-      {
-        accessorKey: "rate",
-        header: "Per visit",
-        meta: { align: "right" },
-        cell: ({ row }) => <span className="money">{formatMoney(row.original.rate)}</span>,
-      },
-      { accessorKey: "frequency", header: "How often" },
-      {
-        accessorKey: "lastVisitDate",
-        header: "Last visit",
-        cell: ({ row }) => (
-          <span className="num">{row.original.lastVisitDate ? formatShortDate(row.original.lastVisitDate, true) : "—"}</span>
-        ),
-      },
-      { accessorKey: "crewId", header: "Crew" },
-    ],
-    [],
-  );
-
-  const nativeCameraAvailable = hasNativeReceiptCamera();
 
   return (
     <>
@@ -1265,66 +871,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         ))}
       </div>}
 
-      {subtab === "batch" && (
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">Routes ready to bill</h2>
-            <div className="card-header-side">
-              <span className="cell-muted num">
-                {countOf(batchReadyCount, "visit")} · {formatMoney(batchTotal)}
-              </span>
-              {canPostAr && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={batchReadyCount === 0}
-                  onClick={() => setBatchConfirmOpen(true)}
-                  data-testid="friday-batch-invoice-btn"
-                >
-                  <CheckCheck size={14} />
-                  <span>Bill {batchReadyCount > 0 ? countOf(batchReadyCount, "visit") : "visits"}</span>
-                </button>
-              )}
-            </div>
-          </div>
-          <DataTable
-            data={routes}
-            columns={routeColumns}
-            getRowId={(r) => r.routeId}
-            selectedId={selectedId}
-            onSelectRow={(route) => {
-              setSelectedId(route.routeId);
-              inspect({
-                id: route.routeId,
-                kind: "Recurring Route",
-                area: "books",
-                title: route.customer,
-                status: {
-                  label: route.unbilledVisits > 0 ? "Ready to Batch" : "Billed",
-                  tone: route.unbilledVisits > 0 ? "teal" : "green",
-                },
-                deepLink: `bomcad://${activeTenant}/books/routes/${route.routeId}`,
-                sections: [
-                  {
-                    title: "Service Schedule",
-                    items: [
-                      { label: "Address", value: route.propertyAddress },
-                      { label: "Frequency", value: route.frequency },
-                      { label: "Crew", value: route.crewId, mono: true },
-                      { label: "Rate / Visit", value: formatMoney(route.rate), mono: true },
-                      {
-                        label: "Unbilled Visits",
-                        value: String(route.unbilledVisits),
-                        mono: true,
-                      },
-                    ],
-                  },
-                ],
-              });
-            }}
-            searchPlaceholder="Filter recurring properties…"
-          />
-        </div>
+      {service && ["visits", "batch", "crm"].includes(subtab) && jobs.isError &&
+        <p role="alert">Couldn’t load visits. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>}
+
+      {subtab === "batch" && !jobs.isError && (jobs.isLoading ? <p>Loading visits…</p> :
+        <ServiceBilling key={activeTenant} jobs={jobs.data ?? []} routes={previewRoutes}
+          openDraft={id => { setDraftVisitId(id); setSubtab("invoices"); }}
+          onPreviewInvoice={previewBatch} onPosted={date => { includePosting(date); setSubtab("invoices"); }} />
       )}
 
       {subtab === "invoices" && (
@@ -1478,437 +1031,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         <ContactsBookPanel kind="customers" title="Customers & Buyers" />
       )}
 
-      {subtab === "visits" && (
-        <div className="grid-2">
-          <form className="card" onSubmit={(e) => void handleRecordVisit(e)}>
-            <div className="card-header">
-              <h2 className="card-title">
-                <Truck size={14} />
-                <span>Log Field Service Visit</span>
-              </h2>
-              {!offlineSync.isOnline && (
-                <span className="status-signal warn">
-                  <span className="dot" />
-                  <span>Offline — visits wait on this device</span>
-                </span>
-              )}
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="visit-route">Property / Route</label>
-                  <select
-                    id="visit-route"
-                    className="select"
-                    value={visitRouteId}
-                    onChange={(e) => setVisitRouteId(e.target.value)}
-                  >
-                    {!routes.length && <option value="">No recurring routes</option>}
-                    {routes.map((r) => (
-                      <option key={r.routeId} value={r.routeId}>
-                        {r.routeId} — {r.customer}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="visit-date">Visit Date</label>
-                  <input
-                    id="visit-date"
-                    type="date"
-                    className="input mono"
-                    value={visitDate}
-                    onChange={(e) => setVisitDate(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="visit-status">Visit Outcome</label>
-                  <select
-                    id="visit-status"
-                    className="select"
-                    value={visitStatus}
-                    onChange={(e) => setVisitStatus(e.target.value as VisitStatus)}
-                  >
-                    <option value="completed">Completed (Billable)</option>
-                    <option value="skipped_rain">Rainout / Skipped (Weather)</option>
-                    <option value="skipped_locked_gate">Skipped (Locked Gate / Reschedule)</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="visit-crew">Crew</label>
-                  <input
-                    id="visit-crew"
-                    className="input mono"
-                    list="money-in-crews"
-                    value={visitCrew}
-                    onChange={(e) => setVisitCrew(e.target.value)}
-                  />
-                  <datalist id="money-in-crews">
-                    {[...new Set(effectiveRawRoutes.map((r) => r.assigned_crew_id).filter(Boolean))].map((crew) => (
-                      <option key={crew} value={crew} />
-                    ))}
-                  </datalist>
-                </div>
-                <div className="field">
-                  <label htmlFor="visit-mins">Duration (min) / Mileage</label>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      id="visit-mins"
-                      type="number"
-                      className="input mono num"
-                      value={visitDuration}
-                      onChange={(e) => setVisitDuration(Number(e.target.value) || 0)}
-                    />
-                    <input
-                      aria-label="Mileage"
-                      className="input mono num"
-                      value={visitMileage}
-                      onChange={(e) => setVisitMileage(e.target.value)}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* C7: VisitAddOnLine builder ({ description, quantity, unit_price, taxable }) */}
-              <div
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: "var(--radius-sm)",
-                  padding: 8,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
-                    Add-On Charges ({addOns.length})
-                  </span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      setAddOns((prev) => [
-                        ...prev,
-                        {
-                          id: `addon-${Date.now()}-${prev.length + 1}`,
-                          description: "",
-                          quantity: "1",
-                          unit_price: "25.00",
-                          taxable: true,
-                        },
-                      ])
-                    }
-                  >
-                    <Plus size={11} />
-                    <span>Add Charge</span>
-                  </button>
-                </div>
-                {addOns.map((a) => (
-                  <div
-                    key={a.id}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
-                      gap: 6,
-                      alignItems: "center",
-                    }}
-                  >
-                    <input
-                      aria-label="Add-on description"
-                      className="input"
-                      placeholder="e.g. Leaf haul-off / Shrub trim"
-                      value={a.description}
-                      onChange={(e) =>
-                        setAddOns((prev) =>
-                          prev.map((row) =>
-                            row.id === a.id ? { ...row, description: e.target.value } : row,
-                          ),
-                        )
-                      }
-                    />
-                    <input
-                      aria-label="Add-on qty"
-                      className="input mono num"
-                      value={a.quantity}
-                      onChange={(e) =>
-                        setAddOns((prev) =>
-                          prev.map((row) =>
-                            row.id === a.id ? { ...row, quantity: e.target.value } : row,
-                          ),
-                        )
-                      }
-                    />
-                    <input
-                      aria-label="Add-on unit price"
-                      className="input mono num"
-                      value={a.unit_price}
-                      onChange={(e) =>
-                        setAddOns((prev) =>
-                          prev.map((row) =>
-                            row.id === a.id ? { ...row, unit_price: e.target.value } : row,
-                          ),
-                        )
-                      }
-                    />
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "var(--text-xs)" }}>
-                      <input
-                        type="checkbox"
-                        checked={a.taxable}
-                        onChange={(e) =>
-                          setAddOns((prev) =>
-                            prev.map((row) =>
-                              row.id === a.id ? { ...row, taxable: e.target.checked } : row,
-                            ),
-                          )
-                        }
-                      />
-                      <span>Tax</span>
-                    </label>
-                    <button
-                      type="button"
-                      className="btn btn-icon btn-ghost"
-                      aria-label="Remove add-on"
-                      onClick={() => setAddOns((prev) => prev.filter((row) => row.id !== a.id))}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              {/* Optional EPA Chemical Application Log */}
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="visit-epa-prod">EPA Chemical Product (Optional)</label>
-                  <input
-                    id="visit-epa-prod"
-                    className="input"
-                    placeholder="e.g. Prodiamine 65 WDG"
-                    value={epaProduct}
-                    onChange={(e) => setEpaProduct(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="visit-epa-reg">EPA Reg # / App Rate</label>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      id="visit-epa-reg"
-                      className="input mono"
-                      placeholder="100-1139"
-                      value={epaRegNo}
-                      onChange={(e) => setEpaRegNo(e.target.value)}
-                    />
-                    <input
-                      aria-label="Application rate"
-                      className="input"
-                      placeholder="0.37 oz/ksf"
-                      value={epaRate}
-                      onChange={(e) => setEpaRate(e.target.value)}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="field">
-                <label htmlFor="visit-notes">Property Notes & Add-On Details</label>
-                <textarea
-                  id="visit-notes"
-                  className="textarea"
-                  rows={3}
-                  placeholder="Gate code verified, mowed back retention pond, trimmed front hedges…"
-                  value={visitNotes}
-                  onChange={(e) => setVisitNotes(e.target.value)}
-                />
-              </div>
-
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)" }}>
-                <input
-                  type="checkbox"
-                  checked={tagAsVisitProof}
-                  onChange={(e) => setTagAsVisitProof(e.target.checked)}
-                />
-                <span>Route photo as Visit Yard Proof (instead of Expense Receipt Inbox)</span>
-              </label>
-
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <label className="btn" style={{ cursor: "pointer" }}>
-                    <Camera size={13} />
-                    <span>
-                      {visitPhoto ? `Photo: ${visitPhoto.filename}` : "Attach Photo Receipt"}
-                    </span>
-                    <input
-                      type="file"
-                      accept="image/*,application/pdf"
-                      hidden
-                      onChange={(e) => void handlePhotoUpload(e.target.files?.[0] ?? null)}
-                    />
-                  </label>
-                  {nativeCameraAvailable && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleNativeVisitCamera()}
-                    >
-                      <Camera size={13} />
-                      <span>Native Camera</span>
-                    </button>
-                  )}
-                </div>
-                <button type="submit" className="btn btn-primary" disabled={savingVisit || !visitRouteId}>
-                  {savingVisit
-                    ? "Saving…"
-                    : offlineSync.isOnline
-                      ? "Record Visit"
-                      : "Queue Visit Offline"}
-                </button>
-              </div>
-            </div>
-          </form>
-
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                <CloudOff size={14} />
-                <span>Offline Visit Queue</span>
-              </h2>
-              <button
-                type="button"
-                className="btn"
-                disabled={offlineSync.queued.length === 0 || offlineSync.isFlushing}
-                onClick={() => void offlineSync.flushNow()}
-              >
-                <RefreshCw size={12} />
-                <span>Flush Now</span>
-              </button>
-            </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {offlineSync.queued.length === 0 ? (
-                <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                  Queue is empty — all field visits have synced.
-                </div>
-              ) : (
-                offlineSync.queued.map((item) => (
-                  <div
-                    key={item.id}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 8,
-                      padding: "8px 10px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "var(--text-sm)" }}>
-                        {item.label}
-                      </div>
-                      <div
-                        className="mono"
-                        style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}
-                      >
-                        {item.id} · {item.status}{" "}
-                        {item.attachment ? `· ${item.attachment.filename}` : ""}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-icon btn-ghost"
-                      onClick={() => void offlineSync.discardQueued(item.id)}
-                      title="Remove queued item"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+      {subtab === "visits" && !jobs.isError && (jobs.isLoading ? <p>Loading visits…</p> :
+        <ServiceFieldVisits key={activeTenant + ":" + fieldVisitId} jobs={jobs.data ?? []}
+          focus={fieldVisitId} customers={effectiveCustomers} routes={effectiveRawRoutes}
+          offlineSync={offlineSync} preview={previewRoutes} onRoutes={() => setSubtab("crm")} />
       )}
 
       {subtab === "crm" && (
-        <ServiceCrmPanel
-          customers={effectiveCustomers}
-          routes={effectiveRawRoutes}
-          visits={liveVisits}
-        />
-      )}
-
-      {/* Summary confirmation modal for Friday Batch Invoicing */}
-      {batchConfirmOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirm Friday Batch Invoicing"
-          onClick={() => setBatchConfirmOpen(false)}
-        >
-          <div
-            className="modal-card"
-            style={{ maxWidth: 480 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-header">
-              <strong>Confirm Friday Batch Invoicing</strong>
-              <button
-                type="button"
-                className="btn btn-icon btn-ghost"
-                onClick={() => setBatchConfirmOpen(false)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="banner banner-info">
-                Generates and posts invoices for all{" "}
-                <strong>
-                  {countOf(batchReadyCount, "completed recurring property", "completed recurring properties")}
-                </strong>{" "}
-                in one batch.
-              </div>
-              <div className="inspector-kv">
-                <span className="inspector-k">Properties Selected</span>
-                <span className="inspector-v mono num">{countOf(batchReadyCount, "route")}</span>
-                <span className="inspector-k">Total Batch Revenue</span>
-                <span className="inspector-v money" style={{ fontWeight: 700 }}>
-                  {formatMoney(batchTotal)}
-                </span>
-                <span className="inspector-k">GL Posting</span>
-                <span className="inspector-v mono">Dr 1200 AR / Cr Service Revenue</span>
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setBatchConfirmOpen(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleConfirmFridayBatch()}
-                disabled={batching}
-                data-testid="confirm-friday-batch-btn"
-              >
-                {batching
-                  ? "Posting Batch…"
-                  : batchReadyCount === 1
-                    ? "Post 1 Invoice"
-                    : `Post All ${countOf(batchReadyCount, "Invoice")}`}
-              </button>
-            </div>
-          </div>
-        </div>
+        <ServiceCrmPanel customers={effectiveCustomers} routes={effectiveRawRoutes} visits={jobs.data ?? []}
+          onVisit={id => { setFieldVisitId(id); setSubtab("visits"); }} />
       )}
 
       {/* Transactional Drawers */}
@@ -1962,6 +1093,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           setCreditInvoice(null);
         }}
         defaultInvoice={creditInvoice}
+        onPosted={(date, id) => { includePosting(date); setPostedInvoiceId(id); }}
       />
     </>
   );

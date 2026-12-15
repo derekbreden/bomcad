@@ -6,8 +6,9 @@ import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { useOpenRecord } from "../../../components/RecordLink";
 import { inBrowserSample } from "../../../lib/browserSample";
-import { countOf, formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
+import { visitTerms } from "../../issues/visitDates";
 import { sampleWork, useJobs, visitWhen, type Job } from "../../issues/work";
 import "../../issues/work.css";
 
@@ -45,17 +46,18 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
     try {
       const result = sampleWork ? (await sampleWork).invoice(visit.visit_id, date) : await bomcadApi.booksOp<{ invoices: { invoice_id: string }[] }>(activeTenant, "books.service.batch_invoice", {
         mode: "completed_visits", batch_id: `VISIT-${visit.visit_id}`, invoice_prefix: `INV-${visit.visit_id}`,
-        filter_ids: [visit.visit_id], invoice_date: date, through_date: date,
+        filter_ids: [visit.visit_id], invoice_date: date, through_date: date, reviewed_total: job.total,
       });
       const posted = result.invoices[0];
       if (!posted) throw new Error("This visit has no invoiceable charges.");
-      await Promise.all(["books-invoices", "books-visits", "books-routes", "statements", "overview", "service-jobs"].map((name) =>
+      await Promise.all(["books-invoices", "books-visits", "books-routes", "statements", "overview", "service-jobs", "books-service-profitability"].map((name) =>
         client.invalidateQueries({ queryKey: [name, activeTenant] })));
       onPosted(date);
       pushToast({ tone: "ok", title: `Posted ${posted.invoice_id} · ${amount(job.total)}` });
       onClose();
     } catch (err) {
       setError(formatApiError(err).message);
+      void client.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
       setPosting(false);
     }
   };
@@ -83,7 +85,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
               {job.location && job.location !== job.customer && <p>{job.location}</p>}
               <p>Job {visit.visit_id} · Visit on {formatShortDate(visit.visit_date, true)}</p>
             </div>
-            <div><small>Invoice date</small><p>{formatShortDate(date, true)}</p><small>Due date</small><p>{formatShortDate(due, true)}</p></div>
+            <div><small>Invoice date</small><p>{formatShortDate(date, true)}</p><small>{visitTerms(job.terms_days)}</small><p>{formatShortDate(due, true)}</p></div>
           </section>
           <table>
             <thead><tr><th>Service</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead>
@@ -102,11 +104,11 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
           </footer>
         </article>, document.body)}
       <article className="work-detail">
-        <div><h2>{job.customer}</h2>{job.location && <p>{job.location}</p>}</div>
+        <div><h2>{job.customer}</h2>{job.location && <p>{job.location}</p>}<p>Visit · {visitWhen(visit)}</p></div>
         <div className="work-row">
           <label className="field">Invoice date<input className="input" type="date" value={date} min={visit.visit_date} required
             disabled={posting || !canPost} onChange={(e) => setDate(e.target.value)} /></label>
-          <div><small>Due in {countOf(job.terms_days, "day")}</small><h3>{formatShortDate(due, true)}</h3></div>
+          <div><small>{visitTerms(job.terms_days)}</small><h3>{formatShortDate(due, true)}</h3></div>
         </div>
         {date && date < visit.visit_date && <p role="alert">Choose the visit date or later.</p>}
         {job.lines.map((line, index) => (
@@ -127,7 +129,7 @@ function ServiceInvoice({ job, issued, onClose, onPosted }: {
           {issued && <div className="work-row"><h3>Balance due</h3><strong>{amount(issued.balanceDue)}</strong></div>}
         </div>
         <button className="work-related" onClick={() => { onClose(); openRecord("service_visit", visit.visit_id); }}>
-          <span><small>Work · Job {visit.visit_id} · {visitWhen(visit)}</small>{job.name}</span><ArrowRight size={16} />
+          <span><small>Open job {visit.visit_id} · {visitWhen(visit)}</small>{job.name}</span><ArrowRight size={16} />
         </button>
         {error && <p role="alert">{error}</p>}
       </article>
