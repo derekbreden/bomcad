@@ -830,14 +830,11 @@ fn evaluate_order_with_snapshot(
             "Finance",
             "Credit hold active on order".to_string(),
             format!(
-                "Order {} is currently marked credit-blocked (order total {} {}, open receivables {} {}, open order backlog {} {}).",
+                "Order {} is currently marked credit-blocked (order total {}, open receivables {}, open order backlog {}).",
                 order.id,
-                order_total,
-                order.currency,
-                open_ar_estimate,
-                order.currency,
-                open_so_backlog,
-                order.currency
+                super::format_currency_amount(order_total, order.currency.as_str()),
+                super::format_currency_amount(open_ar_estimate, order.currency.as_str()),
+                super::format_currency_amount(open_so_backlog, order.currency.as_str()),
             ),
             "Have Finance review customer balance and release the credit hold on this order."
                 .to_string(),
@@ -899,20 +896,14 @@ fn evaluate_order_with_snapshot(
                 "Finance",
                 "Payer exposure exceeds credit limit".to_string(),
                 format!(
-                    "Payer {} has {} {} in open receivables plus {} {} in open sales orders (including this {} {} order), bringing total exposure to {} {} — {} {} above the {} {} credit limit.",
+                    "Payer {} has {} in open receivables plus {} in open sales orders (including this {} order), bringing total exposure to {} — {} above the {} credit limit.",
                     payer_label,
-                    open_ar_estimate,
-                    order.currency,
-                    open_so_backlog,
-                    order.currency,
-                    order_total,
-                    order.currency,
-                    total_exposure,
-                    order.currency,
-                    over_by,
-                    order.currency,
-                    limit,
-                    order.currency
+                    super::format_currency_amount(open_ar_estimate, order.currency.as_str()),
+                    super::format_currency_amount(open_so_backlog, order.currency.as_str()),
+                    super::format_currency_amount(order_total, order.currency.as_str()),
+                    super::format_currency_amount(total_exposure, order.currency.as_str()),
+                    super::format_currency_amount(over_by, order.currency.as_str()),
+                    super::format_currency_amount(limit, order.currency.as_str()),
                 ),
                 "Request a deposit, collect open invoices, or route a credit release request to Finance Approvals."
                     .to_string(),
@@ -1181,11 +1172,10 @@ fn evaluate_order_with_snapshot(
                     line.item_id.as_str()
                 ),
                 format!(
-                    "Line {} ({}) has unit price {} {}, which must be greater than zero.",
+                    "Line {} ({}) has unit price {}, which must be greater than zero.",
                     line.line_no,
                     line.item_id.as_str(),
-                    line.unit_price,
-                    order.currency
+                    super::format_currency_amount(line.unit_price, order.currency.as_str()),
                 ),
                 "Enter a valid selling price from the customer price list before releasing this order."
                     .to_string(),
@@ -1226,12 +1216,10 @@ fn evaluate_order_with_snapshot(
                             line.item_id.as_str()
                         ),
                         format!(
-                            "Finance approved a margin-floor override for line {} ({} {} vs floor {} {} on price list '{}').",
+                            "Finance approved a margin-floor override for line {} ({} vs floor {} on price list '{}').",
                             line.line_no,
-                            line.unit_price.round_dp(2),
-                            order.currency,
-                            floor_price,
-                            order.currency,
+                            super::format_currency_amount(line.unit_price, order.currency.as_str()),
+                            super::format_currency_amount(floor_price, order.currency.as_str()),
                             pl.name
                         ),
                         "Proceed with shipment under the recorded commercial pricing approval."
@@ -1252,15 +1240,12 @@ fn evaluate_order_with_snapshot(
                             line.item_id.as_str()
                         ),
                         format!(
-                            "Line {} unit price ({} {}) is below the minimum allowed price of {} {} (max discount {}% off {} {} on price list '{}').",
+                            "Line {} unit price ({}) is below the minimum allowed price of {} (max discount {}% off {} on price list '{}').",
                             line.line_no,
-                            line.unit_price.round_dp(2),
-                            order.currency,
-                            floor_price,
-                            order.currency,
+                            super::format_currency_amount(line.unit_price, order.currency.as_str()),
+                            super::format_currency_amount(floor_price, order.currency.as_str()),
                             entry.max_discount_pct,
-                            tier_list_price.round_dp(2),
-                            pl.currency,
+                            super::format_currency_amount(tier_list_price, pl.currency.as_str()),
                             pl.name
                         ),
                         "Raise the line unit price to meet the price-list floor or request commercial pricing approval."
@@ -1286,12 +1271,13 @@ fn evaluate_order_with_snapshot(
                     line.item_id.as_str()
                 ),
                 format!(
-                    "Line {} unit price ({} {}) is below standard unit cost ({} {}).",
+                    "Line {} unit price ({}) is below standard unit cost ({}).",
                     line.line_no,
-                    line.unit_price.round_dp(2),
-                    order.currency,
-                    item_env.data.standard_unit_cost_6dp.round_dp(2),
-                    order.currency
+                    super::format_currency_amount(line.unit_price, order.currency.as_str()),
+                    super::format_currency_amount(
+                        item_env.data.standard_unit_cost_6dp,
+                        order.currency.as_str(),
+                    ),
                 ),
                 "Review selling price and margin with Pricing before shipping.".to_string(),
                 None,

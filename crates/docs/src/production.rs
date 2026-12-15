@@ -1,4 +1,4 @@
-//! Shop-floor QR Production Traveler and CO27 Pick List / Kitting Sheet PDFs.
+//! Shop-floor QR Production Traveler and Warehouse Pick List / Kitting Sheet PDFs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,8 @@ use bomcad_docs_pdf::{
     TableColumn, TableRow, TravelerContext, render_shop_floor_traveler_pdf,
 };
 use bomcad_erp_core::{
-    Actor, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Qty, Revision, Unit,
+    Actor, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Qty,
+    Revision, Unit,
 };
 use bomcad_ledger::{StockEventPayload, StockLedger};
 use bomcad_master::{
@@ -22,7 +23,7 @@ use bomcad_ops::{
 };
 use bomcad_platform_db::TenantDb;
 use bomcad_wms::WmsProjection;
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -463,6 +464,27 @@ fn hydrate_wo_pick_components(
     Ok(components)
 }
 
+const PICK_LIST_BANNER_TITLE: &str = "WAREHOUSE PICK LIST & KITTING SHEET";
+
+fn build_pick_list_document_meta(
+    legal_name: &str,
+    wo_id: &str,
+    part_id: &str,
+    printed_at: DateTime<Utc>,
+    printed_stamp: &str,
+    branding: &CompanyBranding,
+) -> DocumentMeta {
+    let mut meta = DocumentMeta::from_branding(
+        format!("Warehouse Pick List {wo_id} — {part_id}"),
+        format!("{legal_name} · Pick List {wo_id} · Printed: {printed_stamp}"),
+        branding,
+    );
+    meta.created_at = printed_at;
+    meta.show_barcode = true;
+    meta.subject = format!("Warehouse Pick List & Kitting Sheet for {wo_id} ({part_id})");
+    meta
+}
+
 fn render_hydrated_work_order_pick_list_pdf(
     db: &TenantDb,
     actor: &Actor,
@@ -592,17 +614,13 @@ fn render_hydrated_work_order_pick_list_pdf(
     } else {
         PageSize::Letter
     };
-    let mut meta = DocumentMeta::from_branding(
-        format!("Pick List {wo_trimmed} — {}", part_id.as_str()),
-        format!("{legal_name} · CO27 Pick List {wo_trimmed} · Printed: {printed_stamp}"),
-        &branding,
-    );
-    meta.created_at = printed_at;
-    meta.show_barcode = true;
-    meta.subject = format!(
-        "Work Order Pick List / Kitting Sheet for {} ({})",
+    let meta = build_pick_list_document_meta(
+        &legal_name,
         wo_trimmed,
-        part_id.as_str()
+        part_id.as_str(),
+        printed_at,
+        &printed_stamp,
+        &branding,
     );
 
     let all_items: Vec<ItemRecord> = db
@@ -955,7 +973,7 @@ fn render_hydrated_work_order_pick_list_pdf(
 
     let mut pdf = PdfDocument::new(page_size, meta);
     pdf.draw_header_banner(
-        "PICK LIST / KITTING SHEET (CO27)",
+        PICK_LIST_BANNER_TITLE,
         wo_trimmed,
         &subtitle,
         &badges,
@@ -1469,5 +1487,82 @@ mod tests {
         assert_eq!(rev_b[0].part_id, PartId::new("LEAF-SCREW"));
         assert_eq!(rev_b[0].description, "M4 Screw");
         assert_eq!(rev_b[0].qty_required, Decimal::from(24));
+    }
+
+    #[test]
+    fn default_pick_list_doc_text_omits_co27_code() {
+        let branding = CompanyBranding::minimal("Acme Manufacturing Inc.");
+        let printed_at = Utc::now();
+        let meta = build_pick_list_document_meta(
+            "Acme Manufacturing Inc.",
+            "WO-4001",
+            "ASM-PUMP",
+            printed_at,
+            "2026-06-15 10:00 UTC",
+            &branding,
+        );
+
+        for text in [
+            PICK_LIST_BANNER_TITLE,
+            meta.title.as_str(),
+            meta.footer_left.as_str(),
+            meta.subject.as_str(),
+        ] {
+            assert!(!text.contains("(CO27)"), "unexpected (CO27) in {text}");
+            assert!(!text.contains("CO27"), "unexpected CO27 in {text}");
+        }
+        assert_eq!(PICK_LIST_BANNER_TITLE, "WAREHOUSE PICK LIST & KITTING SHEET");
+        assert!(meta.title.contains("Pick List WO-4001"));
+        assert!(meta.footer_left.contains("Pick List WO-4001"));
+        assert!(meta.subject.contains("Warehouse Pick List & Kitting Sheet"));
+
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let co = CompanyCode::new("US01");
+        let p100 = PlantId::new("P100");
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(
+                tx,
+                &WorkOrderRecord {
+                    id: "WO-4001".into(),
+                    company: co.clone(),
+                    plant_id: p100.clone(),
+                    item_id: PartId::new("ASM-PUMP"),
+                    revision: Revision::new("A"),
+                    qty_ordered: Decimal::from(5),
+                    qty_completed: Decimal::ZERO,
+                    qty_scrapped: Decimal::ZERO,
+                    qty_remake: Decimal::ZERO,
+                    sales_order_id: None,
+                    wbs_id: None,
+                    bom_id: None,
+                    routing_id: None,
+                    start_date: d(2026, 6, 15),
+                    due_date: d(2026, 6, 20),
+                    status: MasterWorkOrderStatus::Released,
+                    cad_commit: None,
+                    quoted_total: None,
+                    actual_material_cost: Decimal::ZERO,
+                    actual_labor_cost: Decimal::ZERO,
+                    actual_overhead_cost: Decimal::ZERO,
+                    actual_outside_cost: Decimal::ZERO,
+                    actual_scrap_cost: Decimal::ZERO,
+                    priority: "normal".into(),
+                    is_rush: false,
+                    components: Vec::new(),
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed work order");
+
+        let actor = Actor::system_admin("admin");
+        let pdf_bytes =
+            render_hydrated_work_order_pick_list_pdf(&db, &actor, &co, "WO-4001", false, &[])
+                .expect("render pick list pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        let raw_text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(!raw_text.contains("(CO27)"));
+        assert!(!raw_text.contains("CO27"));
     }
 }

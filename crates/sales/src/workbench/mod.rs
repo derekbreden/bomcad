@@ -747,6 +747,30 @@ pub(crate) fn infer_wc_kind(name: &str) -> WorkCenterKind {
     }
 }
 
+pub(crate) fn format_currency_amount(amount: Decimal, currency: &str) -> String {
+    let rounded = amount.round_dp(2);
+    let negative = rounded.is_sign_negative() && !rounded.is_zero();
+    let abs_str = format!("{:.2}", rounded.abs());
+    let (int_part, frac_part) = abs_str.split_once('.').unwrap_or((&abs_str, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (int_part.len() - idx).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let sign = if negative { "-" } else { "" };
+    let code = currency.trim().to_ascii_uppercase();
+    match code.as_str() {
+        "USD" => format!("{sign}${grouped}.{frac_part}"),
+        "EUR" => format!("{sign}\u{20ac}{grouped}.{frac_part}"),
+        "GBP" => format!("{sign}\u{00a3}{grouped}.{frac_part}"),
+        "CAD" => format!("{sign}CA${grouped}.{frac_part}"),
+        other if !other.is_empty() => format!("{sign}{grouped}.{frac_part} {other}"),
+        _ => format!("{sign}{grouped}.{frac_part}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1030,6 +1054,118 @@ mod tests {
         assert!(
             matches!(blocked_swap_err, WorkbenchError::Validation(ref m) if m.contains("sales-blocked")),
             "{blocked_swap_err:?}"
+        );
+    }
+
+    #[test]
+    fn format_currency_amount_formats_symbols_and_thousands_separators() {
+        let dec = |s: &str| Decimal::from_str(s).expect("valid decimal");
+        assert_eq!(format_currency_amount(dec("17700.00"), "USD"), "$17,700.00");
+        assert_eq!(format_currency_amount(dec("-1234.50"), "USD"), "-$1,234.50");
+        assert_eq!(format_currency_amount(dec("950"), "EUR"), "€950.00");
+        assert_eq!(format_currency_amount(dec("42.1"), "GBP"), "£42.10");
+        assert_eq!(format_currency_amount(dec("17700"), "CAD"), "CA$17,700.00");
+        assert_eq!(format_currency_amount(dec("1250"), "CHF"), "1,250.00 CHF");
+        assert_eq!(format_currency_amount(dec("-1250"), "CHF"), "-1,250.00 CHF");
+        assert_eq!(format_currency_amount(dec("-0.001"), "USD"), "$0.00");
+        assert_eq!(
+            format_currency_amount(dec("1000000"), " usd "),
+            "$1,000,000.00"
+        );
+    }
+
+    #[test]
+    fn credit_blocker_diagnostics_format_currency_amounts() {
+        use bomcad_erp_core::Unit;
+
+        let db = TenantDb::open_in_memory().expect("in-memory tenant db");
+        let customer: CustomerRecord = serde_json::from_value(json!({
+            "id": "CUST-FMT",
+            "company": "US01",
+            "code": "FMT1",
+            "name": "Redwood Pumps Inc.",
+            "credit_limit": "10000.00"
+        }))
+        .expect("customer");
+        let blocked_order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-FMT-BLK",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-FMT",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "credit_status": "blocked",
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-PUMP",
+                "description": "Pump Assembly",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "17700.00"
+            }]
+        }))
+        .expect("blocked order");
+        let over_limit_order: SalesOrderRecord = serde_json::from_value(json!({
+            "id": "SO-FMT-LIM",
+            "company": "US01",
+            "plant_id": "US-01",
+            "customer_id": "CUST-FMT",
+            "order_date": "2026-06-10",
+            "requested_date": "2026-06-25",
+            "currency": Currency::USD,
+            "status": SalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 1,
+                "item_id": "PART-PUMP",
+                "description": "Pump Assembly",
+                "qty_ordered": "1",
+                "unit": Unit::Ea,
+                "unit_price": "17700.00"
+            }]
+        }))
+        .expect("over-limit order");
+
+        db.with_writer_tx(|tx| {
+            MasterStore::init_schema(tx)?;
+            MasterStore::create(tx, &customer)?;
+            MasterStore::create(tx, &blocked_order)?;
+            Ok(())
+        })
+        .expect("seed blocked order");
+
+        let blocked_diag =
+            evaluate_sales_order_diagnostics(&db, "US01", &blocked_order).expect("blocked diag");
+        let credit_blocked = blocked_diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "CREDIT_BLOCKED")
+            .expect("CREDIT_BLOCKED");
+        assert!(
+            credit_blocked.detail.contains("$17,700.00"),
+            "{}",
+            credit_blocked.detail
+        );
+        assert!(
+            !credit_blocked.detail.contains("17700.00 USD"),
+            "{}",
+            credit_blocked.detail
+        );
+
+        let limit_diag = evaluate_sales_order_diagnostics(&db, "US01", &over_limit_order)
+            .expect("over-limit diag");
+        let over_limit = limit_diag
+            .blockers
+            .iter()
+            .find(|b| b.code == "CREDIT_LIMIT_EXCEEDED")
+            .expect("CREDIT_LIMIT_EXCEEDED");
+        assert!(over_limit.detail.contains("$17,700.00"), "{}", over_limit.detail);
+        assert!(over_limit.detail.contains("$10,000.00"), "{}", over_limit.detail);
+        assert!(
+            !over_limit.detail.contains("17700.00 USD"),
+            "{}",
+            over_limit.detail
         );
     }
 }

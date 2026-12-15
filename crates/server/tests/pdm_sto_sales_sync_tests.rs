@@ -208,28 +208,77 @@ async fn eco_pdm_cutover_sto_sod_sales_event_sync_and_mrp_clamping() {
     let obs_id = obs_res["data"]["file_id"].as_str().unwrap().to_string();
 
     for target_state in ["pending_approval", "released"] {
+        let (auth_hdr, cookie_hdr, body) = if target_state == "released" {
+            let (st_block, _, block_res) = send_json(
+                &router,
+                json_req(
+                    Method::POST,
+                    &format!("/api/tenants/cutover-co/files/{cad_a_id}/transition"),
+                    None,
+                    Some(&eng_cookie),
+                    Some(json!({ "company": "US01", "to_state": "released" })),
+                ),
+            )
+            .await;
+            assert_eq!(st_block, StatusCode::UNPROCESSABLE_ENTITY, "{block_res}");
+            assert_eq!(block_res["error"]["code"], "PDM_ECO_REQUIRED_FOR_RELEASE");
+            (
+                Some(owner_auth.as_str()),
+                None,
+                json!({
+                    "company": "US01",
+                    "to_state": target_state,
+                    "admin_override": true,
+                    "note": "Initial baseline CAD release"
+                }),
+            )
+        } else {
+            (
+                None,
+                Some(eng_cookie.as_str()),
+                json!({ "company": "US01", "to_state": target_state }),
+            )
+        };
         let (st, _, res) = send_json(
             &router,
             json_req(
                 Method::POST,
                 &format!("/api/tenants/cutover-co/files/{cad_a_id}/transition"),
-                None,
-                Some(&eng_cookie),
-                Some(json!({ "company": "US01", "to_state": target_state })),
+                auth_hdr,
+                cookie_hdr,
+                Some(body),
             ),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{res}");
     }
     for target_state in ["pending_approval", "released", "obsolete"] {
+        let (auth_hdr, cookie_hdr, body) = if target_state == "released" {
+            (
+                Some(owner_auth.as_str()),
+                None,
+                json!({
+                    "company": "US01",
+                    "to_state": target_state,
+                    "admin_override": true,
+                    "note": "Baseline release prior to obsolescence"
+                }),
+            )
+        } else {
+            (
+                None,
+                Some(eng_cookie.as_str()),
+                json!({ "company": "US01", "to_state": target_state }),
+            )
+        };
         let (st, _, res) = send_json(
             &router,
             json_req(
                 Method::POST,
                 &format!("/api/tenants/cutover-co/files/{obs_id}/transition"),
-                None,
-                Some(&eng_cookie),
-                Some(json!({ "company": "US01", "to_state": target_state })),
+                auth_hdr,
+                cookie_hdr,
+                Some(body),
             ),
         )
         .await;

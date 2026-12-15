@@ -392,7 +392,7 @@ pub fn ensure_default_eco_workflows(
             linked_rule_id: None,
         },
         EcoWorkflowChecklistTemplate {
-            label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+            label: "BOM redlines and effective date verified".to_string(),
             required: true,
             linked_rule_id: None,
         },
@@ -1340,7 +1340,7 @@ pub(crate) fn check_missing_required_artifacts(
                     .any(|f| is_cad_model_filename(&f.filename));
                 (!present).then(|| {
                     format!(
-                        "Attach a revised 3D CAD model (.mesh, .step, .glb, .stl, or .3mf) for Rev {} to this ECO or part",
+                        "Attach a revised 3D CAD model (STEP, STL, 3MF, GLB, OBJ, or glTF) for Rev {} to this ECO or part",
                         eco.to_rev.as_str()
                     )
                 })
@@ -1878,4 +1878,82 @@ pub(crate) fn evaluate_workflow_approval_progress(
         missing_required_artifacts,
         missing_required_artifact_reasons,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bomcad_erp_core::{PartId, Revision};
+
+    use super::*;
+
+    #[test]
+    fn default_eco_checklist_and_cad_artifact_messages_use_plain_english() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        let workflows = ensure_default_eco_workflows(&db, &company).expect("seed default workflows");
+
+        let mut saw_effective_date = false;
+        for wf in &workflows {
+            for item in parse_workflow_checklist_templates(wf) {
+                let lower = item.label.to_ascii_lowercase();
+                assert!(!lower.contains("datuv"), "unexpected SAP token in {}", item.label);
+                assert!(!lower.contains(".mesh"), "unexpected internal format in {}", item.label);
+                if lower.contains("effective date") {
+                    saw_effective_date = true;
+                }
+            }
+        }
+        assert!(saw_effective_date, "expected effective date checklist item");
+
+        let standard_wf = workflows
+            .iter()
+            .find(|wf| wf.is_default)
+            .expect("default workflow");
+        let eco = EcoRecord {
+            eco_id: "ECO-TEXT-1".to_string(),
+            company: company.clone(),
+            part_id: PartId::new("BRK-100"),
+            from_rev: Revision::new("A"),
+            to_rev: Revision::new("B"),
+            title: "Bracket chamfer update".to_string(),
+            reason: None,
+            status: "draft".to_string(),
+            process_kind: None,
+            before_file_id: None,
+            after_file_id: None,
+            affected_op_seq: None,
+            held_work_orders: Vec::new(),
+            stale_nc_programs: Vec::new(),
+            bom_changes: Vec::new(),
+            effective_date: None,
+            routing_changes: Vec::new(),
+            sales_order_id: None,
+            customer_id: None,
+            wbs_id: None,
+            source_ncr_id: None,
+            source_capa_id: None,
+            workflow_id: Some(standard_wf.workflow_id.clone()),
+            lane: None,
+            priority: None,
+            assignee: None,
+            due_date: None,
+            external_issue_key: None,
+            drafted_by: None,
+            rejected_reason: None,
+            changes_requested_note: None,
+            created_at: None,
+        };
+
+        let missing = check_missing_required_artifacts(&db, &company, &eco, Some(standard_wf))
+            .expect("missing required artifacts");
+        let cad = missing
+            .iter()
+            .find(|m| m.code == "cad_model")
+            .expect("cad_model requirement");
+        let cad_lower = cad.reason.to_ascii_lowercase();
+        assert!(!cad_lower.contains(".mesh"), "unexpected internal format in {}", cad.reason);
+        assert!(!cad_lower.contains("datuv"), "unexpected SAP token in {}", cad.reason);
+        assert!(cad.reason.contains("STEP"), "expected standard CAD formats in {}", cad.reason);
+        assert!(cad.reason.contains("Rev B"), "expected target revision in {}", cad.reason);
+    }
 }

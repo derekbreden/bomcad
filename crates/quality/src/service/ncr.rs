@@ -1670,4 +1670,87 @@ mod tests {
         .expect_err("P100-scoped inspector rejected on P200 lot");
         assert!(matches!(err, QualityError::Forbidden(_)));
     }
+
+    #[test]
+    fn open_and_disposition_ncr_emit_sequential_voucher_journal_ids() {
+        let db = TenantDb::open_in_memory().expect("in-memory db");
+        let company = CompanyCode::new("US01");
+        seed_two_plants(&db, &company);
+
+        receive_unrestricted(
+            &db,
+            &company,
+            "P100",
+            "RAW",
+            "SPOOL-VOUCHER",
+            Some("LOT-V1"),
+            10,
+            Decimal::new(4500, 2),
+        );
+
+        let qa_caller = QualityCaller {
+            actor: Actor {
+                id: "qa-voucher".to_string(),
+                display_name: "Quinn Voucher".to_string(),
+                roles: vec![Role::QualityInspector],
+                allowed_companies: vec![company.clone()],
+                allowed_plants: Vec::new(),
+            },
+            user_id: "qa-voucher".to_string(),
+            display_name: "Quinn Voucher".to_string(),
+            is_agent: false,
+        };
+
+        let opened = open_ncr(
+            &db,
+            &qa_caller,
+            &[],
+            make_ncr_body("SPOOL-VOUCHER", Some("LOT-V1"), 3),
+        )
+        .expect("open ncr with shelf stock");
+
+        let ncr_id = opened.data["ncr"]["id"].as_str().expect("ncr id").to_string();
+        let quarantine_je_id = opened.data["gl_journal_entry_id"]
+            .as_str()
+            .expect("quarantine journal entry id");
+        assert_eq!(quarantine_je_id, "JE-2026-0002");
+        assert_eq!(opened.data["journal_entry"]["id"], "JE-2026-0002");
+        assert_eq!(opened.data["ncr"]["gl_journal_entry_id"], "JE-2026-0002");
+        assert_eq!(quarantine_je_id.len(), 12);
+
+        let disp = disposition_ncr(
+            &db,
+            &qa_caller,
+            &[],
+            &ncr_id,
+            DispositionNcrBody {
+                company: Some("US01".to_string()),
+                disposition: "use_as_is".to_string(),
+                rationale: Some("Accepted under engineering concession.".to_string()),
+                concession_approver: Some("Dr. Alan Brooks".to_string()),
+                rework_routing_id: None,
+                vendor_rma_ref: None,
+                decided_at: Some("2026-06-16".to_string()),
+            },
+        )
+        .expect("disposition ncr");
+
+        let disp_je_id = disp.data["ncr"]["disposition_journal_entry_id"]
+            .as_str()
+            .expect("disposition journal entry id");
+        assert_eq!(disp_je_id, "JE-2026-0003");
+        assert_eq!(disp.data["journal_entry"]["id"], "JE-2026-0003");
+        assert_eq!(disp.data["ncr"]["gl_journal_entry_id"], "JE-2026-0002");
+
+        let ledger = StockLedger::project(&db, &company).expect("project stock ledger");
+        let persisted_ids: Vec<&str> = ledger
+            .journal_entries()
+            .iter()
+            .map(|j| j.id.as_str())
+            .collect();
+        assert_eq!(
+            persisted_ids,
+            vec!["JE-2026-0001", "JE-2026-0002", "JE-2026-0003"]
+        );
+    }
 }

@@ -2450,6 +2450,8 @@ components:
       type: object
     FileTransitionRequest:
       properties:
+        admin_override:
+          type: boolean
         company:
           type: string
         doc_kind:

@@ -499,7 +499,7 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
     .await;
     assert_eq!(st, StatusCode::OK, "tr1={tr1}");
 
-    let (st, _, tr2) = send_json(
+    let (st, _, tr_blocked) = send_json(
         &router,
         json_req(
             Method::POST,
@@ -507,6 +507,24 @@ async fn end_to_end_cad_pdm_geometry_and_eto() {
             None,
             Some(&eng_cookie),
             Some(json!({ "to_state": "released" })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "tr_blocked={tr_blocked}");
+    assert_eq!(tr_blocked["error"]["code"], "PDM_ECO_REQUIRED_FOR_RELEASE");
+
+    let (st, _, tr2) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            &format!("/api/tenants/cad-pdm-co/files/{file_id}/transition"),
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "to_state": "released",
+                "admin_override": true,
+                "note": "Initial baseline drawing release"
+            })),
         ),
     )
     .await;

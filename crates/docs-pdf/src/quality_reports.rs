@@ -36,6 +36,36 @@ fn default_quarantine_gl() -> String {
     "1340 Quarantine Inventory".to_string()
 }
 
+fn is_uuid_36(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, ch)| match idx {
+        8 | 13 | 18 | 23 => *ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
+fn format_journal_ref_for_pdf(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_uuid_36(trimmed) {
+        return format!("JE-{}", trimmed[28..].to_ascii_uppercase());
+    }
+    if trimmed.len() > 37 {
+        let split_at = trimmed.len() - 36;
+        if trimmed.is_char_boundary(split_at)
+            && trimmed.as_bytes()[split_at - 1] == b'-'
+            && is_uuid_36(&trimmed[split_at..])
+        {
+            let prefix = &trimmed[..split_at];
+            let short_tail = trimmed[trimmed.len() - 8..].to_ascii_uppercase();
+            return format!("{prefix}{short_tail}");
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Stock-ledger quarantine state replayed from `qm.ncr_meta` events for an NCR report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NcrQuarantineInfo {
@@ -209,7 +239,8 @@ pub fn render_ncr_report_pdf_with_quarantine(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                base.push_str(&format!(" · JE {je}"));
+                let display_je = format_journal_ref_for_pdf(je);
+                base.push_str(&format!(" · JE {display_je}"));
             }
             if q.quarantine_released
                 && let Some(dje) = q
@@ -218,7 +249,8 @@ pub fn render_ncr_report_pdf_with_quarantine(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                base.push_str(&format!(" · Disp JE {dje}"));
+                let display_dje = format_journal_ref_for_pdf(dje);
+                base.push_str(&format!(" · Disp JE {display_dje}"));
             }
         }
         base
@@ -1013,5 +1045,77 @@ mod tests {
         assert!(text.contains("245.00 USD (Released)"));
         assert!(text.contains("JE JE-Q-1001"));
         assert!(text.contains("Disp JE JE-REL-1002"));
+    }
+
+    #[test]
+    fn ncr_pdf_renders_sequential_voucher_ids_and_abbreviates_uuid_refs() {
+        assert_eq!(format_journal_ref_for_pdf("JE-2026-0042"), "JE-2026-0042");
+        assert_eq!(
+            format_journal_ref_for_pdf("JE-RTV-NCR-2026-0001-0001"),
+            "JE-RTV-NCR-2026-0001-0001"
+        );
+        assert_eq!(
+            format_journal_ref_for_pdf("JE-01a2770b-4e8c-7f12-9b3a-5c6d7e8f9012"),
+            "JE-7E8F9012"
+        );
+        assert_eq!(
+            format_journal_ref_for_pdf("JE-REV-01a2770b-4e8c-7f12-9b3a-5c6d7e8f9012"),
+            "JE-REV-7E8F9012"
+        );
+        assert_eq!(
+            format_journal_ref_for_pdf("01a2770b-4e8c-7f12-9b3a-5c6d7e8f9012"),
+            "JE-7E8F9012"
+        );
+        assert_eq!(
+            format_journal_ref_for_pdf("JE-ÜBER-2026-0001-0002-0003-0004-0005-0006"),
+            "JE-ÜBER-2026-0001-0002-0003-0004-0005-0006"
+        );
+
+        let doc = NcrReportPdfDoc {
+            branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            ncr: sample_ncr(),
+            part_name: Some("Hardened Valve Spool".to_string()),
+            quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
+            notes: Vec::new(),
+            page_size_a4: false,
+        };
+
+        let seq_quarantine = NcrQuarantineInfo {
+            quarantined_in_stock_ledger: true,
+            quarantine_status: Some("released".to_string()),
+            quarantine_warning: None,
+            quarantined_qty: Some("5".to_string()),
+            quarantined_value: Some("245.00".to_string()),
+            gl_journal_entry_id: Some("JE-2026-0042".to_string()),
+            quarantine_released: true,
+            disposition_journal_entry_id: Some("JE-2026-0043".to_string()),
+        };
+        let seq_pdf = render_ncr_report_pdf_with_quarantine(&doc, Some(&seq_quarantine))
+            .expect("render sequential voucher NCR PDF");
+        let seq_text = extract_pdf_text(&seq_pdf);
+        assert!(seq_text.contains("JE-2026-0042"));
+        assert!(seq_text.contains("JE-2026-0043"));
+        assert!(!seq_text.contains("01a2770b"));
+
+        let uuid_quarantine = NcrQuarantineInfo {
+            quarantined_in_stock_ledger: true,
+            quarantine_status: Some("released".to_string()),
+            quarantine_warning: None,
+            quarantined_qty: Some("5".to_string()),
+            quarantined_value: Some("245.00".to_string()),
+            gl_journal_entry_id: Some("JE-01a2770b-4e8c-7f12-9b3a-5c6d7e8f9012".to_string()),
+            quarantine_released: true,
+            disposition_journal_entry_id: Some(
+                "JE-REV-01a2770b-99aa-7c01-8123-abcdef123456".to_string(),
+            ),
+        };
+        let uuid_pdf = render_ncr_report_pdf_with_quarantine(&doc, Some(&uuid_quarantine))
+            .expect("render abbreviated uuid NCR PDF");
+        let uuid_text = extract_pdf_text(&uuid_pdf);
+        assert!(uuid_text.contains("JE-7E8F9012"));
+        assert!(uuid_text.contains("JE-REV-EF123456"));
+        assert!(!uuid_text.contains("01a2770b"));
+        assert!(!uuid_text.contains("4e8c-7f12"));
+        assert!(!uuid_text.contains("99aa-7c01"));
     }
 }

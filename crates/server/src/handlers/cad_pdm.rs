@@ -209,6 +209,7 @@ impl ApiSchema for FileTransitionRequest {
                 ("eco_id", String::schema(r), false),
                 ("note", String::schema(r), false),
                 ("doc_kind", String::schema(r), false),
+                ("admin_override", bool::schema(r), false),
             ])
         })
     }

@@ -7,18 +7,24 @@ use std::sync::Arc;
 use bomcad_books::{
     ActionSignOff, OpeningBalanceLine, OpeningBalanceRequest, record_opening_balances,
 };
+use bomcad_configurator::{
+    Characteristic, CharacteristicDef, ConstraintRule, DynamicProductFamily, Predicate, PricingRule,
+    PricingSchedule, QuantityExpr, SuperBomItem, SuperRoutingOp,
+};
 use bomcad_erp_core::{
-    AccountCode, Actor, BusinessCalendar, CompanyCode, Currency, CustomerId, ErpError, LotId,
-    PartId, PlantId, Qty, Revision, StorageLocation, Unit, VendorId,
+    AccountCode, Actor, BusinessCalendar, CompanyCode, Currency, CustomerId, ErpError,
+    EventEnvelope, EventStore, LotId, Money, PartId, PlantId, Qty, Revision, StorageLocation, Unit,
+    VendorId,
 };
 use bomcad_ledger::{LedgerService, MovementRequest};
 use bomcad_master::{
-    BomLineRecord, BomRecord, CustomerRecord, Form1099Type, ItemKind, ItemRecord, MasterStore,
-    MrpLotSizing, MrpType, PlannedOrderKind, PlannedOrderRecord, PlannedOrderStatus,
-    PlanningStrategy, PlantMrpSettings, PlantRecord, PoLineRecord, PostalAddress,
-    PurchaseOrderRecord, PurchaseOrderStatus, RoutingOpRecord, RoutingRecord, SalesOrderLineRecord,
-    SalesOrderRecord, SalesOrderStatus, SpecialProcurement, VendorRecord, WorkCenterRecord,
-    WorkOrderComponentRecord, WorkOrderRecord, WorkOrderStatus,
+    BomLineRecord, BomRecord, CustomerContactRecord, CustomerRecord, Form1099Type, ItemKind,
+    ItemRecord, MasterStore, MrpLotSizing, MrpType, PlannedOrderKind, PlannedOrderRecord,
+    PlannedOrderStatus, PlanningStrategy, PlantMrpSettings, PlantRecord, PoLineRecord,
+    PostalAddress, PurchaseOrderRecord, PurchaseOrderStatus, QuoteEstimateRecord, QuoteLineRecord,
+    QuoteMode, QuoteStatus, RoutingOpRecord, RoutingRecord, SalesOrderLineRecord, SalesOrderRecord,
+    SalesOrderStatus, SpecialProcurement, VendorRecord, WorkCenterRecord, WorkOrderComponentRecord,
+    WorkOrderRecord, WorkOrderStatus,
 };
 use bomcad_ops::{
     ComponentReservation, CreateWorkOrderInput, OpsEngine, Routing, RoutingId, RoutingOperation,
@@ -26,8 +32,11 @@ use bomcad_ops::{
 };
 use bomcad_platform_db::{DrawingBalloonRow, FilePdmFieldsUpdate, TenantDb};
 use bomcad_procure::{PoLine, PurchaseOrder};
-use bomcad_sales::{SalesOrder, SalesOrderLine};
-use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use bomcad_sales::{
+    CustomerTier, DiscountRule, PriceList, PriceListEntry, SalesMasterCatalog, SalesOrder,
+    SalesOrderLine, VolumeTier,
+};
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use rusqlite::params;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -420,6 +429,334 @@ fn seeded_po_actor(actor: &Actor) -> Actor {
     }
 }
 
+fn build_enterprise_customers(company: &CompanyCode) -> Vec<CustomerRecord> {
+    let ct = |id: &str, name: &str, role: &str, email: &str, phone: &str, is_primary: bool| {
+        CustomerContactRecord {
+            id: id.into(),
+            name: name.into(),
+            role: Some(role.into()),
+            email: Some(email.into()),
+            phone: Some(phone.into()),
+            is_primary,
+        }
+    };
+    let addr = |street: &str, street2: Option<&str>, city: &str, zip: &str| PostalAddress {
+        street: street.into(),
+        street2: street2.map(Into::into),
+        city: city.into(),
+        state: "WI".into(),
+        postal_code: zip.into(),
+        country_iso2: "US".into(),
+    };
+    let cust = |id: &str, name: &str, email: &str, phone: &str, address: PostalAddress, terms: u16,
+                credit: &str, cert: &str, tier: &str, pl: &str, contacts| CustomerRecord {
+        id: CustomerId::new(id),
+        company: company.clone(),
+        code: id.into(),
+        name: name.into(),
+        email: Some(email.into()),
+        phone: Some(phone.into()),
+        sms_opt_in: false,
+        billing_address: Some(address.clone()),
+        shipping_address: Some(address),
+        payment_terms_days: terms,
+        credit_limit: Some(dec(credit)),
+        tax_exempt: true,
+        exemption_cert_no: Some(cert.into()),
+        saved_payment_ref: None,
+        properties: Vec::new(),
+        credit_hold: false,
+        delivery_block: None,
+        billing_block: None,
+        contacts,
+        customer_tier: Some(tier.into()),
+        price_list_id: Some(pl.into()),
+    };
+
+    vec![
+        cust(
+            "C-NORTHSTAR", "Northstar Heavy Equipment Inc.", "supplychain@northstarheavy.example",
+            "414-555-0190", addr("4820 W Greenfield Ave", Some("Bldg 4, Receiving Dock B"), "Milwaukee", "53214"),
+            45, "250000", "WI-OEM-77201", "Oem", "PL-MH-OEM-2026",
+            vec![
+                ct("CONT-NS-01", "Rachel Lindholm", "Purchasing Manager", "rlindholm@northstarheavy.example", "414-555-0192", true),
+                ct("CONT-NS-02", "Marcus Kowalski", "Controls Engineering Lead", "mkowalski@northstarheavy.example", "414-555-0198", false),
+            ],
+        ),
+        cust(
+            "C-BADGERFLUID", "Badger Fluid Power Distribution LLC", "orders@badgerfluid.example",
+            "262-555-0142", addr("1420 Bluemound Industrial Pkwy", None, "Brookfield", "53005"),
+            30, "125000", "WI-RES-44812", "Distributor", "PL-MH-DIST-2026",
+            vec![
+                ct("CONT-BF-01", "Hannah Bergstrom", "VP Operations", "hbergstrom@badgerfluid.example", "262-555-0144", true),
+                ct("CONT-BF-02", "Devon Patel", "Inside Sales & Sourcing Lead", "dpatel@badgerfluid.example", "262-555-0149", false),
+            ],
+        ),
+    ]
+}
+
+fn build_valve_configurator_family(
+    company: &CompanyCode,
+    p100: &PlantId,
+    wcs: &[WorkCenterRecord],
+    cad_file_id: &str,
+) -> SampleResult<DynamicProductFamily> {
+    let cal = BusinessCalendar::standard_mon_fri("STD");
+    let work_centers: BTreeMap<WorkCenterId, WorkCenter> = wcs
+        .iter()
+        .map(|wc| {
+            let kind = if wc.id == "WC-CNC-5X" { WorkCenterKind::Cnc } else { WorkCenterKind::Assembly };
+            let id = WorkCenterId::new(&wc.id);
+            let center = WorkCenter::new(
+                id.clone(), wc.plant_id.clone(), wc.name.clone(), kind,
+                wc.daily_capacity_minutes, wc.labor_rate_per_hr, wc.machine_overhead_rate_per_hr, cal.clone(),
+            ).with_currency(Currency::USD);
+            (id, center)
+        })
+        .collect();
+
+    let enum_char = |name: &str, label: &str, opts: &[&str], def: &str| {
+        CharacteristicDef::required(name, label, Characteristic::Enum(opts.iter().map(|s| (*s).into()).collect())).with_default(def)
+    };
+    let bom_item = |item_no: u32, part: &str, desc: &str, category: &str, selection: Predicate, qty: &str, cost: &str, lead_time_days: u32, solid: &str| {
+        SuperBomItem {
+            item_no,
+            part_id: PartId::new(part),
+            description: desc.into(),
+            category: category.into(),
+            unit: Unit::Ea,
+            selection,
+            quantity: QuantityExpr::fixed(dec(qty)),
+            unit_cost: Money::new(dec(cost), Currency::USD),
+            lead_time_days,
+            solid_name: Some(solid.into()),
+        }
+    };
+    let routing_op = |seq: u32, wc: &str, desc: &str, selection: Predicate, setup: &str, run: &str| SuperRoutingOp {
+        seq,
+        work_center_id: WorkCenterId::new(wc),
+        description: desc.into(),
+        selection,
+        setup_minutes: QuantityExpr::fixed(dec(setup)),
+        run_minutes: QuantityExpr::fixed(dec(run)),
+        queue_minutes: Decimal::ZERO,
+        linked_plate_or_guide: None,
+    };
+    let adder = |id: &str, desc: &str, condition: Predicate, amount: &str| PricingRule::OptionAdder {
+        id: id.into(),
+        description: desc.into(),
+        condition,
+        amount: dec(amount),
+    };
+
+    let lead_time_rules = json!([{
+        "id": "LT-BSPP-PORT",
+        "condition": Predicate::eq("port_standard", "BSPP-3/8"),
+        "delta_days": 2,
+        "message": "BSPP-3/8 metric port gauging and European plug kit (+2 days)"
+    }]);
+    let metadata = BTreeMap::from([
+        ("cad_file_id".to_string(), cad_file_id.to_string()),
+        (
+            "lead_time_rules_json".to_string(),
+            serde_json::to_string(&lead_time_rules)
+                .map_err(|e| ErpError::Storage(format!("serializing lead time rules: {e}")))?,
+        ),
+    ]);
+
+    let family = DynamicProductFamily {
+        company: company.clone(),
+        family_code: "MHC-VLV-CFG".into(),
+        name: "Proportional Hydraulic Control Valve Series".into(),
+        description: "Configurable 4-way proportional directional valve family built at Milwaukee (P100) with Stuttgart (P200) precision spools.".into(),
+        plant: p100.clone(),
+        revision: Revision::new("A"),
+        active: true,
+        characteristics: vec![
+            enum_char("port_standard", "Port Standard", &["SAE-8", "SAE-10", "BSPP-3/8"], "SAE-8"),
+            enum_char("spool_type", "Spool Center Type", &["4-Way Closed Center", "Tandem", "Motor"], "4-Way Closed Center"),
+            enum_char("seal_kit", "Elastomer Seal Kit", &["Buna-N", "Viton FKM"], "Buna-N"),
+            enum_char("coil_voltage", "Solenoid Coil Voltage", &["12V DC", "24V DC"], "24V DC"),
+            CharacteristicDef::required("max_pressure_bar", "Rated Operating Pressure", Characteristic::IntRange { min: 210, max: 350, step: 70 })
+                .with_unit("bar").with_default(280i64),
+        ],
+        rules: vec![
+            ConstraintRule::Requires {
+                id: "CR-PRESSURE-SEAL".into(),
+                when: Predicate::eq("max_pressure_bar", 350i64),
+                characteristic: "seal_kit".into(),
+                allowed_values: vec!["Viton FKM".into()],
+                explanation: "350 bar hydraulic service requires Viton FKM high-temperature fluorocarbon seals.".into(),
+            },
+            ConstraintRule::Requires {
+                id: "CR-BSPP-COIL".into(),
+                when: Predicate::eq("port_standard", "BSPP-3/8"),
+                characteristic: "coil_voltage".into(),
+                allowed_values: vec!["24V DC".into()],
+                explanation: "BSPP-3/8 European ISO subplate valves are qualified for 24V DC PLC control circuits only.".into(),
+            },
+            ConstraintRule::Excludes {
+                id: "CR-MOTOR-PORT".into(),
+                when: Predicate::eq("spool_type", "Motor"),
+                excludes: Predicate::eq("port_standard", "SAE-8"),
+                explanation: "High-flow Motor spools require SAE-10 or BSPP-3/8 porting to avoid pressure drop across SAE-8 galleries.".into(),
+            },
+        ],
+        super_bom: vec![
+            bom_item(10, "MHC-CAST-01", "Ductile Iron Valve Body Casting (Machined Housing)", "Housing", Predicate::Always, "1", "48.00", 10, "MHC-CAST-01_Valve_Body"),
+            bom_item(20, "MHC-SPOOL-01", "Hardened Proportional Spool Core (Closed Center / Tandem)", "Spool Core", Predicate::neq("spool_type", "Motor"), "1", "92.00", 7, "MHC-SPOOL-01_Spool_Cap"),
+            bom_item(25, "MHC-SPOOL-01", "Hardened Proportional Spool Core (High-Flow Motor Profile)", "Spool Core", Predicate::eq("spool_type", "Motor"), "1", "92.00", 7, "MHC-SPOOL-01_Spool_Cap"),
+            bom_item(30, "MHC-SOL-01", "24VDC Proportional Solenoid Coil Pair", "Actuation", Predicate::eq("coil_voltage", "24V DC"), "2", "36.50", 8, "MHC-SOL-01_Proportional_Coil_A"),
+            bom_item(35, "MHC-SOL-01", "12VDC Mobile Proportional Solenoid Coil Pair", "Actuation", Predicate::eq("coil_voltage", "12V DC"), "2", "36.50", 8, "MHC-SOL-01_Proportional_Coil_B"),
+        ],
+        super_routing: vec![
+            routing_op(10, "WC-CNC-5X", "Finish-Machine Port Galleries & Spool Land", Predicate::Always, "30", "16"),
+            routing_op(20, "WC-ASM-01", "Assemble Spool, Seals & Coils + Hydrostatic Proof Test", Predicate::Always, "25", "20"),
+            routing_op(30, "WC-ASM-01", "350-Bar Extended High-Pressure Endurance Cycle", Predicate::eq("max_pressure_bar", 350i64), "15", "12"),
+        ],
+        work_centers,
+        pricing: PricingSchedule {
+            currency: Currency::USD,
+            base_price: dec("590.00"),
+            rules: vec![
+                adder("PR-PORT-SAE10", "SAE-10 High-Flow Porting", Predicate::eq("port_standard", "SAE-10"), "35.00"),
+                adder("PR-PORT-BSPP", "BSPP-3/8 Metric Porting & Plug Kit", Predicate::eq("port_standard", "BSPP-3/8"), "45.00"),
+                adder("PR-SPOOL-MOTOR", "High-Flow Motor Spool Metering Profile", Predicate::eq("spool_type", "Motor"), "40.00"),
+                adder("PR-SEAL-VITON", "Viton FKM High-Temperature Seal Kit", Predicate::eq("seal_kit", "Viton FKM"), "55.00"),
+                adder("PR-PRESS-350", "350-Bar Proof Certification & Witness Test", Predicate::eq("max_pressure_bar", 350i64), "75.00"),
+            ],
+        },
+        geometry: None,
+        metadata,
+    };
+
+    family.validate().map_err(|e| ErpError::Validation(e.to_string()))?;
+    Ok(family)
+}
+
+fn seed_enterprise_price_lists(
+    db: &TenantDb,
+    company: &CompanyCode,
+    actor: &Actor,
+    today: NaiveDate,
+) -> SampleResult<Vec<String>> {
+    let valid_from = Some(NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today));
+    let valid_to = Some(
+        NaiveDate::from_ymd_opt(today.year() + 1, 12, 31)
+            .unwrap_or(today + ChronoDuration::days(365)),
+    );
+    type EntrySpec<'a> = (&'a str, &'a str, &'a str, [(&'a str, &'a str); 2], &'a str);
+    type RuleSpec<'a> = (&'a str, CustomerTier, Option<&'a str>, &'a str, &'a str);
+
+    let build_list = |id: &str, name: &str, max_disc: &str, entries: &[EntrySpec<'_>], rules: &[RuleSpec<'_>]| -> SampleResult<PriceList> {
+        let mut pl = PriceList::new(id, name, Currency::USD);
+        pl.valid_from = valid_from;
+        pl.valid_to = valid_to;
+        for &(part, desc, base, tiers, unspsc) in entries {
+            pl.add_entry(PriceListEntry {
+                part_id: PartId::new(part),
+                description: desc.into(),
+                unit: Unit::Ea,
+                base_unit_price: dec(base),
+                volume_tiers: tiers.iter().map(|&(q, p)| VolumeTier { min_qty: dec(q), unit_price: dec(p) }).collect(),
+                max_discount_pct: dec(max_disc),
+                commodity_code: Some(unspsc.into()),
+            })?;
+        }
+        for &(rname, tier, part, min_qty, pct) in rules {
+            pl.add_discount_rule(DiscountRule {
+                name: rname.into(),
+                customer_tier: Some(tier),
+                part_id: part.map(PartId::new),
+                min_qty: Some(dec(min_qty)),
+                discount_pct: dec(pct),
+                valid_from,
+                valid_to,
+            })?;
+        }
+        Ok(pl)
+    };
+
+    let lists = vec![
+        build_list(
+            "PL-MH-OEM-2026", "2026 Industrial OEM Price List", "15",
+            &[
+                ("MHC-VALVE-ASSY", "Proportional 4-Way Hydraulic Control Valve", "590.00", [("10", "560.00"), ("25", "530.00")], "40141605"),
+                ("MHC-SPOOL-01", "Hardened Proportional Spool Core", "185.00", [("10", "174.00"), ("25", "162.00")], "40141638"),
+                ("MHC-SOL-01", "24VDC Proportional Solenoid Coil", "78.00", [("20", "72.00"), ("50", "66.50")], "39121017"),
+            ],
+            &[
+                ("OEM Contract Volume Rebate", CustomerTier::Oem, None, "10", "5"),
+                ("Valve Assembly Fleet Commitment", CustomerTier::Oem, Some("MHC-VALVE-ASSY"), "25", "3"),
+            ],
+        )?,
+        build_list(
+            "PL-MH-DIST-2026", "2026 Authorized Distributor Price List", "18",
+            &[
+                ("MHC-VALVE-ASSY", "Proportional 4-Way Hydraulic Control Valve", "545.00", [("10", "515.00"), ("25", "485.00")], "40141605"),
+                ("MHC-SPOOL-01", "Hardened Proportional Spool Core", "172.00", [("10", "160.00"), ("25", "149.00")], "40141638"),
+                ("MHC-SOL-01", "24VDC Proportional Solenoid Coil", "72.00", [("20", "66.00"), ("50", "61.50")], "39121017"),
+            ],
+            &[("Stocking Distributor Tier Discount", CustomerTier::Distributor, None, "5", "6")],
+        )?,
+    ];
+
+    let mut ids = Vec::with_capacity(lists.len());
+    let mut catalog = SalesMasterCatalog::new();
+    for pl in lists {
+        ids.push(pl.id.clone());
+        catalog.upsert_price_list(pl, company, actor, db, SAMPLE_SEEDER_WRITER)?;
+    }
+    Ok(ids)
+}
+
+fn build_sample_valve_quote(
+    company: &CompanyCode,
+    today: NaiveDate,
+    cad_file_id: &str,
+) -> QuoteEstimateRecord {
+    let qline = |line_no: u32, part: &str, desc: &str, qty: &str, price: &str, total: &str, file_id: Option<&str>| {
+        QuoteLineRecord {
+            line_no,
+            item_id: Some(PartId::new(part)),
+            description: desc.into(),
+            qty: dec(qty),
+            unit: Unit::Ea,
+            unit_price: dec(price),
+            line_total: dec(total),
+            taxable: false,
+            configuration_json: None,
+            configured_sku: None,
+            configured_file_id: file_id.map(Into::into),
+            is_configured_mto: false,
+            configured_bom_json: None,
+            configured_routing_json: None,
+        }
+    };
+
+    QuoteEstimateRecord {
+        id: "QT-MH-2026-01".into(),
+        company: company.clone(),
+        customer_id: CustomerId::new("C-NORTHSTAR"),
+        quote_date: recent_ytd_date(today, 1),
+        valid_until: Some(today + ChronoDuration::days(30)),
+        title: "Excavator Boom Proportional Valve Package (SAE-10 / Viton FKM)".into(),
+        mode: QuoteMode::StandardLines,
+        lines: vec![
+            qline(1, "MHC-VALVE-ASSY", "Proportional 4-Way Hydraulic Control Valve (SAE-10, 24V DC, Viton FKM)", "15", "560.00", "8400.00", Some(cad_file_id)),
+            qline(2, "MHC-SOL-01", "Spare 24VDC Proportional Solenoid Coil (IP67 Field Service Kit)", "10", "78.00", "780.00", None),
+        ],
+        qty_options: Vec::new(),
+        tax_amount: Decimal::ZERO,
+        status: QuoteStatus::Sent,
+        converted_invoice_ids: Vec::new(),
+        converted_so_id: None,
+        approval_token: None,
+        approved_at: None,
+        notes: Some("Priced per 2026 Industrial OEM Price List (PL-MH-OEM-2026). FOB Milwaukee (P100); 350-bar hydrostatic proof test certificates included.".into()),
+    }
+}
+
 pub(crate) fn seed_enterprise_mfg_workspace(
     tenant_dir: &Path,
     slug: &str,
@@ -507,29 +844,8 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         },
     ];
 
-    let customer = CustomerRecord {
-        id: CustomerId::new("C-NORTHSTAR"),
-        company: company.clone(),
-        code: "C-NORTHSTAR".to_string(),
-        name: "Northstar Heavy Equipment Inc.".to_string(),
-        email: Some("supplychain@northstarheavy.example".to_string()),
-        phone: Some("414-555-0190".to_string()),
-        sms_opt_in: false,
-        billing_address: None,
-        shipping_address: None,
-        payment_terms_days: 45,
-        credit_limit: Some(dec("250000")),
-        tax_exempt: true,
-        exemption_cert_no: Some("WI-OEM-77201".to_string()),
-        saved_payment_ref: None,
-        properties: Vec::new(),
-        credit_hold: false,
-        delivery_block: None,
-        billing_block: None,
-        contacts: Vec::new(),
-        customer_tier: None,
-        price_list_id: None,
-    };
+    let customers = build_enterprise_customers(company);
+    let sample_quote = build_sample_valve_quote(company, today, &cad_file.file_id);
     let vendor = VendorRecord {
         id: VendorId::new("V-FORGE"),
         company: company.clone(),
@@ -1047,11 +1363,15 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         components: wo_components,
     };
 
+    let valve_family = build_valve_configurator_family(company, &p100, &wcs, &cad_file.file_id)?;
+
     db.with_writer_tx(|tx| {
         for p in &plants {
             MasterStore::create(tx, p)?;
         }
-        MasterStore::create(tx, &customer)?;
+        for c in &customers {
+            MasterStore::create(tx, c)?;
+        }
         MasterStore::create(tx, &vendor)?;
         for item in &items {
             MasterStore::create(tx, item)?;
@@ -1068,11 +1388,38 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         for plo in &planned_orders {
             MasterStore::create(tx, plo)?;
         }
+        MasterStore::create(tx, &sample_quote)?;
         MasterStore::create(tx, &po_master)?;
         MasterStore::create(tx, &so_master)?;
         MasterStore::create(tx, &wo_master)?;
         Ok(())
     })?;
+
+    let price_list_ids = seed_enterprise_price_lists(db.as_ref(), company, actor, today)?;
+    let family_ev = EventEnvelope::new(
+        company.clone(),
+        Some(valve_family.plant.clone()),
+        &actor.id,
+        SAMPLE_SEEDER_WRITER,
+        "cpq_family",
+        &valve_family.family_code,
+        "cpq.family_upserted",
+        valve_family
+            .to_json_value()
+            .map_err(|e| ErpError::Validation(e.to_string()))?,
+    );
+    let quote_ev = EventEnvelope::new(
+        company.clone(),
+        None,
+        &actor.id,
+        SAMPLE_SEEDER_WRITER,
+        "quote",
+        &sample_quote.id,
+        "quote.created",
+        serde_json::to_value(&sample_quote)
+            .map_err(|e| ErpError::Storage(format!("serializing sample quote: {e}")))?,
+    );
+    db.append(&[family_ev, quote_ev])?;
 
     let policy = build_ledger_policy_for_items(company, &items);
     let receipts = [
@@ -1260,10 +1607,14 @@ pub(crate) fn seed_enterprise_mfg_workspace(
     Ok((
         json!({
             "plants": ["P100", "P200"],
+            "customers": customers.len(),
             "items": items.len(),
             "boms": boms.len(),
             "work_centers": wcs.len(),
             "planned_orders": planned_orders.len(),
+            "custom_families": [&valve_family.family_code],
+            "price_lists": price_list_ids,
+            "sample_quote": &sample_quote.id,
             "purchase_order": "PO-MH-5001",
             "sales_order": "SO-MH-8001",
             "work_order": "WO-MH-3001",
@@ -1390,7 +1741,7 @@ mod tests {
 
     #[test]
     fn enterprise_mfg_seed_populates_german_vendor_address_and_authentic_po_signer() {
-        use bomcad_erp_core::{EventFilter, EventStore};
+        use bomcad_erp_core::EventFilter;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let tenant_dir = tmp.path().join("midwest-hydraulics-owner");
@@ -1451,5 +1802,115 @@ mod tests {
             approved.payload.get("approved_by").and_then(Value::as_str),
             Some("Purchasing Operations")
         );
+    }
+
+    #[test]
+    fn enterprise_mfg_seed_populates_commercial_configurator_price_lists_quote_and_contacts() {
+        use bomcad_erp_core::Role;
+        use bomcad_master::ListQuery;
+        use bomcad_sales::orders_service::SalesOrdersCaller;
+        use bomcad_sales::orders_service::quotes::{
+            ListSalesQuotesQuery, QuotePdfQuery, list_quotes, render_quote_pdf_bytes,
+        };
+        use bomcad_sales::workbench::{
+            ConfigureVariantRequest, WorkbenchCaller, configure_variant, get_custom_family,
+            list_custom_families, list_price_lists,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tenant_dir = tmp.path().join("midwest-commercial");
+        fs::create_dir_all(&tenant_dir).expect("tenant dir");
+        let db = Arc::new(TenantDb::open(tenant_dir.join("workspace.sqlite")).expect("tenant db"));
+        let spec = resolve_sample_spec("enterprise_mfg").expect("spec");
+        let today = Utc::now().date_naive();
+        seed_sample_workspace_db(
+            spec, "midwest-commercial", &tenant_dir, None, &db, spec.default_legal_name,
+            "owner-1", "Kelly Engineer", Some(today),
+        ).expect("seed enterprise_mfg");
+
+        let company = CompanyCode::new("MH01");
+        let cad = db.list_tenant_files(&company, Some("MHC-VALVE-ASSY")).expect("list files")
+            .into_iter().find(|f| f.filename == "mhc-valve-assy.mesh").expect("seeded valve mesh");
+        let shari = Actor {
+            id: "shari-sales".into(),
+            display_name: "Shari Sales".into(),
+            roles: vec![Role::SalesRep],
+            allowed_companies: vec![company.clone()],
+            allowed_plants: Vec::new(),
+        };
+        let wb_caller = WorkbenchCaller { actor: &shari, display_name: "Shari Sales", is_agent: false };
+        let orders_caller = SalesOrdersCaller { actor: &shari, is_agent: false };
+
+        let families = list_custom_families(db.as_ref(), &wb_caller, Some("MH01")).expect("list families");
+        assert!(families["count"].as_u64().unwrap_or(0) >= 1);
+        let fam_detail = get_custom_family(db.as_ref(), "midwest-commercial", &wb_caller, "MHC-VLV-CFG", Some("MH01"))
+            .expect("get MHC-VLV-CFG");
+        assert_eq!(fam_detail["cad_file_id"].as_str(), Some(cad.file_id.as_str()));
+
+        let configured = configure_variant(
+            db.as_ref(), "midwest-commercial", &tenant_dir, &wb_caller,
+            ConfigureVariantRequest {
+                company: Some("MH01".into()),
+                family_id: "MHC-VLV-CFG".into(),
+                selections: None,
+                options: None,
+                qty: Some(dec("10")),
+                customer_id: Some("C-NORTHSTAR".into()),
+            },
+        ).expect("configure MHC-VLV-CFG");
+        assert_eq!(configured["status"], "verified");
+        assert_eq!(configured["cad_file_id"].as_str(), Some(cad.file_id.as_str()));
+        assert_eq!(configured["price_list_id"], "PL-MH-OEM-2026");
+        assert_eq!(configured["applied_discount_pct"], "5");
+        assert!(configured["bom_lines"].as_array().is_some_and(|l| l.len() == 3));
+
+        let invalid = configure_variant(
+            db.as_ref(), "midwest-commercial", &tenant_dir, &wb_caller,
+            ConfigureVariantRequest {
+                company: Some("MH01".into()),
+                family_id: "MHC-VLV-CFG".into(),
+                selections: Some(BTreeMap::from([
+                    ("max_pressure_bar".into(), json!(350)),
+                    ("seal_kit".into(), json!("Buna-N")),
+                ])),
+                options: None,
+                qty: Some(Decimal::ONE),
+                customer_id: None,
+            },
+        ).expect("evaluate invalid pressure/seal combo");
+        assert_eq!(invalid["status"], "invalid_constraints");
+
+        let lists = list_price_lists(db.as_ref(), &wb_caller, Some("MH01")).expect("price lists");
+        assert!(lists["count"].as_u64().unwrap_or(0) >= 2);
+        let catalog = SalesMasterCatalog::rebuild_from_store(db.as_ref(), Some(&company)).expect("catalog");
+        let oem_pl = catalog.price_lists.get("PL-MH-OEM-2026").expect("OEM price list");
+        assert!(oem_pl.is_effective_on(today) && oem_pl.entries.contains_key(&PartId::new("MHC-VALVE-ASSY")));
+        assert!(catalog.price_lists.get("PL-MH-DIST-2026").is_some_and(|p| p.is_effective_on(today)));
+
+        let quotes_out = list_quotes(
+            db.as_ref(), orders_caller,
+            ListSalesQuotesQuery { company: Some("MH01".into()), customer_id: None },
+        ).expect("list quotes");
+        let quotes = quotes_out.data["quotes"].as_array().expect("quotes array");
+        let q = quotes.iter().find(|q| q["id"] == "QT-MH-2026-01").expect("sample quote");
+        assert_eq!(q["lifecycle_status"], "sent");
+        let valid_until = NaiveDate::parse_from_str(q["valid_until"].as_str().expect("valid_until"), "%Y-%m-%d").expect("date");
+        assert!(valid_until > today);
+        let (pdf_bytes, _) = render_quote_pdf_bytes(
+            db.as_ref(), orders_caller, "QT-MH-2026-01", QuotePdfQuery { company: Some("MH01".into()) },
+        ).expect("render sample quote PDF");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        let customers = db
+            .with_reader(|conn| MasterStore::list::<CustomerRecord>(conn, &ListQuery { company: Some("MH01".into()), ..Default::default() }))
+            .expect("list customers").items;
+        let total_contacts: usize = customers.iter().map(|c| c.data.contacts.len()).sum();
+        assert!(total_contacts >= 4);
+        assert!(customers.iter().flat_map(|c| &c.data.contacts).all(|ct| {
+            !ct.name.is_empty()
+                && ct.role.as_deref().is_some_and(|r| !r.is_empty())
+                && ct.email.as_deref().is_some_and(|e| e.contains('@') && !e.contains("example.com"))
+                && ct.phone.as_deref().is_some_and(|p| !p.is_empty())
+        }));
     }
 }

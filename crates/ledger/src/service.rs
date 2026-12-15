@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use bomcad_erp_core::{
@@ -21,7 +21,7 @@ pub struct LedgerService;
 
 type BuiltMovement = (
     StockEventPayload,
-    Option<JournalEntry>,
+    Option<Vec<JournalLine>>,
     Option<(AccountCode, Money)>,
 );
 
@@ -336,6 +336,7 @@ impl LedgerService {
             journal_event_id_override,
             stock_aggregate_id,
             stock_expected_version,
+            &[],
         )
     }
 
@@ -350,6 +351,7 @@ impl LedgerService {
         journal_event_id_override: Option<EventId>,
         stock_aggregate_id: String,
         stock_expected_version: u64,
+        reserved_je_ids: &[String],
     ) -> ErpResult<PreparedMovement> {
         if movement.movement_type == MovementType::Reversal {
             return Err(ErpError::Validation(
@@ -496,7 +498,7 @@ impl LedgerService {
             None
         };
 
-        let (payload, journal_entry, variance) = match movement.movement_type {
+        let (payload, journal_lines, variance) = match movement.movement_type {
             MovementType::GoodsReceiptPo => Self::build_goods_receipt_po(
                 ledger,
                 &part_cfg,
@@ -508,7 +510,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::GoodsIssueToOrder => Self::build_goods_issue_to_order(
                 ledger,
@@ -517,9 +518,7 @@ impl LedgerService {
                 base_qty,
                 func_ccy,
                 occurred_at,
-                stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::GoodsReceiptFromOrder => Self::build_goods_receipt_from_order(
                 ledger,
@@ -532,7 +531,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::ByProductReceipt531 => Self::build_by_product_receipt_531(
                 ledger,
@@ -545,7 +543,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::StorageTransfer => Self::build_storage_transfer(
                 ledger,
@@ -556,7 +553,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::PlantTransfer => Self::build_plant_transfer(
                 ledger,
@@ -567,7 +563,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::StoShip => Self::build_sto_ship(
                 ledger,
@@ -578,7 +573,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::StoReceive => Self::build_intracompany_sto_receive(
                 ledger,
@@ -589,7 +583,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::SalesDelivery => Self::build_sales_delivery(
                 ledger,
@@ -598,9 +591,7 @@ impl LedgerService {
                 base_qty,
                 func_ccy,
                 occurred_at,
-                stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::Scrap => Self::build_scrap(
                 ledger,
@@ -609,9 +600,7 @@ impl LedgerService {
                 base_qty,
                 func_ccy,
                 occurred_at,
-                stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::CycleCountAdjustment => Self::build_cycle_count(
                 ledger,
@@ -624,7 +613,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::MoveToQuarantine => Self::build_move_to_quarantine(
                 ledger,
@@ -635,7 +623,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::ReleaseFromQuarantine => Self::build_release_from_quarantine(
                 ledger,
@@ -646,7 +633,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::Reserve => Self::build_reserve(
                 ledger,
@@ -671,7 +657,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::ReceiveFromSubcontractor => Self::build_receive_from_subcontractor(
                 ledger,
@@ -684,7 +669,6 @@ impl LedgerService {
                 occurred_at,
                 stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::LandedCostCapitalization => Self::build_landed_cost_capitalization(
                 ledger,
@@ -693,13 +677,33 @@ impl LedgerService {
                 tx_ccy,
                 func_ccy,
                 fx_rate,
-                stock_event_id,
                 journal_event_id,
-                actor,
             )?,
             MovementType::StandardCostRevaluation | MovementType::Reversal => {
                 unreachable!("handled above")
             }
+        };
+
+        let journal_entry = match journal_lines {
+            Some(lines) => {
+                let voucher_id = next_sequential_journal_id(
+                    store,
+                    &[ledger],
+                    reserved_je_ids,
+                    "JE",
+                    movement.posting_date,
+                )?;
+                Some(make_journal_entry(
+                    voucher_id,
+                    &movement.company,
+                    movement.posting_date,
+                    &movement.reference,
+                    stock_event_id,
+                    &actor.id,
+                    lines,
+                ))
+            }
+            None => None,
         };
 
         ensure_not_backdated_before_active_mr21(ledger, &payload, movement.posting_date)?;
@@ -829,6 +833,7 @@ impl LedgerService {
                 None,
                 stock_aggregate_id.clone(),
                 stock_expected_version,
+                &journal_ids,
             )?;
             for ev in &prepared_ship.events {
                 sender_ledger.apply_envelope(ev)?;
@@ -903,6 +908,7 @@ impl LedgerService {
                         recv_req,
                         base_qty,
                         recv_occurred_at,
+                        &journal_ids,
                     )?;
                 for ev in &ic_events {
                     sender_ledger.apply_envelope(ev)?;
@@ -924,6 +930,7 @@ impl LedgerService {
                     None,
                     stock_aggregate_id.clone(),
                     stock_expected_version,
+                    &journal_ids,
                 )?;
                 for ev in &prepared_recv.events {
                     sender_ledger.apply_envelope(ev)?;
@@ -1039,8 +1046,13 @@ impl LedgerService {
             );
         }
 
-        let prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
-        let appended = store.append(&prepared.events)?;
+        let mut prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
+        let appended = append_with_unique_journal_ids(
+            store,
+            &mut prepared.events,
+            prepared.journal_entry.as_mut(),
+            "JE",
+        )?;
         let stock_events = appended
             .iter()
             .filter(|e| e.aggregate_type == "stock")
@@ -1314,11 +1326,14 @@ impl LedgerService {
             je_lines.push(var_line);
         }
 
-        let (journal_event_id, journal_entry) = if je_lines.is_empty() {
+        let (journal_event_id, mut journal_entry) = if je_lines.is_empty() {
             (None, None)
         } else {
             let je_id = EventId::now();
+            let voucher_id =
+                next_sequential_journal_id(store, &[&ledger], &[], "JE", cmd.posting_date)?;
             let je = make_journal_entry(
+                voucher_id,
                 &cmd.company,
                 cmd.posting_date,
                 &cmd.reference,
@@ -1404,7 +1419,12 @@ impl LedgerService {
             batch.push(je_env);
         }
 
-        let appended = store.append(&batch)?;
+        let appended = append_with_unique_journal_ids(
+            store,
+            &mut batch,
+            journal_entry.as_mut(),
+            "JE",
+        )?;
         let stock_events = appended
             .iter()
             .filter(|e| e.aggregate_type == "stock")
@@ -1469,6 +1489,7 @@ impl LedgerService {
         let mut batch: Vec<EventEnvelope> = Vec::new();
         let mut primary_rev_id = EventId::now();
         let mut primary_rev_je: Option<JournalEntry> = None;
+        let mut reserved_rev_je_ids: Vec<String> = Vec::new();
 
         for (idx, (ev, payload)) in targets.iter().enumerate() {
             Authorizer::check(actor, Permission::PostStock, &ev.company, ev.plant.as_ref())?;
@@ -1620,8 +1641,16 @@ impl LedgerService {
                 })?;
                 let orig_je: JournalEntry = serde_json::from_value(orig_je_ev.payload.clone())?;
                 let je_event_id = EventId::now();
+                let rev_voucher_id = next_sequential_journal_id(
+                    store,
+                    &[&ledger],
+                    &reserved_rev_je_ids,
+                    "JE-REV",
+                    posting_date,
+                )?;
+                reserved_rev_je_ids.push(rev_voucher_id.clone());
                 let mut rev_je = orig_je.reversal(
-                    format!("JE-REV-{rev_stock_id}"),
+                    rev_voucher_id,
                     posting_date,
                     actor.id.clone(),
                 );
@@ -1715,7 +1744,12 @@ impl LedgerService {
             }
         }
 
-        let appended = store.append(&batch)?;
+        let appended = append_with_unique_journal_ids(
+            store,
+            &mut batch,
+            primary_rev_je.as_mut(),
+            "JE-REV",
+        )?;
         let stock_events = appended
             .iter()
             .filter(|e| e.aggregate_type == "stock")
@@ -1754,7 +1788,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -1905,15 +1938,6 @@ impl LedgerService {
             "Purchase price variance",
         );
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let (var_acct, var_amt, var_out) = variance_fields(
             accounts::PURCHASE_PRICE_VARIANCE,
             rv.variance_func,
@@ -1950,7 +1974,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1961,9 +1985,7 @@ impl LedgerService {
         base_qty: Qty,
         func_ccy: Currency,
         _occurred_at: DateTime<Utc>,
-        stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if !m.bucket.can_issue_or_deliver() {
             return Err(ErpError::Validation(format!(
@@ -2106,15 +2128,6 @@ impl LedgerService {
             );
         }
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let (var_acct, var_amt, var_out) =
             variance_fields(accounts::MFG_USAGE_VARIANCE, usage_var, func_ccy);
 
@@ -2148,7 +2161,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2163,7 +2176,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -2273,15 +2285,6 @@ impl LedgerService {
             &format!("Mfg usage variance {order_id}"),
         );
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let (var_acct, var_amt, var_out) =
             variance_fields(accounts::MFG_USAGE_VARIANCE, rv.variance_func, func_ccy);
 
@@ -2315,7 +2318,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     /// SAP `531` — By-product / co-product receipt from a production order (e.g. machining swarf
@@ -2333,7 +2336,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -2441,15 +2443,6 @@ impl LedgerService {
             &format!("By-product valuation variance 531 {order_id}"),
         );
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let (var_acct, var_amt, var_out) =
             variance_fields(accounts::MFG_USAGE_VARIANCE, rv.variance_func, func_ccy);
 
@@ -2483,7 +2476,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2496,7 +2489,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if let Some(dp) = &m.dest_plant
             && dp != &m.plant
@@ -2568,7 +2560,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -2582,7 +2573,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         let dest_plant = m.dest_plant.clone().ok_or_else(|| {
             ErpError::Validation("PlantTransfer (301) requires dest_plant".into())
@@ -2649,7 +2639,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -2663,7 +2652,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if !m.bucket.can_issue_or_deliver() {
             return Err(ErpError::Validation(format!(
@@ -2711,7 +2699,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -2725,7 +2712,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         let src_plant = m.source_plant.clone().unwrap_or_else(|| m.plant.clone());
         let src_loc = m
@@ -2779,7 +2765,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -2801,7 +2786,7 @@ impl LedgerService {
             ErpError::Validation("intercompany StoReceive requires partner_company".into())
         })?;
         let sender_ledger = StockLedger::project(store, &sender_co)?;
-        let (batch, recv_stock_id, recv_je, inv_value, var_out) =
+        let (mut batch, recv_stock_id, mut recv_je, inv_value, var_out) =
             Self::prepare_intercompany_sto_receive_on_ledgers(
                 store,
                 actor,
@@ -2812,9 +2797,15 @@ impl LedgerService {
                 m,
                 base_qty,
                 recv_occurred_at,
+                &[],
             )?;
 
-        let appended = store.append(&batch)?;
+        let appended = append_with_unique_journal_ids(
+            store,
+            &mut batch,
+            Some(&mut recv_je),
+            "JE",
+        )?;
         let stock_events = appended
             .iter()
             .filter(|e| e.aggregate_type == "stock")
@@ -2848,6 +2839,7 @@ impl LedgerService {
         m: MovementRequest,
         base_qty: Qty,
         recv_occurred_at: DateTime<Utc>,
+        reserved_je_ids: &[String],
     ) -> ErpResult<(
         Vec<EventEnvelope>,
         EventId,
@@ -3039,7 +3031,17 @@ impl LedgerService {
             &format!("IC payable to {sender_co} {}", m.reference),
             "IC STO purchase price variance",
         );
+        let mut local_reserved = reserved_je_ids.to_vec();
+        let recv_voucher_id = next_sequential_journal_id(
+            store,
+            &[sender_ledger, recv_ledger],
+            &local_reserved,
+            "JE",
+            m.posting_date,
+        )?;
+        local_reserved.push(recv_voucher_id.clone());
         let recv_je = make_journal_entry(
+            recv_voucher_id,
             &m.company,
             m.posting_date,
             &m.reference,
@@ -3093,7 +3095,15 @@ impl LedgerService {
                 .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
             );
         }
+        let sender_voucher_id = next_sequential_journal_id(
+            store,
+            &[sender_ledger, recv_ledger],
+            &local_reserved,
+            "JE",
+            m.posting_date,
+        )?;
         let sender_je = make_journal_entry(
+            sender_voucher_id,
             &sender_co,
             m.posting_date,
             &m.reference,
@@ -3263,9 +3273,7 @@ impl LedgerService {
         base_qty: Qty,
         func_ccy: Currency,
         _occurred_at: DateTime<Utc>,
-        stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if !m.bucket.can_issue_or_deliver() {
             return Err(ErpError::Validation(format!(
@@ -3344,15 +3352,6 @@ impl LedgerService {
             );
         }
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let payload = StockEventPayload {
             movement_type: MovementType::SalesDelivery,
             sap_code: "601".to_string(),
@@ -3383,7 +3382,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), None))
+        Ok((payload, Some(lines), None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3394,9 +3393,7 @@ impl LedgerService {
         base_qty: Qty,
         func_ccy: Currency,
         _occurred_at: DateTime<Utc>,
-        stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -3470,15 +3467,6 @@ impl LedgerService {
             );
         }
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let (var_acct, var_amt, var_out) =
             variance_fields(accounts::SCRAP_CYCLE_VARIANCE, dep.total_value, func_ccy);
 
@@ -3512,7 +3500,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3527,7 +3515,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -3647,15 +3634,6 @@ impl LedgerService {
             .with_part(Some(m.part_id.clone()), m.lot_id.clone());
             cr.cost_center = m.cost_center.clone();
 
-            let je = make_journal_entry(
-                &m.company,
-                m.posting_date,
-                &m.reference,
-                stock_event_id,
-                &actor.id,
-                vec![dr, cr],
-            );
-
             let (var_acct, var_amt, var_out) =
                 variance_fields(accounts::SCRAP_CYCLE_VARIANCE, -gain_val, func_ccy);
 
@@ -3689,7 +3667,7 @@ impl LedgerService {
                 reason: m.reason.clone(),
             };
 
-            Ok((payload, Some(je), var_out))
+            Ok((payload, Some(vec![dr, cr]), var_out))
         } else {
             // SAP 702: Inventory shrinkage / shortage
             let abs_qty = base_qty.value.abs();
@@ -3744,15 +3722,6 @@ impl LedgerService {
                 );
             }
 
-            let je = make_journal_entry(
-                &m.company,
-                m.posting_date,
-                &m.reference,
-                stock_event_id,
-                &actor.id,
-                lines,
-            );
-
             let (var_acct, var_amt, var_out) =
                 variance_fields(accounts::SCRAP_CYCLE_VARIANCE, dep.total_value, func_ccy);
 
@@ -3786,7 +3755,7 @@ impl LedgerService {
                 reason: m.reason.clone(),
             };
 
-            Ok((payload, Some(je), var_out))
+            Ok((payload, Some(lines), var_out))
         }
     }
 
@@ -3800,7 +3769,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -3852,7 +3820,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -3866,7 +3833,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if !matches!(m.bucket, StockBucket::Quarantine) {
             return Err(ErpError::Validation(format!(
@@ -3926,7 +3892,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -4082,7 +4047,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         let dep = deplete_stock(
             ledger,
@@ -4220,15 +4184,6 @@ impl LedgerService {
             );
         }
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let payload = StockEventPayload {
             movement_type,
             sap_code: sap_code.to_string(),
@@ -4259,7 +4214,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), None))
+        Ok((payload, Some(lines), None))
     }
 
     /// SAP `541`: Transfers components/WIP from plant inventory (`1300`/`1310`/`1320`/`1330`)
@@ -4274,7 +4229,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if !m.bucket.can_issue_or_deliver() {
             return Err(ErpError::Validation(format!(
@@ -4342,7 +4296,6 @@ impl LedgerService {
             occurred_at,
             stock_event_id,
             journal_event_id,
-            actor,
         )
     }
 
@@ -4362,7 +4315,6 @@ impl LedgerService {
         occurred_at: DateTime<Utc>,
         stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         let vendor_id = match &m.bucket {
             StockBucket::AtSubcontractor { vendor_id } if !vendor_id.trim().is_empty() => {
@@ -4720,14 +4672,6 @@ impl LedgerService {
             }
         }
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
         let (var_acct, var_amt, var_out) =
             variance_fields(accounts::PURCHASE_PRICE_VARIANCE, variance_func, func_ccy);
 
@@ -4761,7 +4705,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), var_out))
+        Ok((payload, Some(lines), var_out))
     }
 
     /// Capitalizes landed cost charges (freight, customs brokerage, Section 301 tariffs) onto open
@@ -4775,9 +4719,7 @@ impl LedgerService {
         tx_ccy: Currency,
         func_ccy: Currency,
         fx_rate: Decimal,
-        stock_event_id: EventId,
         journal_event_id: Option<EventId>,
-        actor: &Actor,
     ) -> ErpResult<BuiltMovement> {
         if matches!(
             m.bucket,
@@ -4942,15 +4884,6 @@ impl LedgerService {
         cr.functional_credit = amount_func;
         lines.push(cr);
 
-        let je = make_journal_entry(
-            &m.company,
-            m.posting_date,
-            &m.reference,
-            stock_event_id,
-            &actor.id,
-            lines,
-        );
-
         let payload = StockEventPayload {
             movement_type: MovementType::LandedCostCapitalization,
             sap_code: "LC-CAP".to_string(),
@@ -4981,7 +4914,7 @@ impl LedgerService {
             reason: m.reason.clone(),
         };
 
-        Ok((payload, Some(je), None))
+        Ok((payload, Some(lines), None))
     }
 }
 
@@ -6049,7 +5982,128 @@ fn build_receipt_journal_lines(
     lines
 }
 
+fn parse_sequential_voucher_seq(id: &str, year_prefix: &str) -> Option<u64> {
+    let suffix = id.strip_prefix(year_prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok()
+}
+
+fn max_voucher_seq_in_store(
+    store: &dyn EventStore,
+    extra_ledgers: &[&StockLedger],
+    extra_ids: &[String],
+    year_prefix: &str,
+) -> ErpResult<u64> {
+    let mut max_seq = 0u64;
+    let journal_events = store.query(&EventFilter {
+        aggregate_type: Some("journal".to_string()),
+        ..Default::default()
+    })?;
+    for ev in &journal_events {
+        if let Some(seq) = parse_sequential_voucher_seq(&ev.aggregate_id, year_prefix) {
+            max_seq = max_seq.max(seq);
+        }
+        if let Some(id) = ev.payload.get("id").and_then(|v| v.as_str())
+            && let Some(seq) = parse_sequential_voucher_seq(id, year_prefix)
+        {
+            max_seq = max_seq.max(seq);
+        }
+    }
+    for ledger in extra_ledgers {
+        for je in ledger.journal_entries() {
+            if let Some(seq) = parse_sequential_voucher_seq(&je.id, year_prefix) {
+                max_seq = max_seq.max(seq);
+            }
+        }
+    }
+    for id in extra_ids {
+        if let Some(seq) = parse_sequential_voucher_seq(id, year_prefix) {
+            max_seq = max_seq.max(seq);
+        }
+    }
+    Ok(max_seq)
+}
+
+fn next_sequential_journal_id(
+    store: &dyn EventStore,
+    extra_ledgers: &[&StockLedger],
+    extra_ids: &[String],
+    prefix: &str,
+    posting_date: NaiveDate,
+) -> ErpResult<String> {
+    let year_prefix = format!("{prefix}-{}-", posting_date.year());
+    let next_seq = max_voucher_seq_in_store(store, extra_ledgers, extra_ids, &year_prefix)? + 1;
+    Ok(format!("{year_prefix}{next_seq:04}"))
+}
+
+fn append_with_unique_journal_ids(
+    store: &dyn EventStore,
+    events: &mut [EventEnvelope],
+    mut primary_je: Option<&mut JournalEntry>,
+    prefix: &str,
+) -> ErpResult<Vec<EventEnvelope>> {
+    let journal_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ev)| (ev.aggregate_type == "journal").then_some(i))
+        .collect();
+    if journal_indices.is_empty() {
+        return store.append(events);
+    }
+
+    const MAX_ATTEMPTS: usize = 128;
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = if journal_indices.len() == 1 {
+            let je_id = events[journal_indices[0]].aggregate_id.clone();
+            store.append_expected("journal", &je_id, 0, events)
+        } else {
+            let ids: Vec<String> = journal_indices
+                .iter()
+                .map(|&i| events[i].aggregate_id.clone())
+                .collect();
+            let expected: Vec<(&str, &str, u64)> =
+                ids.iter().map(|id| ("journal", id.as_str(), 0)).collect();
+            store.append_expected_all(&expected, events)
+        };
+
+        match res {
+            Ok(appended) => return Ok(appended),
+            Err(ErpError::ConcurrencyConflict { aggregate, .. })
+                if aggregate.starts_with("journal:") && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                let mut reserved: Vec<String> = journal_indices
+                    .iter()
+                    .map(|&i| events[i].aggregate_id.clone())
+                    .collect();
+                for &idx in &journal_indices {
+                    let old_id = events[idx].aggregate_id.clone();
+                    let mut je: JournalEntry = serde_json::from_value(events[idx].payload.clone())?;
+                    let new_id =
+                        next_sequential_journal_id(store, &[], &reserved, prefix, je.posting_date)?;
+                    reserved.push(new_id.clone());
+                    je.id = new_id.clone();
+                    events[idx].aggregate_id = new_id.clone();
+                    events[idx].payload = serde_json::to_value(&je)?;
+                    if let Some(target) = primary_je.as_mut()
+                        && target.id == old_id
+                    {
+                        target.id = new_id;
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(ErpError::Storage(
+        "exhausted voucher sequence retries for journal posting".into(),
+    ))
+}
+
 fn make_journal_entry(
+    id: String,
     company: &CompanyCode,
     posting_date: NaiveDate,
     reference: &str,
@@ -6058,7 +6112,7 @@ fn make_journal_entry(
     lines: Vec<JournalLine>,
 ) -> JournalEntry {
     JournalEntry {
-        id: format!("JE-{source_event_id}"),
+        id,
         company: company.clone(),
         posting_date,
         document_date: posting_date,
@@ -6245,5 +6299,217 @@ mod special_stock_tests {
         assert_eq!(recon.subledger_stock_value, Decimal::from(375));
         assert_eq!(recon.gl_inventory_total, Decimal::from(375));
         assert_eq!(recon.difference, Decimal::ZERO);
+    }
+
+    #[test]
+    fn stock_movements_emit_sequential_voucher_ids_and_clean_reversals() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("test-admin");
+        let company = CompanyCode::from("US01");
+        let plant = PlantId::from("P100");
+        let part = PartId::from("SPOOL-01");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let d1 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 6, 16).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+
+        let gr = LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                "RAW",
+                part.clone(),
+                Qty::each(20),
+                Decimal::from(50),
+                d1,
+                "PO-1001",
+            ),
+        )
+        .unwrap();
+        assert_eq!(gr.journal_entry.as_ref().unwrap().id, "JE-2026-0001");
+        assert_eq!(gr.journal_events[0].aggregate_id, "JE-2026-0001");
+
+        let qrn = LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::move_to_quarantine(
+                company.clone(),
+                plant.clone(),
+                "RAW",
+                part.clone(),
+                Qty::each(5),
+                d2,
+                "NCR-2026-0001",
+            ),
+        )
+        .unwrap();
+        assert_eq!(qrn.journal_entry.as_ref().unwrap().id, "JE-2026-0002");
+        assert_eq!(qrn.journal_events[0].aggregate_id, "JE-2026-0002");
+
+        let rel = LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::release_from_quarantine(
+                company.clone(),
+                plant.clone(),
+                "RAW",
+                part.clone(),
+                Qty::each(3),
+                d3,
+                "NCR-2026-0001",
+            ),
+        )
+        .unwrap();
+        assert_eq!(rel.journal_entry.as_ref().unwrap().id, "JE-2026-0003");
+
+        let rev = LedgerService::reverse_movement(
+            &store,
+            &actor,
+            rel.stock_event_id,
+            "reopen quarantine",
+            d4,
+        )
+        .unwrap();
+        assert_eq!(rev.journal_entry.as_ref().unwrap().id, "JE-REV-2026-0001");
+        assert_eq!(rev.journal_events[0].aggregate_id, "JE-REV-2026-0001");
+    }
+
+    #[test]
+    fn voucher_sequence_advances_past_existing_and_resets_per_year() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("test-admin");
+        let company = CompanyCode::from("US01");
+        let plant = PlantId::from("P100");
+        let part = PartId::from("SPOOL-02");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let d2026 = NaiveDate::from_ymd_opt(2026, 8, 10).unwrap();
+        let d2027 = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+
+        for (je_id, dt) in [
+            ("JE-2026-0041", d2026),
+            ("JE-2026-SALE", d2026),
+            ("JE-01a2770b-4e8c-7f12-9b3a-5c6d7e8f9012", d2026),
+            ("JE-2025-0099", NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
+        ] {
+            let je = JournalEntry {
+                id: je_id.to_string(),
+                company: company.clone(),
+                posting_date: dt,
+                document_date: dt,
+                period: FiscalPeriod::from_date(dt),
+                reference: "SEED".to_string(),
+                source_event_id: None,
+                reverses_entry_id: None,
+                lines: vec![
+                    JournalLine::debit(accounts::CASH, Decimal::from(10), Currency::USD, "dr"),
+                    JournalLine::credit(
+                        accounts::PRODUCT_REVENUE,
+                        Decimal::from(10),
+                        Currency::USD,
+                        "cr",
+                    ),
+                ],
+                posted_by: actor.id.clone(),
+            };
+            let env = EventEnvelope::new(
+                company.clone(),
+                Some(plant.clone()),
+                actor.id.clone(),
+                "test-seed",
+                "journal",
+                je.id.clone(),
+                "journal.posted",
+                serde_json::to_value(&je).unwrap(),
+            );
+            store.append(&[env]).unwrap();
+        }
+
+        let gr2026 = LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company.clone(),
+                plant.clone(),
+                "RAW",
+                part.clone(),
+                Qty::each(4),
+                Decimal::from(25),
+                d2026,
+                "PO-2026",
+            ),
+        )
+        .unwrap();
+        assert_eq!(gr2026.journal_entry.as_ref().unwrap().id, "JE-2026-0042");
+
+        let gr2027 = LedgerService::post_movement(
+            &store,
+            &actor,
+            &policy,
+            MovementRequest::goods_receipt_po(
+                company,
+                plant,
+                "RAW",
+                part,
+                Qty::each(4),
+                Decimal::from(25),
+                d2027,
+                "PO-2027",
+            ),
+        )
+        .unwrap();
+        assert_eq!(gr2027.journal_entry.as_ref().unwrap().id, "JE-2027-0001");
+    }
+
+    #[test]
+    fn concurrent_stock_movements_allocate_distinct_sequential_vouchers() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let store = Arc::new(InMemoryEventStore::new());
+        let policy = Arc::new(LedgerPolicy::new(Currency::USD));
+        let actor = Arc::new(Actor::system_admin("concurrent-admin"));
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let store = Arc::clone(&store);
+            let policy = Arc::clone(&policy);
+            let actor = Arc::clone(&actor);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let res = LedgerService::post_movement(
+                    &*store,
+                    &actor,
+                    &policy,
+                    MovementRequest::goods_receipt_po(
+                        "US01",
+                        "P100",
+                        "RAW",
+                        format!("CONC-PART-{t}"),
+                        Qty::each(2),
+                        Decimal::from(10),
+                        date,
+                        format!("PO-CONC-{t}"),
+                    ),
+                )
+                .unwrap();
+                res.journal_entry.unwrap().id
+            }));
+        }
+
+        let mut ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        ids.sort();
+        let expected: Vec<String> = (1..=threads).map(|n| format!("JE-2026-{n:04}")).collect();
+        assert_eq!(ids, expected);
     }
 }
