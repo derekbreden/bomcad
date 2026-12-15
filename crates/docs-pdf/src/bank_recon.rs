@@ -36,7 +36,7 @@ pub struct BankReconPdfDoc {
     pub branding: CompanyBranding,
     pub account_code: String,
     pub account_name: String,
-    pub statement_period_start: NaiveDate,
+    pub statement_period_start: Option<NaiveDate>,
     pub statement_period_end: NaiveDate,
     pub currency: Currency,
     /// Whether a bank statement for the period is on file; without one there is nothing to
@@ -153,11 +153,13 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             "account_code cannot be empty".into(),
         ));
     }
-    if data.statement_period_end < data.statement_period_start {
-        return Err(PdfError::InvalidInput(format!(
-            "statement_period_end ({}) cannot precede statement_period_start ({})",
-            data.statement_period_end, data.statement_period_start
-        )));
+    if data
+        .statement_period_start
+        .is_some_and(|start| start > data.statement_period_end)
+    {
+        return Err(PdfError::InvalidInput(
+            "The statement ends before its start date.".into(),
+        ));
     }
 
     let page_size = if data.page_size_a4 {
@@ -229,13 +231,11 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     } else {
         BadgeStyle::Fail
     };
-    let subtitle = format!(
-        "Account {} ({}) · Statement Period {} to {}",
-        data.account_name,
-        data.account_code,
-        data.statement_period_start,
-        data.statement_period_end
-    );
+    let period = match data.statement_period_start {
+        Some(start) => format!("{start} to {}", data.statement_period_end),
+        None => format!("Through {}", data.statement_period_end),
+    };
+    let subtitle = format!("{} ({}) · {period}", data.account_name, data.account_code,);
 
     doc.draw_header_banner(
         "BANK RECONCILIATION REPORT",
@@ -314,13 +314,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             "Account",
             format!("{} — {}", data.account_code, data.account_name),
         ),
-        (
-            "Statement Period",
-            format!(
-                "{} to {}",
-                data.statement_period_start, data.statement_period_end
-            ),
-        ),
+        ("Statement Period", period),
         ("Beginning Balance", statement_amount(data.statement_beginning_balance)),
         ("Ending Balance", statement_amount(data.statement_ending_balance)),
         ("Register Balance", fmt_ccy(data.register_balance)),
@@ -410,10 +404,16 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     ];
     doc.draw_table(&sum_cols, &sum_rows);
 
-    // 2. Cleared Deposits & Credits.
+    let items = |n: usize| {
+        if n == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{n} items")
+        }
+    };
     doc.draw_section_heading(&format!(
-        "Cleared Deposits & Credits ({} items · {})",
-        data.cleared_deposits.len(),
+        "Cleared Deposits & Credits ({} · {})",
+        items(data.cleared_deposits.len()),
         fmt_ccy(cleared_dep)
     ));
     draw_recon_items_table(
@@ -426,8 +426,8 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
 
     // 3. Cleared Checks & Payments.
     doc.draw_section_heading(&format!(
-        "Cleared Checks & Payments ({} items · {})",
-        data.cleared_payments.len(),
+        "Cleared Checks & Payments ({} · {})",
+        items(data.cleared_payments.len()),
         fmt_ccy(-cleared_pay)
     ));
     draw_recon_items_table(
@@ -440,9 +440,9 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
 
     // 4. Deposits in Transit (positive uncleared inflows).
     doc.draw_section_heading(&format!(
-        "Deposits in Transit as of {} ({} items · {})",
+        "Deposits in Transit as of {} ({} · {})",
         data.statement_period_end,
-        deposits_in_transit.len(),
+        items(deposits_in_transit.len()),
         fmt_ccy(dit_total)
     ));
     draw_recon_items_table(
@@ -455,9 +455,9 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
 
     // 5. Outstanding Checks & Withdrawals (negative uncleared outflows).
     doc.draw_section_heading(&format!(
-        "Outstanding Checks & Withdrawals as of {} ({} items · {})",
+        "Outstanding Checks & Withdrawals as of {} ({} · {})",
         data.statement_period_end,
-        outstanding_checks.len(),
+        items(outstanding_checks.len()),
         fmt_ccy(-oc_total)
     ));
     draw_recon_items_table(
@@ -615,7 +615,7 @@ mod tests {
             branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
             account_code: "1100".into(),
             account_name: "Farm Checking".into(),
-            statement_period_start: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+            statement_period_start: NaiveDate::from_ymd_opt(2025, 1, 1),
             statement_period_end: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
             currency: Currency::USD,
             statement_on_file: false,
@@ -704,7 +704,7 @@ mod tests {
             branding: CompanyBranding::minimal("Callahan Creek Farms LLC"),
             account_code: "1100".into(),
             account_name: "Farm Checking".into(),
-            statement_period_start: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            statement_period_start: NaiveDate::from_ymd_opt(2026, 6, 1),
             statement_period_end: NaiveDate::from_ymd_opt(2026, 6, 30).unwrap(),
             currency: Currency::USD,
             statement_on_file: true,

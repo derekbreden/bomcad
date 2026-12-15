@@ -17,7 +17,6 @@ import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_BANK_LINES } from "../../data/demoWorkspace";
-import { formatStatusLabel } from "../../lib/enumLabels";
 import {
   countOf,
   formatMoney,
@@ -61,9 +60,8 @@ import {
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { FeedReconciliation } from "./components/FeedReconciliation";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
-import { JournalEntrySelect } from "./components/JournalEntrySelect";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
-import { pickDefaultAccount } from "./components/SearchSelect";
+import { AccountSearchSelect, pickDefaultAccount } from "./components/SearchSelect";
 
 interface CoaAccountOption {
   code: string;
@@ -317,7 +315,7 @@ export function BankingReconView() {
 
   // Create & Match (Categorize) drawer state
   const [createMatchLine, setCreateMatchLine] = useState<BankFeedLine | null>(null);
-  const [createMatchCategory, setCreateMatchCategory] = useState(booksDefaults.expenseAccounts[0] ?? "");
+  const [createMatchCategory, setCreateMatchCategory] = useState("");
   const [createMatchMemo, setCreateMatchMemo] = useState("");
   const [saveAsPayeeRule, setSaveAsPayeeRule] = useState(false);
 
@@ -390,7 +388,7 @@ export function BankingReconView() {
 
   useEffect(() => {
     setExtraRegisterEntries([]);
-  }, [activeTenant, registerAccountCode, regFrom, regTo, regSearch, regIncludeReversed]);
+  }, [activeTenant, activeTab, registerAccountCode, regFrom, regTo, regSearch, regIncludeReversed]);
 
   const registerQuery = useQuery({
     queryKey: [
@@ -412,7 +410,7 @@ export function BankingReconView() {
         order: "desc",
         limit: 200,
       }),
-    enabled: liveAuthenticated && (activeTab === "register" || activeTab === "paper"),
+    enabled: liveAuthenticated,
     retry: false,
   });
 
@@ -698,7 +696,7 @@ export function BankingReconView() {
       ? { label: "Reversed", tone: "orange" as const }
       : entry.reverses_entry_id
         ? { label: "Reversal Entry", tone: "amber" as const }
-        : { label: "Posted", tone: "green" as const };
+        : { label: entry.cleared_on ? "Cleared" : "Posted", tone: "green" as const };
     const offsetLines = entry.lines.filter(
       (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
     );
@@ -728,6 +726,7 @@ export function BankingReconView() {
           title: "Transaction Summary",
           items: [
             { label: "Date", value: entry.date, mono: true },
+            ...(entry.cleared_on ? [{ label: "Cleared by", value: formatShortDate(entry.cleared_on, true) }] : []),
             ...(ref !== "—" ? [{ label: "Reference", value: ref, mono: true }] : []),
             { label: "Account", value: `${registerAccountCode}${registerAccountMeta ? ` — ${registerAccountMeta.name}` : ""}` },
             {
@@ -774,6 +773,7 @@ export function BankingReconView() {
   };
 
   const invalidateBankingQueries = async () => {
+    setExtraRegisterEntries([]);
     await queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-checks", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-statements", activeTenant] });
@@ -782,6 +782,7 @@ export function BankingReconView() {
     await queryClient.invalidateQueries({ queryKey: ["books-statement-suggest", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] });
+    await queryClient.invalidateQueries({ queryKey: ["paper-reconcile-history", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["books-accounts", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] });
     await queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] });
@@ -1334,13 +1335,9 @@ export function BankingReconView() {
 
   const openCreateAndMatchDrawer = (line: BankFeedLine) => {
     const suggestion = suggestedCategoryByLineId.get(line.id);
-    const defaultAcct =
-      suggestion?.account ??
-      allCoaAccounts.find((a) => a.code !== line.account && (a.code.startsWith("6") || a.code.startsWith("5")))
-        ?.code ??
-      defaultExpenseCode;
+    const category = allCoaAccounts.find(a => a.code !== line.account && a.code === suggestion?.account);
     setCreateMatchLine(line);
-    setCreateMatchCategory(defaultAcct);
+    setCreateMatchCategory(category?.code ?? "");
     setCreateMatchMemo(suggestion?.memo || line.payee);
     setSaveAsPayeeRule(false);
   };
@@ -1349,8 +1346,8 @@ export function BankingReconView() {
     e.preventDefault();
     if (!createMatchLine) return;
     const cat = createMatchCategory.trim();
-    if (!cat) {
-      pushToast({ tone: "warn", title: "Counterpart GL account code is required" });
+    if (!allCoaAccounts.some(a => a.code === cat && cat !== createMatchLine.account)) {
+      pushToast({ tone: "warn", title: "Choose an account for this transaction." });
       return;
     }
     setSubmitting(true);
@@ -1478,7 +1475,8 @@ export function BankingReconView() {
 
   const openMatchModal = (line: BankFeedLine) => {
     setMatchModalLine(line);
-    setMatchJournalId(line.suggestedMatches[0]?.journal_entry_id ?? "");
+    const [only] = line.suggestedMatches;
+    setMatchJournalId(line.suggestedMatches.length === 1 && only.confidence !== "low" ? only.journal_entry_id : "");
   };
 
   const openSplitModal = (line: BankFeedLine) => {
@@ -1824,7 +1822,7 @@ export function BankingReconView() {
   }, [lines]);
 
   const isEntryCleared = (entry: JournalEntryWithHumanDesc, indexInList: number): boolean => {
-    if (matchedJournalIds.has(entry.id)) return true;
+    if (entry.cleared_on || matchedJournalIds.has(entry.id)) return true;
     if (!liveAuthenticated && !inBrowserSample) {
       return indexInList >= 2;
     }
@@ -1838,7 +1836,10 @@ export function BankingReconView() {
         (l) => l.account.toLowerCase() !== registerAccountCode.toLowerCase(),
       );
       const cleared = isEntryCleared(entry, idx);
-      if (regFilterChip === "uncleared") return !cleared && !entry.is_reversed;
+      if (regFilterChip === "uncleared") {
+        return !cleared && !entry.is_reversed && !entry.reverses_entry_id &&
+          !/^OPEN[:-]/i.test(entry.reference) && !/^(JE-)?OPEN-/i.test(entry.id);
+      }
       if (regFilterChip === "splits") return offsetLines.length > 1;
       if (regFilterChip === "payments") return isLiabilityRegister ? delta > 0 : delta < 0;
       if (regFilterChip === "deposits") return isLiabilityRegister ? delta < 0 : delta > 0;
@@ -2741,7 +2742,7 @@ export function BankingReconView() {
                             {entry.is_reversed ? (
                               <span style={{ fontSize: 11, color: "var(--ink-faint)" }}>Void</span>
                             ) : cleared ? (
-                              <span className="ledger-cleared" title="Cleared">
+                              <span className="ledger-cleared" title={entry.cleared_on ? "Cleared by " + formatShortDate(entry.cleared_on, true) : "Cleared"}>
                                 <Check size={13} />
                               </span>
                             ) : null}
@@ -2811,11 +2812,9 @@ export function BankingReconView() {
           <div className="table-footer" style={{ padding: "8px 2px 2px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <span className="num" data-testid="checkbook-tx-count">
-                {filteredRegisterEntries.length}
                 {registerModel.total > registerModel.entries.length
-                  ? ` of ${registerModel.total}`
-                  : ""}{" "}
-                transactions
+                  ? `${filteredRegisterEntries.length} of ${countOf(registerModel.total, "transaction")}`
+                  : countOf(filteredRegisterEntries.length, "transaction")}
               </span>
               {!hasVisibleOpeningRow && (
                 <>
@@ -2854,7 +2853,7 @@ export function BankingReconView() {
        * =================================================================== */}
       {activeTab === "paper" && (
         <PaperReconcilePanel
-          key={`${activeTenant}:${registerAccountCode}`}
+          key={`paper:${activeTenant}:${registerAccountCode}`}
           accountCode={registerAccountCode}
           accountName={registerAccountMeta?.name ?? `Account ${registerAccountCode}`}
           isLiabilityAccount={isLiabilityRegister}
@@ -3122,7 +3121,7 @@ export function BankingReconView() {
 
       {liveAuthenticated && activeAccountCode !== "ALL" && (
         <FeedReconciliation
-          key={`${activeTenant}:${activeAccountCode}`}
+          key={`feed:${activeTenant}:${activeAccountCode}`}
           accountCode={activeAccountCode}
           accountName={registerAccountMeta?.name ?? activeAccountCode}
           showSummary={activeTab === "feed"}
@@ -3253,77 +3252,45 @@ export function BankingReconView() {
             <button type="button" className="btn" onClick={() => setMatchModalLine(null)}>
               Cancel
             </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={submitting || !matchJournalId.trim()}
-              onClick={() => void handleConfirmMatch()}
-              data-testid="banking-match-confirm-btn"
-            >
-              {submitting ? "Matching…" : "Confirm Match"}
-            </button>
+            {matchModalLine && !matchModalLine.suggestedMatches.length ? (
+              <button type="button" className="btn btn-primary" disabled={!caps.can_post_journal}
+                onClick={() => { setMatchModalLine(null); openCreateAndMatchDrawer(matchModalLine); }}>
+                Categorize
+              </button>
+            ) : (
+              <button type="button" className="btn btn-primary"
+                disabled={submitting || !matchJournalId || !caps.can_post_journal}
+                onClick={() => void handleConfirmMatch()} data-testid="banking-match-confirm-btn">
+                {submitting ? "Matching…" : "Confirm Match"}
+              </button>
+            )}
           </>
         }
       >
-        {matchModalLine && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {matchModalLine.suggestedMatches.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
-                  Suggested entries
-                </div>
-                {matchModalLine.suggestedMatches.map((cand) => {
-                  const selected = matchJournalId === cand.journal_entry_id;
-                  return (
-                    <button
-                      key={cand.journal_entry_id}
-                      type="button"
-                      className="btn"
-                      style={{
-                        justifyContent: "space-between",
-                        textAlign: "left",
-                        padding: "8px 10px",
-                        borderColor: selected ? "var(--accent)" : undefined,
-                        background: selected ? "var(--accent-subtle)" : undefined,
-                      }}
-                      onClick={() => setMatchJournalId(cand.journal_entry_id)}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 600 }}>
-                          {cand.memo || cand.reference || "Posted entry"}
-                        </div>
-                        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                          {formatShortDate(cand.posting_date, true)} · {cand.reason}
-                        </div>
-                      </div>
-                      <div style={{ textAlign: "right" }}>
-                        <div className="money" style={{ fontWeight: 700 }}>
-                          {formatMoney(cand.signed_account_impact)}
-                        </div>
-                        <span className="cell-muted">{formatStatusLabel(cand.confidence)} match</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="field">
-              <label htmlFor="banking-match-je-id">
-                {matchModalLine.suggestedMatches.length > 0 ? "Or choose another entry" : "Entry this transaction matches"}
-              </label>
-              <JournalEntrySelect
-                id="banking-match-je-id"
-                value={matchJournalId}
-                onChange={setMatchJournalId}
-                account={matchModalLine.account}
-                nearDate={matchModalLine.date}
-                nearAmount={Math.abs(parseDecimal(matchModalLine.amount))}
-                testId="banking-match-entry"
-              />
-            </div>
+        {matchModalLine && (matchModalLine.suggestedMatches.length ? (
+          <div role="radiogroup" aria-label="Entries with the same amount">
+            {matchModalLine.suggestedMatches.map((candidate) => {
+              const ref = formatCheckbookRef(candidate.reference);
+              return (
+                <label key={candidate.journal_entry_id} style={{ display: "flex", alignItems: "center", gap: 10,
+                  borderBottom: "1px solid var(--line-subtle)", padding: "10px 0", cursor: "pointer" }}>
+                  <input type="radio" name="banking-match" checked={matchJournalId === candidate.journal_entry_id}
+                    onChange={() => setMatchJournalId(candidate.journal_entry_id)} />
+                  <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                    <strong>{cleanCheckbookText(candidate.memo) || (ref === "—" ? "Posted entry" : ref)}</strong>
+                    <span className="cell-muted" style={{ display: "block" }}>
+                      {formatShortDate(candidate.posting_date, true)}{ref === "—" ? "" : " · " + ref} · {candidate.reason}
+                    </span>
+                  </span>
+                  <span className="money">{formatMoney(candidate.signed_account_impact)}</span>
+                </label>
+              );
+            })}
           </div>
-        )}
+        ) : (
+          <p>No unmatched entry for {formatMoney(matchModalLine.amount)} in {selectedAccountMeta?.name ?? "this account"}.
+            If it’s missing from the checkbook, choose a category to record it.</p>
+        ))}
       </DrawerModal>
 
       {/* Live Split & Match Modal -> books.statements.split_and_match { line_id, splits: [...] } */}
@@ -3573,7 +3540,7 @@ export function BankingReconView() {
       <DrawerModal
         open={Boolean(createMatchLine)}
         onClose={() => setCreateMatchLine(null)}
-        title="Create & Match Bank Transaction"
+        title="Categorize bank transaction"
         subtitle={
           createMatchLine
             ? `${createMatchLine.date} · ${createMatchLine.payee} (${formatMoney(createMatchLine.amount)})`
@@ -3604,29 +3571,13 @@ export function BankingReconView() {
             onSubmit={(e) => void handleConfirmCreateAndMatch(e)}
             style={{ display: "flex", flexDirection: "column", gap: 12 }}
           >
-            <datalist id="banking-categorize-coa">
-              {allCoaAccounts
-                .filter((a) => a.code !== createMatchLine.account)
-                .map((a) => (
-                  <option key={a.code} value={a.code}>
-                    {a.code} — {a.name}
-                  </option>
-                ))}
-            </datalist>
             <div className="field">
-              <label htmlFor="cat-gl-acct">Counterpart GL Category Account</label>
-              <input
-                id="cat-gl-acct"
-                list="banking-categorize-coa"
-                className="input mono"
-                placeholder="e.g. 6400 Fuel & Oil / 6320 Supplies / 4000 Revenue"
-                value={createMatchCategory}
-                onChange={(e) => setCreateMatchCategory(e.target.value)}
-                required
-              />
+              <label htmlFor="cat-gl-acct">Category</label>
+              <AccountSearchSelect id="cat-gl-acct" value={createMatchCategory} onChange={setCreateMatchCategory}
+                accounts={allCoaAccounts.filter(a => a.code !== createMatchLine.account)} required />
             </div>
             <div className="field">
-              <label htmlFor="cat-memo">Journal Memo</label>
+              <label htmlFor="cat-memo">Memo</label>
               <input
                 id="cat-memo"
                 className="input"

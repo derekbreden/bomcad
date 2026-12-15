@@ -460,7 +460,7 @@ mod w1_1d_tests {
             branding: CompanyBranding::minimal("Voss Family Farms LLC"),
             account_code: "1100".into(),
             account_name: "Farm Operating Checking".into(),
-            statement_period_start: nd(2025, 1, 1),
+            statement_period_start: Some(nd(2025, 1, 1)),
             statement_period_end: nd(2025, 12, 31),
             currency: Currency::USD,
             statement_on_file: true,

@@ -58,7 +58,7 @@ export function PaperReconcilePanel({
       accountName.toLowerCase().includes("loan"));
 
   const [statementDate, setStatementDate] = useState(todayIsoDate);
-  const [endingBalance, setEndingBalance] = useState("");
+  const [endingBalance, setEndingBalance] = useState<string | null>(null);
   const [openingBalance, setOpeningBalance] = useState("");
 
   const [togglingId, setTogglingId] = useState<string | null>(null);
@@ -73,9 +73,9 @@ export function PaperReconcilePanel({
   const [previewCompleted, setPreviewCompleted] = useState(false);
   const [previewHistory, setPreviewHistory] = useState<PaperReconcileHistoryItem[]>([]);
 
-  const ending = statementAmount(endingBalance);
+  const ending = statementAmount(endingBalance ?? "");
   const opening = statementAmount(openingBalance);
-  const invalid = (!!endingBalance.trim() && !ending) || (!!openingBalance.trim() && !opening);
+  const invalid = (!!endingBalance?.trim() && !ending) || (!!openingBalance.trim() && !opening);
 
   const statusQuery = useQuery({
     queryKey: [
@@ -129,7 +129,7 @@ export function PaperReconcilePanel({
       .filter((e) => e.cleared)
       .reduce((s, e) => s + parseDecimal(e.amount), 0);
     const clearedBal = previewOpening + clearedSum;
-    const diff = ending === null ? null : Math.round((parseDecimal(ending) - clearedBal) * 100) / 100;
+    const diff = ending === null ? null : Math.round((clearedBal - parseDecimal(ending)) * 100) / 100;
     return {
       account_code: accountCode,
       account_name: accountName,
@@ -161,7 +161,7 @@ export function PaperReconcilePanel({
   ]);
 
   const handleToggle = async (entry: PaperReconcileEntryDto) => {
-    if (report?.is_completed) return;
+    if (report?.is_completed || entry.bank_match || togglingId || completing) return;
     const nextCleared = !entry.cleared;
 
     if (!isLiveServerConnected) {
@@ -192,6 +192,13 @@ export function PaperReconcilePanel({
       setTogglingId(null);
     }
   };
+
+  const refreshStatement = () => Promise.all(
+    ["paper-reconcile-status", "paper-reconcile-history", "books-reconcile-status",
+      "finance-journal", "books-checks", "books-statements"].map((key) =>
+      queryClient.invalidateQueries({ queryKey: [key, activeTenant] }),
+    ),
+  );
 
   const handleComplete = async () => {
     if (!canComplete || !report?.ending_balance) return;
@@ -237,12 +244,7 @@ export function PaperReconcilePanel({
         opening_balance: opening ?? undefined,
         cleared_entry_ids: report.cleared_entry_ids,
       });
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-history", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["finance-journal", activeTenant] }),
-      ]);
+      await refreshStatement();
       pushToast({
         tone: "ok",
         title: `Reconciled through ${formatShortDate(statementDate, true)}`,
@@ -303,7 +305,7 @@ export function PaperReconcilePanel({
       );
       pushToast({
         tone: "info",
-        title: `Reopened reconciliation ${item.reconciliation_id}`,
+        title: `Reopened statement through ${formatShortDate(item.statement_date, true)}`,
       });
       return;
     }
@@ -316,15 +318,14 @@ export function PaperReconcilePanel({
         "Adjust cleared items",
         companyCode,
       );
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-status", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["paper-reconcile-history", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["books-reconcile-status", activeTenant] }),
-      ]);
+      await refreshStatement();
+      setStatementDate(item.statement_date);
+      setOpeningBalance(item.opening_cleared_balance);
+      setEndingBalance(item.ending_balance);
       pushToast({
         tone: "info",
-        title: `Reopened ${item.reconciliation_id}`,
-        detail: "You can now adjust cleared items and re-lock when difference returns to $0.00.",
+        title: `Reopened statement through ${formatShortDate(item.statement_date, true)}`,
+        detail: "Review the cleared items and finish when the difference is $0.00.",
       });
     } catch (err) {
       reportApiError(`Reopen reconciliation ${item.reconciliation_id}`, err);
@@ -333,7 +334,8 @@ export function PaperReconcilePanel({
     }
   };
 
-  const showPendingEndingPrompt = invalid || report?.ending_balance == null;
+  const showPendingEndingPrompt = invalid || report?.ending_balance == null ||
+    (!report.is_completed && endingBalance !== null && !endingBalance.trim());
   const isBalanced = !showPendingEndingPrompt && report?.is_balanced === true;
   const canComplete = isBalanced && !report.is_completed && !togglingId && !statusQuery.error && !statusQuery.isFetching;
   const entries = report?.all_entries ?? [];
@@ -374,7 +376,7 @@ export function PaperReconcilePanel({
                 onChange={(e) => {
                   setStatementDate(e.target.value);
                   setOpeningBalance("");
-                  setEndingBalance("");
+                  setEndingBalance(null);
                 }}
                 data-testid="paper-recon-date-input"
               />
@@ -392,7 +394,7 @@ export function PaperReconcilePanel({
                 style={{ width: 114, height: 28, padding: "2px 8px", fontSize: 12 }}
                 inputMode="decimal"
                 disabled={report?.is_completed}
-                value={report?.is_completed ? report.ending_balance ?? "" : endingBalance}
+                value={report?.is_completed || endingBalance === null ? report?.ending_balance ?? "" : endingBalance}
                 onChange={(e) => setEndingBalance(e.target.value)}
                 data-testid="paper-recon-ending-input"
               />
@@ -422,7 +424,7 @@ export function PaperReconcilePanel({
               type="button"
               className="btn"
               style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
-              disabled={downloadingPdf || !accountCode || invalid || !statementDate}
+              disabled={downloadingPdf || !accountCode || invalid || !statementDate || !report || Boolean(togglingId) || completing}
               onClick={() => void handleDownloadPdf()}
               data-testid="paper-reconcile-pdf-btn"
               title={`Print or download reconciliation PDF for ${accountCode} ${accountName}`}
@@ -542,7 +544,7 @@ export function PaperReconcilePanel({
                 entries.map((rawEntry) => {
                   const entry = rawEntry as PaperReconcileEntryWithHuman;
                   const amt = parseDecimal(entry.amount);
-                  const busy = togglingId === entry.journal_entry_id;
+                  const readOnly = !canMutateRecon || Boolean(report?.is_completed || togglingId || completing || entry.bank_match);
                   const { payee, memo } = resolveRegisterPayeeAndMemo(
                     {
                       id: entry.journal_entry_id,
@@ -564,16 +566,15 @@ export function PaperReconcilePanel({
                     <tr
                       key={entry.journal_entry_id}
                       className={entry.cleared ? "books-recon-cleared" : undefined}
-                      style={{ cursor: report?.is_completed ? "default" : "pointer" }}
-                      onClick={() => {
-                        if (canMutateRecon && !busy && !report?.is_completed) void handleToggle(entry);
-                      }}
+                      style={{ cursor: readOnly ? "default" : "pointer" }}
+                      onClick={() => { if (!readOnly) void handleToggle(entry); }}
                     >
                       <td className="inline-on-phone" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           checked={entry.cleared}
-                          disabled={!canMutateRecon || busy || Boolean(report?.is_completed)}
+                          disabled={readOnly}
+                          title={entry.bank_match ? "Matched in Bank feed" : undefined}
                           aria-label={`Mark ${payee} cleared`}
                           data-testid={`paper-recon-toggle-${entry.journal_entry_id}`}
                           onChange={() => void handleToggle(entry)}
@@ -584,6 +585,7 @@ export function PaperReconcilePanel({
                       <td className="lead-on-phone">
                         <div className="cell-focal">{payee}</div>
                         {memo && <div className="cell-muted">{memo}</div>}
+                        {entry.bank_match && !report?.is_completed && <div className="cell-muted">Matched in Bank feed</div>}
                       </td>
                       <td className="align-right money" data-label={outflow ? (isLiability ? "Charge" : "Payment") : undefined}>
                         {outflow ? formatMoney(Math.abs(amt)) : ""}
@@ -611,7 +613,7 @@ export function PaperReconcilePanel({
           <div className="card-body cell-muted">No statements reconciled yet.</div>
         ) : (
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone">
             <thead>
               <tr>
                 <th>Statement</th>
@@ -628,8 +630,8 @@ export function PaperReconcilePanel({
                   const busy = reopeningId === item.reconciliation_id;
                   return (
                     <tr key={item.reconciliation_id} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
-                      <td className="num date-cell">{formatShortDate(item.statement_date, true)}</td>
-                      <td>
+                      <td className="num date-cell lead-on-phone">{formatShortDate(item.statement_date, true)}</td>
+                      <td data-label="Reconciled by">
                         <div>{item.completed_by || "—"}</div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                           {item.status === "reopened" && item.reopened_at
@@ -639,10 +641,10 @@ export function PaperReconcilePanel({
                               : null}
                         </div>
                       </td>
-                      <td className="align-right money">
+                      <td className="align-right money" data-label="Ending balance">
                         {formatMoney(item.ending_balance)}
                       </td>
-                      <td className="align-right mono">
+                      <td className="align-right mono" data-label="Items cleared">
                         {item.cleared_count}
                       </td>
                       <td>
@@ -651,7 +653,7 @@ export function PaperReconcilePanel({
                           <span>{isCompleted ? "Reconciled" : "Reopened"}</span>
                         </span>
                       </td>
-                      <td className="align-right">
+                      <td className="align-right row-actions">
                         <RowActionMenu
                           primary={{
                             label: "PDF",

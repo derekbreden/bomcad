@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
 use base64::Engine as _;
-use bomcad_docs_pdf::{BankReconPdfDoc, ReconLineItem, merge_pdf_bytes, render_bank_recon_pdf};
+use bomcad_docs_pdf::{merge_pdf_bytes, render_bank_recon_pdf};
 use bomcad_erp_core::{
     AccountCode, AccountType, DimensionTags, ErpError, ErpResult, EventFilter, EventStore,
     FiscalPeriod, JournalEntry, JournalLine, accounts,
@@ -50,8 +50,7 @@ use crate::assets_loans::{
     list_loan_payments, list_loans,
 };
 use crate::banking::{
-    ReconcileStatusRequest, active_paper_reconciliations_for_account, list_statement_lines,
-    reconcile_statement,
+    PaperReconcileStatusRequest, bank_statement_document, list_statement_lines, statement_dates,
 };
 use crate::builds_sales::list_customer_invoices;
 use crate::checks::{check_number_from_reference, list_checks};
@@ -59,10 +58,9 @@ use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
 use crate::reports::{
-    JournalHumanizer, build_schedule_f_report, build_schedule_f_report_from_is,
-    classify_asset_class, classify_liability_class, collect_cash_basis_pnl_lines,
-    compute_cash_basis_income_statement, farm_template_hint, financial_statements, is_ag_farm_workspace,
-    is_form_4797_account,
+    build_schedule_f_report, build_schedule_f_report_from_is, classify_asset_class,
+    classify_liability_class, collect_cash_basis_pnl_lines, compute_cash_basis_income_statement,
+    farm_template_hint, financial_statements, is_ag_farm_workspace, is_form_4797_account,
 };
 use crate::tax_payroll::{
     FuelKind, PayrollImportSummary, fuel_tax_credit_summary, list_fuel_purchases,
@@ -227,7 +225,7 @@ pub fn build_accountant_zip_bytes_extended(
     ));
 
     // 09. Printable CPA Bank Reconciliation PDF (includes Checking, Savings, Credit Card, Operating LOC).
-    let recon_pdf = build_bank_reconciliation_pdf(ws, &all_entries, &enrich, from, to)?;
+    let recon_pdf = build_bank_reconciliation_pdf(ws, from, to)?;
     ordered_files.push(("09_bank_reconciliation.pdf".into(), recon_pdf));
 
     // 10. Round-trip CPA Adjusting Entries CSV Template.
@@ -3405,216 +3403,40 @@ fn build_form_4835_crop_share_csv(
 
 fn build_bank_reconciliation_pdf(
     ws: &BooksWorkspace,
-    entries: &[JournalEntry],
-    enrich: &GlEnrichment,
     from: NaiveDate,
     to: NaiveDate,
 ) -> ErpResult<Vec<u8>> {
-    let branding = company_branding_from_workspace(ws);
-    let accts = list_accounts(ws, to)?;
-    let humanizer = JournalHumanizer::load(ws);
-    let je_by_id: BTreeMap<&str, &JournalEntry> =
-        entries.iter().map(|e| (e.id.as_str(), e)).collect();
-
-    let mut per_account_pdfs: Vec<Vec<u8>> = Vec::new();
-
-    for acct in accts.iter().filter(|a| a.role.is_reconcilable()) {
-        let lines = list_statement_lines(ws, acct.code.as_str())?;
-        let paper_recs: Vec<_> = active_paper_reconciliations_for_account(ws, &acct.code)?
-            .into_iter()
-            .filter(|p| p.statement_date <= to)
-            .collect();
-        let has_activity = !lines.is_empty() || !acct.balance.is_zero() || !paper_recs.is_empty();
-        if !has_activity && acct.code.as_str() != small_biz_accounts::CHECKING {
+    let mut per_account_pdfs = Vec::new();
+    for acct in list_accounts(ws, to)?
+        .into_iter()
+        .filter(|a| a.role.is_reconcilable())
+    {
+        let mut dates = statement_dates(ws, &acct.code, from, to)?;
+        if acct.code.as_str() != small_biz_accounts::CHECKING
+            && acct.balance.is_zero()
+            && dates.is_empty()
+            && list_statement_lines(ws, acct.code.as_str())?.is_empty()
+        {
             continue;
         }
-
-        let statement = reconcile_statement(
-            ws,
-            ReconcileStatusRequest {
-                account_code: acct.code.as_str().to_string(),
-                cutoff_date: to,
-                statement_opening: None,
-                statement_closing: None,
-            },
-        )?;
-        let rec = statement.report;
-
-        let je_signed_impact = |je: &JournalEntry| -> Decimal {
-            je.lines
-                .iter()
-                .filter(|l| l.account == acct.code)
-                .map(|l| match acct.account_type {
-                    AccountType::Liability => l.functional_credit - l.functional_debit,
-                    _ => l.functional_debit - l.functional_credit,
-                })
-                .sum()
-        };
-
-        let is_open_je = |je: &JournalEntry| -> bool {
-            je.id.starts_with("OPEN-")
-                || je.id.starts_with("JE-OPEN-")
-                || je.reference.starts_with("OPEN:")
-                || je.reference.starts_with("OPEN-")
-        };
-
-        let doc = if let Some(latest_paper) = paper_recs.first()
-            && latest_paper.statement_date == to
-        {
-            let mut cleared_deposits = Vec::new();
-            let mut cleared_payments = Vec::new();
-            let all_paper_cleared_ids: BTreeSet<&str> = paper_recs
-                .iter()
-                .flat_map(|p| p.cleared_entry_ids.iter().map(String::as_str))
-                .collect();
-
-            for je_id in &latest_paper.cleared_entry_ids {
-                if let Some(je) = je_by_id.get(je_id.as_str()) {
-                    let signed_amt = je_signed_impact(je);
-                    let (_raw, clean_desc, _payee) = humanizer.humanize(je);
-                    let item = ReconLineItem {
-                        date: je.posting_date,
-                        reference: je.id.clone(),
-                        payee_or_description: clean_desc,
-                        amount: signed_amt,
-                        check_number: enrich.check_no_by_je.get(je.id.as_str()).cloned(),
-                    };
-                    if signed_amt >= Decimal::ZERO {
-                        cleared_deposits.push(item);
-                    } else {
-                        cleared_payments.push(item);
-                    }
-                }
-            }
-            cleared_deposits.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
-            cleared_payments.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
-
-            let mut uncleared_items: Vec<ReconLineItem> = entries
-                .iter()
-                .filter(|je| {
-                    je.posting_date <= to
-                        && !is_open_je(je)
-                        && !all_paper_cleared_ids.contains(je.id.as_str())
-                        && je.lines.iter().any(|l| l.account == acct.code)
-                })
-                .map(|je| {
-                    let signed_amt = je_signed_impact(je);
-                    let (_raw, clean_desc, _payee) = humanizer.humanize(je);
-                    ReconLineItem {
-                        date: je.posting_date,
-                        reference: je.id.clone(),
-                        payee_or_description: clean_desc,
-                        amount: signed_amt,
-                        check_number: enrich.check_no_by_je.get(je.id.as_str()).cloned(),
-                    }
-                })
-                .collect();
-            uncleared_items.sort_by(|a, b| a.date.cmp(&b.date).then(a.reference.cmp(&b.reference)));
-
-            let notes = vec![format!(
-                "Paper-Statement Reconciliation {} completed as of {} ({} cleared items; $0.00 difference).",
-                latest_paper.reconciliation_id,
-                latest_paper.statement_date,
-                latest_paper.cleared_count
-            )];
-
-            BankReconPdfDoc {
-                report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
-                branding: branding.clone(),
-                account_code: acct.code.as_str().to_string(),
-                account_name: acct.name.clone(),
-                statement_period_start: from,
-                statement_period_end: latest_paper.statement_date,
-                currency: ws.currency(),
-                statement_on_file: true,
-                statement_beginning_balance: latest_paper.opening_cleared_balance,
-                statement_ending_balance: latest_paper.ending_balance,
-                cleared_deposits,
-                cleared_payments,
-                uncleared_items,
-                register_balance: rec.books_balance,
-                prepared_by: Some(ws.meta().legal_name.clone()),
-                reviewed_by: None,
-                reconciled_date: Some(latest_paper.statement_date),
-                notes,
-                page_size_a4: false,
-            }
-        } else {
-            let mut cleared_deposits = Vec::new();
-            let mut cleared_payments = Vec::new();
-            for line in statement.cleared {
-                let item = ReconLineItem {
-                    date: line.date,
-                    check_number: enrich
-                        .check_no_by_je
-                        .get(&line.journal_entry_id)
-                        .cloned()
-                        .or(line.check_number),
-                    reference: line.journal_entry_id,
-                    payee_or_description: line.description,
-                    amount: line.amount,
-                };
-                if line.amount >= Decimal::ZERO {
-                    cleared_deposits.push(item);
-                } else {
-                    cleared_payments.push(item);
-                }
-            }
-
-            let uncleared_items: Vec<ReconLineItem> = rec
-                .outstanding_book_items
-                .iter()
-                .map(|o| {
-                    let desc = je_by_id
-                        .get(o.journal_entry_id.as_str())
-                        .map(|je| humanizer.humanize(je).1)
-                        .unwrap_or_else(|| {
-                            if o.memo.trim().is_empty() {
-                                o.reference.clone()
-                            } else {
-                                o.memo.clone()
-                            }
-                        });
-                    ReconLineItem {
-                        date: o.posting_date,
-                        reference: o.journal_entry_id.clone(),
-                        payee_or_description: desc,
-                        amount: o.signed_impact,
-                        check_number: enrich.check_no_by_je.get(&o.journal_entry_id).cloned(),
-                    }
-                })
-                .collect();
-
-            let notes = rec.review_notes();
-
-            BankReconPdfDoc {
-                report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
-                branding: branding.clone(),
-                account_code: acct.code.as_str().to_string(),
-                account_name: acct.name.clone(),
-                statement_period_start: statement.period_start.unwrap_or(from),
-                statement_period_end: to,
-                currency: ws.currency(),
-                statement_on_file: rec.status != "missing_statement",
-                statement_beginning_balance: rec.statement_opening,
-                statement_ending_balance: rec.statement_closing,
-                cleared_deposits,
-                cleared_payments,
-                uncleared_items,
-                register_balance: rec.books_balance,
-                prepared_by: Some(ws.meta().legal_name.clone()),
-                reviewed_by: None,
-                reconciled_date: (rec.status == "reconciled_locked").then_some(to),
-                notes,
-                page_size_a4: false,
-            }
-        };
-
-        let pdf = render_bank_recon_pdf(&doc)
-            .map_err(|e| ErpError::Storage(format!("bank reconciliation PDF error: {e}")))?;
-        per_account_pdfs.push(pdf);
+        dates.insert(to);
+        for statement_date in dates.into_iter().rev() {
+            let doc = bank_statement_document(
+                ws,
+                PaperReconcileStatusRequest {
+                    account_code: acct.code.as_str().into(),
+                    statement_date,
+                    ending_balance: None,
+                    opening_balance: None,
+                },
+            )?;
+            per_account_pdfs.push(
+                render_bank_recon_pdf(&doc).map_err(|e| {
+                    ErpError::Storage(format!("bank reconciliation PDF error: {e}"))
+                })?,
+            );
+        }
     }
-
     if per_account_pdfs.len() == 1 {
         return Ok(per_account_pdfs.remove(0));
     }

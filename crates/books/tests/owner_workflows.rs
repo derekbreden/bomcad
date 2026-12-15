@@ -84,7 +84,173 @@ fn a_blank_statement_is_not_a_zero_balance() {
     params["ending_balance"] = json!("0.00");
     let entered = request(dir, "reconcile.paper_status", params).unwrap();
     assert_eq!(amount(&entered["ending_balance"]), Decimal::ZERO);
-    assert_eq!(amount(&entered["difference"]), Decimal::from(-1000));
+    assert_eq!(amount(&entered["difference"]), Decimal::from(1000));
+}
+
+fn statement_copy(dir: &Path, date: &str) -> bomcad_docs_pdf::BankReconPdfDoc {
+    let ws = bomcad_books::BooksWorkspace::open(dir.join("shop")).unwrap();
+    bomcad_books::bank_statement_document(
+        &ws,
+        serde_json::from_value(json!({"account_code":"1100", "statement_date":date})).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn signing_and_reopening_paper_statements_carries_only_the_outstanding_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    let write = |number: &str, total: &str| {
+        request(
+            dir,
+            "checks.write",
+            json!({
+                "check_number":number, "date":"2026-06-05", "payee_name":"Printing House",
+                "lines":[{"account_code":"6210", "amount":total}]
+            }),
+        )
+        .unwrap()["journal_entry_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = write("1419", "5.00");
+    let second = write("1420", "10.00");
+    let finish = |day: &str, balance: &str, item: &str| {
+        request(
+            dir,
+            "reconcile.paper_complete",
+            json!({
+                "actor_id":"employee-123", "display_name":"Ruth Garcia",
+                "account_code":"1100", "statement_date":day, "ending_balance":balance,
+                "cleared_entry_ids":[item], "reconciliation_id":day
+            }),
+        )
+        .unwrap()
+    };
+    let cleared = |account: &str, item: &str| {
+        request(dir, "journal.list", json!({"account":account})).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == item)
+            .unwrap()["cleared_on"]
+            .clone()
+    };
+    let result = finish("2026-06-15", "995.00", &first);
+    assert_eq!(result["uncleared_entries"][0]["journal_entry_id"], second);
+    assert_eq!(cleared("1100", &first), "2026-06-15");
+    assert!(cleared("1100", &second).is_null());
+    assert!(cleared("6210", &first).is_null());
+
+    let feed = request(
+        dir,
+        "reconcile.status",
+        json!({
+            "account_code":"1100", "cutoff_date":"2026-06-15"
+        }),
+    )
+    .unwrap();
+    assert_eq!(feed["status"], "paper_reconciled_locked");
+    assert_eq!(feed["outstanding_book_items"].as_array().unwrap().len(), 1);
+    assert_eq!(amount(&feed["reconciliation_difference"]), Decimal::ZERO);
+    let signed = statement_copy(dir, "2026-06-15");
+    assert_eq!(signed.prepared_by.as_deref(), Some("Ruth Garcia"));
+    let history = request(
+        dir,
+        "reconcile.paper_history",
+        json!({"account_code":"1100"}),
+    )
+    .unwrap();
+    let when = history[0]["completed_at"].as_str().unwrap();
+    assert_eq!(signed.reconciled_date.unwrap().to_string(), &when[..10]);
+    assert!(signed.statement_period_start.is_none());
+
+    let next = statement_copy(dir, "2026-06-30");
+    assert!(!next.statement_on_file);
+    assert!(next.cleared_payments.is_empty());
+    assert_eq!(next.uncleared_items.len(), 1);
+    assert_eq!(
+        next.uncleared_items[0].check_number.as_deref(),
+        Some("1420")
+    );
+    assert_eq!(next.statement_beginning_balance, Decimal::from(995));
+    assert_eq!(
+        next.statement_period_start.unwrap().to_string(),
+        "2026-06-16"
+    );
+    finish("2026-06-30", "985.00", &second);
+    assert_eq!(cleared("1100", &second), "2026-06-30");
+    let last = statement_copy(dir, "2026-06-30");
+    assert_eq!(last.cleared_payments.len(), 1);
+    assert!(last.uncleared_items.is_empty());
+    assert_eq!(last.reconciliation_difference(), Decimal::ZERO);
+    request(
+        dir,
+        "reconcile.paper_reopen",
+        json!({
+            "reconciliation_id":"2026-06-30", "reason":"Correct the last check"
+        }),
+    )
+    .unwrap();
+    assert!(cleared("1100", &second).is_null());
+    assert_eq!(cleared("1100", &first), "2026-06-15");
+    assert!(statement_copy(dir, "2026-06-30").prepared_by.is_none());
+}
+
+#[test]
+fn bank_matches_appear_once_with_the_same_difference_on_screen_and_on_paper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(dir, "statements.import", json!({
+        "account_code":"1100", "format":"csv", "source_label":"fees.csv", "statement_id":"June",
+        "period_start":"2026-06-10", "period_end":"2026-06-30",
+        "opening_balance":"1000", "closing_balance":"1010",
+        "raw_content":"date,id,description,amount\n2026-06-15,FEE,Service fee,-5.00\n2026-06-16,SALE,Deposit,15.00\n"
+    })).unwrap();
+    let lines = request(dir, "statements.list", json!({"account_code":"1100"})).unwrap();
+    let fee = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["external_id"] == "FEE")
+        .unwrap();
+    request(
+        dir,
+        "statements.create_and_match",
+        json!({
+            "line_id":fee["line_id"], "category_account":"6210", "memo":"Statement fee 813"
+        }),
+    )
+    .unwrap();
+    let mut params = json!({"account_code":"1100", "cutoff_date":"2026-06-30"});
+    let feed = request(dir, "reconcile.status", params.clone()).unwrap();
+    let paper = request(dir, "reconcile.paper_status", params.clone()).unwrap();
+    assert_eq!(paper["all_entries"][0]["bank_match"], true);
+    assert_eq!(paper["cleared_entry_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(amount(&paper["cleared_balance"]), Decimal::from(995));
+    assert_eq!(
+        amount(&paper["difference"]),
+        amount(&feed["reconciliation_difference"])
+    );
+    let doc = statement_copy(dir, "2026-06-30");
+    assert_eq!(
+        doc.statement_period_start.unwrap().to_string(),
+        "2026-06-10"
+    );
+    assert!(doc.prepared_by.is_none() && doc.reconciled_date.is_none());
+    assert_eq!(doc.reconciliation_difference(), Decimal::from(-15));
+    assert_eq!(doc.cleared_payments.len(), 1);
+    assert!(doc.cleared_payments[0].payee_or_description.contains("813"));
+    assert!(doc.uncleared_items.is_empty());
+    params["journal_entry_id"] = paper["cleared_entry_ids"][0].clone();
+    params["cleared"] = json!(false);
+    assert!(request(dir, "reconcile.paper_toggle", params.clone()).is_err());
+    params["cleared_entry_ids"] = json!([]);
+    params["ending_balance"] = json!("1000.00");
+    assert!(request(dir, "reconcile.paper_complete", params).is_err());
 }
 
 #[test]

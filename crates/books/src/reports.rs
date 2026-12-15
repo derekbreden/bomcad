@@ -583,6 +583,9 @@ pub struct JournalEntryLineView {
 /// per-account delta and running balance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntryView {
+    /// Account-specific bank date or date of the paper statement that cleared this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_on: Option<NaiveDate>,
     pub id: String,
     pub date: NaiveDate,
     pub description: String,
@@ -3974,6 +3977,34 @@ impl JournalHumanizer {
             })
             .or_else(|| self.payee_by_je.get(&entry.id).cloned());
 
+        if let Some((kind, id)) = entry.reference.split_once(':') {
+            let description = match kind {
+                "LOAN-PAY" => entry.lines.last().map(|payment| {
+                    let payment_id = id.rsplit(':').next().unwrap_or(id);
+                    payment.memo.replacen(
+                        &format!("Loan payment {payment_id} — "),
+                        "Loan payment — ",
+                        1,
+                    )
+                }),
+                "FUEL" => raw
+                    .strip_prefix(&format!("Fuel purchase {id} ("))
+                    .and_then(|rest| rest.split_once(", "))
+                    .map(|(fuel, details)| {
+                        let label = fuel.replace("off_road", "off-road").replace('_', " ");
+                        format!("Fuel purchase ({label}, {details}")
+                    }),
+                "GRAIN-TKT" => raw
+                    .strip_prefix(&format!("Net elevator settlement {id} "))
+                    .map(|details| format!("Net elevator settlement {details}")),
+                "PATR" => raw.strip_suffix(&format!(" ({id})")).map(str::to_owned),
+                _ => None,
+            };
+            if let Some(clean) = description {
+                return (raw, clean, payee);
+            }
+        }
+
         // Pattern 1: "AP Payment PAY-... settling V-COOP::BILL-..."
         if let Some(rest) = raw.strip_prefix("AP Payment ")
             && let Some((_pay_id, target)) = rest.split_once(" settling ")
@@ -4139,6 +4170,11 @@ pub fn list_journal_entries(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let account_filter_lower = account_filter.as_deref().map(str::to_ascii_lowercase);
+    let clearances = account_filter
+        .as_deref()
+        .map(|code| crate::banking::account_clearances(ws, &AccountCode::from(code)))
+        .transpose()?
+        .unwrap_or_default();
     let debit_normal = account_filter.as_deref().map(|acct| {
         matches!(
             engine.coa().classify(&AccountCode::from(acct)),
@@ -4251,6 +4287,7 @@ pub fn list_journal_entries(
 
         let (entry_source, entry_is_adjusting) = journal_entry_source_and_adjusting(entry);
         matched_views.push(JournalEntryView {
+            cleared_on: clearances.get(&entry.id).copied(),
             id: entry.id.clone(),
             date: entry.posting_date,
             display_description: Some(description.clone()),
@@ -4468,35 +4505,24 @@ pub fn close_month(ws: &BooksWorkspace, req: CloseMonthRequest) -> ErpResult<Mon
                 statement_closing: None,
             },
         )?;
-        // A completed Paper-Statement Reconciliation covering this month satisfies month-end close!
-        if !rec.is_reconciled
-            && let Ok(paper_recs) = active_paper_reconciliations_for_account(ws, &acct.code)
-            && let Some(paper) = paper_recs
+        let rec = if !rec.is_reconciled
+            && rec.closed_reconciliation_id.is_none()
+            && let Some(paper) = active_paper_reconciliations_for_account(ws, &acct.code)?
                 .into_iter()
                 .find(|p| (from..=to).contains(&p.statement_date))
         {
-            verified_recs.push(ReconciliationReport {
-                account_code: acct.code.clone(),
-                account_name: acct.name.clone(),
-                cutoff_date: paper.statement_date,
-                statement_opening: paper.opening_cleared_balance,
-                statement_closing: paper.ending_balance,
-                books_balance: rec.books_balance,
-                cleared_balance: paper.cleared_balance,
-                books_minus_statement: round_ccy(
-                    rec.books_balance - paper.ending_balance,
-                    ws.currency(),
-                ),
-                reconciliation_difference: Decimal::ZERO,
-                unmatched_statement_lines: Vec::new(),
-                outstanding_book_items: rec.outstanding_book_items,
-                modified_cleared_warnings: Vec::new(),
-                is_reconciled: true,
-                status: "paper_reconciled_locked".to_string(),
-                closed_reconciliation_id: Some(paper.reconciliation_id),
-            });
-            continue;
-        }
+            reconciliation_status(
+                ws,
+                ReconcileStatusRequest {
+                    account_code: acct.code.as_str().to_string(),
+                    cutoff_date: paper.statement_date,
+                    statement_opening: None,
+                    statement_closing: None,
+                },
+            )?
+        } else {
+            rec
+        };
         let has_activity = !acct.balance.is_zero()
             || lines.iter().any(|l| (from..=to).contains(&l.date) && !l.removed)
             || !rec.outstanding_book_items.is_empty();

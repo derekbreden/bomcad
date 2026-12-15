@@ -415,7 +415,7 @@ fn bank_reconciliation_pdf_shows_zero_difference_and_cpa_signoff() {
         branding: sample_branding("Prairie Creek Farms LLC"),
         account_code: "1100".into(),
         account_name: "Operating Checking".into(),
-        statement_period_start: nd(2026, 4, 1),
+        statement_period_start: Some(nd(2026, 4, 1)),
         statement_period_end: nd(2026, 4, 30),
         currency: Currency::USD,
         statement_on_file: true,

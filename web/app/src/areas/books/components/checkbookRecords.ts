@@ -167,7 +167,7 @@ export function extractLiveBankLines(raw: unknown, fallbackAccount: string): Ban
         reason: String(s.reason ?? s.label ?? "Suggested GL match"),
       }));
     const firstSuggestion = suggestedMatches[0];
-    const suggestedRule = firstSuggestion
+    const suggestedRule = firstSuggestion && firstSuggestion.confidence !== "low"
       ? `Suggested: ${firstSuggestion.memo || firstSuggestion.reference || "a posted entry"}${firstSuggestion.reason ? ` (${firstSuggestion.reason})` : ""}`
       : undefined;
 

@@ -80,7 +80,9 @@ export function FeedReconciliation({
     setSaving(true);
     setError("");
     try {
-      if (lockedId) {
+      if (lockedId && recorded.status === "paper_reconciled_locked") {
+        await bomcadApi.reopenPaperReconcile(activeTenant, lockedId, "Adjust cleared entries or balances");
+      } else if (lockedId) {
         await bomcadApi.booksOp(activeTenant, "books.reconcile.reopen", {
           reconciliation_id: lockedId,
           reason: "Adjust statement matches or balances",

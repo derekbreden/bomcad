@@ -1,3 +1,7 @@
+mod statement;
+pub use statement::bank_statement_document;
+pub(crate) use statement::statement_dates;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
@@ -644,6 +648,10 @@ struct UndepositedBatchPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReconciliationCompletedPayload {
+    #[serde(default)]
+    prepared_by: Option<String>,
+    #[serde(skip)]
+    completed_on: Option<NaiveDate>,
     reconciliation_id: String,
     account_code: AccountCode,
     cutoff_date: NaiveDate,
@@ -1172,10 +1180,16 @@ pub fn list_statement_lines(
 
     let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
     let reversed_ids = find_reversed_journal_ids(ws, NaiveDate::MAX)?;
-    let matched_je_set: BTreeSet<String> = state
+    let matched_je_set: BTreeSet<_> = state
         .matches
         .values()
         .map(|m| m.journal_entry_id.clone())
+        .chain(
+            load_paper_reconcile_state(ws, &code, NaiveDate::MAX)?
+                .completed
+                .into_iter()
+                .flat_map(|p| p.cleared_entry_ids),
+        )
         .collect();
 
     let mut out = Vec::new();
@@ -1197,6 +1211,7 @@ pub fn list_statement_lines(
                 expected_gl_impact(line.amount, line.sign_convention, acct.account_type);
             for g in &gl_entries {
                 if matched_je_set.contains(&g.journal_entry_id)
+                    || is_opening_gl_movement(g)
                     || reversed_ids.contains(&g.journal_entry_id)
                     || g.reverses_entry_id.is_some()
                 {
@@ -1212,45 +1227,40 @@ pub fn list_statement_lines(
                                 || g.reference.eq_ignore_ascii_case(&format!("CHK-{c}"))
                                 || g.memo.contains(chk.trim()))
                     });
-                    if check_num_match || day_diff <= 7 {
-                        let (confidence, reason) = if check_num_match {
-                            (
-                                "exact".to_string(),
-                                format!(
-                                    "Check #{} exact amount {} ({} day{} apart)",
-                                    line.check_number.as_deref().unwrap_or(""),
-                                    fmt_money_2(line.amount),
-                                    day_diff,
-                                    if day_diff == 1 { "" } else { "s" }
-                                ),
-                            )
-                        } else {
-                            (
-                                if day_diff == 0 {
-                                    "exact".to_string()
-                                } else {
-                                    "high".to_string()
-                                },
-                                format!(
-                                    "Exact amount {} ({} day{} apart)",
-                                    fmt_money_2(line.amount),
-                                    day_diff,
-                                    if day_diff == 1 { "" } else { "s" }
-                                ),
-                            )
-                        };
-                        candidates.push(MatchCandidate {
-                            journal_entry_id: g.journal_entry_id.clone(),
-                            posting_date: g.posting_date,
-                            reference: g.reference.clone(),
-                            memo: g.memo.clone(),
-                            signed_account_impact: g.signed_impact,
-                            confidence,
-                            reason,
-                        });
-                    }
+                    let confidence = if check_num_match || day_diff == 0 {
+                        "exact"
+                    } else if day_diff <= 7 {
+                        "high"
+                    } else {
+                        "low"
+                    };
+                    let reason = if check_num_match {
+                        "Same check number and amount".into()
+                    } else if day_diff == 0 {
+                        "Same day and amount".into()
+                    } else {
+                        format!(
+                            "Same amount, {day_diff} day{} apart",
+                            if day_diff == 1 { "" } else { "s" }
+                        )
+                    };
+                    candidates.push(MatchCandidate {
+                        journal_entry_id: g.journal_entry_id.clone(),
+                        posting_date: g.posting_date,
+                        reference: g.reference.clone(),
+                        memo: g.memo.clone(),
+                        signed_account_impact: g.signed_impact,
+                        confidence: confidence.into(),
+                        reason,
+                    });
                 }
             }
+            candidates.sort_by_key(|c| {
+                (
+                    c.confidence != "exact",
+                    (line.date - c.posting_date).num_days().abs(),
+                )
+            });
         }
 
         out.push(BankStatementLineView {
@@ -1372,9 +1382,22 @@ pub(crate) fn prepare_statement_match(
     let expected = expected_gl_impact(line.amount, line.sign_convention, acct.account_type);
     if je.signed_impact != expected {
         return Err(ErpError::Validation(format!(
-            "amount mismatch matching statement line '{}' ({}, expected GL impact {}) to journal '{}' (actual impact {})",
-            line.line_id, line.amount, expected, je.journal_entry_id, je.signed_impact
+            "The bank shows {}. Choose an entry for that amount instead of {}.",
+            fmt_money_2(expected),
+            fmt_money_2(je.signed_impact)
         )));
+    }
+    if !creating
+        && (is_opening_gl_movement(&je)
+            || je.reverses_entry_id.is_some()
+            || find_reversed_journal_ids(ws, NaiveDate::MAX)?.contains(&je.journal_entry_id))
+    {
+        return Err(ErpError::Validation(
+            "Choose a posted payment or deposit.".into(),
+        ));
+    }
+    if !creating {
+        require_open_item(ws, &line.account_code, &je.journal_entry_id)?;
     }
 
     let payload = StatementMatchPayload {
@@ -1430,6 +1453,7 @@ pub fn unmatch_statement_line(
         ))
     })?;
 
+    require_open_item(ws, &line.account_code, &prev_match.journal_entry_id)?;
     // Guard: refuse to unmatch a line inside an active locked reconciliation until reopened.
     for rec in state.active_reconciliations.values() {
         if line.date <= rec.cutoff_date
@@ -2332,55 +2356,47 @@ pub fn reconcile_statement(
         .active_reconciliations
         .values()
         .find(|r| r.cutoff_date == req.cutoff_date);
+    let paper = load_paper_reconcile_state(ws, &code, req.cutoff_date)?;
+    let signed = paper
+        .completed
+        .iter()
+        .find(|p| p.statement_date == req.cutoff_date);
     let previous = state
         .active_reconciliations
         .values()
         .filter(|r| r.cutoff_date < req.cutoff_date)
         .max_by_key(|r| r.cutoff_date);
+    let previous = previous
+        .map(|r| (r.cutoff_date, r.statement_closing))
+        .into_iter()
+        .chain(
+            paper
+                .completed
+                .iter()
+                .filter(|p| p.statement_date < req.cutoff_date)
+                .map(|p| (p.statement_date, p.ending_balance)),
+        )
+        .max_by_key(|(date, _)| *date);
     let statement = state
-        .headers
-        .iter()
-        .rev()
-        .find(|h| {
-            h.period_end == Some(req.cutoff_date) || h.balance_as_of == Some(req.cutoff_date)
-        })
-        .or_else(|| {
-            // Match an imported OFX `<LEDGERBAL>` whose balance/end date falls in the same fiscal
-            // month on or before `cutoff_date` (e.g. Friday month-end business day).
-            state.headers.iter().rev().find(|h| {
-                h.opening_balance_inferred
-                    && h.balance_as_of.or(h.period_end).is_some_and(|d| {
-                        d <= req.cutoff_date
-                            && d.year() == req.cutoff_date.year()
-                            && d.month() == req.cutoff_date.month()
-                            && previous.is_none_or(|p| d > p.cutoff_date)
-                    })
-            })
-        })
-        .or_else(|| {
-            state.headers.iter().rev().find(|h| {
-                h.period_end.is_none()
-                    && h.balance_as_of.is_none()
-                    && h.period_start.is_none_or(|s| s <= req.cutoff_date)
-                    && saved.is_none()
-                    && previous.is_none()
-                    && state.headers.iter().all(|other| other.period_end.is_none())
-            })
-        });
-    let period_start = statement
-        .and_then(|h| h.period_start)
-        .or_else(|| previous.and_then(|r| r.cutoff_date.succ_opt()));
+        .header(req.cutoff_date, previous.map(|p| p.0), saved.is_some())
+        .filter(|_| signed.is_none());
+    let period_start = signed
+        .and_then(|p| p.period_start)
+        .or_else(|| statement.and_then(|h| h.period_start))
+        .or_else(|| previous.and_then(|(date, _)| date.succ_opt()));
     let start = period_start.unwrap_or(NaiveDate::MIN);
     let supplied = req.statement_opening.is_some() && req.statement_closing.is_some();
-    let has_balances = supplied || statement.is_some() || saved.is_some();
-    let stmt_opening = req
-        .statement_opening
+    let has_balances = supplied || statement.is_some() || saved.is_some() || signed.is_some();
+    let stmt_opening = signed
+        .map(|p| p.opening_cleared_balance)
+        .or(req.statement_opening)
         .map(|v| round_ccy(v, ws.currency()))
         .or_else(|| saved.map(|r| r.statement_opening))
         .or_else(|| statement.map(|h| h.opening_balance))
         .unwrap_or(Decimal::ZERO);
-    let stmt_closing = req
-        .statement_closing
+    let stmt_closing = signed
+        .map(|p| p.ending_balance)
+        .or(req.statement_closing)
         .map(|v| round_ccy(v, ws.currency()))
         .or_else(|| saved.map(|r| r.statement_closing))
         .or_else(|| statement.map(|h| h.closing_balance))
@@ -2420,59 +2436,79 @@ pub fn reconcile_statement(
             .push("Balances disagree with the recorded statement or reconciliation".into());
     }
     if has_balances
-        && previous.is_some_and(|r| {
-            r.cutoff_date.succ_opt() == Some(start) && r.statement_closing != stmt_opening
-        })
+        && previous.is_some_and(|r| r.0.succ_opt() == Some(start) && r.1 != stmt_opening)
     {
         modified_warnings
             .push("Opening balance differs from the preceding reconciliation".into());
     }
     let mut cleared = Vec::new();
-    let mut matched_je_ids = BTreeSet::new();
+    let mut matched_je_ids: BTreeSet<_> = paper
+        .completed
+        .iter()
+        .filter(|p| p.statement_date < req.cutoff_date)
+        .flat_map(|p| p.cleared_entry_ids.iter().cloned())
+        .collect();
 
-    for line in state.lines.values() {
-        if line.date > req.cutoff_date || line.removed {
-            continue;
+    if let Some(done) = signed {
+        for id in &done.cleared_entry_ids {
+            let Some(entry) = gl_by_id.get(id).filter(|_| !reversed_ids.contains(id)) else {
+                modified_warnings.push("A cleared entry is no longer in the register.".into());
+                continue;
+            };
+            matched_je_ids.insert(id.clone());
+            cleared.push(ClearedStatementItem {
+                date: entry.posting_date,
+                journal_entry_id: id.clone(),
+                description: entry.memo.clone(),
+                amount: entry.signed_impact,
+                check_number: crate::checks::check_number_from_reference(&entry.reference),
+            });
         }
-        if let Some(m) = state.matches.get(&line.line_id) {
-            matched_je_ids.insert(m.journal_entry_id.clone());
-            if reversed_ids.contains(&m.journal_entry_id) {
-                modified_warnings.push(format!(
-                    "Cleared journal '{}' (matched to statement line '{}') was reversed after clearing",
-                    m.journal_entry_id, line.line_id
-                ));
-            } else if let Some(g) = gl_by_id.get(&m.journal_entry_id) {
-                if g.signed_impact != m.matched_signed_impact {
+    } else {
+        for line in state.lines.values() {
+            if line.date > req.cutoff_date || line.removed {
+                continue;
+            }
+            if let Some(m) = state.matches.get(&line.line_id) {
+                matched_je_ids.insert(m.journal_entry_id.clone());
+                if reversed_ids.contains(&m.journal_entry_id) {
                     modified_warnings.push(format!(
-                        "Cleared journal '{}' impact changed from {} to {}",
-                        m.journal_entry_id, m.matched_signed_impact, g.signed_impact
+                        "Cleared journal '{}' (matched to statement line '{}') was reversed after clearing",
+                        m.journal_entry_id, line.line_id
                     ));
-                }
-                let expected_line_impact =
-                    expected_gl_impact(line.amount, line.sign_convention, acct.account_type);
-                if g.posting_date > req.cutoff_date
-                    || expected_line_impact != m.matched_signed_impact
-                {
+                } else if let Some(g) = gl_by_id.get(&m.journal_entry_id) {
+                    if g.signed_impact != m.matched_signed_impact {
+                        modified_warnings.push(format!(
+                            "Cleared journal '{}' impact changed from {} to {}",
+                            m.journal_entry_id, m.matched_signed_impact, g.signed_impact
+                        ));
+                    }
+                    let expected_line_impact =
+                        expected_gl_impact(line.amount, line.sign_convention, acct.account_type);
+                    if g.posting_date > req.cutoff_date
+                        || expected_line_impact != m.matched_signed_impact
+                    {
+                        modified_warnings.push(format!(
+                            "Match for '{}' has a different amount or was posted after cutoff",
+                            line.line_id
+                        ));
+                    } else if line.date >= start {
+                        cleared.push(ClearedStatementItem {
+                            date: line.date,
+                            journal_entry_id: g.journal_entry_id.clone(),
+                            description: line.description.clone(),
+                            amount: g.signed_impact,
+                            check_number: line.check_number.clone().or_else(|| {
+                                crate::checks::check_number_from_reference(&g.reference)
+                            }),
+                        });
+                    }
+                } else {
                     modified_warnings.push(format!(
-                        "Match for '{}' has a different amount or was posted after cutoff",
+                        "Missing journal for matched line '{}'",
                         line.line_id
                     ));
-                } else if line.date >= start {
-                    cleared.push(ClearedStatementItem {
-                        date: line.date,
-                        journal_entry_id: g.journal_entry_id.clone(),
-                        description: line.description.clone(),
-                        amount: g.signed_impact,
-                        check_number: line.check_number.clone().or_else(|| {
-                            crate::checks::check_number_from_reference(&g.reference)
-                        }),
-                    });
                 }
-            } else {
-                modified_warnings.push(format!(
-                    "Missing journal for matched line '{}'",
-                    line.line_id
-                ));
             }
         }
     }
@@ -2495,7 +2531,7 @@ pub fn reconcile_statement(
         if g.posting_date > req.cutoff_date {
             continue;
         }
-        if g.journal_entry_id.starts_with("OPEN-") {
+        if is_opening_gl_movement(g) {
             continue;
         }
         if reversed_ids.contains(&g.journal_entry_id)
@@ -2514,16 +2550,20 @@ pub fn reconcile_statement(
         }
     }
 
-    let closed_rec = saved.map(|r| r.reconciliation_id.clone());
+    let closed_rec = signed
+        .map(|p| p.reconciliation_id.clone())
+        .or_else(|| saved.map(|r| r.reconciliation_id.clone()));
     let outstanding: Decimal = outstanding_book_items.iter().map(|i| i.signed_impact).sum();
     let explained = books_minus_statement == outstanding;
     let is_reconciled = has_balances
         && explained
         && reconciliation_difference.is_zero()
-        && unmatched_statement_lines.is_empty()
+        && (signed.is_some() || unmatched_statement_lines.is_empty())
         && modified_warnings.is_empty();
 
-    let status = if !has_balances {
+    let status = if signed.is_some() {
+        "paper_reconciled_locked".to_string()
+    } else if !has_balances {
         "missing_statement".to_string()
     } else if !modified_warnings.is_empty() {
         "modified_cleared_item".to_string()
@@ -2619,6 +2659,8 @@ pub fn complete_reconciliation(
         .collect();
 
     let payload = ReconciliationCompletedPayload {
+        prepared_by: Some(actor.display_name),
+        completed_on: None,
         reconciliation_id: req.reconciliation_id.trim().to_string(),
         account_code: report.account_code.clone(),
         cutoff_date: req.cutoff_date,
@@ -2721,11 +2763,14 @@ pub struct PaperReconcileEntry {
     #[serde(with = "rust_decimal::serde::str")]
     pub amount: Decimal,
     pub cleared: bool,
+    #[serde(default)]
+    pub bank_match: bool,
 }
 
 /// Live status report for classic paper-statement reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperReconcileStatusReport {
+    pub period_start: Option<NaiveDate>,
     pub account_code: AccountCode,
     pub account_name: String,
     pub statement_date: NaiveDate,
@@ -2737,7 +2782,7 @@ pub struct PaperReconcileStatusReport {
     pub cleared_entries_total: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub cleared_balance: Decimal,
-    /// `ending_balance - cleared_balance` (must be `0.00` to complete reconciliation).
+    /// `cleared_balance - ending_balance` (must be `0.00` to complete reconciliation).
     #[serde(with = "rust_decimal::serde::str_option")]
     pub difference: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
@@ -2870,6 +2915,10 @@ struct PaperReconcileTogglePayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PaperReconciliationCompletedPayload {
+    #[serde(default)]
+    prepared_by: Option<String>,
+    #[serde(default)]
+    period_start: Option<NaiveDate>,
     reconciliation_id: String,
     account_code: AccountCode,
     statement_date: NaiveDate,
@@ -2894,6 +2943,18 @@ struct PaperReconciliationReopenedPayload {
 struct PaperReconcileState {
     session_cleared: BTreeSet<String>,
     completed: Vec<PaperReconciliationCompletedPayload>,
+}
+
+fn require_open_item(ws: &BooksWorkspace, code: &AccountCode, journal_id: &str) -> ErpResult<()> {
+    for done in load_paper_reconcile_state(ws, code, NaiveDate::MAX)?.completed {
+        if done.cleared_entry_ids.iter().any(|id| id == journal_id) {
+            return Err(ErpError::Validation(format!(
+                "Reopen the statement ending {} before changing this match.",
+                done.statement_date
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_opening_gl_movement(g: &GlAccountMovement) -> bool {
@@ -2970,68 +3031,7 @@ fn load_paper_reconcile_state(
     Ok(state)
 }
 
-fn paper_reconcile_baseline(
-    ws: &BooksWorkspace,
-    code: &AccountCode,
-    statement_date: NaiveDate,
-    gl_entries: &[GlAccountMovement],
-    paper_state: &PaperReconcileState,
-    explicit_opening: Option<Decimal>,
-) -> ErpResult<(Decimal, BTreeSet<String>, Option<PaperReconciliationCompletedPayload>)> {
-    let ccy = ws.currency();
-    let stmt_state = load_statement_state(ws, code)?;
-
-    let current_completed = paper_state
-        .completed
-        .iter()
-        .rev()
-        .find(|c| c.statement_date == statement_date)
-        .cloned();
-
-    // Permanently locked entries from any completed paper OR imported reconciliation strictly
-    // prior to `statement_date`.
-    let mut prior_locked_ids: BTreeSet<String> = BTreeSet::new();
-    let mut latest_prior: Option<(NaiveDate, Decimal)> = None;
-
-    for c in &paper_state.completed {
-        if c.statement_date < statement_date {
-            prior_locked_ids.extend(c.cleared_entry_ids.iter().cloned());
-            if latest_prior.is_none_or(|(d, _)| c.statement_date >= d) {
-                latest_prior = Some((c.statement_date, c.ending_balance));
-            }
-        }
-    }
-    for r in stmt_state.active_reconciliations.values() {
-        if r.cutoff_date < statement_date {
-            prior_locked_ids.extend(r.cleared_journal_ids.iter().cloned());
-            if latest_prior.is_none_or(|(d, _)| r.cutoff_date >= d) {
-                latest_prior = Some((r.cutoff_date, r.statement_closing));
-            }
-        }
-    }
-
-    let opening_cleared = if let Some(ref done) = current_completed {
-        done.opening_cleared_balance
-    } else if let Some(exp) = explicit_opening {
-        round_ccy(exp, ccy)
-    } else if let Some((_, prev_ending)) = latest_prior {
-        prev_ending
-    } else {
-        // First reconciliation ever: fold opening balance entries (`OPEN-*` / `OPEN:`) on/before
-        // statement_date into opening_cleared_balance so owners only check off operating transactions!
-        let open_sum: Decimal = gl_entries
-            .iter()
-            .filter(|g| g.posting_date <= statement_date && is_opening_gl_movement(g))
-            .map(|g| g.signed_impact)
-            .sum();
-        round_ccy(open_sum, ccy)
-    };
-
-    Ok((opening_cleared, prior_locked_ids, current_completed))
-}
-
-/// Computes live Classic Paper-Statement Reconciliation status (`books.reconcile.paper_status`)
-/// without requiring any CSV or OFX statement upload.
+/// The visible entries, draft toggles and final sign-off share this calculation.
 pub fn paper_reconcile_status(
     ws: &BooksWorkspace,
     req: PaperReconcileStatusRequest,
@@ -3070,23 +3070,77 @@ pub fn paper_reconcile_status(
     }
 
     let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
-    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
-        ws,
-        &code,
-        req.statement_date,
-        &gl_entries,
-        &paper_state,
-        req.opening_balance,
-    )?;
-
-    let ending_balance = current_completed
-        .as_ref()
+    let bank = load_statement_state(ws, &code)?;
+    let current = paper_state
+        .completed
+        .iter()
+        .find(|c| c.statement_date == req.statement_date);
+    let saved = bank
+        .active_reconciliations
+        .values()
+        .find(|c| c.cutoff_date == req.statement_date);
+    let mut prior_locked_ids = BTreeSet::new();
+    let previous = paper_state
+        .completed
+        .iter()
+        .map(|p| (p.statement_date, p.ending_balance, &p.cleared_entry_ids))
+        .chain(
+            bank.active_reconciliations
+                .values()
+                .map(|c| (c.cutoff_date, c.statement_closing, &c.cleared_journal_ids)),
+        )
+        .filter(|(date, _, _)| *date < req.statement_date)
+        .map(|(date, closing, ids)| {
+            prior_locked_ids.extend(ids.iter().cloned());
+            (date, closing)
+        })
+        .max_by_key(|(date, _)| *date);
+    let header = bank.header(req.statement_date, previous.map(|p| p.0), saved.is_some());
+    let opening_cleared_balance = current
+        .map(|done| done.opening_cleared_balance)
+        .or_else(|| saved.map(|r| r.statement_opening))
+        .or(req.opening_balance)
+        .or_else(|| previous.map(|p| p.1))
+        .or_else(|| header.map(|s| s.opening_balance))
+        .unwrap_or_else(|| {
+            gl_entries
+                .iter()
+                .filter(|g| g.posting_date <= req.statement_date && is_opening_gl_movement(g))
+                .map(|g| g.signed_impact)
+                .sum()
+        });
+    let opening_cleared_balance = round_ccy(opening_cleared_balance, ccy);
+    let ending_balance = current
         .map(|done| done.ending_balance)
-        .or_else(|| req.ending_balance.map(|balance| round_ccy(balance, ccy)));
-    let active_cleared_set: BTreeSet<String> = match &current_completed {
-        Some(done) => done.cleared_entry_ids.iter().cloned().collect(),
-        None => paper_state.session_cleared.clone(),
+        .or_else(|| saved.map(|r| r.statement_closing))
+        .or(req.ending_balance)
+        .or_else(|| header.map(|s| s.closing_balance))
+        .map(|balance| round_ccy(balance, ccy));
+    let period_start = if let Some(done) = current {
+        done.period_start
+    } else {
+        header
+            .filter(|h| {
+                h.opening_balance == opening_cleared_balance
+                    && Some(h.closing_balance) == ending_balance
+            })
+            .and_then(|h| h.period_start)
+            .filter(|start| previous.is_none_or(|(prev, _)| *start > prev))
+            .or_else(|| previous.and_then(|(date, _)| date.succ_opt()))
     };
+    let bank_matches = bank.matched_entries(req.statement_date);
+    let active_cleared_set = if let Some(done) = current {
+        done.cleared_entry_ids.iter().cloned().collect()
+    } else if let Some(done) = saved {
+        done.cleared_journal_ids.iter().cloned().collect()
+    } else {
+        paper_state
+            .session_cleared
+            .into_iter()
+            .chain(bank_matches.keys().cloned())
+            .collect::<BTreeSet<_>>()
+    };
+    let (reversed, reversals) = find_reversed_and_reversal_journal_ids(ws, req.statement_date)?;
 
     let mut all_entries = Vec::new();
     let mut uncleared_entries = Vec::new();
@@ -3099,6 +3153,8 @@ pub fn paper_reconcile_status(
             g.posting_date <= req.statement_date
                 && !is_opening_gl_movement(g)
                 && !prior_locked_ids.contains(&g.journal_entry_id)
+                && !reversed.contains(&g.journal_entry_id)
+                && !reversals.contains(&g.journal_entry_id)
         })
         .collect();
     eligible.sort_by(|a, b| {
@@ -3129,6 +3185,7 @@ pub fn paper_reconcile_status(
             payee_name,
             amount: round_ccy(g.signed_impact, ccy),
             cleared: is_cleared,
+            bank_match: bank_matches.contains_key(&g.journal_entry_id),
         };
         if is_cleared {
             cleared_entries_total = round_ccy(cleared_entries_total + row.amount, ccy);
@@ -3140,9 +3197,10 @@ pub fn paper_reconcile_status(
     }
 
     let cleared_balance = round_ccy(opening_cleared_balance + cleared_entries_total, ccy);
-    let difference = ending_balance.map(|balance| normalize_zero(round_ccy(balance - cleared_balance, ccy)));
+    let difference =
+        ending_balance.map(|balance| normalize_zero(round_ccy(cleared_balance - balance, ccy)));
     let is_balanced = difference == Some(Decimal::ZERO);
-    let is_completed = current_completed.is_some();
+    let is_completed = current.is_some() || saved.is_some();
     let status = if is_completed {
         "completed".to_string()
     } else if ending_balance.is_none() {
@@ -3154,6 +3212,7 @@ pub fn paper_reconcile_status(
     };
 
     Ok(PaperReconcileStatusReport {
+        period_start,
         account_code: code,
         account_name: acct.name.clone(),
         statement_date: req.statement_date,
@@ -3169,7 +3228,9 @@ pub fn paper_reconcile_status(
         is_balanced,
         is_completed,
         status,
-        reconciliation_id: current_completed.map(|c| c.reconciliation_id),
+        reconciliation_id: current
+            .map(|c| c.reconciliation_id.clone())
+            .or_else(|| saved.map(|s| s.reconciliation_id.clone())),
     })
 }
 
@@ -3190,57 +3251,33 @@ pub fn paper_reconcile_toggle(
         ));
     }
 
-    let catalog = load_accounts_catalog(ws)?;
-    let acct = catalog
-        .get(&code)
-        .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", req.account_code)))?;
-    if !is_account_reconcilable(acct) {
-        return Err(ErpError::Validation(format!(
-            "account '{}' ({}) is not a reconcilable Bank, Credit Card, Operating LOC, or Loan account",
-            acct.code.as_str(),
-            acct.name
-        )));
-    }
-
-    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
-    let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
-    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
+    let report = paper_reconcile_status(
         ws,
-        &code,
-        req.statement_date,
-        &gl_entries,
-        &paper_state,
-        None,
+        PaperReconcileStatusRequest {
+            account_code: req.account_code,
+            statement_date: req.statement_date,
+            ending_balance: req.ending_balance,
+            opening_balance: None,
+        },
     )?;
-
-    if let Some(done) = current_completed {
-        return Err(ErpError::Validation(format!(
-            "paper reconciliation '{}' for account '{}' on {} is already locked",
-            done.reconciliation_id,
-            code.as_str(),
-            req.statement_date
-        )));
+    if report.is_completed {
+        return Err(ErpError::Validation(
+            "Reopen this statement before changing cleared items.".into(),
+        ));
     }
-    if prior_locked_ids.contains(je_id) {
-        return Err(ErpError::Validation(format!(
-            "journal entry '{je_id}' was already reconciled in a prior statement"
-        )));
+    let entry = report
+        .all_entries
+        .iter()
+        .find(|e| e.journal_entry_id == je_id)
+        .ok_or_else(|| {
+            ErpError::Validation("This entry is not available on this statement.".into())
+        })?;
+    let new_cleared = req.cleared.unwrap_or(!entry.cleared);
+    if entry.bank_match && !new_cleared {
+        return Err(ErpError::Validation(
+            "Unmatch this entry in Bank feed first.".into(),
+        ));
     }
-    let touches_on_or_before = gl_entries.iter().any(|g| {
-        g.journal_entry_id == je_id
-            && g.posting_date <= req.statement_date
-            && !is_opening_gl_movement(g)
-    });
-    if !touches_on_or_before {
-        return Err(ErpError::NotFound(format!(
-            "eligible uncleared journal entry '{je_id}' touching account '{}' on or before {} not found",
-            code.as_str(),
-            req.statement_date
-        )));
-    }
-
-    let currently_cleared = paper_state.session_cleared.contains(je_id);
-    let new_cleared = req.cleared.unwrap_or(!currently_cleared);
 
     let payload = PaperReconcileTogglePayload {
         account_code: code.clone(),
@@ -3262,23 +3299,16 @@ pub fn paper_reconcile_toggle(
     .with_occurred_at(date_to_utc(req.statement_date));
     ws.store().append(&[ev])?;
 
-    let mut next_cleared = paper_state.session_cleared;
-    if new_cleared {
-        next_cleared.insert(je_id.to_string());
-    } else {
-        next_cleared.remove(je_id);
+    let mut next_cleared = BTreeSet::from_iter(report.cleared_entry_ids);
+    let mut cleared_balance = report.cleared_balance;
+    if new_cleared && next_cleared.insert(je_id.to_string()) {
+        cleared_balance += entry.amount;
+    } else if !new_cleared && next_cleared.remove(je_id) {
+        cleared_balance -= entry.amount;
     }
-
-    let ccy = ws.currency();
-    let cleared_sum: Decimal = gl_entries
-        .iter()
-        .filter(|g| g.posting_date <= req.statement_date && next_cleared.contains(&g.journal_entry_id))
-        .map(|g| round_ccy(g.signed_impact, ccy))
-        .sum();
-    let cleared_balance = round_ccy(opening_cleared_balance + cleared_sum, ccy);
-    let difference = req
+    let difference = report
         .ending_balance
-        .map(|end| normalize_zero(round_ccy(round_ccy(end, ccy) - cleared_balance, ccy)));
+        .map(|end| normalize_zero(cleared_balance - end));
 
     Ok(PaperReconcileToggleResult {
         account_code: code,
@@ -3286,14 +3316,13 @@ pub fn paper_reconcile_toggle(
         journal_entry_id: je_id.to_string(),
         cleared: new_cleared,
         cleared_entry_ids: next_cleared.into_iter().collect(),
-        opening_cleared_balance,
+        opening_cleared_balance: report.opening_cleared_balance,
         cleared_balance,
         difference,
     })
 }
 
-/// Finalizes and locks a Classic Paper-Statement Reconciliation (`books.reconcile.paper_complete`).
-/// Fails closed (HTTP 422) if `ending_balance - cleared_balance != 0.00`.
+/// Locks the checked entries and the bank balance on the selected statement.
 pub fn paper_reconcile_complete(
     ws: &BooksWorkspace,
     req: PaperReconcileCompleteRequest,
@@ -3302,116 +3331,69 @@ pub fn paper_reconcile_complete(
         .sign_off
         .require_confirmed(ws.company(), "books.reconcile.paper_complete")?;
     let code = AccountCode::from(req.account_code.trim());
-    let catalog = load_accounts_catalog(ws)?;
-    let acct = catalog
-        .get(&code)
-        .ok_or_else(|| ErpError::NotFound(format!("account '{}' not found", req.account_code)))?;
-    if !is_account_reconcilable(acct) {
-        return Err(ErpError::Validation(format!(
-            "account '{}' ({}) is not a reconcilable Bank, Credit Card, Operating LOC, or Loan account",
-            acct.code.as_str(),
-            acct.name
-        )));
-    }
-
-    let ccy = ws.currency();
-    let ending_balance = round_ccy(req.ending_balance, ccy);
-    let gl_entries = load_account_gl_entries(ws, &code, acct.account_type)?;
-    let paper_state = load_paper_reconcile_state(ws, &code, req.statement_date)?;
-    let (opening_cleared_balance, prior_locked_ids, current_completed) = paper_reconcile_baseline(
+    let ending_balance = round_ccy(req.ending_balance, ws.currency());
+    let report = paper_reconcile_status(
         ws,
-        &code,
-        req.statement_date,
-        &gl_entries,
-        &paper_state,
-        req.opening_balance,
+        PaperReconcileStatusRequest {
+            account_code: req.account_code.clone(),
+            statement_date: req.statement_date,
+            ending_balance: Some(ending_balance),
+            opening_balance: req.opening_balance,
+        },
     )?;
-
+    if report.is_completed {
+        if report.ending_balance == Some(ending_balance) {
+            return Ok(report);
+        }
+        return Err(ErpError::Validation(
+            "Reopen this statement before changing its balance.".into(),
+        ));
+    }
     let recon_id = req
         .reconciliation_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|id| !id.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("PAPER-RECON-{}-{}", code.as_str(), req.statement_date));
-
-    if let Some(done) = current_completed {
-        if done.ending_balance == ending_balance {
-            return paper_reconcile_status(
-                ws,
-                PaperReconcileStatusRequest {
-                    account_code: req.account_code,
-                    statement_date: req.statement_date,
-                    ending_balance: Some(ending_balance),
-                    opening_balance: Some(done.opening_cleared_balance),
-                },
-            );
-        }
-        return Err(ErpError::Validation(format!(
-            "paper reconciliation '{}' for account '{}' on {} is already locked with ending balance {}",
-            done.reconciliation_id,
-            code.as_str(),
-            req.statement_date,
-            fmt_money_2(done.ending_balance)
-        )));
-    }
-
-    let eligible_by_id: BTreeMap<String, &GlAccountMovement> = gl_entries
-        .iter()
-        .filter(|g| {
-            g.posting_date <= req.statement_date
-                && !is_opening_gl_movement(g)
-                && !prior_locked_ids.contains(&g.journal_entry_id)
-        })
-        .map(|g| (g.journal_entry_id.clone(), g))
+    let cleared_set: BTreeSet<String> = req
+        .cleared_entry_ids
+        .unwrap_or(report.cleared_entry_ids)
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
         .collect();
-
-    let cleared_set: BTreeSet<String> = match req.cleared_entry_ids {
-        Some(explicit_ids) => {
-            let mut set = BTreeSet::new();
-            for raw_id in explicit_ids {
-                let id = raw_id.trim();
-                if id.is_empty() {
-                    continue;
-                }
-                if !eligible_by_id.contains_key(id) {
-                    return Err(ErpError::Validation(format!(
-                        "journal entry '{id}' is not an eligible uncleared entry for account '{}' on or before {}",
-                        code.as_str(),
-                        req.statement_date
-                    )));
-                }
-                set.insert(id.to_string());
-            }
-            set
+    let mut count = 0;
+    let opening_cleared_balance = report.opening_cleared_balance;
+    let mut cleared_balance = opening_cleared_balance;
+    for entry in report.all_entries {
+        if cleared_set.contains(&entry.journal_entry_id) {
+            count += 1;
+            cleared_balance += entry.amount;
+        } else if entry.bank_match {
+            return Err(ErpError::Validation(
+                "A bank match has changed. Review the cleared items before finishing.".into(),
+            ));
         }
-        None => paper_state
-            .session_cleared
-            .into_iter()
-            .filter(|id| eligible_by_id.contains_key(id))
-            .collect(),
-    };
-
-    let cleared_entries_total: Decimal = cleared_set
-        .iter()
-        .filter_map(|id| eligible_by_id.get(id))
-        .map(|g| round_ccy(g.signed_impact, ccy))
-        .sum();
-    let cleared_balance = round_ccy(opening_cleared_balance + cleared_entries_total, ccy);
-    let difference = normalize_zero(round_ccy(ending_balance - cleared_balance, ccy));
-
+    }
+    if count != cleared_set.len() {
+        return Err(ErpError::Validation(
+            "A checked entry is no longer available. Review this statement before finishing."
+                .into(),
+        ));
+    }
+    let difference = normalize_zero(cleared_balance - ending_balance);
     if !difference.is_zero() {
         return Err(ErpError::Validation(format!(
-            "cannot complete paper reconciliation for account '{}' as of {}: difference is {} (statement ending balance {} vs cleared balance {})",
-            code.as_str(),
-            req.statement_date,
+            "The difference is {} {}. Check the statement balance and cleared items.",
             fmt_money_2(difference),
-            fmt_money_2(ending_balance),
-            fmt_money_2(cleared_balance)
+            ws.currency()
         )));
     }
 
     let payload = PaperReconciliationCompletedPayload {
+        prepared_by: Some(actor.display_name),
+        period_start: report.period_start,
         reconciliation_id: recon_id.clone(),
         account_code: code.clone(),
         statement_date: req.statement_date,
@@ -3494,7 +3476,13 @@ pub fn paper_reconcile_history(
                             cleared_count: c.cleared_entry_ids.len(),
                             cleared_entry_ids: c.cleared_entry_ids,
                             status: "completed".to_string(),
-                            completed_by: ev.actor_id,
+                            completed_by: c.prepared_by.unwrap_or_else(|| {
+                                if ev.actor_id == "local-owner" {
+                                    "Owner".into()
+                                } else {
+                                    ev.actor_id
+                                }
+                            }),
                             completed_at: ev.recorded_at,
                             reopened_at: None,
                             reopened_by: None,
@@ -3843,6 +3831,68 @@ struct StatementState {
     active_reconciliations: BTreeMap<String, ReconciliationCompletedPayload>,
 }
 
+impl StatementState {
+    fn header(
+        &self,
+        date: NaiveDate,
+        previous: Option<NaiveDate>,
+        saved: bool,
+    ) -> Option<&StatementHeaderPayload> {
+        self.headers
+            .iter()
+            .rev()
+            .find(|h| h.period_end == Some(date) || h.balance_as_of == Some(date))
+            .or_else(|| {
+                // Match an imported OFX `<LEDGERBAL>` whose balance/end date falls in the same fiscal
+                // month on or before `cutoff_date` (e.g. Friday month-end business day).
+                self.headers.iter().rev().find(|h| {
+                    h.opening_balance_inferred
+                        && h.balance_as_of.or(h.period_end).is_some_and(|d| {
+                            d <= date
+                                && d.year() == date.year()
+                                && d.month() == date.month()
+                                && previous.is_none_or(|p| d > p)
+                        })
+                })
+            })
+            .or_else(|| {
+                self.headers.iter().rev().find(|h| {
+                    h.period_end.is_none()
+                        && h.balance_as_of.is_none()
+                        && h.period_start.is_none_or(|s| s <= date)
+                        && !saved
+                        && previous.is_none()
+                        && self.headers.iter().all(|other| other.period_end.is_none())
+                })
+            })
+    }
+
+    fn matched_entries(&self, through: NaiveDate) -> BTreeMap<String, NaiveDate> {
+        self.lines
+            .values()
+            .filter(|line| line.date <= through && !line.removed && !line.pending)
+            .filter_map(|line| {
+                self.matches
+                    .get(&line.line_id)
+                    .map(|m| (m.journal_entry_id.clone(), line.date))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn account_clearances(
+    ws: &BooksWorkspace,
+    code: &AccountCode,
+) -> ErpResult<BTreeMap<String, NaiveDate>> {
+    let mut by_id = load_statement_state(ws, code)?.matched_entries(NaiveDate::MAX);
+    for statement in load_paper_reconcile_state(ws, code, NaiveDate::MAX)?.completed {
+        for id in statement.cleared_entry_ids {
+            by_id.entry(id).or_insert(statement.statement_date);
+        }
+    }
+    Ok(by_id)
+}
+
 fn load_statement_state(ws: &BooksWorkspace, account: &AccountCode) -> ErpResult<StatementState> {
     let mut headers = Vec::new();
     let mut explicit_stmt_ids = BTreeSet::new();
@@ -3939,9 +3989,11 @@ fn load_statement_state(ws: &BooksWorkspace, account: &AccountCode) -> ErpResult
     for ev in rec_events {
         match ev.event_type.as_str() {
             "books.reconciliation_completed" => {
-                if let Ok(r) = serde_json::from_value::<ReconciliationCompletedPayload>(ev.payload)
+                if let Ok(mut r) =
+                    serde_json::from_value::<ReconciliationCompletedPayload>(ev.payload)
                     && &r.account_code == account
                 {
+                    r.completed_on = Some(ev.recorded_at.date_naive());
                     active_reconciliations.insert(r.reconciliation_id.clone(), r);
                 }
             }
