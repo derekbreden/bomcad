@@ -47,7 +47,7 @@ describe("Change orders: what waits on Engineering and the records an ECO names"
       "eco-row-ECO-OWN-1",
       "eco-row-ECO-DONE-5",
     ]);
-    expect(screen.getByTestId("eco-group-waiting").textContent).toContain("Waiting on Engineering");
+    expect(screen.getByTestId("eco-group-waiting").textContent).toContain("Requests and reviews");
     expect(screen.getByTestId("eco-group-waiting").textContent).toContain("3");
     expect(screen.getByTestId("eco-row-ECO-SO-3").textContent).toContain("Sales");
     expect(screen.getByTestId("eco-row-ECO-NCR-4").textContent).toContain("Quality");

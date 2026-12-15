@@ -59,6 +59,7 @@ describe("Approving a change order's stage says what it does at the point of dec
     expect(screen.getByTestId("eco-signoff-approve-qa").textContent).toBe("Approve Quality Review");
     expect(screen.getByTestId("eco-approval-needs").textContent).toContain("Approval also needs");
     expect(screen.queryByTestId("eco-detail-approve-btn")).toBeNull();
+    expect(screen.getByRole("button", { name: "2 required checks left" })).toBeInTheDocument();
   });
 
   it("says plainly when this approval is the last one needed", async () => {
@@ -69,5 +70,9 @@ describe("Approving a change order's stage says what it does at the point of dec
       expect(screen.getByTestId("eco-decision-note-qa").textContent).toBe("Approving Quality Review approves ECO-9."),
     );
     expect(screen.queryByTestId("eco-approval-needs")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-approve-eng")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-changes-eng")).toBeNull();
+    expect(screen.queryByTestId("eco-signoff-reject-eng")).toBeNull();
+    expect(screen.queryByRole("button", { name: /required checks? left/ })).toBeNull();
   });
 });

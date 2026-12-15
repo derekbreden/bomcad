@@ -505,7 +505,7 @@ export function EcoQueue({
   };
 
   const groups = [
-    { key: "waiting", title: "Waiting on Engineering", rows: waiting },
+    { key: "waiting", title: "Requests and reviews", rows: waiting },
     { key: "others", title: "Other changes", rows: others },
   ].filter((g) => g.rows.length > 0);
   const showGroupHeads = waiting.length > 0;

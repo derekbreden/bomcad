@@ -567,6 +567,7 @@ export function EcoDetailDrawer({
   const caps = useCapabilities();
   const {
     activeRoles,
+    authUser,
     activeTenant,
     activeTenantObj,
     liveAuthenticated,
@@ -686,6 +687,7 @@ export function EcoDetailDrawer({
 
   // Inline revised 3D CAD / 2D PDF artifact uploader inside the ECO drawer
   const inlineUploadPanelRef = useRef<HTMLFormElement | null>(null);
+  const checklistRef = useRef<HTMLDivElement | null>(null);
   const inlineUploadInputRef = useRef<HTMLInputElement | null>(null);
   const [showInlineUpload, setShowInlineUpload] = useState(false);
   const [inlineUploadFile, setInlineUploadFile] = useState<File | null>(null);
@@ -1063,7 +1065,7 @@ export function EcoDetailDrawer({
         title: res.auto_approved
           ? `${eco.eco_id} is approved`
           : decision === "approved"
-            ? `${stageName} approved`
+            ? `Approval recorded for ${stageName}`
             : decision === "rejected"
               ? `${stageName} rejected ${eco.eco_id}`
               : `${stageName} asked for changes`,
@@ -1876,6 +1878,11 @@ export function EcoDetailDrawer({
     return map;
   }, [fallbackMembersQuery.data?.members, members]);
 
+  const reviewerEmail = authUser?.email.trim().toLowerCase();
+  const reviewerId = reviewerEmail
+    ? (members.length ? members : fallbackMembersQuery.data?.members ?? [])
+        .find(member => member.email?.trim().toLowerCase() === reviewerEmail)?.user_id
+    : undefined;
   const evaluatedStages = useMemo(() => {
     const rawStages = Array.isArray(detail?.workflow?.stages) ? detail.workflow.stages : [];
     const sorted = rawStages.slice().sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -1902,6 +1909,7 @@ export function EcoDetailDrawer({
         approvedCount,
         minNeeded,
         satisfied,
+        alreadySigned: reviewerId && latestByActor.get(reviewerId) === "approved",
         stageRoleMatch,
       };
     });
@@ -1920,7 +1928,7 @@ export function EcoDetailDrawer({
           ? `Waiting on Step ${blockingStages[0].stageOrder}`
           : `Waiting on ${blockingStages[0].stage.name}`
         : null;
-      const canActOnStage =
+      const canReviewStage =
         entry.stageRoleMatch.allowed &&
         statusLower === "in_review" &&
         !isBlockedByPriorStage;
@@ -1929,22 +1937,20 @@ export function EcoDetailDrawer({
         blockingStages,
         isBlockedByPriorStage,
         waitingLabel,
-        canActOnStage,
+        canReviewStage,
+        canActOnStage: canReviewStage && !entry.satisfied && !entry.alreadySigned,
       };
     });
-  }, [activeRoles, caps, detail?.workflow?.stages, signoffs, statusLower]);
+  }, [activeRoles, caps, detail?.workflow?.stages, reviewerId, signoffs, statusLower]);
 
-  const hasActiveStageControls = useMemo(
-    () => evaluatedStages.some((st) => st.canActOnStage),
-    [evaluatedStages],
-  );
+  const isStageReviewer = evaluatedStages.some((entry) => entry.canReviewStage);
 
   const canToggleChecklist =
     !caps.is_agent &&
     statusLower !== "approved" &&
     statusLower !== "implemented" &&
     statusLower !== "rejected" &&
-    (canEditEng || caps.can_manage_quality || caps.is_admin || hasActiveStageControls);
+    (canEditEng || caps.can_manage_quality || caps.is_admin || isStageReviewer);
 
   const workflowChecklistTemplates = useMemo(
     () =>
@@ -1990,7 +1996,6 @@ export function EcoDetailDrawer({
     if (!canEditDraft) setEditingDraft(false);
   }, [canEditDraft]);
 
-  // What approving a stage does now, said where the person decides.
   const approvalOutcome = (stageId: string, stageName: string, completesStage: boolean): string => {
     if (!eco) return "";
     if (!completesStage) return `Your approval counts toward ${stageName}; it needs more than one.`;
@@ -2043,8 +2048,8 @@ export function EcoDetailDrawer({
                 <span className="mono">{statusLower !== "draft" && slaDueAt ? slaDueAt.slice(0, 16).replace("T", " ") : eco.due_date}</span>
               </span>
             )}
-            {escalationRole && statusLower !== "draft" && (
-              <span data-testid="eco-detail-escalation-role">then {formatEnumLabel(escalationRole)}</span>
+            {escalationRole && statusLower === "in_review" && (
+              <span data-testid="eco-detail-escalation-role">Escalates to {formatEnumLabel(escalationRole)} if overdue</span>
             )}
             {eco.effective_date && (
               <span className="mono">{showSapCodes ? `DATUV ${eco.effective_date}` : `Effective ${eco.effective_date}`}</span>
@@ -2149,7 +2154,20 @@ export function EcoDetailDrawer({
                 <span>{busyAction === "approve" ? "Approving…" : "Approve change order"}</span>
               </button>
             )}
-            {canReviewEco && statusLower === "in_review" && !hasActiveStageControls && (
+            {statusLower === "in_review" && approvalProgress.incomplete_required_checklist_count > 0 && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  checklistRef.current?.scrollIntoView({ block: "nearest" });
+                  checklistRef.current?.focus({ preventScroll: true });
+                }}
+              >
+                <CheckSquare size={12} />
+                <span>{countOf(approvalProgress.incomplete_required_checklist_count, "required check")} left</span>
+              </button>
+            )}
+            {canReviewEco && statusLower === "in_review" && !isStageReviewer && (
               <>
                 <button
                   type="button"
@@ -3212,7 +3230,7 @@ export function EcoDetailDrawer({
             </div>
           </div>
 
-          <div className="card" data-testid="eco-checklist-section">
+          <div className="card" data-testid="eco-checklist-section" ref={checklistRef} tabIndex={-1}>
             <div className="card-header">
               <h3 className="card-title">
                 <CheckSquare size={14} />
