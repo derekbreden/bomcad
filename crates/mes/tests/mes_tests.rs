@@ -974,7 +974,10 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
             },
         )
         .unwrap_err();
-    assert!(err_downstream.to_string().contains(ncr.id.as_str()));
+    let blocked = err_downstream.to_string();
+    assert!(blocked.contains(ncr.id.as_str()));
+    assert!(blocked.contains(&format!("step 20 (serial {parent_sn})")));
+    assert!(blocked.contains("Quality must record a decision"));
 
     // Unlock before QA MRB disposition MUST fail!
     let err_premature_unlock = mes
@@ -989,7 +992,11 @@ fn full_shop_floor_mes_workflow_with_3d_fit_genealogy_qa_ncr_mrb_and_jsonl_repla
             ts(2026, 4, 2, 9, 50, 0),
         )
         .unwrap_err();
-    assert!(err_premature_unlock.to_string().contains("still Open"));
+    assert!(
+        err_premature_unlock
+            .to_string()
+            .contains("Quality must record a decision")
+    );
 
     // 8. QA MRB Disposition (Rework) -> Unlock Gate -> Resume, Retest Pass & Complete Op 20 & Op 30!
     let disp_out = quality
@@ -1699,6 +1706,13 @@ fn mrb_scrap_disposition_permanently_blocks_defective_serial() {
     );
     assert!(decision.gate.is_blocked());
     assert!(!decision.gate.allows_downstream());
+    assert_eq!(
+        decision.gate.to_string(),
+        format!(
+            "Quality decided to scrap the part under {}. This step cannot be resumed.",
+            ncr.id
+        )
+    );
     assert_eq!(decision.events[0].event_type, "mes.mrb_gate_rejected");
 
     // Downstream step 30 and As-Built export stay permanently blocked!
@@ -1799,7 +1813,11 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
             },
         )
         .unwrap_err();
-    assert!(err_no_login.to_string().contains("operator login"));
+    assert!(
+        err_no_login
+            .to_string()
+            .contains("Sign in at station STN-GUARD-01")
+    );
 
     // Log in and start
     mes.station_login(&store, &operator, &stn, ts(2026, 4, 2, 7, 55, 0))
@@ -1853,6 +1871,25 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
         },
     )
     .unwrap();
+    let restart = mes
+        .start_operation(
+            &store,
+            &operator,
+            StartOperationInput {
+                station_id: stn.clone(),
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                started_at: ts(2026, 4, 2, 8, 20, 30),
+                machine_ratio: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        restart.to_string().contains(
+            "Work order WO-GUARD-01, step 10 is paused. Resume it at station STN-GUARD-01."
+        )
+    );
     mes.station_logout(&store, &operator, &stn, ts(2026, 4, 2, 8, 21, 0))
         .unwrap();
     assert!(!mes.station(&stn).unwrap().is_logged_in());
@@ -1901,6 +1938,23 @@ fn timer_monotonicity_station_login_and_logout_guards_are_enforced() {
             },
         )
         .unwrap();
+    let resume = mes
+        .resume_operation(
+            &store,
+            &operator,
+            ResumeOperationInput {
+                work_order_id: done.execution.work_order_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                resumed_at: ts(2026, 4, 2, 9, 11, 0),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        resume
+            .to_string()
+            .contains("was completed on 2026-04-02 at 09:10:00 UTC.")
+    );
     // 20 + 40 = 60 min active labor, setup override 12 -> run 48, machine override 50
     assert_eq!(done.execution.actual_labor_minutes, Decimal::from(60));
     assert_eq!(done.execution.actual_setup_minutes, Decimal::from(12));
@@ -5156,6 +5210,23 @@ fn real_setup_run_unattended_spindle_clocking_and_wip_posting_bridge() {
     assert_eq!(done_setup.execution.status, OperationExecutionStatus::Paused);
     assert_eq!(done_setup.execution.setup_elapsed_secs, 35 * 60);
     assert_eq!(done_setup.execution.actual_setup_minutes, Decimal::from(35));
+    let repeat = mes
+        .complete_setup(
+            &store,
+            &operator,
+            CompleteSetupInput {
+                work_order_id: wo_id.clone(),
+                routing_step_seq: 10,
+                parent_serial: None,
+                completed_at: ts(2026, 7, 1, 8, 46, 0),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        repeat
+            .to_string()
+            .contains("Start the run at station STN-CNC-01.")
+    );
 
     // 2. StartRun at 08:50 -> 25 min attended Run -> StartUnattendedSpindle at 09:15 for 60 min lights-out!
     let run_started = mes
@@ -5194,23 +5265,48 @@ fn real_setup_run_unattended_spindle_clocking_and_wip_posting_bridge() {
     // 3. Complete at 10:15 via complete_operation_with_wip_posting -> absorbs Labor (5200) + Machine (5210) into WIP (1310)!
     // Setup = 35 min (2100s), Run = 25 min (1500s) -> Operator Labor = 60 min ($55.00 on WC-ASSY-01).
     // Unattended Spindle = 60 min (3600s) -> Total Machine = 60 * 1.0 + 60 = 120 min ($30.00 on WC-ASSY-01 @ $15/hr).
+    let completion = CompleteOperationInput {
+        work_order_id: wo_id.clone(),
+        routing_step_seq: 10,
+        parent_serial: None,
+        completed_at: ts(2026, 7, 1, 10, 15, 0),
+        good_qty: Decimal::from(10),
+        scrap_qty: Decimal::ZERO,
+        actual_setup_minutes_override: None,
+        actual_machine_minutes_override: None,
+    };
+    let record_hold = |event| {
+        store
+            .append(&[bomcad_erp_core::EventEnvelope::new(
+                wo.company.clone(),
+                Some(wo.plant.clone()),
+                &admin.id,
+                "quality",
+                "wo",
+                wo_id.as_str(),
+                event,
+                serde_json::json!({ "work_order_id": wo_id }),
+            )])
+            .unwrap();
+    };
+    record_hold("wo.quality_hold_placed");
+    ops.replay_orders_from_store(&store, Some(&wo.company))
+        .unwrap();
+    let held_at = store.latest_seq().unwrap();
+    let blocked = mes
+        .complete_operation_with_wip_posting(&store, &mut ops, &operator, completion.clone(), None)
+        .unwrap_err();
+    assert!(blocked.to_string().contains("is on quality hold"));
+    assert_eq!(store.latest_seq().unwrap(), held_at);
+    assert_eq!(
+        mes.execution(&unatt_started.execution.key()),
+        Some(&unatt_started.execution)
+    );
+    record_hold("wo.quality_hold_released");
+    ops.replay_orders_from_store(&store, Some(&wo.company))
+        .unwrap();
     let bridged = mes
-        .complete_operation_with_wip_posting(
-            &store,
-            &mut ops,
-            &operator,
-            CompleteOperationInput {
-                work_order_id: wo_id.clone(),
-                routing_step_seq: 10,
-                parent_serial: None,
-                completed_at: ts(2026, 7, 1, 10, 15, 0),
-                good_qty: Decimal::from(10),
-                scrap_qty: Decimal::ZERO,
-                actual_setup_minutes_override: None,
-                actual_machine_minutes_override: None,
-            },
-            None,
-        )
+        .complete_operation_with_wip_posting(&store, &mut ops, &operator, completion, None)
         .unwrap();
 
     // Real clocked setup = 35 min (NEVER capped at 15 min target!)

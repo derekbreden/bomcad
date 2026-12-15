@@ -346,7 +346,7 @@ impl OpsEngine {
         self.quality_holds.contains(id)
     }
 
-    pub(crate) fn require_quality_release(&self, id: &WorkOrderId) -> ErpResult<()> {
+    pub fn require_quality_release(&self, id: &WorkOrderId) -> ErpResult<()> {
         if self.on_quality_hold(id) {
             return Err(ErpError::Validation(format!(
                 "Work order {id} is on quality hold. Resolve the non-conformance in Quality before resuming work."
@@ -815,7 +815,7 @@ impl OpsEngine {
         }
         if input.planned_qty.value <= Decimal::ZERO {
             return Err(ErpError::Validation(
-                "work order planned_qty must be positive".into(),
+                "Enter a planned quantity greater than zero.".into(),
             ));
         }
         if input.fx_rate <= Decimal::ZERO {
@@ -829,7 +829,7 @@ impl OpsEngine {
         }
         if input.planned_due < input.planned_start {
             return Err(ErpError::Validation(
-                "planned_due cannot precede planned_start".into(),
+                "Set the due date to the start date or later.".into(),
             ));
         }
         let routing = self.routings.get(&input.routing_id).ok_or_else(|| {
@@ -1009,7 +1009,7 @@ impl OpsEngine {
         self.require_quality_release(&order.id)?;
         if order.status != WorkOrderStatus::Planned {
             return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' must be Planned to release, got {:?}",
+                "Work order {work_order_id} is already {}.",
                 order.status
             )));
         }
@@ -1058,15 +1058,9 @@ impl OpsEngine {
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
         self.require_quality_release(&order.id)?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot be kitted in status {:?}",
-                order.status
-            )));
-        }
+        order
+            .require_released("issuing components")
+            .map_err(ErpError::Validation)?;
 
         let mut updated = order.clone();
         let issue_plan: Vec<KitIssueLine> = match lines {
@@ -1159,15 +1153,9 @@ impl OpsEngine {
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
         self.require_quality_release(&order.id)?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot confirm operations in status {:?}",
-                order.status
-            )));
-        }
+        order
+            .require_released("confirming an operation")
+            .map_err(ErpError::Validation)?;
         if let Some(hold) = self.eco_holds.get(work_order_id) {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' is on ECO stop-work hold '{}' ({})",
@@ -1195,7 +1183,7 @@ impl OpsEngine {
             .is_some_and(|last| last.seq == input.seq);
         let op = routing.operation(input.seq).ok_or_else(|| {
             ErpError::NotFound(format!(
-                "operation seq {} not found on routing '{}'",
+                "Routing step {} is missing from routing {}. Check the step number.",
                 input.seq, routing.id
             ))
         })?;
@@ -1538,15 +1526,9 @@ impl OpsEngine {
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
         self.require_quality_release(&order.id)?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot be completed in status {:?}",
-                order.status
-            )));
-        }
+        order
+            .require_released("recording finished units")
+            .map_err(ErpError::Validation)?;
         if let Some(hold) = self.eco_holds.get(work_order_id) {
             return Err(ErpError::Validation(format!(
                 "work order '{work_order_id}' cannot be completed while on ECO stop-work hold '{}' ({})",
@@ -1555,12 +1537,12 @@ impl OpsEngine {
         }
         if input.good_qty < Decimal::ZERO {
             return Err(ErpError::Validation(
-                "good_qty must be non-negative".into(),
+                "Enter a finished quantity of zero or more.".into(),
             ));
         }
         if scrap_qty < Decimal::ZERO {
             return Err(ErpError::Validation(
-                "scrap_qty must be non-negative".into(),
+                "Enter a scrap quantity of zero or more.".into(),
             ));
         }
 
@@ -1990,18 +1972,11 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot accept remnant return in status {:?}",
-                order.status
-            )));
-        }
+        order.require_released("returning a remnant")
+            .map_err(ErpError::Validation)?;
         if input.returned_qty.value <= Decimal::ZERO {
             return Err(ErpError::Validation(
-                "remnant returned_qty must be positive".into(),
+                "Enter a return quantity greater than zero.".into(),
             ));
         }
 
@@ -2166,18 +2141,12 @@ impl OpsEngine {
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
         self.require_quality_release(&order.id)?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{}' cannot ship to outside process in status {:?}",
-                order.id, order.status
-            )));
-        }
+        order
+            .require_released("sending parts to a subcontractor")
+            .map_err(ErpError::Validation)?;
         if input.vendor_id.trim().is_empty() {
             return Err(ErpError::Validation(
-                "outside process vendor_id must not be empty".into(),
+                "Choose the subcontractor for this operation.".into(),
             ));
         }
         if input.qty <= Decimal::ZERO {
@@ -2195,7 +2164,7 @@ impl OpsEngine {
         })?;
         if routing.operation(input.seq).is_none() {
             return Err(ErpError::NotFound(format!(
-                "operation seq {} not found on routing '{}'",
+                "Routing step {} is missing from routing {}. Check the step number.",
                 input.seq, routing.id
             )));
         }
@@ -2318,23 +2287,17 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{}' not found", input.work_order_id))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{}' cannot receive outside process in status {:?}",
-                order.id, order.status
-            )));
-        }
+        order.require_released("receiving parts from a subcontractor")
+            .map_err(ErpError::Validation)?;
         if input.vendor_id.trim().is_empty() {
             return Err(ErpError::Validation(
-                "outside process vendor_id must not be empty".into(),
+                "Choose the subcontractor for this operation.".into(),
             ));
         }
         if input.qty_received <= Decimal::ZERO {
             return Err(ErpError::Validation(
-                "outside process qty_received must be positive".into(),
+                "Enter the quantity received from the subcontractor. It must be greater than zero."
+                    .into(),
             ));
         }
         if input.outside_service_cost < Decimal::ZERO {
@@ -2518,18 +2481,12 @@ impl OpsEngine {
             ErpError::NotFound(format!("work order '{work_order_id}' not found"))
         })?;
         Authorizer::check(actor, Permission::PostStock, &order.company, Some(&order.plant))?;
-        if !matches!(
-            order.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot record scrap/remake in status {:?}",
-                order.status
-            )));
-        }
+        order.require_released("recording scrap")
+            .map_err(ErpError::Validation)?;
         if input.scrap_qty <= Decimal::ZERO {
             return Err(ErpError::Validation(
-                "scrap_qty must be positive for record_scrap_and_remake".into(),
+                "Enter the number of units to scrap and remake. It must be greater than zero."
+                    .into(),
             ));
         }
         if input.reason.trim().is_empty() {
@@ -2542,7 +2499,7 @@ impl OpsEngine {
         })?;
         if routing.operation(input.seq).is_none() {
             return Err(ErpError::NotFound(format!(
-                "operation seq {} not found on routing '{}'",
+                "Routing step {} is missing from routing {}. Check the step number.",
                 input.seq, routing.id
             )));
         }
@@ -2877,8 +2834,9 @@ impl OpsEngine {
             Some(&order.plant),
         )?;
         if order.status != WorkOrderStatus::Completed {
+            order.require_open().map_err(ErpError::Validation)?;
             return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' must be Completed before closing, got {:?}",
+                "Work order {work_order_id} is {}. Complete it before closing it.",
                 order.status
             )));
         }
@@ -2942,15 +2900,10 @@ impl OpsEngine {
             &order.company,
             Some(&order.plant),
         )?;
-        if !order.status.is_open_for_scheduling() {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot be rescheduled in status {:?}",
-                order.status
-            )));
-        }
+        order.require_open().map_err(ErpError::Validation)?;
         if new_planned_due < new_planned_start {
             return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' new_planned_due ({new_planned_due}) precedes new_planned_start ({new_planned_start})"
+                "Work order {work_order_id} starts on {new_planned_start}. Set the due date to that day or later."
             )));
         }
 
@@ -3014,12 +2967,7 @@ impl OpsEngine {
             &order.company,
             Some(&order.plant),
         )?;
-        if !order.status.is_open_for_scheduling() {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot be cancelled in status {:?}",
-                order.status
-            )));
-        }
+        order.require_open().map_err(ErpError::Validation)?;
         let wip_tx = self.checked_order_wip_tx(order)?;
         if !wip_tx.is_zero() || !order.wip_functional_balance.is_zero() {
             return Err(ErpError::Validation(format!(
@@ -3090,12 +3038,7 @@ impl OpsEngine {
             &order.company,
             Some(&order.plant),
         )?;
-        if !order.status.is_open_for_scheduling() {
-            return Err(ErpError::Validation(format!(
-                "work order '{work_order_id}' cannot be placed on ECO hold in status {:?}",
-                order.status
-            )));
-        }
+        order.require_open().map_err(ErpError::Validation)?;
 
         let hold = WorkOrderEcoHold {
             work_order_id: order.id.clone(),

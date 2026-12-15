@@ -277,6 +277,14 @@ fn full_work_order_lifecycle_accounting_and_event_replay() {
         .unwrap();
     assert_eq!(closed.order.status, WorkOrderStatus::Closed);
     assert_eq!(closed.events[0].event_type, "wo.closed");
+    let duplicate = engine
+        .close_order(&store, &admin, &wo_id, d(2026, 3, 6))
+        .unwrap_err();
+    assert!(
+        duplicate
+            .to_string()
+            .contains("Work order WO-2026-0001 is already closed.")
+    );
 
     // Verify full event stream and exact replay
     let all_ev = store
@@ -474,14 +482,18 @@ fn rbac_and_invalid_state_transitions_are_rejected() {
     assert!(engine
         .release_work_order(&store, &auditor, &wo_id, d(2026, 3, 2))
         .is_err());
-    // Cannot kit before release
-    assert!(engine
+    let issue = engine
         .issue_kit(&store, &admin, &wo_id, d(2026, 3, 2), None)
-        .is_err());
-    // Cannot close before complete
-    assert!(engine
+        .unwrap_err();
+    assert!(
+        issue
+            .to_string()
+            .contains("Release work order WO-RBAC-1 before issuing components.")
+    );
+    let close = engine
         .close_order(&store, &admin, &wo_id, d(2026, 3, 2))
-        .is_err());
+        .unwrap_err();
+    assert!(close.to_string().contains("Complete it before closing it."));
     // Auto-rolled-up standard unit cost should be > 0 from routing operations
     assert!(engine.work_order(&wo_id).unwrap().standard_unit_cost > Decimal::ZERO);
 }

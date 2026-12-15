@@ -775,7 +775,7 @@ impl MesEngine {
         });
         if has_running {
             return Err(ErpError::Validation(format!(
-                "cannot log out of station '{station_id}' while an operation timer is Running; pause or complete first"
+                "Pause or finish the current step at station {station_id} before signing out."
             )));
         }
         let company = station.company.clone();
@@ -822,15 +822,7 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&item.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
-            if matches!(
-                order.status,
-                WorkOrderStatus::Completed | WorkOrderStatus::Closed
-            ) {
-                return Err(ErpError::Validation(format!(
-                    "cannot dispatch work order '{}' in terminal status {:?}",
-                    order.id, order.status
-                )));
-            }
+            order.require_open().map_err(ErpError::Validation)?;
         }
         self.ensure_work_order_tenant_ownership(
             &item.work_order_id,
@@ -906,27 +898,19 @@ impl MesEngine {
             {
                 continue;
             }
-            match gate {
-                OperationGate::BlockedByNcr(ncr_id) => {
-                    return Err(ErpError::Validation(format!(
-                        "operation blocked by open NCR '{ncr_id}' on work order '{wo_id}' step {} (serial {:?}); QA MRB disposition required",
-                        k.routing_step_seq,
-                        k.parent_serial.as_ref().map(|s| s.as_str())
-                    )));
-                }
-                OperationGate::RejectedByMrb {
-                    ncr_id,
-                    disposition,
-                } => {
-                    return Err(ErpError::Validation(format!(
-                        "operation permanently blocked by MRB {:?} disposition on NCR '{ncr_id}' for work order '{wo_id}' step {}",
-                        disposition, k.routing_step_seq
-                    )));
-                }
-                _ => {}
+            if gate.is_blocked() {
+                return Err(ErpError::Validation(format!("{k} is blocked. {gate}")));
             }
         }
         Ok(())
+    }
+
+    fn require_started_step(&self, key: &ExecutionKey) -> ErpResult<&OperationExecution> {
+        self.executions.get(key).ok_or_else(|| {
+            ErpError::NotFound(format!(
+                "{key} has no start time. Start the step at its station first."
+            ))
+        })
     }
 
     /// Starts a shop-floor routing operation in explicit [`TimerPhase::Run`] (`mes.operation_started`).
@@ -987,15 +971,7 @@ impl MesEngine {
         require_mes_permission(actor, &station.company, &station.plant)?;
         if let Some(order) = self.work_orders.get(&input.work_order_id) {
             require_mes_permission(actor, &order.company, &order.plant)?;
-            if matches!(
-                order.status,
-                WorkOrderStatus::Completed | WorkOrderStatus::Closed
-            ) {
-                return Err(ErpError::Validation(format!(
-                    "cannot start operation on work order '{}' in terminal status {:?}",
-                    order.id, order.status
-                )));
-            }
+            order.require_open().map_err(ErpError::Validation)?;
         }
         self.ensure_work_order_tenant_ownership(
             &input.work_order_id,
@@ -1005,7 +981,7 @@ impl MesEngine {
         )?;
         if !station.is_logged_in() {
             return Err(ErpError::Validation(format!(
-                "station '{}' requires an active operator login before starting operations",
+                "Sign in at station {} before starting work.",
                 station.station_id
             )));
         }
@@ -1014,7 +990,7 @@ impl MesEngine {
         });
         if station_has_running {
             return Err(ErpError::Validation(format!(
-                "station '{}' already has a Running operation; pause or complete it first",
+                "Pause or finish the current step at station {} before starting another.",
                 input.station_id
             )));
         }
@@ -1031,19 +1007,13 @@ impl MesEngine {
             input.routing_step_seq,
         );
         if let Some(existing) = self.executions.get(&key) {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} (serial {:?}) already exists in status {:?}; use resume_operation or start_run",
-                existing.work_order_id,
-                existing.routing_step_seq,
-                existing.parent_serial.as_ref().map(|s| s.as_str()),
-                existing.status
-            )));
+            return Err(existing.state_error());
         }
 
         let machine_ratio = input.machine_ratio.unwrap_or(Decimal::ONE);
         if machine_ratio < Decimal::ZERO || machine_ratio > MAX_MACHINE_RATIO {
             return Err(ErpError::Validation(format!(
-                "machine_ratio must be between 0 and {MAX_MACHINE_RATIO}, got {machine_ratio}"
+                "Enter machine minutes per labor minute between 0 and {MAX_MACHINE_RATIO}."
             )));
         }
 
@@ -1081,13 +1051,13 @@ impl MesEngine {
                 })?;
             let op = routing.operation(input.routing_step_seq).ok_or_else(|| {
                 ErpError::NotFound(format!(
-                    "routing '{}' has no operation seq {}",
+                    "Routing {} has no step {}. Check the step number.",
                     routing.id, input.routing_step_seq
                 ))
             })?;
             if op.work_center_id != station.work_center_id {
                 return Err(ErpError::Validation(format!(
-                    "operation seq {} belongs to work center '{}', not station '{}' ('{}')",
+                    "Step {} runs at work center {}. Station {} belongs to {}.",
                     op.seq, op.work_center_id, station.station_id, station.work_center_id
                 )));
             }
@@ -1213,24 +1183,12 @@ impl MesEngine {
             input.parent_serial.clone(),
             input.routing_step_seq,
         );
-        let current = self.executions.get(&key).ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "operation execution {} step {} not found",
-                input.work_order_id, input.routing_step_seq
-            ))
-        })?;
+        let current = self.require_started_step(&key)?;
         require_mes_permission(actor, &current.company, &current.plant)?;
-        if current.status != OperationExecutionStatus::Running {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} must be Running in Setup phase to complete_setup, got {:?}",
-                current.work_order_id, current.routing_step_seq, current.status
-            )));
-        }
-        if current.active_phase != TimerPhase::Setup {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} is in phase {:?}, not Setup",
-                current.work_order_id, current.routing_step_seq, current.active_phase
-            )));
+        if current.status != OperationExecutionStatus::Running
+            || current.active_phase != TimerPhase::Setup
+        {
+            return Err(current.state_error());
         }
 
         let mut updated = current.clone();
@@ -1239,7 +1197,7 @@ impl MesEngine {
         })?;
         if input.completed_at < active.started_at {
             return Err(ErpError::Validation(format!(
-                "setup completed_at ({}) cannot precede interval started_at ({})",
+                "Setup ended at {} but started at {}. Check the end time.",
                 input.completed_at, active.started_at
             )));
         }
@@ -1407,23 +1365,10 @@ impl MesEngine {
         started_at: DateTime<Utc>,
         event_type: &str,
     ) -> ErpResult<OperationExecutionOutcome> {
-        let current = self.executions.get(&key).ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "operation execution {} step {} not found",
-                key.work_order_id, key.routing_step_seq
-            ))
-        })?;
+        let current = self.require_started_step(&key)?;
         require_mes_permission(actor, &current.company, &current.plant)?;
-        if let Some(order) = self.work_orders.get(&key.work_order_id)
-            && matches!(
-                order.status,
-                WorkOrderStatus::Completed | WorkOrderStatus::Closed
-            )
-        {
-            return Err(ErpError::Validation(format!(
-                "cannot transition phase on work order '{}' in terminal status {:?}",
-                order.id, order.status
-            )));
+        if let Some(order) = self.work_orders.get(&key.work_order_id) {
+            order.require_open().map_err(ErpError::Validation)?;
         }
         self.ensure_not_blocked_by_ncr(
             &key.work_order_id,
@@ -1436,17 +1381,14 @@ impl MesEngine {
                 OperationExecutionStatus::Running | OperationExecutionStatus::Paused
             )
         {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} cannot enter {:?} in status {:?}",
-                current.work_order_id, current.routing_step_seq, target_phase, current.status
-            )));
+            return Err(current.state_error());
         }
         let station = self.stations.get(&current.station_id).ok_or_else(|| {
             ErpError::NotFound(format!("MES station '{}' not found", current.station_id))
         })?;
         if !station.is_logged_in() {
             return Err(ErpError::Validation(format!(
-                "station '{}' requires an active operator login",
+                "Sign in at station {} before changing the timer.",
                 station.station_id
             )));
         }
@@ -1457,7 +1399,7 @@ impl MesEngine {
         });
         if other_running {
             return Err(ErpError::Validation(format!(
-                "station '{}' already has another Running operation",
+                "Pause or finish the current step at station {} first.",
                 current.station_id
             )));
         }
@@ -1470,7 +1412,7 @@ impl MesEngine {
             })?;
             if started_at < active.started_at {
                 return Err(ErpError::Validation(format!(
-                    "phase transition timestamp ({started_at}) precedes current interval started_at ({})",
+                    "The timer started at {}. Choose that time or later to switch to {target_phase}.",
                     active.started_at
                 )));
             }
@@ -1483,7 +1425,7 @@ impl MesEngine {
         {
             if started_at < last_pause.paused_at {
                 return Err(ErpError::Validation(format!(
-                    "phase transition timestamp ({started_at}) precedes paused_at ({})",
+                    "The timer paused at {}. Choose that time or later to switch to {target_phase}.",
                     last_pause.paused_at
                 )));
             }
@@ -1572,21 +1514,13 @@ impl MesEngine {
             input.parent_serial.clone(),
             input.routing_step_seq,
         );
-        let current = self.executions.get(&key).ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "operation execution {} step {} not found",
-                input.work_order_id, input.routing_step_seq
-            ))
-        })?;
+        let current = self.require_started_step(&key)?;
         require_mes_permission(actor, &current.company, &current.plant)?;
         if current.status != OperationExecutionStatus::Running {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} must be Running to pause, got {:?}",
-                current.work_order_id, current.routing_step_seq, current.status
-            )));
+            return Err(current.state_error());
         }
         if input.reason.trim().is_empty() {
-            return Err(ErpError::Validation("pause reason must not be empty".into()));
+            return Err(ErpError::Validation("Enter a reason for pausing.".into()));
         }
 
         let mut updated = current.clone();
@@ -1595,7 +1529,7 @@ impl MesEngine {
         })?;
         if input.paused_at < active.started_at {
             return Err(ErpError::Validation(format!(
-                "paused_at ({}) cannot precede interval started_at ({})",
+                "The pause time ({}) is before the timer started ({}). Check the pause time.",
                 input.paused_at, active.started_at
             )));
         }
@@ -1680,37 +1614,22 @@ impl MesEngine {
             input.parent_serial.clone(),
             input.routing_step_seq,
         );
-        let current = self.executions.get(&key).ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "operation execution {} step {} not found",
-                input.work_order_id, input.routing_step_seq
-            ))
-        })?;
+        let current = self.require_started_step(&key)?;
         require_mes_permission(actor, &current.company, &current.plant)?;
         self.ensure_not_blocked_by_ncr(
             &input.work_order_id,
             input.parent_serial.as_ref(),
             Some(input.routing_step_seq),
         )?;
-        if current.completed_at.is_some() {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} was already completed at {:?} and cannot be resumed",
-                current.work_order_id, current.routing_step_seq, current.completed_at
-            )));
+        if current.completed_at.is_some() || current.status != OperationExecutionStatus::Paused {
+            return Err(current.state_error());
         }
-        if current.status != OperationExecutionStatus::Paused {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} must be Paused to resume, got {:?}",
-                current.work_order_id, current.routing_step_seq, current.status
-            )));
-        }
-
         let station = self.stations.get(&current.station_id).ok_or_else(|| {
             ErpError::NotFound(format!("MES station '{}' not found", current.station_id))
         })?;
         if !station.is_logged_in() {
             return Err(ErpError::Validation(format!(
-                "station '{}' requires an active operator login to resume",
+                "Sign in at station {} before resuming work.",
                 station.station_id
             )));
         }
@@ -1719,7 +1638,7 @@ impl MesEngine {
         });
         if station_has_running {
             return Err(ErpError::Validation(format!(
-                "station '{}' already has another Running operation",
+                "Pause or finish the current step at station {} first.",
                 current.station_id
             )));
         }
@@ -1728,7 +1647,7 @@ impl MesEngine {
         if let Some(last_pause) = updated.pauses.last_mut() {
             if input.resumed_at < last_pause.paused_at {
                 return Err(ErpError::Validation(format!(
-                    "resumed_at ({}) cannot precede paused_at ({})",
+                    "The resume time ({}) is before the pause ({}). Check the resume time.",
                     input.resumed_at, last_pause.paused_at
                 )));
             }
@@ -1811,40 +1730,30 @@ impl MesEngine {
             input.parent_serial.clone(),
             input.routing_step_seq,
         );
-        let current = self.executions.get(&key).ok_or_else(|| {
-            ErpError::NotFound(format!(
-                "operation execution {} step {} not found",
-                input.work_order_id, input.routing_step_seq
-            ))
-        })?;
+        let current = self.require_started_step(&key)?;
         require_mes_permission(actor, &current.company, &current.plant)?;
         self.ensure_not_blocked_by_ncr(
             &input.work_order_id,
             input.parent_serial.as_ref(),
             Some(input.routing_step_seq),
         )?;
-        if current.completed_at.is_some() {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} was already completed at {:?}",
-                current.work_order_id, current.routing_step_seq, current.completed_at
-            )));
-        }
-        if !matches!(
-            current.status,
-            OperationExecutionStatus::Running | OperationExecutionStatus::Paused
-        ) {
-            return Err(ErpError::Validation(format!(
-                "operation {} step {} cannot be completed in status {:?}",
-                current.work_order_id, current.routing_step_seq, current.status
-            )));
+        if current.completed_at.is_some()
+            || !matches!(
+                current.status,
+                OperationExecutionStatus::Running | OperationExecutionStatus::Paused
+            )
+        {
+            return Err(current.state_error());
         }
         if input.good_qty < Decimal::ZERO || input.scrap_qty < Decimal::ZERO {
             return Err(ErpError::Validation(
-                "good_qty and scrap_qty must be non-negative".into(),
+                "Enter zero or more for both finished and scrapped units.".into(),
             ));
         }
         input.good_qty.checked_add(input.scrap_qty).ok_or_else(|| {
-            ErpError::Validation("good_qty + scrap_qty decimal overflow".into())
+            ErpError::Validation(
+                "The combined quantity is too large. Check finished and scrapped units.".into(),
+            )
         })?;
 
         let mut updated = current.clone();
@@ -1855,7 +1764,7 @@ impl MesEngine {
                 })?;
                 if input.completed_at < active.started_at {
                     return Err(ErpError::Validation(format!(
-                        "completed_at ({}) cannot precede interval started_at ({})",
+                        "The finish time ({}) is before the timer started ({}). Check the finish time.",
                         input.completed_at, active.started_at
                     )));
                 }
@@ -1867,7 +1776,7 @@ impl MesEngine {
                 {
                     if input.completed_at < last_pause.paused_at {
                         return Err(ErpError::Validation(format!(
-                            "completed_at ({}) cannot precede paused_at ({})",
+                            "The finish time ({}) is before the pause ({}). Check the finish time.",
                             input.completed_at, last_pause.paused_at
                         )));
                     }
@@ -1890,7 +1799,7 @@ impl MesEngine {
             Some(s) => {
                 if s < Decimal::ZERO {
                     return Err(ErpError::Validation(
-                        "actual_setup_minutes_override cannot be negative".into(),
+                        "Enter zero or more setup minutes.".into(),
                     ));
                 }
                 let clamped = s.min(actual_labor);
@@ -1902,7 +1811,7 @@ impl MesEngine {
             Some(m) => {
                 if m < Decimal::ZERO {
                     return Err(ErpError::Validation(
-                        "actual_machine_minutes_override cannot be negative".into(),
+                        "Enter zero or more machine minutes.".into(),
                     ));
                 }
                 m
@@ -1995,31 +1904,28 @@ impl MesEngine {
         // closed/missing work order or missing routing step.
         let wo = ops.work_order(&input.work_order_id).ok_or_else(|| {
             ErpError::NotFound(format!(
-                "work order '{}' not found in OpsEngine for WIP posting",
+                "Work order {} is missing from Operations. Check the order number before posting time.",
                 input.work_order_id
             ))
         })?;
-        if !matches!(
-            wo.status,
-            WorkOrderStatus::Released | WorkOrderStatus::Kitted | WorkOrderStatus::InProgress
-        ) {
-            return Err(ErpError::Validation(format!(
-                "work order '{}' cannot post WIP confirmation in status {:?}",
-                wo.id, wo.status
-            )));
-        }
+        ops.require_quality_release(&wo.id)?;
+        wo.require_released("posting work in progress")
+            .map_err(ErpError::Validation)?;
         let rtg = ops.routing(&wo.routing_id).ok_or_else(|| {
-            ErpError::NotFound(format!("routing '{}' not found in OpsEngine", wo.routing_id))
+            ErpError::NotFound(format!(
+                "Routing {} is missing from Operations. Check the work order’s routing.",
+                wo.routing_id
+            ))
         })?;
         let op = rtg.operation(input.routing_step_seq).ok_or_else(|| {
             ErpError::NotFound(format!(
-                "operation seq {} not found on routing '{}'",
+                "Routing step {} is missing from routing {}. Check the step number.",
                 input.routing_step_seq, rtg.id
             ))
         })?;
         if ops.work_center(&op.work_center_id).is_none() {
             return Err(ErpError::NotFound(format!(
-                "work center '{}' not found in OpsEngine",
+                "Work center {} is missing from Operations. Check the routing.",
                 op.work_center_id
             )));
         }
@@ -2474,14 +2380,12 @@ impl MesEngine {
             Some(OperationGate::BlockedByNcr(active_ncr)) if active_ncr == ncr_id => {}
             Some(other) => {
                 return Err(ErpError::Validation(format!(
-                    "operation {} step {} is not blocked by NCR '{}' (current gate: {:?})",
-                    work_order_id, routing_step_seq, ncr_id, other
+                    "{key} has no open hold for {ncr_id}. {other}"
                 )));
             }
             None => {
                 return Err(ErpError::NotFound(format!(
-                    "no QA gate recorded for work order '{}' step {}",
-                    work_order_id, routing_step_seq
+                    "{key} has no inspection record. Check the work order and step number."
                 )));
             }
         }
@@ -2603,7 +2507,7 @@ impl MesEngine {
 
         if unit_execs.is_empty() {
             return Err(ErpError::Validation(format!(
-                "cannot export As-Built tree for '{}' on '{}': no executed operations recorded",
+                "No steps are recorded for serial {} on work order {}. Check both numbers before exporting.",
                 input.parent_serial, input.work_order_id
             )));
         }
@@ -2611,8 +2515,8 @@ impl MesEngine {
         for ex in &unit_execs {
             if ex.status != OperationExecutionStatus::Completed {
                 return Err(ErpError::Validation(format!(
-                    "cannot complete As-Built export for '{}': step {} is still {:?}",
-                    input.parent_serial, ex.routing_step_seq, ex.status
+                    "Finish step {} on work order {} before exporting the as-built record for {}.",
+                    ex.routing_step_seq, input.work_order_id, input.parent_serial
                 )));
             }
         }

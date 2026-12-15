@@ -4,6 +4,7 @@
 //! and QA MRB disposition unlocks.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use bomcad_erp_core::{
     Actor, CompanyCode, ErpError, ErpResult, EventEnvelope, EventStore, JournalEntry, LotId,
@@ -50,6 +51,47 @@ pub enum OperationGate {
         ncr_id: NcrId,
         disposition: Disposition,
     },
+}
+
+impl fmt::Display for OperationGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => f.write_str("The inspection is pending."),
+            Self::Unlocked {
+                inspection_record_id,
+                ..
+            } => {
+                write!(f, "Inspection {inspection_record_id} cleared this step.")
+            }
+            Self::BlockedByNcr(id) => {
+                write!(
+                    f,
+                    "Quality must record a decision on {id} before work can continue."
+                )
+            }
+            Self::UnlockedByMrb {
+                ncr_id,
+                disposition,
+                ..
+            }
+            | Self::RejectedByMrb {
+                ncr_id,
+                disposition,
+            } => {
+                let action = match disposition {
+                    Disposition::UseAsIs => "use the part as is",
+                    Disposition::Rework => "rework the part",
+                    Disposition::Scrap => "scrap the part",
+                    Disposition::ReturnToVendor => "return the part to the vendor",
+                };
+                write!(f, "Quality decided to {action} under {ncr_id}.")?;
+                if self.is_blocked() {
+                    f.write_str(" This step cannot be resumed.")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl OperationGate {
@@ -466,18 +508,15 @@ pub(crate) fn evaluate_mrb_disposition_gate(
 ) -> ErpResult<(Disposition, OperationGate)> {
     let ncr = quality
         .ncr(ncr_id)
-        .ok_or_else(|| ErpError::NotFound(format!("NCR '{ncr_id}' not found in QualityEngine")))?;
+        .ok_or_else(|| ErpError::NotFound(format!("Quality has no record of {ncr_id}. Check the report number.")))?;
 
-    if ncr.status == NcrStatus::Open {
-        return Err(ErpError::Validation(format!(
-            "cannot unlock operation gate: NCR '{ncr_id}' is still Open and awaiting QA MRB disposition"
-        )));
-    }
-    let decision = ncr.disposition.as_ref().ok_or_else(|| {
-        ErpError::Validation(format!(
-            "cannot unlock operation gate: NCR '{ncr_id}' has no recorded MRB disposition"
-        ))
-    })?;
+    let decision = ncr
+        .disposition
+        .as_ref()
+        .filter(|_| ncr.status != NcrStatus::Open)
+        .ok_or_else(|| {
+            ErpError::Validation(OperationGate::BlockedByNcr(ncr_id.clone()).to_string())
+        })?;
 
     let new_gate = match decision.disposition {
         Disposition::UseAsIs | Disposition::Rework => OperationGate::UnlockedByMrb {

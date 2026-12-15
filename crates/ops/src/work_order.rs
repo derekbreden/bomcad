@@ -56,6 +56,19 @@ pub enum WorkOrderStatus {
     Closed,
 }
 
+impl fmt::Display for WorkOrderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Planned => "planned",
+            Self::Released => "released",
+            Self::Kitted => "kitted",
+            Self::InProgress => "in progress",
+            Self::Completed => "complete",
+            Self::Closed => "closed",
+        })
+    }
+}
+
 impl WorkOrderStatus {
     pub fn is_open_for_scheduling(self) -> bool {
         matches!(
@@ -282,6 +295,25 @@ pub struct WorkOrder {
 }
 
 impl WorkOrder {
+    pub fn require_open(&self) -> Result<(), String> {
+        if self.status.is_open_for_scheduling() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Work order {} is already {}.",
+                self.id, self.status
+            ))
+        }
+    }
+
+    pub fn require_released(&self, action: &str) -> Result<(), String> {
+        self.require_open()?;
+        if self.status == WorkOrderStatus::Planned {
+            return Err(format!("Release work order {} before {action}.", self.id));
+        }
+        Ok(())
+    }
+
     pub fn priority_rank_from_label(priority: &str, is_rush: bool) -> u8 {
         priority_rank_from_label(priority, is_rush)
     }

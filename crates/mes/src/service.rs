@@ -199,6 +199,9 @@ pub fn record_clock(
         Permission::ReleaseProduction,
     )?;
 
+    if !matches!(&req.clock, ClockAction::Pause(_)) {
+        ops.require_quality_release(wo_id)?;
+    }
     let order = ensure_wo_in_ops(db, &mut ops, caller.actor, &company, wo_id, Some(op_seq))?;
     enforce_write(
         lcaller,

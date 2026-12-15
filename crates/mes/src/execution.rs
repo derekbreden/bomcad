@@ -2,6 +2,7 @@
 //! efficiency calculation vs. routing targets, and live `bomcad-fit` 3D step clearance overlays.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::Arc;
 
 use bomcad_erp_core::{
@@ -53,6 +54,20 @@ pub struct ExecutionKey {
     pub routing_step_seq: u32,
 }
 
+impl fmt::Display for ExecutionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Work order {}, step {}",
+            self.work_order_id, self.routing_step_seq
+        )?;
+        if let Some(serial) = &self.parent_serial {
+            write!(f, " (serial {serial})")?;
+        }
+        Ok(())
+    }
+}
+
 impl ExecutionKey {
     pub fn new(
         work_order_id: impl Into<WorkOrderId>,
@@ -86,6 +101,16 @@ pub enum TimerPhase {
     #[default]
     Run,
     UnattendedSpindle,
+}
+
+impl fmt::Display for TimerPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Setup => "setup",
+            Self::Run => "production",
+            Self::UnattendedSpindle => "unattended machining",
+        })
+    }
 }
 
 /// One active working interval between start/resume and pause/complete.
@@ -199,6 +224,38 @@ pub struct OperationExecution {
 }
 
 impl OperationExecution {
+    pub(crate) fn state_error(&self) -> ErpError {
+        let key = self.key();
+        if let Some(at) = self.completed_at {
+            return ErpError::Validation(format!(
+                "{key} was completed on {}.",
+                at.format("%Y-%m-%d at %H:%M:%S UTC")
+            ));
+        }
+        let message = match self.status {
+            OperationExecutionStatus::BlockedByNcr => format!("{key} is on hold. {}", self.gate),
+            OperationExecutionStatus::Completed => format!("{key} is complete."),
+            OperationExecutionStatus::Running => {
+                format!(
+                    "{key} is already in {} at station {}.",
+                    self.active_phase, self.station_id
+                )
+            }
+            OperationExecutionStatus::Paused
+                if self.active_phase == TimerPhase::Setup && self.setup_completed_at.is_some() =>
+            {
+                format!(
+                    "{key} has finished setup. Start the run at station {}.",
+                    self.station_id
+                )
+            }
+            OperationExecutionStatus::Paused => {
+                format!("{key} is paused. Resume it at station {}.", self.station_id)
+            }
+        };
+        ErpError::Validation(message)
+    }
+
     pub fn key(&self) -> ExecutionKey {
         ExecutionKey::new(
             self.work_order_id.clone(),

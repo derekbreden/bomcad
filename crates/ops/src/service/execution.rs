@@ -763,18 +763,12 @@ pub fn kit_work_order(
     }
     if ops.is_order_cancelled(&wo_id) {
         return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' is cancelled and cannot be kitted"
+            "Work order {wo_id_str} was cancelled. You can’t issue components to it."
         )));
     }
-    if !matches!(
-        order.status,
-        OpsWorkOrderStatus::Released | OpsWorkOrderStatus::Kitted | OpsWorkOrderStatus::InProgress
-    ) {
-        return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' cannot be kitted in status {:?}",
-            order.status
-        )));
-    }
+    order
+        .require_released("issuing components")
+        .map_err(OpsServiceError::Validation)?;
 
     let batch = post_wo_issue_movements(
         db,
@@ -1311,7 +1305,7 @@ pub fn complete_work_order(
     let good_qty = req.good_qty.parse("good_qty")?;
     if good_qty <= Decimal::ZERO {
         return Err(OpsServiceError::Validation(
-            "good_qty must be positive".into(),
+            "Enter a finished quantity greater than zero.".into(),
         ));
     }
     let scrap_qty = match req.scrap_qty {
@@ -1320,23 +1314,17 @@ pub fn complete_work_order(
     };
     if scrap_qty < Decimal::ZERO {
         return Err(OpsServiceError::Validation(
-            "scrap_qty must be non-negative".into(),
+            "Enter a scrap quantity of zero or more.".into(),
         ));
     }
     if ops.is_order_cancelled(&wo_id) {
         return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' is cancelled and cannot be completed"
+            "Work order {wo_id_str} was cancelled. You can’t record finished units on it."
         )));
     }
-    if !matches!(
-        order.status,
-        OpsWorkOrderStatus::Released | OpsWorkOrderStatus::Kitted | OpsWorkOrderStatus::InProgress
-    ) {
-        return Err(OpsServiceError::Validation(format!(
-            "work order '{wo_id_str}' cannot be completed in status {:?}",
-            order.status
-        )));
-    }
+    order
+        .require_released("recording finished units")
+        .map_err(OpsServiceError::Validation)?;
     if let Some(hold) = ops.eco_hold_for(&wo_id) {
         return Err(OpsServiceError::Validation(format!(
             "work order '{wo_id_str}' cannot be completed while on ECO stop-work hold '{}' ({})",
