@@ -1,0 +1,65 @@
+import { useState } from "react";
+import { DrawerModal } from "../../components/DrawerModal";
+import { formatShortDate } from "../../lib/format";
+import { stockQty } from "./planningStock";
+
+export interface OrderReview {
+  action: string;
+  part: string;
+  plant: string;
+  source?: string;
+  qty: number;
+  due: string;
+  start?: string;
+  reason?: string;
+  demand?: string;
+  submit: () => Promise<void>;
+}
+
+export function PlanningOrderReview({ order, onClose }: { order: OrderReview; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await order.submit();
+    } finally {
+      onClose();
+    }
+  };
+  const fields = [
+    ["Quantity", stockQty(order.qty)],
+    ["Plant", order.source ? `${order.source} to ${order.plant}` : order.plant],
+    ["Start", order.start && formatShortDate(order.start, true)],
+    ["Due", formatShortDate(order.due, true)],
+  ];
+  return (
+    <DrawerModal
+      open
+      onClose={() => { if (!busy) onClose(); }}
+      variant="modal"
+      width="sm"
+      title={`${order.action}?`}
+      subtitle={order.part}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+          <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy}>
+            {busy ? "Submitting…" : order.action}
+          </button>
+        </>
+      }
+    >
+      <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "8px 16px", margin: 0 }}>
+        {fields.map(([label, value]) => value && (
+          <div key={label} style={{ display: "contents" }}>
+            <dt className="cell-muted">{label}</dt>
+            <dd className="num" style={{ margin: 0, textAlign: "right", fontWeight: 600 }}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {order.reason && <div style={{ marginTop: 16 }}>{order.reason}</div>}
+      {order.demand && <div className="cell-muted" style={{ marginTop: 4 }}>{order.demand}</div>}
+    </DrawerModal>
+  );
+}
