@@ -1527,7 +1527,7 @@ export function PendingReviewView() {
             <span className="cell-muted num">{pendingEcos.length} in review</span>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th style={{ width: 148 }}>ECO</th>
@@ -1560,8 +1560,11 @@ export function PendingReviewView() {
                           <span className="payee-memo">{metaLine}</span>
                         </div>
                       </td>
-                      <td className="mono" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>{eco.part_id}{revTag}</td>
-                      <td>
+                      <td className="mono" data-label="Part" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>
+                        {eco.part_id}
+                        {revTag}
+                      </td>
+                      <td data-label="Status">
                         <span className={`status-signal ${isOverdue ? "err" : "warn"}`}>
                           <span className="dot" />
                           <span>{isOverdue ? "Overdue CCB" : "Awaiting Sign-Off"}</span>
@@ -1585,7 +1588,7 @@ export function PendingReviewView() {
       {/* Pending drafts table with expandable payload preview */}
       <div className="card">
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone">
             <thead>
               <tr>
                 <th style={{ width: 28 }} aria-label="Expand" />
@@ -1640,7 +1643,7 @@ export function PendingReviewView() {
                         className={focusedId === p.id ? "selected" : undefined}
                         onClick={() => selectProposal(p)}
                       >
-                        <td onClick={(e) => e.stopPropagation()} style={{ paddingRight: 2 }}>
+                        <td className="inline-on-phone" onClick={(e) => e.stopPropagation()} style={{ paddingRight: 2 }}>
                           <button
                             type="button"
                             className="icon-btn"
@@ -1651,7 +1654,11 @@ export function PendingReviewView() {
                             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
                         </td>
-                        <td onClick={(e) => e.stopPropagation()} style={{ paddingLeft: 2, paddingRight: 4 }}>
+                        <td
+                          className="inline-on-phone"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ paddingLeft: 2, paddingRight: 4 }}
+                        >
                           <input
                             type="checkbox"
                             disabled={!canSelectRow}
@@ -1661,7 +1668,7 @@ export function PendingReviewView() {
                             aria-label={`Select ${p.id}`}
                           />
                         </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
+                        <td className="inline-on-phone" style={{ whiteSpace: "nowrap" }}>
                           <div className="mono" style={{ fontSize: "12.5px", fontWeight: 550 }}>
                             {p.id}
                           </div>
@@ -1675,7 +1682,7 @@ export function PendingReviewView() {
                             {p.summary && <span className="payee-memo">{p.summary}</span>}
                           </div>
                         </td>
-                        <td className="mono num" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>
+                        <td className="mono num" data-label="Checks" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>
                           <span
                             className={`status-signal ${
                               p.checksPassed === p.checksTotal && p.status !== "blocked" ? "ok" : "err"
@@ -1687,10 +1694,10 @@ export function PendingReviewView() {
                             </span>
                           </span>
                         </td>
-                        <td className="r mono num" style={{ whiteSpace: "nowrap" }}>
+                        <td className="r mono num" data-label="Impact" style={{ whiteSpace: "nowrap" }}>
                           {p.impactValue}
                         </td>
-                        <td>
+                        <td data-label="Status">
                           <span
                             className={`status-signal ${signalClass}`}
                             data-testid={`proposal-status-${p.id}`}

@@ -170,11 +170,15 @@ export function DataTable<T extends object>({
                     {row.getVisibleCells().map((cell) => {
                       const meta = cell.column.columnDef.meta as { align?: "right" | "left" } | undefined;
                       const header = cell.column.columnDef.header;
+                      const isActions = cell.column.id === "actions";
+                      const className = [meta?.align === "right" ? "align-right num" : "", isActions ? "row-actions" : ""]
+                        .filter(Boolean)
+                        .join(" ");
                       return (
                         <td
                           key={cell.id}
-                          className={meta?.align === "right" ? "align-right num" : undefined}
-                          data-label={typeof header === "string" && header ? header : undefined}
+                          className={className || undefined}
+                          data-label={!isActions && typeof header === "string" && header ? header : undefined}
                         >
                           {flexRender(cell.column.columnDef.cell, cell.getContext())}
                         </td>

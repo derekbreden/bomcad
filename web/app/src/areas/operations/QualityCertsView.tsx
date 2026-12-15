@@ -2104,7 +2104,7 @@ export function QualityCertsView() {
       ...(isLiveServerConnected && canManageQuality
         ? [
             {
-              id: "recal",
+              id: "actions",
               header: "Actions",
               meta: { align: "right" as const },
               cell: ({ row }: { row: { original: GaugeRow } }) => (
@@ -2555,7 +2555,7 @@ export function QualityCertsView() {
                 </div>
               ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>
@@ -3306,7 +3306,7 @@ export function QualityCertsView() {
                 </div>
               ) : (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Plan ID</th>
@@ -3320,8 +3320,10 @@ export function QualityCertsView() {
                       {livePlans.map((p) => (
                         <tr key={p.plan_id}>
                           <td className="mono" style={{ fontWeight: 700 }}>{p.plan_id}</td>
-                          <td className="mono">{p.part_id} Rev {p.revision}</td>
-                          <td>
+                          <td className="mono" data-label="Part">
+                            {p.part_id} Rev {p.revision}
+                          </td>
+                          <td data-label="Stage">
                             <span className="badge badge-teal">
                               {p.stage === "final_fat"
                                 ? "Final FAT"
@@ -3330,7 +3332,9 @@ export function QualityCertsView() {
                                   : formatEnumLabel(p.stage ?? "final")}
                             </span>
                           </td>
-                          <td className="align-right mono num">{p.characteristics.length}</td>
+                          <td className="align-right mono num" data-label="Balloons">
+                            {p.characteristics.length}
+                          </td>
                           <td className="align-right">
                             <RowActionMenu
                               primary={

@@ -1542,7 +1542,9 @@ textarea {
 
   .data-table.stack-on-phone tr {
     display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    column-gap: 8px;
     width: 100%;
     height: auto;
     padding: 10px var(--card-pad);
@@ -1568,6 +1570,28 @@ textarea {
   /* The cell a record is known by leads its block. */
   .data-table.stack-on-phone td.lead-on-phone {
     order: -1;
+  }
+
+  .data-table.stack-on-phone td.row-actions {
+    text-align: right;
+  }
+
+  /* Small cells such as a row's expand toggle and checkbox share a line with the next. */
+  .data-table.stack-on-phone td.inline-on-phone {
+    width: auto;
+  }
+
+  .data-table.stack-on-phone .payee-cell {
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .data-table.stack-on-phone .payee-name {
+    flex-shrink: 1;
+  }
+
+  .data-table.stack-on-phone .payee-memo {
+    white-space: normal;
   }
 
   /* A value carries the name of its column beside it. */
