@@ -1,12 +1,18 @@
 # Bomcad
 
-[Bomcad](https://bomcad.com) brings engineering, operations and bookkeeping together. Use any one on its own, or share one company file across all three.
+[Bomcad](https://bomcad.com) is open-source software for the work you do, from designing a product to getting paid. Start with any studio. Open another in the same company to work with the same records.
 
-- **Engineering** — Measure 3D models, check clearances, review prints and CNC programs, build a bill of materials and see which jobs an engineering change would affect.
-- **Operations** — Configure and quote an order, plan materials across plants, schedule production, track job costs, inspect parts and issue certificates. Compare a plan with a read-only copy of SAP data.
-- **Books** — Enter checks, bills and invoices, reconcile bank and card statements, compare cash and accrual results, track job profit and prepare year-end records for your accountant. Bring records over from QuickBooks or PcMars.
+| Studio | What you can do |
+| --- | --- |
+| **BOM** | Price a build, find a component in every assembly that uses it and review the jobs an engineering change affects. |
+| **CAD** | Inspect a 3D model, measure a clearance, open the print and review a CNC program. |
+| **Books** | Record checks and bills, reconcile statements, compare cash and accrual results and prepare year-end records. Import from QuickBooks or PcMars. |
+| **Work** | Schedule a recurring visit, assign an issue, plan a release, inspect a production run or turn a completed job into an invoice draft. |
+| **Inventory** | Locate parts, check shortages across plants and plan purchases. Compare a plan with a read-only copy of SAP data. |
+| **Orders** | Check what you can promise, split a delivery and follow an order through shipment. |
+| **Quotes** | Configure an item, set a price, print an offer and bring the accepted lines into an order. |
 
-![Bomcad showing the pump mount in the Engineering view on Mac](docs/images/hero-3d-1600.webp)
+![Bomcad showing the pump mount in the Mac app](docs/images/hero-3d-1600.webp)
 
 [See the fit](docs/images/fit-1600.webp) · [Inspect a print](docs/images/print-1600.webp) · [Plan a build](docs/images/materials-1600.webp) · [Mac interface](app/DESIGN.md)
 

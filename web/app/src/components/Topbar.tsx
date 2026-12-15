@@ -97,7 +97,6 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
   });
 
   const isBooksCalm = profileConfig.isCalmBooksFirst && !showAllWorkspaces;
-  const canConnectAgents = caps.can_manage_agents && !isBooksCalm;
   const canBackupOrRestore =
     (caps.can_download_backup || caps.can_restore_backup) &&
     isLiveServerConnected &&
@@ -296,7 +295,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
                     </button>
                   </>
                 )}
-                {canConnectAgents && (
+                {caps.can_manage_agents && (
                   <>
                     <div className="topbar-menu-divider" />
                     <button

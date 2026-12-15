@@ -14,7 +14,7 @@ export const studios = [
   { id: "books", title: "Books", task: "Balance the books", sample: "ag_farm", pages: [
     "books.banking", "books.money-in", "books.money-out", "books.reports", "books.assets-tax", "books.overview",
   ] },
-  { id: "work", title: "Work", task: "Schedule a job", sample: "local_service", pages: [
+  { id: "work", title: "Work", task: "Track jobs & issues", sample: "local_service", pages: [
     "work.jobs", "work.issues", "work.projects", "ops.mes", "ops.quality",
   ] },
   { id: "inventory", title: "Inventory", task: "Check stock", sample: "enterprise_mfg", pages: [

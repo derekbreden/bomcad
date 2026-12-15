@@ -613,6 +613,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     fireEvent.click(screen.getByTestId("studio-switcher"));
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("topbar-user-menu-btn"));
+    expect(screen.getByTestId("topbar-user-menu-agents")).toBeInTheDocument();
   });
 
   it("activates dynamic live HANA metadata (NHP · MANDT 300) from real /hana/coverage without hardcoding BKQ", async () => {
