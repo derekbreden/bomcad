@@ -570,19 +570,13 @@ date,id,description,amount
     assert_eq!(closed.status, PeriodStatus::Closed);
     assert!(closed.ledger_balanced);
 
-    // 19. Export Accountant Package + Portable Vault Backup (.tar.gz) and Restore to fresh directory!
-    let export_dir = tmp.path().join("cpa-export");
-    let manifest = export_accountant_package(&ws, &export_dir, d(2026, 6, 1), d(2026, 6, 30)).unwrap();
-    assert!(manifest.trial_balance_balanced);
-    assert!(export_dir.join("trial_balance.csv").is_file());
-    assert!(export_dir.join("profit_and_loss.csv").is_file());
-    assert!(export_dir.join("balance_sheet.csv").is_file());
-    assert!(export_dir.join("general_ledger.csv").is_file());
-
+    // 19. Portable vault backup (.tar.gz) restored to a fresh directory.
+    let backup = ws
+        .export_vault_backup(tmp.path().join("vault-backup.tar.gz"))
+        .unwrap();
     let restore_dir = tmp.path().join("restored-clean-vault");
     let (restored_ws, restore_report) =
-        BooksWorkspace::restore_vault_backup(&manifest.vault_backup.archive_path, &restore_dir)
-            .unwrap();
+        BooksWorkspace::restore_vault_backup(&backup.archive_path, &restore_dir).unwrap();
     assert!(restore_report.trial_balance_balanced);
     assert!(restore_report.verified_file_count >= 4); // vault.json, server.sqlite + 2 statement attachments
 

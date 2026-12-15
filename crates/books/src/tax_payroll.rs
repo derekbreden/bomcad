@@ -1793,7 +1793,7 @@ pub fn fuel_tax_credit_summary(
         gasoline_credit_rate: gasoline_rate,
         estimated_form_4136_credit: credit,
         purchase_count,
-        compliance_note: "IRS Form 4136: Dyed off-road diesel is purchased federal-excise-tax-free ($0.00 credit; tracked separately to prevent double-claiming). Tax-paid undyed off-road diesel ($0.243/gal) and off-road gasoline ($0.183/gal) qualify for refundable credit (excludes nonrefundable $0.001/gal LUST tax). Highway fuel is ineligible.".to_string(),
+        compliance_note: "IRS Form 4136: tax-paid undyed off-road diesel earns $0.243/gal and off-road gasoline $0.183/gal; the $0.001/gal LUST tax is not refundable. Dyed diesel is bought free of federal excise tax and earns no credit. Highway fuel is ineligible.".to_string(),
     })
 }
 

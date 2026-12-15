@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
 
 use chrono::Datelike;
 use chrono::NaiveDate;
@@ -47,7 +45,7 @@ use crate::types::{
     AccountingBasis, ActionSignOff, BOOKS_WRITER_ID, EvidenceRef, date_to_utc, de_decimal_flex,
     de_opt_decimal_flex, fmt_money_2, round_ccy,
 };
-use crate::vault::{BooksWorkspace, ExportVaultReport, VaultSummary, set_private_dir_perms, set_private_file_perms};
+use crate::vault::{BooksWorkspace, VaultSummary};
 
 /// Multi-bank indirect cash flow reconciling across ALL `AccountRole::Bank` accounts (not just `1100`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,17 +362,6 @@ pub struct OwnerDashboard {
     pub unmatched_statement_lines: Vec<BankStatementLineView>,
     pub receipts_inbox: Vec<ReceiptRecord>,
     pub review_alerts: Vec<String>,
-}
-
-/// Manifest returned when exporting a reproducible Accountant / CPA package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccountantExportManifest {
-    pub export_dir: String,
-    pub from: NaiveDate,
-    pub to: NaiveDate,
-    pub files: Vec<String>,
-    pub vault_backup: ExportVaultReport,
-    pub trial_balance_balanced: bool,
 }
 
 /// Single line in a manual General Journal entry (`books.journal.post`).
@@ -4819,160 +4806,10 @@ pub fn owner_dashboard(ws: &BooksWorkspace, as_of: NaiveDate) -> ErpResult<Owner
     })
 }
 
-/// Exports a reproducible Accountant / Bookkeeper package (CSV reports, JSON reconciliations,
-/// and a full portable `.tar.gz` SQLite vault backup).
-pub fn export_accountant_package(
-    ws: &BooksWorkspace,
-    dest_dir: impl AsRef<Path>,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> ErpResult<AccountantExportManifest> {
-    let dir = dest_dir.as_ref();
-    fs::create_dir_all(dir)?;
-    set_private_dir_perms(dir)?;
-
-    let stmts = financial_statements(ws, from, to, AccountingBasis::Accrual)?;
-    let dash = owner_dashboard(ws, to)?;
-    let engine = build_finance_engine(ws)?;
-    let entries = engine.load_journal_entries(ws.store(), ws.company())?;
-
-    let mut files = Vec::new();
-
-    // 1. Trial Balance CSV
-    let mut tb_csv = String::from("account,name,type,total_debit,total_credit,net_debit,net_credit\n");
-    for l in &stmts.trial_balance.lines {
-        tb_csv.push_str(&format!(
-            "{},\"{}\",{:?},{},{},{},{}\n",
-            l.account.as_str(),
-            l.name.replace('"', "\"\""),
-            l.account_type,
-            fmt_money_2(l.total_debit),
-            fmt_money_2(l.total_credit),
-            fmt_money_2(l.net_debit),
-            fmt_money_2(l.net_credit),
-        ));
-    }
-    write_private_file(dir.join("trial_balance.csv"), tb_csv.as_bytes())?;
-    files.push("trial_balance.csv".to_string());
-
-    // 2. Profit & Loss CSV
-    let mut pl_csv = String::from("account,name,balance\n");
-    for (acct, bal) in &stmts.income_statement.account_balances {
-        let name = engine.coa().name_or_code(acct);
-        pl_csv.push_str(&format!(
-            "{},\"{}\",{}\n",
-            acct.as_str(),
-            name.replace('"', "\"\""),
-            fmt_money_2(*bal)
-        ));
-    }
-    pl_csv.push_str(&format!(
-        "NET_INCOME,\"Net Income\",{}\n",
-        fmt_money_2(stmts.income_statement.net_income)
-    ));
-    write_private_file(dir.join("profit_and_loss.csv"), pl_csv.as_bytes())?;
-    files.push("profit_and_loss.csv".to_string());
-
-    // 3. Balance Sheet CSV
-    let mut bs_csv = String::from("section,account,name,balance\n");
-    for (acct, bal) in &stmts.balance_sheet.assets {
-        bs_csv.push_str(&format!(
-            "Asset,{},\"{}\",{}\n",
-            acct.as_str(),
-            engine.coa().name_or_code(acct).replace('"', "\"\""),
-            fmt_money_2(*bal)
-        ));
-    }
-    for (acct, bal) in &stmts.balance_sheet.liabilities {
-        bs_csv.push_str(&format!(
-            "Liability,{},\"{}\",{}\n",
-            acct.as_str(),
-            engine.coa().name_or_code(acct).replace('"', "\"\""),
-            fmt_money_2(*bal)
-        ));
-    }
-    for (acct, bal) in &stmts.balance_sheet.equity_accounts {
-        bs_csv.push_str(&format!(
-            "Equity,{},\"{}\",{}\n",
-            acct.as_str(),
-            engine.coa().name_or_code(acct).replace('"', "\"\""),
-            fmt_money_2(*bal)
-        ));
-    }
-    bs_csv.push_str(&format!(
-        "Equity,NET_INCOME,\"Current Period Net Income\",{}\n",
-        fmt_money_2(stmts.balance_sheet.current_period_net_income)
-    ));
-    write_private_file(dir.join("balance_sheet.csv"), bs_csv.as_bytes())?;
-    files.push("balance_sheet.csv".to_string());
-
-    // 4. General Ledger CSV
-    let mut gl_csv = String::from("date,entry_id,reference,account,account_name,debit,credit,memo\n");
-    for e in &entries {
-        if e.posting_date > to {
-            continue;
-        }
-        for l in &e.lines {
-            gl_csv.push_str(&format!(
-                "{},{},\"{}\",{},\"{}\",{},{},\"{}\"\n",
-                e.posting_date,
-                e.id,
-                e.reference.replace('"', "\"\""),
-                l.account.as_str(),
-                engine.coa().name_or_code(&l.account).replace('"', "\"\""),
-                fmt_money_2(l.functional_debit),
-                fmt_money_2(l.functional_credit),
-                l.memo.replace('"', "\"\""),
-            ));
-        }
-    }
-    write_private_file(dir.join("general_ledger.csv"), gl_csv.as_bytes())?;
-    files.push("general_ledger.csv".to_string());
-
-    // 5. Reconciliations & AP/AR Aging JSON
-    write_private_file(
-        dir.join("reconciliations.json"),
-        &serde_json::to_vec_pretty(&dash.reconciliations)?,
-    )?;
-    files.push("reconciliations.json".to_string());
-
-    write_private_file(
-        dir.join("ap_ar_aging.json"),
-        &serde_json::to_vec_pretty(&serde_json::json!({
-            "vendor_bills": dash.vendor_bills,
-            "customer_invoices": dash.customer_invoices,
-        }))?,
-    )?;
-    files.push("ap_ar_aging.json".to_string());
-
-    // 6. Full portable SQLite vault backup
-    let backup = ws.export_vault_backup(dir.join("vault-backup.tar.gz"))?;
-    files.push("vault-backup.tar.gz".to_string());
-
-    let manifest = AccountantExportManifest {
-        export_dir: dir.display().to_string(),
-        from,
-        to,
-        files,
-        vault_backup: backup,
-        trial_balance_balanced: stmts.trial_balance.is_balanced,
-    };
-    write_private_file(
-        dir.join("accountant_manifest.json"),
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
-
-    Ok(manifest)
-}
-
-fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> ErpResult<()> {
-    fs::write(path.as_ref(), bytes)?;
-    set_private_file_perms(path.as_ref())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::accounts::{
         CreateAccountRequest, CreateAccountV2Request, DeactivateAccountRequest, OpeningBalanceLine,

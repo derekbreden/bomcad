@@ -90,14 +90,10 @@ pub struct AccountantZipManifest {
     pub format_version: u32,
     pub company_code: String,
     pub legal_name: String,
-    pub profile: String,
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub currency: String,
     pub generated_at: DateTime<Utc>,
-    pub trial_balance_balanced: bool,
-    pub trial_balance_debits: String,
-    pub trial_balance_credits: String,
     pub files_sha256: BTreeMap<String, String>,
 }
 
@@ -314,15 +310,10 @@ pub fn build_accountant_zip_bytes_extended(
         format_version: ACCOUNTANT_ZIP_FORMAT_VERSION,
         company_code: ws.company().as_str().to_string(),
         legal_name: ws.meta().legal_name.clone(),
-        profile: profile_norm,
         from,
         to,
         currency: ws.currency().to_string(),
         generated_at: Utc::now(),
-        trial_balance_balanced: stmts.trial_balance.is_balanced
-            && stmts.trial_balance.total_debits == stmts.trial_balance.total_credits,
-        trial_balance_debits: fmt_money_2(stmts.trial_balance.total_debits),
-        trial_balance_credits: fmt_money_2(stmts.trial_balance.total_credits),
         files_sha256,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -846,7 +837,7 @@ fn render_pl_csv(
                 hint_sub += *amt;
             }
             wtr.write_record([
-                "Subtotal_TaxLine",
+                "Subtotal",
                 "",
                 &format!("Subtotal: {hint}"),
                 hint,
@@ -859,20 +850,14 @@ fn render_pl_csv(
         match section {
             PlSection::Revenue => {
                 total_rev = sec_total;
-                wtr.write_record([
-                    "Section_Total",
-                    "TOTAL_REVENUE",
-                    "Total Revenue",
-                    "",
-                    &fmt_money_2(total_rev),
-                ])
-                .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+                wtr.write_record(["Total", "", "Total Revenue", "", &fmt_money_2(total_rev)])
+                    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
             }
             PlSection::Cogs => {
                 total_cogs = sec_total;
                 wtr.write_record([
-                    "Section_Total",
-                    "TOTAL_COGS",
+                    "Total",
+                    "",
                     "Total Cost of Goods Sold",
                     "",
                     &fmt_money_2(total_cogs),
@@ -880,7 +865,7 @@ fn render_pl_csv(
                 .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
                 wtr.write_record([
                     "Summary",
-                    "GROSS_PROFIT",
+                    "",
                     "Gross Profit",
                     "",
                     &fmt_money_2(total_rev + total_cogs),
@@ -890,8 +875,8 @@ fn render_pl_csv(
             PlSection::OperatingExpense => {
                 total_opex = sec_total;
                 wtr.write_record([
-                    "Section_Total",
-                    "TOTAL_OPEX",
+                    "Total",
+                    "",
                     "Total Operating Expenses",
                     "",
                     &fmt_money_2(total_opex),
@@ -904,8 +889,8 @@ fn render_pl_csv(
 
     let net_income = total_rev + total_cogs + total_opex;
     wtr.write_record([
-        "Net_Income",
-        "NET_INCOME",
+        "Net Income",
+        "",
         net_income_label,
         "",
         &fmt_money_2(net_income),
@@ -942,7 +927,7 @@ fn render_pl_csv(
                 hint_sub += *amt;
             }
             wtr.write_record([
-                "Subtotal_TaxLine",
+                "Subtotal",
                 "",
                 &format!("Subtotal: {hint}"),
                 hint,
@@ -952,8 +937,8 @@ fn render_pl_csv(
             total_4797 += hint_sub;
         }
         wtr.write_record([
-            "Section_Total",
-            "TOTAL_FORM_4797",
+            "Total",
+            "",
             "Total Form 4797 Dispositions (Not Subject to Self-Employment Tax)",
             "Form 4797",
             &fmt_money_2(total_4797),
@@ -961,8 +946,8 @@ fn render_pl_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
         wtr.write_record([
             "Summary",
-            "TOTAL_COMPREHENSIVE_NET_INCOME",
-            "Total Comprehensive Net Income (Reconciles to Balance Sheet)",
+            "",
+            "Total Comprehensive Net Income",
             "",
             &fmt_money_2(net_income + total_4797),
         ])
@@ -1065,9 +1050,9 @@ fn build_balance_sheet_csv(
     bs: &bomcad_finance::BalanceSheet,
     basis: AccountingBasis,
 ) -> ErpResult<String> {
-    let (basis_label, basis_code) = match basis {
-        AccountingBasis::Cash => ("Cash Basis", "cash"),
-        AccountingBasis::Accrual => ("Accrual Basis", "accrual"),
+    let basis_label = match basis {
+        AccountingBasis::Cash => "Cash Basis",
+        AccountingBasis::Accrual => "Accrual Basis",
     };
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
@@ -1102,8 +1087,8 @@ fn build_balance_sheet_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
-        "Section_Total",
-        "TOTAL_ASSETS",
+        "Total",
+        "",
         "Total Assets",
         "Asset",
         &fmt_money_2(bs.total_assets),
@@ -1133,8 +1118,8 @@ fn build_balance_sheet_csv(
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
-        "Section_Total",
-        "TOTAL_LIABILITIES",
+        "Total",
+        "",
         "Total Liabilities",
         "Liability",
         &fmt_money_2(bs.total_liabilities),
@@ -1168,7 +1153,7 @@ fn build_balance_sheet_csv(
     }
     wtr.write_record([
         "Equity",
-        "NET_INCOME",
+        "",
         &format!("Current Period Net Income ({basis_label})"),
         "Equity",
         &fmt_money_2(bs.current_period_net_income),
@@ -1176,8 +1161,8 @@ fn build_balance_sheet_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     wtr.write_record([
-        "Section_Total",
-        "TOTAL_EQUITY",
+        "Total",
+        "",
         "Total Equity",
         "Equity",
         &fmt_money_2(bs.total_equity),
@@ -1188,31 +1173,15 @@ fn build_balance_sheet_csv(
     let total_l_e = bs.total_liabilities + bs.total_equity;
     wtr.write_record([
         "Summary",
-        "TOTAL_LIAB_AND_EQUITY",
+        "",
         "Total Liabilities & Equity",
         "Summary",
         &fmt_money_2(total_l_e),
         "",
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
-    wtr.write_record([
-        "Summary",
-        "BALANCE_CHECK",
-        "Balance Check (Assets - L&E)",
-        "Summary",
-        &fmt_money_2(bs.total_assets - total_l_e),
-        "",
-    ])
-    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
-    wtr.write_record([
-        "Summary",
-        "BASIS",
-        basis_label,
-        "Summary",
-        "",
-        basis_code,
-    ])
-    .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    wtr.write_record(["Summary", "", basis_label, "Summary", "", ""])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
     csv_into_string(wtr)
 }
@@ -1247,7 +1216,7 @@ fn build_trial_balance_csv(tb: &bomcad_finance::TrialBalance) -> ErpResult<Strin
         .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
     }
     wtr.write_record([
-        "TOTAL",
+        "",
         "Trial Balance Totals",
         "Summary",
         &fmt_money_2(tb.total_debits),
@@ -2214,8 +2183,8 @@ fn build_1099_summary_csv(
                 }
                 let key = format!("DIRECT-{payee_slug}");
                 let ftype = form_type_for_account(&l.account).to_string();
-                let entry = aggs.entry(key.clone()).or_insert_with(|| Vendor1099Agg {
-                    vendor_id: key,
+                let entry = aggs.entry(key).or_insert_with(|| Vendor1099Agg {
+                    vendor_id: String::new(),
                     vendor_name: payee,
                     tin_masked: "W-9 REQUIRED".into(),
                     form_type: ftype,
@@ -2521,7 +2490,7 @@ fn build_cash_to_accrual_bridge_csv(
 
     wtr.write_record([
         "Summary",
-        "NET_INCOME",
+        "",
         "Net Income (Cash vs Accrual Bridge)",
         &fmt_money_2(accrual_is.net_income),
         &fmt_money_2(cash_is.net_income),
@@ -2584,7 +2553,6 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     );
     let summary_rows = [
         (
-            "dyed_off_road_diesel",
             "Dyed Off-Highway Diesel (Tax-Free at Rack)",
             FuelKind::DyedOffRoadDiesel,
             summary.dyed_off_road_diesel_gallons,
@@ -2592,7 +2560,6 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             Decimal::ZERO,
         ),
         (
-            "undyed_off_road_diesel",
             "Undyed Off-Highway Diesel (Form 4136 Creditable)",
             FuelKind::UndyedOffRoadDiesel,
             summary.undyed_off_road_diesel_gallons,
@@ -2600,7 +2567,6 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             undyed_credit,
         ),
         (
-            "off_road_gasoline",
             "Off-Highway Gasoline (Form 4136 Creditable)",
             FuelKind::OffRoadGasoline,
             summary.off_road_gasoline_gallons,
@@ -2608,7 +2574,6 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             gas_credit,
         ),
         (
-            "highway_diesel",
             "Highway Diesel (Ineligible)",
             FuelKind::HighwayDiesel,
             summary.highway_diesel_gallons,
@@ -2616,7 +2581,6 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             Decimal::ZERO,
         ),
         (
-            "highway_gasoline",
             "Highway Gasoline (Ineligible)",
             FuelKind::HighwayGasoline,
             summary.highway_gasoline_gallons,
@@ -2624,11 +2588,11 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
             Decimal::ZERO,
         ),
     ];
-    for (bucket, label, kind, gal, rate, cred) in summary_rows {
+    for (label, kind, gal, rate, cred) in summary_rows {
         wtr.write_record([
             "summary",
             &format!("{tax_year}-12-31"),
-            bucket,
+            "",
             label,
             canonical_fuel_kind_label(kind),
             &gal.to_string(),
@@ -2641,9 +2605,9 @@ fn build_form_4136_fuel_csv(ws: &BooksWorkspace, tax_year: i32) -> ErpResult<Str
     wtr.write_record([
         "total",
         &format!("{tax_year}-12-31"),
-        "FORM_4136_TOTAL",
+        "",
         &summary.compliance_note,
-        "all",
+        "",
         &summary.total_gallons.to_string(),
         &fmt_money_2(summary.total_fuel_spend),
         "",
@@ -3183,7 +3147,7 @@ fn build_patronage_1099_patr_csv(
     if wrote_any {
         wtr.write_record([
             "total",
-            "PATR_TOTAL",
+            "",
             &to.to_string(),
             &to.year().to_string(),
             "Form 1099-PATR Annual Summary",
@@ -4151,6 +4115,24 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// The balance sheet balances: its Total Assets row equals its Total Liabilities & Equity row.
+    fn assert_assets_equal_liabilities_and_equity(bs_csv: &str) {
+        let amount = |prefix: &str| {
+            bs_csv
+                .lines()
+                .find(|l| l.starts_with(prefix))
+                .and_then(|l| l.split(',').nth(4))
+                .map(str::to_string)
+        };
+        let assets = amount("Total,,Total Assets,");
+        assert!(assets.is_some(), "{bs_csv}");
+        assert_eq!(
+            assets,
+            amount("Summary,,Total Liabilities & Equity,"),
+            "{bs_csv}"
+        );
+    }
+
     fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Vec<u8> {
         let mut f = archive
             .by_name(name)
@@ -4420,7 +4402,6 @@ mod tests {
         // Verify manifest.json SHA-256 matches EVERY file byte-for-byte!
         let manifest_bytes = read_zip_entry(&mut archive, "manifest.json");
         let manifest: AccountantZipManifest = serde_json::from_slice(&manifest_bytes).unwrap();
-        assert!(manifest.trial_balance_balanced);
         assert_eq!(manifest.files_sha256.len(), 10);
         for (fname, expected_sha) in &manifest.files_sha256 {
             let content = read_zip_entry(&mut archive, fname);
@@ -4445,11 +4426,11 @@ mod tests {
         let bs = String::from_utf8(read_zip_entry(&mut archive, "03_balance_sheet.csv")).unwrap();
         assert!(bs.contains("50000.00"));
         assert!(bs.contains("23750.00"));
-        assert!(bs.contains("BALANCE_CHECK,Balance Check (Assets - L&E),Summary,0.00"));
+        assert_assets_equal_liabilities_and_equity(&bs);
 
         // Verify Trial Balance is balanced.
         let tb = String::from_utf8(read_zip_entry(&mut archive, "04_trial_balance.csv")).unwrap();
-        assert!(tb.contains("TOTAL,Trial Balance Totals"));
+        assert!(tb.contains(",Trial Balance Totals,Summary,"), "{tb}");
 
         // Verify GL Detail includes Payee, CheckNumber (`1042`, `1043`), and Class_Enterprise (`corn_2026`)!
         let gl = String::from_utf8(read_zip_entry(&mut archive, "05_general_ledger_detail.csv")).unwrap();
@@ -4878,13 +4859,19 @@ mod tests {
             assert!(pl.contains("6310,\"Veterinary, Breeding & Medicine\",Schedule F Line 31,-1500.00"), "{pl_name}: {pl}");
             assert!(pl.contains("6260,Seeds & Plants,Schedule F Line 26,-5000.00"), "{pl_name}: {pl}");
             // Schedule F Net Farm Profit = 50,000 - (2,000 + 3,000 + 1,000 + 1,500 + 5,000 + 1,750) = 35,750.00 (excludes 4900/4910/4920!)
-            assert!(pl.contains("TOTAL_REVENUE,Total Revenue,,50000.00"), "{pl_name}: {pl}");
-            assert!(pl.contains("NET_INCOME,"), "{pl_name}: {pl}");
+            assert!(
+                pl.contains("Total,,Total Revenue,,50000.00"),
+                "{pl_name}: {pl}"
+            );
+            assert!(pl.contains("Net Income,,"), "{pl_name}: {pl}");
             assert!(pl.contains(",35750.00"), "{pl_name}: {pl}");
             // Form 4797 below the line = 8,000 + 4,000 + 2,000 = 14,000.00; Total Comprehensive = 49,750.00!
             assert!(pl.contains("Form 4797 Asset & Breeding Livestock Dispositions (Not Subject to Self-Employment Tax)"), "{pl_name}: {pl}");
-            assert!(pl.contains("TOTAL_FORM_4797,Total Form 4797 Dispositions (Not Subject to Self-Employment Tax),Form 4797,14000.00"), "{pl_name}: {pl}");
-            assert!(pl.contains("TOTAL_COMPREHENSIVE_NET_INCOME,Total Comprehensive Net Income (Reconciles to Balance Sheet),,49750.00"), "{pl_name}: {pl}");
+            assert!(pl.contains("Total,,Total Form 4797 Dispositions (Not Subject to Self-Employment Tax),Form 4797,14000.00"), "{pl_name}: {pl}");
+            assert!(
+                pl.contains("Summary,,Total Comprehensive Net Income,,49750.00"),
+                "{pl_name}: {pl}"
+            );
         }
 
         // Verify 03_balance_sheet.csv classifies 2510 Operating LOC as current and 2520 Term Loan as long_term!
@@ -4898,9 +4885,17 @@ mod tests {
         assert!(f1099_csv.contains("1500.00,2000.00,false"), "{f1099_csv}");
 
         // Verify 12_form_4136_fuel_credit.csv emits identical canonical fuel_kind labels on purchase & summary rows!
-        let fuel_csv = String::from_utf8(read_zip_entry(&mut archive, "12_form_4136_fuel_credit.csv")).unwrap();
-        assert!(fuel_csv.contains("purchase,2026-06-15,FUEL-SSOT-1,Heartland Co-op,Undyed Off-Highway Diesel"), "{fuel_csv}");
-        assert!(fuel_csv.contains("summary,2026-12-31,undyed_off_road_diesel,Undyed Off-Highway Diesel (Form 4136 Creditable),Undyed Off-Highway Diesel"), "{fuel_csv}");
+        let fuel_csv =
+            String::from_utf8(read_zip_entry(&mut archive, "12_form_4136_fuel_credit.csv"))
+                .unwrap();
+        assert!(
+            fuel_csv.contains(
+                "purchase,2026-06-15,FUEL-SSOT-1,Heartland Co-op,Undyed Off-Highway Diesel"
+            ),
+            "{fuel_csv}"
+        );
+        assert!(fuel_csv.contains("summary,2026-12-31,,Undyed Off-Highway Diesel (Form 4136 Creditable),Undyed Off-Highway Diesel"), "{fuel_csv}");
+        assert!(!fuel_csv.contains("undyed_off_road_diesel"), "{fuel_csv}");
         assert!(!fuel_csv.contains("UndyedOffRoadDiesel"), "{fuel_csv}");
     }
 
@@ -6522,11 +6517,11 @@ mod tests {
         let bs_csv = String::from_utf8(read_zip_entry(&mut arc, "03_balance_sheet.csv")).unwrap();
         assert!(bs_csv.contains("Equity,3100,Retained Earnings,Equity,30000.00,"), "{bs_csv}");
         assert!(
-            bs_csv.contains("Equity,NET_INCOME,Current Period Net Income (Accrual Basis),Equity,12000.00,"),
+            bs_csv.contains("Equity,,Current Period Net Income (Accrual Basis),Equity,12000.00,"),
             "{bs_csv}"
         );
-        assert!(bs_csv.contains("Summary,BASIS,Accrual Basis,Summary,,accrual"), "{bs_csv}");
-        assert!(bs_csv.contains("BALANCE_CHECK,Balance Check (Assets - L&E),Summary,0.00"), "{bs_csv}");
+        assert!(bs_csv.contains("Summary,,Accrual Basis,Summary,,"), "{bs_csv}");
+        assert_assets_equal_liabilities_and_equity(&bs_csv);
 
         // Cash-basis CSV serializer discloses Cash Basis, strips open AR, and rolls 2025 Cash NI ($20k).
         let catalog = load_accounts_catalog(&ws).unwrap();
@@ -6539,10 +6534,10 @@ mod tests {
         assert!(!cash_bs_csv.contains("Asset,1200,"), "{cash_bs_csv}");
         assert!(cash_bs_csv.contains("Equity,3100,Retained Earnings,Equity,20000.00,"), "{cash_bs_csv}");
         assert!(
-            cash_bs_csv.contains("Equity,NET_INCOME,Current Period Net Income (Cash Basis),Equity,12000.00,"),
+            cash_bs_csv.contains("Equity,,Current Period Net Income (Cash Basis),Equity,12000.00,"),
             "{cash_bs_csv}"
         );
-        assert!(cash_bs_csv.contains("Summary,BASIS,Cash Basis,Summary,,cash"), "{cash_bs_csv}");
+        assert!(cash_bs_csv.contains("Summary,,Cash Basis,Summary,,"), "{cash_bs_csv}");
 
         // 10_cpa_adjustments_template.csv exposes the Period column and roundtrips Period 13 cleanly.
         let tmpl =

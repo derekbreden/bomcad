@@ -218,7 +218,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     } else if !diff.is_zero() {
         ("UNRECONCILED", BadgeStyle::Fail)
     } else {
-        ("DRAFT — UNRECONCILED", BadgeStyle::Warn)
+        ("NOT FINALIZED", BadgeStyle::Warn)
     };
     let diff_badge_style = if is_reconciled {
         BadgeStyle::Pass
@@ -248,9 +248,21 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         Some(&data.report_id),
     )?;
 
-    // Prominent Page 1 status alert banner whenever the reconciliation is not finalized to $0.00.
+    // Page 1 states what stands between the period and a finished reconciliation.
     if !is_reconciled {
-        let banner_h = 32.0;
+        let detail = if missing_statement {
+            None
+        } else if !diff.is_zero() {
+            Some(format!(
+                "Cleared balance {}; statement ending balance {}; difference {}.",
+                fmt_ccy(cleared_bal),
+                fmt_ccy(data.statement_ending_balance),
+                fmt_ccy(diff)
+            ))
+        } else {
+            None
+        };
+        let banner_h = if detail.is_some() { 32.0 } else { 21.0 };
         let cw = doc.content_width();
         let x = doc.margin_left();
         let y_top = doc.cursor_y();
@@ -259,39 +271,34 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             (
                 Color::from_rgb8(0xF1, 0xF5, 0xF9),
                 Color::from_rgb8(0x47, 0x55, 0x69),
-                "DRAFT — UNRECONCILED (NO BANK STATEMENT IMPORTED)",
+                "UNRECONCILED — NO BANK STATEMENT ON FILE FOR THIS PERIOD",
             )
         } else if !diff.is_zero() {
             (
                 Color::from_rgb8(0xFE, 0xE2, 0xE2),
                 Color::from_rgb8(0x99, 0x1B, 0x1B),
-                "UNRECONCILED — STATEMENT DIFFERENCE MUST BE RESOLVED BEFORE PERIOD CLOSE",
+                "UNRECONCILED — CLEARED BALANCE DIFFERS FROM THE STATEMENT",
             )
         } else {
             (
                 Color::from_rgb8(0xFE, 0xF3, 0xC7),
                 Color::from_rgb8(0x92, 0x40, 0x0E),
-                "DRAFT — UNRECONCILED (PENDING FINAL RECONCILIATION SIGN-OFF)",
+                "BALANCED TO THE STATEMENT — NOT YET FINALIZED",
             )
-        };
-        let detail = if missing_statement {
-            "Import a bank statement or enter and finalize the statement ending balance to reconcile this period."
-                .to_string()
-        } else if !diff.is_zero() {
-            format!(
-                "Cleared balance {} differs from statement ending balance {} by {}.",
-                fmt_ccy(cleared_bal),
-                fmt_ccy(data.statement_ending_balance),
-                fmt_ccy(diff)
-            )
-        } else {
-            "Cleared balance equals the statement ending balance ($0.00 difference), but this reconciliation has not yet been finalized."
-                .to_string()
         };
         doc.draw_rect(x, y_bottom, cw, banner_h, Some(bg), Some((border, 1.0)));
         doc.draw_rect(x, y_bottom, 4.0, banner_h, Some(border), None);
-        doc.draw_text(x + 10.0, y_top - 12.5, heading, Font::HelveticaBold, 8.2, border);
-        doc.draw_text(x + 10.0, y_top - 24.0, &detail, Font::Helvetica, 7.6, border);
+        doc.draw_text(
+            x + 10.0,
+            y_top - 12.5,
+            heading,
+            Font::HelveticaBold,
+            8.2,
+            border,
+        );
+        if let Some(detail) = detail.as_deref() {
+            doc.draw_text(x + 10.0, y_top - 24.0, detail, Font::Helvetica, 7.6, border);
+        }
         doc.set_cursor_y(y_bottom - 8.0);
     }
 
@@ -461,36 +468,14 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         Some(("Subtotal — Outstanding Checks & Withdrawals", -oc_total)),
     );
 
-    // 6. CPA Verification & Sign-Off Block.
-    let status_summary_line = if missing_statement {
-        "Difference: N/A (No statement) — No bank statement imported for this period; book activity is listed above."
-            .to_string()
-    } else {
-        format!(
-            "{} — Cleared Balance {} vs. Statement Ending Balance {} ({}).",
-            diff_text,
-            fmt_ccy(cleared_bal),
-            fmt_ccy(data.statement_ending_balance),
-            if is_reconciled {
-                "Verified balanced to $0.00"
-            } else {
-                "Investigation required before closing period"
-            }
-        )
-    };
-    let mut callout_lines = vec![
-        status_summary_line,
-        format!(
-            "Net Reconciliation Math: Cleared {} + Deposits in Transit {} - Outstanding Checks {} = Adjusted Book {} | GL Register: {}",
-            fmt_ccy(cleared_bal),
-            fmt_ccy(dit_total),
-            fmt_ccy(oc_total),
-            fmt_ccy(data.adjusted_register_balance()),
-            fmt_ccy(data.register_balance)
-        ),
-    ];
-    callout_lines.extend(data.notes.iter().cloned());
-    doc.draw_callout_box("CPA Verification Summary", &callout_lines);
+    // 6. Notes on the record, then the sign-off block.
+    let notes: Vec<String> = data
+        .notes
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    doc.draw_callout_box("Notes", &notes);
 
     doc.draw_signature_block(&[
         ("Prepared By", data.prepared_by.clone()),
@@ -677,8 +662,21 @@ mod tests {
         assert!(text.contains("Subtotal"));
         assert!(text.contains("ADM Grain Deposit"));
         assert!(text.contains("Van Wall Equipment"));
-        assert!(text.contains("book activity is listed above."));
-        assert!(!text.contains("listed below."));
+        assert!(
+            text.contains("NO BANK STATEMENT ON FILE FOR THIS PERIOD"),
+            "{text}"
+        );
+        assert!(
+            text.contains("No bank statement was imported"),
+            "the record's note prints: {text}"
+        );
+        for gone in [
+            "CPA VERIFICATION",
+            "Net Reconciliation Math",
+            "Import a bank statement",
+        ] {
+            assert!(!text.contains(gone), "unexpected '{gone}': {text}");
+        }
         assert!(
             text.contains("(Less: Outstanding Checks & Withdrawals \\(Uncleared Outflows\\)) Tj"),
             "{text}"

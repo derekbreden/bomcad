@@ -68,9 +68,8 @@ use crate::purchasing::{
 use crate::receipts::{approve_receipt, ingest_receipt, list_receipts};
 use crate::reports::{
     PostManualJournalV2Request, close_month, dimension_profit_and_loss, evaluate_future_quote,
-    export_accountant_package, financial_statements, list_closed_periods, list_future_quotes,
-    list_journal_entries, lock_tax_year, owner_dashboard, post_manual_journal_v2, reopen_month,
-    reverse_journal,
+    financial_statements, list_closed_periods, list_future_quotes, list_journal_entries,
+    lock_tax_year, owner_dashboard, post_manual_journal_v2, reopen_month, reverse_journal,
 };
 use crate::tax_payroll::{
     BoundedUsTaxV2Request, PayrollRegisterImportV2Request, calculate_bounded_us_tax_v2,
@@ -143,7 +142,6 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.periods.list_closed"
             | "books.period.list_closed"
             | "books.quote.list"
-            | "books.export.accountant"
             | "books.export.accountant_zip"
             | "books.ag.grain.bins"
             | "books.ag.grain.bins.list"
@@ -584,16 +582,7 @@ pub fn dispatch_json_with_workspace(
         "books.periods.list_closed" | "books.period.list_closed" => {
             to_val(list_closed_periods(ws)?)
         }
-        "books.periods.lock_year" | "books.period.lock_year" => {
-            post_ws(ws, &params, lock_tax_year)
-        }
-        "books.export.accountant" => {
-            let dest = req_path(&params, "dest_dir")?;
-            let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
-            let from = opt_date(&params, "from")?
-                .unwrap_or_else(|| NaiveDate::from_ymd_opt(to.year(), to.month(), 1).unwrap_or(to));
-            to_val(export_accountant_package(ws, &dest, from, to)?)
-        }
+        "books.periods.lock_year" | "books.period.lock_year" => post_ws(ws, &params, lock_tax_year),
         "books.export.accountant_zip" => {
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?

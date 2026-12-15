@@ -23,10 +23,7 @@ use super::{
 fn is_blocked_host_path_books_op(op: &str) -> bool {
     matches!(
         op,
-        "books.vault.create"
-            | "books.vault.export"
-            | "books.vault.restore"
-            | "books.export.accountant"
+        "books.vault.create" | "books.vault.export" | "books.vault.restore"
     )
 }
 

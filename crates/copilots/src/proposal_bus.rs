@@ -1768,10 +1768,7 @@ pub fn execute_books_op_on_workspace(
     }
     if matches!(
         op,
-        "books.vault.create"
-            | "books.vault.export"
-            | "books.vault.restore"
-            | "books.export.accountant"
+        "books.vault.create" | "books.vault.export" | "books.vault.restore"
     ) {
         return Err(ErpError::Validation(format!(
             "books_op '{op}' is not permitted inside tenant proposal execution"
