@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as format from "../../lib/format";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { SalesAtpModal } from "./SalesAtpModal";
 import { SalesCpqView } from "./SalesCpqView";
@@ -173,4 +174,63 @@ it("saves the priced part with one setup fee and awards it independently of late
   fireEvent.click(screen.getByRole("button", { name: /Award & Create SO/ }));
   await waitFor(() => expect(award).toMatchObject({ selected_qty: "10", company: "US01" }));
   expect(award).not.toHaveProperty("part_id");
+});
+
+it("uses scheduled production for the escalation and exports only outstanding sales lines", async () => {
+  const order = {
+    id: "SO-MH-8001", customer_id: "C1", customer_po: "=1+1", plant_id: "P100", currency: "USD",
+    status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
+    lines: [
+      { line_no: 1, item_id: "VALVE", description: "Valve, hydraulic", qty_ordered: "30", qty_shipped: "0", unit: "ea", unit_price: "590" },
+      { line_no: 2, item_id: "OTHER", description: "Already shipped", qty_ordered: "1", qty_shipped: "1", unit: "ea", unit_price: "50" },
+    ],
+  };
+  const wo = {
+    id: "WO-MH-3001", sales_order_id: order.id, plant_id: "P100", item_id: "VALVE", status: "released",
+    qty_ordered: "12", qty_completed: "0", due_date: "2026-12-21",
+  };
+  const download = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/customers")) return ok({ items: [{ id: "C1", data: { id: "C1", name: "Northstar" } }] });
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [
+      { id: order.id, data: order },
+      { id: "SO-DONE", data: { ...order, id: "SO-DONE", status: "closed" } },
+    ] });
+    if (path.endsWith("/master/work-orders")) return ok({ items: [
+      { id: wo.id, data: wo },
+      { id: "WO-PLANNED", data: { ...wo, status: "planned" } },
+      { id: "WO-ANOTHER", data: { ...wo, sales_order_id: "OTHER" } },
+      { id: "WO-LATE", data: { ...wo, due_date: "2027-01-01" } },
+    ] });
+    if (path.endsWith("/diagnostics")) return ok({
+      order, can_ship: false, error_count: 1, warning_count: 0,
+      line_availability: [{ line_no: 1, qty_open: "30", available: "14", shortfall: "16", status: "partial" }],
+      blockers: [{
+        code: "STOCK_PARTIAL_SHORTAGE", severity: "error", department: "Operations", target_id: "VALVE",
+        title: "Partial stock available", detail: "Line 1 needs 30, shortfall 16.", suggested_action: "Backorder 16",
+      }],
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  renderLive("midwest", "enterprise_mfg", <SalesCpqView />, { capabilities: { can_write_sales: true } });
+  fireEvent.click(await screen.findByTestId("sales-export-open-orders"));
+  const [blob, name] = download.mock.calls[0];
+  expect(name).toMatch(/^open-sales-orders-US01-/);
+  const csv = await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsText(blob);
+  });
+  expect(csv).toContain("SO-MH-8001,Northstar,'=1+1");
+  expect(csv).toContain('"Valve, hydraulic",30,0,30,ea,590,17700.00,USD');
+  expect(csv).not.toMatch(/SO-DONE|Already shipped/);
+  fireEvent.click(screen.getByTestId("so-mobile-card-SO-MH-8001"));
+  const issue = await screen.findByTestId("so-blocker-STOCK_PARTIAL_SHORTAGE");
+  expect(issue).toHaveTextContent("4 ea short");
+  fireEvent.click(within(issue).getByRole("button", { name: "Log escalation" }));
+  expect(screen.getByTestId("so-esc-dept-select")).toHaveValue("operations");
+  const draft = (screen.getByTestId("so-esc-summary-input") as HTMLTextAreaElement).value;
+  expect(draft).toMatch(/14 available and 12 in production.*WO-MH-3001.*remaining 4 ea/);
+  expect(draft).not.toContain("16");
 });

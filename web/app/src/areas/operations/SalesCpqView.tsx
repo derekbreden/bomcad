@@ -80,6 +80,7 @@ import {
 import { SalesAtpModal, type SalesAtpInitialContext } from "./SalesAtpModal";
 import { SalesCustomer360Panel } from "./SalesCustomer360Panel";
 import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
+import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
 import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
@@ -1820,6 +1821,15 @@ export function SalesCpqView() {
   const [submittingEscalation, setSubmittingEscalation] = useState(false);
   const [patchingEscId, setPatchingEscId] = useState<string | null>(null);
   const escFormRef = useRef<HTMLFormElement | null>(null);
+  useEffect(() => {
+    setEscTitle("");
+    setEscSummary("");
+    setEscAssigneeUserId("");
+    setEscSlaHours("");
+    setEscDept("operations");
+    setEscPriority("normal");
+  }, [activeTenant, activeCompany, selectedSoId]);
+
   const selectSubtab = useCallback((next: SalesSubtab) => {
     setSubtab(next);
     emitNavHints({ "bomcad.sales.tab": next });
@@ -2290,6 +2300,7 @@ export function SalesCpqView() {
   }, [shipOrderTarget, defaultWarehouseForLine]);
 
   const scheduledWoSupplyForLine = (
+    orderId: string,
     itemId: string,
     plantId: string | undefined,
     dueByIso: string | undefined,
@@ -2302,13 +2313,12 @@ export function SalesCpqView() {
       const woItem = String(data.item_id ?? data.part_id ?? "");
       if (woItem !== itemId) continue;
       const status = String(data.status ?? "").toLowerCase();
-      if (status === "completed" || status === "closed" || status === "cancelled" || status === "canceled") {
-        continue;
-      }
+      if (status !== "released" && status !== "in_progress") continue;
+      if (data.sales_order_id && data.sales_order_id !== orderId) continue;
       const woPlant = String(data.plant_id ?? data.plant ?? "");
       if (plantId && woPlant && woPlant !== plantId) continue;
       const dueDate = String(data.due_date ?? data.scheduled_end ?? "");
-      if (dueByIso && dueDate && dueDate > dueByIso) continue;
+      if (!dueDate || (dueByIso && dueDate > dueByIso)) continue;
       const ordered = parseDecimal(String(data.qty_ordered ?? data.quantity ?? "0"));
       const completed = parseDecimal(String(data.qty_completed ?? "0"));
       const rem = Math.max(0, ordered - completed);
@@ -2645,6 +2655,7 @@ export function SalesCpqView() {
           unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
           0;
         const woQty = scheduledWoSupplyForLine(
+          ord.id,
           line.item_id,
           linePlant,
           line.requested_date || ord.requested_date || undefined,
@@ -2905,6 +2916,28 @@ export function SalesCpqView() {
     openWorkOrdersQuery.data,
     unrestrictedAvailByPlantPart,
   ]);
+
+  const openOrders = filteredOrderEntries.filter(({ data }) => !isOrderClosedStatus(data.status));
+  const exportOpenOrders = () => {
+    const rows = openOrders.flatMap(({ data: order }) => (order.lines ?? []).flatMap((line) => {
+      const openQty = parseDecimal(line.qty_ordered) - parseDecimal(line.qty_shipped);
+      if (openQty <= 0) return [];
+      const cells = [
+        order.id, resolveCustomerName(order.customer_id, order), order.customer_po, order.order_date,
+        line.requested_date || order.requested_date, resolveLineFulfillmentPlant(line, order.plant_id),
+        humanOrderStatus(order.status).label, line.line_no, line.configured_sku || line.item_id,
+        line.description, line.qty_ordered, line.qty_shipped ?? "0", openQty, line.unit,
+        line.unit_price, (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
+        readinessByOrder[order.id]?.top_blocker_title,
+      ];
+      return [cells.map((v) => typeof v === "string" && /^\s*[=+@-]/.test(v) ? `'${v}` : v)];
+    }));
+    exportRowsToCsv(`open-sales-orders-${activeCompany}-${todayIsoDate()}.csv`, [
+      "Order", "Customer", "Customer PO", "Order date", "Requested ship date", "Plant", "Status",
+      "Line", "Part", "Description", "Ordered", "Shipped", "Open", "Unit", "Unit price",
+      "Open amount", "Currency", "Top blocker",
+    ], rows);
+  };
 
   // Open slide-over Order & Blocker Drawer
   const openOrderDrawer = (order: ExtendedSalesOrderRecord) => {
@@ -5617,6 +5650,19 @@ export function SalesCpqView() {
               <Tag size={12} />
               <span>Price Lists</span>
             </button>
+            {subtab === "orders" && isLiveServerConnected && openOrders.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+                data-testid="sales-export-open-orders"
+                title={`Export ${countOf(openOrders.length, "open order")} in this list, one row per open line`}
+                onClick={exportOpenOrders}
+              >
+                <Download size={12} />
+                <span>Export open orders CSV ({openOrders.length})</span>
+              </button>
+            )}
           </div>
       </div>
 
@@ -6497,29 +6543,26 @@ export function SalesCpqView() {
             const blockers: ExtendedSalesOrderBlocker[] = rawBlockers.map((b) => {
               const c = b.code.toUpperCase();
               if (c !== "STOCK_SHORTAGE" && c !== "STOCK_PARTIAL_SHORTAGE") return b;
-              const matchedLine =
-                (activeSelectedOrder.lines ?? []).find((l) => l.item_id === b.target_id) ??
-                activeSelectedOrder.lines?.[0];
-              const matchedAvail = matchedLine
-                ? activeDiagnostics?.line_availability?.find((a) => a.line_no === matchedLine.line_no)
-                : undefined;
-              const rawShort = parseDecimal(matchedAvail?.shortfall ?? "0");
-              const matchedLinePlant = resolveLineFulfillmentPlant(
-                matchedLine,
-                activeSelectedOrder.plant_id,
-              );
-              const woSupply = matchedLine
-                ? scheduledWoSupplyForLine(
-                    matchedLine.item_id,
-                    matchedLinePlant,
-                    matchedLine.requested_date || activeSelectedOrder.requested_date || undefined,
-                  ).qty
-                : 0;
-              const netShort = woSupply > 0 ? Math.max(0, rawShort - woSupply) : rawShort;
-              if (netShort > 0) {
-                return { ...b, severity: "error" };
-              }
-              return b;
+              const lineNo = Number(/\bLine\s+(\d+)\b/i.exec(b.detail ?? "")?.[1]);
+              const line = activeSelectedOrder.lines.find((l) => l.line_no === lineNo) ??
+                activeSelectedOrder.lines.find((l) => l.item_id === b.target_id);
+              const available = activeDiagnostics?.line_availability?.find((a) => a.line_no === line?.line_no);
+              if (!line || !available) return b;
+              const plant = resolveLineFulfillmentPlant(line, activeSelectedOrder.plant_id);
+              const due = line.requested_date || activeSelectedOrder.requested_date;
+              const supply = scheduledWoSupplyForLine(activeSelectedOrder.id, line.item_id, plant, due);
+              if (supply.qty <= 0) return b;
+              const short = Math.max(0, parseDecimal(available.shortfall) - supply.qty);
+              const refs = supply.orders.map((w) => `${w.id} due ${formatShortDate(w.dueDate)}`).join(", ");
+              const deadline = due ? ` by ${formatShortDate(due)}` : "";
+              return {
+                ...b,
+                title: short ? `${line.item_id} · ${short} ${line.unit} short${deadline}` : `Waiting on ${line.item_id}`,
+                detail: `Line ${line.line_no} needs ${available.qty_open} ${line.unit}${deadline}. ${plant} has ${available.available} available and ${supply.qty} in production (${refs}).`,
+                suggested_action: short
+                  ? `Can Operations source the remaining ${short} ${line.unit}${deadline} or confirm a later ship date?`
+                  : "Confirm the production date before promising shipment.",
+              };
             });
             const detailErrCount = activeDiagnostics
               ? activeDiagnostics.blockers
@@ -7566,59 +7609,6 @@ export function SalesCpqView() {
                                       stockLineOpenNum > 0 &&
                                       stockLineOrderedNum > 1,
                                   );
-                                  const stockLinePlant = resolveLineFulfillmentPlant(
-                                    stockLineForBlocker,
-                                    activeSelectedOrder.plant_id,
-                                  );
-                                  const woSupplyForBlocker = stockLineForBlocker
-                                    ? scheduledWoSupplyForLine(
-                                        stockLineForBlocker.item_id,
-                                        stockLinePlant,
-                                        stockLineForBlocker.requested_date ||
-                                          activeSelectedOrder.requested_date ||
-                                          undefined,
-                                      )
-                                    : null;
-                                  const rawShortfallNum = parseDecimal(
-                                    stockAvailForBlocker?.shortfall ?? "0",
-                                  );
-                                  const onHandNum = parseDecimal(
-                                    stockAvailForBlocker?.available ?? "0",
-                                  );
-                                  const openQtyNum = parseDecimal(
-                                    stockAvailForBlocker?.qty_open ??
-                                      stockLineForBlocker?.qty_ordered ??
-                                      "0",
-                                  );
-                                  const netShortfallNum =
-                                    woSupplyForBlocker && woSupplyForBlocker.qty > 0
-                                      ? Math.max(0, rawShortfallNum - woSupplyForBlocker.qty)
-                                      : rawShortfallNum;
-                                  const shipByLabel =
-                                    stockLineForBlocker?.requested_date ||
-                                    activeSelectedOrder.requested_date
-                                      ? formatShortDate(
-                                          stockLineForBlocker?.requested_date ||
-                                            activeSelectedOrder.requested_date ||
-                                            "",
-                                        )
-                                      : "";
-                                  const woRefsText = woSupplyForBlocker?.orders
-                                    .map((w) =>
-                                      w.dueDate
-                                        ? `${w.id}, due ${formatShortDate(w.dueDate)}`
-                                        : w.id,
-                                    )
-                                    .join("; ");
-                                  const unifiedStockDesc =
-                                    stockLineForBlocker &&
-                                    woSupplyForBlocker &&
-                                    woSupplyForBlocker.qty > 0
-                                      ? netShortfallNum > 0
-                                        ? `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${stockLinePlant}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) leaves a net shortfall of ${netShortfallNum} ea. Split this line, check other plants, or expedite ${netShortfallNum} ea.`
-                                        : `Line ${stockLineForBlocker.line_no} (${stockLineForBlocker.item_id}) needs ${openQtyNum} ea${shipByLabel ? ` by ${shipByLabel}` : ""} at plant ${stockLinePlant}: ${onHandNum} ea on hand + ${woSupplyForBlocker.qty} ea in production (${woRefsText}) covers the order.`
-                                      : null;
-
                                   return (
                                     <div
                                       key={`${blocker.code}-${idx}`}
@@ -7635,16 +7625,8 @@ export function SalesCpqView() {
                                         </span>
                                       </div>
                                       <div className="issue-desc">
-                                        {unifiedStockDesc ? (
-                                          unifiedStockDesc
-                                        ) : (
-                                          <>
-                                            {blocker.detail}
-                                            {blocker.suggested_action
-                                              ? ` ${blocker.suggested_action}`
-                                              : ""}
-                                          </>
-                                        )}
+                                        {blocker.detail}
+                                        {blocker.suggested_action && ` ${blocker.suggested_action}`}
                                         {(() => {
                                           const ownerName = blocker.owner_name?.trim();
                                           const ownerContact = blocker.owner_contact?.trim();
@@ -7755,7 +7737,7 @@ export function SalesCpqView() {
                       </h3>
                       <div className="table-wrap">
                         <table
-                          className="data-table"
+                          className="data-table stack-on-phone"
                           data-testid="so-lines-availability-table"
                         >
                           <thead>
@@ -7781,6 +7763,7 @@ export function SalesCpqView() {
                               const ext =
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
                               const woSupply = scheduledWoSupplyForLine(
+                                activeSelectedOrder.id,
                                 line.item_id,
                                 linePlant,
                                 line.requested_date || activeSelectedOrder.requested_date || undefined,
@@ -7812,15 +7795,14 @@ export function SalesCpqView() {
                                     inspectSalesOrderLine(activeSelectedOrder, line, avail)
                                   }
                                 >
-                                  <td style={{ maxWidth: 185 }}>
+                                  <td className="lead-on-phone">
                                     <div
                                       className="cell-focal mono"
                                       title={line.item_id}
                                       style={{
                                         fontSize: "12px",
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        whiteSpace: "nowrap",
+                                        overflowWrap: "anywhere",
+                                        whiteSpace: "normal",
                                       }}
                                     >
                                       {line.item_id}
@@ -7839,7 +7821,7 @@ export function SalesCpqView() {
                                       {line.description}
                                     </div>
                                   </td>
-                                  <td className="r mono num nowrap" style={{ fontSize: "12px" }}>
+                                  <td data-label="Quantity" className="r mono num" style={{ fontSize: "12px" }}>
                                     <div>
                                       {line.qty_ordered} {line.unit.toLowerCase()}
                                     </div>
@@ -7853,7 +7835,7 @@ export function SalesCpqView() {
                                       </div>
                                     )}
                                   </td>
-                                  <td>
+                                  <td data-label="Stock">
                                     <span
                                       className={`status-signal ${
                                         stockStatus === "available"
@@ -7878,10 +7860,10 @@ export function SalesCpqView() {
                                       </div>
                                     )}
                                   </td>
-                                  <td className="r num money" style={{ fontSize: "12.5px" }}>
+                                  <td data-label="Amount" className="r num money" style={{ fontSize: "12.5px" }}>
                                     {formatMoney(ext, activeSelectedOrder.currency)}
                                   </td>
-                                  <td className="r" onClick={(e) => e.stopPropagation()}>
+                                  <td className="r row-actions" onClick={(e) => e.stopPropagation()}>
                                     <RowActionMenu
                                       overflow={[
                                         {
@@ -8148,11 +8130,8 @@ export function SalesCpqView() {
                               onClick={() => {
                                 if (!escTitle.trim()) {
                                   const firstBlocker = primaryErrorBlocker ?? blockers[0];
-                                  setEscTitle(
-                                    firstBlocker
-                                      ? `${activeSelectedOrder.id}: ${firstBlocker.title}`
-                                      : `Escalation for ${activeSelectedOrder.id}`,
-                                  );
+                                  if (firstBlocker) handlePrefillEscalationFromBlocker(firstBlocker);
+                                  else setEscTitle(`Escalation for ${activeSelectedOrder.id}`);
                                 }
                                 escFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
                                 escFormRef.current
@@ -8198,8 +8177,8 @@ export function SalesCpqView() {
                                   opacity: isClosedTicket ? 0.78 : 1,
                                 }}
                               >
-                                <div className="issue-head">
-                                  <span>
+                                <div className="issue-head" style={{ flexWrap: "wrap" }}>
+                                  <span style={{ overflowWrap: "anywhere" }}>
                                     <span className="mono">{ticket.id}</span> · {ticket.title}
                                   </span>
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -8288,7 +8267,7 @@ export function SalesCpqView() {
                             borderTop: "1px solid var(--line-subtle)",
                           }}
                         >
-                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 88px", gap: 6 }}>
+                          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(128px, 1fr))", gap: 6 }}>
                             <select
                               className="select"
                               aria-label="Target department"
@@ -9646,7 +9625,7 @@ export function SalesCpqView() {
                   gap: 8,
                 }}
               >
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <div style={{ display: "flex", minWidth: 0, maxWidth: "100%", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   {configuratorFamilies.map((fam) => {
                     const selected = fam.family_id === activeFamily?.family_id;
                     return (
@@ -9654,6 +9633,7 @@ export function SalesCpqView() {
                         key={fam.family_id}
                         type="button"
                         className={`btn${selected ? " btn-primary" : ""}`}
+                        style={{ maxWidth: "100%", height: "auto", whiteSpace: "normal", textAlign: "left", flexWrap: "wrap", justifyContent: "flex-start" }}
                         data-testid={`configurator-family-${fam.family_id}`}
                         onClick={() => handleSelectFamily(fam.family_id)}
                         title={`${fam.description} · Base ${formatMoney(fam.base_price, fam.currency)}`}
@@ -9662,7 +9642,7 @@ export function SalesCpqView() {
                         <span className="mono" style={{ fontWeight: 700 }}>
                           {fam.family_id}
                         </span>
-                        <span>· {fam.name}</span>
+                        <span style={{ overflowWrap: "anywhere" }}>{fam.name}</span>
                         <span className="badge badge-neutral mono">
                           {formatMoney(fam.base_price, fam.currency)}
                         </span>
