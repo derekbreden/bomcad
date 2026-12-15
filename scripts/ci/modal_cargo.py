@@ -63,20 +63,17 @@ LOCAL_CARGO_HOME = Path("/tmp/cargo-home")
 WORK_DIR = Path("/tmp/work")
 TARGET_DIR = Path("/tmp/target")
 
-BUNDLE_ROOTS = ("Cargo.toml", "Cargo.lock", "crates", "examples", "step", "web/mcp-app/dist/viewer.html")
-EXCLUDED_DIRS = frozenset(
-    {
-        "target",
-        "app",
-        "mobile",
-        "web",
-        "docs",
-        ".git",
-        ".local",
-        "node_modules",
-        "__pycache__",
-    }
+BUNDLE_ROOTS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "contracts",
+    "examples",
+    "step",
+    "web/mcp-app/dist/viewer.html",
 )
+# Folders left out wherever they appear inside a bundle root.
+EXCLUDED_DIRS = frozenset({"target", ".git", ".local", "node_modules", "__pycache__"})
 EXCLUDED_SUFFIXES = (".png", ".mp4")
 MAX_BUNDLE_WARN_BYTES = 15 * 1024 * 1024
 MAX_BUNDLE_HARD_BYTES = 50 * 1024 * 1024
