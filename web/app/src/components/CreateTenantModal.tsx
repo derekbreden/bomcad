@@ -1,12 +1,11 @@
 import React, { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useOpenCompany } from "../state/useOpenCompany";
 import { X } from "lucide-react";
 import { bomcadApi, formatApiError } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
 import { studioFor } from "../lib/studios";
-import { getProfileConfig } from "../lib/profiles";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
 
 const MONTHS = [
@@ -25,8 +24,8 @@ const MONTHS = [
 ];
 
 export function CreateTenantModal() {
-  const queryClient = useQueryClient();
-  const { destination, createTenantOpen, setCreateTenantOpen, setTenants, setActiveTenant, navigate, isLiveServerConnected, pushToast } =
+  const openCompany = useOpenCompany();
+  const { destination, createTenantOpen, setCreateTenantOpen, isLiveServerConnected } =
     useAppState();
 
   const [name, setName] = useState("");
@@ -66,17 +65,7 @@ export function CreateTenantModal() {
         country_iso2: country.trim().toUpperCase() || "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: cleanName, business_profile: profile } as TenantSummary;
-      try {
-        const res = await bomcadApi.listTenants();
-        const list = Array.isArray(res.tenants) ? res.tenants : [];
-        setTenants(list.some((t) => t.slug === created.slug) ? list : [...list, entry]);
-      } catch {
-        setTenants((prev) => [...prev.filter((t) => t.slug !== created.slug), entry]);
-      }
-      setActiveTenant(created.slug);
-      navigate(studioFor(destination) ? destination : getProfileConfig(profile, { isLive: true }).postCreateDestination);
-      void queryClient.invalidateQueries();
-      pushToast({ tone: "ok", title: `${cleanName} is ready` });
+      await openCompany(entry, studioFor(destination) ? destination : undefined);
       close();
     } catch (err) {
       setError(formatApiError(err).message);

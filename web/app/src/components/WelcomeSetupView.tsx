@@ -1,3 +1,4 @@
+import { useOpenCompany } from "../state/useOpenCompany";
 import { findStudio, sampleCompanies, studios, type SampleProfile, type StudioId } from "../lib/studios";
 import { StudioIcon } from "./StudioIcon";
 import { useServerStatus } from "../api/useServerStatus";
@@ -12,7 +13,7 @@ import { slugifyTenant } from "../lib/format";
 import { getProfileConfig } from "../lib/profiles";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
-import type { BusinessProfile, DestinationId, TenantSummary } from "../types/domain";
+import type { BusinessProfile, TenantSummary } from "../types/domain";
 
 export interface WelcomeSetupViewProps {
   mode: "auth" | "onboarding";
@@ -61,7 +62,6 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     activeTenant,
     setActiveTenant,
     navigate,
-    pushToast,
   } = useAppState();
 
   const [authForm, setAuthForm] = useState<AuthForm>(needsSetup ? "register" : "login");
@@ -75,7 +75,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [path, setPath] = useState<StartPath>("choose");
   const [companyName, setCompanyName] = useState("");
   const [firstStudio, setFirstStudio] = useState(() => findStudio(new URLSearchParams(window.location.search).get("studio")));
-  const [profile, setProfile] = useState<BusinessProfile>(firstStudio?.sample ?? "smb_general");
+  const [profile, setProfile] = useState<BusinessProfile>(firstStudio?.id === "work" ? "local_service" : "smb_general");
   const [openingStudio, setOpeningStudio] = useState<StudioId>();
   const [creating, setCreating] = useState(false);
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);
@@ -158,22 +158,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     }
   };
 
-  const openCompany = (companies: TenantSummary[], slug: string, companyProfile: BusinessProfile, hana: boolean, start?: DestinationId) => {
-    setTenants(companies);
-    setActiveTenant(slug);
-    navigate(start ?? getProfileConfig(companyProfile, { isLive: true, hasHanaSandbox: hana }).defaultRoute);
-    void queryClient.invalidateQueries();
-  };
-
-  const listWith = async (entry: TenantSummary): Promise<TenantSummary[]> => {
-    try {
-      const res = await bomcadApi.listTenants();
-      const list = Array.isArray(res.tenants) ? res.tenants : [];
-      return list.some((t) => t.slug === entry.slug) ? list : [...list, entry];
-    } catch {
-      return [entry];
-    }
-  };
+  const openCompany = useOpenCompany();
 
   const handleCreateCompany = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -191,8 +176,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         country_iso2: "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: name, business_profile: profile } as TenantSummary;
-      openCompany(await listWith(entry), created.slug, profile, false, firstStudio?.pages[0]);
-      pushToast({ tone: "ok", title: `${name} is ready` });
+      await openCompany(entry, firstStudio?.pages[0]);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't create ${name}.`);
     } finally {
@@ -213,10 +197,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         legal_name: res.legal_name ?? res.health?.legal_name ?? name,
         business_profile: res.business_profile ?? res.health?.business_profile ?? profile,
       } as TenantSummary;
-      const list = await listWith(entry);
-      const opened = list.find((t) => t.slug === res.slug) ?? entry;
-      openCompany(list, res.slug, profile, Boolean(opened.has_hana_sandbox), studio?.pages[0]);
-      pushToast({ tone: "ok", title: `Opened ${opened.legal_name || name}` });
+      await openCompany(entry, studio?.pages[0]);
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't open ${name}.`);
     } finally {
