@@ -68,7 +68,10 @@ def receive(db, headers):
     opened = int(time.time())
     if msg["Date"]:
         try:
-            opened = min(opened, int(parsedate_to_datetime(str(msg["Date"])).timestamp()))
+            received = parsedate_to_datetime(str(msg["Date"]))
+            if received.tzinfo is None:
+                received = received.replace(tzinfo=timezone.utc)
+            opened = min(opened, int(received.timestamp()))
         except (ValueError, TypeError, OverflowError):
             pass
     refs = re.findall(r"<([^<>]+)>", str(msg.get("References", "")) + " " + str(msg.get("In-Reply-To", "")))

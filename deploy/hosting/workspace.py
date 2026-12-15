@@ -99,7 +99,7 @@ def preview(directory, expected):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    child = subprocess.Popen(server_args(directory, port), env=server_env())
+    child = subprocess.Popen(server_args(directory, port), env=server_env(), cwd=directory)
     try:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and child.poll() is None:

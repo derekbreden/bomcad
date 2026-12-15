@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -68,7 +69,7 @@ def serve(binary, data, *, hosted=False, local=False):
     elif not hosted:
         env["BOMCAD_AUTH_MODE"] = "multi_user"
     child = subprocess.Popen([binary, "serve", "--workspace", data, "--port", str(port)],
-                             env=env, stderr=subprocess.DEVNULL)
+                             env=env, cwd=data.parent, stderr=subprocess.DEVNULL)
     try:
         user = Client(port)
         for _ in range(200):
@@ -173,7 +174,14 @@ def exercise(root, package, previous):
     workspace.activate(rescue, package, version, snapshot)
     restored = rescue / "current"
     assert bool(json.loads(workspace.hosted(restored))["last_day"]) == (not previous)
+    with contextlib.closing(sqlite3.connect(restored / "data/.bomcad/auth.sqlite")) as db:
+        db.execute("""UPDATE hosted_company SET first_day=date('now','-7 days'),
+                      last_day=date('now','-1 day') WHERE id=1""")
+        db.commit()
+    earlier = json.loads(workspace.hosted(restored))
     with serve(restored / "app/bomcad", restored / "data", hosted=True) as (owner, rep):
+        owner.request("/status")
+        assert json.loads(workspace.hosted(restored)) == earlier
         rep.request("/auth/register", registration("unknown@example.org"), reject=True)
         assert "midwest" in owner.login(OWNER)["tenants"]
         assert "midwest" in rep.login(REP)["tenants"]
@@ -183,7 +191,9 @@ def exercise(root, package, previous):
         owner.request("/auth/register", registration(OWNER, token), reject=True)
         rep.request("/auth/register", registration(REP, token))
         rep.request("/auth/register", registration(REP, token), reject=True)
-        assert json.loads(workspace.hosted(restored))["last_day"]
+        opened = json.loads(workspace.hosted(restored))
+        assert opened["first_day"] == earlier["first_day"] and opened["last_day"] > earlier["last_day"]
+        print("Only a signed-in return advanced the last active day.")
         recovered = backlog(rep)
         assert initial["sales-orders"] == recovered["sales-orders"]
         print("Both customers and their $19,860 backlog survived the upgrade and restore.")

@@ -88,6 +88,8 @@ class Hosting(unittest.TestCase):
 
     def test_inbox(self):
         item = desk.receive(self.db, note())
+        opened = self.db.execute("SELECT opened FROM request WHERE id=?", (item,)).fetchone()[0]
+        self.assertAlmostEqual(time.time() - opened, 7200, delta=5)
         self.assertEqual(item, desk.receive(self.db, note()))
         self.assertEqual(item, desk.receive(self.db, note("again", True)))
         self.assertIn("Reply waiting", desk.render(self.db, self.root).read_text())
