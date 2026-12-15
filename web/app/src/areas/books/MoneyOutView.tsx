@@ -101,13 +101,31 @@ interface LivePoRow {
   status: string;
 }
 
-interface LiveGoodsReceiptRow {
-  receipt_id: string;
+interface ProcurementReceipt {
+  gr_id: string;
   po_id: string;
-  date: string;
-  part_id: string;
-  quantity: string;
-  total_cost: string;
+  receipt_date: string;
+  plant: string;
+  lines: {
+    part_id: string;
+    quantity_received: string;
+    unit: string;
+    storage_location?: string;
+    extended_value: { amount: string; currency: string };
+  }[];
+}
+
+function receiptLabels(receipt: ProcurementReceipt) {
+  const parts = receipt.lines.map(line => line.part_id);
+  const quantities = receipt.lines.map(line => `${line.quantity_received} ${line.unit}`);
+  const total = receipt.lines.reduce((sum, line) => sum + parseDecimal(line.extended_value.amount), 0);
+  return {
+    parts: parts.join(", "),
+    quantities: quantities.join(", "),
+    label: receipt.lines.map((line, i) => [line.part_id + " × " + quantities[i], line.storage_location].filter(Boolean).join(" · ")).join(", "),
+    detail: [receipt.gr_id, receipt.plant, formatShortDate(receipt.receipt_date, true)].join(" · "),
+    amount: formatMoney(total, receipt.lines[0].extended_value.currency),
+  };
 }
 
 function extractArrayField(raw: unknown, key: string): Array<Record<string, unknown>> | null {
@@ -227,17 +245,6 @@ function extractLivePos(raw: unknown): LivePoRow[] {
     part_id: String(p.part_id ?? ""),
     total_amount: String(p.total_amount ?? "0.00"),
     status: String(p.status ?? "open"),
-  }));
-}
-
-function extractLiveGoodsReceipts(raw: unknown): LiveGoodsReceiptRow[] {
-  return (extractArrayField(raw, "receipts") ?? []).map((g, idx) => ({
-    receipt_id: String(g.receipt_id ?? g.gr_id ?? `GR-${idx + 1}`),
-    po_id: String(g.po_id ?? ""),
-    date: String(g.date ?? ""),
-    part_id: String(g.part_id ?? ""),
-    quantity: String(g.quantity ?? "0"),
-    total_cost: String(g.total_cost ?? "0.00"),
   }));
 }
 
@@ -373,11 +380,10 @@ export function MoneyOutView() {
   const [billMemo, setBillMemo] = useState<string | null>(null);
   const [writingCheck, setWritingCheck] = useState(false);
 
-  // Landed Cost State (C1 pinned LandedCostCharge)
-  const [landedPo, setLandedPo] = useState("PO-4418");
-  const [landedGrId, setLandedGrId] = useState("GR-4418");
-  const [freightAmt, setFreightAmt] = useState("340.00");
-  const [tariffAmt, setTariffAmt] = useState("185.00");
+  const [chosenPo, setChosenPo] = useState<string>();
+  const [chosenReceipt, setChosenReceipt] = useState<string>();
+  const [freightAmt, setFreightAmt] = useState("");
+  const [tariffAmt, setTariffAmt] = useState("");
   const [dutyCostType, setDutyCostType] = useState<"tariff" | "customs_duty">("tariff");
   const [allocationBasis, setAllocationBasis] = useState<AllocationBasis>("by_value");
   const [freightVendorId, setFreightVendorId] = useState("");
@@ -452,9 +458,11 @@ export function MoneyOutView() {
     retry: false,
   });
   const grsQuery = useQuery({
-    queryKey: ["books-po-receipts", activeTenant],
-    queryFn: () => bomcadApi.booksOp<unknown>(activeTenant, "books.receipts_po.list", {}),
-    enabled: liveAuthenticated,
+    queryKey: ["books-po-receipts", activeTenant, "landed"],
+    queryFn: () => bomcadApi.booksOp<ProcurementReceipt[]>(activeTenant, "books.receipts_po.list", {
+      for_landed_cost: true,
+    }),
+    enabled: liveAuthenticated && subtab === "landed",
     retry: false,
   });
 
@@ -483,18 +491,29 @@ export function MoneyOutView() {
     setCheckExpenseAccount("");
   }, [activeTenant]);
   const livePos = useMemo(() => extractLivePos(posQuery.data), [posQuery.data]);
-  const liveGrs = useMemo(() => extractLiveGoodsReceipts(grsQuery.data), [grsQuery.data]);
+  const liveGrs = useMemo(() => Array.isArray(grsQuery.data)
+    ? grsQuery.data.filter(g => g.gr_id && g.po_id && g.lines?.length)
+    : [], [grsQuery.data]);
+  const onlyPo = liveGrs.length && liveGrs.every(g => g.po_id === liveGrs[0].po_id) ? liveGrs[0].po_id : "";
+  const landedPo = chosenPo ?? (isLiveServerConnected ? onlyPo : "PO-4418");
+  const matchingReceipts = liveGrs.filter(g => g.po_id === landedPo.trim());
+  const selectedReceipt = chosenReceipt === undefined && matchingReceipts.length === 1
+    ? matchingReceipts[0] : matchingReceipts.find(g => g.gr_id === chosenReceipt);
+  const chargeCurrency = selectedReceipt?.lines[0].extended_value.currency ?? "USD";
+  const freightNum = parseDecimal(freightAmt);
+  const tariffNum = parseDecimal(tariffAmt);
+  const totalAdded = freightNum + tariffNum;
+  const canAddCharges = caps.can_post_stock && !postingLanded && totalAdded > 0
+    && freightNum >= 0 && tariffNum >= 0
+    && (!isLiveServerConnected || (liveAuthenticated && selectedReceipt && !grsQuery.isError));
 
   useEffect(() => {
-    if (!liveAuthenticated) return;
-    if (livePos.length > 0 && landedPo === "PO-4418") {
-      setLandedPo(livePos[0].po_id);
-    }
-    if (liveGrs.length > 0 && landedGrId === "GR-4418") {
-      setLandedGrId(liveGrs[0].receipt_id);
-      if (liveGrs[0].po_id) setLandedPo(liveGrs[0].po_id);
-    }
-  }, [liveAuthenticated, livePos, liveGrs, landedPo, landedGrId]);
+    setChosenPo(undefined);
+    setChosenReceipt(undefined);
+    setFreightAmt(isLiveServerConnected ? "" : "340.00");
+    setTariffAmt(isLiveServerConnected ? "" : "185.00");
+    setFreightVendorId("");
+  }, [activeTenant, isLiveServerConnected]);
 
   const threshold1099Label = taxYear1099 >= 2026 ? "$2,000" : "$600";
   const irisMissingW9Ids = useMemo(
@@ -842,22 +861,18 @@ export function MoneyOutView() {
     }
   };
 
-  /** C1: Exact Rust `LandedCostCharge` (`crates/procure/src/landed.rs:56-67`) */
   const handleApplyLandedCost = async (e: React.FormEvent) => {
     e.preventDefault();
-    const freightNum = parseDecimal(freightAmt);
-    const tariffNum = parseDecimal(tariffAmt);
-    const totalAdded = freightNum + tariffNum;
-
-    if (isLiveServerConnected) {
+    if (!canAddCharges) return;
+    if (isLiveServerConnected && selectedReceipt) {
       const charges: LandedCostCharge[] = [];
-      const stamp = Date.now().toString().slice(-5);
+      const stamp = Date.now().toString();
       if (freightNum > 0) {
         charges.push({
           id: `LC-FRT-${stamp}`,
           cost_type: "freight",
           description: `Inbound Freight & Brokerage (${landedPo})`,
-          amount: { amount: freightNum.toFixed(2), currency: "USD" },
+          amount: { amount: freightNum.toFixed(2), currency: chargeCurrency },
           basis: allocationBasis,
           ...(freightVendorId.trim() ? { vendor_id: freightVendorId.trim() } : {}),
         });
@@ -867,20 +882,15 @@ export function MoneyOutView() {
           id: `LC-TAR-${stamp}`,
           cost_type: dutyCostType,
           description: `Customs Duty / Tariff (${landedPo})`,
-          amount: { amount: tariffNum.toFixed(2), currency: "USD" },
+          amount: { amount: tariffNum.toFixed(2), currency: chargeCurrency },
           basis: allocationBasis,
           ...(freightVendorId.trim() ? { vendor_id: freightVendorId.trim() } : {}),
         });
       }
-      if (charges.length === 0) {
-        pushToast({ tone: "warn", title: "Enter a positive freight or duty/tariff amount" });
-        return;
-      }
-
       const payload: LandedCostRequest = {
         company: activeTenantObj?.companies?.[0],
         po_id: landedPo.trim(),
-        gr_id: landedGrId.trim(),
+        gr_id: selectedReceipt.gr_id,
         posting_date: todayIsoDate(),
         charges,
       };
@@ -888,6 +898,8 @@ export function MoneyOutView() {
       setPostingLanded(true);
       try {
         await bomcadApi.postLandedCost(activeTenant, payload);
+        setFreightAmt("");
+        setTariffAmt("");
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-po-receipts", activeTenant] }),
@@ -895,7 +907,7 @@ export function MoneyOutView() {
         ]);
         pushToast({
           tone: "ok",
-          title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
+          title: `Capitalized ${formatMoney(totalAdded, chargeCurrency)} landed cost onto ${landedPo}`,
           detail: `Spread by ${allocationBasis.replace("_", " ")} across the received inventory.`,
         });
       } catch (err) {
@@ -908,7 +920,7 @@ export function MoneyOutView() {
 
     pushToast({
       tone: "ok",
-      title: `Capitalized ${formatMoney(totalAdded)} landed cost onto ${landedPo}`,
+      title: `Capitalized ${formatMoney(totalAdded, chargeCurrency)} landed cost onto ${landedPo}`,
       detail: "Allocated proportionally across received bar stock inventory layers.",
     });
   };
@@ -1424,7 +1436,7 @@ export function MoneyOutView() {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <form className="card" onSubmit={(e) => void handleApplyLandedCost(e)}>
             <div className="card-header">
-              <h2 className="card-title">Purchase Order Landed Cost Capitalization</h2>
+              <h2 className="card-title">Freight and duty on received goods</h2>
                 {(caps.can_manage_procurement || caps.can_post_journal) && (
                   <div style={{ display: "flex", gap: 6 }}>
                     <button
@@ -1457,35 +1469,43 @@ export function MoneyOutView() {
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="lc-po">Purchase Order</label>
-                  <input id="lc-po" list="live-po-list" className="input mono" value={landedPo} onChange={(e) => setLandedPo(e.target.value)} required />
+                  <input id="lc-po" list="live-po-list" className="input mono" value={landedPo} onChange={(e) => {
+                    setChosenPo(e.target.value);
+                    setChosenReceipt(undefined);
+                  }} required />
                 </div>
-                <div className="field">
+                <div className="field" onChangeCapture={() => setChosenReceipt("")}>
                   <label htmlFor="lc-gr">Goods received</label>
                   <SearchSelect
                     id="lc-gr"
-                    value={landedGrId}
-                    onChange={setLandedGrId}
-                    options={liveGrs
-                      .filter((g) => !landedPo.trim() || g.po_id === landedPo.trim())
-                      .map((g) => ({
-                        value: g.receipt_id,
-                        label: g.part_id ? `${g.part_id} × ${g.quantity}` : "Goods received",
-                        detail: [`PO ${g.po_id}`, formatShortDate(g.date, true)].join(" · "),
-                        aside: formatMoney(g.total_cost),
-                      }))}
-                    placeholder="Search by part or date…"
-                    emptyText="Nothing received on this PO yet"
+                    key={landedPo}
+                    value={isLiveServerConnected ? selectedReceipt?.gr_id ?? "" : "GR-4418"}
+                    onChange={setChosenReceipt}
+                    options={matchingReceipts.map(receipt => {
+                      const { label, detail, amount } = receiptLabels(receipt);
+                      return { value: receipt.gr_id, label, detail, aside: amount };
+                    })}
+                    placeholder={landedPo ? "Choose a receipt…" : "Choose a purchase order first"}
+                    emptyText="No inventory receipts for this purchase order"
                     required
+                    disabled={!landedPo || grsQuery.isError}
                     testId="landed-goods-receipt"
                   />
                 </div>
+              </div>
+              {liveAuthenticated && (grsQuery.isError ? (
+                  <div role="alert">Couldn’t load inventory receipts. <button type="button" className="btn" onClick={() => void grsQuery.refetch()}>Retry</button></div>
+                ) : grsQuery.isLoading ? <div role="status">Loading inventory receipts…</div>
+                  : !liveGrs.length || (landedPo && !matchingReceipts.length)
+                    ? <div role="status">No inventory receipts{landedPo ? " for this purchase order" : ""}.</div> : null)}
+              <div className="form-grid">
                 <div className="field">
-                  <label htmlFor="lc-freight">Freight & Brokerage ($)</label>
-                  <input id="lc-freight" className="input mono num" value={freightAmt} onChange={(e) => setFreightAmt(e.target.value)} />
+                  <label htmlFor="lc-freight">Freight & Brokerage ({chargeCurrency})</label>
+                  <input id="lc-freight" type="number" min="0" step="0.01" className="input mono num" value={freightAmt} onChange={(e) => setFreightAmt(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label htmlFor="lc-tariff">Customs Duty / Tariff ($)</label>
-                  <input id="lc-tariff" className="input mono num" value={tariffAmt} onChange={(e) => setTariffAmt(e.target.value)} />
+                  <label htmlFor="lc-tariff">Customs Duty / Tariff ({chargeCurrency})</label>
+                  <input id="lc-tariff" type="number" min="0" step="0.01" className="input mono num" value={tariffAmt} onChange={(e) => setTariffAmt(e.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="lc-duty-type">Duty Classification</label>
@@ -1511,18 +1531,20 @@ export function MoneyOutView() {
                 onSelect={(vendor) => setFreightVendorId(vendor.id)}
               />
               <div>
-                <button type="submit" className="btn btn-primary" disabled={postingLanded || !(caps.can_manage_procurement || caps.can_post_journal)} data-testid="capitalize-landed-cost-btn">
-                  {postingLanded ? "Allocating…" : "Capitalize onto Inventory Layers"}
+                <button type="submit" className="btn btn-primary" data-testid="capitalize-landed-cost-btn"
+                  disabled={!canAddCharges}>
+                  {postingLanded ? "Allocating…" : canAddCharges
+                    ? `Add ${formatMoney(totalAdded, chargeCurrency)} to inventory` : "Add charges to inventory"}
                 </button>
               </div>
             </div>
           </form>
 
-          {liveAuthenticated && (livePos.length > 0 || liveGrs.length > 0) && (
+          {liveAuthenticated && liveGrs.length > 0 && (
             <div className="card">
               <div className="card-header">
                 <h2 className="card-title">
-                  Purchase Orders ({livePos.length}) & Goods Receipts ({liveGrs.length})
+                  Inventory receipts ({liveGrs.length})
                 </h2>
               </div>
               <div className="table-wrap">
@@ -1531,28 +1553,31 @@ export function MoneyOutView() {
                     <tr>
                       <th>Date</th>
                       <th>PO #</th>
+                      <th>Receipt</th>
                       <th>Part</th>
                       <th className="align-right">Qty</th>
-                      <th className="align-right">Total Cost</th>
+                      <th className="align-right">Goods value</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {liveGrs.map((g) => (
-                      <tr
-                        key={g.receipt_id}
-                        style={{ cursor: "pointer" }}
-                        onClick={() => {
-                          setLandedPo(g.po_id);
-                          setLandedGrId(g.receipt_id);
-                        }}
-                      >
-                        <td className="mono date-cell">{g.date}</td>
-                        <td data-label="PO #" className="mono">{g.po_id}</td>
-                        <td data-label="Part" className="mono">{g.part_id}</td>
-                        <td data-label="Qty" className="align-right mono num">{g.quantity}</td>
-                        <td data-label="Total Cost" className="align-right money">{formatMoney(g.total_cost)}</td>
-                      </tr>
-                    ))}
+                    {liveGrs.map(g => {
+                      const { parts, quantities, amount } = receiptLabels(g);
+                      return (
+                        <tr key={JSON.stringify([g.po_id, g.gr_id])} className={g === selectedReceipt ? "selected" : ""}>
+                          <td className="date-cell">{formatShortDate(g.receipt_date, true)}</td>
+                          <td data-label="PO #" className="mono">{g.po_id}</td>
+                          <td data-label="Receipt">
+                            <button className="btn" type="button" onClick={() => {
+                              setChosenPo(g.po_id);
+                              setChosenReceipt(g.gr_id);
+                            }}>{g.gr_id}</button>
+                          </td>
+                          <td data-label="Part" className="mono">{parts}</td>
+                          <td data-label="Qty" className="align-right mono num">{quantities}</td>
+                          <td data-label="Goods value" className="align-right money">{amount}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

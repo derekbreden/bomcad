@@ -67,8 +67,8 @@ pub struct LandedCostRequest {
     pub company: Option<String>,
     #[serde(default)]
     pub plant: Option<String>,
-    #[serde(default = "default_sloc")]
-    pub storage_location: String,
+    #[serde(default)]
+    pub storage_location: Option<String>,
     #[serde(default)]
     pub posting_date: Option<String>,
     #[serde(default)]
@@ -93,6 +93,18 @@ pub struct LandedCostRequest {
     pub wbs_id: Option<String>,
     #[serde(default)]
     pub reference: Option<String>,
+}
+
+impl LandedCostRequest {
+    fn stock_location(&self, receipt_location: Option<&str>) -> StorageLocation {
+        StorageLocation::new(
+            self.storage_location
+                .as_deref()
+                .or(receipt_location)
+                .map(str::to_owned)
+                .unwrap_or_else(default_sloc),
+        )
+    }
 }
 
 /// Posts a goods receipt against a Purchase Order: FIFO stock layers and `1300/2110` journals
@@ -510,8 +522,23 @@ pub fn capitalize_landed_cost(
         let policy = build_tenant_ledger_policy(db, &po.company, "landed-cost")?;
         let mut fifo_capitalized = Vec::new();
         let mut posted_gl_via_ledger = false;
-        for line in &res.capitalized_lines {
-            if line.allocated_landed_cost.amount <= Decimal::ZERO {
+        let receipt = po
+            .receipts
+            .iter()
+            .find(|r| r.gr_id == gr_id)
+            .ok_or_else(|| {
+                ProcureServiceError::NotFound(format!("Receipt {gr_id} is missing from {po_id}."))
+            })?;
+        for line in &receipt.lines {
+            // Capitalized receipt lines include earlier charges. Only this batch changes stock.
+            let Some(charge) = res
+                .batch_summary
+                .total_by_line
+                .get(&(receipt.gr_id.clone(), line.po_line_no))
+            else {
+                continue;
+            };
+            if charge.amount <= Decimal::ZERO {
                 continue;
             }
             let bucket = match &line.wbs_id {
@@ -522,7 +549,7 @@ pub fn capitalize_landed_cost(
                 movement_type: MovementType::LandedCostCapitalization,
                 company: po.company.clone(),
                 plant: po.plant.clone(),
-                storage_location: StorageLocation::new(&req.storage_location),
+                storage_location: req.stock_location(line.storage_location.as_deref()),
                 part_id: line.part_id.clone(),
                 qty: Qty::new(line.quantity_received, Unit::Ea),
                 posting_date,
@@ -532,7 +559,7 @@ pub fn capitalize_landed_cost(
                 dest_storage_location: None,
                 dest_bucket: None,
                 unit_cost: None,
-                currency: Some(line.allocated_landed_cost.currency),
+                currency: Some(charge.currency),
                 fx_rate: fx,
                 lot_id: line.lot_id.clone(),
                 serial_no: None,
@@ -549,7 +576,7 @@ pub fn capitalize_landed_cost(
                 git_commit: None,
                 correlation_id: None,
                 reverses_event_id: None,
-                service_fee_total: Some(line.allocated_landed_cost.amount),
+                service_fee_total: Some(charge.amount),
                 dest_inventory_class: None,
                 target_layer_id: req.target_layer_id.clone(),
             };
@@ -566,7 +593,7 @@ pub fn capitalize_landed_cost(
                     "part_id": line.part_id.as_str(),
                     "stock_event_id": mvt_res.stock_event_id,
                     "journal_event_id": mvt_res.journal_events.first().map(|e| e.id),
-                    "capitalized_amount": line.allocated_landed_cost.amount.to_string(),
+                    "capitalized_amount": charge.amount.to_string(),
                 }));
             }
         }
@@ -636,7 +663,7 @@ pub fn capitalize_landed_cost(
         movement_type: MovementType::LandedCostCapitalization,
         company: company.clone(),
         plant: plant.clone(),
-        storage_location: StorageLocation::new(req.storage_location),
+        storage_location: req.stock_location(None),
         part_id: part_id.clone(),
         qty: Qty::new(Decimal::ONE, base_unit),
         posting_date,
@@ -687,4 +714,21 @@ pub fn capitalize_landed_cost(
         }),
         event,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landed_cost_uses_each_bin_unless_the_request_sets_one() {
+        let req: LandedCostRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(req.stock_location(Some("Rack 1")).as_str(), "Rack 1");
+        assert_eq!(req.stock_location(Some("Rack 2")).as_str(), "Rack 2");
+        assert_eq!(req.stock_location(None).as_str(), default_sloc());
+
+        let at_main: LandedCostRequest =
+            serde_json::from_value(json!({"storage_location": "MAIN"})).unwrap();
+        assert_eq!(at_main.stock_location(Some("Rack 1")).as_str(), "MAIN");
+    }
 }

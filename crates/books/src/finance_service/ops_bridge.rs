@@ -177,6 +177,14 @@ pub fn execute_books_op(
 
     let ws = open_books_workspace(db, tenant_dir, &company)?;
 
+    if op_trimmed == "books.receipts_po.list"
+        && params.get("for_landed_cost") == Some(&Value::Bool(true))
+    {
+        let receipts = crate::purchasing::list_landed_cost_receipts(&ws, caller.actor)
+            .map_err(map_books_err)?;
+        return Ok(FinanceOutcome::read(json!(receipts)));
+    }
+
     let param_tax_year = params
         .get("tax_year")
         .or_else(|| params.get("year"))

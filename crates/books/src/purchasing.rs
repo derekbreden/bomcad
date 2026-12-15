@@ -1121,6 +1121,50 @@ pub fn list_purchase_orders(ws: &BooksWorkspace) -> ErpResult<Vec<BooksPurchaseO
     Ok(map.into_values().collect())
 }
 
+/// Freight is allocated against the original procurement receipt, not a bill or a Books receipt.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct LandedCostReceipt {
+    gr_id: String,
+    po_id: String,
+    receipt_date: NaiveDate,
+    plant: PlantId,
+    lines: Vec<LandedCostReceiptLine>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LandedCostReceiptLine {
+    part_id: PartId,
+    #[serde(with = "rust_decimal::serde::str")]
+    quantity_received: Decimal,
+    unit: Unit,
+    extended_value: bomcad_erp_core::Money,
+    storage_location: Option<String>,
+}
+
+pub(crate) fn list_landed_cost_receipts(
+    ws: &BooksWorkspace,
+    actor: &bomcad_erp_core::Actor,
+) -> ErpResult<Vec<LandedCostReceipt>> {
+    #[derive(Deserialize)]
+    struct Received {
+        receipt: LandedCostReceipt,
+    }
+    let events = ws.store().query(&EventFilter {
+        company: Some(ws.company().clone()),
+        aggregate_type: Some("po".to_string()),
+        event_type: Some("po.received".to_string()),
+        ..Default::default()
+    })?;
+    let mut receipts = Vec::new();
+    for event in events {
+        let Received { receipt } = serde_json::from_value(event.payload)?;
+        if actor.can_access_scope(ws.company(), Some(&receipt.plant)) {
+            receipts.push(receipt);
+        }
+    }
+    Ok(receipts)
+}
+
 /// Lists all recorded goods receipts in the vault.
 pub fn list_goods_receipts(ws: &BooksWorkspace) -> ErpResult<Vec<BooksGoodsReceipt>> {
     let events = ws.store().query(&EventFilter {
@@ -2828,6 +2872,51 @@ mod tests {
                 "expected MATERIAL_STATUS_BLOCKED for {part_id}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn landed_cost_receipts_follow_company_and_plant_without_changing_the_books_register() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(&dir.path().join("workspace.sqlite")).unwrap());
+        let ws = BooksWorkspace::open_on_tenant_db(
+            db,
+            CompanyCode::new("MFG1"),
+            dir.path().join("attachments"),
+            Some(BusinessProfile::HardwareD2c),
+        )
+        .unwrap();
+        for (company, plant, id) in [
+            ("MFG1", "P1", "GR1"),
+            ("MFG1", "P2", "GR2"),
+            ("MFG2", "P1", "GR3"),
+        ] {
+            ws.store()
+                .append(&[EventEnvelope::new(
+                    CompanyCode::new(company),
+                    Some(PlantId::new(plant)),
+                    "buyer",
+                    "procure",
+                    "po",
+                    "PO1",
+                    "po.received",
+                    serde_json::json!({"receipt": {
+                        "gr_id": id, "po_id": "PO1", "plant": plant, "receipt_date": "2026-06-01",
+                        "lines": [{
+                            "part_id": "BOARD", "quantity_received": "100", "unit": "ea",
+                            "extended_value": {"amount": "1480.00", "currency": "USD"},
+                            "storage_location": "Bin A"
+                        }]
+                    }}),
+                )])
+                .unwrap();
+        }
+        let mut buyer = bomcad_erp_core::Actor::system_admin("buyer");
+        buyer.allowed_plants = vec![PlantId::new("P1")];
+        let receipts = list_landed_cost_receipts(&ws, &buyer).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].gr_id, "GR1");
+        assert_eq!(receipts[0].lines[0].extended_value.amount, dec("1480"));
+        assert!(list_goods_receipts(&ws).unwrap().is_empty());
     }
 
     #[test]

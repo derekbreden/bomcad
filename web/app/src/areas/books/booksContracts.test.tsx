@@ -584,14 +584,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         return jsonResp({ ok: true, data: { capitalized_total: "695.50" } });
       }
       if (url.pathname.endsWith("/books/op/books.receipts_po.list")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            receipts: [
-              { receipt_id: "GR-901", po_id: "PO-901", date: "2026-06-02", part_id: "BRKT-22", quantity: "40", total_cost: "3200.00" },
-            ],
-          },
+        const receipt = (gr_id: string, po_id: string, part_id: string) => ({
+          gr_id, po_id, receipt_date: "2026-06-02", plant: "P1",
+          lines: [{
+            part_id, quantity_received: "40", unit: "ea", storage_location: "Bin 12",
+            extended_value: { amount: "3200.00", currency: "USD" },
+          }],
         });
+        return jsonResp({ ok: true, data: parsedBody.for_landed_cost ? [
+          receipt("GR-901", "PO-901", "BRKT-22"),
+          receipt("GR-902", "PO-901", "BRKT-24"),
+          receipt("GR-903", "PO-902", "BRKT-26"),
+        ] : [] });
       }
       if (url.pathname.endsWith("/master/vendors")) {
         return jsonResp({
@@ -608,17 +612,35 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect((await screen.findAllByText("Frontier Ag Co-op")).length).toBeGreaterThan(0);
     expect(screen.queryByText("BILL-701")).toBeNull();
 
-    // 1. Landed Cost C1 Contract: goods received are chosen by part, PO and date
     fireEvent.click(screen.getByRole("button", { name: /POs & Landed Cost/i }));
     fireEvent.change(screen.getByLabelText(/^Purchase Order$/i), { target: { value: "PO-901" } });
     const grInput = await screen.findByTestId("landed-goods-receipt");
-    fireEvent.focus(grInput);
+    const submit = screen.getByTestId("capitalize-landed-cost-btn");
+    const po = screen.getByLabelText(/^Purchase Order$/i);
+    await screen.findByRole("button", { name: "GR-901" });
+    expect(screen.getByLabelText(/Freight & Brokerage/i)).toHaveDisplayValue("");
+    expect(screen.getByLabelText(/Customs Duty \/ Tariff/i)).toHaveDisplayValue("");
+    expect(grInput).toHaveValue("");
+    fireEvent.change(screen.getByLabelText(/Freight & Brokerage/i), { target: { value: "480.00" } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(po, { target: { value: "PO-902" } });
+    const selected = screen.getByTestId("landed-goods-receipt");
+    expect(selected).toHaveAttribute("data-value", "GR-903");
+    expect(submit).toBeEnabled();
+    fireEvent.change(selected, { target: { value: "different receipt" } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(po, { target: { value: "PO-999" } });
+    expect(screen.getByTestId("landed-goods-receipt")).toHaveValue("");
+    expect(submit).toBeDisabled();
+    fireEvent.change(po, { target: { value: "PO-901" } });
+    expect(submit).toBeDisabled();
+    fireEvent.focus(screen.getByTestId("landed-goods-receipt"));
     fireEvent.click(
       within(await screen.findByTestId("landed-goods-receipt-listbox")).getByRole("option", {
         name: /BRKT-22/,
       }),
     );
-    fireEvent.change(screen.getByLabelText(/Freight & Brokerage/i), { target: { value: "480.00" } });
+    expect(submit).toBeEnabled();
     fireEvent.change(screen.getByLabelText(/Customs Duty \/ Tariff/i), { target: { value: "215.50" } });
     fireEvent.change(screen.getByLabelText(/Duty Classification/i), { target: { value: "customs_duty" } });
     fireEvent.change(screen.getByLabelText(/Allocation Basis/i), { target: { value: "by_weight" } });
