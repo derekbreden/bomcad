@@ -184,6 +184,42 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
+  it("keeps receipts, taxable amounts, expense accounts and review flags on their own Schedule F lines", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (!url.pathname.endsWith("/finance/schedule-f")) return jsonResp({ ok: true, data: {} });
+      return jsonResp({ ok: true, data: {
+        part_i_income: [
+          { line: "3a", label: "Cooperative distributions", amount: "2400.00" },
+          { line: "3b", label: "Taxable cooperative distributions", amount: "2100.00" },
+          { line: "4a", label: "Agricultural program payments", amount: "770.00" },
+          { line: "4b", label: "Taxable program payments", amount: "0" },
+        ],
+        part_ii_expenses: [
+          { line: "18", label: "Freight and trucking", amount: "0" },
+          { line: "19", label: "Gasoline, fuel, and oil", amount: "1596.00", accounts: [
+            { account_code: "6190", account_name: "Diesel", amount: "1500.00" },
+            { account_code: "6191", account_name: "Oil", amount: "96.00" },
+          ] },
+        ],
+      } });
+    });
+    renderLiveView("orchard", "ag_farm", <ReportsCpaView />);
+    await screen.findByText("Cooperative distributions");
+    fireEvent.click(screen.getByTestId("schedule-f-hide-empty-btn"));
+    const row = (line: string) => within(screen.getByTestId("schedule-f-statement")).getByText(line).closest("tr")!;
+    expect(row("3a").querySelector('[data-label="Received"]')).toHaveTextContent("$2,400.00");
+    expect(row("3b").querySelector('[data-label="Taxable"]')).toHaveTextContent("$2,100.00");
+    expect(row("4b").querySelector('[data-label="Taxable"]')).toHaveTextContent("Needs review");
+    expect(row("19").querySelector('[data-code="6190"]')).toHaveTextContent("Diesel");
+    expect(row("19").querySelector('[data-code="6191"]')).toHaveTextContent("Oil");
+    expect(row("19").querySelector(".money")).toHaveTextContent("$1,596.00");
+    expect(row("19").querySelector('[data-label="Taxable"]')).toBeNull();
+    expect(screen.queryByText("Freight and trucking")).toBeNull();
+    fireEvent.click(screen.getByTestId("schedule-f-hide-empty-btn"));
+    expect(row("18")).toHaveTextContent("$0.00");
+  });
+
   it("keeps the chosen dates per company and includes December depreciation only within the selected dates", async () => {
     const year = new Date().getFullYear();
     const yearEnd = `${year}-12-31`;

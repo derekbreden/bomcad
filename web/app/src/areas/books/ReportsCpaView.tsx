@@ -239,6 +239,65 @@ interface ScheduleFModel {
   totalComprehensiveNetIncome: number;
 }
 
+function ScheduleFRow({ line, column, review }: {
+  line: ScheduleFLineModel;
+  column: "Received" | "Taxable" | "Expense";
+  review?: { line: string; amount: number };
+}) {
+  const received = column === "Received";
+  const zero = Math.abs(normalizeZero(line.amount)) < 0.005;
+  const subtotal = line.line.trim().toLowerCase() === "1c";
+  const accounts = line.accounts.map((a) => [a.accountCode, a.accountName].filter(Boolean).join(" "));
+  const dash = <td className="align-right schedule-f-dash">—</td>;
+  const amount = (
+    <td
+      className="align-right money num"
+      data-label={column === "Expense" ? undefined : column}
+      style={{
+        color: zero ? "var(--ink-faint)" : received ? "var(--ink-secondary)" : "var(--ink-primary)",
+        fontWeight: zero || received ? 400 : 550,
+      }}
+    >
+      {review && zero ? (
+        <span
+          className="status-signal warn"
+          title={`Line ${review.line} shows ${formatMoney(review.amount)} received. Confirm the taxable portion on line ${line.line}.`}
+        >
+          <span className="dot" />
+          <span>Needs review</span>
+        </span>
+      ) : formatMoney(line.amount)}
+    </td>
+  );
+  return (
+    <tr
+      className="schedule-f-line"
+      style={subtotal ? {
+        borderTop: zero ? "1px solid var(--line-subtle)" : "1px solid var(--line-default)",
+        background: zero ? undefined : "var(--bg-subtle)",
+        fontWeight: zero ? undefined : 550,
+      } : undefined}
+    >
+      <td className="num" style={{ color: "var(--ink-muted)" }}>{line.line}</td>
+      <td style={received || (subtotal && zero) ? { color: "var(--ink-secondary)" } : undefined}>
+        {line.label}
+      </td>
+      {accounts.length ? (
+        <td className="schedule-f-accounts" title={accounts.join(", ")}>
+          {line.accounts.map((account, index) => (
+            <span key={account.accountCode} data-code={account.accountName ? account.accountCode : undefined}>
+              {index > 0 && <span className="schedule-f-comma">, </span>}
+              {account.accountName || account.accountCode}
+            </span>
+          ))}
+        </td>
+      ) : <td className="schedule-f-accounts schedule-f-dash">—</td>}
+      {received ? amount : dash}
+      {received ? dash : amount}
+    </tr>
+  );
+}
+
 function extractScheduleF(raw: Record<string, unknown> | undefined): ScheduleFModel | null {
   if (!raw || typeof raw !== "object") return null;
   const candidate =
@@ -3012,7 +3071,7 @@ export function ReportsCpaView() {
               padding: "2px 0 10px",
             }}
           >
-            <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+            <div className="schedule-f-summary" style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
               <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--ink-primary)" }}>
                 IRS Schedule F (Form 1040)
               </h2>
@@ -3124,97 +3183,16 @@ export function ReportsCpaView() {
                     </tr>
                   ) : (
                     visiblePartI.map((line) => {
-                      const lineKey = line.line.trim().toLowerCase();
-                      const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
-                      const isSubtotalLine = lineKey === "1c";
-                      const isReceivedOnly = RECEIVED_ONLY_LINES.has(lineKey);
-                      const sourcePairKey = TAXABLE_SOURCE_PAIR[lineKey];
-                      const sourcePairAmount = sourcePairKey ? (partIAmountByLine.get(sourcePairKey) ?? 0) : 0;
-                      const needsTaxableReview = Boolean(sourcePairKey && isZero && Math.abs(sourcePairAmount) >= 0.005);
-                      const accountNames = line.accounts
-                        .map((a) => a.accountName || a.accountCode)
-                        .join(", ");
-                      const accountTitle = line.accounts
-                        .map((a) => (a.accountName ? `${a.accountCode} ${a.accountName}` : a.accountCode))
-                        .join(", ");
+                      const key = line.line.trim().toLowerCase();
+                      const source = TAXABLE_SOURCE_PAIR[key];
+                      const received = partIAmountByLine.get(source) ?? 0;
                       return (
-                        <tr
-                          key={`sf-inc-${line.line}-${line.label}`}
-                          style={
-                            isSubtotalLine && !isZero
-                              ? {
-                                  background: "var(--bg-subtle)",
-                                  fontWeight: 550,
-                                  borderTop: "1px solid var(--line-default)",
-                                }
-                              : isSubtotalLine
-                                ? {
-                                    borderTop: "1px solid var(--line-subtle)",
-                                  }
-                                : undefined
-                          }
-                        >
-                          <td className="num" style={{ color: "var(--ink-muted)" }}>
-                            {line.line}
-                          </td>
-                          <td
-                            style={
-                              isSubtotalLine && !isZero
-                                ? { fontWeight: 550 }
-                                : isSubtotalLine || isReceivedOnly
-                                  ? { color: "var(--ink-secondary)" }
-                                  : undefined
-                            }
-                          >
-                            {line.label}
-                          </td>
-                          <td
-                            style={{
-                              fontSize: 12,
-                              color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                            }}
-                            title={accountTitle || undefined}
-                          >
-                            {accountNames || "—"}
-                          </td>
-                          <td
-                            className="align-right money num"
-                            style={{
-                              color: isReceivedOnly
-                                ? isZero
-                                  ? "var(--ink-faint)"
-                                  : "var(--ink-secondary)"
-                                : "var(--ink-faint)",
-                              fontWeight: 400,
-                            }}
-                          >
-                            {isReceivedOnly ? formatMoney(line.amount) : "—"}
-                          </td>
-                          <td
-                            className="align-right money num"
-                            style={
-                              isReceivedOnly
-                                ? { color: "var(--ink-faint)", fontWeight: 400 }
-                                : isZero
-                                  ? { color: "var(--ink-faint)", fontWeight: 400 }
-                                  : { color: "var(--ink-primary)", fontWeight: 550 }
-                            }
-                          >
-                            {isReceivedOnly ? (
-                              "—"
-                            ) : needsTaxableReview ? (
-                              <span
-                                className="status-signal warn"
-                                title={`Line ${sourcePairKey} shows ${formatMoney(sourcePairAmount)} received; confirm taxable portion on Line ${line.line}`}
-                              >
-                                <span className="dot" />
-                                <span>Needs review</span>
-                              </span>
-                            ) : (
-                              formatMoney(line.amount)
-                            )}
-                          </td>
-                        </tr>
+                        <ScheduleFRow
+                          key={line.line}
+                          line={line}
+                          column={RECEIVED_ONLY_LINES.has(key) ? "Received" : "Taxable"}
+                          review={source && Math.abs(received) >= 0.005 ? { line: source, amount: received } : undefined}
+                        />
                       );
                     })
                   )}
@@ -3236,45 +3214,9 @@ export function ReportsCpaView() {
                       </td>
                     </tr>
                   ) : (
-                    visiblePartII.map((line) => {
-                      const isZero = Math.abs(normalizeZero(line.amount)) < 0.005;
-                      const accountNames = line.accounts
-                        .map((a) => a.accountName || a.accountCode)
-                        .join(", ");
-                      const accountTitle = line.accounts
-                        .map((a) => (a.accountName ? `${a.accountCode} ${a.accountName}` : a.accountCode))
-                        .join(", ");
-                      return (
-                        <tr key={`sf-exp-${line.line}-${line.label}`}>
-                          <td className="num" style={{ color: "var(--ink-muted)" }}>
-                            {line.line}
-                          </td>
-                          <td>{line.label}</td>
-                          <td
-                            style={{
-                              fontSize: 12,
-                              color: accountNames ? "var(--ink-muted)" : "var(--ink-faint)",
-                            }}
-                            title={accountTitle || undefined}
-                          >
-                            {accountNames || "—"}
-                          </td>
-                          <td className="align-right" style={{ color: "var(--ink-faint)" }}>
-                            —
-                          </td>
-                          <td
-                            className="align-right money num"
-                            style={
-                              isZero
-                                ? { color: "var(--ink-faint)", fontWeight: 400 }
-                                : { color: "var(--ink-primary)", fontWeight: 550 }
-                            }
-                          >
-                            {formatMoney(line.amount)}
-                          </td>
-                        </tr>
-                      );
-                    })
+                    visiblePartII.map((line) => (
+                      <ScheduleFRow key={line.line} line={line} column="Expense" />
+                    ))
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-total-expenses">
                     <td className="num">33</td>
@@ -3309,7 +3251,7 @@ export function ReportsCpaView() {
                     </tr>
                   ) : (
                     scheduleFModel.form4797Dispositions.map((disp) => (
-                      <tr key={`f4797-${disp.accountCode}-${disp.formPart}`}>
+                      <tr className="schedule-f-line" key={`f4797-${disp.accountCode}-${disp.formPart}`}>
                         <td className="num" style={{ color: "var(--ink-muted)" }}>
                           {disp.accountCode}
                         </td>
@@ -3317,10 +3259,8 @@ export function ReportsCpaView() {
                           <div style={{ fontWeight: 500 }}>{disp.accountName}</div>
                           <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{disp.taxLineHint}</div>
                         </td>
-                        <td style={{ fontSize: 12, color: "var(--ink-muted)" }}>{disp.formPart}</td>
-                        <td className="align-right" style={{ color: "var(--ink-faint)" }}>
-                          —
-                        </td>
+                        <td className="schedule-f-accounts">{disp.formPart}</td>
+                        <td className="align-right schedule-f-dash">—</td>
                         <td
                           className={`align-right money num ${
                             normalizeZero(disp.netAmount) < 0 ? "money-neg" : ""
@@ -3742,7 +3682,7 @@ export function ReportsCpaView() {
             const colCount = 4 + (hasPhysicalMetrics ? 1 : 0) + (showAcreageCols ? 2 : 0);
             return (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone books-report-rows">
                   <thead>
                     <tr>
                       <th>
@@ -3852,6 +3792,7 @@ export function ReportsCpaView() {
                             {showAcreageCols && (
                               <td
                                 className="align-right"
+                                data-label="Acres"
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 {isEditingAcres ? (
@@ -3915,6 +3856,7 @@ export function ReportsCpaView() {
                             {showAcreageCols && (
                               <td
                                 className="align-right money"
+                                data-label="Net per acre"
                                 data-testid={`enterprise-per-acre-${row.dimension}`}
                                 title={revPerAcreLabel ? `${netPerAcreLabel} (${revPerAcreLabel})` : netPerAcreLabel}
                               >
@@ -3936,6 +3878,7 @@ export function ReportsCpaView() {
                             {hasPhysicalMetrics && (
                               <td
                                 className="align-right nowrap"
+                                data-label="Quantity"
                                 title={qtyLabel !== "—" || avgLabel !== "—" ? `${qtyLabel} · ${avgLabel}` : undefined}
                               >
                                 <div className="mono num">
@@ -3956,12 +3899,14 @@ export function ReportsCpaView() {
                             )}
                             <td
                               className="align-right money"
+                              data-label="Revenue"
                               title={formatMoney(row.revenue)}
                             >
                               {formatMoney(row.revenue)}
                             </td>
                             <td
                               className="align-right money"
+                              data-label="Expenses"
                               title={`COGS ${formatMoney(row.cogs)} + OpEx ${formatMoney(row.opex)}`}
                             >
                               <div>
@@ -3983,6 +3928,7 @@ export function ReportsCpaView() {
                               style={{
                                 fontWeight: 700,
                               }}
+                              data-label="Net income"
                               title={`Gross Margin ${formatMoney(row.grossMargin)} · Net Income ${formatMoney(row.netIncome)}`}
                             >
                               {formatMoney(row.netIncome)}
@@ -4194,7 +4140,7 @@ export function ReportsCpaView() {
             renderNothingRecorded()
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone books-report-rows">
                 <thead>
                   <tr>
                     <th>GL</th>
@@ -4210,18 +4156,18 @@ export function ReportsCpaView() {
                       key={r.code}
                       onClick={() => inspectGlLine({ code: r.code, name: r.name, amount: r.dr - r.cr }, r.type)}
                     >
-                      <td className="mono">{r.code}</td>
-                      <td>{r.name}</td>
-                      <td className="cell-muted">{r.type}</td>
-                      <td className="align-right money">{r.dr > 0 ? formatMoney(r.dr) : "—"}</td>
-                      <td className="align-right money">{r.cr > 0 ? formatMoney(r.cr) : "—"}</td>
+                      <td className="mono inline-on-phone">{r.code}</td>
+                      <td className="inline-on-phone">{r.name}</td>
+                      <td className="cell-muted inline-on-phone">{r.type}</td>
+                      <td className="align-right money" data-label="Debit">{r.dr > 0 ? formatMoney(r.dr) : "—"}</td>
+                      <td className="align-right money" data-label="Credit">{r.cr > 0 ? formatMoney(r.cr) : "—"}</td>
                     </tr>
                   ))}
                   <tr className="stmt-grand-row">
                     <td />
                     <td colSpan={2}>Trial Balance Totals</td>
-                    <td className="align-right money">{formatMoney(trialBalanceModel.totalDebits)}</td>
-                    <td className="align-right money">{formatMoney(trialBalanceModel.totalCredits)}</td>
+                    <td className="align-right money" data-label="Debit">{formatMoney(trialBalanceModel.totalDebits)}</td>
+                    <td className="align-right money" data-label="Credit">{formatMoney(trialBalanceModel.totalCredits)}</td>
                   </tr>
                 </tbody>
               </table>

@@ -3,6 +3,77 @@
   display: none;
 }
 
+.books-schedule-f .data-table .schedule-f-dash {
+  color: var(--ink-faint);
+  font-weight: 400;
+}
+
+.books-schedule-f .data-table .schedule-f-accounts { font-size: 12px; }
+.books-schedule-f .data-table .schedule-f-accounts:not(.schedule-f-dash) { color: var(--ink-muted); }
+
+@media screen {
+  .books-schedule-f { container: farm-statement / inline-size; }
+}
+
+@container farm-statement (max-width: 640px) {
+  .schedule-f-summary,
+  .schedule-f-summary .inline-metric { width: 100%; }
+  .schedule-f-summary .inline-metric { justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+  .schedule-f-summary .metric-sep { display: none; }
+  .schedule-f-summary strong { display: block; }
+
+  .books-schedule-f .data-table,
+  .books-schedule-f tbody { display: block; }
+  .books-schedule-f thead,
+  .books-schedule-f .schedule-f-dash,
+  .books-schedule-f .schedule-f-comma { display: none; }
+
+  .books-schedule-f .data-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 2px 8px;
+    height: auto;
+    padding: 10px 6px;
+    cursor: default;
+  }
+
+  .books-schedule-f .data-table tbody td {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow-wrap: anywhere;
+  }
+
+  .books-schedule-f td[colspan="5"] { grid-column: 1 / -1; }
+  .books-schedule-f .schedule-f-accounts { grid-area: 2 / 2 / 3 / -1; }
+  .schedule-f-accounts > span { display: block; }
+  .schedule-f-accounts [data-code]::before { content: attr(data-code) " · "; }
+
+  .books-schedule-f .data-table td.money {
+    grid-area: 1 / 3;
+    white-space: normal;
+    max-width: 45cqi;
+  }
+
+  .books-schedule-f td.money[data-label]::after {
+    content: attr(data-label);
+    display: block;
+    font-size: var(--fs-xs);
+    font-weight: 400;
+    color: var(--ink-muted);
+  }
+
+  .books-schedule-f .data-table tbody tr.stmt-section-row,
+  .books-schedule-f .data-table tbody tr.stmt-grand-row { background: var(--bg-subtle); }
+  .books-schedule-f .data-table tbody tr.stmt-subtotal-row { border-top: 1px solid var(--line-control); }
+  .books-schedule-f .data-table tbody tr.stmt-grand-row { border-top: 2px solid var(--ink-primary); }
+
+  .books-schedule-f td.num:first-child { min-width: 3ch; max-width: 22cqi; }
+  .books-schedule-f td:empty { display: none; }
+  .books-schedule-f td:empty + td { grid-column: 1 / 3; }
+}
+
 @media print {
   @page farm-report { margin: 11mm; }
 

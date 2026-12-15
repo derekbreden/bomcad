@@ -5568,6 +5568,23 @@ button.customer-record-row:hover {
     white-space: normal;
   }
 
+  .segmented.books-account-filters {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .books-account-filters button { justify-content: center; }
+
+  .data-table.books-report-rows tbody td {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .data-table.books-report-rows tbody td.align-right[data-label] { text-align: right; }
+  .data-table.books-report-rows tbody td.align-right[data-label]::before { text-align: left; }
+
   .books-report-tabs {
     display: none;
   }

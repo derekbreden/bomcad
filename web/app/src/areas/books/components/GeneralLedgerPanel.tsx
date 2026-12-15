@@ -555,7 +555,7 @@ export function GeneralLedgerPanel({
         )}
 
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone books-report-rows">
             <thead>
               <tr>
                 <th style={{ width: 34 }} />
@@ -597,6 +597,7 @@ export function GeneralLedgerPanel({
                         onClick={() => inspectEntry(entry)}
                       >
                         <td
+                          className="inline-on-phone"
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleExpand(entry.id);
@@ -611,8 +612,8 @@ export function GeneralLedgerPanel({
                             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                           </button>
                         </td>
-                        <td className="mono date-cell">{entry.date}</td>
-                        <td className="mono nowrap" style={{ color: "var(--text-secondary)" }}>
+                        <td className="mono date-cell inline-on-phone">{entry.date}</td>
+                        <td className="mono nowrap inline-on-phone" style={{ color: "var(--text-secondary)" }}>
                           {formatCheckbookRef(entry.reference)}
                         </td>
                         <td>
@@ -621,7 +622,7 @@ export function GeneralLedgerPanel({
                             {countOf(entry.lines.length, "line")}
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Status">
                           {entry.is_reversed ? (
                             <span className="cell-muted">Reversed</span>
                           ) : entry.reverses_entry_id ? (
@@ -630,16 +631,16 @@ export function GeneralLedgerPanel({
                             <span>Posted</span>
                           )}
                         </td>
-                        <td className="align-right money">{formatMoney(entry.total_debit)}</td>
-                        <td className="align-right money">{formatMoney(entry.total_credit)}</td>
+                        <td className="align-right money" data-label="Debits">{formatMoney(entry.total_debit)}</td>
+                        <td className="align-right money" data-label="Credits">{formatMoney(entry.total_credit)}</td>
                         {selectedAccount && (
-                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                          <td className="align-right money" data-label="Balance" style={{ fontWeight: 650 }}>
                             {entry.running_balance !== undefined
                               ? formatMoney(entry.running_balance)
                               : "—"}
                           </td>
                         )}
-                        <td className="align-right" onClick={(e) => e.stopPropagation()}>
+                        <td className="align-right row-actions" onClick={(e) => e.stopPropagation()}>
                           {!entry.is_reversed && !entry.reverses_entry_id ? (
                             <button
                               type="button"
@@ -663,7 +664,7 @@ export function GeneralLedgerPanel({
                         <tr style={{ background: "var(--bg-panel)" }} data-testid={`gl-lines-${entry.id}`}>
                           <td />
                           <td colSpan={colSpan - 1} style={{ padding: "8px 12px" }}>
-                            <table className="data-table" style={{ margin: 0 }}>
+                            <table className="data-table stack-on-phone books-report-rows" style={{ margin: 0 }}>
                               <thead>
                                 <tr>
                                   <th style={{ width: 90 }}>Account</th>
@@ -679,17 +680,17 @@ export function GeneralLedgerPanel({
                                   const cr = parseDecimal(line.credit);
                                   return (
                                     <tr key={`${entry.id}-${lIdx}`}>
-                                      <td className="mono" style={{ fontWeight: 600 }}>
+                                      <td className="mono inline-on-phone" style={{ fontWeight: 600 }}>
                                         {line.account}
                                       </td>
-                                      <td>{line.account_name}</td>
+                                      <td className="inline-on-phone">{line.account_name}</td>
                                       <td style={{ color: "var(--text-secondary)", fontSize: "var(--text-xs)" }}>
                                         {line.memo || "—"}
                                       </td>
-                                      <td className="align-right money">
+                                      <td className="align-right money" data-label="Debit">
                                         {dr > 0 ? formatMoney(dr) : "—"}
                                       </td>
-                                      <td className="align-right money">
+                                      <td className="align-right money" data-label="Credit">
                                         {cr > 0 ? formatMoney(cr) : "—"}
                                       </td>
                                     </tr>

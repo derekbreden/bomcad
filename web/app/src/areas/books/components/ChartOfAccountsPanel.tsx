@@ -597,7 +597,7 @@ export function ChartOfAccountsPanel({
           />
         </div>
 
-        <div className="segmented" role="group" aria-label="Filter by account type">
+        <div className="segmented books-account-filters" role="group" aria-label="Filter by account type">
           {(["all", "asset", "liability", "equity", "revenue", "expense"] as const).map((t) => (
             <button
               key={t}
