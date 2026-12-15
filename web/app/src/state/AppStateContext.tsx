@@ -22,7 +22,7 @@ import {
   type ThemeMode,
   type UnitDisplayMode,
 } from "../types/domain";
-import { browserStart, inBrowserSample, sampleCompany, samplePages } from "../lib/browserSample";
+import { browserStart, inBrowserSample, initialSample, sampleAt, samplePages } from "../lib/browserSample";
 import { findStudio, studioFor } from "../lib/studios";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
 import { BKQ_COVERAGE_SUMMARY, isHanaSandboxTenant } from "../data/hanaSandboxData";
@@ -272,7 +272,7 @@ function readInitialDensity(): DensityMode {
 function readInitialTenant(): string {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
-    if (inBrowserSample) return sampleCompany(browserStart(params).sample).slug;
+    if (inBrowserSample) return initialSample(params).slug;
     const q = params.get("tenant")?.trim();
     if (q) return q;
     const hashResolved = resolveRouteTarget(window.location.hash);
@@ -430,7 +430,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     () => initialNavRef.current!.focusedProposalId,
   );
 
-  const [tenants, setTenants] = useState<TenantSummary[]>(() => inBrowserSample ? [sampleCompany(browserStart(new URLSearchParams(window.location.search)).sample)] : DEMO_TENANTS);
+  const [tenants, setTenants] = useState<TenantSummary[]>(() => inBrowserSample ? [initialSample(new URLSearchParams(window.location.search))] : DEMO_TENANTS);
   const [activeTenant, setActiveTenantState] = useState<string>(readInitialTenant);
   const activeTenantRef = useRef(activeTenant);
   activeTenantRef.current = activeTenant;
@@ -735,7 +735,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
         const studio = studioFor(nextDest);
         if (studio) {
-          const sample = sampleCompany(studio.sample);
+          const sample = sampleAt(nextDest);
           if (activeTenantRef.current !== sample.slug) {
             setTenants([sample]);
             setActiveTenant(sample.slug);

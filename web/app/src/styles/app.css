@@ -340,7 +340,8 @@ textarea {
 .company-tools .nav-item { height: auto; padding-block: 6px; }
 .company-tools .nav-item-text { white-space: normal; line-height: 1.35; }
 .sample-label { display: flex; gap: 8px; align-items: center; font-weight: 600; }
-.sample-label small {
+.compact-workspace { display: none; }
+.sample-label small, .compact-workspace span small {
   background: var(--accent-tint);
   color: var(--accent-ink);
   padding: 3px 7px;
@@ -354,15 +355,14 @@ textarea {
   .sample-label { gap: 4px; font-size: 12px; }
   .start-own.btn { font-size: 12px; padding: 0 7px; }
 }
+.invoice-through { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; }
+.invoice-through .input { width: auto; min-width: 10.5em; }
+.nav-sample-company { display: block; font-size: 11px; color: var(--text-muted); font-weight: 400; }
 .sample-company { margin-left: 10px; font-size: 13px; line-height: 1.35; }
 .company-switcher-select-wrap:focus-within { outline: 2px solid var(--accent-ink); }
 @media (max-width: 780px) {
   .sidebar .nav-item { min-height: 42px; }
 }
-
-/* ============================================================================
- * Ultra-Quiet Topbar (Stripe precision — blends cleanly into white ground)
- * ============================================================================ */
 
 .topbar {
   height: var(--topbar-h);
@@ -4769,9 +4769,31 @@ bomcad-viewer.local-preview::part(info),
     padding: 0 12px;
     gap: 8px;
   }
-  .global-search {
-    width: 160px;
+  .compact-workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    text-align: left;
+    color: var(--ink);
+    background: transparent;
+    border: 0;
+    padding: 0;
+    gap: 1px;
+    cursor: pointer;
   }
+  .compact-workspace > small {
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    color: var(--ink-secondary);
+    font-size: 11px;
+    line-height: 14px;
+  }
+  .compact-workspace span { display: flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 600; }
+  .compact-workspace span small { padding: 1px 4px; font-size: 10px; }
+  .compact-workspace + .sample-label { display: none; }
+  .global-search { margin-left: auto; width: auto; flex-shrink: 0; }
+  .global-search-placeholder { display: none; }
   .density-trigger,
   .user-btn-name {
     display: none;
@@ -4821,12 +4843,6 @@ bomcad-viewer.local-preview::part(info),
     min-height: 38px;
     white-space: normal;
     text-align: left;
-  }
-  .sales-orders-desktop-table {
-    display: none;
-  }
-  .sales-orders-mobile-cards {
-    display: flex;
   }
   .gantt-row {
     grid-template-columns: minmax(0, 1fr);

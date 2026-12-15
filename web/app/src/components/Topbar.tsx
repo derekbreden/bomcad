@@ -57,11 +57,14 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
     authUser,
     activeRoles,
     activeTenant,
+    activeTenantObj,
     activeTenantProfile,
     isLiveServerConnected,
     hanaMeta,
     showAllWorkspaces,
   } = useAppState();
+  const studio = studioFor(destination);
+  const company = activeTenantObj?.legal_name;
   const caps = useCapabilities();
   const [showSapCodes, setShowSapCodes] = useShowSapCodes();
 
@@ -118,8 +121,16 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
               <PanelLeft size={15} />
             </button>
 
+            {company && (
+              <button type="button" className="compact-workspace" title={company}
+                aria-label={`Open navigation for ${company}`} aria-expanded={sidebarOpen}
+                onClick={() => setSidebarOpen(v => !v)}>
+                <small>{company}</small>
+                <span>{studio?.title ?? "Company"}{inBrowserSample && <small>Sample</small>}</span>
+              </button>
+            )}
             {inBrowserSample ? (
-              <span className="sample-label">{studioFor(destination)?.title} <small>Sample</small></span>
+              <span className="sample-label">{studio?.title} <small>Sample</small></span>
             ) : (
             <button
               type="button"
@@ -152,7 +163,6 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
       </div>
 
       <div className="topbar-right">
-        {/* Quiet Ghost Density Toggle (no boxed topbar pill) */}
         {!isColdStartGate && (
           <button
             type="button"
@@ -189,7 +199,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         <WriteToDerek destination={isColdStartGate ? undefined : destination} />
         {teamOpen && <TeamMembersModal open onClose={() => setTeamOpen(false)} />}
         {inBrowserSample && (
-          <a className="btn btn-primary start-own" href={`../?studio=${studioFor(destination)?.id}#get`}>Get Bomcad</a>
+          <a className="btn btn-primary start-own" href={`../?studio=${studio?.id}#get`}>Get Bomcad</a>
         )}
         {!isColdStartGate && !inBrowserSample && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>

@@ -34,7 +34,7 @@ import {
 import { useAppState } from "../state/AppStateContext";
 import { useAttentionCounts } from "../state/attention";
 import { companyPages, DEST_SAP_TCODE, studioFor, studios } from "../lib/studios";
-import { inBrowserSample, samplePages } from "../lib/browserSample";
+import { inBrowserSample, sampleAt, samplePages } from "../lib/browserSample";
 import { StudioIcon } from "./StudioIcon";
 import { useShowSapCodes } from "../lib/preferences";
 import { getDestinationDisplayLabel } from "../lib/profiles";
@@ -112,6 +112,7 @@ export function Sidebar() {
     const page = DESTINATIONS.find(d => d.id === id);
     if (!page || (inBrowserSample && !samplePages.includes(id))) return null;
     const label = getDestinationDisplayLabel(id, page.label, activeTenantProfile, isLiveServerConnected || inBrowserSample);
+    const other = inBrowserSample && sampleAt(id).slug !== activeTenant ? sampleAt(id).legal_name : null;
     const tcode = DEST_SAP_TCODE[id];
     const count = inBrowserSample ? 0 : attention[id] ?? 0;
     return (
@@ -119,7 +120,9 @@ export function Sidebar() {
         data-testid={`sidebar-${id}`} aria-current={id === destination ? "page" : undefined}
         onClick={() => open(id)} title={page.description}>
         {DEST_ICON[id]}
-        <span className="nav-item-text">{label}</span>
+        <span className="nav-item-text">{inBrowserSample && id === "books.money-in" ? "Job invoices" : label}
+          {other && <small className="nav-sample-company">{other}</small>}
+        </span>
         {showSapCodes && tcode && <span className="nav-tcode mono" data-testid={`sidebar-tcode-${id}`}>{tcode}</span>}
         {count > 0 && <span className="nav-count nav-count--warn" data-testid={`sidebar-count-${id}`}>{count}</span>}
       </button>
@@ -185,12 +188,14 @@ export function Sidebar() {
           <div className="studio-choices">
             {!studio && <div className="nav-section-label">Studios</div>}
             {studios.map(item => {
+              const entry = inBrowserSample && item.id === "books" && activeTenantProfile === "local_service"
+                ? "books.money-in" : item.pages[0];
               const count = inBrowserSample ? 0 : item.pages.reduce((n, id) => n + (attention[id] ?? 0), 0);
               return (
                 <button key={item.id} type="button" className="studio-option" data-testid={`studio-${item.id}`}
-                  aria-current={studio === item ? "true" : undefined} onClick={() => open(item.pages[0])}>
+                  aria-current={studio === item ? "true" : undefined} onClick={() => open(entry)}>
                   <StudioIcon id={item.id} size={32} />
-                  <span>{item.title}<small>{item.task}</small></span>
+                  <span>{item.title}<small>{entry === "books.money-in" ? "Review job invoices" : item.task}</small></span>
                   {count > 0 && <b className="nav-count nav-count--warn" data-testid={`studio-count-${item.id}`}>{count}</b>}
                 </button>
               );

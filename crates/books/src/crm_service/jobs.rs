@@ -229,6 +229,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         photos: Vec::new(),
         notes: clean(req.notes),
         billed_invoice_id: None,
+        billed_invoice_date: None,
         batch_id: None,
     };
     for (index, day) in visit_dates.into_iter().enumerate() {

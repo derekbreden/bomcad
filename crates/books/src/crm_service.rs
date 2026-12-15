@@ -376,6 +376,8 @@ pub struct RouteVisit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billed_invoice_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_invoice_date: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
 }
 
@@ -1204,6 +1206,7 @@ pub fn record_route_visit_v2(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         billed_invoice_id: None,
+        billed_invoice_date: None,
         batch_id: None,
     };
 
@@ -1443,6 +1446,7 @@ fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<S
                     && let Some(v) = map.get_mut(&b.visit_id)
                 {
                     v.billed_invoice_id = Some(b.invoice_id);
+                    v.billed_invoice_date = Some(ev.occurred_at.date_naive());
                     v.batch_id = Some(b.batch_id);
                 }
             }
@@ -2760,6 +2764,12 @@ mod tests {
         assert!(!batch.idempotent_replay);
         assert_eq!(batch.invoice_count, 42, "42 completed visits invoiced; 2 skipped excluded");
         assert_eq!(batch.billed_visit_count, 42);
+        let visits = list_route_visits(&ws).unwrap();
+        assert_eq!(
+            visits.iter().filter(|v| v.billed_invoice_date == Some(batch_req.invoice_date)).count(),
+            42
+        );
+        assert!(visits.iter().all(|v| v.billed_invoice_id.is_some() == v.billed_invoice_date.is_some()));
 
         // Exact math check:
         // - 30 residential @ $65 = $1,950 + $25 add-on on #1 = $1,975.00 subtotal (4300)

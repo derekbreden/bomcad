@@ -1,3 +1,6 @@
+import { inBrowserSample } from "../../lib/browserSample";
+import { sampleWork } from "../issues/work";
+import { RecordPaymentModal } from "./components/RecordPaymentModal";
 import { ServiceDrafts } from "./components/ServiceDrafts";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -54,7 +57,6 @@ import {
   CreateInvoiceModal,
   CreditMemoRmaModal,
   CustomerDepositModal,
-  RecordPaymentModal,
   type InvoiceModalInvoiceSummary,
   type InvoicePrefillFromEstimate,
 } from "./components/InvoiceModals";
@@ -70,6 +72,7 @@ interface MoneyInViewProps {
 }
 
 interface RichInvoiceRow extends DemoInvoice {
+  payments?: { date: string; amount: string }[];
   customerId?: string;
   taxAmount?: string;
   paymentLinkUrl?: string;
@@ -174,6 +177,7 @@ interface DraftAddOn {
 }
 
 function formatInvoiceSource(inv: Record<string, unknown>, invoiceId: string): string {
+  if (inv.visit_id) return "Job " + inv.visit_id;
   if (inv.estimate_id) return "Estimate";
   if (inv.shipment_id) return "Shipment";
   if (invoiceId.toUpperCase().startsWith("BATCH-") || inv.batch_id) return "Batch";
@@ -199,7 +203,7 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
   if (!list) return null;
   return (list as Array<Record<string, unknown>>).map((inv, idx) => {
     const rawStatus = String(inv.status ?? "open").toLowerCase();
-    const status: DemoInvoice["status"] = rawStatus.includes("paid")
+    const status: DemoInvoice["status"] = rawStatus === "paid"
       ? "Paid"
       : rawStatus.includes("overdue")
         ? "Overdue"
@@ -221,6 +225,7 @@ function extractLiveInvoices(raw: unknown): RichInvoiceRow[] | null {
       ),
       status,
       source: formatInvoiceSource(inv, id),
+      payments: inBrowserSample && Array.isArray(inv.payments) ? inv.payments : undefined,
       paymentLinkUrl:
         typeof inv.payment_link_url === "string" ? inv.payment_link_url : undefined,
     };
@@ -401,10 +406,13 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
+const sampleTabs: BooksMoneyInTab[] = ["invoices"];
+
 export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const {
     activeTenant,
     activeTenantObj,
+    navigate,
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
@@ -415,13 +423,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const caps = useCapabilities();
   const canPostAr = caps.can_post_invoice || caps.can_post_journal;
   const canPostCashReceipt =
-    caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
+    inBrowserSample || caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canIssueCreditNote =
     caps.can_post_journal || caps.can_manage_finance_master || caps.is_admin;
   const canWriteEstimates = caps.can_write_sales || canPostAr;
   const queryClient = useQueryClient();
 
-  const moneyInTabs = getProfileConfig(activeTenantProfile).books.moneyInTabs;
+  const moneyInTabs = inBrowserSample ? sampleTabs : getProfileConfig(activeTenantProfile).books.moneyInTabs;
   const isAgFarm = moneyInTabs.includes("farm");
 
   const [subtab, setSubtab] = useState<BooksMoneyInTab>(moneyInTabs[0]);
@@ -435,10 +443,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [cachedOfflineCustomers, setCachedOfflineCustomers] = useState<LiveServiceCustomer[]>([]);
   const [draftVisitId, setDraftVisitId] = useState("");
   const [postedInvoiceId, setPostedInvoiceId] = useState("");
+  const [asOf, setAsOf] = useState(todayIsoDate);
+  const includePosting = (date: string) => setAsOf(current => current < date ? date : current);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useEffect(() => {
     setSubtab(moneyInTabs[0]);
+    setAsOf(todayIsoDate());
     setDraftVisitId("");
     setPostedInvoiceId("");
   }, [activeTenant, moneyInTabs]);
@@ -450,7 +461,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     const visit = consumeNavHint("bomcad.books.focusVisitId");
     if (visit) { setDraftVisitId(visit); setSubtab("invoices"); }
     const posted = consumeNavHint("bomcad.books.focusInvoiceId");
-    if (posted) { setPostedInvoiceId(posted); setSubtab("invoices"); }
+    if (posted) {
+      const date = consumeNavHint("bomcad.books.invoiceDate");
+      if (date) includePosting(date);
+      setPostedInvoiceId(posted);
+      setSubtab("invoices");
+    }
   });
 
   // Transactional drawers
@@ -463,12 +479,12 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [creditInvoice, setCreditInvoice] = useState<InvoiceModalInvoiceSummary | null>(null);
 
   const invoicesQuery = useQuery({
-    queryKey: ["books-invoices", activeTenant],
-    queryFn: () =>
+    queryKey: ["books-invoices", activeTenant, asOf],
+    queryFn: async () => sampleWork ? (await sampleWork).invoices() :
       bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", {
-        as_of: todayIsoDate(),
+        as_of: asOf,
       }),
-    enabled: liveAuthenticated,
+    enabled: inBrowserSample || liveAuthenticated,
     retry: false,
   });
 
@@ -590,11 +606,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const invoices = useMemo<RichInvoiceRow[]>(() => {
     const live = extractLiveInvoices(invoicesQuery.data);
     if (live) return live;
-    return liveAuthenticated ? [] : previewInvoices;
+    return inBrowserSample || liveAuthenticated ? [] : previewInvoices;
   }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
   const selectInvoice = useCallback((inv: RichInvoiceRow) => {
     setSelectedId(inv.id);
+    if (sampleWork) {
+      setDraftVisitId(inv.id);
+      return;
+    }
     inspect({
       id: inv.id,
       kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
@@ -631,7 +651,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     });
   }, [activeTenant, inspect]);
   useEffect(() => {
-    if (!postedInvoiceId || invoicesQuery.isLoading || !liveAuthenticated) return;
+    if (!postedInvoiceId || invoicesQuery.isLoading || (!liveAuthenticated && !inBrowserSample)) return;
     const posted = invoices.find((inv) => inv.id === postedInvoiceId);
     if (posted) selectInvoice(posted);
     else pushToast({ tone: "warn", title: "Couldn’t open invoice " + postedInvoiceId });
@@ -754,6 +774,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);
+        includePosting(invDate);
         setBatchConfirmOpen(false);
         pushToast({
           tone: "ok",
@@ -1029,9 +1050,9 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         header: "Due",
         cell: ({ row }) => (
           <div className="date-cell">
-            <div className="mono date-cell">{row.original.dueDate}</div>
+            <div className="mono date-cell">{formatShortDate(row.original.dueDate, true)}</div>
             <div className="mono date-cell" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-              Iss {row.original.issueDate}
+              Issued {formatShortDate(row.original.issueDate, true)}
             </div>
           </div>
         ),
@@ -1043,13 +1064,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         cell: ({ row }) => {
           const bal = parseDecimal(row.original.balanceDue);
           const tot = parseDecimal(row.original.total);
-          const partial = Math.abs(bal - tot) > 0.005 && bal > 0;
+          const showTotal = Math.abs(bal - tot) > 0.005 && row.original.status !== "Credit Memo";
           return (
             <div style={{ whiteSpace: "nowrap" }}>
               <div className="money" style={{ fontWeight: 650 }}>
-                {formatMoney(bal > 0 ? row.original.balanceDue : row.original.total)}
+                {formatMoney(row.original.status === "Credit Memo" ? row.original.total : row.original.balanceDue)}
               </div>
-              {partial && (
+              {showTotal && (
                 <div className="money" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                   of {formatMoney(row.original.total)}
                 </div>
@@ -1083,6 +1104,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             if (!canPostCashReceipt) return;
             setPaymentInvoice({
               id: inv.id,
+              issueDate: inv.issueDate,
               customerId: inv.customerId,
               customer: inv.customer,
               total: inv.total,
@@ -1102,6 +1124,13 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             setCreditDrawerOpen(true);
           };
 
+          if (inBrowserSample) return (
+            <button type="button" className="btn btn-sm" onClick={event => {
+              event.stopPropagation();
+              if (openForPayment) openPaymentAction();
+              else setDraftVisitId(inv.id);
+            }}>{openForPayment ? "Record payment" : "View invoice"}</button>
+          );
           if (openForPayment) {
             return (
               <RowActionMenu
@@ -1194,17 +1223,18 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     <>
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">Money In</h1>
+          <h1 className="page-title">{inBrowserSample ? "Job invoices" : "Money In"}</h1>
         </div>
+        {inBrowserSample ? <button type="button" className="btn" onClick={() => navigate("work.jobs")}>Open jobs</button> :
         <div className="page-actions">
           <OpenEscalationsChip
             departments={["finance", "accounting", "billing", "books"]}
             defaultFilterDepartment="finance"
           />
-        </div>
+        </div>}
       </div>
 
-      <div className="subtabs" role="tablist">
+      {moneyInTabs.length > 1 && <div className="subtabs" role="tablist">
         {moneyInTabs.map((tab) => (
           <button
             key={tab}
@@ -1233,7 +1263,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
             </span>
           </button>
         ))}
-      </div>
+      </div>}
 
       {subtab === "batch" && (
         <div className="card">
@@ -1299,11 +1329,18 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
       {subtab === "invoices" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} />
-          <div className="card">
+          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} onPosted={includePosting}
+            issued={inBrowserSample ? invoices.find(inv => inv.id === draftVisitId) : undefined} />
+          {(!inBrowserSample || invoices.length > 0) && <div className="card">
             <div className="card-header">
-              <h2 className="card-title">Invoices and credit memos</h2>
-              <div className="card-header-side">
+              <h2 className="card-title">{inBrowserSample ? "Posted invoices" : "Invoices and credit memos"}</h2>
+              {!inBrowserSample && <div className="card-header-side">
+                {liveAuthenticated && <label className="invoice-through">
+                  Balances on
+                  <input type="date" className="input" value={asOf}
+                    onChange={e => setAsOf(e.currentTarget.value || todayIsoDate())} />
+                  {asOf !== todayIsoDate() && <button type="button" className="btn-link" onClick={() => setAsOf(todayIsoDate())}>Today</button>}
+                </label>}
                 {canPostAr && (
                   <button
                     type="button"
@@ -1341,7 +1378,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                       : []),
                   ]}
                 />
-              </div>
+              </div>}
             </div>
             <DataTable
               data={invoices}
@@ -1351,7 +1388,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               onSelectRow={selectInvoice}
               searchPlaceholder="Search invoices by number or customer…"
             />
-          </div>
+          </div>}
 
           {liveEstimates.length > 0 && (
             <div className="card">
@@ -1882,6 +1919,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           setInvoicePrefill(null);
         }}
         prefill={invoicePrefill}
+        onPosted={includePosting}
         onCreatedPreview={(inv) =>
           setPreviewInvoices((prev) => [{ ...inv, status: "Open" }, ...prev])
         }
@@ -1896,6 +1934,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         open={canPostCashReceipt && Boolean(paymentInvoice)}
         onClose={() => setPaymentInvoice(null)}
         invoice={paymentInvoice}
+        onPosted={includePosting}
         onPaidPreview={(invId, paidAmount) =>
           setPreviewInvoices((prev) =>
             prev.map((inv) => {

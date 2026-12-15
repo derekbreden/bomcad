@@ -2,7 +2,6 @@ import { VisitCalendar } from "./VisitCalendar";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
-import { ServiceInvoice } from "../books/components/ServiceDrafts";
 import { useOpenRecord } from "../../components/RecordLink";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
@@ -102,7 +101,6 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
   const { visit, issues } = job;
   const openRecord = useOpenRecord();
   const [projectKey, setProjectKey] = useState(visit.appointment?.project_key ?? "");
-  const [review, setReview] = useState(false);
   const [logging, setLogging] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -177,11 +175,10 @@ function JobDetail({ job, work, onComplete, onSchedule }: { onSchedule: () => vo
         <div><h3>{visit.billed_invoice_id ? `Invoice ${visit.billed_invoice_id}` : "Draft invoice ready for review"}</h3>
           <p>{formatMoney(job.total, job.currency)} · Books</p>
         </div>
-        <button className="btn btn-primary" onClick={() => sampleWork ? setReview(true) : reviewInvoice(visit)}>
+        <button className="btn btn-primary" onClick={() => reviewInvoice(visit)}>
           {visit.billed_invoice_id ? "Open invoice" : "Review draft"} <ArrowRight size={14} />
         </button>
       </div>}
-      {review && <ServiceInvoice job={job} onClose={() => setReview(false)} />}
       {work.canSchedule && !scheduled && <button className="btn-link" style={{justifySelf: "start"}} onClick={onSchedule}><Plus size={14} />Schedule another visit</button>}
       {project && <button className="work-related" onClick={() => openProject(project.key)}>
         <span><small>Project</small>{project.name}</span><ChevronRight size={16} />

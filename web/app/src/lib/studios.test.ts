@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DESTINATIONS } from "../types/domain";
 import { resolveRouteTarget } from "./routing";
 import { companyPages, findStudio, studioFor, studios } from "./studios";
-import { browserStart, sampleCompany, samplePages } from "./browserSample";
+import { browserStart, initialSample, sampleAt, sampleCompany, samplePages } from "./browserSample";
 
 describe("Studio navigation", () => {
   it("gives each collection exactly one home", () => {
@@ -33,6 +33,18 @@ describe("Studio navigation", () => {
     expect(resolveRouteTarget("#work/issues?project=APP")).toMatchObject({
       destination: "work.issues", navHints: { "bomcad.issues.focusProjectKey": "APP" },
     });
+  });
+
+  it("keeps service invoices in the same company as the job, including a direct link", () => {
+    const before = window.location.href;
+    try {
+      window.history.replaceState(null, "", "/try/?studio=books#books/money-in");
+      const sample = initialSample(new URLSearchParams(window.location.search));
+      expect(sample.slug).toBe(sampleAt("work.jobs").slug);
+      expect(sample.slug).not.toBe(sampleAt("books.banking").slug);
+    } finally {
+      window.history.replaceState(null, "", before);
+    }
   });
 
   it("leaves a studio choice optional", () => {

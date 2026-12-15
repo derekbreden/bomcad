@@ -45,6 +45,7 @@ export interface Visit {
   notes?: string;
   duration_minutes: number;
   billed_invoice_id?: string;
+  billed_invoice_date?: string;
   appointment?: { project_key?: string; start_time?: string };
 }
 
@@ -114,7 +115,8 @@ export function useWork() {
   };
   const reviewInvoice = (visit: Visit) => {
     emitNavHints(visit.billed_invoice_id
-      ? { "bomcad.books.focusInvoiceId": visit.billed_invoice_id }
+      ? { "bomcad.books.focusInvoiceId": visit.billed_invoice_id,
+          "bomcad.books.invoiceDate": visit.billed_invoice_date ?? visit.visit_date }
       : { "bomcad.books.focusVisitId": visit.visit_id });
     navigate("books.money-in");
   };

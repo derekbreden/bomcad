@@ -1,4 +1,4 @@
-import { visitDates } from "./visitDates";
+import { dayAfter, visitDates } from "./visitDates";
 import { sampleIssues } from "./sampleIssues";
 import { todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
@@ -8,6 +8,11 @@ import seed from "../../../../../crates/samples/src/service_board.json";
 
 export function browserWork() {
   const jobs: Job[] = [];
+  const bills = new Map<string, {
+    invoice_id: string; customer_name: string; customer_id: string; date: string; due_date: string;
+    total: string; open_amount: string; visit_id: string; status: string;
+    payments: { date: string; amount: string }[];
+  }>();
   const today = todayIsoDate();
   const { issues, members, details, addProject, addIssue, addComment } = sampleIssues(today);
   const customers = new Map<string, LiveServiceCustomer>();
@@ -82,6 +87,33 @@ export function browserWork() {
 
   return {
     issues, members, schedule, move,
+    invoices: () => structuredClone([...bills.values()].reverse()),
+    invoice(id: string, date: string) {
+      const job = jobs.find(({ visit }) => visit.visit_id === id);
+      if (!job || job.visit.status !== "completed" || job.visit.billed_invoice_id) {
+        throw new Error("Choose a completed visit that hasn’t been invoiced.");
+      }
+      if (!date || date < job.visit.visit_date) throw new Error("Choose the visit date or later.");
+      const invoice_id = "INV-" + id;
+      bills.set(invoice_id, {
+        invoice_id, visit_id: id, customer_id: job.visit.customer_id, customer_name: job.customer, date,
+        due_date: dayAfter(date, job.terms_days), total: job.total, open_amount: job.total, status: "open", payments: [],
+      });
+      job.visit.billed_invoice_id = invoice_id;
+      job.visit.billed_invoice_date = date;
+      return { invoices: [{ invoice_id }] };
+    },
+    collect(id: string, date: string, amount: string) {
+      const bill = bills.get(id);
+      if (!bill) throw new Error("Choose a posted invoice.");
+      if (!date || date < bill.date) throw new Error("Choose the invoice date or later.");
+      const cents = Math.round(Number(amount) * 100);
+      const remaining = Math.round(Number(bill.open_amount) * 100) - cents;
+      if (!Number.isSafeInteger(cents) || cents <= 0 || remaining < 0) throw new Error("Enter an amount up to the balance due.");
+      bill.payments.push({ date, amount: (cents / 100).toFixed(2) });
+      bill.open_amount = (remaining / 100).toFixed(2);
+      if (remaining === 0) bill.status = "paid";
+    },
     customers: () => structuredClone([...customers.values()]),
     jobs: () => structuredClone(jobs.map((job) => ({
       ...job, issues: linked(job.visit.visit_id).map(({ issue, comments }) => ({

@@ -25,3 +25,24 @@ it("keeps recurring visits in time order and moves a crew together or leaves its
   expect(onDay("2029-04-04")).toHaveLength(1);
   expect(() => board.move(ids, input.visit_date, "2029-03-16")).toThrow();
 });
+
+it("bills a completed visit once and keeps each payment with its own invoice", () => {
+  const board = browserWork();
+  const { visit_id: job } = board.schedule({
+    source: "job", name: "Storefront", customer: "Casa Verde", price: "240.00", visit_date: "2028-02-29",
+  });
+  expect(() => board.invoice(job, "2028-03-01")).toThrow();
+  board.complete(job);
+  expect(() => board.invoice(job, "2028-02-28")).toThrow();
+  const id = board.invoice(job, "2028-02-29").invoices[0].invoice_id;
+  expect(board.jobs().find(j => j.visit.visit_id === job)?.visit.billed_invoice_id).toBe(id);
+  expect(() => board.invoice(job, "2028-02-29")).toThrow();
+  expect(() => board.collect(id, "2028-02-28", "99")).toThrow();
+  board.collect(id, "2028-03-01", "99.99");
+  expect(board.invoices()).toMatchObject([{ status: "open", open_amount: "140.01" }]);
+  expect(() => board.collect(id, "2028-03-01", "140.02")).toThrow();
+  board.collect(id, "2028-03-04", "140.01");
+  expect(board.invoices()).toMatchObject([{ status: "paid", open_amount: "0.00",
+    payments: [{ date: "2028-03-01", amount: "99.99" }, { date: "2028-03-04", amount: "140.01" }] }]);
+  expect(browserWork().invoices()).toEqual([]);
+});
