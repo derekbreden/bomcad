@@ -87,7 +87,7 @@ import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
 type SalesSubtab = "orders" | "customers" | "quotes" | "configurator" | "hana-sd";
 type QuoteBuilderMode = "standard" | "cnc";
-type OrdersFilter = "all" | "blocked" | "needs_review" | "ready" | "open" | "closed";
+type OrdersFilter = "all" | "blocked" | "awaiting" | "needs_review" | "ready" | "open" | "closed";
 type OrderSortColumn = "default" | "order" | "customer" | "plant" | "ship_date" | "status" | "total";
 
 interface OrderHubEscalation {
@@ -2147,53 +2147,12 @@ export function SalesCpqView() {
     retry: false,
   });
 
-  const openWorkOrdersQuery = useQuery({
-    queryKey: ["master-work-orders", activeTenant],
-    queryFn: () =>
-      bomcadApi.listMaster<Record<string, unknown>>(activeTenant, "work-orders", {
-        company: activeCompany,
-        limit: 250,
-      }),
-    enabled: liveAuthenticated,
-    retry: false,
-  });
-
   const stockLedgerQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant, activeCompany],
     queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated,
     retry: false,
   });
-
-  const unrestrictedAvailByPlantPart = useMemo(() => {
-    const map = new Map<string, number>();
-    const raw = stockLedgerQuery.data;
-    if (!raw || !Array.isArray(raw.positions)) return map;
-    for (const pos of raw.positions as Array<Record<string, unknown>>) {
-      const pid = String(pos.part_id ?? "").trim();
-      const plant = String(pos.plant ?? pos.plant_id ?? "").trim();
-      if (!pid) continue;
-      const bucketRaw = pos.bucket;
-      const bucketStr =
-        typeof bucketRaw === "string"
-          ? bucketRaw.toLowerCase()
-          : bucketRaw && typeof bucketRaw === "object"
-            ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
-            : "unrestricted";
-      if (bucketStr !== "unrestricted") continue;
-      const oh = parseDecimal(String(pos.on_hand ?? "0"));
-      const res = parseDecimal(String(pos.reserved ?? "0"));
-      const av =
-        pos.available !== undefined ? parseDecimal(String(pos.available)) : Math.max(0, oh - res);
-      if (plant) {
-        const k = `${plant}::${pid}`;
-        map.set(k, (map.get(k) ?? 0) + Math.max(0, av));
-      }
-      const anyKey = `*::${pid}`;
-      map.set(anyKey, (map.get(anyKey) ?? 0) + Math.max(0, av));
-    }
-    return map;
-  }, [stockLedgerQuery.data]);
 
   const plantWarehouseIndex = useMemo(() => {
     const byPlant = new Map<string, Map<string, number>>();
@@ -2299,51 +2258,9 @@ export function SalesCpqView() {
     setShipSloc((prev) => (!prev.trim() || (prev === "MAIN" && headerPreferred !== "MAIN") ? headerPreferred : prev));
   }, [shipOrderTarget, defaultWarehouseForLine]);
 
-  const supplyForOrder = (order: ExtendedSalesOrderRecord, diagnostics?: SalesOrderLineAvailability[]) => {
-    const receipts = (openWorkOrdersQuery.data?.items ?? []).flatMap((entry) => {
-      const data = (entry.data ?? {}) as Record<string, unknown>;
-      const status = String(data.status ?? "").toLowerCase();
-      if (status !== "released" && status !== "in_progress") return [];
-      if (data.sales_order_id && data.sales_order_id !== order.id) return [];
-      const dueDate = String(data.due_date ?? data.scheduled_end ?? "").slice(0, 10);
-      const remaining = parseDecimal(String(data.qty_ordered ?? data.quantity ?? "0"))
-        - parseDecimal(String(data.qty_completed ?? "0"));
-      return dueDate && remaining > 0 ? [{
-        id: String(data.id ?? entry.id), dueDate, remaining,
-        item: String(data.item_id ?? data.part_id ?? ""),
-        plant: String(data.plant_id ?? data.plant ?? ""),
-      }] : [];
-    }).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-    const stock = new Map<string, number>();
-    const supply = new Map<number, {
-      available: number; qty: number; short: number; orders: Array<{ id: string; qty: number; dueDate: string }>;
-    }>();
-    // Match the shipping check's line priority. Each receipt has one balance across the order.
-    for (const line of [...order.lines].sort((a, b) => a.line_no - b.line_no)) {
-      const plant = resolveLineFulfillmentPlant(line, order.plant_id);
-      const key = `${plant || "*"}::${line.item_id}`;
-      const due = line.requested_date || order.requested_date;
-      const check = diagnostics?.find((d) => d.line_no === line.line_no);
-      const open = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_shipped ?? "0"));
-      const available = check ? parseDecimal(check.available)
-        : stock.get(key) ?? unrestrictedAvailByPlantPart.get(key) ?? 0;
-      stock.set(key, Math.max(0, available - open));
-      let short = check ? parseDecimal(check.shortfall) : Math.max(0, open - available);
-      let qty = 0;
-      const orders = [];
-      for (const receipt of receipts) {
-        if (short <= 0) break;
-        if (receipt.remaining <= 0 || receipt.item !== line.item_id || receipt.plant !== plant
-          || (due && receipt.dueDate > due)) continue;
-        const assigned = Math.min(receipt.remaining, short);
-        receipt.remaining -= assigned;
-        short -= assigned;
-        qty += assigned;
-        orders.push({ id: receipt.id, qty: assigned, dueDate: receipt.dueDate });
-      }
-      supply.set(line.line_no, { available, qty, short, orders });
-    }
-    return supply;
+  const openProductionOrder = (id: string) => {
+    emitNavHints({ "bomcad.mes.focusWorkOrderId": id });
+    navigate("ops.mes");
   };
 
   const checkOrderStock = (order: ExtendedSalesOrderRecord, selected?: ExtendedSalesOrderRecord["lines"][number]) => {
@@ -2369,6 +2286,7 @@ export function SalesCpqView() {
 
   const readinessSummaryQuery = useQuery({
     queryKey: ["sales-orders-readiness", activeTenant, activeCompany],
+    staleTime: 0,
     queryFn: () => bomcadApi.getSalesOrdersReadinessSummary(activeTenant, activeCompany),
     enabled: liveAuthenticated,
     retry: false,
@@ -2573,6 +2491,7 @@ export function SalesCpqView() {
   // Live Sales Order Diagnostics query
   const diagnosticsQuery = useQuery({
     queryKey: ["sales-order-diagnostics", activeTenant, selectedSoId, activeCompany],
+    staleTime: 0,
     queryFn: () =>
       bomcadApi.getSalesOrderDiagnostics(activeTenant, selectedSoId!, activeCompany),
     enabled: liveAuthenticated && subtab === "orders" && Boolean(selectedSoId && selectedSoEntry),
@@ -2644,10 +2563,12 @@ export function SalesCpqView() {
     const primaryCurrency = salesOrderEntries[0]?.data?.currency || "USD";
     if (isLiveServerConnected && readinessSummaryQuery.data) {
       const rs = readinessSummaryQuery.data;
+      const awaitingCount = Object.values(rs.by_order ?? {}).filter((row) => row.awaiting_production_until).length;
       return {
         openCount: rs.open_orders,
         readyCount: rs.ready_to_ship,
-        blockedCount: rs.needs_attention,
+        awaitingCount,
+        blockedCount: Math.max(0, rs.needs_attention - awaitingCount),
         openValue: parseDecimal(rs.open_order_value),
         primaryCurrency,
       };
@@ -2668,7 +2589,7 @@ export function SalesCpqView() {
       if (blocked) blockedCount += 1;
       else if (!isLiveServerConnected) readyCount += 1;
     }
-    return { openCount, readyCount, blockedCount, openValue, primaryCurrency };
+    return { openCount, readyCount, blockedCount, awaitingCount: 0, openValue, primaryCurrency };
   }, [salesOrderEntries, customerMap, isLiveServerConnected, readinessSummaryQuery.data]);
 
   // Classify order lifecycle state consistently across table rows, chips, and sorting
@@ -2677,21 +2598,10 @@ export function SalesCpqView() {
     const cust = customerMap.get(ord.customer_id);
     const closed = isOrderClosedStatus(ord.status);
     const rowReadiness = readinessByOrder[ord.id];
-    let netShortLines = 0;
-    let totalNetShortQty = 0;
-    if (!closed && stockLedgerQuery.data && Array.isArray(ord.lines)) {
-      for (const { short: netShort } of supplyForOrder(ord).values()) {
-        if (netShort > 0) {
-          netShortLines += 1;
-          totalNetShortQty += netShort;
-        }
-      }
-    }
-    const errorCount = rowReadiness
-      ? rowReadiness.error_count
-      : (!closed && orderHasHeaderBlock(ord, cust) ? 1 : 0) + netShortLines;
+    const awaiting = !closed && rowReadiness?.awaiting_production_until;
+    const errorCount = rowReadiness ? rowReadiness.error_count : Number(!closed && orderHasHeaderBlock(ord, cust));
     const warningCount = rowReadiness ? rowReadiness.warning_count : 0;
-    const blocked = !closed && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
+    const blocked = !closed && !awaiting && (rowReadiness ? !rowReadiness.can_ship || errorCount > 0 : errorCount > 0);
     const statusLower = (ord.status ?? "confirmed").toLowerCase();
     const hasOpenEscalation =
       (openHubEscCountByOrder.get(ord.id) ?? 0) > 0 ||
@@ -2731,7 +2641,6 @@ export function SalesCpqView() {
         blockerDepts.add(topBlockerDept.toLowerCase());
       }
       if (!closed) {
-        if (netShortLines > 0) blockerDepts.add("operations");
         if (
           ord.credit_status?.toLowerCase() === "blocked" ||
           cust?.credit_hold ||
@@ -2750,14 +2659,14 @@ export function SalesCpqView() {
     }
     const needsReview =
       !closed &&
-      !blocked &&
+      !blocked && !awaiting &&
       (warningCount > 0 ||
         statusLower === "draft" ||
         statusLower === "partially_shipped" ||
         hasOpenEscalation ||
         dateInvalid);
-    const ready = !closed && !blocked && (rowReadiness?.can_ship ?? !isLiveServerConnected);
-    const sortBucket = blocked ? 0 : needsReview ? 1 : ready ? 2 : !closed ? 3 : 4;
+    const ready = !closed && !blocked && !awaiting && (rowReadiness?.can_ship ?? !isLiveServerConnected);
+    const sortBucket = blocked ? 0 : needsReview ? 1 : awaiting ? 2 : ready ? 3 : !closed ? 4 : 5;
     return {
       closed,
       rowReadiness,
@@ -2771,7 +2680,7 @@ export function SalesCpqView() {
       topBlockerDept,
       blockerDepts,
       sortBucket,
-      totalNetShortQty,
+      awaiting,
     };
   };
 
@@ -2781,6 +2690,7 @@ export function SalesCpqView() {
   const orderFilterCounts = useMemo(() => {
     let all = 0;
     let blocked = 0;
+    let awaiting = 0;
     let needsReview = 0;
     let ready = 0;
     let closed = 0;
@@ -2802,10 +2712,11 @@ export function SalesCpqView() {
       all += 1;
       if (cls.closed) closed += 1;
       else if (cls.blocked) blocked += 1;
+      else if (cls.awaiting) awaiting += 1;
       else if (cls.needsReview) needsReview += 1;
       else if (cls.ready) ready += 1;
     }
-    return { all, blocked, needsReview, ready, closed };
+    return { all, blocked, awaiting, needsReview, ready, closed };
   }, [
     salesOrderEntries,
     ordersPlantFilter,
@@ -2814,13 +2725,10 @@ export function SalesCpqView() {
     readinessByOrder,
     openHubEscCountByOrder,
     allHubEscalations,
-    stockLedgerQuery.data,
-    openWorkOrdersQuery.data,
-    unrestrictedAvailByPlantPart,
   ]);
   const showOrderFilters =
     manyOrders ||
-    [orderFilterCounts.blocked, orderFilterCounts.needsReview, orderFilterCounts.ready, orderFilterCounts.closed].filter(
+    [orderFilterCounts.blocked, orderFilterCounts.awaiting, orderFilterCounts.needsReview, orderFilterCounts.ready, orderFilterCounts.closed].filter(
       (n) => n > 0,
     ).length > 1 ||
     ordersFilter !== "all" ||
@@ -2860,6 +2768,7 @@ export function SalesCpqView() {
 
       if (ordersFilter === "open" && cls.closed) return false;
       if (ordersFilter === "blocked" && !cls.blocked) return false;
+      if (ordersFilter === "awaiting" && !cls.awaiting) return false;
       if (ordersFilter === "needs_review" && !cls.needsReview) return false;
       if (ordersFilter === "ready" && (cls.closed || cls.blocked || !cls.ready)) return false;
       if (ordersFilter === "closed" && !cls.closed) return false;
@@ -2932,9 +2841,6 @@ export function SalesCpqView() {
     readinessByOrder,
     openHubEscCountByOrder,
     allHubEscalations,
-    stockLedgerQuery.data,
-    openWorkOrdersQuery.data,
-    unrestrictedAvailByPlantPart,
   ]);
 
   const openOrders = filteredOrderEntries.filter(({ data }) => !isOrderClosedStatus(data.status));
@@ -2948,7 +2854,9 @@ export function SalesCpqView() {
         humanOrderStatus(order.status).label, line.line_no, line.configured_sku || line.item_id,
         line.description, line.qty_ordered, line.qty_shipped ?? "0", openQty, line.unit,
         line.unit_price, (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
-        readinessByOrder[order.id]?.top_blocker_title,
+        readinessByOrder[order.id]?.awaiting_production_until
+          ? `Awaiting stock due ${readinessByOrder[order.id].awaiting_production_until}`
+          : readinessByOrder[order.id]?.top_blocker_title,
       ];
       return [cells.map((v) => typeof v === "string" && /^\s*[=+@-]/.test(v) ? `'${v}` : v)];
     }));
@@ -3030,8 +2938,9 @@ export function SalesCpqView() {
       area: "operations",
       title: `${custName} — ${formatMoney(total, order.currency)}`,
       subtitle: order.customer_po ? `Customer PO ${order.customer_po}` : undefined,
-      status:
-        errorBlockers.length > 0
+      status: diag?.awaiting_production_until
+        ? { label: `Awaiting stock · due ${formatShortDate(diag.awaiting_production_until)}`, tone: "amber" }
+        : errorBlockers.length > 0
           ? { label: `${errorBlockers.length} Blocker${errorBlockers.length === 1 ? "" : "s"}`, tone: "red" }
           : { label: statusInfo.label, tone: statusInfo.tone },
       deepLink: `bomcad://${activeTenant}/operations/sales/orders/${order.id}`,
@@ -3039,11 +2948,11 @@ export function SalesCpqView() {
         ...(blockers.length > 0
           ? [
               {
-                title: `Open Issues (${blockers.length})`,
+                title: diag?.awaiting_production_until ? "Production schedule" : `Open Issues (${blockers.length})`,
                 items: blockers.map((b) => ({
                   label: `${b.department} · ${b.title}`,
                   value: b.detail,
-                  tone: (b.severity === "error" ? "red" : "amber") as StatusTone,
+                  tone: (!diag?.awaiting_production_until && b.severity === "error" ? "red" : "amber") as StatusTone,
                 })),
               },
             ]
@@ -4025,8 +3934,9 @@ export function SalesCpqView() {
     setRescueReason("");
     const ordered = Math.max(1, parseDecimal(line.qty_ordered));
     const openQty = Math.max(1, ordered - shipped);
-    const availQty = supplyForOrder(order, activeDiagnostics?.order?.id === order.id
-      ? activeDiagnostics.line_availability : undefined).get(line.line_no)?.available ?? 0;
+    const availQty = activeDiagnostics?.order?.id === order.id
+      ? parseDecimal(activeDiagnostics.line_availability?.find((a) => a.line_no === line.line_no)?.available ?? "0")
+      : 0;
     const maxShipNow =
       openQty > 1 ? (Number.isInteger(openQty) ? openQty - 1 : Math.floor(openQty)) : 1;
     const defaultShipNow =
@@ -5514,6 +5424,9 @@ export function SalesCpqView() {
                 <strong className="num">
                   {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
                 </strong>
+                {orderKpis.awaitingCount > 0 && (
+                  <span style={{ color: "var(--warn-ink)" }}>· {orderKpis.awaitingCount} awaiting stock</span>
+                )}
                 {orderKpis.blockedCount > 0 && (
                   <>
                     <span className="metric-sep" aria-hidden="true">
@@ -5656,11 +5569,12 @@ export function SalesCpqView() {
                 company={activeTenantObj?.legal_name || activeCompany}
                 orders={() => filteredOrderEntries.map((entry) => {
                   const ord = entry.data;
+                  const state = classifyOrderRow(entry);
                   return {
                     order: ord.id,
                     customer: resolveCustomerName(ord.customer_id, ord),
                     date: formatShortDate(ord.requested_date),
-                    status: classifyOrderRow(entry).blocked ? "Blocked" : humanOrderStatus(ord.status).label,
+                    status: state.awaiting ? `Awaiting stock due ${formatShortDate(state.awaiting)}` : state.blocked ? "Blocked" : humanOrderStatus(ord.status).label,
                     amount: computeOrderTotal(ord),
                     currency: ord.currency || "USD",
                   };
@@ -5698,6 +5612,7 @@ export function SalesCpqView() {
                 [
                   ["all", "All", orderFilterCounts.all],
                   ["blocked", "Blocked", orderFilterCounts.blocked],
+                  ["awaiting", "Awaiting stock", orderFilterCounts.awaiting],
                   ["needs_review", "Needs review", orderFilterCounts.needsReview],
                   ["ready", "Ready to ship", orderFilterCounts.ready],
                   ["closed", "Shipped", orderFilterCounts.closed],
@@ -5945,16 +5860,7 @@ export function SalesCpqView() {
                             ? "No bill-to"
                             : topBlocker
                         : "";
-                      const blockerSubline = [
-                        shortTopBlocker,
-                        cls.totalNetShortQty > 0 &&
-                        !shortTopBlocker.toLowerCase().includes("short") &&
-                        !shortTopBlocker.toLowerCase().includes("stock")
-                          ? `Short ${cls.totalNetShortQty} ea`
-                          : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ");
+                      const blockerSubline = cls.awaiting ? `Production due ${formatShortDate(cls.awaiting)}` : shortTopBlocker;
                       const rowBlockerTip = topBlocker
                         ? `${cls.rowReadiness?.top_blocker_department ? `${cls.rowReadiness.top_blocker_department}: ` : ""}${topBlocker}`
                         : isReadOnlySalesUser
@@ -6027,7 +5933,7 @@ export function SalesCpqView() {
                               paddingRight: 10,
                             }}
                           >
-                            {cls.blocked ? (
+                            {cls.blocked || cls.awaiting ? (
                               <div style={{ minWidth: 0, overflow: "hidden" }}>
                                 <div
                                   style={{
@@ -6039,14 +5945,14 @@ export function SalesCpqView() {
                                   }}
                                 >
                                   <span
-                                    className="status-signal err"
-                                    data-testid={`so-row-blocker-badge-${ord.id}`}
-                                    title={rowBlockerTip}
+                                    className={`status-signal ${cls.awaiting ? "warn" : "err"}`}
+                                    data-testid={`so-row-${cls.awaiting ? "awaiting" : "blocker"}-badge-${ord.id}`}
+                                    title={cls.awaiting ? blockerSubline : rowBlockerTip}
                                     style={{ minWidth: 0, overflow: "hidden" }}
                                   >
                                     <span className="dot" />
                                     <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                      {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                      {cls.awaiting ? "Awaiting stock" : cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
                                     </span>
                                   </span>
                                   {escPill}
@@ -6279,11 +6185,11 @@ export function SalesCpqView() {
                                 ...(caps.can_post_stock && !cls.closed
                                   ? [
                                       {
-                                        label: cls.blocked
+                                        label: cls.awaiting ? "Ship (awaiting stock)" : cls.blocked
                                           ? `Ship (Blocked · ${cls.errorCount})`
                                           : "Ship Order",
                                         disabled: !cls.ready,
-                                        title: cls.blocked ? rowBlockerTip : cls.ready ? "Post outbound shipment" : "Checking stock",
+                                        title: cls.awaiting ? blockerSubline : cls.blocked ? rowBlockerTip : cls.ready ? "Post outbound shipment" : "Checking stock",
                                         onClick: () => openShipDrawerFor(ord),
                                       },
                                     ]
@@ -6338,20 +6244,10 @@ export function SalesCpqView() {
                         ? "Needs bill-to"
                         : topBlocker
                     : "";
-                  const blockerNote = cls.blocked
-                    ? [
-                        shortTopBlocker,
-                        cls.totalNetShortQty > 0 &&
-                        !shortTopBlocker.toLowerCase().includes("short") &&
-                        !shortTopBlocker.toLowerCase().includes("stock")
-                          ? `Short ${cls.totalNetShortQty} ea`
-                          : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")
-                    : cls.needsReview
-                      ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "")
-                      : "";
+                  const blockerNote = cls.awaiting
+                    ? `Production due ${formatShortDate(cls.awaiting)}`
+                    : cls.blocked ? shortTopBlocker
+                      : cls.needsReview ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "") : "";
                   const mobileAction = cls.blocked
                     ? {
                         label: isReadOnlySalesUser ? "View" : "Resolve",
@@ -6392,11 +6288,11 @@ export function SalesCpqView() {
                             minWidth: 0,
                           }}
                         >
-                          {cls.blocked ? (
-                            <span className="status-signal err">
+                          {cls.blocked || cls.awaiting ? (
+                            <span className={`status-signal ${cls.awaiting ? "warn" : "err"}`}>
                               <span className="dot" />
                               <span>
-                                {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                {cls.awaiting ? "Awaiting stock" : cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
                               </span>
                             </span>
                           ) : cls.needsReview ? (
@@ -6545,33 +6441,9 @@ export function SalesCpqView() {
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
-            const lineSupply = supplyForOrder(activeSelectedOrder, activeDiagnostics?.line_availability);
-            const rawBlockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
-            const blockers: ExtendedSalesOrderBlocker[] = rawBlockers.map((b) => {
-              const c = b.code.toUpperCase();
-              if (c !== "STOCK_SHORTAGE" && c !== "STOCK_PARTIAL_SHORTAGE") return b;
-              const lineNo = Number(/\bLine\s+(\d+)\b/i.exec(b.detail ?? "")?.[1]);
-              const line = activeSelectedOrder.lines.find((l) => l.line_no === lineNo) ??
-                activeSelectedOrder.lines.find((l) => l.item_id === b.target_id);
-              const available = activeDiagnostics?.line_availability?.find((a) => a.line_no === line?.line_no);
-              if (!line || !available) return b;
-              const plant = resolveLineFulfillmentPlant(line, activeSelectedOrder.plant_id);
-              const due = line.requested_date || activeSelectedOrder.requested_date;
-              const supply = lineSupply.get(line.line_no);
-              if (!supply || !openWorkOrdersQuery.data) return b;
-              const { short } = supply;
-              const refs = supply.orders.map((w) => `${w.id} due ${formatShortDate(w.dueDate)}`).join(", ");
-              const incoming = supply.qty ? ` and ${supply.qty} in production (${refs})` : "";
-              const deadline = due ? ` by ${formatShortDate(due)}` : "";
-              return {
-                ...b,
-                title: short ? `${line.item_id} · ${short} ${line.unit} short${deadline}` : `Waiting on ${line.item_id}`,
-                detail: `Line ${line.line_no} needs ${available.qty_open} ${line.unit}${deadline}. ${plant} has ${available.available} available now${incoming}.`,
-                suggested_action: short
-                  ? `Can Operations source the remaining ${short} ${line.unit}${deadline} or confirm a later ship date?`
-                  : "Confirm the production date before promising shipment.",
-              };
-            });
+            const expectedDate = activeDiagnostics?.awaiting_production_until;
+            const receipts = activeDiagnostics?.line_availability?.flatMap((a) => a.expected_receipts ?? []) ?? [];
+            const blockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
             const detailErrCount = activeDiagnostics
               ? activeDiagnostics.blockers
                 ? blockers.filter((b) => b.severity === "error").length
@@ -6704,6 +6576,7 @@ export function SalesCpqView() {
               kind:
                 | "edit"
                 | "edit_only"
+                | "production"
                 | "blocks"
                 | "customer"
                 | "reschedule"
@@ -6715,6 +6588,14 @@ export function SalesCpqView() {
               onClick: () => void;
             } | null => {
               if (shipClosed || !shipBlocked) return null;
+              if (expectedDate && receipts.length) {
+                return {
+                  kind: "production",
+                  label: "Track production",
+                  testId: "so-action-next-step",
+                  onClick: () => openProductionOrder(receipts[0].id),
+                };
+              }
               if (primaryBlockerCode === "MISSING_SHIP_TO" && caps.can_write_sales) {
                 return {
                   kind: "edit",
@@ -6780,9 +6661,7 @@ export function SalesCpqView() {
                 primaryBlockerCode === "STOCK_SHORTAGE" ||
                 primaryBlockerCode === "STOCK_PARTIAL_SHORTAGE"
               ) {
-                const lineNo = Number(/\bLine\s+(\d+)\b/i.exec(primaryErrorBlocker?.detail ?? "")?.[1]);
-                const matchedLine = activeSelectedOrder.lines.find((l) => l.line_no === lineNo) ??
-                  activeSelectedOrder.lines.find((l) => l.item_id === primaryErrorBlocker?.target_id);
+                const matchedLine = activeSelectedOrder.lines.find((l) => l.line_no === primaryErrorBlocker?.line_no);
                 return {
                   kind: "atp",
                   label: "Check availability",
@@ -6894,10 +6773,11 @@ export function SalesCpqView() {
                         </div>
                         {shipBlocked ? (
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                            <span className="status-signal err">
+                            <span className={`status-signal ${expectedDate ? "warn" : "err"}`}>
                               <span className="dot" />
                               <span>
-                                {detailErrCount} blocker{detailErrCount === 1 ? "" : "s"}
+                                {expectedDate ? `Awaiting stock · due ${formatShortDate(expectedDate)}` :
+                                  `${detailErrCount} blocker${detailErrCount === 1 ? "" : "s"}`}
                               </span>
                             </span>
                             {detailWarnCount > 0 && (
@@ -7221,13 +7101,7 @@ export function SalesCpqView() {
                               type="button"
                               className="btn-link"
                               data-testid="so-open-mto-wo-mes-btn"
-                              onClick={() => {
-                                emitNavHints({
-                                  "bomcad.mes.focusWoId": releasedMtoWoBanner.woId,
-                                  "bomcad.mes.focusWorkOrderId": releasedMtoWoBanner.woId,
-                                });
-                                navigate("ops.mes");
-                              }}
+                              onClick={() => openProductionOrder(releasedMtoWoBanner.woId)}
                             >
                               Open Work Orders &amp; Shop →
                             </button>
@@ -7306,39 +7180,16 @@ export function SalesCpqView() {
                           {displayBlockers.length > 0 && (
                             <div>
                               <h3 className="drawer-section-title">
-                                Open Issues ({displayBlockers.length})
+                                {expectedDate ? "Production schedule" : `Open Issues (${displayBlockers.length})`}
                               </h3>
                               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                                 {displayBlockers.map((blocker, idx) => {
-                                  const isErr = blocker.severity === "error";
+                                  const isErr = !expectedDate && blocker.severity === "error";
                                   const code = blocker.code.toUpperCase();
                                   const isStockBlocker =
                                     code === "STOCK_SHORTAGE" || code === "STOCK_PARTIAL_SHORTAGE";
-                                  const stockLineMatch = isStockBlocker
-                                    ? /\bLine\s+(\d+)\b/i.exec(blocker.detail ?? "")
-                                    : null;
-                                  const stockLineNoFromDetail = stockLineMatch
-                                    ? Number(stockLineMatch[1])
-                                    : null;
                                   const stockLineForBlocker = isStockBlocker
-                                    ? (stockLineNoFromDetail != null
-                                        ? (activeSelectedOrder.lines ?? []).find(
-                                            (l) => l.line_no === stockLineNoFromDetail,
-                                          )
-                                        : undefined) ??
-                                      (activeSelectedOrder.lines ?? []).find(
-                                        (l) =>
-                                          l.item_id === blocker.target_id &&
-                                          parseDecimal(
-                                            activeDiagnostics.line_availability.find(
-                                              (a) => a.line_no === l.line_no,
-                                            )?.shortfall ?? "0",
-                                          ) > 0,
-                                      ) ??
-                                      (activeSelectedOrder.lines ?? []).find(
-                                        (l) => l.item_id === blocker.target_id,
-                                      ) ??
-                                      activeSelectedOrder.lines?.[0]
+                                    ? activeSelectedOrder.lines.find((l) => l.line_no === blocker.line_no)
                                     : undefined;
                                   const stockAvailForBlocker = stockLineForBlocker
                                     ? activeDiagnostics.line_availability.find(
@@ -7578,7 +7429,7 @@ export function SalesCpqView() {
                                           className="issue-tag"
                                           style={{ whiteSpace: "nowrap", flexShrink: 0 }}
                                         >
-                                          {isErr ? "Blocker" : "Warning"} · {blocker.department}
+                                          {expectedDate && isStockBlocker ? "Scheduled" : isErr ? "Blocker" : "Warning"} · {blocker.department}
                                         </span>
                                       </div>
                                       <div className="issue-desc">
@@ -7612,6 +7463,11 @@ export function SalesCpqView() {
                                               : "Request margin approval →"}
                                           </button>
                                         )}
+                                        {stockAvailForBlocker?.expected_receipts?.map((wo) => (
+                                          <button key={wo.id} type="button" className="btn-link" onClick={() => openProductionOrder(wo.id)}>
+                                            {wo.id} →
+                                          </button>
+                                        ))}
                                         {canSplitShortLine && stockLineForBlocker && (
                                           <button
                                             type="button"
@@ -7719,8 +7575,7 @@ export function SalesCpqView() {
                               );
                               const ext =
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
-                              const woSupply = lineSupply.get(line.line_no)!;
-                              const netShortfall = woSupply.short;
+                              const netShortfall = parseDecimal(avail?.short_by_date ?? avail?.shortfall ?? "0");
                               const stockStatus = avail?.status;
                               const isConfiguredMto = Boolean(
                                 line.is_configured_mto || line.configured_sku,
@@ -7795,9 +7650,9 @@ export function SalesCpqView() {
                                         {avail ? `${avail.available} available now` : "Not checked"}
                                       </span>
                                     </span>
-                                    {woSupply.orders.map((w) => (
+                                    {avail?.expected_receipts?.map((w) => (
                                       <div key={w.id} className="cell-muted num" style={{ fontSize: 11, marginTop: 1 }}>
-                                        {w.qty} due {formatShortDate(w.dueDate)}
+                                        {w.qty} due {formatShortDate(w.due_date)}
                                       </div>
                                     ))}
                                     {avail && netShortfall > 0 && (
@@ -12471,8 +12326,10 @@ export function SalesCpqView() {
               const splitOrdered = Math.max(1, parseDecimal(rescueModal.line.qty_ordered));
               const splitShipped = Math.max(0, parseDecimal(rescueModal.line.qty_shipped ?? "0"));
               const splitOpenQty = Math.max(0, splitOrdered - splitShipped);
-              const supply = supplyForOrder(rescueModal.order, activeDiagnostics?.order?.id === rescueModal.order.id
-                ? activeDiagnostics.line_availability : undefined).get(rescueModal.line.line_no)!;
+              const supply = activeDiagnostics?.order?.id === rescueModal.order.id
+                ? activeDiagnostics.line_availability?.find((a) => a.line_no === rescueModal.line.line_no)
+                : undefined;
+              const short = parseDecimal(supply?.short_by_date ?? supply?.shortfall ?? "0");
               const splitUnit = (rescueModal.line.unit || "ea").toLowerCase();
               const shipNowNum = Math.max(0, parseDecimal(rescueShipNowQty));
               const backorderRem = Math.max(0, splitOrdered - shipNowNum);
@@ -12494,9 +12351,9 @@ export function SalesCpqView() {
                       />
                       <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
                         {splitShipped > 0 && `Includes ${splitShipped} ${splitUnit} already shipped. `}
-                        {supply.available} {splitUnit} available now for {splitOpenQty} open.
-                        {supply.orders.map((w) => ` ${w.qty} more due ${formatShortDate(w.dueDate)} (${w.id}).`)}
-                        {supply.short > 0 && ` ${supply.short} short by the requested date.`}
+                        {supply ? `${supply.available} ${splitUnit} available now for ${splitOpenQty} open.` : "Checking stock…"}
+                        {supply?.expected_receipts?.map((w) => ` ${w.qty} more due ${formatShortDate(w.due_date)} (${w.id}).`)}
+                        {short > 0 && ` ${short} short by the requested date.`}
                       </span>
                     </div>
                     <div className="field">

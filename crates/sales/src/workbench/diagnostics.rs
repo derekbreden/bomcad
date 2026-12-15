@@ -6,10 +6,11 @@ use bomcad_erp_core::{CompanyCode, CustomerId, EventFilter, EventStore, Permissi
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     CompanyRecord, CustomerRecord, EcoRecord, ItemKind, ItemRecord, MasterStore,
-    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, has_master_schema,
+    SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus, StoredEntity, WorkOrderRecord, has_master_schema,
 };
 use bomcad_platform_db::{DocumentRow, TenantDb};
 use chrono::{NaiveDate, Utc};
+use super::production::{ExpectedReceipt, Production, awaiting_production_until, stock_issue};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -58,12 +59,17 @@ pub struct SalesOrderLineAvailability {
     pub on_hand: String,
     pub available: String,
     pub shortfall: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub short_by_date: Decimal,
+    pub expected_receipts: Vec<ExpectedReceipt>,
     pub status: String,
     pub is_configured_mto: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SalesOrderBlocker {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_no: Option<u32>,
     pub code: String,
     pub severity: String,
     pub department: String,
@@ -88,6 +94,7 @@ pub struct SalesOrderDiagnosticsResult {
     pub customer: SalesOrderCustomerSummary,
     pub line_availability: Vec<SalesOrderLineAvailability>,
     pub blockers: Vec<SalesOrderBlocker>,
+    pub awaiting_production_until: Option<NaiveDate>,
     pub can_ship: bool,
     pub can_release: bool,
     pub error_count: usize,
@@ -105,6 +112,7 @@ struct DiagnosticsCompanySnapshot {
     items_by_id: BTreeMap<String, StoredEntity<ItemRecord>>,
     items_by_sku: BTreeMap<String, StoredEntity<ItemRecord>>,
     all_orders: Vec<SalesOrderRecord>,
+    work_orders: Vec<WorkOrderRecord>,
     invoice_docs: Vec<DocumentRow>,
     price_catalog: SalesMasterCatalog,
     pricing_approved_lines: BTreeMap<(String, u32, String), Decimal>,
@@ -231,6 +239,7 @@ impl DiagnosticsCompanySnapshot {
             items_by_id,
             items_by_sku,
             all_orders,
+            work_orders: list_all_master(db, company)?,
             invoice_docs,
             price_catalog,
             pricing_approved_lines,
@@ -677,6 +686,8 @@ fn evaluate_order_with_snapshot(
                 on_hand: plant_summary.total_on_hand.to_string(),
                 available: plant_summary.available.max(Decimal::ZERO).to_string(),
                 shortfall: Decimal::ZERO.to_string(),
+                short_by_date: Decimal::ZERO,
+                expected_receipts: Vec::new(),
                 status: "available".to_string(),
                 is_configured_mto: line.is_configured_mto,
             });
@@ -687,6 +698,7 @@ fn evaluate_order_with_snapshot(
             customer: customer_summary,
             line_availability,
             blockers,
+            awaiting_production_until: None,
             can_ship: true,
             can_release: true,
             error_count: 0,
@@ -719,6 +731,7 @@ fn evaluate_order_with_snapshot(
             None => (default_owner, default_contact),
         };
         blockers.push(SalesOrderBlocker {
+            line_no: None,
             code: code.to_string(),
             severity: severity.to_string(),
             department: department.to_string(),
@@ -1148,6 +1161,7 @@ fn evaluate_order_with_snapshot(
                 .find(|pl| pl.is_effective_on(today))
         });
 
+    let mut production = Production::for_order(&snap.work_orders, &order.id, Utc::now().date_naive());
     let mut seen_eco_holds: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_item_blocks: BTreeSet<String> = BTreeSet::new();
     let mut remaining_available_by_part_plant: BTreeMap<(String, String), Decimal> =
@@ -1411,7 +1425,12 @@ fn evaluate_order_with_snapshot(
             "short"
         };
 
-        line_availability.push(SalesOrderLineAvailability {
+        let (expected_receipts, short_by_date) = production.for_line(
+            &line_plant, &line.item_id, line.requested_date.or(order.requested_date), shortfall,
+        );
+        let availability = SalesOrderLineAvailability {
+            expected_receipts,
+            short_by_date,
             line_no: line.line_no,
             item_id: line.item_id.as_str().to_string(),
             part_id: line.item_id.as_str().to_string(),
@@ -1426,7 +1445,7 @@ fn evaluate_order_with_snapshot(
             shortfall: shortfall.to_string(),
             status: status.to_string(),
             is_configured_mto: line.is_configured_mto,
-        });
+        };
 
         if !exempt_from_stock && shortfall > Decimal::ZERO {
             let all_plants_available = snap
@@ -1445,66 +1464,28 @@ fn evaluate_order_with_snapshot(
                 - plant_total_available
                 - other_plants_allocated)
                 .max(Decimal::ZERO);
-            let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
-                (
-                    format!(
-                        "Other plants have {other_plant_avail} {} of {}. Check transfer dates before changing the shipping plant.",
-                        line.unit,
-                        line.item_id.as_str()
-                    ),
-                    "ops.inventory",
-                )
-            } else if available > Decimal::ZERO {
-                (
-                    format!(
-                        "Ship {available} {} now and put {shortfall} {} on backorder, or check when the rest will arrive.",
-                        line.unit, line.unit
-                    ),
-                    "ops.planning",
-                )
-            } else {
-                (
-                    format!(
-                        "Check when {} will be ready in Planning before promising a ship date.",
-                        line.item_id.as_str()
-                    ),
-                    "ops.planning",
-                )
-            };
-            let severity = "error";
-            let title = if available > Decimal::ZERO {
-                format!("Partial stock available for {}", line.item_id.as_str())
-            } else {
-                format!("Out of stock for {}", line.item_id.as_str())
-            };
+            let issue = stock_issue(
+                &availability,
+                line.requested_date.or(order.requested_date),
+                other_plant_avail,
+            );
             push_blocker(
                 &mut blockers,
-                if available > Decimal::ZERO {
-                    "STOCK_PARTIAL_SHORTAGE"
-                } else {
-                    "STOCK_SHORTAGE"
-                },
-                severity,
+                if available > Decimal::ZERO { "STOCK_PARTIAL_SHORTAGE" } else { "STOCK_SHORTAGE" },
+                "error",
                 "Operations",
-                title,
-                format!(
-                    "Line {} ({}) needs {} {} at plant {}, but only {} {} is available (shortfall: {} {}).",
-                    line.line_no,
-                    line.item_id.as_str(),
-                    qty_open,
-                    line.unit,
-                    line_plant.as_str(),
-                    available,
-                    line.unit,
-                    shortfall,
-                    line.unit
-                ),
-                suggested_action,
+                issue.title,
+                issue.detail,
+                issue.action,
                 None,
-                Some(target_route),
+                Some(issue.route),
                 Some(line.item_id.as_str().to_string()),
             );
+            if let Some(issue) = blockers.last_mut() {
+                issue.line_no = Some(line.line_no);
+            }
         }
+        line_availability.push(availability);
 
         if let Some(item_env) = stored_item {
             let plant_mmsta = item_env
@@ -1667,6 +1648,7 @@ fn evaluate_order_with_snapshot(
         }
     }
 
+    blockers.sort_by_key(|b| matches!(b.code.as_str(), "STOCK_SHORTAGE" | "STOCK_PARTIAL_SHORTAGE"));
     let error_count = blockers.iter().filter(|b| b.severity == "error").count();
     let warning_count = blockers.iter().filter(|b| b.severity == "warning").count();
     let can_ship = error_count == 0;
@@ -1675,6 +1657,7 @@ fn evaluate_order_with_snapshot(
         company: snap.company.as_str().to_string(),
         order: order.clone(),
         customer: customer_summary,
+        awaiting_production_until: awaiting_production_until(&line_availability, &blockers),
         line_availability,
         blockers,
         can_ship,
@@ -1785,6 +1768,7 @@ pub fn get_sales_orders_readiness_summary(
             order.id.clone(),
             json!({
                 "can_ship": diag.can_ship,
+                "awaiting_production_until": diag.awaiting_production_until,
                 "can_release": diag.can_release,
                 "error_count": diag.error_count,
                 "warning_count": diag.warning_count,

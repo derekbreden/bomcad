@@ -951,7 +951,12 @@ export function SalesCustomer360Panel({
                             <span className="cell-muted"> · {formatShortDate(o.order_date, true)}</span>
                           </span>
                           <span className="customer-record-right">
-                            {isBlockedOrder ? (
+                            {!isClosedOrder && readiness?.awaiting_production_until ? (
+                              <span className="status-signal warn">
+                                <span className="dot" />
+                                <span>Awaiting stock · due {formatShortDate(readiness.awaiting_production_until)}</span>
+                              </span>
+                            ) : isBlockedOrder ? (
                               <span
                                 className="status-signal err"
                                 data-testid={`c360-order-blocker-${o.id}`}

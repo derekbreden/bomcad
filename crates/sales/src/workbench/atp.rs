@@ -228,15 +228,7 @@ pub fn evaluate_sales_atp(
     }
 
     for wo in &wos {
-        if matches!(
-            wo.status,
-            MasterWorkOrderStatus::Completed
-                | MasterWorkOrderStatus::Closed
-                | MasterWorkOrderStatus::Cancelled
-        ) {
-            continue;
-        }
-        let open_qty = (wo.qty_ordered - wo.qty_completed - wo.qty_scrapped).max(Decimal::ZERO);
+        let open_qty = super::production::expected_output(wo, req.sales_order_id.as_deref(), today);
         if open_qty <= Decimal::ZERO {
             continue;
         }

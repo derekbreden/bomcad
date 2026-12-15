@@ -2435,6 +2435,8 @@ export interface SalesOrderCustomerSummary {
 }
 
 export interface SalesOrderLineAvailability {
+  short_by_date?: string;
+  expected_receipts?: Array<{ id: string; qty: string; remaining_qty: string; due_date: string }>;
   line_no: number;
   item_id: string;
   part_id: string;
@@ -2450,6 +2452,7 @@ export interface SalesOrderLineAvailability {
 }
 
 export interface SalesOrderBlocker {
+  line_no?: number;
   code: string;
   severity: "error" | "warning" | string;
   department: "Finance" | "Engineering" | "Operations" | "Sales" | string;
@@ -2459,6 +2462,7 @@ export interface SalesOrderBlocker {
 }
 
 export interface SalesOrderDiagnosticsResponse {
+  awaiting_production_until?: string | null;
   company: string;
   order: SalesOrderRecord;
   customer: SalesOrderCustomerSummary;
@@ -3267,6 +3271,7 @@ export interface ItemWhereUsedResponse {
 // --- Sales Workbench (Shari) ---
 
 export interface SalesOrderReadinessEntry {
+  awaiting_production_until?: string | null;
   can_ship: boolean;
   error_count: number;
   warning_count: number;

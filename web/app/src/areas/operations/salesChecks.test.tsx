@@ -197,10 +197,6 @@ it("uses scheduled production for the escalation and exports only outstanding sa
       { line_no: 2, item_id: "OTHER", description: "Already shipped", qty_ordered: "1", qty_shipped: "1", unit: "ea", unit_price: "50" },
     ],
   };
-  const wo = {
-    id: "WO-MH-3001", sales_order_id: order.id, plant_id: "P100", item_id: "VALVE", status: "released",
-    qty_ordered: "12", qty_completed: "0", due_date: "2026-12-21",
-  };
   const download = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const path = new URL(String(input), "http://localhost").pathname;
@@ -209,18 +205,17 @@ it("uses scheduled production for the escalation and exports only outstanding sa
       { id: order.id, data: order },
       { id: "SO-DONE", data: { ...order, id: "SO-DONE", status: "closed" } },
     ] });
-    if (path.endsWith("/master/work-orders")) return ok({ items: [
-      { id: wo.id, data: wo },
-      { id: "WO-PLANNED", data: { ...wo, status: "planned" } },
-      { id: "WO-ANOTHER", data: { ...wo, sales_order_id: "OTHER" } },
-      { id: "WO-LATE", data: { ...wo, due_date: "2027-01-01" } },
-    ] });
     if (path.endsWith("/diagnostics")) return ok({
       order, can_ship: false, error_count: 1, warning_count: 0,
-      line_availability: [{ line_no: 1, qty_open: "30", available: "14", shortfall: "16", status: "partial" }],
+      line_availability: [{
+        line_no: 1, qty_open: "30", available: "14", shortfall: "16", status: "partial", short_by_date: "4",
+        expected_receipts: [{ id: "WO-MH-3001", qty: "12", remaining_qty: "12", due_date: "2026-12-21" }],
+      }],
       blockers: [{
         code: "STOCK_PARTIAL_SHORTAGE", severity: "error", department: "Operations", target_id: "VALVE",
-        title: "Partial stock available", detail: "Line 1 needs 30, shortfall 16.", suggested_action: "Backorder 16",
+        line_no: 1, title: "VALVE · 4 ea short by Dec 29",
+        detail: "Line 1 needs 30 ea by Dec 29. P100 has 14 available now and 12 in production for this line (WO-MH-3001 · 12 due Dec 21).",
+        suggested_action: "Can Operations source the remaining 4 ea by Dec 29 or confirm a later ship date?",
       }],
     });
     return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
@@ -260,19 +255,20 @@ it("counts each incoming valve once across split lines and checks the cumulative
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const path = new URL(String(input), "http://localhost").pathname;
     if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
-    if (path.endsWith("/master/work-orders")) return ok({ items: [{ id: "WO1", data: {
-      sales_order_id: order.id, plant_id: "P100", item_id: "VALVE", status: "released",
-      qty_ordered: "12", qty_completed: "0", due_date: "2026-12-21",
-    } }] });
     if (path.endsWith("/diagnostics")) return ok({
       order, can_ship: false, error_count: 2, warning_count: 0,
       line_availability: [
-        { line_no: 1, qty_open: "26", available: "14", shortfall: "12", status: "partial" },
+        {
+          line_no: 1, qty_open: "26", available: "14", shortfall: "12", status: "partial", short_by_date: "0",
+          expected_receipts: [{ id: "WO1", qty: "12", remaining_qty: "12", due_date: "2026-12-21" }],
+        },
         { line_no: 2, qty_open: "4", available: "0", shortfall: "4", status: "short" },
       ],
       blockers: ["STOCK_PARTIAL_SHORTAGE", "STOCK_SHORTAGE"].map((code, i) => ({
         code, severity: "error", department: "Operations", target_id: "VALVE",
-        title: "Insufficient stock", detail: `Line ${i + 1} needs stock.`, suggested_action: "Review",
+        line_no: i + 1, title: i === 0 ? "VALVE · Awaiting stock" : "VALVE · 4 ea short by Jan 12",
+        detail: i === 0 ? "14 available now and 12 in production for this line (WO1 · 12 due Dec 21)" : "0 available now.",
+        suggested_action: "Review",
       })),
     });
     return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
@@ -286,4 +282,58 @@ it("counts each incoming valve once across split lines and checks the cumulative
   expect(second).not.toHaveTextContent("WO1");
   fireEvent.click(within(second).getByText(/Check other plants/));
   expect(await screen.findByTestId("atp-qty-input")).toHaveValue(30);
+});
+
+it("distinguishes scheduled supply from stock on hand while retaining the open escalation", async () => {
+  const order = {
+    id: "SO1", customer_id: "C1", plant_id: "P100", currency: "USD",
+    status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
+    lines: [{
+      line_no: 1, item_id: "VALVE", description: "Valve", qty_ordered: "30", qty_shipped: "0", unit: "ea", unit_price: "590",
+    }],
+  };
+  const status = {
+    can_ship: false, error_count: 1, warning_count: 0,
+    top_blocker_code: "STOCK_PARTIAL_SHORTAGE", awaiting_production_until: "2026-12-21",
+  };
+  const escalation = { id: "ESC1", entity_id: "SO1", status: "open", department: "Operations", title: "Expedite valves" };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
+    if (path.endsWith("/readiness-summary")) return ok({
+      by_order: { SO1: status }, open_orders: 1, ready_to_ship: 0, needs_attention: 1, open_order_value: "17700",
+    });
+    if (path.endsWith("/diagnostics")) return ok({
+      order, ...status,
+      line_availability: [{
+        line_no: 1, qty_open: "30", available: "14", shortfall: "16", short_by_date: "0", status: "partial",
+        expected_receipts: [
+          { id: "RUSH", qty: "14", remaining_qty: "14", due_date: "2026-12-18" },
+          { id: "WO1", qty: "2", remaining_qty: "12", due_date: "2026-12-21" },
+        ],
+      }],
+      blockers: [{
+        code: "STOCK_PARTIAL_SHORTAGE", severity: "error", department: "Operations", target_id: "VALVE",
+        line_no: 1, title: "VALVE · Awaiting stock",
+        detail: "14 available now and 16 in production for this line (RUSH · 14 due Dec 18, WO1 · 2 of 12 due Dec 21).",
+      }],
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [escalation] });
+  });
+  renderLive("midwest", "enterprise_mfg", <SalesCpqView />, {
+    capabilities: { can_write_sales: true, can_post_stock: true },
+  });
+  const row = await screen.findByTestId("so-row-awaiting-badge-SO1");
+  expect(row).toHaveTextContent("Awaiting stock");
+  expect(row.closest("tr")).toHaveTextContent("Escalated");
+  const card = await screen.findByTestId("so-mobile-card-SO1");
+  expect(card).toHaveTextContent("Production due Dec 21");
+  expect(card).not.toHaveTextContent(/Blocked|Ready to ship/);
+  expect(screen.queryByText("1 blocked")).toBeNull();
+  fireEvent.click(card);
+  const issue = await screen.findByTestId("so-blocker-STOCK_PARTIAL_SHORTAGE");
+  expect(issue).toHaveTextContent("14 available now");
+  expect(issue).toHaveTextContent("2 of 12 due Dec 21");
+  expect(screen.getByTestId("so-action-next-step")).toHaveTextContent("Track production");
+  expect(screen.queryByTestId("so-action-ship")).toBeNull();
 });

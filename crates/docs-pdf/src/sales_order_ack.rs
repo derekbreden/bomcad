@@ -153,7 +153,12 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
 
     let lines = hold_lines(data);
     if !lines.is_empty() {
-        doc.draw_callout_box("Shipment on hold", &lines);
+        let title = if data.holds == [ShipmentHold::AwaitingStock] {
+            "Awaiting stock"
+        } else {
+            "Shipment on hold"
+        };
+        doc.draw_callout_box(title, &lines);
     }
 
     doc.draw_section_heading("Order Lines");
@@ -249,7 +254,8 @@ fn status_badges(data: &SalesOrderAckDoc) -> Vec<(&'static str, BadgeStyle)> {
     if data.status != AckStatus::Confirmed {
         badges.push(status);
     }
-    badges.push(("ON HOLD", BadgeStyle::Warn));
+    let label = if data.holds == [ShipmentHold::AwaitingStock] { "AWAITING STOCK" } else { "ON HOLD" };
+    badges.push((label, BadgeStyle::Warn));
     badges
 }
 
@@ -439,8 +445,12 @@ mod tests {
         let mut order = confirmed_order();
         order.holds = vec![ShipmentHold::AwaitingStock];
         let text = text_of(&order);
-        assert!(text.contains("ON HOLD"), "{text}");
+        assert!(text.contains("AWAITING STOCK"), "{text}");
+        assert!(!text.contains("ON HOLD"), "{text}");
         assert!(text.contains("waiting for stock"), "{text}");
+        assert!(text.contains("not yet confirmed"), "{text}");
+        order.holds.push(ShipmentHold::DeliveryHold);
+        assert!(text_of(&order).contains("ON HOLD"));
         assert!(!text.contains("CONFIRMED"), "{text}");
     }
 
