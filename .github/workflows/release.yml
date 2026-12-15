@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - platform: macos-aarch64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             exe_ext: ''
             archive_ext: tar.gz
@@ -98,11 +98,16 @@ jobs:
       - name: Build bomcad release binary
         run: cargo build --release --locked -p bomcad --bin bomcad --target ${{ matrix.target }}
 
-      - name: Smoke-test bomcad binary
+      - name: Check server binary for the requested platform
         shell: bash
         run: |
           set -euo pipefail
-          "target/${{ matrix.target }}/release/bomcad${{ matrix.exe_ext }}" --version
+          bin="target/${{ matrix.target }}/release/bomcad${{ matrix.exe_ext }}"
+          if [[ "${{ matrix.target }}" == aarch64-apple-darwin && "$(uname -m)" != arm64 ]]; then
+            lipo "$bin" -verify_arch arm64
+          else
+            "$bin" --version
+          fi
 
       - name: Install replaceable STEP assets
         shell: bash
@@ -313,7 +318,7 @@ jobs:
       matrix:
         include:
           - platform: macos-aarch64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             exe_ext: ''
             bundles: dmg,app
@@ -355,17 +360,18 @@ jobs:
           npm run build
 
       - name: Build bomcad release binary
-        run: cargo build --release --locked -p bomcad --bin bomcad
+        run: cargo build --release --locked -p bomcad --bin bomcad --target ${{ matrix.target }}
 
       - name: Stage bomcad sidecar and replaceable STEP assets for Tauri
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p desktop/tauri/src-tauri/binaries
-          src="target/release/bomcad${{ matrix.exe_ext }}"
+          src="target/${{ matrix.target }}/release/bomcad${{ matrix.exe_ext }}"
           dst="desktop/tauri/src-tauri/binaries/bomcad-${{ matrix.target }}${{ matrix.exe_ext }}"
           cp -f "$src" "$dst"
           if [ -z "${{ matrix.exe_ext }}" ]; then
+            lipo "$dst" -verify_arch arm64
             chmod +x "$dst"
           fi
           ls -lh "$dst"
@@ -584,10 +590,14 @@ jobs:
           elif [ "$SIGNING_STATUS" = "signed" ]; then
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          npx tauri build --bundles ${{ matrix.bundles }}
+          npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
+          bundle_dir="src-tauri/target/${{ matrix.target }}/release/bundle"
+          for app in "$bundle_dir"/macos/*.app; do
+            exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+            lipo "$app/Contents/MacOS/$exe" -verify_arch arm64
+          done
           if [ "$SIGNING_STATUS" != "unsigned" ]; then
-            bundle_dir="src-tauri/target/release/bundle"
             for app in "$bundle_dir"/macos/*.app; do
               codesign --verify --deep --strict --verbose=2 "$app"
               if [ "$SIGNING_STATUS" = "signed-and-notarized" ]; then
@@ -675,16 +685,18 @@ jobs:
         run: |
           set -euo pipefail
           out_dir="dist-release"
-          bundle_dir="desktop/tauri/src-tauri/target/release/bundle"
+          target_dir="desktop/tauri/src-tauri/target"
           version="$(node -p "require('./desktop/tauri/src-tauri/tauri.conf.json').version")"
           mkdir -p "$out_dir"
 
           # Installers keep one name across releases, so a link to the latest release never changes.
           if [ "${{ runner.os }}" = "macOS" ]; then
+            bundle_dir="$target_dir/${{ matrix.target }}/release/bundle"
             cp "$bundle_dir/dmg/Bomcad_${version}_aarch64.dmg" "$out_dir/Bomcad-mac.dmg"
             COPYFILE_DISABLE=1 tar -czf "$out_dir/Bomcad.app.tar.gz" -C "$bundle_dir/macos" Bomcad.app
             sign_status="${MACOS_SIGN_STATUS:-unsigned}"
           elif [ "${{ runner.os }}" = "Windows" ]; then
+            bundle_dir="$target_dir/release/bundle"
             cp "$bundle_dir/nsis/Bomcad_${version}_x64-setup.exe" "$out_dir/Bomcad-windows-setup.exe"
             cp "$bundle_dir/msi/Bomcad_${version}_x64_en-US.msi" "$out_dir/Bomcad-windows.msi"
             sign_status="${WIN_SIGN_STATUS:-unsigned}"
