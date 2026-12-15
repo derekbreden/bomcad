@@ -388,6 +388,30 @@ impl TenantDb {
         self.with_writer_tx(|tx| rebuild_all_projections_in_tx(tx, &self.upcasters))
     }
 
+    /// Checks all stream versions before writing the events alongside other changes in this transaction.
+    pub fn append_expected_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        expected: &[(&str, &str, u64)],
+        events: &[EventEnvelope],
+    ) -> ErpResult<Vec<EventEnvelope>> {
+        for &(kind, id, expected_version) in expected {
+            let actual: u64 = tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
+                params![kind, id],
+                |r| r.get::<_, i64>(0),
+            )? as u64;
+            if actual != expected_version {
+                return Err(ErpError::ConcurrencyConflict {
+                    aggregate: format!("{kind}:{id}"),
+                    expected: expected_version,
+                    actual,
+                });
+            }
+        }
+
+        Self::append_events_in_tx(tx, events)
+    }
+
     /// Appends `events` to `events` and updates all materialized CQRS `proj_*` tables inside an
     /// active caller-owned writer transaction (idempotently skipping duplicate `event_id`s).
     /// Returns the newly inserted [`EventEnvelope`]s with their assigned `seq`.
@@ -1043,24 +1067,7 @@ impl EventStore for TenantDb {
         expected: &[(&str, &str, u64)],
         events: &[EventEnvelope],
     ) -> ErpResult<Vec<EventEnvelope>> {
-        self.with_writer_tx(|tx| {
-            for &(kind, id, expected_version) in expected {
-                let actual: u64 = tx.query_row(
-                    "SELECT COUNT(*) FROM events WHERE aggregate_type = ?1 AND aggregate_id = ?2",
-                    params![kind, id],
-                    |r| r.get::<_, i64>(0),
-                )? as u64;
-                if actual != expected_version {
-                    return Err(ErpError::ConcurrencyConflict {
-                        aggregate: format!("{kind}:{id}"),
-                        expected: expected_version,
-                        actual,
-                    });
-                }
-            }
-
-            Self::append_events_in_tx(tx, events)
-        })
+        self.with_writer_tx(|tx| Self::append_expected_in_tx(tx, expected, events))
     }
 
     fn query(&self, filter: &EventFilter) -> ErpResult<Vec<EventEnvelope>> {
