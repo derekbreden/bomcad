@@ -849,7 +849,8 @@ jobs:
           get_status() {
             local key="$1"
             local val
-            val="$(grep -h "^${key}=" signing-status/*.txt 2>/dev/null | head -n 1 | cut -d= -f2 || true)"
+            # The Windows jobs write these files with CRLF line endings.
+            val="$(grep -h "^${key}=" signing-status/*.txt 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '\r' || true)"
             echo "${val:-unsigned}"
           }
 
@@ -917,4 +918,3 @@ jobs:
           name: "Bomcad ${{ github.ref_name }}"
           body_path: release-body.md
           files: release-assets/*
-          generate_release_notes: true
