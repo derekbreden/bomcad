@@ -821,7 +821,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [previewReqs, setPreviewReqs] = useState<ExtendedRequisitionRecord[]>(DEMO_REQUISITIONS);
 
   // Bar Remnant saw cut inline inputs
-  const [cutOrderId, setCutOrderId] = useState("WO-8821");
+  const [cutOrderId, setCutOrderId] = useState("");
   const [cutBlankCount, setCutBlankCount] = useState("1");
   const [cutLengthIn, setCutLengthIn] = useState("6.250000");
   const [sawKerfOverrideIn, setSawKerfOverrideIn] = useState("0.125000");
@@ -848,7 +848,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   // Modal: Return Drop Remnant (`POST /ops/work-orders/{id}/remnant-return`)
   const [returnDrawerOpen, setReturnDrawerOpen] = useState(false);
-  const [retWorkOrderId, setRetWorkOrderId] = useState("WO-8821");
+  const [retWorkOrderId, setRetWorkOrderId] = useState("");
   const [retRemnantId, setRetRemnantId] = useState("");
   const [retRemainingIn, setRetRemainingIn] = useState("18.500000");
   const [retRackLocation, setRetRackLocation] = useState("RACK-DROP-B2");
@@ -1127,7 +1127,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       bomcadApi.listMaster<WorkOrderRecord>(activeTenant, "work-orders", { include_archived: false }),
     enabled:
       liveAuthenticated &&
-      (subtab === "shelf" || subtab === "purchasing" || subtab === "buyer-queue" || newPoOpen || newReqOpen),
+      (subtab === "shelf" || subtab === "remnants" || subtab === "purchasing" || subtab === "buyer-queue" || newPoOpen || newReqOpen || returnDrawerOpen),
     retry: false,
   });
 
@@ -3095,7 +3095,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           blank_length_in: cut.toFixed(6),
           saw_kerf_override_in: kerf.toFixed(6),
         });
-        await invalidateInventoryQueries();
+        await Promise.all([
+          invalidateInventoryQueries(),
+          queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, orderId] }),
+        ]);
         const remOut = (res.remnant ?? {}) as Record<string, unknown>;
         const nextLen = String(remOut.remaining_length_in ?? Math.max(0, current - totalConsume).toFixed(6));
         pushToast({
@@ -3227,7 +3230,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           rack_location: retRackLocation.trim() || undefined,
           notes: retNotes.trim() || undefined,
         });
-        await invalidateInventoryQueries();
+        await Promise.all([
+          invalidateInventoryQueries(),
+          queryClient.invalidateQueries({ queryKey: ["wo-costing", activeTenant, woId] }),
+        ]);
       } else {
         const dropId = retRemnantId.trim() || `DROP-${woId}-${Date.now().toString().slice(-3)}`;
         setPreviewRemnants((prev) => [
@@ -5081,7 +5087,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 <span>Order ID:</span>
                 <input
                   className="input mono"
-                  style={{ width: 96 }}
+                  style={{ width: 162 }}
+                  list="remnant-orders"
+                  placeholder="Work order"
                   value={cutOrderId}
                   onChange={(e) => setCutOrderId(e.target.value)}
                   aria-label="Work Order ID for saw cut"
@@ -5527,7 +5535,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       )}
 
-      {/* Shared part datalist for modals */}
+      <datalist id="remnant-orders">
+        {openWorkOrders.filter(wo => wo.company === activeCompany).map(wo =>
+          <option key={wo.id} value={wo.id}>{wo.item_id}</option>
+        )}
+      </datalist>
       <datalist id="inv-part-options">
         {itemsList.map((it) => (
           <option key={it.id} value={it.id}>
@@ -6925,6 +6937,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <input
               id="ret-wo"
               className="input mono"
+              list="remnant-orders"
               required
               value={retWorkOrderId}
               onChange={(e) => setRetWorkOrderId(e.target.value)}

@@ -374,7 +374,7 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(withMtrRow.textContent).toContain("MTR-2026-88");
     expect(withMtrRow.textContent).not.toContain("Missing MTR");
 
-    // Cut remnant sends `order_id` and `saw_kerf_override_in`
+    expect(screen.getByLabelText(/Work Order ID for saw cut/i)).toHaveValue("");
     fireEvent.change(screen.getByLabelText(/Work Order ID for saw cut/i), {
       target: { value: "WO-9901" },
     });
