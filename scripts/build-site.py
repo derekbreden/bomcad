@@ -26,31 +26,34 @@ REPO = "https://github.com/derekbreden/bomcad"
 
 # slug, source, title in the index, one line on what it holds
 CAD_PAGES = [
-    ("links", "crates/link/LINKS.md", "Links", "Every view a link opens, its options, and how a link is written and read."),
-    ("picks", "crates/pick/GRAMMAR.md", "Picks", "The text the app copies when you point at geometry, and how it is read back."),
-    ("projects", "crates/project/PROJECT.md", "Projects", "What bomcad reads in a folder: bomcad.toml, the parts catalog, prints, fits, checks, changes and guides."),
-    ("agent-tools", "crates/tools/TOOLS.md", "Agent tools", "The 62 MCP tools (51 read-only + 11 human-gated write-staging) offered by bomcad mcp and Bomcad for Mac."),
-    ("commands", "crates/cli/COMMANDS.md", "Commands", "Every bomcad command, with real output."),
-    ("formats", "crates/io/FORMATS.md", "File formats", "STEP, 3MF, glTF, STL, OBJ and bomcad's own scene file: what is read and what is refused."),
-    ("fit", "crates/fit/FIT.md", "Fit", "How two parts that meet are measured: clearance, interference, the pull, travel and the verdict."),
-    ("print", "crates/print/PRINT.md", "Print", "How sliced files are read and timed, slicer by slicer."),
-    ("viewer", "web/viewer/README.md", "Web viewer", "The <bomcad-viewer> element: a scene on your own site, with the same pick text the app copies."),
-    ("plugin", "plugin/README.md", "Agent plugin", "First-party plugin: a 3D file viewer and side panel in Antigravity and Codex, and Bomcad's tools in Claude Code."),
+    ("links", "crates/link/LINKS.md", "Links", "How deep links open specific parts, drawings, fits, and views in the desktop app."),
+    ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The coordinate text copied when you click a face or edge in the 3D viewer."),
+    ("projects", "crates/project/PROJECT.md", "Project folders", "How bomcad.toml, parts catalogs, print profiles, fit checks, and assembly guides are laid out on disk."),
+    ("formats", "crates/io/FORMATS.md", "3D file formats", "Supported geometry formats (STEP, 3MF, glTF, STL, OBJ, and .mesh) and validation rules."),
+    ("fit", "crates/fit/FIT.md", "Fit checks", "How mating clearances, interference, and assembly travel are measured between parts."),
+    ("print", "crates/print/PRINT.md", "3D print estimates", "How sliced G-code and 3MF files are read for slicer print time and filament usage."),
+    ("viewer", "web/viewer/README.md", "Web 3D viewer", "Embed the <bomcad-viewer> component on your own site."),
+]
+
+TOOL_PAGES = [
+    ("commands", "crates/cli/COMMANDS.md", "CLI commands", "Command-line reference for bomcad, with example output."),
+    ("agent-tools", "crates/tools/TOOLS.md", "MCP tools", "Read-only inspection and draft-proposal tools exposed when you connect an AI assistant via bomcad mcp."),
+    ("plugin", "plugin/README.md", "Editor plugin", "3D file viewer and side panel integration for Antigravity, Codex, and Claude Code."),
 ]
 
 # Hand-authored HTML pages under docs/reference/ preserved on every build.
-STATIC_CAD_PAGES = [
-    ("remote", "Remote access", "Inspect open Mac projects from a phone or tablet over an end-to-end encrypted tunnel."),
+STATIC_TOOL_PAGES = [
+    ("remote", "Remote access", "Opt-in remote viewing from a phone or tablet through relay.bomcad.com (or your own relay), encrypted end to end so the relay only forwards opaque packets."),
 ]
 
 ERP_PAGES = [
-    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "ERP Architecture", "Progressive formality (Tier 0–4), database-per-tenant SQLite WAL architecture, dual-SAP federation, 7-country compliance, and verified benchmarks."),
-    ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP T-Code Crosswalk", "114 crosswalk entries mapping 150+ SAP S/4HANA T-codes & tables and SAP Business One tables 1:1 to BOMCAD."),
-    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "ERP Data & GL Contracts", "Database-per-tenant SQLite WAL persistence, append-only EventStore, canonical GL accounts (1100–6110), ProposalBus approvals, and compliance boundaries."),
-    ("server-api", "contracts/README.md", "ERP Server & OData API", "Database-per-tenant open-file layout, /api/* REST/SSE/OData v4 endpoints, session & draft-only agent token auth, ProposalBus approvals, and OpenAPI contract."),
+    ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "Workspace architecture", "How company SQLite files, event logs, multi-plant inventory, and regional tax rules are structured."),
+    ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP crosswalk", "Mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens."),
+    ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "Accounting & storage layout", "Double-entry ledger accounts, append-only journal storage, approval queues, and SQLite backup files."),
+    ("server-api", "contracts/README.md", "Local HTTP & OData API", "Hosting bomcad serve behind TLS or a VPN, REST and OData endpoints, session auth, and OpenAPI schema."),
 ]
 
-PAGES = CAD_PAGES + ERP_PAGES
+PAGES = CAD_PAGES + TOOL_PAGES + ERP_PAGES
 
 # The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the
 # sample's assembly beside it.
@@ -83,13 +86,15 @@ def header(prefix, current):
 
     return (
         '<header class="site">\n<div class="bar">\n'
-        f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">bomcad home</span></a>\n'
+        f'<a class="brand" href="{prefix}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
+        f'<a class="mobile-dl" href="{prefix}#get">Download</a>\n'
         '<nav aria-label="Site">'
-        + item("erp/", "ERP", "erp")
-        + item("personas/", "Personas", "personas")
+        + item("erp/", "Workflows", "erp")
+        + item("personas/", "Examples", "personas")
         + item("reference/", "Reference", "reference")
         + item("support/", "Support", "support")
         + f'<a href="{REPO}">GitHub</a>'
+        + f'<a class="nav-cta" href="{prefix}#get">Download</a>'
         + "</nav>\n</div>\n</header>"
     )
 
@@ -97,10 +102,17 @@ def header(prefix, current):
 def footer(prefix):
     return (
         '<footer class="site">\n<div class="bar">\n'
-        f'<p>bomcad is free software under the MIT licence. <a href="{REPO}">Source on GitHub</a> · '
-        f'<a href="{prefix}privacy/">Privacy</a> · <a href="{prefix}support/">Support</a> · '
-        f'<a href="{REPO}/blob/main/THIRD-PARTY.md">Third-party notices</a></p>\n'
-        "</div>\n</footer>"
+        f'<p>Bomcad is free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
+        '<nav aria-label="Footer">'
+        + f'<a href="{prefix}erp/">Workflows</a>'
+        + f'<a href="{prefix}personas/">Examples</a>'
+        + f'<a href="{prefix}reference/">Reference</a>'
+        + f'<a href="{prefix}support/">Support</a>'
+        + f'<a href="{prefix}privacy/">Privacy</a>'
+        + f'<a href="{prefix}contributors/">Contributors</a>'
+        + f'<a href="{REPO}">GitHub</a>'
+        + f'<a href="{prefix}#get">Download</a>'
+        + "</nav>\n</div>\n</footer>"
     )
 
 
@@ -402,9 +414,12 @@ def reference_page(slug_name, source, label, summary):
 def reference_index():
     cad_items = [
         (slug_name, label, summary) for slug_name, _, label, summary in CAD_PAGES
+    ]
+    tool_items = [
+        (slug_name, label, summary) for slug_name, _, label, summary in TOOL_PAGES
     ] + [
         (slug_name, label, summary)
-        for slug_name, label, summary in STATIC_CAD_PAGES
+        for slug_name, label, summary in STATIC_TOOL_PAGES
         if (DOCS / "reference" / slug_name / "index.html").is_file()
     ]
     erp_items = [
@@ -417,26 +432,43 @@ def reference_index():
             for slug_name, label, summary in items
         )
 
-    main = f"""<main id="content" class="reference">
-<h1>Reference</h1>
-<p class="lead">Explore project files, geometry tools, and the Enterprise ERP &amp; SAP parity architecture. The <code>reference</code> tool gives connected agents the formats for projects, rules, links and picks.</p>
-<section aria-labelledby="hardware-cad-tools" style="margin-top:2.5rem">
-<h2 id="hardware-cad-tools"><a class="anchor" href="#hardware-cad-tools">Hardware &amp; CAD Tools</a></h2>
-<ul class="index" style="margin-top:1rem">
-{render_list(cad_items)}
-</ul>
+    main = f"""<main id="content">
+<section class="page-head" aria-labelledby="ref-title">
+<div class="wrap">
+<p class="eyebrow">Documentation</p>
+<h1 id="ref-title">Reference</h1>
+<p class="lead">Technical manuals for Bomcad file formats, accounting storage, command-line usage, and network hosting on macOS, Windows, and Linux.</p>
+</div>
 </section>
-<section aria-labelledby="enterprise-erp-sap-parity" style="margin-top:3rem">
-<h2 id="enterprise-erp-sap-parity"><a class="anchor" href="#enterprise-erp-sap-parity">Enterprise ERP &amp; SAP Parity</a></h2>
-<p class="soft">Geometry-coupled, event-sourced manufacturing ERP scaling from a plain Git folder to multi-plant SAP S/4HANA &amp; Business One federation. See the <a href="../erp/">ERP overview</a>.</p>
-<ul class="index" style="margin-top:1rem">
+<div class="ref-wrap">
+<div class="ref-body">
+<section aria-labelledby="workspace-server-docs">
+<h2 id="workspace-server-docs"><a class="anchor" href="#workspace-server-docs">Workspaces, accounting &amp; server</a></h2>
+<p class="soft" style="margin-top:0.5rem">How company SQLite files, journal storage, SAP mappings, and local team hosting work.</p>
+<ul class="index">
 {render_list(erp_items)}
 </ul>
 </section>
+<section aria-labelledby="hardware-cad-tools" style="margin-top:3rem">
+<h2 id="hardware-cad-tools"><a class="anchor" href="#hardware-cad-tools">3D files &amp; geometry</a></h2>
+<p class="soft" style="margin-top:0.5rem">Supported CAD and print file formats, project folder layout, clearance checks, and the embeddable viewer.</p>
+<ul class="index">
+{render_list(cad_items)}
+</ul>
+</section>
+<section aria-labelledby="cli-and-integrations" style="margin-top:3rem">
+<h2 id="cli-and-integrations"><a class="anchor" href="#cli-and-integrations">CLI, MCP &amp; remote access</a></h2>
+<p class="soft" style="margin-top:0.5rem">Command-line subcommands, opt-in AI assistant tools (Model Context Protocol), editor plugins, and encrypted phone viewing.</p>
+<ul class="index">
+{render_list(tool_items)}
+</ul>
+</section>
+</div>
+</div>
 </main>"""
     return page(
-        "Reference · bomcad",
-        "bomcad's formats, CAD geometry tools, and Enterprise ERP & SAP S/4HANA / Business One parity architecture.",
+        "Reference · Bomcad",
+        "Technical documentation for Bomcad file formats, accounting storage, SAP transaction crosswalks, CLI commands, and local server APIs.",
         "../",
         "reference",
         main,
@@ -444,9 +476,10 @@ def reference_index():
 
 
 def sync_static_reference_pages(out):
-    """Keep the shared site header synchronized on hand-authored reference pages such as remote/."""
+    """Keep the shared site header and footer synchronized on hand-authored reference pages such as remote/."""
     site_header = header("../../", "reference")
-    for slug_name, _, _ in STATIC_CAD_PAGES:
+    site_footer = footer("../../")
+    for slug_name, _, _ in STATIC_TOOL_PAGES:
         target = out / slug_name / "index.html"
         if not target.is_file():
             continue
@@ -455,6 +488,13 @@ def sync_static_reference_pages(out):
             r'<header class="site">.*?</header>',
             lambda _: site_header,
             original,
+            count=1,
+            flags=re.S,
+        )
+        updated = re.sub(
+            r'<footer class="site">.*?</footer>',
+            lambda _: site_footer,
+            updated,
             count=1,
             flags=re.S,
         )
@@ -535,7 +575,9 @@ def update_credits():
     history = git("log", "--no-merges", "--format=%H|%(trailers:key=Model,valueonly,unfold,separator=%x7c)", "--", *SOURCE)
     if not history:
         return
-    path = DOCS / "index.html"
+    path = DOCS / "contributors" / "index.html"
+    if not path.is_file():
+        return
     start, end = "<!-- model shares -->", "<!-- end model shares -->"
     before, region = path.read_text().split(start)
     _, after = region.split(end)

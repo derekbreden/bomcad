@@ -3,64 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Privacy · bomcad</title>
-<meta name="description" content="How bomcad handles project files, local storage, connections to agents, shared links and the web viewer.">
+<title>Privacy · Bomcad</title>
+<meta name="description" content="How Bomcad handles local company files, desktop storage, optional agent connections, remote viewing, and this website.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
+
 <header class="site">
-<div class="bar">
-<a class="brand" href="../"><img src="../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
-<nav aria-label="Site"><a href="../erp/">ERP</a><a href="../personas/">Personas</a><a href="../reference/">Reference</a><a href="../support/">Support</a><a href="https://github.com/derekbreden/bomcad">GitHub</a></nav>
-</div>
+  <div class="bar">
+    <a class="brand" href="../"><img src="../brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">Bomcad home</span></a>
+    <a class="mobile-dl" href="../#get">Download</a>
+    <nav aria-label="Site">
+      <a href="../erp/">Workflows</a>
+      <a href="../personas/">Examples</a>
+      <a href="../reference/">Reference</a>
+      <a href="../support/">Support</a>
+      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      <a class="nav-cta" href="../#get">Download</a>
+    </nav>
+  </div>
 </header>
-<main id="content" class="prose">
-<h1>Privacy</h1>
-<p class="lead">bomcad opens your projects locally on your Mac. It requires no account and includes no analytics.</p>
 
-<h2>The Mac app</h2>
-<ul>
-<li>The app runs in the macOS sandbox. It remembers the project folders you choose so it can reopen them. You choose where to save pictures and copies of the sample project.</li>
-<li>Unless you turn on <strong>Remote access</strong>, the app makes no outgoing network connections. When you open a print in another app, that app receives the sliced file.</li>
-<li>The app caches part previews, converted STEP models, earlier versions, file sizes and dates, and check results in <code>~/Library/Containers/com.bomcad.mac.app/Data/Library/Caches</code>. It saves open tabs under <code>Application Support</code> in the same container.</li>
-</ul>
+<main id="content">
+  <section class="page-head" aria-labelledby="privacy-title">
+    <div class="wrap">
+      <p class="eyebrow">Privacy</p>
+      <h1 id="privacy-title">Privacy</h1>
+      <p class="lead">Bomcad stores company workspaces and CAD projects locally on your computer. It requires no cloud account and includes no analytics or telemetry. Last updated December 2026.</p>
+    </div>
+  </section>
 
-<h2>The agent connection</h2>
-<ul>
-<li>The connection is off until you turn on <strong>Let agents connect</strong> in Settings › Agents. The app listens only on this Mac at <code>127.0.0.1</code> and requires a token.</li>
-<li>The app stores its token in Keychain. Local builds without Keychain access keep it in the app’s <code>Application Support</code> folder. Choose <strong>New Token</strong> in Settings to revoke the previous setup lines.</li>
-<li>The app’s read-only tools let connected agents inspect projects you have opened. Check your agent’s privacy settings to see how it handles the information it receives.</li>
-</ul>
+  <div class="prose-wrap">
+    <div class="prose-body">
+      <h2>Desktop apps &amp; local server</h2>
+      <ul>
+        <li>Each company lives in its own local workspace folder on disk (holding its SQLite database, uploaded CAD files, Drawings &amp; Vault records, and attachments). Bomcad makes no outgoing network connections unless you enable Remote access or connect an external AI assistant; hosting <code>bomcad serve</code> listens for incoming connections on the interface you choose.</li>
+        <li>Converted STEP previews, thumbnails, and cached check results are stored inside your operating system's standard local application support and cache directories (macOS, Windows, or Linux).</li>
+        <li>You can export a portable <code>.tar.gz</code> backup archive of any company (SQLite database, uploaded CAD files, Drawings &amp; Vault records, and attachments) directly from the bottom status bar.</li>
+      </ul>
 
-<h2>Remote access</h2>
-<ul>
-<li>Remote access is off by default. Only when you turn it on in <strong>Settings › Remote</strong> does the Mac app open an outbound WebSocket to <code>relay.bomcad.com</code> (or a relay URL you choose) to coordinate connections with your paired devices.</li>
-<li>Everything between your phone or tablet and your Mac is encrypted end to end (P-256 ECDH, HKDF-SHA256, and AES-256-GCM). The relay forwards only opaque encrypted frames and keeps no persistent storage.</li>
-<li>Pairing links put the room ID, your Mac’s public key, and the one-time pairing secret after <code>#</code> so browsers never send them in HTTP requests to <code>bomcad.com</code>.</li>
-<li><code>bomcad.com/remote/</code> serves only a tiny static bootstrap shell. The remote viewer interface, models, renders, and PDFs are served straight from your Mac over the encrypted tunnel.</li>
-<li>Your Mac stores only cryptographic hashes of pairing secrets and device tokens. You can revoke any device — or all devices — in <strong>Settings › Remote</strong> at any time, immediately disconnecting active sessions and clearing credentials on the device.</li>
-</ul>
+      <h2>AI assistant connection</h2>
+      <ul>
+        <li>The local agent connection is off until you turn it on. When enabled, it listens only on <code>127.0.0.1</code> with a local token, or runs over standard input and output via <code>bomcad mcp</code>.</li>
+        <li>If you connect an external AI assistant (such as Claude, Codex, or Antigravity), data it reads from your open workspace is sent to that provider. Review your assistant provider’s privacy policy before enabling it.</li>
+      </ul>
 
-<h2>The command</h2>
-<p>The <code>bomcad</code> command reads the files you point it at. <code>bomcad mcp</code> talks to the agent app that started it over standard input and output. A helper process the command starts for itself listens on a Unix socket on this Mac. None of it sends anything over the network.</p>
+      <h2>Remote access</h2>
+      <ul>
+        <li>Remote access is off by default. When turned on in Settings, the app connects to <code>relay.bomcad.com</code> (hosted by the project maintainer, or a relay URL you host yourself) to pair phones or tablets.</li>
+        <li>Traffic between your paired device and computer is encrypted end to end (P-256 ECDH, HKDF-SHA256, and AES-256-GCM). Pairing keys stay in the URL fragment after <code>#</code> on your devices; the relay forwards opaque encrypted frames without decrypting or storing workspace data, and the pairing page is served statically from <code>bomcad.com</code> (GitHub Pages).</li>
+        <li>You can revoke any paired device from Settings at any time. See <a href="../reference/remote/">Remote access</a> for details.</li>
+      </ul>
 
-<h2>Links</h2>
-<p>In a link like <code>bomcad.com/open#3d/bracket</code>, the browser keeps the part after <code>#</code> out of the request to the website. The link page reads it locally and passes it to the Mac app. Check a link before sharing it, since it may include your project folder’s path.</p>
-
-<h2>This website</h2>
-<p>The <a href="../#site">interactive demo</a> loads the viewer and the sample model from this site when you start it. Your browser renders the model and calculates picks locally. The viewer can copy a pick to your clipboard. The build instructions and the link page also offer copy buttons.</p>
-<p>The site uses no tracking scripts or analytics. GitHub Pages hosts the files and handles web requests as described in <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a>.</p>
-
-<h2>Questions</h2>
-<p>Ask on the project's <a href="https://github.com/derekbreden/bomcad/issues">GitHub issues</a>.</p>
+      <h2>This website &amp; contact</h2>
+      <p>The <a href="../#site">3D preview on the homepage</a> downloads the viewer script and sample mesh only when you click <strong>Explore 3D assembly</strong>. Your browser renders the model locally.</p>
+      <p>This site includes no tracking scripts or analytics. It is served statically through GitHub Pages; see <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub’s privacy statement</a> for standard web server logging. Report security vulnerabilities privately through a <a href="https://github.com/derekbreden/bomcad/security/advisories/new">GitHub Security Advisory</a>. For other privacy questions, open an issue on <a href="https://github.com/derekbreden/bomcad/issues">GitHub</a> and leave out personal or financial details.</p>
+    </div>
+  </div>
 </main>
+
 <footer class="site">
-<div class="bar">
-<p>bomcad is free software under the MIT licence. <a href="https://github.com/derekbreden/bomcad">Source on GitHub</a> · <a href="../privacy/">Privacy</a> · <a href="../support/">Support</a> · <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a></p>
-</div>
+  <div class="bar">
+    <p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+    <nav aria-label="Footer">
+      <a href="../erp/">Workflows</a>
+      <a href="../personas/">Examples</a>
+      <a href="../reference/">Reference</a>
+      <a href="../support/">Support</a>
+      <a href="./">Privacy</a>
+      <a href="../contributors/">Contributors</a>
+      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      <a href="../#get">Download</a>
+    </nav>
+  </div>
 </footer>
 </body>
 </html>

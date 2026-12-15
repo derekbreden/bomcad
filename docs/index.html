@@ -3,1052 +3,437 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad · One workspace for CAD, BOM, Books, and Sales</title>
-<meta name="description" content="One local-first workspace for CAD, BOM &amp; Stock, Books, and Sales — backed by open SQLite files on your computer, desktop downloads for Mac and Windows, live 3D models, double-entry books, and 62 draft-only AI agent tools.">
-<meta property="og:title" content="bomcad · One workspace for CAD, BOM, Books, and Sales">
-<meta property="og:description" content="Start with CAD, BOM &amp; Stock, Books, or Sales — everything stays in one open SQLite file on your computer with zero subscription lock-in.">
-<meta property="og:image" content="https://bomcad.com/images/erp/fl-books-checkbook.webp">
-<meta property="og:image:alt" content="Bomcad Studio showing clean front-line Checkbook &amp; Bank, Parts &amp; Stock, Sales Orders, and 3D CAD inside one open local SQLite workspace">
+<title>Bomcad · Books, operations, and 3D assemblies in one local app</title>
+<meta name="description" content="Built for small manufacturers, farms, machine shops, and service trades. Keep accounting, orders, production, and 3D CAD assemblies in local files on your computer. Free under the MIT license.">
+<meta property="og:title" content="Bomcad · Books, operations, and 3D assemblies in one local app">
+<meta property="og:description" content="Accounting, production planning, customer orders, issue tracking, and 3D assembly inspection for macOS, Windows, and self-hosted teams.">
+<meta property="og:image" content="https://bomcad.com/images/app/books-checkbook-light.webp">
 <link rel="icon" href="brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="brand/favicon-180.png">
-<link rel="stylesheet" href="site.css?v=7">
-<link rel="stylesheet" href="erp-workflows.css?v=6">
-<script type="module" src="erp-workflows.js?v=6"></script>
+<link rel="stylesheet" href="site.css">
 </head>
-<body class="home">
+<body>
 <a class="skip" href="#content">Skip to content</a>
+
 <header class="site">
   <div class="bar">
-    <a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">bomcad home</span></a>
+    <a class="brand" href="./"><img src="brand/mark.svg" width="22" height="22" alt=""><svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-20 20 3534 810" width="88" height="20" aria-hidden="true"><g fill="currentColor"><rect x="0.0" y="40.0" width="88.0" height="760.0"/><path fill-rule="evenodd" d="M0.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M54.0,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><path fill-rule="evenodd" d="M578.0,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M666.0,540.0 a170.0,196.0 0 1,0 340.0,0 a170.0,196.0 0 1,0 -340.0,0 Z"/><rect x="1156.0" y="280.0" width="88.0" height="520.0"/><rect x="1464.0" y="426.0" width="88.0" height="374.0"/><rect x="1772.0" y="426.0" width="88.0" height="374.0"/><path d="M1156.0,430.0 A198.0,160.0 0 0,1 1552.0,430.0 L1464.0,430.0 A127.0,86.0 0 0,0 1210.0,430.0 Z"/><path d="M1464.0,430.0 A198.0,160.0 0 0,1 1860.0,430.0 L1772.0,430.0 A127.0,86.0 0 0,0 1518.0,430.0 Z"/><path d="M2302.6,316.3 A244.0,270.0 0 1,0 2302.6,763.7 L2302.6,634.6 A156.0,196.0 0 1,1 2302.6,445.4 Z"/><path fill-rule="evenodd" d="M2447.6,540.0 a234.0,270.0 0 1,0 468.0,0 a234.0,270.0 0 1,0 -468.0,0 Z M2535.6,540.0 a163.0,196.0 0 1,0 326.0,0 a163.0,196.0 0 1,0 -326.0,0 Z"/><rect x="2827.6" y="280.0" width="88.0" height="520.0"/><path fill-rule="evenodd" d="M2977.6,540.0 a258.0,270.0 0 1,0 516.0,0 a258.0,270.0 0 1,0 -516.0,0 Z M3065.6,540.0 a187.0,196.0 0 1,0 374.0,0 a187.0,196.0 0 1,0 -374.0,0 Z"/><rect x="3405.6" y="40.0" width="88.0" height="760.0"/></g></svg><span class="visually-hidden">Bomcad home</span></a>
+    <a class="mobile-dl" href="#get">Download</a>
     <nav aria-label="Site">
-      <a href="#why">Why bomcad?</a>
-      <a href="erp/">ERP</a>
-      <a href="personas/">Personas</a>
+      <a href="erp/">Workflows</a>
+      <a href="personas/">Examples</a>
       <a href="reference/">Reference</a>
       <a href="support/">Support</a>
       <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      <a class="nav-cta" href="#get">Download</a>
     </nav>
   </div>
 </header>
 
 <main id="content">
-  <section class="hero-doors" id="doors" aria-labelledby="top">
-    <div class="wrap" id="doors-showcase">
-      <div class="hero-doors-head">
-        <div class="hero-doors-copy">
-          <p class="erp-eyebrow">100% private on your computer · Free &amp; open source · Mac, Windows, Web &amp; Phone</p>
-          <h1 id="top">One workspace for <span>CAD, BOM, Books, and Sales.</span></h1>
-          <p class="hero-doors-lead">Start with the piece your team needs today — everything stays in one open file on your computer with zero subscription lock-in.</p>
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap">
+      <div class="hero-copy">
+        <p class="eyebrow">Open source · Works offline</p>
+        <h1 id="hero-title">Books, operations, and 3D&nbsp;assemblies<br class="desktop-br"> in one local app.</h1>
+        <p class="lead">Built for small manufacturers, farms, machine shops, and service trades. Keep accounting, orders, production, and 3D CAD files on your own computer with no cloud subscription. Start with one area and enable the rest when you need them.</p>
+        <div class="hero-actions">
+          <a class="button" href="#get">Download Bomcad</a>
+          <a class="button quiet" href="erp/">Explore workflows</a>
         </div>
-        <div class="hero-doors-actions">
-          <a class="button" href="#get">Download for Mac &amp; Windows</a>
-          <a class="more" href="#site" id="try-model">Try the 3D model</a>
-          <a class="more" href="personas/">Read the Personas</a>
-        </div>
+        <p class="hero-note">Free under the MIT license · macOS (Apple Silicon), Windows 64-bit, or self-hosted from source.</p>
       </div>
 
-      <div class="door-grid" role="tablist" aria-label="Choose where you want to start in Bomcad">
-        <button type="button" class="door-card" role="tab" id="door-tab-cad" data-door="cad" aria-controls="door-panel-cad" aria-selected="true">
-          <span class="door-thumb">
-            <img src="images/erp/fl-cad-3d-stage.webp" width="1440" height="900" fetchpriority="high"
-                 alt="Bomcad Parts &amp; 3D Studio Stage showing pump-mount.mesh with dual inch and millimeter measurements">
-          </span>
-          <span class="door-meta">
-            <span class="door-title-row">
-              <span class="door-name">CAD</span>
-              <span class="door-pill">3D &amp; Costing</span>
-            </span>
-            <span class="door-desc">3D parts, measurements &amp; print costing</span>
-          </span>
-        </button>
+      <div class="showcase" aria-label="Product screenshots">
+        <div class="showcase-bar">
+          <div class="showcase-tabs" role="tablist" aria-label="Choose a screen">
+            <button type="button" class="showcase-tab" role="tab" id="tab-books" aria-selected="true" data-shot="books">Books</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-planning" aria-selected="false" tabindex="-1" data-shot="planning">Planning</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-sales" aria-selected="false" tabindex="-1" data-shot="sales">Sales &amp; Orders</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-cad" aria-selected="false" tabindex="-1" data-shot="cad">Parts &amp; 3D</button>
+            <button type="button" class="showcase-tab" role="tab" id="tab-issues" aria-selected="false" tabindex="-1" data-shot="issues">Issues</button>
+          </div>
+        </div>
 
-        <button type="button" class="door-card" role="tab" id="door-tab-bom" data-door="bom" aria-controls="door-panel-bom" aria-selected="false" tabindex="-1">
-          <span class="door-thumb">
-            <img src="images/erp/fl-bom-stock-shelf.webp" width="1440" height="900" fetchpriority="high"
-                 alt="Bomcad Parts &amp; Stock on Shelf showing On Hand, On Order, Reorder points, and 1-click Receive, Adjust, and Order">
-          </span>
-          <span class="door-meta">
-            <span class="door-title-row">
-              <span class="door-name">BOM &amp; Stock</span>
-              <span class="door-pill">Shelf &amp; POs</span>
-            </span>
-            <span class="door-desc">Parts on shelf, stock &amp; purchasing</span>
-          </span>
-        </button>
-
-        <button type="button" class="door-card" role="tab" id="door-tab-books" data-door="books" aria-controls="door-panel-books" aria-selected="false" tabindex="-1">
-          <span class="door-thumb">
-            <img src="images/erp/fl-books-checkbook.webp" width="1440" height="900" fetchpriority="high"
-                 alt="Bomcad Checkbook &amp; Bank showing 1100 Farm Checking with $58,754.18 running balance, Write Check, Record Deposit, and Transfer">
-          </span>
-          <span class="door-meta">
-            <span class="door-title-row">
-              <span class="door-name">Books</span>
-              <span class="door-pill">Checkbook &amp; Tax</span>
-            </span>
-            <span class="door-desc">Checkbook, bills, invoices &amp; taxes</span>
-          </span>
-        </button>
-
-        <button type="button" class="door-card" role="tab" id="door-tab-sales" data-door="sales" aria-controls="door-panel-sales" aria-selected="false" tabindex="-1">
-          <span class="door-thumb">
-            <img src="images/erp/fl-sales-orders-top.webp" width="1440" height="900" fetchpriority="high"
-                 alt="Bomcad Sales Orders &amp; Quotes showing open orders, requested ship dates, 1-click Ship and Edit, and plain-English blocker banners">
-          </span>
-          <span class="door-meta">
-            <span class="door-title-row">
-              <span class="door-name">Sales</span>
-              <span class="door-pill">Orders &amp; 3D CPQ</span>
-            </span>
-            <span class="door-desc">Quotes, multi-line orders &amp; 3D options</span>
-          </span>
-        </button>
+        <figure style="margin:0">
+          <div class="frame">
+            <picture id="showcase-picture">
+              <source id="showcase-src-mobile-dark" media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/books-mobile-dark.webp">
+              <source id="showcase-src-mobile-light" media="(max-width: 40rem)" srcset="images/app/books-mobile-light.webp">
+              <source id="showcase-src-dark" media="(prefers-color-scheme: dark)" srcset="images/app/books-checkbook-dark.webp">
+              <img id="showcase-img" src="images/app/books-checkbook-light.webp" width="1600" height="1000" fetchpriority="high"
+                   alt="Bomcad Books workspace for Cedar Ridge Orchard showing double-entry accounts, running balances, and cash-basis CPA reports.">
+            </picture>
+          </div>
+          <figcaption class="showcase-caption">
+            <span id="showcase-desc">Everyday cash flow, split settlements, and cash or accrual CPA reports in one double-entry ledger.</span>
+            <a class="text-link" id="showcase-link" href="erp/#books">Books workflows →</a>
+          </figcaption>
+        </figure>
       </div>
+    </div>
+  </section>
 
-      <div class="door-stage" id="door-stage">
-        <!-- Doorway 1: CAD -->
-        <article class="door-panel" id="door-panel-cad" role="tabpanel" aria-labelledby="door-tab-cad">
-          <div class="door-copy">
-            <p class="door-kicker">What you open every morning · CAD</p>
-            <h2>Inspect 3D parts, quote CNC &amp; prints, and tie straight to stock.</h2>
-            <ul class="door-outcomes">
-              <li>Orbit <code>.mesh</code>, <code>.glb</code>, <code>.stl</code>, <code>.step</code>, and <code>.3mf</code> assemblies in WebGL2 with dual <strong>in + mm</strong> dimensions always legible in the right-side Properties Inspector.</li>
-              <li>Check Haas/Fanuc <code>.nc</code> G-code toolpaths, STEP part DFM, and additive 3D print costing directly against your CAD model SHA-256.</li>
-              <li>Move seamlessly from any engineered part straight into live shelf counts, reorder points, and supplier POs without re-typing part numbers.</li>
-            </ul>
-            <div class="door-actions">
-              <a class="button" href="#get">Download Desktop App</a>
-              <a class="more" href="#site">Try the live 3D model below</a>
-            </div>
-          </div>
-          <figure class="door-media">
-            <a class="door-shot" data-door-link href="images/erp/fl-cad-3d-stage.webp" title="View Parts &amp; 3D Studio Stage at full size">
-              <img data-door-img src="images/erp/fl-cad-3d-stage.webp" width="1440" height="900"
-                   alt="Bomcad Parts &amp; 3D Studio Stage showing pump-mount.mesh (6 solids, 10,400 tris) with Select, Pick Face/Edge, X-Ray, and dual in/mm bounds in the Properties Inspector.">
-            </a>
-            <figcaption class="door-shot-bar">
-              <span><strong data-door-cap-title>Parts &amp; 3D Stage</strong><span data-door-cap-text>Inspect 6-solid assemblies with dual in + mm bounds and SHA-256 always visible in the right-side Properties Inspector.</span></span>
-              <a data-door-full href="images/erp/fl-cad-3d-stage.webp">Full size ↗</a>
-            </figcaption>
-            <p class="door-steps-label">And when you grow, it keeps going…</p>
-            <div class="door-steps" role="group" aria-label="CAD workflow progression">
-              <button type="button" class="door-step-btn" aria-pressed="true"
-                      data-step-src="images/erp/fl-cad-3d-stage.webp"
-                      data-step-title="Parts &amp; 3D Stage"
-                      data-step-text="Inspect 6-solid assemblies with dual in + mm bounds and SHA-256 always visible in the right-side Properties Inspector."
-                      data-step-alt="Bomcad Parts &amp; 3D Studio Stage showing pump-mount.mesh (6 solids, 10,400 tris) with dual inch and millimeter bounds in the Properties Inspector.">
-                <span class="door-step-num">1 · Everyday Screen</span>
-                <span class="door-step-title">Parts &amp; 3D Stage</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-cad-print-cost.webp"
-                      data-step-title="CNC &amp; 3D Print Costing"
-                      data-step-text="Analyze Haas/Fanuc NC toolpaths against your CAD digest, inspect STEP DFM, or switch to Additive / 3D Print costing on the same file."
-                      data-step-alt="Bomcad CNC &amp; G-Code Analysis showing Haas VF-4SS NC source, bounding box in inches and millimeters, CAD SHA-256 check, and Additive / 3D Print tab.">
-                <span class="door-step-num">2 · Daily Flow</span>
-                <span class="door-step-title">CNC &amp; Print Costing</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-bom-stock-shelf.webp"
-                      data-step-title="Live Stock &amp; Reordering"
-                      data-step-text="Every engineered part connects straight to on-shelf inventory, incoming POs, and 1-click supplier reorders."
-                      data-step-alt="Bomcad Parts &amp; Stock on Shelf showing On Hand, On Order, Reorder points, unit cost, and shelf value in the right-side Properties Inspector.">
-                <span class="door-step-num">3 · As you grow…</span>
-                <span class="door-step-title">Parts &amp; Stock on Shelf</span>
-              </button>
-            </div>
-          </figure>
+  <section class="band band--rule" aria-labelledby="areas-title">
+    <div class="wrap">
+      <div class="band-head">
+        <p class="eyebrow">One shared database</p>
+        <h2 id="areas-title">Three workspace areas built on the same company records.</h2>
+        <p>Every part, customer order, shop job, and journal entry shares one database file. Turn on only the areas your business uses so unused menus stay out of the way.</p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <h3>Books</h3>
+          <p>Run daily bookkeeping from a checkbook register, import bank CSV statements, track invoices, bills, and equipment loans, and switch statements between cash and accrual for your CPA.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#books">Books workflows →</a></div>
         </article>
-
-        <!-- Doorway 2: BOM & Stock -->
-        <article class="door-panel" id="door-panel-bom" role="tabpanel" aria-labelledby="door-tab-bom" hidden>
-          <div class="door-copy">
-            <p class="door-kicker">What you open every morning · BOM &amp; Stock</p>
-            <h2>See what’s on the shelf, order what’s low, and run shop jobs.</h2>
-            <ul class="door-outcomes">
-              <li>Scan a clean 6-column <strong>Parts &amp; Stock on Shelf</strong> table (Part &amp; SKU, On Hand, On Order, Reorder, Status) with 1-click Receive, Adjust, and Order buttons.</li>
-              <li>Create supplier Purchase Orders for stock parts, shop supplies, or outside services with promise dates, requisitions, and 1-click receiving.</li>
-              <li>Release Shop Work Orders with due dates, Setup/Run or unattended spindle clocking, component kitting, and live quoted-vs-actual job costing.</li>
-            </ul>
-            <div class="door-actions">
-              <a class="button" href="#get">Download Desktop App</a>
-              <a class="more" href="erp/">Explore full Operations tour</a>
-            </div>
-          </div>
-          <figure class="door-media">
-            <a class="door-shot" data-door-link href="images/erp/fl-bom-stock-shelf.webp" title="View Parts &amp; Stock on Shelf at full size">
-              <img data-door-img src="images/erp/fl-bom-stock-shelf.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Parts &amp; Stock on Shelf showing 4 active parts tracked in a clean 6-column table with On Hand, On Order, Reorder, Status, and Receive/Adjust/Order buttons.">
-            </a>
-            <figcaption class="door-shot-bar">
-              <span><strong data-door-cap-title>Parts &amp; Stock on Shelf</strong><span data-door-cap-text>Plain-English shelf counts, incoming POs, reorder alerts, and exact unit shelf value in the Properties Inspector.</span></span>
-              <a data-door-full href="images/erp/fl-bom-stock-shelf.webp">Full size ↗</a>
-            </figcaption>
-            <p class="door-steps-label">And when you grow, it keeps going…</p>
-            <div class="door-steps" role="group" aria-label="BOM and Stock workflow progression">
-              <button type="button" class="door-step-btn" aria-pressed="true"
-                      data-step-src="images/erp/fl-bom-stock-shelf.webp"
-                      data-step-title="Parts &amp; Stock on Shelf"
-                      data-step-text="Plain-English shelf counts, incoming POs, reorder alerts, and exact unit shelf value in the Properties Inspector."
-                      data-step-alt="Bomcad Parts &amp; Stock on Shelf showing 4 active parts tracked with On Hand, On Order, Reorder, Status, and Receive/Adjust/Order actions.">
-                <span class="door-step-num">1 · Everyday Screen</span>
-                <span class="door-step-title">Stock on Shelf</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-ops-purchasing.webp"
-                      data-step-title="Purchasing &amp; Purchase Orders"
-                      data-step-text="Track open supplier POs ($1,920.00 promise 2026-12-20), requisitions, and 1-click Receive, Reschedule, or Cancel actions."
-                      data-step-alt="Bomcad Purchasing &amp; Purchase Orders showing open PO-MH-5001 from Great Lakes Forgings GmbH with Receive, Reschedule, and Cancel buttons.">
-                <span class="door-step-num">2 · Daily Flow</span>
-                <span class="door-step-title">Purchasing &amp; POs</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-ops-workorders.webp"
-                      data-step-title="Work Orders &amp; Shop Floor"
-                      data-step-text="Kit materials, clock Setup/Run or unattended spindle time, complete work orders, and review quoted vs. actual job cost live."
-                      data-step-alt="Bomcad Work Orders &amp; Shop showing WO-MH-3001 with Setup/Run clocking, Kit, Edit Components, Complete, and Quoted-vs-Actual Job Costing Sheet.">
-                <span class="door-step-num">3 · As you grow…</span>
-                <span class="door-step-title">Work Orders &amp; Shop</span>
-              </button>
-            </div>
-          </figure>
+        <article class="card">
+          <h3>Operations</h3>
+          <p>Tie inventory, material planning, customer orders, shop work orders, quality holds, and team issues together so shortages and shipment blockers surface before delivery slips.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#planning">Operations workflows →</a></div>
         </article>
-
-        <!-- Doorway 3: Books -->
-        <article class="door-panel" id="door-panel-books" role="tabpanel" aria-labelledby="door-tab-books" hidden>
-          <div class="door-copy">
-            <p class="door-kicker">What you open every morning · Books</p>
-            <h2>Plain-English checkbook and double-entry books you own outright.</h2>
-            <ul class="door-outcomes">
-              <li>Work in a calm Books-focused shell with a chronological running checkbook register, <strong>+ Write Check</strong>, <strong>+ Record Deposit</strong>, <strong>+ Transfer</strong>, and OFX/QBO/CSV bank import.</li>
-              <li>Browse all 69 Chart of Accounts rows with live balances, Schedule F tax lines, and 1-click <strong>View Register →</strong> straight into the General Ledger.</li>
-              <li>Flip live between Cash and Accrual Profit &amp; Loss, save a local <code>.tar.gz</code> backup, and export a 1-click <strong>Download CPA .zip</strong> package.</li>
-            </ul>
-            <div class="door-actions">
-              <a class="button" href="#get">Download Desktop App</a>
-              <a class="more" href="#platform">See 390px phone checkbook</a>
-            </div>
-          </div>
-          <figure class="door-media">
-            <a class="door-shot" data-door-link href="images/erp/fl-books-checkbook.webp" title="View Checkbook &amp; Bank Register at full size">
-              <img data-door-img src="images/erp/fl-books-checkbook.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Books Checkbook &amp; Bank for Cedar Ridge Orchard &amp; Cider Mill LLC showing 1100 Farm Checking with $58,754.18 running balance, + Write Check, + Record Deposit, and + Transfer.">
-            </a>
-            <figcaption class="door-shot-bar">
-              <span><strong data-door-cap-title>Checkbook &amp; Bank Register</strong><span data-door-cap-text>1100 Farm Checking ($58,754.18 running balance), quick checks, deposits, transfers, and bank import — zero manufacturing clutter.</span></span>
-              <a data-door-full href="images/erp/fl-books-checkbook.webp">Full size ↗</a>
-            </figcaption>
-            <p class="door-steps-label">And when you grow, it keeps going…</p>
-            <div class="door-steps" role="group" aria-label="Books workflow progression">
-              <button type="button" class="door-step-btn" aria-pressed="true"
-                      data-step-src="images/erp/fl-books-checkbook.webp"
-                      data-step-title="Checkbook &amp; Bank Register"
-                      data-step-text="1100 Farm Checking ($58,754.18 running balance), quick checks, deposits, transfers, and bank import — zero manufacturing clutter."
-                      data-step-alt="Bomcad Books Checkbook &amp; Bank showing 1100 Farm Checking with $58,754.18 running balance and Write Check, Record Deposit, Transfer actions.">
-                <span class="door-step-num">1 · Everyday Screen</span>
-                <span class="door-step-title">Checkbook Register</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-books-coa.webp"
-                      data-step-title="Chart of Accounts (69)"
-                      data-step-text="Live account balances, Schedule F tax lines, instant Asset/Liability/Equity/Revenue/Expense filters, and 1-click View Register."
-                      data-step-alt="Bomcad Chart of Accounts showing 69 accounts with live balances, Schedule F tax lines, + Add Account, and View Register buttons.">
-                <span class="door-step-num">2 · Daily Flow</span>
-                <span class="door-step-title">Chart of Accounts</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-books-pnl.webp"
-                      data-step-title="Cash-Basis P&amp;L &amp; CPA Pack"
-                      data-step-text="Clean Cash vs. Accrual Profit &amp; Loss ($24,083.00 revenue, $17,872.43 net cash income) with Backup (.tar.gz) and Download CPA .zip."
-                      data-step-alt="Bomcad Cash-Basis Profit &amp; Loss showing $24,083.00 total revenue, $6,210.57 operating expenses, $17,872.43 net cash income, Backup (.tar.gz), and Download CPA .zip.">
-                <span class="door-step-num">3 · As you grow…</span>
-                <span class="door-step-title">Cash P&amp;L &amp; CPA .zip</span>
-              </button>
-            </div>
-          </figure>
-        </article>
-
-        <!-- Doorway 4: Sales -->
-        <article class="door-panel" id="door-panel-sales" role="tabpanel" aria-labelledby="door-tab-sales" hidden>
-          <div class="door-copy">
-            <p class="door-kicker">What you open every morning · Sales</p>
-            <h2>Quote custom options, track multi-line orders, and spot blockers early.</h2>
-            <ul class="door-outcomes">
-              <li>Review open orders, unshipped backlog (<code>$17,700.00</code>), requested ship dates, and customer POs with 1-click <strong>Ship</strong> and <strong>Edit</strong> actions.</li>
-              <li>Catch missing addresses, credit holds, and stock shortfalls immediately in plain-English <strong>Sales</strong> and <strong>Operations</strong> banners with internal escalation notes.</li>
-              <li>Configure 3D product options with automatic fit checks, live unit pricing &amp; margin (<code>34.6%</code>), and 1-click <strong>Create Order from Configuration</strong>.</li>
-            </ul>
-            <div class="door-actions">
-              <a class="button" href="#get">Download Desktop App</a>
-              <a class="more" href="erp/#beyond-sap">Try live 3D Configurator</a>
-            </div>
-          </div>
-          <figure class="door-media">
-            <a class="door-shot" data-door-link href="images/erp/fl-sales-orders-top.webp" title="View Sales Orders &amp; Quotes at full size">
-              <img data-door-img src="images/erp/fl-sales-orders-top.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Sales Orders &amp; Quotes showing open orders, $17,700.00 unshipped backlog, 1-click Ship and Edit controls, and plain-English department blocker banners.">
-            </a>
-            <figcaption class="door-shot-bar">
-              <span><strong data-door-cap-title>Sales Orders &amp; Quotes</strong><span data-door-cap-text>Open orders ($17,700.00 backlog), customer POs, ship readiness, and instant Order Summary in the Properties Inspector.</span></span>
-              <a data-door-full href="images/erp/fl-sales-orders-top.webp">Full size ↗</a>
-            </figcaption>
-            <p class="door-steps-label">And when you grow, it keeps going…</p>
-            <div class="door-steps" role="group" aria-label="Sales workflow progression">
-              <button type="button" class="door-step-btn" aria-pressed="true"
-                      data-step-src="images/erp/fl-sales-orders-top.webp"
-                      data-step-title="Sales Orders &amp; Quotes"
-                      data-step-text="Open orders ($17,700.00 backlog), customer POs, ship readiness, and instant Order Summary in the Properties Inspector."
-                      data-step-alt="Bomcad Sales Orders &amp; Quotes showing open orders, requested ship dates, Ship and Edit controls, and plain-English blocker alerts.">
-                <span class="door-step-num">1 · Everyday Screen</span>
-                <span class="door-step-title">Sales Orders</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-sales-orders.webp"
-                      data-step-title="Order Detail, Blockers &amp; Notes"
-                      data-step-text="Multi-line stock availability, plain-English Sales &amp; Operations blockers with cross-plant hints, partner credit limits, and escalation notes."
-                      data-step-alt="Bomcad Sales Order Detail showing line items, Short stock badges, cross-plant availability hints, partner credit limits, and Operations escalation note.">
-                <span class="door-step-num">2 · Daily Flow</span>
-                <span class="door-step-title">Blockers &amp; Notes</span>
-              </button>
-              <button type="button" class="door-step-btn" aria-pressed="false"
-                      data-step-src="images/erp/fl-sales-configurator.webp"
-                      data-step-title="3D Variant Configurator"
-                      data-step-text="All 6 geometry fit checks passed live — $4,490.00 unit price, 34.6% gross margin, and 1-click Create Order from Configuration."
-                      data-step-alt="Bomcad 3D Variant Configurator showing 3D Fit &amp; Product Rules Passed, $4,490.00 unit price, 34.6% margin, and Create Order from Configuration button.">
-                <span class="door-step-num">3 · As you grow…</span>
-                <span class="door-step-title">3D Configurator</span>
-              </button>
-            </div>
-          </figure>
+        <article class="card">
+          <h3>Engineering</h3>
+          <p>Inspect STEP, 3MF, glTF, STL, and OBJ assemblies next to multi-level bills of materials, fit clearances, G-code print estimates, and formal revision changes.</p>
+          <div class="card-foot"><a class="text-link" href="erp/#cad">Engineering workflows →</a></div>
         </article>
       </div>
     </div>
   </section>
 
-  <section class="home-personas-band" id="personas" aria-labelledby="home-personas-title">
+  <section class="band band--sunk" aria-labelledby="deployment-title">
     <div class="wrap">
-      <header class="home-personas-head">
+      <div class="band-head">
+        <p class="eyebrow">Single computer or office team</p>
+        <h2 id="deployment-title">Use the desktop app solo, or host one server for a team.</h2>
+        <p>Both store each company in its own local workspace folder on disk, with no cloud subscription.</p>
+      </div>
+      <div class="grid-2">
+        <article class="card">
+          <h3>Desktop app (one person)</h3>
+          <ul class="card-list">
+            <li><strong>No sign-in required:</strong> install the Mac or Windows app and open your company workspaces directly on your computer (stored in your standard app-data folder, outside iCloud Drive or OneDrive).</li>
+            <li><strong>Portable backups &amp; restore:</strong> click <strong>Download backup</strong> in the status bar to save a <code>.tar.gz</code> archive (SQLite database, uploaded CAD files, Drawings &amp; Vault records, and attachments). Restore anytime under <strong>Books → Reports &amp; CPA → Year-end close → Restore backup</strong> (a safety snapshot is saved automatically first).</li>
+            <li><strong>Standalone CAD folders:</strong> back up any separate 3D project folders on your drive with your usual Mac or Windows backup.</li>
+          </ul>
+          <div class="card-foot"><a class="text-link" href="#get">Desktop installers →</a></div>
+        </article>
+        <article class="card">
+          <h3>Shared office server (small teams)</h3>
+          <ul class="card-list">
+            <li><strong>Role-based browser access:</strong> build the <code>bomcad</code> CLI from source on one host so teammates sign in from a browser as Admin, Accountant (Books), Operations, Sales, or Engineer.</li>
+            <li><strong>Backups &amp; restore:</strong> Admins and Accountants can export per-company <code>.tar.gz</code> archives, and Admins can restore them under <strong>Books → Reports &amp; CPA → Year-end close</strong>. Stop <code>bomcad serve</code> before copying the server workspace directory directly so the SQLite database stays consistent.</li>
+            <li><strong>Network safety:</strong> the built-in server speaks plain HTTP on port <code>3480</code>. Keep it bound to <code>127.0.0.1</code> behind a TLS reverse proxy (such as Caddy or nginx), or bind it to a WireGuard/Tailscale VPN address (<code>--host &lt;vpn-ip&gt;</code>) rather than exposing plain HTTP on your office network or the internet. Best set up by someone comfortable with a terminal and proxy or VPN.</li>
+          </ul>
+          <div class="card-foot"><a class="text-link" href="reference/server-api/">Local HTTP &amp; OData API →</a></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" aria-labelledby="onboarding-title">
+    <div class="wrap">
+      <div class="band-head">
+        <p class="eyebrow">First launch</p>
+        <h2 id="onboarding-title">Pick a sample company or start fresh.</h2>
+        <p>Open Bomcad to explore one of five editable sample companies or create a clean workspace for your own business.</p>
+      </div>
+      <div class="facts-row">
         <div>
-          <p class="erp-eyebrow">4-Round Live-Tested Personas · All 4 Verified Ecstatic</p>
-          <h2 id="home-personas-title">Meet the people holding bomcad accountable.</h2>
-          <p class="lead">Four real-world veterans tested the live app across four fresh-eyes rounds — publishing each person's biggest remaining complaint, deep capabilities that are easy to miss on day one, real walkthrough captures, and kitchen-table verdicts.</p>
+          <strong>One folder per company</strong>
+          <p>Keep separate businesses isolated on disk so each can be backed up, archived, or moved independently.</p>
         </div>
-        <a class="more" href="personas/">Read all four dossiers</a>
-      </header>
+        <div>
+          <strong>Editable sample data</strong>
+          <p>Test farm bookkeeping, hardware 3D and BOMs, CNC quality, route billing, or multi-plant planning before importing your own records.</p>
+        </div>
+        <div>
+          <strong>Grow into more areas</strong>
+          <p>Start with Books or Engineering alone, then turn on Operations tools from the sidebar whenever your team needs them.</p>
+        </div>
+      </div>
+      <figure id="onboarding-shot" style="margin:0">
+        <div class="frame">
+          <picture>
+            <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/onboarding-mobile-dark.webp">
+            <source media="(max-width: 40rem)" srcset="images/app/onboarding-mobile-light.webp">
+            <source media="(prefers-color-scheme: dark)" srcset="images/app/onboarding-dark.webp">
+            <img src="images/app/onboarding-light.webp" width="1600" height="1000" loading="lazy"
+                 alt="Bomcad Start Your Workspace screen showing blank business templates and five built-in sample companies.">
+          </picture>
+        </div>
+        <figcaption class="showcase-caption">
+          <span>Switch between sample companies and your own business anytime from the workspace switcher.</span>
+          <a class="text-link" href="personas/">Preview the sample companies →</a>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
 
-      <div class="home-personas-grid">
-        <a class="home-persona-card" href="personas/#jerry">
-          <div class="hp-top">
-            <img src="images/personas/portrait-jerry.webp" width="56" height="56" loading="lazy" alt="Portrait of Jerry, retired farm tax preparer">
-            <div>
-              <strong>Jerry</strong>
-              <span>Retired Farm Tax Preparer · PcMars &amp; QuickBooks</span>
-              <span class="hp-verdict">✓ Ecstatic · 4 rounds live</span>
-            </div>
-          </div>
-          <div class="hp-complaint">
-            <small>Biggest remaining complaint</small>
-            <h3>Shoebox Photo OCR</h3>
-            <p>v2.0.1 Mac .dmg &amp; Windows .exe/.msi installers are live, alongside PcMars $/acre P&amp;L &amp; 19-file CPA .zip — next wish is offline OCR on phone photos.</p>
-          </div>
-          <span class="hp-link">Open Jerry's full dossier →</span>
-        </a>
-
-        <a class="home-persona-card" href="personas/#austin">
-          <div class="hp-top">
-            <img src="images/personas/portrait-austin.webp" width="56" height="56" loading="lazy" alt="Portrait of Austin, MRP controller">
-            <div>
-              <strong>Austin</strong>
-              <span>MRP Controller · SAP Material Master &amp; Production Orders</span>
-              <span class="hp-verdict">✓ Ecstatic · 4 rounds live</span>
-            </div>
-          </div>
-          <div class="hp-complaint">
-            <small>Biggest remaining complaint</small>
-            <h3>Auto-Send EDI</h3>
-            <p>Rush CM25 preemption, 24-field MM02, COHV, Non-Stock WIP &amp; ECO→WO cutover all work live — next wish is automated supplier EDI.</p>
-          </div>
-          <span class="hp-link">Open Austin's full dossier →</span>
-        </a>
-
-        <a class="home-persona-card" href="personas/#shari">
-          <div class="hp-top">
-            <img src="images/personas/portrait-shari.webp" width="56" height="56" loading="lazy" alt="Portrait of Shari, sales manager">
-            <div>
-              <strong>Shari</strong>
-              <span>Sales Manager · SAP Sales Orders, CRM &amp; Configurator</span>
-              <span class="hp-verdict">✓ Ecstatic · 4 rounds live</span>
-            </div>
-          </div>
-          <div class="hp-complaint">
-            <small>Biggest remaining complaint</small>
-            <h3>Inbox &amp; CRM Sync</h3>
-            <p>Unified V.02, VKM3 RBAC, Customer 360, CO09 ATP, VK11 &amp; live 3D CPQ all click — next wish is native Outlook/Gmail email logging.</p>
-          </div>
-          <span class="hp-link">Open Shari's full dossier →</span>
-        </a>
-
-        <a class="home-persona-card" href="personas/#kelly">
-          <div class="hp-top">
-            <img src="images/personas/portrait-kelly.webp" width="56" height="56" loading="lazy" alt="Portrait of Kelly, engineering manager">
-            <div>
-              <strong>Kelly</strong>
-              <span>Engineering Manager · SAP PLM, JIRA, SolidWorks &amp; PDM</span>
-              <span class="hp-verdict">✓ Ecstatic · 4 rounds live</span>
-            </div>
-          </div>
-          <div class="hp-complaint">
-            <small>Biggest remaining complaint</small>
-            <h3>Native CAD Plug-In</h3>
-            <p>CCB workflows with SLA rules, PDM immutability, all-pairs clash scan &amp; QA→CAPA→ECO hold — next wish is a 1-click SolidWorks ribbon.</p>
-          </div>
-          <span class="hp-link">Open Kelly's full dossier →</span>
-        </a>
+  <section id="site" class="band band--sunk" aria-labelledby="viewer-title">
+    <div class="wrap split">
+      <div>
+        <p class="eyebrow">3D inspection</p>
+        <h2 id="viewer-title">Inspect 3D assemblies in your browser or desktop app.</h2>
+        <p class="soft" style="margin-top:0.75rem">Bomcad imports solid STEP files and loads 3MF, glTF, STL, and OBJ models locally, measures dimensions in inches or millimeters, checks clearance between mating parts, and reads print time and filament usage from G-code and 3MF files.</p>
+        <p class="soft">Click <strong>Explore 3D assembly</strong> to orbit the sample SP&#8209;UNIT&#8209;01 Ranch Water Monitor (pump, bracket, base, and cover) right in your browser, or pick any face or edge to inspect its measurements.</p>
+        <p style="margin-top:1.2rem"><a class="text-link" href="reference/viewer/">Web viewer documentation →</a></p>
+      </div>
+      <div>
+        <div class="viewer-box" id="viewer-box">
+          <picture class="viewer-poster-wrap">
+            <source media="(prefers-color-scheme: dark)" srcset="images/viewer-poster-dark.webp">
+            <img class="viewer-poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy"
+                 alt="3D preview of the sample SP-UNIT-01 Ranch Water Monitor assembly.">
+          </picture>
+          <button type="button" class="viewer-trigger" id="viewer-trigger"><span>Explore 3D assembly</span></button>
+          <button type="button" class="viewer-done" id="viewer-done" hidden>Done</button>
+        </div>
+        <div class="viewer-readout" id="viewer-readout" hidden>
+          <code id="pick-line"></code>
+          <button type="button" class="copy-btn" id="copy-pick">Copy coordinates</button>
+        </div>
+        <p class="viewer-error" id="viewer-error" role="status" aria-live="polite"></p>
       </div>
     </div>
   </section>
 
-  <section class="wrap why" id="why" aria-labelledby="look-title">
-    <header id="look">
-      <h2 id="look-title">Why use bomcad?</h2>
-      <p class="lead">You can feel when a part fits. Your agent can carry that decision through the whole project.</p>
-    </header>
-    <table aria-labelledby="look-title">
-      <thead>
-        <tr>
-          <th scope="col" id="folder">
-            <svg viewBox="0 0 32 32" aria-hidden="true">
-              <path fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M6 3L26 17 17 18 22 28 17.5 30 12.5 20 7 26Z"/>
-            </svg>
-            If you do this
-          </th>
-          <th scope="col" id="agent">
-            <svg viewBox="0 0 32 32" aria-hidden="true">
-              <path stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none" d="M4 7L13 16 4 25M17 25H28"/>
-            </svg>
-            and your agent does this
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td>Point to a bracket. “Thicken the foot from 4 mm to 6 mm.”</td>
-          <td>Measures the clearance (0.20 mm), re-estimates the print cost, and stages the update in <a href="#agents">Approvals</a> — or inspect the <button class="compare" popovertarget="bracket-change">3 mm vs 4 mm side-by-side</button>.</td>
-        </tr>
-        <tr>
-          <td>Try a connector in three openings. “This one fits.”</td>
-          <td>Uses that size for all ten sockets and shows you the <a href="#check">clearances</a>.</td>
-        </tr>
-        <tr>
-          <td>Approve the design. “Can I reuse this print file?”</td>
-          <td>Checks the slice against the model and flags any parts to <a href="#make">re-slice</a>.</td>
-        </tr>
-        <tr>
-          <td>Choose a clearer label for a port. “Call it Drain.”</td>
-          <td>Updates the label on the part, in the parts list and in the install guide.</td>
-        </tr>
-        <tr>
-          <td>Plan the next build. “What does it cost and what’s short?”</td>
-          <td>Prices the <a href="images/materials-1600.webp">bill of materials</a> ($52.62/build) against your stock and lists what to buy.</td>
-        </tr>
-        <tr>
-          <td>Show a customer how it all fits together.</td>
-          <td>Puts the <a href="#site">same 3D model</a> on your site for customers to explore.</td>
-        </tr>
-      </tbody>
-    </table>
-    <p class="handoff">Zero built-in AI chat boxes and zero LLM API keys inside Bomcad. Click any 3D part, face, invoice, or order so its exact IDs, dimensions, and balances appear in the always-on <strong>Properties Inspector</strong> — screenshot straight into Claude Code, Codex, Antigravity, or OpenCode, or connect live through our <strong>62-tool draft-only MCP plugin</strong>. <a class="more" href="#agents">See how AI agents connect safely</a></p>
-    <div id="bracket-change" popover role="dialog" aria-labelledby="change-title">
-      <header>
-        <h3 id="change-title">A thicker foot for the bracket</h3>
-        <button popovertarget="bracket-change" popovertargetaction="hide" aria-label="Close comparison" autofocus>
-          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4L14 14M14 4L4 14"/></svg>
-        </button>
-      </header>
-      <div class="pair">
-        <figure>
-          <img src="images/foot-3mm.png" width="480" height="360" alt="Side view of the screw resting on the original 3 mm bracket foot." loading="lazy">
-          <figcaption>3 mm foot</figcaption>
-        </figure>
-        <figure>
-          <img src="images/foot-4mm.png" width="480" height="360" alt="The thicker 4 mm foot raises the same screw by one millimeter." loading="lazy">
-          <figcaption>4 mm foot</figcaption>
-        </figure>
-      </div>
-      <p>The two screws sit <strong>1 mm higher</strong>. The pump still clears the bracket by <strong>0.20 mm</strong>.</p>
-    </div>
-  </section>
-
-  <section id="site" aria-labelledby="site-title">
-    <div class="wrap demo">
-      <div class="explain">
-        <h2 id="site-title">Take a closer look.</h2>
-        <p>Drag to rotate the pump mount. Select the bracket to see it through the other parts.</p>
-        <p>Switch to <strong>Pick</strong> and select any face or edge to reveal its exact coordinates and part ID — screenshot the stage with the Properties Inspector or paste the coordinates into your coding agent.</p>
-        <p><a class="more" href="reference/viewer/">Embed the viewer on your site</a></p>
-      </div>
-      <div id="viewer-box">
-        <img class="poster" src="images/viewer-poster.webp" width="1200" height="800" loading="lazy"
-             alt="The sample pump mounted to its bracket beneath a vented cover.">
-        <button class="viewer-gate" type="button" hidden><span>Explore in 3D</span></button>
-        <button class="viewer-done" type="button" hidden>Done</button>
-      </div>
-      <noscript>Turn on JavaScript to rotate the model and pick a face.</noscript>
-      <div class="readout" hidden>
-        <strong id="pick-label">Last pick</strong>
-        <pre aria-labelledby="pick-label" aria-live="polite"><code id="pick-line"></code></pre>
-      </div>
-      <p class="error" role="status"></p>
-    </div>
-  </section>
-
-  <div class="wrap split examples">
-    <section id="check">
-      <a class="shot" href="images/fit-1600.webp" title="View the fit at full size">
-        <img src="images/fit-960.webp" srcset="images/fit-960.webp 960w, images/fit-1600.webp 1600w"
-             sizes="(max-width: 48rem) 92vw, (max-width: 76rem) 44vw, 33rem" width="1600" height="1000" loading="lazy"
-             alt="Fit marks the 0.20 mm seated clearance between the pump and the bracket in Bomcad for Mac.">
-      </a>
-      <h2>Check the clearance.</h2>
-      <p>The pump clears its bracket by <strong>0.20 mm</strong> (within the 0.05–0.30 mm target) and the vented cover by <strong>1.50 mm</strong>. Pull any two solids apart to inspect travel, cut a section through the tightest point, or switch between 3D, Print, and Fit on the same selected part.</p>
-      <p><a class="more" href="reference/fit/">How bomcad measures fit</a></p>
-    </section>
-    <section id="make">
-      <a class="shot" href="images/print-1600.webp" title="View the print at full size">
-        <img src="images/print-960.webp" srcset="images/print-960.webp 960w, images/print-1600.webp 1600w"
-             sizes="(max-width: 48rem) 92vw, (max-width: 76rem) 44vw, 33rem" width="1600" height="1000" loading="lazy"
-             alt="The sliced PETG bracket in Bomcad for Mac showing 156 layers, 37 min, 8.8 g PETG on Bambu Lab A1 mini, matching the current model.">
-      </a>
-      <h2>Walk through the print.</h2>
-      <p>Inspect all <strong>156 layers</strong> (37 min, 8.8 g PETG on a Bambu Lab A1 mini) by feature type, height, speed, or filament. Bomcad checks whether the slice still matches your current CAD geometry and opens Bambu Studio when a part needs re-slicing.</p>
-      <p><a class="more" href="reference/print/">How print playback works</a></p>
-    </section>
-  </div>
-
-  <section id="erp" class="erp-band" aria-labelledby="erp-title">
-    <div class="wrap erp">
-      <header class="wf-heading">
-        <h2 id="erp-title">Everyday workflows — built to grow with you</h2>
-        <a class="more" href="erp/">Explore the full ERP tour</a>
-      </header>
-      <div id="erp-workflows" role="region" aria-label="Daily Books, Sales, Stock, Purchasing, Work Orders, and Enterprise preview">
-        <img src="images/erp/fl-books-checkbook.webp" width="1440" height="900" alt="Books Checkbook &amp; Bank for Cedar Ridge Orchard &amp; Cider Mill LLC showing 1100 Farm Checking with $58,754.18 running balance, + Write Check, + Record Deposit, and + Transfer." loading="lazy">
-      </div>
-
-      <header class="erp-head" id="enterprise-depth" style="margin-top:clamp(2.25rem, 4.5vw, 3.5rem)">
-        <p class="erp-eyebrow">Progressive Depth · Zero Enterprise Bloat on Day 1</p>
-        <h3>Outgrowing QuickBooks or running alongside SAP?</h3>
-        <p class="lead">Start simple with a checkbook, parts shelf, or 3D assembly in one local SQLite file. When you add ISO 17025 CNC quality packets, multi-plant finite-capacity dispatch, multi-currency consolidation, or read-only SAP S/4HANA &amp; Business One comparison, those screens are already built into the same open workspace.</p>
-        <p class="erp-links">
-          <a class="more" href="erp/">Open ERP &amp; SAP tour</a>
-          <a class="more" href="erp/#crosswalk">Search 64 SAP T-codes</a>
-        </p>
-      </header>
-
-      <div class="erp-showcase" id="erp-showcase">
-        <div class="erp-tabs" role="tablist" aria-label="Enterprise and multi-plant capabilities">
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-mrp" aria-controls="erp-panel-mrp" aria-selected="true" data-panel="mrp">
-            <span class="erp-tab-code">Dense Dark · CM25</span>
-            <span class="erp-tab-name">Multi-Plant Dispatch</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-cnc" aria-controls="erp-panel-cnc" aria-selected="false" tabindex="-1" data-panel="cnc">
-            <span class="erp-tab-code">ISO 17025 · AS9102</span>
-            <span class="erp-tab-name">CNC Quality &amp; CoCs</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-overview" aria-controls="erp-panel-overview" aria-selected="false" tabindex="-1" data-panel="overview">
-            <span class="erp-tab-code">2×2 Theme &amp; Density</span>
-            <span class="erp-tab-name">Comfortable | Dense</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="erp-tab-acdoca" aria-controls="erp-panel-acdoca" aria-selected="false" tabindex="-1" data-panel="acdoca">
-            <span class="erp-tab-code">Multi-Currency · 7 Countries</span>
-            <span class="erp-tab-name">Consolidation &amp; Tax</span>
-          </button>
-        </div>
-
-        <div class="erp-panels">
-          <figure class="erp-panel" id="erp-panel-mrp" role="tabpanel" aria-labelledby="erp-tab-mrp">
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="dark">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">Midwest Hydraulic Controls · Planning (MD04 / MD07 / CM25 APS)</span>
-                <span class="erp-chrome-badge">Dense · Dark</span>
-              </div>
-              <a class="erp-shot-link" href="images/erp/fl-enterprise-cm25.webp" title="Open full-size Dense Dark CM25 Dispatch Board screenshot">
-                <img src="images/erp/fl-enterprise-cm25.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Operations Planning in Dense Dark mode showing CM25 finite-capacity work centers WC-ASM-01 and WC-CNC-5X with Rush Expedite, Scheduled Job, and Persistent PM Breakdown lanes.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>Finite-Capacity CM25 Dispatch &amp; Sub-100 ms Multi-Plant MRP</strong>
-                <span>Non-overlapping Rush Expedite, Scheduled Job, and PM Breakdown lanes, multi-level <code>MD04</code> pegging, <code>MD07</code> exception queues, and non-mutating What-If forks in first-class Dense + Dark mode.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Related SAP transactions">
-                  <span class="erp-tcode">MD04</span>
-                  <span class="erp-tcode">MD07</span>
-                  <span class="erp-tcode">CM25</span>
-                  <span class="erp-tcode">What-If</span>
-                </span>
-                <a class="erp-full-link" href="images/erp/fl-enterprise-cm25.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-
-          <figure class="erp-panel" id="erp-panel-cnc" role="tabpanel" aria-labelledby="erp-tab-cnc" hidden>
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">Redstone Precision CNC · Operations › Quality &amp; Certs</span>
-                <span class="erp-chrome-badge">ISO 17025 · Gated CoC</span>
-              </div>
-              <a class="erp-shot-link" href="images/erp/v2-ops-cnc-quality.webp" title="Open full-size CNC Quality and CoCs screenshot">
-                <img src="images/erp/v2-ops-cnc-quality.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Operations Quality &amp; Certs for Redstone Precision CNC showing locked CoC awaiting physical measurements, ISO 17025 calibrated digital micrometer, Final FAT ballooned inspection plan, and 3D model bounds in the inspector.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>Honest CNC Quality, ISO 17025 Gauges &amp; CoC Packets</strong>
-                <span>Certificates of Conformance and AS9102 FAI packets stay locked automatically until calibrated gauges, ballooned Final FAT plans, and real physical measurements are logged.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <span class="erp-tcodes" aria-label="Quality standards">
-                  <span class="erp-tcode">ISO 17025</span>
-                  <span class="erp-tcode">AS9102 FAI</span>
-                  <span class="erp-tcode">CoC Packet</span>
-                </span>
-                <a class="erp-full-link" href="images/erp/v2-ops-cnc-quality.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-
-          <figure class="erp-panel" id="erp-panel-overview" role="tabpanel" aria-labelledby="erp-tab-overview" hidden>
-            <div class="erp-variant-bar" role="group" aria-label="Overview density and theme preview">
-              <div class="erp-variant-title">
-                <span class="erp-live-dot" aria-hidden="true"></span>
-                <span>Multi-Plant Overview</span>
-                <small>Comfortable | Dense · Light | Dark</small>
-              </div>
-              <div class="erp-seg-group">
-                <div class="erp-seg" role="group" aria-label="Layout density">
-                  <button type="button" data-density="comfortable" aria-pressed="true">Comfortable</button>
-                  <button type="button" data-density="dense" aria-pressed="false">Dense</button>
-                </div>
-                <div class="erp-seg" role="group" aria-label="Color theme">
-                  <button type="button" data-theme="light" aria-pressed="true">Light</button>
-                  <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
-                </div>
-              </div>
-            </div>
-            <div class="erp-window" id="erp-overview-window" data-chrome="browser" data-chrome-tone="light">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url" id="erp-overview-url">Multi-Plant Overview · Light · Comfortable</span>
-                <span class="erp-chrome-badge">2×2 Mode Parity</span>
-              </div>
-              <a class="erp-shot-link" id="erp-overview-link" href="images/erp/overview-light-comfortable.webp" title="Open full-size Operations Overview screenshot">
-                <img id="erp-overview-img" src="images/erp/overview-light-comfortable.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad Operations Overview in Light Comfortable mode showing consolidated 3-plant financials, 3/3 reconciled inventory, and 17/17 statutory checks.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>First-Class Comfortable | Dense &amp; Light | Dark</strong>
-                <span>Switch freely between breathable everyday layouts and compact multi-plant analyst views across Light and Dark themes.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <a class="erp-full-link" id="erp-overview-full" href="images/erp/overview-light-comfortable.webp">Full size ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-
-          <figure class="erp-panel" id="erp-panel-acdoca" role="tabpanel" aria-labelledby="erp-tab-acdoca" hidden>
-            <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-              <div class="erp-chrome" aria-hidden="true">
-                <span class="erp-dots"><i></i><i></i><i></i></span>
-                <span class="erp-url">Multi-Entity Consolidation · USD / EUR / MXN + 7-Country Tax</span>
-                <span class="erp-chrome-badge">Balanced · 0.00</span>
-              </div>
-              <a class="erp-shot-link" href="images/erp/ops-finance.webp" title="Open full-size Journal and Consolidation screenshot">
-                <img src="images/erp/ops-finance.webp" width="1440" height="900" loading="lazy"
-                     alt="Bomcad multi-entity consolidation showing $647,855.50 USD group revenue, $5,132,108.43 consolidated assets balanced to 0.00, IAS 21 FX translation, and 9 automatic intercompany eliminations.">
-              </a>
-            </div>
-            <figcaption class="erp-caption">
-              <div class="erp-caption-copy">
-                <strong>Multi-Currency Consolidation, 7-Country Tax &amp; Optional SAP Shadow Audit</strong>
-                <span>Exact <code>0.00</code> group consolidation across USD, EUR, and MXN, offline statutory validators for 7 countries, pure-Rust PDF/A-3b invoices, and optional read-only comparison against SAP S/4HANA and Business One exports.</span>
-              </div>
-              <div class="erp-caption-meta">
-                <a class="erp-full-link" href="images/erp/ops-compliance.webp">7-Country Tax ↗</a>
-                <a class="erp-full-link" href="erp/#sap-reference">SAP Crosswalk ↗</a>
-              </div>
-            </figcaption>
-          </figure>
-        </div>
-
-        <noscript>
-          <style>
-            .erp-tabs, .client-tabs, .door-steps, .erp-variant-bar { display: none !important; }
-            .erp-panels, .door-stage { display: grid; gap: 1.75rem; }
-            .erp-panels [hidden], .client-stage [hidden], .door-stage [hidden] { display: block !important; }
-            .door-stage .door-panel[hidden] { display: grid !important; }
-          </style>
-        </noscript>
-      </div>
-
-      <details id="erp-run">
-        <summary>Try all 5 live sample businesses on your computer</summary>
-        <div class="erp-try">
-          <div>
-            <p>Download the <a href="#get">Desktop App for Mac &amp; Windows</a> (no terminal required), or run <code>bomcad serve</code> locally from source. You land directly in <strong>Start Your Workspace</strong> with five 1-click live sample businesses or a blank company.</p>
-            <nav class="erp-links" aria-label="Deep dives">
-              <a class="more" href="erp/">ERP visual tour</a>
-              <a class="more" href="reference/sap-crosswalk/">SAP T-Code Crosswalk</a>
-              <a class="more" href="reference/erp-architecture/">ERP Architecture</a>
-              <a class="more" href="reference/server-api/">Server &amp; OData API</a>
-            </nav>
-          </div>
-          <div class="commands">
-            <div><span>Optional CLI · Run Local Server</span><button type="button" hidden>Copy commands</button></div>
-            <pre><code>cargo install --path crates/cli
-bomcad serve</code></pre>
-          </div>
-        </div>
-      </details>
-    </div>
-  </section>
-
-  <section id="platform" class="platform-band" aria-labelledby="platform-title">
+  <section class="band" aria-labelledby="extensible-title">
     <div class="wrap">
-      <header class="platform-head">
-        <p class="erp-eyebrow">Desktop · Browser · 390px Phone · Native Mac · Paired Remote</p>
-        <h2 id="platform-title">Calm on a phone, sharp on a 4K monitor.</h2>
-        <p class="lead">Every company lives in its own open <code>workspace.sqlite</code> file with one clear layout — <strong>Company</strong> first, <strong>Area</strong> second, and <strong>Destinations</strong> third — paired with an always-on right-side Properties Inspector and first-class Light, Dark, Comfortable, and Dense modes.</p>
-      </header>
-
-      <div class="client-stage" id="client-showcase">
-        <div class="client-tabs" role="tablist" aria-label="Bomcad screens across devices">
-          <button type="button" class="erp-tab" role="tab" id="client-tab-phone" aria-controls="client-panel-phone" aria-selected="true">
-            <span class="erp-tab-code">Mobile · 390×844</span>
-            <span class="erp-tab-name">390px Phone</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="client-tab-start" aria-controls="client-panel-start" aria-selected="false" tabindex="-1">
-            <span class="erp-tab-code">Open SQLite · 5 Samples</span>
-            <span class="erp-tab-name">Start Your Workspace</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="client-tab-web" aria-controls="client-panel-web" aria-selected="false" tabindex="-1">
-            <span class="erp-tab-code">Desktop · Cash &amp; Accrual</span>
-            <span class="erp-tab-name">Reports &amp; Batch Billing</span>
-          </button>
-          <button type="button" class="erp-tab" role="tab" id="client-tab-remote" aria-controls="client-panel-remote" aria-selected="false" tabindex="-1">
-            <span class="erp-tab-code">E2EE PWA · Bomcad.app</span>
-            <span class="erp-tab-name">Paired Remote &amp; Mac</span>
-          </button>
-        </div>
-
-        <figure class="erp-panel" id="client-panel-phone" role="tabpanel" aria-labelledby="client-tab-phone">
-          <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-            <div class="phone-pair">
-              <a class="phone-frame" href="images/erp/fl-phone-390px.webp" title="Open 390px Phone Checkbook &amp; Bank screenshot">
-                <img src="images/erp/fl-phone-390px.webp" width="390" height="844" loading="lazy"
-                     alt="Bomcad on a 390px phone showing Checkbook &amp; Bank for 1100 Business Checking ($26,400.00 balance) with Upload OFX/QBO/CSV, Write Check, Record Deposit, Transfer, and zero horizontal overflow.">
-              </a>
-              <a class="phone-frame" href="images/erp/v2-phone-drawer-390px.webp" title="Open 390px Phone Navigation Drawer screenshot">
-                <img src="images/erp/v2-phone-drawer-390px.webp" width="390" height="844" loading="lazy"
-                     alt="Bomcad 390px mobile drawer showing Company switcher, Engineering/Operations/Books areas, Search, Agents, Light/Dark theme, and Comfy/Dense density controls.">
-              </a>
-            </div>
-          </div>
-          <figcaption class="erp-caption">
-            <div class="erp-caption-copy">
-              <strong>390px Phone Checkbook &amp; Mobile Drawer (0px Overflow)</strong>
-              <span>Write checks, record deposits, upload bank files, or check orders from any phone screen with zero horizontal scrolling — and slide open the drawer for Company switching, Search, <strong>Agents</strong>, Theme, and Density.</span>
-            </div>
-            <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/fl-phone-390px.webp">Phone checkbook ↗</a>
-              <a class="erp-full-link" href="images/erp/v2-phone-drawer-390px.webp">Mobile drawer ↗</a>
-            </div>
-          </figcaption>
-        </figure>
-
-        <figure class="erp-panel" id="client-panel-start" role="tabpanel" aria-labelledby="client-tab-start" hidden>
-          <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-            <div class="erp-chrome" aria-hidden="true">
-              <span class="erp-dots"><i></i><i></i><i></i></span>
-              <span class="erp-url">Start Your Workspace · Local SQLite</span>
-              <span class="erp-chrome-badge">Database-per-tenant</span>
-            </div>
-            <a class="erp-shot-link" href="images/erp/v2-start-workspace.webp" title="Open Start Your Workspace screenshot at full size">
-              <img src="images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Start Your Workspace showing Create Your Own Business with QuickBooks/Bank CSV and 3D CAD options alongside 5 1-click live interactive SQLite samples.">
-            </a>
-          </div>
-          <figcaption class="erp-caption">
-            <div class="erp-caption-copy">
-              <strong>Start Clean or Click Any of 5 Persisted Samples</strong>
-              <span>Create your own business with QuickBooks/Bank CSV or 3D CAD import, or click into five live persisted workspaces (<em>Hardware D2C</em>, <em>Farm &amp; Ranch</em>, <em>CNC Job Shop</em>, <em>Local Field Service</em>, <em>Multi-Plant</em>).</span>
-            </div>
-            <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/v2-start-workspace.webp">Full size ↗</a>
-            </div>
-          </figcaption>
-        </figure>
-
-        <figure class="erp-panel" id="client-panel-web" role="tabpanel" aria-labelledby="client-tab-web" hidden>
-          <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-            <div class="erp-chrome" aria-hidden="true">
-              <span class="erp-dots"><i></i><i></i><i></i></span>
-              <span class="erp-url">Cedar Ridge Orchard &amp; Cider Mill LLC · Books › Reports &amp; CPA</span>
-              <span class="erp-chrome-badge">Cash Basis · CPA .zip</span>
-            </div>
-            <a class="erp-shot-link" href="images/erp/fl-books-pnl.webp" title="Open Cash-Basis Profit &amp; Loss screenshot at full size">
-              <img src="images/erp/fl-books-pnl.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Books Reports &amp; CPA showing Cash-Basis Profit &amp; Loss with $24,083.00 total revenue, $6,210.57 operating expenses, $17,872.43 net cash income, Backup (.tar.gz), and Download CPA .zip.">
-            </a>
-          </div>
-          <figcaption class="erp-caption">
-            <div class="erp-caption-copy">
-              <strong>Clean Cash-Basis P&amp;L, Local Backups &amp; Friday Batch Billing</strong>
-              <span>Keep books clean and tax-ready with Cash/Accrual switching, local <code>.tar.gz</code> backups, 1-click CPA <code>.zip</code> exports, and route batch billing for local service teams.</span>
-            </div>
-            <div class="erp-caption-meta">
-              <a class="erp-full-link" href="images/erp/v2-books-service-batch.webp">Friday Batch Billing ↗</a>
-              <a class="erp-full-link" href="images/erp/fl-books-pnl.webp">Full size ↗</a>
-            </div>
-          </figcaption>
-        </figure>
-
-        <figure class="erp-panel" id="client-panel-remote" role="tabpanel" aria-labelledby="client-tab-remote" hidden>
-          <div class="erp-window" data-chrome="browser" data-chrome-tone="light">
-            <div class="erp-chrome" aria-hidden="true">
-              <span class="erp-dots"><i></i><i></i><i></i></span>
-              <span class="erp-url">bomcad.com/remote · Connected · Studio Mac (E2EE)</span>
-              <span class="erp-chrome-badge">P-256 + AES-256-GCM</span>
-            </div>
-            <a class="erp-shot-link" href="images/erp/remote-desktop-3d.webp" title="Open Paired Remote PWA screenshot">
-              <img src="images/erp/remote-desktop-3d.webp" width="1280" height="800" loading="lazy"
-                   alt="Bomcad Paired Remote PWA connected end-to-end encrypted to Studio Mac showing the Pump mount Bracket PM-0003 in interactive 3D with Frame control.">
-            </a>
-          </div>
-          <figcaption class="erp-caption">
-            <div class="erp-caption-copy">
-              <strong>Paired Remote PWA &amp; Native Mac (<code>Bomcad.app</code>)</strong>
-              <span>Scan a one-time QR code from Bomcad for Mac to inspect live 3D assemblies, clearances, Operations, and Books over an end-to-end encrypted tunnel — or work natively in SwiftUI + Metal on macOS.</span>
-            </div>
-            <div class="erp-caption-meta">
-              <a class="more" href="reference/remote/">How remote pairing works</a>
-              <a class="erp-full-link" href="images/erp/mac-books-light.webp">Native Mac ↗</a>
-              <a class="erp-full-link" href="images/erp/remote-desktop-3d.webp">Full size ↗</a>
-            </div>
-          </figcaption>
-        </figure>
+      <div class="band-head">
+        <p class="eyebrow">Automation &amp; opt-in connections</p>
+        <h2 id="extensible-title">Optional command-line tools, remote viewing, and AI assistants.</h2>
+        <p>Bomcad works offline by default. Network features (the local HTTP server, encrypted phone viewing through <code>relay.bomcad.com</code>, and AI assistant tools) stay off until you turn them on.</p>
       </div>
-
-      <div class="revisions-block" id="agents" aria-labelledby="agents-title">
-        <header class="revisions-head">
-          <p class="erp-eyebrow">Bring Your Own AI Agent — Safely</p>
-          <h3 id="agents-title">Zero in-app AI chat drawers. Zero pasted LLM keys. 62 draft-only MCP tools.</h3>
-          <p>Use the AI coding harness you already trust — <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, or <strong>OpenCode</strong>. Hand off any screen via screenshot plus the always-on Properties Inspector, or issue a 1-click company-scoped draft token (<code>bca_...</code>) so your agent stages verified drafts while every posting waits in <strong>Approvals</strong> for your click.</p>
-        </header>
-
-        <div class="revisions-grid">
-          <figure class="revision-card">
-            <a href="images/erp/v2-connect-agent.webp" title="Open Connect Your AI Agent modal screenshot">
-              <img src="images/erp/v2-connect-agent.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Connect Your AI Agent modal showing Option 1 Screenshot plus Properties Inspector and Option 2 Live MCP Tools with a draft-only bca_ token generator and one-line setup tabs for Claude Code, Codex, Antigravity, and OpenCode.">
-            </a>
-            <figcaption><strong>1. Screenshot + Inspector, or 1-Click MCP Token</strong>Click <strong>Agents</strong> in the top bar to generate a company-scoped draft-only token (<code>bca_...</code>) and copy the setup line for Claude Code, Codex, Antigravity, or OpenCode.</figcaption>
-          </figure>
-          <figure class="revision-card">
-            <a href="images/erp/v2-ops-approvals.webp" title="Open Human-Gated Approvals Inbox screenshot">
-              <img src="images/erp/v2-ops-approvals.webp" width="1440" height="900" loading="lazy"
-                   alt="Bomcad Operations Approvals inbox showing verified draft PO PROP-PO-PCBA-01 for 50 LoRaWAN Mainboards ($1,425.00) with 2/2 checks passed and explicit Approve and Reject buttons.">
-            </a>
-            <figcaption><strong>2. Every Draft Waits in Approvals for Your Click</strong>Agents inspect live Engineering, Operations, and Books data and stage verified drafts (such as replenishing <code>SP-PCBA-01</code> for <code>$1,425.00</code>), but can never post money or touch closed periods without your approval.</figcaption>
-          </figure>
-        </div>
-
-        <div class="evidence-strip" aria-label="How Bomcad keeps AI agents safe and useful">
-          <div class="evidence-item">
-            <span>Option 1 · Zero Setup</span>
-            <strong>Screenshot + Inspector</strong>
-            <p>The always-on right-side Properties Inspector keeps exact IDs, dual in/mm bounds, and balances legible in every screenshot.</p>
-          </div>
-          <div class="evidence-item">
-            <span>Option 2 · Live Plugin</span>
-            <strong>62 MCP Tools</strong>
-            <p>One open MCP server (<code>bomcad mcp</code>) spanning Engineering, Operations, and Books across Claude Code, Codex, Antigravity, and OpenCode.</p>
-          </div>
-          <div class="evidence-item">
-            <span>Least Privilege</span>
-            <strong>Draft-Only <code>bca_...</code></strong>
-            <p>Tokens are scoped to one company with an expiry date — revoke in one click anytime from the <strong>Agents</strong> dialog.</p>
-          </div>
-          <div class="evidence-item">
-            <span>Human Sign-Off</span>
-            <strong>Explicit Approvals</strong>
-            <p>Automated checks attach verification proof before anything reaches your queue; nothing posts until you click Approve.</p>
-          </div>
-        </div>
+      <div class="grid-2">
+        <article class="card">
+          <h3>CLI &amp; HTTP API</h3>
+          <p>Run <code>bomcad serve</code> behind TLS or a VPN to host the web workspace for a team, script BOM rollups and part checks from the terminal, or integrate with the OpenAPI and OData endpoints.</p>
+          <div class="card-foot"><a class="text-link" href="reference/commands/">Command-line reference →</a></div>
+        </article>
+        <article class="card">
+          <h3>Opt-in AI assistant connection</h3>
+          <p>Turn on <strong>Connect Agent</strong> (in Operations or Engineering workspaces) or run <code>bomcad mcp</code> so Claude Code, Codex, or Antigravity can inspect open models and draft purchase orders or journal entries for your approval. Enabling an external assistant sends the open workspace data it reads to that model provider.</p>
+          <div class="card-foot"><a class="text-link" href="reference/agent-tools/">MCP tools reference →</a></div>
+        </article>
       </div>
     </div>
   </section>
 
-  <section class="wrap install" id="get" aria-labelledby="get-title">
-    <header>
-      <img src="brand/icon-128.png" width="64" height="64" alt="" loading="lazy">
-      <h2 id="get-title">Get started in 60 seconds</h2>
-    </header>
-    <div class="setup">
-      <nav aria-label="Get started">
-        <a href="#desktop">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
-          <span>Desktop App<small>Mac &amp; Windows · No terminal</small></span>
-        </a>
-        <a href="#terminal">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M6.5 8.5l3.5 3.5-3.5 3.5m6 0h5"/></svg>
-          <span>CLI &amp; Server<small>Run <code>bomcad serve</code> locally</small></span>
-        </a>
-        <a href="#connect">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-7l-6 4zM7 8l3 2.5L7 13m6 0h4"/></svg>
-          <span>AI Agent (MCP)<small>62 draft-only tools</small></span>
-        </a>
-      </nav>
-
-      <article id="desktop" aria-labelledby="desktop-title">
-        <h3 id="desktop-title">Download Desktop App (Mac &amp; Windows — Zero Terminal)</h3>
-        <p>No Git, no Rust toolchain, and no command line required. Download the native installer for Apple Silicon Mac or Windows 64-bit, double-click to launch, and start a blank business or explore five built-in sample workspaces right away.</p>
-        <div class="desktop-download-box">
-          <div class="desktop-download-copy">
-            <strong>Bomcad v2.0.1 Desktop Installers — Live Now</strong>
-            <span>Native Apple Silicon Mac (<code>.dmg</code>) and Windows 64-bit (<code>.exe</code> / <code>.msi</code>) installers — free &amp; open source (MIT licensed), zero terminal required.</span>
-            <p class="desktop-os-note">Unsigned open-source release: on first launch, Mac users right-click <strong>Bomcad</strong> → <strong>Open</strong> (or <strong>Privacy &amp; Security → Open Anyway</strong>); Windows SmartScreen users click <strong>More info → Run anyway</strong>.</p>
+  <section id="get" class="band band--sunk" aria-labelledby="get-title">
+    <div class="wrap">
+      <div class="band-head">
+        <p class="eyebrow">Download · MIT License</p>
+        <h2 id="get-title">Download Bomcad or build from source.</h2>
+        <p>Bomcad is under active development: test it alongside your existing accounting records before moving live books over, and export regular backups.</p>
+      </div>
+      <div class="download-grid">
+        <article class="download-card">
+          <h3>Desktop installers (v2.0.1)</h3>
+          <p>Single-user desktop apps for Apple Silicon macOS (45.2&nbsp;MB&nbsp;<code>.dmg</code>) and 64-bit Windows (29.6&nbsp;MB&nbsp;<code>.exe</code>). Runs offline on your machine; command-line tools are built separately from source.</p>
+          <div class="download-pills">
+            <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_aarch64.dmg">Mac (Apple Silicon .dmg)</a>
+            <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_x64-setup.exe">Windows (64-bit .exe)</a>
           </div>
-          <div class="desktop-download-pills">
-            <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_aarch64.dmg">Download for Mac (.dmg)</a>
-            <a class="button" href="https://github.com/derekbreden/bomcad/releases/download/v2.0.1/Bomcad_2.0.1_x64-setup.exe">Download for Windows (.exe)</a>
-            <a class="more" href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1">Windows .msi &amp; all v2.0.1 files</a>
+          <details class="checksums">
+            <summary>Verify SHA-256 checksums before opening</summary>
+            <p class="checksum-note">Run the command for your platform in Terminal (Mac) or PowerShell (Windows) after downloading, and compare the result with the expected hash. <strong>If the hash does not match, delete the file and do not open it.</strong></p>
+            <div class="checksum-list">
+              <div class="checksum-item">
+                <div class="checksum-row">
+                  <span class="checksum-label">macOS (Terminal · Apple Silicon .dmg)</span>
+                  <button type="button" class="copy-btn" data-copy-target="sha-mac-cmd">Copy command</button>
+                </div>
+                <pre class="checksum-cmd"><code id="sha-mac-cmd">shasum -a 256 ~/Downloads/Bomcad_2.0.1_aarch64.dmg</code></pre>
+                <div class="checksum-row">
+                  <span class="checksum-sublabel">Expected SHA-256</span>
+                  <button type="button" class="copy-btn" data-copy-target="sha-mac-hash">Copy hash</button>
+                </div>
+                <div class="checksum-hash-wrap">
+                  <code class="checksum-hash" id="sha-mac-hash">0c2e548797379963fe19916d161d67ed57e39f0e82bd043743c3f71db0a5946e</code>
+                </div>
+              </div>
+              <div class="checksum-item">
+                <div class="checksum-row">
+                  <span class="checksum-label">Windows (PowerShell · 64-bit .exe)</span>
+                  <button type="button" class="copy-btn" data-copy-target="sha-win-cmd">Copy command</button>
+                </div>
+                <pre class="checksum-cmd"><code id="sha-win-cmd">certutil -hashfile "$HOME\Downloads\Bomcad_2.0.1_x64-setup.exe" SHA256</code></pre>
+                <div class="checksum-row">
+                  <span class="checksum-sublabel">Expected SHA-256</span>
+                  <button type="button" class="copy-btn" data-copy-target="sha-win-hash">Copy hash</button>
+                </div>
+                <div class="checksum-hash-wrap">
+                  <code class="checksum-hash" id="sha-win-hash">4177beeb04875457a11a4844ca66511fc57e3270308494074af737927bea1f49</code>
+                </div>
+              </div>
+            </div>
+          </details>
+          <div class="first-launch">
+            <p class="meta-note"><strong>Allowing the unsigned installer:</strong></p>
+            <ul class="install-steps">
+              <li><strong>macOS:</strong> Open the <code>.dmg</code>, drag <strong>Bomcad</strong> to <strong>Applications</strong>, and try opening it once. Click <strong>Done</strong> on the warning (not Move to Trash), then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>.</li>
+              <li><strong>Windows:</strong> If your browser warns about the unsigned <code>.exe</code> (Edge: <strong>Keep → Show more → Keep anyway</strong>; Chrome: open <strong>Downloads → Keep dangerous file → Keep anyway</strong>), verify its hash, then run the installer and choose <strong>More info → Run anyway</strong> on SmartScreen.</li>
+            </ul>
+            <p class="meta-note">See <a href="support/">Support</a> or <a href="https://github.com/derekbreden/bomcad/releases/tag/v2.0.1">all release files on GitHub</a> (including <code>.msi</code>).</p>
           </div>
-        </div>
-        <ol>
-          <li><strong>Install &amp; open:</strong> Download the Apple Silicon Mac <code>.dmg</code> or Windows 64-bit <code>.exe</code>/<code>.msi</code> installer above (or build from source via <a href="#terminal">CLI &amp; Server</a>) and launch Bomcad directly.</li>
-          <li><strong>Own your open files:</strong> Every business lives privately on your computer in its own open <code>workspace.sqlite</code> file — back it up as a <code>.tar.gz</code>, hand your accountant a 1-click CPA <code>.zip</code>, or query it directly anytime.</li>
-          <li><strong>Start from any door:</strong> Open Books for a calm checkbook &amp; taxes, Parts &amp; Stock for shelf counts, Sales for quotes &amp; orders, or CAD for live 3D parts.</li>
-        </ol>
-        <div class="setup-result">
-          <a href="images/erp/fl-books-checkbook.webp"><img src="images/erp/fl-books-checkbook.webp" width="1440" height="900" loading="lazy" alt="Enlarge Bomcad Checkbook &amp; Bank running locally"></a>
-          <p>Zero monthly cloud lock-in. Your data stays on your own computer and works seamlessly across Desktop, Phone, Native Mac, and Paired Remote.</p>
-        </div>
-      </article>
-
-      <article id="terminal" aria-labelledby="terminal-title">
-        <h3 id="terminal-title">Run Bomcad locally via CLI or self-hosted server</h3>
-        <p>Prefer building from source or running a team LAN server? With Git and Rust installed, run <code>bomcad serve</code>. It prints an automatic local sign-in link and opens straight into <strong>Start Your Workspace</strong> with five 1-click live SQLite samples or a blank company.</p>
-        <div class="commands">
-          <div><span>Terminal · Build &amp; launch in 60 seconds</span><button type="button" hidden>Copy commands</button></div>
-          <pre><code>git clone https://github.com/<wbr>derekbreden/<wbr>bomcad
+        </article>
+        <article class="download-card">
+          <h3>Build from source (CLI &amp; team server)</h3>
+          <p>Use this path for Linux, Intel Macs, Windows servers, or any shared team server. It builds the <code>bomcad</code> CLI, local web server, and browser interface. Install <strong>Git</strong>, <a href="https://rustup.rs">Rust and Cargo</a>, and your C toolchain (Xcode Command Line Tools on Mac, <code>build-essential</code> on Linux, or Visual Studio Build Tools on Windows), then run:</p>
+          <div class="cmd-block">
+            <div class="cmd-head">
+              <span>Terminal</span>
+              <button type="button" class="copy-btn" data-copy-target="cli-install-cmd">Copy</button>
+            </div>
+            <pre><code id="cli-install-cmd">git clone https://github.com/derekbreden/bomcad.git
 cd bomcad
 cargo install --path crates/cli
-bomcad serve</code></pre>
-        </div>
-        <div class="setup-result">
-          <a href="images/erp/v2-start-workspace.webp"><img src="images/erp/v2-start-workspace.webp" width="1440" height="900" loading="lazy" alt="Enlarge Start Your Workspace with 5 1-click live SQLite sample businesses"></a>
-          <p>On Apple silicon Macs, you can also build native SwiftUI + Metal <code>Bomcad.app</code> via <code>scripts/build-app.sh --release</code>. Every workspace uses the exact same open <code>workspace.sqlite</code> files.</p>
-        </div>
-        <div class="setup-links" style="margin-top:1.1rem"><a class="more" href="reference/commands/">Command reference</a><a class="more" href="reference/projects/">Set up a project</a></div>
-      </article>
-
-      <article id="connect" aria-labelledby="agent-title">
-        <h3 id="agent-title">Bring your own AI agent — safely</h3>
-        <p>Bomcad never embeds a paid AI chat drawer or asks for your LLM API key. Connect <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Antigravity</strong>, or <strong>OpenCode</strong> through two clean paths:</p>
-        <ol>
-          <li><strong>Screenshot + Inspector (zero setup):</strong> Click any 3D face, invoice, or order so exact IDs, dual inch/mm dimensions, and balances appear in the always-on right-side Properties Inspector, then drop a screenshot straight into your agent chat.</li>
-          <li><strong>Live 62-tool MCP plugin:</strong> Click <strong>Agents</strong> in the top bar of Bomcad Studio to generate a company-scoped, draft-only token (<code>bca_...</code>) and copy the setup command for your agent.</li>
-          <li><strong>Approve every posting:</strong> Your agent can query Engineering, Operations, and Books and stage drafts — every posting waits in <strong>Approvals</strong> for your explicit click to approve or reject.</li>
-        </ol>
-        <div class="commands">
-          <div><span>Claude Code · 62-tool MCP setup (tabs for Codex, Antigravity &amp; OpenCode inside Agents)</span><button type="button" hidden>Copy commands</button></div>
-          <pre><code>claude mcp add bomcad \
-  -e BOMCAD_API_URL="http://127.0.0.1:3480/api" \
-  -e BOMCAD_TENANT="sunpulse-telemetry" \
-  -e BOMCAD_TOKEN="bca_your_draft_token" \
-  -- bomcad mcp</code></pre>
-        </div>
-        <div class="setup-result">
-          <a href="images/erp/v2-connect-agent.webp"><img src="images/erp/v2-connect-agent.webp" width="1440" height="900" loading="lazy" alt="Enlarge Connect Your AI Agent dialog with Screenshot plus Inspector and 62-tool MCP setup"></a>
-          <p>Agents stay draft-only by design and can never post money or alter closed periods.<br><a class="more" href="reference/agent-tools/">Explore all 62 MCP tools</a></p>
-        </div>
-      </article>
+bomcad serve --workspace ./my-workspace</code></pre>
+          </div>
+          <p class="meta-note">Open the local URL printed in your terminal (default <code>http://127.0.0.1:3480</code>). For team access, keep it on <code>127.0.0.1</code> behind a TLS reverse proxy, or pass <code>--host &lt;vpn-ip&gt;</code> on a WireGuard/Tailscale VPN. On first run, create your Admin account to sign in and land on <strong>Start Your Workspace</strong>. See <a href="reference/server-api/">Local HTTP &amp; OData API</a>.</p>
+        </article>
+      </div>
     </div>
-  </section>
-
-  <section id="contributors" class="wrap contributors" aria-labelledby="contributors-title">
-    <div>
-      <h2 id="contributors-title">Who builds bomcad?</h2>
-      <p>We build bomcad with the same coding agents you can connect to your hardware project.</p>
-      <p>We count each source commit to the Mac app or its engine once, using the model it credits. A small fix counts as much as the original prototype.</p>
-      <a class="more" href="https://github.com/derekbreden/bomcad/commits/main/">View the project history</a>
-    </div>
-    <figure>
-      <!-- model shares -->
-      <figcaption>Share of 112 source commits by model</figcaption>
-      <ul role="list">
-        <li style="--slice:var(--neon)"><a href="https://github.com/derekbreden/bomcad/commit/3b050735e510fbb806777cd0c90b55d85445f5a8"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L0.00000,-100.00000 A100,100 0 1,1 -53.20321,84.67242 Z"/></svg><span>Gemini 4 Neon<small>Antigravity</small></span><span class="credit-count">66 commits</span><strong>58.9%</strong></a></li>
-        <li style="--slice:var(--fable)"><a href="https://github.com/derekbreden/bomcad/commit/a3a4c47498d10ba7e1421b1f93a4fe71637bc461"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-53.20321,84.67242 A100,100 0 0,1 -74.56422,-66.63466 Z"/></svg><span>Claude Fable 5.2<small>Claude Code</small></span><span class="credit-count">31 commits</span><strong>27.7%</strong></a></li>
-        <li style="--slice:var(--astra)"><a href="https://github.com/derekbreden/bomcad/commit/440f4b31feb6aaebc6a16de6b8e8c67a36054d42"><svg viewBox="-104 -104 208 208" aria-hidden="true"><path d="M0,0 L-74.56422,-66.63466 A100,100 0 0,1 -0.00000,-100.00000 Z"/></svg><span>GPT-6.3 Astra<small>Codex</small></span><span class="credit-count">15 commits</span><strong>13.4%</strong></a></li>
-      </ul>
-      <!-- end model shares -->
-      <p class="credit-hint">Choose a model to see its latest contribution.</p>
-    </figure>
   </section>
 </main>
 
 <footer class="site">
   <div class="bar">
-    <p>bomcad is open source under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
-    <nav aria-label="More information">
-      <a href="#contributors">Contributors</a>
-      <a href="personas/">Personas</a>
+    <p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+    <nav aria-label="Footer">
+      <a href="erp/">Workflows</a>
+      <a href="personas/">Examples</a>
       <a href="reference/">Reference</a>
       <a href="support/">Support</a>
       <a href="privacy/">Privacy</a>
-      <a href="https://github.com/derekbreden/bomcad/blob/main/THIRD-PARTY.md">Third-party notices</a>
+      <a href="contributors/">Contributors</a>
+      <a href="https://github.com/derekbreden/bomcad">GitHub</a>
+      <a href="#get">Download</a>
     </nav>
   </div>
 </footer>
 
 <script type="module">
-const box = document.querySelector("#viewer-box");
-const gate = box.querySelector(".viewer-gate");
-const done = box.querySelector(".viewer-done");
-const readout = document.querySelector(".readout");
-const error = document.querySelector(".demo .error");
+const SHOTS = {
+  books: {
+    light: "images/app/books-checkbook-light.webp",
+    dark: "images/app/books-checkbook-dark.webp",
+    mobileLight: "images/app/books-mobile-light.webp",
+    mobileDark: "images/app/books-mobile-dark.webp",
+    alt: "Bomcad Books workspace for Cedar Ridge Orchard showing double-entry accounts, running balances, and cash-basis CPA reports.",
+    desc: "Everyday cash flow, split settlements, and cash or accrual CPA reports in one double-entry ledger.",
+    href: "erp/#books",
+    linkLabel: "Books workflows →",
+  },
+  planning: {
+    light: "images/app/ops-planning-light.webp",
+    dark: "images/app/ops-planning-dark.webp",
+    alt: "Bomcad Planning and MRP view showing part shortages across plants and suggested work orders, purchase orders, and stock transfers.",
+    desc: "Spot material shortages across plants early and convert planned orders into builds, buys, or transfers.",
+    href: "erp/#planning",
+    linkLabel: "Planning workflow →",
+  },
+  sales: {
+    light: "images/app/sales-drawer-light.webp",
+    dark: "images/app/sales-drawer-dark.webp",
+    alt: "Bomcad Sales Orders with an open order detail panel showing missing addresses and partial stock resolution links.",
+    desc: "Catch missing shipping addresses and short stock next to the order before a shipment stalls.",
+    href: "erp/#sales",
+    linkLabel: "Sales workflow →",
+  },
+  cad: {
+    light: "images/app/eng-3d-studio-light.webp",
+    dark: "images/app/eng-3d-studio-dark.webp",
+    alt: "Bomcad Engineering Parts and 3D workspace showing the Ranch Water Monitor assembly with sub-part tree and inch or millimeter dimensions.",
+    desc: "Inspect 3D assemblies in inches or millimeters right next to BOMs, drawings, and fit checks.",
+    href: "erp/#cad",
+    linkLabel: "Parts & 3D workflow →",
+  },
+  issues: {
+    light: "images/app/issues-board-light.webp",
+    dark: "images/app/issues-board-dark.webp",
+    alt: "Bomcad Issues sprint Kanban board organizing eight engineering bugs, design changes, and qualification tasks across four workflow columns.",
+    desc: "Move design changes and quality investigations from triage to verification alongside the parts they affect.",
+    href: "erp/#issues",
+    linkLabel: "Issues workflow →",
+  },
+};
+
+const tabs = [...document.querySelectorAll(".showcase-tab")];
+const img = document.getElementById("showcase-img");
+const srcMobileDark = document.getElementById("showcase-src-mobile-dark");
+const srcMobileLight = document.getElementById("showcase-src-mobile-light");
+const srcDark = document.getElementById("showcase-src-dark");
+const descEl = document.getElementById("showcase-desc");
+const linkEl = document.getElementById("showcase-link");
+
+function renderShowcase(key) {
+  const item = SHOTS[key];
+  tabs.forEach((tab) => {
+    const selected = tab.dataset.shot === key;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+  });
+  srcMobileDark.srcset = item.mobileDark || item.dark;
+  srcMobileLight.srcset = item.mobileLight || item.light;
+  srcDark.srcset = item.dark;
+  img.src = item.light;
+  img.alt = item.alt;
+  descEl.textContent = item.desc;
+  linkEl.href = item.href;
+  linkEl.textContent = item.linkLabel;
+}
+
+tabs.forEach((tab, idx) => {
+  tab.addEventListener("click", () => renderShowcase(tab.dataset.shot));
+  tab.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+    e.preventDefault();
+    const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+    next.focus();
+    renderShowcase(next.dataset.shot);
+  });
+});
+
+// Lazy interactive 3D viewer
+const box = document.getElementById("viewer-box");
+const trigger = document.getElementById("viewer-trigger");
+const done = document.getElementById("viewer-done");
+const readout = document.getElementById("viewer-readout");
+const pickLine = document.getElementById("pick-line");
+const errorEl = document.getElementById("viewer-error");
 let viewer;
 
-function activate() {
-  gate.hidden = true;
+function activateViewer() {
+  trigger.hidden = true;
   done.hidden = false;
   viewer.inert = false;
-  done.focus({ preventScroll: true });
 }
 
-function unavailable() {
+function deactivateViewer() {
+  if (!viewer) return;
+  viewer.inert = true;
+  done.hidden = true;
+  trigger.hidden = false;
+  trigger.querySelector("span").textContent = "Resume 3D assembly";
+}
+
+function viewerUnavailable() {
   viewer?.remove();
   viewer = null;
-  gate.disabled = false;
-  gate.hidden = false;
-  gate.querySelector("span").textContent = "Try again";
-  error.textContent = "The model couldn’t load. Check your connection and make sure WebGL 2 is available.";
+  trigger.disabled = false;
+  trigger.hidden = false;
+  trigger.querySelector("span").textContent = "Try again";
+  errorEl.textContent = "The 3D model could not load. Check that WebGL 2 is enabled in your browser.";
 }
 
-async function explore() {
-  if (gate.disabled) return;
-  if (viewer) return activate();
-  gate.disabled = true;
-  gate.querySelector("span").textContent = "Loading model…";
-  error.textContent = "";
+trigger.addEventListener("click", async () => {
+  if (trigger.disabled) return;
+  if (viewer) return activateViewer();
+  trigger.disabled = true;
+  trigger.querySelector("span").textContent = "Loading 3D model…";
+  errorEl.textContent = "";
   try {
     await import("./viewer/bomcad-viewer.js");
     viewer = document.createElement("bomcad-viewer");
@@ -1058,235 +443,44 @@ async function explore() {
     viewer.inert = true;
     viewer.addEventListener("load", () => {
       box.classList.add("loaded");
-      gate.disabled = false;
-      gate.querySelector("span").textContent = "Resume 3D";
-      activate();
+      trigger.disabled = false;
+      activateViewer();
     }, { once: true });
-    viewer.addEventListener("error", unavailable, { once: true });
+    viewer.addEventListener("error", viewerUnavailable, { once: true });
     viewer.addEventListener("pick", ({ detail }) => {
-      document.querySelector("#pick-line").textContent = detail.text;
+      pickLine.textContent = detail.text;
       readout.hidden = false;
     });
-    box.insertBefore(viewer, gate);
-    if (!viewer.shadowRoot.querySelector("canvas")) unavailable();
+    box.insertBefore(viewer, trigger);
+    if (!viewer.shadowRoot?.querySelector("canvas")) viewerUnavailable();
   } catch {
-    unavailable();
+    viewerUnavailable();
   }
-}
-
-gate.hidden = false;
-gate.addEventListener("click", explore);
-document.querySelector("#try-model")?.addEventListener("click", event => {
-  if (!(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) explore();
-});
-done.addEventListener("click", () => {
-  viewer.inert = true;
-  done.hidden = true;
-  gate.hidden = false;
-  gate.focus({ preventScroll: true });
 });
 
-const setupLinks = document.querySelectorAll(".setup nav a");
-function markSetup() {
-  const current = Array.from(setupLinks).find(link => link.hash === location.hash) || setupLinks[0];
-  for (const link of setupLinks) {
-    if (link === current) link.setAttribute("aria-current", "location");
-    else link.removeAttribute("aria-current");
-  }
-}
-markSetup();
-window.addEventListener("hashchange", markSetup);
+done.addEventListener("click", deactivateViewer);
 
-for (const copy of document.querySelectorAll(".commands button")) {
-  const commands = copy.closest(".commands").querySelector("code");
-  copy.hidden = !navigator.clipboard?.writeText;
-  copy.setAttribute("aria-live", "polite");
-  copy.addEventListener("click", async () => {
+document.getElementById("copy-pick")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  try {
+    await navigator.clipboard.writeText(pickLine.textContent || "");
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = "Copy coordinates"; }, 1600);
+  } catch {}
+});
+
+document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const el = document.getElementById(btn.dataset.copyTarget);
+    if (!el) return;
+    const orig = btn.textContent;
     try {
-      await navigator.clipboard.writeText(commands.textContent);
-      copy.textContent = "Copied";
-    } catch {
-      window.getSelection().selectAllChildren(commands);
-      copy.textContent = "Select and copy";
-    }
-    setTimeout(() => { copy.textContent = "Copy commands"; }, 2200);
+      await navigator.clipboard.writeText(el.textContent || "");
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    } catch {}
   });
-}
-
-function wireTablist(container, onSelect) {
-  if (!container) return null;
-  const tabs = Array.from(container.querySelectorAll('[role="tab"]'));
-  const panels = Array.from(container.querySelectorAll('[role="tabpanel"]'));
-
-  function selectTab(nextTab, moveFocus = false, emit = true) {
-    if (!nextTab) return;
-    const targetId = nextTab.getAttribute("aria-controls");
-    for (const tab of tabs) {
-      const active = tab === nextTab;
-      tab.setAttribute("aria-selected", String(active));
-      tab.tabIndex = active ? 0 : -1;
-    }
-    for (const panel of panels) {
-      panel.hidden = panel.id !== targetId;
-    }
-    if (moveFocus) nextTab.focus();
-    if (emit && onSelect) onSelect(nextTab);
-  }
-
-  for (let i = 0; i < tabs.length; i++) {
-    const tab = tabs[i];
-    tab.addEventListener("click", () => selectTab(tab));
-    tab.addEventListener("keydown", event => {
-      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-        event.preventDefault();
-        selectTab(tabs[(i + 1) % tabs.length], true);
-      } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-        event.preventDefault();
-        selectTab(tabs[(i - 1 + tabs.length) % tabs.length], true);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        selectTab(tabs[0], true);
-      } else if (event.key === "End") {
-        event.preventDefault();
-        selectTab(tabs[tabs.length - 1], true);
-      }
-    });
-  }
-  return { tabs, panels, selectTab };
-}
-
-/* 4-Door Hero Selector + Deep-Link Hashes (#door-cad, #door-bom, #door-books, #door-sales) + 3-Step Progression */
-const doorShowcase = document.querySelector("#doors-showcase");
-const doorApi = wireTablist(doorShowcase, tab => {
-  const key = tab.dataset.door;
-  if (key && history.replaceState) {
-    const url = new URL(location.href);
-    url.hash = "door-" + key;
-    history.replaceState(history.state, "", url);
-  }
 });
-
-function applyDoorHash() {
-  if (!doorApi) return;
-  const match = location.hash.match(/^#door-(cad|bom|books|sales)$/i);
-  if (!match) return;
-  const target = doorShowcase.querySelector(`[data-door="${match[1].toLowerCase()}"]`);
-  if (target) doorApi.selectTab(target, false, false);
-}
-applyDoorHash();
-window.addEventListener("hashchange", applyDoorHash);
-
-for (const panel of document.querySelectorAll(".door-panel")) {
-  const img = panel.querySelector("[data-door-img]");
-  const link = panel.querySelector("[data-door-link]");
-  const full = panel.querySelector("[data-door-full]");
-  const capTitle = panel.querySelector("[data-door-cap-title]");
-  const capText = panel.querySelector("[data-door-cap-text]");
-  const steps = Array.from(panel.querySelectorAll(".door-step-btn"));
-
-  for (const step of steps) {
-    step.addEventListener("click", () => {
-      const src = step.dataset.stepSrc;
-      if (!src || !img) return;
-      img.src = src;
-      img.alt = step.dataset.stepAlt || step.dataset.stepTitle || "";
-      if (link) {
-        link.href = src;
-        link.title = `View ${step.dataset.stepTitle || "screenshot"} at full size`;
-      }
-      if (full) full.href = src;
-      if (capTitle) capTitle.textContent = step.dataset.stepTitle || "";
-      if (capText) capText.textContent = step.dataset.stepText || "";
-      for (const s of steps) {
-        s.setAttribute("aria-pressed", String(s === step));
-      }
-    });
-  }
-}
-
-wireTablist(document.querySelector("#client-showcase"));
-
-const showcase = document.querySelector("#erp-showcase");
-if (showcase) {
-  wireTablist(showcase);
-
-  const overviewImg = document.querySelector("#erp-overview-img");
-  const overviewLink = document.querySelector("#erp-overview-link");
-  const overviewFull = document.querySelector("#erp-overview-full");
-  const overviewUrl = document.querySelector("#erp-overview-url");
-  const overviewWindow = document.querySelector("#erp-overview-window");
-  const variantBar = showcase.querySelector(".erp-variant-bar");
-  const densityBtns = Array.from(showcase.querySelectorAll("[data-density]"));
-  const themeBtns = Array.from(showcase.querySelectorAll("[data-theme]"));
-  let density = "comfortable";
-  let theme = "light";
-  let preloaded = false;
-
-  const variants = {
-    "light-comfortable": {
-      src: "images/erp/overview-light-comfortable.webp",
-      label: "Light · Comfortable",
-      alt: "Bomcad Operations Overview in Light Comfortable mode showing consolidated 3-plant financials, 3/3 reconciled inventory, and 17/17 statutory checks."
-    },
-    "light-dense": {
-      src: "images/erp/overview-light-dense.webp",
-      label: "Light · Dense",
-      alt: "Bomcad Operations Overview in Light Dense mode compacting KPIs and plant rows to reveal the live append-only Event History table."
-    },
-    "dark-comfortable": {
-      src: "images/erp/overview-dark-comfortable.webp",
-      label: "Dark · Comfortable",
-      alt: "Bomcad Operations Overview in Dark Comfortable mode showing consolidated 3-plant financials, 3/3 reconciled inventory, and 17/17 statutory checks."
-    },
-    "dark-dense": {
-      src: "images/erp/overview-dark-dense.webp",
-      label: "Dark · Dense",
-      alt: "Bomcad Operations Overview in Dark Dense mode displaying compact 3-plant KPIs, plant reconciliation, and recent domain events simultaneously."
-    }
-  };
-
-  function updateOverview() {
-    const v = variants[`${theme}-${density}`];
-    if (!v || !overviewImg) return;
-    overviewImg.src = v.src;
-    overviewImg.alt = v.alt;
-    overviewLink.href = v.src;
-    overviewFull.href = v.src;
-    overviewUrl.textContent = `Multi-Plant Overview · ${v.label}`;
-    overviewWindow.dataset.chromeTone = theme;
-    for (const btn of densityBtns) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.density === density));
-    }
-    for (const btn of themeBtns) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.theme === theme));
-    }
-  }
-
-  function warmOverviewVariants() {
-    if (preloaded) return;
-    preloaded = true;
-    for (const key of Object.keys(variants)) {
-      const preload = new Image();
-      preload.src = variants[key].src;
-    }
-  }
-
-  variantBar?.addEventListener("pointerenter", warmOverviewVariants, { once: true });
-  variantBar?.addEventListener("focusin", warmOverviewVariants, { once: true });
-
-  for (const btn of densityBtns) {
-    btn.addEventListener("click", () => {
-      density = btn.dataset.density;
-      updateOverview();
-    });
-  }
-  for (const btn of themeBtns) {
-    btn.addEventListener("click", () => {
-      theme = btn.dataset.theme;
-      updateOverview();
-    });
-  }
-}
 </script>
 </body>
 </html>
