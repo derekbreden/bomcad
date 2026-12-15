@@ -112,7 +112,9 @@ describe("first run", () => {
     await waitFor(() => {
       expect(requests.some((r) => r.path === "/api/tenants" && r.method === "POST")).toBe(true);
     });
-    expect(requests.find((r) => r.path === "/api/tenants" && r.method === "POST")?.body).toMatchObject({
+    const companyIndex = requests.findIndex(r => r.path === "/api/tenants" && r.method === "POST");
+    expect(requests.slice(companyIndex + 1).some(r => r.path === "/api/auth/me")).toBe(true);
+    expect(requests[companyIndex].body).toMatchObject({
       slug: "prairie-fab",
       legal_name: "Prairie Fab",
       business_profile: "cnc_job_shop",

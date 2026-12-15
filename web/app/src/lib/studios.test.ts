@@ -29,6 +29,12 @@ describe("Studio navigation", () => {
     expect(resolveRouteTarget(route)).toMatchObject({ destination, navHints: { [key]: id } });
   });
 
+  it("opens a project board from the relevant work example", () => {
+    expect(resolveRouteTarget("#work/issues?project=APP")).toMatchObject({
+      destination: "work.issues", navHints: { "bomcad.issues.focusProjectKey": "APP" },
+    });
+  });
+
   it("leaves a studio choice optional", () => {
     expect(findStudio(null)).toBeUndefined();
     expect(findStudio("missing")).toBeUndefined();

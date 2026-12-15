@@ -7,7 +7,10 @@ dist-release
 app
 desktop
 mobile
-docs
+docs/*
+!docs/brand
+docs/brand/*
+!docs/brand/studios.svg
 bars
 scripts
 contracts

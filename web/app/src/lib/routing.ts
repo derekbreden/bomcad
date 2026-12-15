@@ -343,6 +343,11 @@ export function resolveRouteTarget(
   const lower = cleaned.toLowerCase();
   const tab = queryParams.get("tab");
   const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
+  const project = queryParams.get("project")?.trim();
+  if (sales === "work.issues" && project) {
+    return { destination: "work.issues", area: "work", tenant: queryTenant, rawPath: cleaned,
+      navHints: { "bomcad.issues.focusProjectKey": project } };
+  }
   if (tab && (sales === "ops.quotes" || sales === "ops.sales") &&
       ["atp", "configurator", "customers", "price-lists", "new"].includes(tab)) {
     return { destination: sales, area: "operations", tenant: queryTenant, recordId: queryRecordId,
