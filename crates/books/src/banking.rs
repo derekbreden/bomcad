@@ -1454,16 +1454,16 @@ pub fn unmatch_statement_line(
     })?;
 
     require_open_item(ws, &line.account_code, &prev_match.journal_entry_id)?;
-    // Guard: refuse to unmatch a line inside an active locked reconciliation until reopened.
-    for rec in state.active_reconciliations.values() {
-        if line.date <= rec.cutoff_date
-            && rec.cleared_journal_ids.contains(&prev_match.journal_entry_id)
-        {
-            return Err(ErpError::Validation(format!(
-                "statement line '{}' belongs to locked reconciliation '{}'; reopen reconciliation before unmatching",
-                line.line_id, rec.reconciliation_id
-            )));
-        }
+    if let Some(rec) = state
+        .active_reconciliations
+        .values()
+        .filter(|r| r.cleared_journal_ids.contains(&prev_match.journal_entry_id))
+        .min_by_key(|r| r.cutoff_date)
+    {
+        return Err(ErpError::Validation(format!(
+            "Reopen the statement ending {} before unmatching {}.",
+            rec.cutoff_date, line.description
+        )));
     }
 
     let reason = if req.reason.trim().is_empty() {
@@ -2447,6 +2447,13 @@ pub fn reconcile_statement(
         .iter()
         .filter(|p| p.statement_date < req.cutoff_date)
         .flat_map(|p| p.cleared_entry_ids.iter().cloned())
+        .chain(
+            state
+                .active_reconciliations
+                .values()
+                .filter(|r| r.cutoff_date < req.cutoff_date)
+                .flat_map(|r| r.cleared_journal_ids.iter().cloned()),
+        )
         .collect();
 
     if let Some(done) = signed {
@@ -2603,7 +2610,9 @@ pub fn complete_reconciliation(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.reconcile.complete")?;
-    let report = reconciliation_status(
+    let StatementReconciliation {
+        report, cleared, ..
+    } = reconcile_statement(
         ws,
         ReconcileStatusRequest {
             account_code: req.account_code.clone(),
@@ -2617,7 +2626,11 @@ pub fn complete_reconciliation(
         let reason = if let Some(warning) = report.modified_cleared_warnings.first() {
             warning.clone()
         } else if count > 0 {
-            let items = if count == 1 { "transaction" } else { "transactions" };
+            let items = if count == 1 {
+                "transaction"
+            } else {
+                "transactions"
+            };
             format!("Match the remaining {count} bank {items} before finishing.")
         } else if !report.reconciliation_difference.is_zero() {
             format!(
@@ -2645,19 +2658,6 @@ pub fn complete_reconciliation(
             "Reconciliation '{id}' is already locked"
         )));
     }
-    let state = load_statement_state(ws, &report.account_code)?;
-    let cleared_ids: Vec<String> = state
-        .lines
-        .values()
-        .filter(|l| l.date <= req.cutoff_date && !l.removed)
-        .filter_map(|l| {
-            state
-                .matches
-                .get(&l.line_id)
-                .map(|m| m.journal_entry_id.clone())
-        })
-        .collect();
-
     let payload = ReconciliationCompletedPayload {
         prepared_by: Some(actor.display_name),
         completed_on: None,
@@ -2667,7 +2667,10 @@ pub fn complete_reconciliation(
         statement_opening: report.statement_opening,
         statement_closing: report.statement_closing,
         cleared_balance: report.cleared_balance,
-        cleared_journal_ids: cleared_ids,
+        cleared_journal_ids: cleared
+            .into_iter()
+            .map(|item| item.journal_entry_id)
+            .collect(),
     };
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -2861,16 +2864,24 @@ pub struct PaperReconcileCompleteRequest {
     pub sign_off: ActionSignOff,
 }
 
-/// Request to list completed and reopened classic paper-statement reconciliations (`books.reconcile.paper_history`).
+/// Account filter for completed and reopened statements.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PaperReconcileHistoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_code: Option<String>,
 }
 
-/// Summary row for a completed or reopened classic paper-statement reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationSource {
+    Paper,
+    BankFeed,
+}
+
+/// A completed or reopened statement and the entries cleared in that period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperReconcileHistoryItem {
+    pub source: ReconciliationSource,
     pub reconciliation_id: String,
     pub account_code: AccountCode,
     pub account_name: String,
@@ -2921,13 +2932,15 @@ struct PaperReconciliationCompletedPayload {
     period_start: Option<NaiveDate>,
     reconciliation_id: String,
     account_code: AccountCode,
+    #[serde(alias = "cutoff_date")]
     statement_date: NaiveDate,
-    #[serde(with = "rust_decimal::serde::str")]
+    #[serde(with = "rust_decimal::serde::str", alias = "statement_opening")]
     opening_cleared_balance: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
+    #[serde(with = "rust_decimal::serde::str", alias = "statement_closing")]
     ending_balance: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     cleared_balance: Decimal,
+    #[serde(alias = "cleared_journal_ids")]
     cleared_entry_ids: Vec<String>,
 }
 
@@ -3426,86 +3439,108 @@ pub fn paper_reconcile_complete(
     )
 }
 
-/// Lists completed and reopened Classic Paper-Statement Reconciliations (`books.reconcile.paper_history`),
-/// optionally filtered to a single account, ordered newest statement date first.
+/// Statement history for the checkbook, newest first.
 pub fn paper_reconcile_history(
     ws: &BooksWorkspace,
     req: PaperReconcileHistoryRequest,
 ) -> ErpResult<Vec<PaperReconcileHistoryItem>> {
-    let catalog = load_accounts_catalog(ws)?;
-    let filter_code = req
+    let account = req
         .account_code
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(AccountCode::from);
+        .filter(|s| !s.is_empty());
+    reconciliation_history(ws, account, true)
+}
 
-    let mut events = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_paper_reconciliation".to_string()),
-        ..Default::default()
-    })?;
+fn reconciliation_history(
+    ws: &BooksWorkspace,
+    account: Option<&str>,
+    include_feed: bool,
+) -> ErpResult<Vec<PaperReconcileHistoryItem>> {
+    use ReconciliationSource::{BankFeed, Paper};
+
+    let catalog = load_accounts_catalog(ws)?;
+    let query = |aggregate: &str| {
+        ws.store().query(&EventFilter {
+            company: Some(ws.company().clone()),
+            aggregate_type: Some(aggregate.to_owned()),
+            ..Default::default()
+        })
+    };
+    let mut events = query("books_paper_reconciliation")?;
+    if include_feed {
+        events.extend(query("books_reconciliation")?);
+    }
     events.sort_by_key(|ev| ev.seq);
-
-    let mut by_id: BTreeMap<String, PaperReconcileHistoryItem> = BTreeMap::new();
+    let mut by_id: BTreeMap<_, PaperReconcileHistoryItem> = BTreeMap::new();
     for ev in events {
+        let source = if ev.aggregate_type == "books_reconciliation" {
+            BankFeed
+        } else {
+            Paper
+        };
         match ev.event_type.as_str() {
-            "books.paper_reconciliation_completed" => {
-                if let Ok(c) =
-                    serde_json::from_value::<PaperReconciliationCompletedPayload>(ev.payload)
-                {
-                    if let Some(ref fc) = filter_code
-                        && &c.account_code != fc
-                    {
-                        continue;
-                    }
-                    let acct_name = catalog
-                        .get(&c.account_code)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| c.account_code.as_str().to_string());
-                    by_id.insert(
-                        c.reconciliation_id.clone(),
-                        PaperReconcileHistoryItem {
-                            reconciliation_id: c.reconciliation_id,
-                            account_code: c.account_code,
-                            account_name: acct_name,
-                            statement_date: c.statement_date,
-                            opening_cleared_balance: c.opening_cleared_balance,
-                            ending_balance: c.ending_balance,
-                            cleared_balance: c.cleared_balance,
-                            cleared_count: c.cleared_entry_ids.len(),
-                            cleared_entry_ids: c.cleared_entry_ids,
-                            status: "completed".to_string(),
-                            completed_by: c.prepared_by.unwrap_or_else(|| {
-                                if ev.actor_id == "local-owner" {
-                                    "Owner".into()
-                                } else {
-                                    ev.actor_id
-                                }
-                            }),
-                            completed_at: ev.recorded_at,
-                            reopened_at: None,
-                            reopened_by: None,
-                            reopen_reason: None,
-                        },
-                    );
-                }
-            }
-            "books.paper_reconciliation_reopened" => {
-                if let Ok(r) =
-                    serde_json::from_value::<PaperReconciliationReopenedPayload>(ev.payload)
-                    && let Some(item) = by_id.get_mut(&r.reconciliation_id)
-                {
-                    item.status = "reopened".to_string();
+            "books.paper_reconciliation_completed" | "books.reconciliation_completed" => {}
+            "books.paper_reconciliation_reopened" | "books.reconciliation_reopened" => {
+                if let Some(item) = by_id.get_mut(&(source, ev.aggregate_id)) {
+                    item.status = "reopened".into();
                     item.reopened_at = Some(ev.recorded_at);
                     item.reopened_by = Some(ev.actor_id);
-                    item.reopen_reason = Some(r.reason);
+                    item.reopen_reason = ev.payload["reason"].as_str().map(str::to_owned);
                 }
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        let mut done: PaperReconciliationCompletedPayload = serde_json::from_value(ev.payload)?;
+        if account.is_some_and(|code| code != done.account_code.as_str()) {
+            continue;
         }
+        if source == BankFeed {
+            // A cumulative bank snapshot includes matches already in the opening balance.
+            let previous: BTreeSet<_> = by_id
+                .values()
+                .filter(|row| {
+                    row.account_code == done.account_code
+                        && row.status == "completed"
+                        && row.statement_date < done.statement_date
+                })
+                .flat_map(|row| &row.cleared_entry_ids)
+                .collect();
+            done.cleared_entry_ids.retain(|id| !previous.contains(id));
+        }
+        let account_name = catalog
+            .get(&done.account_code)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| done.account_code.as_str().to_owned());
+        by_id.insert(
+            (source, done.reconciliation_id.clone()),
+            PaperReconcileHistoryItem {
+                source,
+                reconciliation_id: done.reconciliation_id,
+                account_code: done.account_code,
+                account_name,
+                statement_date: done.statement_date,
+                opening_cleared_balance: done.opening_cleared_balance,
+                ending_balance: done.ending_balance,
+                cleared_balance: done.cleared_balance,
+                cleared_count: done.cleared_entry_ids.len(),
+                cleared_entry_ids: done.cleared_entry_ids,
+                status: "completed".into(),
+                completed_by: done.prepared_by.unwrap_or_else(|| {
+                    if ev.actor_id == "local-owner" {
+                        "Owner".into()
+                    } else {
+                        ev.actor_id
+                    }
+                }),
+                completed_at: ev.recorded_at,
+                reopened_at: None,
+                reopened_by: None,
+                reopen_reason: None,
+            },
+        );
     }
-
     let mut out: Vec<PaperReconcileHistoryItem> = by_id.into_values().collect();
     out.sort_by(|a, b| {
         b.statement_date
@@ -3533,7 +3568,7 @@ pub fn paper_reconcile_reopen(
         ));
     }
 
-    let history = paper_reconcile_history(ws, PaperReconcileHistoryRequest::default())?;
+    let history = reconciliation_history(ws, None, false)?;
     let mut item = history
         .into_iter()
         .find(|h| h.reconciliation_id == rid)
@@ -3583,12 +3618,7 @@ pub(crate) fn active_paper_reconciliations_for_account(
     ws: &BooksWorkspace,
     account: &AccountCode,
 ) -> ErpResult<Vec<PaperReconcileHistoryItem>> {
-    let items = paper_reconcile_history(
-        ws,
-        PaperReconcileHistoryRequest {
-            account_code: Some(account.as_str().to_string()),
-        },
-    )?;
+    let items = reconciliation_history(ws, Some(account.as_str()), false)?;
     Ok(items
         .into_iter()
         .filter(|i| i.status == "completed")

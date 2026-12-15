@@ -4284,6 +4284,7 @@ export interface ExportEcoToJiraResponse {
 // ============================================================================
 
 export interface PaperReconcileHistoryItem {
+  source: "paper" | "bank_feed";
   reconciliation_id: string;
   account_code: string;
   account_name: string;

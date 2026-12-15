@@ -111,6 +111,15 @@ export function PaperReconcilePanel({
     return Array.isArray(raw) ? raw : [];
   }, [isLiveServerConnected, historyQuery.data, previewHistory]);
 
+  const clearedLater = useMemo(() => {
+    const dates = new Map<string, string>();
+    for (const item of historyItems) {
+      if (item.status !== "completed" || item.statement_date <= statementDate) continue;
+      for (const id of item.cleared_entry_ids) dates.set(id, item.statement_date);
+    }
+    return dates;
+  }, [historyItems, statementDate]);
+
   const report = useMemo<PaperReconcileStatusReport | null>(() => {
     if (isLiveServerConnected) {
       return statusQuery.data ?? null;
@@ -209,6 +218,7 @@ export function PaperReconcilePanel({
       setPreviewCompleted(true);
       setPreviewHistory((prev) => [
         {
+          source: "paper",
           reconciliation_id: reconId,
           account_code: accountCode,
           account_name: accountName,
@@ -312,12 +322,15 @@ export function PaperReconcilePanel({
 
     setReopeningId(item.reconciliation_id);
     try {
-      await bomcadApi.reopenPaperReconcile(
-        activeTenant,
-        item.reconciliation_id,
-        "Adjust cleared items",
-        companyCode,
-      );
+      if (item.source === "bank_feed") {
+        await bomcadApi.booksOp(activeTenant, "books.reconcile.reopen", {
+          company: companyCode,
+          reconciliation_id: item.reconciliation_id,
+          reason: "Adjust statement matches or balances",
+        });
+      } else {
+        await bomcadApi.reopenPaperReconcile(activeTenant, item.reconciliation_id, "Adjust cleared items", companyCode);
+      }
       await refreshStatement();
       setStatementDate(item.statement_date);
       setOpeningBalance(item.opening_cleared_balance);
@@ -328,7 +341,7 @@ export function PaperReconcilePanel({
         detail: "Review the cleared items and finish when the difference is $0.00.",
       });
     } catch (err) {
-      reportApiError(`Reopen reconciliation ${item.reconciliation_id}`, err);
+      reportApiError(`Reopen statement through ${formatShortDate(item.statement_date, true)}`, err);
     } finally {
       setReopeningId(null);
     }
@@ -543,6 +556,7 @@ export function PaperReconcilePanel({
               ) : (
                 entries.map((rawEntry) => {
                   const entry = rawEntry as PaperReconcileEntryWithHuman;
+                  const laterDate = !entry.cleared && clearedLater.get(entry.journal_entry_id);
                   const amt = parseDecimal(entry.amount);
                   const readOnly = !canMutateRecon || Boolean(report?.is_completed || togglingId || completing || entry.bank_match);
                   const { payee, memo } = resolveRegisterPayeeAndMemo(
@@ -585,6 +599,7 @@ export function PaperReconcilePanel({
                       <td className="lead-on-phone">
                         <div className="cell-focal">{payee}</div>
                         {memo && <div className="cell-muted">{memo}</div>}
+                        {laterDate && <div className="cell-muted">Cleared on the {formatShortDate(laterDate, true)} statement</div>}
                         {entry.bank_match && !report?.is_completed && <div className="cell-muted">Matched in Bank feed</div>}
                       </td>
                       <td className="align-right money" data-label={outflow ? (isLiability ? "Charge" : "Payment") : undefined}>
@@ -609,7 +624,13 @@ export function PaperReconcilePanel({
         <div className="card-header">
           <h2 className="card-title">Past reconciliations</h2>
         </div>
-        {historyItems.length === 0 ? (
+        {liveAuthenticated && historyQuery.error ? (
+          <div className="card-body">
+            <LoadErrorBanner what="past reconciliations" error={historyQuery.error} onRetry={() => void historyQuery.refetch()} />
+          </div>
+        ) : liveAuthenticated && historyQuery.isLoading ? (
+          <div className="card-body cell-muted">Loading…</div>
+        ) : historyItems.length === 0 ? (
           <div className="card-body cell-muted">No statements reconciled yet.</div>
         ) : (
         <div className="table-wrap">
@@ -629,8 +650,11 @@ export function PaperReconcilePanel({
                   const isCompleted = item.status === "completed";
                   const busy = reopeningId === item.reconciliation_id;
                   return (
-                    <tr key={item.reconciliation_id} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
-                      <td className="num date-cell lead-on-phone">{formatShortDate(item.statement_date, true)}</td>
+                    <tr key={`${item.source}-${item.reconciliation_id}`} data-testid={`paper-recon-history-${item.reconciliation_id}`}>
+                      <td className="num date-cell lead-on-phone">
+                        {formatShortDate(item.statement_date, true)}
+                        <div className="cell-muted">{item.source === "bank_feed" ? "Bank feed" : "Paper statement"}</div>
+                      </td>
                       <td data-label="Reconciled by">
                         <div>{item.completed_by || "—"}</div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -654,32 +678,30 @@ export function PaperReconcilePanel({
                         </span>
                       </td>
                       <td className="align-right row-actions">
-                        <RowActionMenu
-                          primary={{
-                            label: "PDF",
-                            disabled: downloadingPdf,
-                            title: "Download the reconciliation",
-                            onClick: () =>
-                              void handleDownloadPdf({
-                                statement_date: item.statement_date,
-                                statement_ending_balance: item.ending_balance,
-                                reconciliation_id: item.reconciliation_id,
-                              }),
-                          }}
-                          secondary={
-                            isCompleted
-                              ? {
-                                  label: busy ? "…" : "Reopen",
-                                  disabled: busy || !canMutateRecon,
-                                  title: canMutateRecon
-                                    ? "Reopen reconciliation to adjust cleared items"
-                                    : "Insufficient permissions to reopen reconciliation",
-                                  testId: `paper-recon-reopen-${item.reconciliation_id}`,
-                                  onClick: () => void handleReopenHistory(item),
-                                }
-                              : undefined
-                          }
-                        />
+                        {isCompleted && (
+                          <RowActionMenu
+                            primary={{
+                              label: "PDF",
+                              disabled: downloadingPdf,
+                              title: "Download the reconciliation",
+                              onClick: () =>
+                                void handleDownloadPdf({
+                                  statement_date: item.statement_date,
+                                  statement_ending_balance: item.ending_balance,
+                                  reconciliation_id: item.reconciliation_id,
+                                }),
+                            }}
+                            secondary={{
+                              label: busy ? "…" : "Reopen",
+                              disabled: busy || !canMutateRecon,
+                              title: canMutateRecon
+                                ? "Reopen reconciliation to adjust cleared items"
+                                : "Insufficient permissions to reopen reconciliation",
+                              testId: `paper-recon-reopen-${item.reconciliation_id}`,
+                              onClick: () => void handleReopenHistory(item),
+                            }}
+                          />
+                        )}
                       </td>
                     </tr>
                   );

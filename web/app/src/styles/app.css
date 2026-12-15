@@ -5565,7 +5565,7 @@ button.customer-record-row:hover {
   color: var(--err-ink);
 }
 
-.data-table tr.books-recon-cleared td {
+.data-table tr.books-recon-cleared {
   background: var(--accent-tint);
 }
 

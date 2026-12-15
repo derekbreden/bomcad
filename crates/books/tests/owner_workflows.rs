@@ -336,6 +336,34 @@ fn a_second_statement_uses_its_own_opening_and_keeps_the_first_close_intact() {
     assert_eq!(amount(&june["statement_closing"]), Decimal::from(995));
     assert_eq!(amount(&june["books_balance"]), Decimal::from(995));
     assert_eq!(june["status"], "reconciled_locked");
+
+    request(dir, "reconcile.paper_complete", json!({
+        "account_code":"1100", "statement_date":"2026-08-31", "ending_balance":"990",
+        "reconciliation_id":"August"
+    })).unwrap();
+    let history = || request(dir, "reconcile.paper_history", json!({"account_code":"1100"})).unwrap();
+    let rows = history();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["source"], "paper");
+    assert_eq!(rows[0]["cleared_count"], 0);
+    for (row, date) in [(&rows[1], "2026-07-31"), (&rows[2], "2026-06-30")] {
+        assert_eq!(row["source"], "bank_feed");
+        assert_eq!(row["statement_date"], date);
+        assert_eq!(row["cleared_count"], 1);
+        let copy = statement_copy(dir, date);
+        assert_eq!(copy.cleared_payments.len(), 1);
+        assert!(copy.reconciled_date.is_some());
+    }
+    assert_ne!(rows[1]["cleared_entry_ids"], rows[2]["cleared_entry_ids"]);
+    let reopen = json!({"reconciliation_id":"LOCK-2026-07", "reason":"Check service fee"});
+    assert!(request(dir, "reconcile.paper_reopen", reopen.clone()).is_err());
+    request(dir, "reconcile.reopen", reopen).unwrap();
+    let rows = history();
+    assert_eq!(rows[0]["status"], "completed");
+    assert_eq!(rows[1]["status"], "reopened");
+    assert_eq!(rows[1]["reopen_reason"], "Check service fee");
+    assert_eq!(rows[2]["status"], "completed");
+    assert!(statement_copy(dir, "2026-07-31").reconciled_date.is_none());
 }
 
 #[test]

@@ -2201,6 +2201,22 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
           ok: true,
           data: [
             {
+              reconciliation_id: "oct-checking",
+              source: "bank_feed",
+              account_code: "1100",
+              account_name: "Operating Checking",
+              statement_date: "2026-10-31",
+              opening_cleared_balance: "39500.00",
+              ending_balance: "40000.00",
+              cleared_balance: "40000.00",
+              cleared_count: 1,
+              cleared_entry_ids: ["JE-Oct"],
+              status: "completed",
+              completed_by: "jerry",
+              completed_at: "2026-11-01T12:00:00Z",
+            },
+            {
+              source: "paper",
               reconciliation_id: "PAPER-1100-20261130",
               account_code: "1100",
               account_name: "Operating Checking",
@@ -2498,6 +2514,18 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     fireEvent.click(screen.getByTestId("paper-recon-reopen-PAPER-1100-20261130"));
     await waitFor(() => {
       expect(requests.some((r) => r.path.endsWith("/books/op/books.reconcile.paper_reopen"))).toBe(true);
+    });
+    const feedRow = within(screen.getByTestId("paper-recon-history-oct-checking"));
+    expect(feedRow.getByText("Bank feed")).toBeVisible();
+    fireEvent.click(feedRow.getByRole("button", { name: "PDF" }));
+    await waitFor(() => {
+      expect(requests.filter((r) => r.path.endsWith("/docs/bank-reconciliation")).at(-1)?.body)
+        .toMatchObject({ statement_date: "2026-10-31", statement_ending_balance: "40000.00", reconciliation_id: "oct-checking" });
+    });
+    fireEvent.click(feedRow.getByRole("button", { name: "Reopen" }));
+    await waitFor(() => {
+      expect(requests.find((r) => r.path.endsWith("/books/op/books.reconcile.reopen"))?.body)
+        .toMatchObject({ reconciliation_id: "oct-checking" });
     });
     paperView.unmount();
 
