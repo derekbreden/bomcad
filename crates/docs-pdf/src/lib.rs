@@ -68,8 +68,9 @@ pub use commercial_invoice::{
     Incoterm,
 };
 pub use eco_packet::{
-    render_eco_release_packet_pdf, EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry,
-    EcoImpactSummary, EcoReleasePacketDoc, EcoRoutingDeltaLine,
+    EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoCostImpact, EcoImpactSummary,
+    EcoImpactedOrder, EcoReleasePacketDoc, EcoRoutingDeltaLine, EcoScheduleImpact,
+    render_eco_release_packet_pdf,
 };
 pub use hybrid_invoice::{
     render_hybrid_facturx_pdf, HybridInvoiceOptions, SellerBankDetails,
@@ -322,14 +323,14 @@ mod w1_1d_tests {
     use rust_decimal::Decimal;
 
     use crate::{
-        format_decimal_grouped, render_bank_recon_pdf, render_capa_8d_pdf,
-        render_eco_release_packet_pdf, render_ncr_report_pdf, render_purchase_order_pdf_with_meta,
-        render_sales_order_ack_pdf, render_voucher_check_batch_pdf,
-        render_voucher_check_pdf_with_options, BankReconPdfDoc, Capa8dReportPdfDoc, CheckStubLine,
-        EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoImpactSummary,
-        EcoReleasePacketDoc, EcoRoutingDeltaLine, MicrLine, NcrReportPdfDoc, PartyAddress,
+        AckStatus, BankReconPdfDoc, Capa8dReportPdfDoc, CheckStubLine, EcoApprovalSignoff,
+        EcoBomDeltaLine, EcoChecklistEntry, EcoCostImpact, EcoImpactSummary, EcoReleasePacketDoc,
+        EcoRoutingDeltaLine, EcoScheduleImpact, MicrLine, NcrReportPdfDoc, PartyAddress,
         PoLineExtraMeta, PurchaseOrderDocContext, ReconLineItem, SalesOrderAckDoc,
-        SalesOrderAckLine, VoucherCheckDoc, VoucherCheckRenderOptions, AckStatus,
+        SalesOrderAckLine, VoucherCheckDoc, VoucherCheckRenderOptions, format_decimal_grouped,
+        render_bank_recon_pdf, render_capa_8d_pdf, render_eco_release_packet_pdf,
+        render_ncr_report_pdf, render_purchase_order_pdf_with_meta, render_sales_order_ack_pdf,
+        render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options,
     };
 
     fn d(s: &str) -> Decimal {
@@ -767,8 +768,15 @@ mod w1_1d_tests {
                 open_work_orders: vec!["WO-2026-410".into()],
                 open_purchase_orders: vec!["PO-2026-0412".into()],
                 stale_nc_programs: vec!["NC-VALVE-OP20-REVB.nc".into()],
-                cost_impact_summary: Some("+$2.40 per assembly".into()),
-                schedule_impact_summary: Some("No delay to April deliveries".into()),
+                cost: Some(EcoCostImpact {
+                    material_per_unit: Money::new(d("2.40"), Currency::USD),
+                    labor_per_unit: Money::new(d("0"), Currency::USD),
+                    setup_per_batch: Money::new(d("0"), Currency::USD),
+                    cost_across_orders: Money::new(d("0"), Currency::USD),
+                    margin_across_orders: Money::new(d("0"), Currency::USD),
+                }),
+                schedule: Some(EcoScheduleImpact::default()),
+                impacted_orders: Vec::new(),
             },
             approvals: vec![EcoApprovalSignoff {
                 stage_name: "CCB Engineering".into(),

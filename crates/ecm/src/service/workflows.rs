@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use bomcad_cad_bridge::service::CompanyOnlyQuery;
 use bomcad_erp_core::{CompanyCode, EventEnvelope, EventFilter, EventStore, Permission};
 use bomcad_ledger::inventory_service::{enforce_read, enforce_write, resolve_company_code};
+use bomcad_master::eco_workflows::{
+    EcoWorkflowChecklistTemplate, EcoWorkflowStage, default_true_bool, encode_workflow_stages_json,
+    ensure_default_eco_workflows, parse_workflow_stages_sla_and_version, serialize_eco_workflow,
+};
 use bomcad_platform_db::{EcoWorkflowRow, TenantDb};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::governance::{
-    EcoWorkflowChecklistTemplate, EcoWorkflowStage, default_true_bool, encode_workflow_stages_json,
-    ensure_default_eco_workflows, parse_workflow_stages_sla_and_version, serialize_eco_workflow,
-};
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult, load_company_ecos,
 };

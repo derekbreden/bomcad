@@ -25,15 +25,18 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::impact::compute_special_order_eco_impact;
+use bomcad_master::eco_workflows::{
+    EcoWorkflowStage, capture_eco_workflow_snapshot, load_all_eco_workflow_snapshots,
+    parse_workflow_stages, serialize_eco_workflow,
+};
 
 use super::governance::{
-    EcoWorkflowStage, actor_matches_stage_roles, capture_eco_workflow_snapshot,
-    compute_eco_sla_status, enforce_eco_separation_of_duties, enrich_eco_json_with_sla,
-    ensure_overdue_ccb_stage_escalation, evaluate_checklist_linked_fit_rule_gates,
-    evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress,
-    load_all_eco_workflow_snapshots, merge_fit_gate_failures, parse_workflow_stages,
-    resolve_active_workflow_for_eco, resolve_live_workflow_for_eco, serialize_eco_workflow,
-    stage_approved_actor_count, supersede_approved_signoffs, validate_eco_after_file_id,
+    actor_matches_stage_roles, compute_eco_sla_status, enforce_eco_separation_of_duties,
+    enrich_eco_json_with_sla, ensure_overdue_ccb_stage_escalation,
+    evaluate_checklist_linked_fit_rule_gates, evaluate_eco_fit_rule_gates,
+    evaluate_workflow_approval_progress, merge_fit_gate_failures, resolve_active_workflow_for_eco,
+    resolve_live_workflow_for_eco, stage_approved_actor_count, supersede_approved_signoffs,
+    validate_eco_after_file_id,
 };
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult,
@@ -1343,11 +1346,9 @@ mod tests {
     use bomcad_erp_core::{Actor, ErpError, Role};
 
     use super::*;
-    use crate::service::governance::EcoWorkflowChecklistTemplate;
-    use crate::service::lifecycle::{
-        EcoSignoffRequest, SubmitEcoRequest, signoff_eco, submit_eco,
-    };
+    use crate::service::lifecycle::{EcoSignoffRequest, SubmitEcoRequest, signoff_eco, submit_eco};
     use crate::service::workflows::{UpsertEcoWorkflowRequest, create_workflow};
+    use bomcad_master::eco_workflows::EcoWorkflowChecklistTemplate;
 
     fn test_roots() -> CadHostRoots {
         CadHostRoots {

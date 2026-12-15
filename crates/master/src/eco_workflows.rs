@@ -26,7 +26,7 @@ fn default_min_approvals() -> u32 {
     1
 }
 
-fn default_true_bool() -> bool {
+pub fn default_true_bool() -> bool {
     true
 }
 
@@ -386,12 +386,12 @@ pub fn ensure_default_eco_workflows(
             linked_rule_id: None,
         },
         EcoWorkflowChecklistTemplate {
-            label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+            label: "BOM redlines and effective date verified".to_string(),
             required: true,
             linked_rule_id: None,
         },
         EcoWorkflowChecklistTemplate {
-            label: "Open work order and purchase order blast radius reviewed".to_string(),
+            label: "Open work orders and purchase orders reviewed for this change".to_string(),
             required: true,
             linked_rule_id: None,
         },

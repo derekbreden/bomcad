@@ -8,12 +8,13 @@ use bomcad_docs_pdf::quality_reports::{
     NcrQuarantineInfo, render_ncr_report_pdf_with_quarantine,
 };
 use bomcad_docs_pdf::{
-    Capa8dReportPdfDoc, EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoImpactSummary,
-    EcoReleasePacketDoc, EcoRoutingDeltaLine, NcrReportPdfDoc, render_capa_8d_pdf,
+    Capa8dReportPdfDoc, EcoApprovalSignoff, EcoBomDeltaLine, EcoChecklistEntry, EcoCostImpact,
+    EcoImpactSummary, EcoImpactedOrder, EcoReleasePacketDoc, EcoRoutingDeltaLine,
+    EcoScheduleImpact, NcrReportPdfDoc, render_capa_8d_pdf,
 };
 use bomcad_ecm::impact::compute_special_order_eco_impact;
 use bomcad_ecm::redlines::{DrawingRedlineRecord, replay_file_redlines};
-use bomcad_erp_core::{CompanyCode, Currency, EventFilter, EventStore, PartId, Revision};
+use bomcad_erp_core::{CompanyCode, Currency, EventFilter, EventStore, Money, PartId, Revision};
 use bomcad_master::eco_workflows::{
     EcoWorkflowChecklistTemplate, EcoWorkflowSnapshot, EcoWorkflowStage,
     ensure_default_eco_workflows,
@@ -26,6 +27,7 @@ use bomcad_master::{
 use bomcad_platform_db::{CadFitRunRow, EcoWorkflowRow, TenantDb, TenantFileRow};
 use bomcad_quality::service::hydrate_quality_engine;
 use bomcad_quality::{CapaId, NcrId};
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -35,34 +37,6 @@ use crate::{
     resolve_actor_id_label_opt,
     resolve_and_enforce_read, resolve_department_display_name,
 };
-
-fn format_signed_currency(raw: &str, currency: Currency) -> String {
-    let trimmed = raw.trim();
-    if let Ok(val) = Decimal::from_str(trimmed) {
-        let rounded = val.round_dp(currency.minor_units());
-        let sign = if rounded > Decimal::ZERO {
-            "+"
-        } else if rounded < Decimal::ZERO {
-            "-"
-        } else {
-            ""
-        };
-        let abs = rounded.abs();
-        if currency == Currency::USD {
-            format!("{sign}${abs:.2}")
-        } else {
-            format!("{sign}{abs:.2} {currency}")
-        }
-    } else if trimmed.is_empty() {
-        if currency == Currency::USD {
-            "$0.00".to_string()
-        } else {
-            format!("0.00 {currency}")
-        }
-    } else {
-        trimmed.to_string()
-    }
-}
 
 fn resolve_eco_drafted_by(
     caller: DocsCaller<'_>,
@@ -533,7 +507,6 @@ pub fn render_eco_packet(
         .unwrap_or_default();
     let mut used_signoff_ids: BTreeSet<String> = BTreeSet::new();
     let mut approvals: Vec<EcoApprovalSignoff> = Vec::new();
-    let is_draft_eco = effective_eco.status.trim().eq_ignore_ascii_case("draft");
 
     for stage in &configured_stages {
         let mut stage_matched = false;
@@ -576,11 +549,7 @@ pub fn render_eco_packet(
                 reviewer: "-".to_string(),
                 decision: "pending".to_string(),
                 timestamp: "-".to_string(),
-                comment: Some(if is_draft_eco {
-                    "Required upon submission".to_string()
-                } else {
-                    "Awaiting CCB review".to_string()
-                }),
+                comment: None,
             });
         }
     }
@@ -675,9 +644,9 @@ pub fn render_eco_packet(
 
     let stale_nc = effective_eco.stale_nc_programs.clone();
     let mut packet_notes: Vec<String> = Vec::new();
-    let mut cost_impact_summary: Option<String> = None;
-    let mut schedule_impact_summary: Option<String> = None;
-    let mut seen_impacted_so_ids: BTreeSet<String> = BTreeSet::new();
+    let mut cost: Option<EcoCostImpact> = None;
+    let mut schedule: Option<EcoScheduleImpact> = None;
+    let mut impacted_orders: Vec<EcoImpactedOrder> = Vec::new();
 
     if let Ok(impact_val) =
         compute_special_order_eco_impact(db, &company, &effective_eco, &actor_display)
@@ -689,187 +658,119 @@ pub fn render_eco_packet(
                 }
             }
         }
-        let mat_unit = format_signed_currency(
-            impact_val
-                .get("material_cost_delta_per_unit")
+        let money = |v: &Value, key: &str| {
+            let amount = v
+                .get(key)
                 .and_then(Value::as_str)
-                .unwrap_or("0.00"),
-            base_currency,
-        );
-        let labor_unit = format_signed_currency(
-            impact_val
-                .get("labor_cost_delta_per_unit")
+                .and_then(|s| Decimal::from_str(s.trim()).ok())
+                .unwrap_or(Decimal::ZERO);
+            Money::new(amount, base_currency)
+        };
+        let days = |key: &str| impact_val.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let date = |v: &Value, key: &str| {
+            v.get(key)
                 .and_then(Value::as_str)
-                .unwrap_or("0.00"),
-            base_currency,
-        );
-        let setup_batch = format_signed_currency(
-            impact_val
-                .get("setup_cost_delta_per_batch")
-                .and_then(Value::as_str)
-                .unwrap_or("0.00"),
-            base_currency,
-        );
-        let total_cost_orders = format_signed_currency(
-            impact_val
-                .get("total_cost_delta_across_orders")
-                .and_then(Value::as_str)
-                .unwrap_or("0.00"),
-            base_currency,
-        );
-        let total_margin_orders = format_signed_currency(
-            impact_val
-                .get("total_margin_delta_across_orders")
-                .and_then(Value::as_str)
-                .unwrap_or("0.00"),
-            base_currency,
-        );
-        let total_impacted_sos = impact_val
-            .get("total_impacted_sales_orders")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let total_special_orders = impact_val
-            .get("total_special_orders")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let max_slip = impact_val
-            .get("max_delivery_slip_days")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let est_slip = impact_val
-            .get("estimated_slip_days")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let mat_lt_days = impact_val
-            .get("material_lead_time_delta_days")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let routing_days = impact_val
-            .get("routing_schedule_delta_days")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let slip_days = max_slip.max(est_slip);
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+        };
 
-        cost_impact_summary = Some(format!(
-            "Material {mat_unit}/unit · Labor {labor_unit}/unit · Setup {setup_batch}/batch · Total Cost Delta ({total_impacted_sos} SO): {total_cost_orders} · Margin Delta: {total_margin_orders}"
-        ));
+        cost = Some(EcoCostImpact {
+            material_per_unit: money(&impact_val, "material_cost_delta_per_unit"),
+            labor_per_unit: money(&impact_val, "labor_cost_delta_per_unit"),
+            setup_per_batch: money(&impact_val, "setup_cost_delta_per_batch"),
+            cost_across_orders: money(&impact_val, "total_cost_delta_across_orders"),
+            margin_across_orders: money(&impact_val, "total_margin_delta_across_orders"),
+        });
+        schedule = Some(EcoScheduleImpact {
+            max_slip_days: days("max_delivery_slip_days").max(days("estimated_slip_days")),
+            material_lead_time_days: days("material_lead_time_delta_days"),
+            routing_days: days("routing_schedule_delta_days"),
+        });
 
-        if let Some(impacted_arr) = impact_val
+        for entry in impact_val
             .get("impacted_sales_orders")
             .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
         {
-            for entry in impacted_arr.iter().take(8) {
-                let so_id_s = entry
-                    .get("sales_order_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                seen_impacted_so_ids.insert(so_id_s.to_string());
-                if let Some(wo_arr) = entry.get("linked_work_order_ids").and_then(Value::as_array) {
-                    for wo_id_s in wo_arr.iter().filter_map(Value::as_str) {
-                        if !wo_id_s.trim().is_empty() {
-                            open_wo_set.insert(wo_id_s.trim().to_string());
-                        }
+            let Some(order_id) = entry
+                .get("sales_order_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(wo_arr) = entry.get("linked_work_order_ids").and_then(Value::as_array) {
+                for wo_id_s in wo_arr.iter().filter_map(Value::as_str) {
+                    if !wo_id_s.trim().is_empty() {
+                        open_wo_set.insert(wo_id_s.trim().to_string());
                     }
                 }
-                let cust_id = entry
-                    .get("customer_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                let cust_name = entry
-                    .get("customer_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(cust_id);
-                let qty = entry
-                    .get("impacted_qty")
-                    .and_then(Value::as_str)
-                    .unwrap_or("0");
-                let requested = entry.get("requested_date").and_then(Value::as_str);
-                let projected = entry
-                    .get("revised_projected_ship_date")
-                    .and_then(Value::as_str);
-                let so_slip = entry
-                    .get("delivery_slip_days")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let so_cost = format_signed_currency(
-                    entry
-                        .get("total_cost_delta")
-                        .and_then(Value::as_str)
-                        .unwrap_or("0.00"),
-                    base_currency,
-                );
-                let so_margin = format_signed_currency(
-                    entry
-                        .get("margin_delta")
-                        .and_then(Value::as_str)
-                        .unwrap_or("0.00"),
-                    base_currency,
-                );
-                let order_kind = if entry
+            }
+            impacted_orders.push(EcoImpactedOrder {
+                order_id: order_id.to_string(),
+                special_order: entry
                     .get("is_special_order")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Special Order"
-                } else {
-                    "Sales Order"
-                };
-                let dates = match (requested, projected) {
-                    (Some(req), Some(proj)) if proj != req => {
-                        format!(" · Requested {req} \u{2013} Projected {proj} (+{so_slip}d)")
-                    }
-                    (Some(req), _) => format!(" · Requested {req}"),
-                    (None, Some(proj)) => format!(" · Projected {proj}"),
-                    (None, None) => String::new(),
-                };
-                packet_notes.push(format!(
-                    "Impacted {order_kind} {so_id_s}: Customer {cust_name} ({cust_id}) · Qty {qty}{dates} · Cost Delta {so_cost} · Margin Delta {so_margin}"
-                ));
-            }
+                    .unwrap_or(false),
+                customer: entry
+                    .get("customer_name")
+                    .or_else(|| entry.get("customer_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                qty: entry
+                    .get("impacted_qty")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Decimal::from_str(s.trim()).ok()),
+                requested: date(entry, "requested_date"),
+                projected: date(entry, "revised_projected_ship_date"),
+                cost_change: Some(money(entry, "total_cost_delta")),
+                margin_change: Some(money(entry, "margin_delta")),
+            });
         }
-
-        schedule_impact_summary = Some(format!(
-            "Max Delivery Slip: {slip_days} day(s) (Material LT +{mat_lt_days}d, Routing +{routing_days}d) · {} open WO(s), {} open PO(s), {total_impacted_sos} impacted SO(s) ({total_special_orders} special-order), {} stale NC program(s).",
-            open_wo_set.len(),
-            open_po_set.len(),
-            stale_nc.len()
-        ));
     }
 
-    if let Some(ref linked_so_id) = effective_eco.sales_order_id {
-        let trimmed_so = linked_so_id.trim();
-        if !trimmed_so.is_empty() && !seen_impacted_so_ids.contains(trimmed_so) {
-            let so_opt = db
-                .with_reader(|conn| {
-                    Ok(MasterStore::get::<SalesOrderRecord>(conn, trimmed_so)?
-                        .filter(|s| s.data.company == company)
-                        .map(|s| s.data))
-                })
-                .ok()
-                .flatten();
-            let cust_id = effective_eco
-                .customer_id
-                .as_deref()
-                .or_else(|| so_opt.as_ref().map(|s| s.customer_id.as_str()))
-                .unwrap_or("-");
-            let cust_name = db
-                .with_reader(|conn| {
-                    Ok(MasterStore::get::<CustomerRecord>(conn, cust_id)?
-                        .filter(|s| s.data.company == company)
-                        .map(|s| s.data.name))
-                })
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| cust_id.to_string());
-            let requested = so_opt
-                .as_ref()
-                .and_then(|s| s.requested_date)
-                .map(|d| format!(" · Requested {d}"))
-                .unwrap_or_default();
-            packet_notes.push(format!(
-                "Linked Customer Special Order {trimmed_so}: Customer {cust_name} ({cust_id}){requested}"
-            ));
-        }
+    if let Some(linked_so_id) = effective_eco
+        .sales_order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !impacted_orders.iter().any(|o| o.order_id == linked_so_id)
+    {
+        let so_opt = db
+            .with_reader(|conn| {
+                Ok(MasterStore::get::<SalesOrderRecord>(conn, linked_so_id)?
+                    .filter(|s| s.data.company == company)
+                    .map(|s| s.data))
+            })
+            .ok()
+            .flatten();
+        let cust_id = effective_eco
+            .customer_id
+            .clone()
+            .or_else(|| so_opt.as_ref().map(|s| s.customer_id.as_str().to_string()));
+        let customer = cust_id.as_deref().map(|cust_id| {
+            db.with_reader(|conn| {
+                Ok(MasterStore::get::<CustomerRecord>(conn, cust_id)?
+                    .filter(|s| s.data.company == company)
+                    .map(|s| s.data.name))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cust_id.to_string())
+        });
+        impacted_orders.push(EcoImpactedOrder {
+            order_id: linked_so_id.to_string(),
+            special_order: true,
+            customer,
+            qty: None,
+            requested: so_opt.as_ref().and_then(|s| s.requested_date),
+            projected: None,
+            cost_change: None,
+            margin_change: None,
+        });
     }
 
     let before_file_id = effective_eco
@@ -930,7 +831,6 @@ pub fn render_eco_packet(
             }
         }
     }
-    let drawing_pdf_file_ids = filter_2d_drawing_pdf_ids(linked_files_by_id.values());
 
     let mut seen_redline_ids: BTreeSet<String> = BTreeSet::new();
     let mut redlines: Vec<DrawingRedlineRecord> = Vec::new();
@@ -944,33 +844,14 @@ pub fn render_eco_packet(
         }
     }
     if !redlines.is_empty() {
-        let open_redlines = redlines
-            .iter()
-            .filter(|r| {
-                !r.status.eq_ignore_ascii_case("resolved")
-                    && !r.status.eq_ignore_ascii_case("closed")
-            })
-            .count();
+        let open_redlines = redlines.iter().filter(|r| is_open_redline(r)).count();
         let resolved_redlines = redlines.len() - open_redlines;
-        let drawing_scope = if !drawing_pdf_file_ids.is_empty() {
-            format!(
-                " across {} linked 2D drawing file(s)",
-                drawing_pdf_file_ids.len()
-            )
-        } else {
-            String::new()
-        };
         packet_notes.push(format!(
-            "2D Drawing Redlines: {} recorded ({} open, {} resolved){drawing_scope}:",
-            redlines.len(),
-            open_redlines,
-            resolved_redlines
+            "Drawing redlines: {open_redlines} open, {resolved_redlines} resolved."
         ));
         redlines.sort_by(|a, b| {
-            let a_open = !a.status.eq_ignore_ascii_case("resolved")
-                && !a.status.eq_ignore_ascii_case("closed");
-            let b_open = !b.status.eq_ignore_ascii_case("resolved")
-                && !b.status.eq_ignore_ascii_case("closed");
+            let a_open = is_open_redline(a);
+            let b_open = is_open_redline(b);
             let a_eco = a.eco_id.as_deref() == Some(eco_row.eco_id.as_str());
             let b_eco = b.eco_id.as_deref() == Some(eco_row.eco_id.as_str());
             b_eco
@@ -979,78 +860,72 @@ pub fn render_eco_packet(
                 .then(a.page.cmp(&b.page))
                 .then(a.created_at.cmp(&b.created_at))
         });
-        for r in redlines.iter().take(6) {
+        for r in &redlines {
             let tag = r
                 .label
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(r.kind.as_str());
+            let file = linked_files_by_id
+                .get(&r.file_id)
+                .map(|f| f.filename.as_str())
+                .unwrap_or(r.file_id.as_str());
+            let state = if is_open_redline(r) {
+                "Open"
+            } else {
+                "Resolved"
+            };
+            let mut line = format!("{state} · {file} page {} · {tag}", r.page);
             let body = r.text.trim();
-            let eco_tag = r
-                .eco_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|e| format!(" [{e}]"))
-                .unwrap_or_default();
-            let resolved_by = r
+            if !body.is_empty() {
+                line.push_str(&format!(": {body}"));
+            }
+            line.push_str(&format!(" ({}", r.author_name));
+            if let Some(n) = r
                 .resolved_by_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|n| format!(" (resolved by {n})"))
-                .unwrap_or_default();
-            packet_notes.push(format!(
-                "  - [{} · p.{} · {}] {}: {} — {}{}{}",
-                r.status.to_ascii_uppercase(),
-                r.page,
-                tag,
-                r.file_id,
-                if body.is_empty() { "-" } else { body },
-                r.author_name,
-                resolved_by,
-                eco_tag
-            ));
+            {
+                line.push_str(&format!("; resolved by {n}"));
+            }
+            line.push(')');
+            if let Some(other) = r
+                .eco_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && *e != eco_row.eco_id)
+            {
+                line.push_str(&format!(" under {other}"));
+            }
+            packet_notes.push(line);
         }
-    } else if !drawing_pdf_file_ids.is_empty() {
-        packet_notes.push(format!(
-            "2D Drawing Redlines: 0 recorded across {} linked 2D drawing file(s).",
-            drawing_pdf_file_ids.len()
-        ));
     }
 
-    if before_file.is_some() || after_file.is_some() {
-        let fmt_file_meta = |opt: Option<&TenantFileRow>, fallback_id: Option<&str>| -> String {
-            match opt {
-                Some(f) => {
-                    let rev = f
-                        .revision
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("-");
-                    let sha_short: String = f.sha256.chars().take(10).collect();
-                    format!(
-                        "{} (Rev {rev}, {}, {} B, sha {sha_short})",
-                        f.filename, f.pdm_state, f.size_bytes
-                    )
-                }
-                None => fallback_id.unwrap_or("None").to_string(),
-            }
-        };
-        let size_delta = match (&before_file, &after_file) {
-            (Some(b), Some(a)) => {
-                let diff = a.size_bytes as i64 - b.size_bytes as i64;
-                format!(" · Size Delta: {diff:+} B")
-            }
-            _ => String::new(),
-        };
-        packet_notes.push(format!(
-            "3D / CAD Revision Delta: Before {} vs After {}{size_delta}",
-            fmt_file_meta(before_file.as_ref(), before_file_id.as_deref()),
-            fmt_file_meta(after_file.as_ref(), after_file_id.as_deref())
-        ));
+    let model_label = |f: &TenantFileRow| -> String {
+        match f
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rev) => format!("{} (Rev {rev})", f.filename),
+            None => f.filename.clone(),
+        }
+    };
+    match (&before_file, &after_file) {
+        (Some(b), Some(a)) => packet_notes.push(format!(
+            "3D model: {} replaced by {}.",
+            model_label(b),
+            model_label(a)
+        )),
+        (None, Some(a)) => packet_notes.push(format!("3D model: {}.", model_label(a))),
+        (Some(b), None) => packet_notes.push(format!(
+            "3D model: {}; no replacement attached yet.",
+            model_label(b)
+        )),
+        (None, None) => {}
     }
 
     let mut fit_runs_by_id: BTreeMap<String, CadFitRunRow> = BTreeMap::new();
@@ -1078,11 +953,9 @@ pub fn render_eco_packet(
             .and_then(|fid| fit_runs.iter().find(|r| r.file_id == fid));
         if let (Some(br), Some(ar)) = (before_run, after_run) {
             packet_notes.push(format!(
-                "3D Compare Verdict Delta: Before ({}) {} \u{2013} After ({}) {}",
-                br.file_id,
-                br.verdict.to_ascii_uppercase(),
-                ar.file_id,
-                ar.verdict.to_ascii_uppercase()
+                "Fit check: {} before the change, {} after.",
+                fit_verdict_words(&br.verdict),
+                fit_verdict_words(&ar.verdict)
             ));
         }
 
@@ -1116,17 +989,18 @@ pub fn render_eco_packet(
                 .get("pairs_checked")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let min_clr = parsed
-                .get("min_clearance_mm")
-                .and_then(Value::as_f64)
-                .map(|v| format!("{v:.3} mm"))
-                .unwrap_or_else(|| "N/A".to_string());
             let date_short: String = run.created_at.chars().take(10).collect();
-            packet_notes.push(format!(
-                "3D Clearance / Clash Verification ({} · {} · {date_short}): {clashes} clash(es), {tight} tight clearance(s), min clearance {min_clr} across {pairs} pair(s) checked.",
-                run.run_id,
-                run.verdict.to_ascii_uppercase()
-            ));
+            let mut line = format!(
+                "Clearance check {date_short}: {}, {} across {}",
+                count_words(clashes, "clash", "clashes"),
+                count_words(tight, "tight clearance", "tight clearances"),
+                count_words(pairs, "part pair", "part pairs")
+            );
+            if let Some(min) = parsed.get("min_clearance_mm").and_then(Value::as_f64) {
+                line.push_str(&format!("; closest {min:.3} mm"));
+            }
+            line.push('.');
+            packet_notes.push(line);
         }
         if let Some(run) = latest_rules {
             summarized_any = true;
@@ -1144,33 +1018,28 @@ pub fn render_eco_packet(
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let date_short: String = run.created_at.chars().take(10).collect();
-            packet_notes.push(format!(
-                "3D Fit-Rule Verification ({} · {} · {date_short}): {passed}/{eval} rule(s) passed ({failed} failed).",
-                run.run_id,
-                run.verdict.to_ascii_uppercase()
-            ));
+            let mut line = format!("Fit rules {date_short}: {passed} of {eval} passed");
+            if failed > 0 {
+                line.push_str(&format!(", {failed} failed"));
+            }
+            line.push('.');
+            packet_notes.push(line);
         }
         if !summarized_any && let Some(run) = fit_runs.first() {
             let date_short: String = run.created_at.chars().take(10).collect();
+            let file = linked_files_by_id
+                .get(&run.file_id)
+                .map(|f| f.filename.as_str())
+                .unwrap_or(run.file_id.as_str());
             packet_notes.push(format!(
-                "3D Fit Verification ({} · {} · {date_short}): file {}.",
-                run.run_id,
-                run.verdict.to_ascii_uppercase(),
-                run.file_id
+                "Fit check {date_short} on {file}: {}.",
+                fit_verdict_words(&run.verdict)
             ));
         }
     }
 
     let open_wos: Vec<String> = open_wo_set.into_iter().collect();
     let open_pos: Vec<String> = open_po_set.into_iter().collect();
-    if schedule_impact_summary.is_none() {
-        schedule_impact_summary = Some(format!(
-            "{} open work order(s), {} open purchase order(s), {} NC program(s) flagged for review.",
-            open_wos.len(),
-            open_pos.len(),
-            stale_nc.len()
-        ));
-    }
 
     let doc = EcoReleasePacketDoc {
         eco_id: eco_row.eco_id.clone(),
@@ -1190,8 +1059,9 @@ pub fn render_eco_packet(
             open_work_orders: open_wos,
             open_purchase_orders: open_pos,
             stale_nc_programs: stale_nc,
-            cost_impact_summary,
-            schedule_impact_summary,
+            cost,
+            schedule,
+            impacted_orders,
         },
         approvals,
         checklist,
@@ -1205,6 +1075,27 @@ pub fn render_eco_packet(
     let bytes = render_eco_release_packet_pdf_with_signers(&doc, Some(&packet_signers))
         .map_err(|e| DocsError::Validation(format!("ECO release packet PDF failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("eco-packet-{}", eco_row.eco_id)))
+}
+
+fn is_open_redline(r: &DrawingRedlineRecord) -> bool {
+    !r.status.eq_ignore_ascii_case("resolved") && !r.status.eq_ignore_ascii_case("closed")
+}
+
+fn fit_verdict_words(verdict: &str) -> String {
+    match verdict.trim().to_ascii_lowercase().as_str() {
+        "pass" => "passed".to_string(),
+        "fail" => "failed".to_string(),
+        "warn" => "passed with tight clearances".to_string(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn count_words(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 pub fn render_ncr_report(
@@ -1491,67 +1382,9 @@ pub fn render_capa_8d(
     Ok(pdf_artifact(bytes, &format!("capa-8d-{}", capa_id.trim())))
 }
 
-fn is_2d_drawing_pdf(row: &TenantFileRow) -> bool {
-    row.filename.trim().to_ascii_lowercase().ends_with(".pdf")
-        || row.mime_type.trim().eq_ignore_ascii_case("application/pdf")
-}
-
-fn filter_2d_drawing_pdf_ids<'a>(
-    files: impl IntoIterator<Item = &'a TenantFileRow>,
-) -> BTreeSet<String> {
-    files
-        .into_iter()
-        .filter(|f| is_2d_drawing_pdf(f))
-        .map(|f| f.file_id.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use bomcad_erp_core::CompanyCode;
-    use bomcad_platform_db::TenantFileRow;
-
-    use super::{filter_2d_drawing_pdf_ids, format_eco_stage_roles};
-
-    fn stub_file(file_id: &str, filename: &str, mime_type: &str) -> TenantFileRow {
-        TenantFileRow {
-            file_id: file_id.to_string(),
-            company: CompanyCode::new("US01"),
-            filename: filename.to_string(),
-            mime_type: mime_type.to_string(),
-            sha256: format!("sha-{file_id}"),
-            size_bytes: 64,
-            storage_rel_path: format!("files/{file_id}"),
-            linked_entity_kind: Some("item".into()),
-            linked_entity_id: Some("BRK-100".into()),
-            uploaded_by: "eng-1".into(),
-            created_at: "2026-06-01T00:00:00Z".into(),
-            doc_number: None,
-            revision: Some("B".into()),
-            pdm_state: "released".into(),
-            checked_out_by: None,
-            checked_out_at: None,
-            supersedes_file_id: None,
-            eco_id: None,
-        }
-    }
-
-    #[test]
-    fn filter_2d_drawing_pdf_ids_counts_only_pdf_drawings() {
-        let files = vec![
-            stub_file("F-MESH", "BRK-100_RevB.mesh", "application/json"),
-            stub_file("F-STEP", "BRK-100_RevB.step", "application/octet-stream"),
-            stub_file("F-PDF-EXT", "BRK-100_RevB.PDF", "application/octet-stream"),
-            stub_file("F-PDF-MIME", "BRK-100_Drawing", "application/pdf"),
-            stub_file("F-NOTE", "notes.txt", "text/plain"),
-        ];
-        let ids = filter_2d_drawing_pdf_ids(files.iter());
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains("F-PDF-EXT"));
-        assert!(ids.contains("F-PDF-MIME"));
-        assert!(!ids.contains("F-MESH"));
-        assert!(!ids.contains("F-STEP"));
-    }
+    use super::format_eco_stage_roles;
 
     #[test]
     fn format_eco_stage_roles_lists_all_configured_roles() {

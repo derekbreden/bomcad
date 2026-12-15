@@ -1,7 +1,7 @@
 //! Formal Engineering Change Order / Notice (ECO / ECN) Release Package PDF generator
 //! (`render_eco_release_packet_pdf`).
 
-use bomcad_erp_core::CompanyBranding;
+use bomcad_erp_core::{CompanyBranding, Money};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use crate::pdf_writer::{
     DocumentMeta, Font, PageSize, PdfDocument, TableColumn, TableRow, BORDER_LIGHT, SLATE_DARK,
     SLATE_MUTED, TEAL_ACCENT, TEAL_LIGHT_BG, ZEBRA_BG,
 };
-use crate::{format_qty, PdfError, PdfResult};
+use crate::{PdfError, PdfResult, format_amount, format_qty};
 
 /// One redline BOM delta line in an ECO / ECN release package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,19 +82,158 @@ pub struct EcoChecklistEntry {
     pub completed_at: Option<String>,
 }
 
-/// What an ECO touches in manufacturing and the supply chain.
+/// What an ECO touches in manufacturing and the supply chain, as its impact analysis found it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcoImpactSummary {
     #[serde(default)]
     pub open_work_orders: Vec<String>,
     #[serde(default)]
     pub open_purchase_orders: Vec<String>,
+    /// NC programs cut from the geometry the change replaces.
     #[serde(default)]
     pub stale_nc_programs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_impact_summary: Option<String>,
+    pub cost: Option<EcoCostImpact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule_impact_summary: Option<String>,
+    pub schedule: Option<EcoScheduleImpact>,
+    #[serde(default)]
+    pub impacted_orders: Vec<EcoImpactedOrder>,
+}
+
+/// The money an ECO moves, per unit and per batch, and across the open orders it touches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoCostImpact {
+    pub material_per_unit: Money,
+    pub labor_per_unit: Money,
+    pub setup_per_batch: Money,
+    pub cost_across_orders: Money,
+    pub margin_across_orders: Money,
+}
+
+/// An open sales order the change reaches, and what the change does to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoImpactedOrder {
+    pub order_id: String,
+    pub special_order: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qty: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_change: Option<Money>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_change: Option<Money>,
+}
+
+/// How far an ECO moves deliveries, and what moves them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoScheduleImpact {
+    pub max_slip_days: u64,
+    pub material_lead_time_days: u64,
+    pub routing_days: u64,
+}
+
+fn plural(n: u64, word: &str) -> String {
+    if n == 1 {
+        format!("{n} {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+fn signed_money(m: Money) -> String {
+    let sign = if m.amount > Decimal::ZERO {
+        "+"
+    } else if m.amount < Decimal::ZERO {
+        "-"
+    } else {
+        ""
+    };
+    format!(
+        "{sign}{} {}",
+        format_amount(m.amount.abs(), m.currency),
+        m.currency
+    )
+}
+
+/// The impact section's lines: only what the analysis found, each said once.
+fn impact_lines(impact: &EcoImpactSummary) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !impact.open_work_orders.is_empty() {
+        lines.push(format!(
+            "Open work orders: {}",
+            impact.open_work_orders.join(", ")
+        ));
+    }
+    if !impact.open_purchase_orders.is_empty() {
+        lines.push(format!(
+            "Open purchase orders: {}",
+            impact.open_purchase_orders.join(", ")
+        ));
+    }
+    if !impact.stale_nc_programs.is_empty() {
+        lines.push(format!(
+            "NC programs to update: {}",
+            impact.stale_nc_programs.join(", ")
+        ));
+    }
+    if let Some(c) = &impact.cost {
+        let unchanged = [
+            c.material_per_unit,
+            c.labor_per_unit,
+            c.setup_per_batch,
+            c.cost_across_orders,
+            c.margin_across_orders,
+        ]
+        .iter()
+        .all(|m| m.amount.is_zero());
+        if unchanged {
+            lines.push("Cost: no change per unit, per batch or across open orders.".to_string());
+        } else {
+            let mut line = format!(
+                "Cost per unit: material {}, labor {}; setup {} per batch.",
+                signed_money(c.material_per_unit),
+                signed_money(c.labor_per_unit),
+                signed_money(c.setup_per_batch)
+            );
+            if !impact.impacted_orders.is_empty() {
+                line.push_str(&format!(
+                    " Across open orders: cost {}, margin {}.",
+                    signed_money(c.cost_across_orders),
+                    signed_money(c.margin_across_orders)
+                ));
+            }
+            lines.push(line);
+        }
+    }
+    if let Some(sch) = &impact.schedule {
+        if sch.max_slip_days == 0 {
+            lines.push("Schedule: no delivery slips.".to_string());
+        } else {
+            let causes: Vec<String> = [
+                ("material lead time", sch.material_lead_time_days),
+                ("routing", sch.routing_days),
+            ]
+            .into_iter()
+            .filter(|(_, days)| *days > 0)
+            .map(|(cause, days)| format!("{cause} {}", plural(days, "day")))
+            .collect();
+            let mut line = format!(
+                "Schedule: deliveries slip up to {}",
+                plural(sch.max_slip_days, "day")
+            );
+            if !causes.is_empty() {
+                line.push_str(&format!(" ({})", causes.join(", ")));
+            }
+            line.push('.');
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// Complete payload for rendering a formal ECO / ECN Release Package PDF.
@@ -295,10 +434,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         ),
     );
     if data.bom_deltas.is_empty() {
-        draw_eco_notice_strip(
-            &mut doc,
-            "No BOM structure modifications — drawing/specification or routing revision only.",
-        );
+        draw_eco_notice_strip(&mut doc, "No BOM changes.");
     } else {
         let bom_cols = vec![
             TableColumn::new("Action", 72.0, Align::Center),
@@ -352,7 +488,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         ),
     );
     if data.routing_deltas.is_empty() {
-        draw_eco_notice_strip(&mut doc, "No routing operation changes.");
+        draw_eco_notice_strip(&mut doc, "No routing changes.");
     } else {
         let rt_cols = vec![
             TableColumn::new("Action", 68.0, Align::Center),
@@ -393,50 +529,52 @@ pub fn render_eco_release_packet_pdf_with_signers(
     }
 
     // 3. Manufacturing and supply-chain impact.
-    let wo_txt = if data.impact.open_work_orders.is_empty() {
-        "None".to_string()
-    } else {
-        data.impact.open_work_orders.join(", ")
-    };
-    let po_txt = if data.impact.open_purchase_orders.is_empty() {
-        "None".to_string()
-    } else {
-        data.impact.open_purchase_orders.join(", ")
-    };
-    let nc_txt = if data.impact.stale_nc_programs.is_empty() {
-        "None".to_string()
-    } else {
-        data.impact.stale_nc_programs.join(", ")
-    };
-    let impact_lines = vec![
-        format!(
-            "Active Exposure: Open WOs ({}): {wo_txt} · Open POs ({}): {po_txt} · Stale NC ({}): {nc_txt}",
-            data.impact.open_work_orders.len(),
-            data.impact.open_purchase_orders.len(),
-            data.impact.stale_nc_programs.len(),
-        ),
-        format!(
-            "Cost Impact Summary: {}",
-            data.impact
-                .cost_impact_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Standard BOM cost rollup to be evaluated at implementation.")
-        ),
-        format!(
-            "Schedule Impact Summary: {}",
-            data.impact
-                .schedule_impact_summary
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Cutover planned per Effective Date; verify active shop-floor WIP.")
-        ),
-    ];
-    draw_eco_callout_box(
-        &mut doc,
-        "Manufacturing & Supply-Chain Impact",
-        &impact_lines,
-    );
+    let impact = impact_lines(&data.impact);
+    if !impact.is_empty() {
+        draw_eco_callout_box(&mut doc, "Manufacturing & Supply-Chain Impact", &impact);
+    }
+    let orders = &data.impact.impacted_orders;
+    if !orders.is_empty() {
+        draw_eco_section_heading(
+            &mut doc,
+            &format!("Open Orders Affected ({})", orders.len()),
+        );
+        let cols = vec![
+            TableColumn::new("Order", 72.0, Align::Left),
+            TableColumn::new("Kind", 56.0, Align::Left),
+            TableColumn::new("Customer", 112.0, Align::Left),
+            TableColumn::new("Qty", 36.0, Align::Right),
+            TableColumn::new("Requested", 58.0, Align::Center),
+            TableColumn::new("Projected", 58.0, Align::Center),
+            TableColumn::new("Cost Change", 70.0, Align::Right),
+            TableColumn::new("Margin Change", 78.0, Align::Right),
+        ];
+        let date = |d: Option<NaiveDate>| d.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
+        let money = |m: Option<Money>| m.map(signed_money).unwrap_or_else(|| "-".into());
+        let rows: Vec<TableRow> = orders
+            .iter()
+            .map(|o| {
+                TableRow::new(vec![
+                    CellContent::Monospace(o.order_id.clone()),
+                    CellContent::Text(
+                        if o.special_order {
+                            "Special order"
+                        } else {
+                            "Sales order"
+                        }
+                        .to_string(),
+                    ),
+                    CellContent::Text(o.customer.clone().unwrap_or_else(|| "-".into())),
+                    CellContent::Monospace(o.qty.map(format_qty).unwrap_or_else(|| "-".into())),
+                    CellContent::Monospace(date(o.requested)),
+                    CellContent::Monospace(date(o.projected)),
+                    CellContent::Monospace(money(o.cost_change)),
+                    CellContent::Monospace(money(o.margin_change)),
+                ])
+            })
+            .collect();
+        draw_eco_table(&mut doc, &cols, &rows);
+    }
 
     // 4. CCB Stage Approvals & Sign-Offs Table.
     draw_eco_section_heading(&mut doc, "Change Control Board (CCB) Stage Approvals & Sign-Offs");
@@ -951,8 +1089,16 @@ mod tests {
 
     use flate2::read::ZlibDecoder;
 
+    use std::str::FromStr;
+
+    use bomcad_erp_core::Currency;
+
     use super::*;
     use crate::pdf_writer::decode_winansi_byte;
+
+    fn usd(amount: &str) -> Money {
+        Money::new(Decimal::from_str(amount).expect("amount"), Currency::USD)
+    }
 
     fn extract_pdf_text(pdf: &[u8]) -> String {
         let mut raw = String::new();
@@ -1053,7 +1199,7 @@ mod tests {
                 reviewer: "-".to_string(),
                 decision: "pending".to_string(),
                 timestamp: "-".to_string(),
-                comment: Some("Required upon submission".to_string()),
+                comment: None,
             }],
             checklist: vec![EcoChecklistEntry {
                 label: "3D CAD model and drawing revision updated".to_string(),
@@ -1123,14 +1269,15 @@ mod tests {
             open_work_orders: Vec::new(),
             open_purchase_orders: Vec::new(),
             stale_nc_programs: Vec::new(),
-            cost_impact_summary: Some(
-                "Material +$2.40/unit · Labor $0.00/unit · Setup $0.00/batch · Total Cost Delta (0 SO): $0.00 · Margin Delta: $0.00"
-                    .to_string(),
-            ),
-            schedule_impact_summary: Some(
-                "Max Delivery Slip: 0 day(s) (Material LT +0d, Routing +0d) · 0 open WO(s), 0 open PO(s), 0 impacted SO(s) (0 special-order), 0 stale NC program(s)."
-                    .to_string(),
-            ),
+            cost: Some(EcoCostImpact {
+                material_per_unit: usd("2.40"),
+                labor_per_unit: usd("0"),
+                setup_per_batch: usd("0"),
+                cost_across_orders: usd("0"),
+                margin_across_orders: usd("0"),
+            }),
+            schedule: Some(EcoScheduleImpact::default()),
+            impacted_orders: Vec::new(),
         };
         draft.approvals = vec![
             EcoApprovalSignoff {
@@ -1139,7 +1286,7 @@ mod tests {
                 reviewer: "-".to_string(),
                 decision: "pending".to_string(),
                 timestamp: "-".to_string(),
-                comment: Some("Required upon submission".to_string()),
+                comment: None,
             },
             EcoApprovalSignoff {
                 stage_name: "Quality Review".to_string(),
@@ -1147,7 +1294,7 @@ mod tests {
                 reviewer: "-".to_string(),
                 decision: "pending".to_string(),
                 timestamp: "-".to_string(),
-                comment: Some("Required upon submission".to_string()),
+                comment: None,
             },
             EcoApprovalSignoff {
                 stage_name: "Manufacturing Release".to_string(),
@@ -1155,7 +1302,7 @@ mod tests {
                 reviewer: "-".to_string(),
                 decision: "pending".to_string(),
                 timestamp: "-".to_string(),
-                comment: Some("Required upon submission".to_string()),
+                comment: None,
             },
         ];
         draft.checklist = vec![
@@ -1167,14 +1314,14 @@ mod tests {
                 completed_at: None,
             },
             EcoChecklistEntry {
-                label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+                label: "BOM redlines and effective date verified".to_string(),
                 required: true,
                 completed: false,
                 completed_by: None,
                 completed_at: None,
             },
             EcoChecklistEntry {
-                label: "Open work order and purchase order blast radius reviewed".to_string(),
+                label: "Open work orders and purchase orders reviewed for this change".to_string(),
                 required: true,
                 completed: false,
                 completed_by: None,
@@ -1252,22 +1399,32 @@ mod tests {
             unit: Some("EA".to_string()),
             note: Some("Upgrade to high-temp Viton elastomer".to_string()),
         }];
-        doc.notes = vec![
-            "Impacted Special Order SO-2026-8001: Customer Northstar Heavy Equipment (CUST-01) · Qty 10 · Requested 2026-06-01 - Projected 2026-06-05 (+4d) · Cost Delta +$48.00 · Margin Delta -$48.00"
-                .to_string(),
-        ];
         doc.impact = EcoImpactSummary {
             open_work_orders: vec!["WO-2026-410".to_string()],
             open_purchase_orders: Vec::new(),
             stale_nc_programs: Vec::new(),
-            cost_impact_summary: Some(
-                "Material +$4.80/unit · Labor $0.00/unit · Setup $0.00/batch · Total Cost Delta (1 SO): +$48.00 · Margin Delta: -$48.00"
-                    .to_string(),
-            ),
-            schedule_impact_summary: Some(
-                "Max Delivery Slip: 4 day(s) (Material LT +4d, Routing +0d) · 1 open WO(s), 0 open PO(s), 1 impacted SO(s) (1 special-order), 0 stale NC program(s)."
-                    .to_string(),
-            ),
+            cost: Some(EcoCostImpact {
+                material_per_unit: usd("4.80"),
+                labor_per_unit: usd("0"),
+                setup_per_batch: usd("0"),
+                cost_across_orders: usd("48.00"),
+                margin_across_orders: usd("-48.00"),
+            }),
+            schedule: Some(EcoScheduleImpact {
+                max_slip_days: 4,
+                material_lead_time_days: 4,
+                routing_days: 0,
+            }),
+            impacted_orders: vec![EcoImpactedOrder {
+                order_id: "SO-2026-8001".to_string(),
+                special_order: true,
+                customer: Some("Northstar Heavy Equipment".to_string()),
+                qty: Some(Decimal::from(10)),
+                requested: NaiveDate::from_ymd_opt(2026, 6, 1),
+                projected: NaiveDate::from_ymd_opt(2026, 6, 5),
+                cost_change: Some(usd("48.00")),
+                margin_change: Some(usd("-48.00")),
+            }],
         };
         doc.approvals = vec![
             EcoApprovalSignoff {
@@ -1312,14 +1469,14 @@ mod tests {
                 completed_at: Some("2026-05-18".to_string()),
             },
             EcoChecklistEntry {
-                label: "BOM redlines and effectivity date (DATUV) verified".to_string(),
+                label: "BOM redlines and effective date verified".to_string(),
                 required: true,
                 completed: true,
                 completed_by: Some("Kelly Morales".to_string()),
                 completed_at: Some("2026-05-18".to_string()),
             },
             EcoChecklistEntry {
-                label: "Open work order and purchase order blast radius reviewed".to_string(),
+                label: "Open work orders and purchase orders reviewed for this change".to_string(),
                 required: true,
                 completed: true,
                 completed_by: Some("Quinn Patel".to_string()),
@@ -1352,6 +1509,15 @@ mod tests {
         assert!(!text.contains("Page 2 of 2"));
         assert!(text.contains("SO-2026-8001"));
         assert!(text.contains("WO-2026-410"));
+        assert!(text.contains("OPEN ORDERS AFFECTED (1)"));
+        assert!(text.contains("Northstar Heavy Equipment"));
+        assert!(text.contains("-48.00 USD"));
+        assert!(
+            text.contains("Schedule: deliveries slip up to 4 days (material lead time 4 days).")
+        );
+        assert!(text.contains("Open work orders and purchase orders reviewed for this change"));
+        assert!(!text.contains("Active Exposure"));
+        assert!(!text.contains("Max Delivery Slip"));
         assert!(text.contains("ORIGINATING ENGINEER"));
         assert!(text.contains("CHANGE CONTROL BOARD CHAIR"));
         assert!(text.contains("DOCUMENT CONTROL RELEASE"));

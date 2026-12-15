@@ -3,6 +3,10 @@
 use bomcad_erp_core::{Authorizer, EventEnvelope, EventStore, Permission, Role};
 use bomcad_ledger::inventory_service::{enforce_write, resolve_company_code};
 use bomcad_master::MasterStore;
+use bomcad_master::eco_workflows::{
+    EcoWorkflowStage, capture_eco_workflow_snapshot, load_eco_workflow_snapshot,
+    parse_workflow_checklist_templates, parse_workflow_stages, serialize_eco_workflow,
+};
 use bomcad_platform_db::{EcoChecklistItemRow, EcoCommentRow, EcoSignoffRow, TenantDb};
 use chrono::Utc;
 use serde::Deserialize;
@@ -10,13 +14,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::governance::{
-    EcoWorkflowStage, actor_matches_stage_roles, capture_eco_workflow_snapshot,
-    enforce_checklist_linked_fit_rule_gates, enforce_eco_fit_rule_gates,
+    actor_matches_stage_roles, enforce_checklist_linked_fit_rule_gates, enforce_eco_fit_rule_gates,
     enforce_eco_separation_of_duties, evaluate_checklist_linked_fit_rule_gates,
-    evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress, load_eco_workflow_snapshot,
-    merge_fit_gate_failures, parse_workflow_checklist_templates, parse_workflow_stages,
-    resolve_active_workflow_for_eco, serialize_eco_workflow, stage_approved_actor_count,
-    supersede_approved_signoffs,
+    evaluate_eco_fit_rule_gates, evaluate_workflow_approval_progress, merge_fit_gate_failures,
+    resolve_active_workflow_for_eco, stage_approved_actor_count, supersede_approved_signoffs,
 };
 use super::{
     ECM_WRITER_ID, EcmCaller, EcmOutcome, EcmServiceError, EcmServiceResult, PERMS_CCB_REVIEWER,
@@ -809,9 +810,9 @@ mod tests {
     use crate::service::ecos::{
         CreateEcoRequest, PatchEcoChecklistItemRequest, create_eco, patch_checklist_item,
     };
-    use crate::service::governance::EcoWorkflowChecklistTemplate;
     use crate::service::implement::{ImplementEcoRequest, implement_eco};
     use crate::service::workflows::{UpsertEcoWorkflowRequest, create_workflow};
+    use bomcad_master::eco_workflows::EcoWorkflowChecklistTemplate;
 
     fn test_roots() -> CadHostRoots {
         CadHostRoots {
