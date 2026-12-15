@@ -1,6 +1,6 @@
 {
   "name": "bomcad",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "Connect Codex to Bomcad across Engineering (3D CAD viewer & checks), Operations (MRP, 21-entity Master Data, FIFO stock), and Books (dual-basis accounting), staging verified drafts into Pending Review with clickable deep links.",
   "author": {
     "name": "Derek Bredensteiner",
