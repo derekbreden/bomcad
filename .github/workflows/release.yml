@@ -132,68 +132,72 @@ jobs:
           codesign --verify --strict --verbose=2 "$bin"
           echo "status=signed" >> "$GITHUB_OUTPUT"
 
-      - name: Sign standalone Windows server binary (when Authenticode secrets are configured)
+      - name: Validate Windows Azure Artifact Signing secrets
         id: win_server_sign
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
         run: |
           $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+          $vars = @(
+            "AZURE_TENANT_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_CLIENT_SECRET",
+            "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+            "AZURE_ARTIFACT_SIGNING_ACCOUNT",
+            "AZURE_ARTIFACT_SIGNING_PROFILE"
+          )
+          $missing = @($vars | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) {
+            if ($missing.Count -lt $vars.Count) {
+              Write-Error "Partial Azure Artifact Signing secrets configured; missing: $($missing -join ', ')"
+              exit 1
+            }
             "status=unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Windows server signing skipped (AZURE_CLIENT_ID secret not configured)."
             exit 0
           }
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
-            Write-Error "WINDOWS_CERTIFICATE_BASE64 is set, but WINDOWS_CERTIFICATE_PASSWORD is missing."
+
+          if ($missing.Count -gt 0) {
+            Write-Error "AZURE_CLIENT_ID is set, but required Azure Artifact Signing secrets are missing: $($missing -join ', ')"
             exit 1
           }
 
-          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_TIMESTAMP_URL)) {
-            "http://timestamp.digicert.com"
-          } else {
-            $env:WINDOWS_SIGNING_TIMESTAMP_URL.Trim()
+          "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Sign standalone Windows server binary with Azure Artifact Signing
+        if: runner.os == 'Windows' && steps.win_server_sign.outputs.status == 'signed'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\target\${{ matrix.target }}\release\bomcad.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      - name: Verify standalone Windows server signature
+        if: runner.os == 'Windows' && steps.win_server_sign.outputs.status == 'signed'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target\${{ matrix.target }}\release\bomcad.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate) {
+            throw "Authenticode verification failed for ${exe}: Status=$($sig.Status), Message=$($sig.StatusMessage)"
           }
-
-          $pfxPath = Join-Path $env:RUNNER_TEMP "bomcad-server-signing.pfx"
-          $thumbprint = $null
-          try {
-            $bytes = [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64.Trim())
-            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
-            $secPass = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
-            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $secPass
-            $leaf = @($imported) | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
-            if (-not $leaf) {
-              throw "Imported PFX did not contain a certificate with a private key."
-            }
-            $thumbprint = $leaf.Thumbprint.Trim().ToUpperInvariant()
-
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-              Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) {
-              throw "signtool.exe not found under Windows Kits."
-            }
-
-            $exe = "target\${{ matrix.target }}\release\bomcad.exe"
-            & $signtool.FullName sign /sha1 $thumbprint /fd sha256 /tr $timestampUrl /td sha256 $exe
-            if ($LASTEXITCODE -ne 0) {
-              throw "signtool exited with code $LASTEXITCODE"
-            }
-
-            $sig = Get-AuthenticodeSignature -FilePath $exe
-            if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch" -or -not $sig.SignerCertificate) {
-              throw "Authenticode verification failed for ${exe}: $($sig.Status)"
-            }
-            Write-Host "Signed ${exe}: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
-            "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } finally {
-            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
-            if ($thumbprint) {
-              Remove-Item -Path "Cert:\CurrentUser\My\$thumbprint" -ErrorAction SilentlyContinue
-            }
-          }
+          Write-Host "Verified ${exe}: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
 
       - name: Package standalone server archive
         shell: bash
@@ -385,68 +389,135 @@ jobs:
           echo "status=${status}" >> "$GITHUB_OUTPUT"
           echo "desktop-macos-aarch64=${status}" > dist-signing/signing-status-desktop-macos-aarch64.txt
 
-      - name: Import Windows Authenticode certificate (when configured)
+      - name: Validate Windows Azure Artifact Signing secrets
         id: win_signing
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "dist-signing" | Out-Null
 
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+          $vars = @(
+            "AZURE_TENANT_ID",
+            "AZURE_CLIENT_ID",
+            "AZURE_CLIENT_SECRET",
+            "AZURE_ARTIFACT_SIGNING_ENDPOINT",
+            "AZURE_ARTIFACT_SIGNING_ACCOUNT",
+            "AZURE_ARTIFACT_SIGNING_PROFILE"
+          )
+          $missing = @($vars | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) {
+            if ($missing.Count -lt $vars.Count) {
+              Write-Error "Partial Azure Artifact Signing secrets configured; missing: $($missing -join ', ')"
+              exit 1
+            }
             "status=unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "desktop-windows-x64=unsigned" | Out-File -FilePath "dist-signing/signing-status-desktop-windows-x64.txt" -Encoding ascii
-            Write-Host "Windows code signing skipped (WINDOWS_CERTIFICATE_BASE64 secret not configured)."
+            Write-Host "Windows code signing skipped (AZURE_CLIENT_ID secret not configured)."
             exit 0
           }
 
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
-            Write-Error "WINDOWS_CERTIFICATE_BASE64 is set, but WINDOWS_CERTIFICATE_PASSWORD is missing."
+          if ($missing.Count -gt 0) {
+            Write-Error "AZURE_CLIENT_ID is set, but required Azure Artifact Signing secrets are missing: $($missing -join ', ')"
             exit 1
           }
 
-          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_TIMESTAMP_URL)) {
-            "http://timestamp.digicert.com"
-          } else {
-            $env:WINDOWS_SIGNING_TIMESTAMP_URL.Trim()
+          "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "desktop-windows-x64=signed" | Out-File -FilePath "dist-signing/signing-status-desktop-windows-x64.txt" -Encoding ascii
+          Write-Host "Windows Azure Artifact Signing secrets verified."
+
+      - name: Sign staged Windows sidecar with Azure Artifact Signing
+        if: runner.os == 'Windows' && steps.win_signing.outputs.status == 'signed'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\desktop\tauri\src-tauri\binaries\bomcad-${{ matrix.target }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+
+      - name: Configure Tauri Windows Azure Artifact Signing
+        id: win_tauri_sign_cfg
+        if: runner.os == 'Windows' && steps.win_signing.outputs.status == 'signed'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool update --global --prerelease sign
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install Microsoft sign CLI tool."
           }
 
-          $pfxPath = Join-Path $env:RUNNER_TEMP "bomcad-desktop-signing.pfx"
-          try {
-            $bytes = [System.Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64.Trim())
-            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
-            $secPass = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
-            $imported = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $secPass
-            $leaf = @($imported) | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
-            if (-not $leaf) {
-              throw "Imported PFX did not contain a certificate with a private key."
-            }
-            $thumbprint = $leaf.Thumbprint.Trim().ToUpperInvariant()
-          } finally {
-            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $signExe = Join-Path $dotnetTools "sign.exe"
+          if (-not (Test-Path $signExe)) {
+            $signExe = (Get-Command sign -ErrorAction Stop).Source
           }
+          & $signExe --version
+
+          $wrapperPath = Join-Path $env:RUNNER_TEMP "sign-bomcad-azure.ps1"
+          $wrapperBody = @'
+          param(
+            [Parameter(Mandatory = $true)]
+            [string]$FilePath
+          )
+          $ErrorActionPreference = "Stop"
+          $fullPath = (Resolve-Path -LiteralPath $FilePath).Path
+          $baseDir = Split-Path -Parent $fullPath
+          $fileName = Split-Path -Leaf $fullPath
+          $signArgs = @(
+            "code", "artifact-signing",
+            $fileName,
+            "--base-directory", $baseDir,
+            "--artifact-signing-endpoint", $env:AZURE_ARTIFACT_SIGNING_ENDPOINT,
+            "--artifact-signing-account", $env:AZURE_ARTIFACT_SIGNING_ACCOUNT,
+            "--artifact-signing-certificate-profile", $env:AZURE_ARTIFACT_SIGNING_PROFILE,
+            "--file-digest", "sha256",
+            "--timestamp-url", "http://timestamp.acs.microsoft.com",
+            "--description", "Bomcad"
+          )
+          & $env:BOMCAD_SIGN_EXE @signArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          '@
+          [System.IO.File]::WriteAllText($wrapperPath, $wrapperBody, [System.Text.UTF8Encoding]::new($false))
 
           $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-windows-signing.json"
           $cfg = @{
             bundle = @{
               windows = @{
-                certificateThumbprint = $thumbprint
-                digestAlgorithm = "sha256"
-                timestampUrl = $timestampUrl
+                signCommand = @{
+                  cmd = "pwsh"
+                  args = @(
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    $wrapperPath,
+                    "%1"
+                  )
+                }
               }
             }
-          } | ConvertTo-Json -Depth 5
+          } | ConvertTo-Json -Depth 6
           [System.IO.File]::WriteAllText($cfgPath, $cfg, [System.Text.UTF8Encoding]::new($false))
 
-          "status=signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "thumbprint=$thumbprint" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "config_path=$cfgPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "desktop-windows-x64=signed" | Out-File -FilePath "dist-signing/signing-status-desktop-windows-x64.txt" -Encoding ascii
-          Write-Host "Imported Windows Authenticode certificate (timestamp: $timestampUrl)."
+          "wrapper_path=$wrapperPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sign_exe=$signExe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build Tauri installers (macOS)
         if: runner.os == 'macOS'
@@ -500,7 +571,14 @@ jobs:
         env:
           CI: true
           SIGNING_STATUS: ${{ steps.win_signing.outputs.status }}
-          SIGNING_CONFIG_PATH: ${{ steps.win_signing.outputs.config_path }}
+          SIGNING_CONFIG_PATH: ${{ steps.win_tauri_sign_cfg.outputs.config_path }}
+          BOMCAD_SIGN_EXE: ${{ steps.win_tauri_sign_cfg.outputs.sign_exe }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
         run: |
           $ErrorActionPreference = "Stop"
           if ($env:SIGNING_STATUS -eq "signed") {
@@ -514,33 +592,34 @@ jobs:
 
           if ($env:SIGNING_STATUS -eq "signed") {
             $bundleDir = "src-tauri\target\release\bundle"
-            $installers = @()
-            $installers += Get-ChildItem "$bundleDir\msi\*.msi"
-            $installers += Get-ChildItem "$bundleDir\nsis\*-setup.exe"
-            if ($installers.Count -eq 0) {
-              throw "No Windows installers found to verify."
+            $toVerify = @()
+            $toVerify += Get-Item "src-tauri\binaries\bomcad-${{ matrix.target }}.exe"
+            $toVerify += Get-ChildItem "$bundleDir\msi\*.msi"
+            $toVerify += Get-ChildItem "$bundleDir\nsis\*-setup.exe"
+            if ($toVerify.Count -lt 3) {
+              throw "Expected signed sidecar, MSI, and NSIS installer to verify; found $($toVerify.Count)."
             }
-            foreach ($file in $installers) {
+            foreach ($file in $toVerify) {
               $sig = Get-AuthenticodeSignature -FilePath $file.FullName
-              if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch" -or -not $sig.SignerCertificate) {
-                throw "Authenticode verification failed for $($file.Name): $($sig.Status)"
+              if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate) {
+                throw "Authenticode verification failed for $($file.Name): Status=$($sig.Status), Message=$($sig.StatusMessage)"
               }
               Write-Host "Verified $($file.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
             }
           }
 
-      - name: Clean up Windows signing certificate
-        if: always() && runner.os == 'Windows' && steps.win_signing.outputs.thumbprint != ''
+      - name: Clean up temporary Windows signing files
+        if: always() && runner.os == 'Windows' && steps.win_tauri_sign_cfg.outputs.config_path != ''
         shell: pwsh
         env:
-          CERT_THUMBPRINT: ${{ steps.win_signing.outputs.thumbprint }}
-          SIGNING_CONFIG_PATH: ${{ steps.win_signing.outputs.config_path }}
+          SIGNING_CONFIG_PATH: ${{ steps.win_tauri_sign_cfg.outputs.config_path }}
+          SIGNING_WRAPPER_PATH: ${{ steps.win_tauri_sign_cfg.outputs.wrapper_path }}
         run: |
-          if ($env:CERT_THUMBPRINT) {
-            Remove-Item -Path "Cert:\CurrentUser\My\$($env:CERT_THUMBPRINT)" -ErrorAction SilentlyContinue
-          }
           if ($env:SIGNING_CONFIG_PATH -and (Test-Path $env:SIGNING_CONFIG_PATH)) {
             Remove-Item -Force $env:SIGNING_CONFIG_PATH -ErrorAction SilentlyContinue
+          }
+          if ($env:SIGNING_WRAPPER_PATH -and (Test-Path $env:SIGNING_WRAPPER_PATH)) {
+            Remove-Item -Force $env:SIGNING_WRAPPER_PATH -ErrorAction SilentlyContinue
           }
 
       - name: Collect release artifacts and write signing summary
@@ -776,7 +855,7 @@ jobs:
           fi
 
           if [ "$win_desktop" = "signed" ]; then
-            win_note="Signed with Authenticode."
+            win_note="Signed with Azure Artifact Signing (Authenticode)."
           else
             win_note="Unsigned build: on Windows SmartScreen, click **More info** → **Run anyway**."
           fi
