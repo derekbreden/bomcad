@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { todayIsoDate } from "../../lib/format";
+import * as format from "../../lib/format";
 import { jsonResp, renderLive, type CapturedRequest } from "../../test/liveView";
 import { BooksOverviewView } from "./BooksOverviewView";
 
@@ -8,6 +8,89 @@ describe("Books overview", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     sessionStorage.clear();
+  });
+
+  function openWithStatements(opts: { today?: string; basis?: string; failOnce?: boolean } = {}) {
+    const today = opts.today ?? "2026-12-15";
+    vi.spyOn(format, "todayIsoDate").mockReturnValue(today);
+    const statements: URLSearchParams[] = [];
+    const overviewDates: Array<string | null> = [];
+    let fail = opts.failOnce;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/overview")) {
+        overviewDates.push(url.searchParams.get("as_of"));
+        return jsonResp({ ok: true, data: { books: {
+          accounting_basis: opts.basis ?? "cash", ar_open_total: "9820", ap_open_total: "3670",
+        } } });
+      }
+      if (url.pathname.endsWith("/finance/statements")) {
+        statements.push(url.searchParams);
+        const full = url.searchParams.get("to") === "2026-12-31";
+        if (fail && full) {
+          fail = false;
+          return jsonResp({ error: { message: "Statement unavailable." } }, 503);
+        }
+        return jsonResp({ ok: true, data: {
+          basis: url.searchParams.get("basis"),
+          from: url.searchParams.get("from"),
+          to: url.searchParams.get("to"),
+          balance_sheet: { assets: { "1100": full ? "1200" : "58754.05", "1120": full ? "500" : "75" } },
+          depreciation_expense: full ? "6145.05" : "0.00",
+          income_statement: { total_revenue: "24083", net_income: full ? "11727.38" : "17872.43" },
+        } });
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+    renderLive("cedar-cutoffs", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+    return { statements, overviewDates };
+  }
+
+  it("compares actual cash income through today and Dec 31 on demand while balances stay current", async () => {
+    const { statements, overviewDates } = openWithStatements();
+    const card = within(await screen.findByTestId("books-year"));
+    expect(card.getByRole("heading")).toHaveTextContent("Jan 1 – Dec 15, 2026");
+    expect(card.getByText("Cash basis")).toBeVisible();
+    expect(card.getByText("Jan 1 – Dec 31, 2026")).toBeVisible();
+    expect(card.getByTestId("books-net-income")).toHaveTextContent("$17,872.43");
+    expect(card.queryByTestId("books-year-end-net-income")).toBeNull();
+    expect(statements.map((query) => query.get("to"))).toEqual(["2026-12-15"]);
+    fireEvent.click(card.getByRole("button", { name: "Compare through Dec 31" }));
+    expect(await card.findByTestId("books-year-end-net-income")).toHaveTextContent("$11,727.38");
+    expect(card.getByTestId("books-net-income")).toHaveTextContent("$17,872.43");
+    expect(card.getByText("Expenses").closest("tr")).toHaveTextContent("$6,210.57$12,355.62");
+    expect(card.getByText("Includes depreciation").closest("tr")).toHaveTextContent("$0.00$6,145.05");
+    expect(statements).toHaveLength(2);
+    expect(Object.fromEntries(statements[1])).toEqual({ basis: "cash", from: "2026-01-01", to: "2026-12-31" });
+    expect(overviewDates).toEqual(["2026-12-15"]);
+    expect(screen.getByTestId("books-checking-balance")).toHaveTextContent("$58,754.05");
+    expect(screen.getByTestId("books-attention-undeposited")).toHaveTextContent("$75.00");
+    fireEvent.click(card.getByRole("button", { name: "Show only through Dec 15" }));
+    expect(card.queryByTestId("books-year-end-net-income")).toBeNull();
+    expect(card.getByTestId("books-net-income")).toHaveTextContent("$17,872.43");
+    expect(statements).toHaveLength(2);
+  });
+
+  it("keeps today’s figures visible and retries a failed comparison on the company basis", async () => {
+    const { statements } = openWithStatements({ basis: "accrual", failOnce: true });
+    const card = within(await screen.findByTestId("books-year"));
+    expect(await card.findByText("Accrual basis")).toBeVisible();
+    fireEvent.click(card.getByTestId("books-compare-year-end"));
+    expect(await card.findByRole("alert")).toHaveTextContent("year-end income");
+    expect(card.queryByTestId("books-year-end-net-income")).toBeNull();
+    expect(card.getByTestId("books-net-income")).toHaveTextContent("$17,872.43");
+    fireEvent.click(card.getByRole("button", { name: "Try again" }));
+    expect(await card.findByTestId("books-year-end-net-income")).toHaveTextContent("$11,727.38");
+    expect(statements.filter((q) => q.get("to") === "2026-12-31").map((q) => q.get("basis")))
+      .toEqual(["accrual", "accrual"]);
+  });
+
+  it("uses one statement when today is already Dec 31", async () => {
+    const { statements } = openWithStatements({ today: "2026-12-31" });
+    const card = within(await screen.findByTestId("books-year"));
+    expect(card.getByTestId("books-net-income")).toHaveTextContent("$11,727.38");
+    expect(card.queryByTestId("books-compare-year-end")).toBeNull();
+    expect(statements).toHaveLength(1);
   });
 
   it("opens the two-step QuickBooks import from Setup & import", async () => {
@@ -86,7 +169,7 @@ describe("Books overview", () => {
 
   it("leads with checking as of the local date, then recent lines and what needs attention; tax info carries entity type and fiscal year", async () => {
     const requests: CapturedRequest[] = [];
-    const expectedLocalToday = todayIsoDate();
+    const expectedLocalToday = format.todayIsoDate();
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");

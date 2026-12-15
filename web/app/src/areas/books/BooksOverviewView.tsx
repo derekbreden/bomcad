@@ -27,6 +27,7 @@ import { PREVIEW_CHECKBOOK_ENTRIES } from "./components/CheckbookActionModals";
 import { extractCheckRows, resolveRegisterPayeeAndMemo } from "./components/checkbookRecords";
 import { CompanyTaxInfoModal, OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
+import { formatReportDates, useReportPeriod } from "./reportPeriod";
 import { QuickBooksImportModal, importSourcesLabel } from "./components/QuickBooksImportModal";
 
 const CHECKING = "1100";
@@ -97,6 +98,141 @@ function toRecentLines(entries: JournalEntryView[], checkPayees: Map<string, str
 /** A balance as a person reads it: a true minus sign, no plus. */
 function formatBalance(value: number): string {
   return normalizeZero(value) < 0 ? `−${formatMoney(Math.abs(value))}` : formatMoney(value);
+}
+
+interface IncomeFigures {
+  income: number;
+  expenses: number;
+  netIncome: number;
+  depreciation?: number;
+}
+
+function depreciationExpense(statement?: Record<string, unknown>) {
+  const amount = statement?.depreciation_expense;
+  return amount == null ? undefined : parseDecimal(String(amount));
+}
+
+function IncomeCard({ today, basis, current, isFarm, openReport }: {
+  today: string;
+  basis: "cash" | "accrual";
+  current: IncomeFigures;
+  isFarm: boolean;
+  openReport: () => void;
+}) {
+  const { activeTenant, liveAuthenticated } = useAppState();
+  const report = useReportPeriod(activeTenant, isFarm);
+  const year = today.slice(0, 4);
+  const from = `${year}-01-01`;
+  const yearEnd = `${year}-12-31`;
+  const [compare, setCompare] = useState(false);
+  const annual = useQuery({
+    queryKey: ["statements", activeTenant, basis, from, yearEnd],
+    queryFn: () => bomcadApi.getStatements(activeTenant, { basis, from, to: yearEnd }),
+    enabled: compare && liveAuthenticated,
+    refetchInterval: false,
+    retry: false,
+    select: (statement): IncomeFigures => {
+      const figures = asRecord(statement.income_statement);
+      if (figures.total_revenue == null || figures.net_income == null ||
+          (statement.basis && statement.basis !== basis) ||
+          (statement.from && statement.from !== from) || (statement.to && statement.to !== yearEnd)) {
+        throw new Error("The statement does not cover the selected year and accounting basis.");
+      }
+      const income = parseDecimal(String(figures.total_revenue));
+      const netIncome = parseDecimal(String(figures.net_income));
+      return { income, netIncome, expenses: income - netIncome, depreciation: depreciationExpense(statement) };
+    },
+  });
+  const full = compare && !annual.isError ? annual.data : undefined;
+  const periods = [{ through: today, figures: current }];
+  if (full) periods.push({ through: yearEnd, figures: full });
+  const rows: Array<[keyof IncomeFigures, string]> = [["income", "Income"], ["expenses", "Expenses"]];
+  if (current.depreciation || full?.depreciation) rows.push(["depreciation", "Includes depreciation"]);
+  rows.push(["netIncome", "Net income"]);
+
+  return (
+    <section className="card" data-testid="books-year">
+      <div className="card-header">
+        <h2 className="card-title">{formatReportDates({ from, to: full ? yearEnd : today })}</h2>
+        <span className="cell-muted">{basis === "cash" ? "Cash basis" : "Accrual basis"}</span>
+      </div>
+      <div className="books-figures" style={{ overflowX: "auto" }}>
+        <table aria-label={`Income from ${formatShortDate(from, true)}`} style={{ width: "100%", borderCollapse: "collapse" }}>
+          {full && (
+            <thead>
+              <tr className="cell-muted">
+                <th scope="col" style={{ textAlign: "left", fontWeight: 500, padding: "7px 0" }}>Through</th>
+                {periods.map(({ through }) => (
+                  <th scope="col" key={through} style={{ fontWeight: 500, textAlign: "right" }}>
+                    {formatShortDate(through)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+          )}
+          <tbody>
+            {rows.map(([key, label], index) => {
+              const total = key === "netIncome";
+              const detail = key === "depreciation";
+              return (
+                <tr
+                  key={key}
+                  className={total ? "is-total" : undefined}
+                  style={{
+                    borderTop: (index || full) && !detail ? "1px solid var(--line-subtle)" : undefined,
+                    fontSize: detail ? 12 : undefined,
+                    color: detail ? "var(--ink-secondary)" : undefined,
+                    fontWeight: total ? 600 : undefined,
+                  }}
+                >
+                  <th scope="row" style={{
+                    textAlign: "left", fontWeight: "inherit", color: total ? undefined : "var(--ink-secondary)",
+                    padding: detail ? "0 0 7px 8px" : "7px 0",
+                  }}>{label}</th>
+                  {periods.map(({ through, figures }) => {
+                    const value = figures[key];
+                    return (
+                      <td
+                        key={through}
+                        className={`money${value != null && normalizeZero(value) < 0 ? " money-neg" : ""}`}
+                        style={{ textAlign: "right", whiteSpace: "nowrap", padding: detail ? "0 0 7px 6px" : "7px 0 7px 6px" }}
+                        data-testid={total ? (through === today ? "books-net-income" : "books-year-end-net-income") : undefined}
+                      >
+                        {value == null ? "—" : formatBalance(value)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {compare && annual.isError && (
+        <LoadErrorBanner what="year-end income" error={annual.error} onRetry={() => void annual.refetch()} />
+      )}
+      {liveAuthenticated && today !== yearEnd && (
+        <div className="books-year-link">
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={compare}
+            data-testid="books-compare-year-end"
+            onClick={() => setCompare(!compare)}
+          >
+            {compare ? `Show only through ${formatShortDate(today)}` : `Compare through ${formatShortDate(yearEnd)}`}
+          </button>
+          {compare && annual.isLoading && <span role="status" className="cell-muted"> Loading year-end income…</span>}
+        </div>
+      )}
+      <div className="books-year-link" style={{ display: "flex", flexWrap: "wrap", gap: 6, justifyContent: "space-between" }}>
+        <button type="button" className="btn-link" onClick={openReport} data-testid="books-overview-reports-btn">
+          {isFarm ? "Schedule F" : "Profit and loss"}
+        </button>
+        <span className="cell-muted">{formatReportDates(report.dates)}</span>
+      </div>
+    </section>
+  );
 }
 
 export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: number }) {
@@ -717,43 +853,14 @@ export function BooksOverviewView({ offlineQueuedCount }: { offlineQueuedCount: 
                 )}
               </section>
 
-              <section className="card" data-testid="books-year">
-                <div className="card-header">
-                  <h2 className="card-title">{year} so far</h2>
-                  <span className="cell-muted">{basis === "cash" ? "Cash basis" : "Accrual basis"}</span>
-                </div>
-                <dl className="books-figures">
-                  <div>
-                    <dt>Income</dt>
-                    <dd className="money">{formatMoney(income)}</dd>
-                  </div>
-                  <div>
-                    <dt>Expenses</dt>
-                    <dd className="money">{formatMoney(expenses)}</dd>
-                  </div>
-                  <div className="is-total">
-                    <dt>Net income</dt>
-                    <dd
-                      className={`money${normalizeZero(netIncome) < 0 ? " money-neg" : ""}`}
-                      data-testid="books-net-income"
-                    >
-                      {formatBalance(netIncome)}
-                    </dd>
-                  </div>
-                </dl>
-                <div className="books-year-link">
-                  <button
-                    type="button"
-                    className="btn-link"
-                    onClick={() =>
-                      open("books.reports", { "bomcad.books.reportsTab": isFarm ? "schedule-f" : "pnl" })
-                    }
-                    data-testid="books-overview-reports-btn"
-                  >
-                    {isFarm ? "Schedule F" : "Profit and loss"}
-                  </button>
-                </div>
-              </section>
+              <IncomeCard
+                key={`${activeTenant}-${basis}-${today}`}
+                today={today}
+                basis={basis}
+                current={{ income, netIncome, expenses, depreciation: depreciationExpense(statementsQuery.data) }}
+                isFarm={isFarm}
+                openReport={() => open("books.reports", { "bomcad.books.reportsTab": isFarm ? "schedule-f" : "pnl" })}
+              />
             </div>
           </div>
         )
