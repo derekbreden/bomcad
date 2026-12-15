@@ -29,10 +29,13 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { inBrowserSample } from "../../lib/browserSample";
+import { useOrchard } from "./sampleBooks";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { ImportStatementOptionsRequest, JournalEntryView } from "../../types/domain";
 import {
+  cleanCheckbookText,
   exportRowsToCsv,
   formatCheckbookRef,
   getHumanEntryDescription,
@@ -208,6 +211,8 @@ export function BankingReconView() {
   const caps = useCapabilities();
   const queryClient = useQueryClient();
   const booksDefaults = getProfileConfig(activeTenantProfile).books;
+  const orchard = useOrchard();
+  const sample = orchard.books;
 
   const [activeTab, setActiveTab] = useState<"register" | "paper" | "feed" | "checks">("register");
   const [previewLines, setPreviewLines] = useState<BankFeedLine[]>(() =>
@@ -226,7 +231,7 @@ export function BankingReconView() {
     "all" | "uncleared" | "splits" | "payments" | "deposits"
   >("all");
   const [showQuickEntry, setShowQuickEntry] = useState(
-    () => typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches,
+    () => !inBrowserSample && (typeof window === "undefined" || !window.matchMedia?.("(max-width: 640px)").matches),
   );
   const [showDateFilter, setShowDateFilter] = useState(false);
   const [regSearch, setRegSearch] = useState("");
@@ -341,8 +346,8 @@ export function BankingReconView() {
   });
 
   const allCoaAccounts = useMemo<CoaAccountOption[]>(() => {
-    return extractCoaAccounts(accountsQuery.data);
-  }, [accountsQuery.data]);
+    return extractCoaAccounts(sample?.accounts ?? accountsQuery.data);
+  }, [accountsQuery.data, sample?.accounts]);
 
   const defaultExpenseCode = useMemo(
     () => pickDefaultAccount(booksDefaults.expenseAccounts, allCoaAccounts, "6"),
@@ -361,6 +366,7 @@ export function BankingReconView() {
   }, [allCoaAccounts, qeCategory]);
 
   const reconcilableAccounts = useMemo<CoaAccountOption[]>(() => {
+    if (inBrowserSample) return allCoaAccounts.filter((account) => account.role === "bank");
     const byCode = new Map<string, CoaAccountOption>();
     for (const def of DEFAULT_RECONCILABLE_ACCOUNTS) {
       byCode.set(def.code, def);
@@ -418,6 +424,7 @@ export function BankingReconView() {
   });
 
   const allChecks = useMemo<CheckbookCheckRow[]>(() => {
+    if (sample) return [];
     if (liveAuthenticated) {
       return extractCheckRows(checksLookupQuery.data);
     }
@@ -437,7 +444,7 @@ export function BankingReconView() {
         printed: idx >= 2,
         voided: Boolean(e.is_reversed),
       }));
-  }, [liveAuthenticated, checksLookupQuery.data, previewRegisterByAcct, registerAccountCode]);
+  }, [liveAuthenticated, checksLookupQuery.data, previewRegisterByAcct, registerAccountCode, sample]);
 
   const checkIdByJournalId = useMemo(() => {
     const map = new Map<string, string>();
@@ -451,15 +458,15 @@ export function BankingReconView() {
 
   const liveCheckPayeeByJournalId = useMemo(() => {
     const map = new Map<string, string>();
-    if (!liveAuthenticated) return map;
-    for (const item of allChecks) {
+    if (!liveAuthenticated && !sample) return map;
+    for (const item of sample?.checks ?? allChecks) {
       const payee = item.payee_name?.trim();
       if (item.journal_entry_id && payee) {
         map.set(item.journal_entry_id, payee);
       }
     }
     return map;
-  }, [allChecks, liveAuthenticated]);
+  }, [allChecks, liveAuthenticated, sample?.checks]);
 
   useQueryErrorToast(
     "the checkbook register",
@@ -610,7 +617,7 @@ export function BankingReconView() {
       return { entries, total, opening, closing };
     }
 
-    const baseList = previewRegisterByAcct[registerAccountCode] ?? [];
+    const baseList = sample?.register ?? previewRegisterByAcct[registerAccountCode] ?? [];
     const needle = regSearch.trim().toLowerCase();
     const filtered = baseList.filter((e) => {
       if (!regIncludeReversed && (e.is_reversed || Boolean(e.reverses_entry_id))) return false;
@@ -649,6 +656,7 @@ export function BankingReconView() {
     extraRegisterEntries,
     registerAccountMeta,
     previewRegisterByAcct,
+    sample?.register,
     registerAccountCode,
     regFrom,
     regTo,
@@ -657,6 +665,13 @@ export function BankingReconView() {
   ]);
 
   const handlePreviewRegisterPosted = (accountCode: string, entry: JournalEntryView) => {
+    if (sample) {
+      orchard.deposit(entry);
+      setRegFilterChip("all");
+      setRegSearch(""); setRegFrom(""); setRegTo("");
+      setSelectedRegisterId(entry.id);
+      return;
+    }
     setPreviewRegisterByAcct((prev) => {
       const existing = prev[accountCode] ?? [];
       const prevBal = parseDecimal(
@@ -692,21 +707,28 @@ export function BankingReconView() {
       offsetLines,
       liveCheckPayeeByJournalId.get(entry.id),
     );
+    const ref = formatCheckbookRef(entry.reference);
     inspect({
       id: entry.id,
       kind: "Checkbook Register Entry",
       area: "books",
       title: rowPayee || entry.reference || entry.id,
-      subtitle: rowMemo || entry.reference || undefined,
+      subtitle: rowMemo || (ref === "—" ? undefined : ref),
       status,
       deepLink: `bomcad://${activeTenant}/books/banking/register/${entry.id}`,
       sections: [
+        ...(offsetLines.length > 1 && !entry.is_reversed && !entry.reverses_entry_id ? [{
+          title: delta < 0 ? "Payment split" : "Deposit split",
+          items: offsetLines.map((line) => ({
+            label: line.account_name || line.account,
+            value: formatMoney((parseDecimal(line.credit) - parseDecimal(line.debit)) * (delta < 0 ? -1 : 1)),
+          })),
+        }] : []),
         {
           title: "Transaction Summary",
           items: [
             { label: "Date", value: entry.date, mono: true },
-            { label: "Reference / Check #", value: entry.reference || "—", mono: true },
-            { label: "Journal Entry ID", value: entry.id, mono: true },
+            ...(ref !== "—" ? [{ label: "Reference", value: ref, mono: true }] : []),
             { label: "Account", value: `${registerAccountCode}${registerAccountMeta ? ` — ${registerAccountMeta.name}` : ""}` },
             {
               label: "Account Change",
@@ -738,10 +760,11 @@ export function BankingReconView() {
           items: entry.lines.map((l) => {
             const dr = parseDecimal(l.debit);
             const cr = parseDecimal(l.credit);
+            const memo = l.memo ? cleanCheckbookText(l.memo) : "";
             const amtLabel = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
             return {
               label: `${l.account} ${l.account_name}`,
-              value: l.memo ? `${amtLabel} · ${l.memo}` : amtLabel,
+              value: memo ? `${amtLabel} · ${memo}` : amtLabel,
               mono: true,
             };
           }),
@@ -1802,7 +1825,7 @@ export function BankingReconView() {
 
   const isEntryCleared = (entry: JournalEntryWithHumanDesc, indexInList: number): boolean => {
     if (matchedJournalIds.has(entry.id)) return true;
-    if (!liveAuthenticated) {
+    if (!liveAuthenticated && !inBrowserSample) {
       return indexInList >= 2;
     }
     return false;
@@ -1935,12 +1958,16 @@ export function BankingReconView() {
 
   const unmatchedCount = lines.filter((l) => l.status === "Unmatched").length;
 
+  if (inBrowserSample && !sample) return orchard.isError
+    ? <p role="alert">Couldn’t open the sample checkbook. <button className="btn-link" onClick={() => void orchard.retry()}>Try again</button></p>
+    : <p className="cell-muted">Opening checkbook…</p>;
+
   return (
     <>
       <div className="page-header">
         <div className="page-header-left" style={{ gap: 10 }}>
           <h1 className="page-title">Checkbook</h1>
-          <select
+          {sample ? <span className="cell-muted">{registerAccountMeta?.name}</span> : <select
             className="select"
             style={{ width: "auto", minWidth: 185, maxWidth: 240, fontWeight: 550, height: 30, padding: "3px 26px 3px 9px" }}
             aria-label="Bank or card account selector"
@@ -1956,7 +1983,7 @@ export function BankingReconView() {
                 {acct.name} ({acct.code})
               </option>
             ))}
-          </select>
+          </select>}
           <div
             className="hero-balance"
             data-testid="checkbook-current-balance"
@@ -2000,16 +2027,18 @@ export function BankingReconView() {
           </div>
         </div>
         <div className="page-actions">
-          {caps.can_post_journal && (
-            <>
+          {(sample || caps.can_post_journal) && (
               <button
                 type="button"
-                className="btn"
+                className={sample ? "btn btn-primary" : "btn"}
                 onClick={() => setRecordDepositOpen(true)}
                 data-testid="checkbook-record-deposit-btn"
               >
                 Deposit
               </button>
+          )}
+          {!sample && caps.can_post_journal && (
+            <>
               <button
                 type="button"
                 className="btn"
@@ -2053,7 +2082,7 @@ export function BankingReconView() {
           <RowActionMenu
             menuLabel="More banking tools"
             overflow={[
-              ...(caps.can_post_journal
+              ...(!sample && caps.can_post_journal
                 ? [
                     {
                       label: "Opening balances",
@@ -2104,7 +2133,7 @@ export function BankingReconView() {
         </div>
       </div>
 
-      <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
+      {!sample && <div className="subtabs" role="tablist" aria-label="Checkbook and Bank sections">
         <button
           type="button"
           role="tab"
@@ -2155,7 +2184,7 @@ export function BankingReconView() {
             </span>
           )}
         </button>
-      </div>
+      </div>}
 
       {isLiveServerConnected && !authUser && (
         <div
@@ -2206,7 +2235,7 @@ export function BankingReconView() {
                   ["payments", isLiabilityRegister ? "Charges" : "Payments"],
                   ["deposits", isLiabilityRegister ? "Payments" : "Deposits"],
                 ] as const
-              ).map(([key, label]) => (
+              ).filter(([key]) => !sample || key !== "uncleared").map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
@@ -2247,7 +2276,7 @@ export function BankingReconView() {
                   ? `${regFrom ? formatShortDate(regFrom) : "Start"} – ${regTo ? formatShortDate(regTo) : "End"}`
                   : "Date range"}
               </button>
-              <label
+              {!sample && <label
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -2265,7 +2294,7 @@ export function BankingReconView() {
                   data-testid="checkbook-include-reversed"
                 />
                 <span>Show reversed</span>
-              </label>
+              </label>}
               {(regSearch || regFrom || regTo || regFilterChip !== "all") && (
                 <button
                   type="button"
@@ -2282,7 +2311,7 @@ export function BankingReconView() {
                   Reset
                 </button>
               )}
-              {caps.can_post_journal && (
+              {!sample && caps.can_post_journal && (
                 <button
                   type="button"
                   className="btn btn-ghost"
@@ -2624,6 +2653,12 @@ export function BankingReconView() {
                           cursor: "pointer",
                           opacity: entry.is_reversed ? 0.58 : 1,
                         }}
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.currentTarget === e.target && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault(); inspectRegisterEntry(entry);
+                          }
+                        }}
                         onClick={() => inspectRegisterEntry(entry)}
                       >
                         <td
@@ -2710,7 +2745,9 @@ export function BankingReconView() {
                                 <Check size={13} />
                               </span>
                             ) : null}
-                            {!entry.is_reversed && !entry.reverses_entry_id ? (
+                            {sample ? (
+                              <button className="btn-link" aria-label={`Inspect ${rowPayee}`} onClick={() => inspectRegisterEntry(entry)}>View</button>
+                            ) : !entry.is_reversed && !entry.reverses_entry_id ? (
                               <RowActionMenu
                                 menuLabel={`Actions for ${rowPayee}`}
                                 overflow={
@@ -3172,6 +3209,7 @@ export function BankingReconView() {
         onPreviewPosted={handlePreviewRegisterPosted}
       />
       <CheckbookRecordDepositModal
+        samplePeriod={sample?.report.cash}
         open={recordDepositOpen}
         onClose={() => setRecordDepositOpen(false)}
         defaultBankAccount={registerAccountCode}

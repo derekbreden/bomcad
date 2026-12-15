@@ -1,0 +1,11 @@
+.deposit-source {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 0.9fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+@media (max-width: 540px) {
+  .deposit-source { grid-template-columns: minmax(0, 1fr) auto; }
+  .deposit-source > .field:first-child { grid-column: 1 / -1; }
+  .deposit-source > .field { min-width: 0; }
+}

@@ -195,7 +195,7 @@ export function formatCheckbookRef(rawRef: string | null | undefined): string {
     return `ACH-${achLongMatch[1]}`;
   }
 
-  const paymentRefMatch = /^(ACH|WIRE|EFT|CARD|DEBIT)[\s#-]*(\d{2,8})$/i.exec(ref);
+  const paymentRefMatch = /^(ACH|WIRE|EFT|CARD|DEBIT|DEP)[\s#-]*(\d{2,8})$/i.exec(ref);
   if (paymentRefMatch) {
     return `${paymentRefMatch[1].toUpperCase()}-${paymentRefMatch[2]}`;
   }

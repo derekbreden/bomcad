@@ -32,6 +32,9 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { inBrowserSample } from "../../lib/browserSample";
+import { useOrchard } from "./sampleBooks";
+import { ScheduleFEntries, type AccountTrace } from "./components/ScheduleFEntries";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -239,7 +242,8 @@ interface ScheduleFModel {
   totalComprehensiveNetIncome: number;
 }
 
-function ScheduleFRow({ line, column, review }: {
+function ScheduleFRow({ line, column, review, trace }: {
+  trace?: (record: AccountTrace) => void;
   line: ScheduleFLineModel;
   column: "Received" | "Taxable" | "Expense";
   review?: { line: string; amount: number };
@@ -287,7 +291,11 @@ function ScheduleFRow({ line, column, review }: {
           {line.accounts.map((account, index) => (
             <span key={account.accountCode} data-code={account.accountName ? account.accountCode : undefined}>
               {index > 0 && <span className="schedule-f-comma">, </span>}
-              {account.accountName || account.accountCode}
+              {trace && account.accountCode ? (
+                <button type="button" className="account-trace" onClick={() => trace({ ...account, line: line.line })}>
+                  {account.accountName || account.accountCode}
+                </button>
+              ) : account.accountName || account.accountCode}
             </span>
           ))}
         </td>
@@ -1065,6 +1073,9 @@ export function ReportsCpaView() {
   const landingReportTab = booksDefaults.scheduleF ? "schedule-f" : "pnl";
 
   const [basis, setBasis] = useState<"accrual" | "cash">(booksDefaults.basis);
+  const orchard = useOrchard();
+  const sample = orchard.books;
+  const [trace, setTrace] = useState<AccountTrace | null>(null);
   const [taxInfoOpen, setTaxInfoOpen] = useState(false);
   type ReportTabId =
     | "pnl"
@@ -1103,13 +1114,14 @@ export function ReportsCpaView() {
   const [requestedReport, setReportTab] = useState<ReportTabId | null>(() =>
     mapReportTabHint(consumeNavHint("bomcad.books.reportsTab")),
   );
-  const reportTab = requestedReport ?? (isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab);
+  const reportTab = inBrowserSample ? "schedule-f" : requestedReport ?? (isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab);
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
   const currentCalendarYear = new Date().getFullYear();
   const priorTaxYear = currentCalendarYear - 1;
   const range = useReportPeriod(activeTenant, isAgFarm);
-  const { from: fromDate, to: toDate } = range.dates;
+  const dates = sample?.report[basis] ?? range.dates;
+  const { from: fromDate, to: toDate } = dates;
   const excludedYear = range.excludedPosting?.slice(0, 4);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(booksDefaults.cpaExtendedSchedules);
@@ -1174,7 +1186,7 @@ export function ReportsCpaView() {
   const [coSliceFilter, setCoSliceFilter] = useState<string>("all");
   const [auditTableFilter, setAuditTableFilter] = useState<string>("");
   const [showCustomDates, setShowCustomDates] = useState(false);
-  const [hideZeroScheduleFLines, setHideZeroScheduleFLines] = useState(false);
+  const [hideZeroScheduleFLines, setHideZeroScheduleFLines] = useState(inBrowserSample);
 
   useNavHintListener(() => {
     const raw = consumeNavHint("bomcad.books.reportsTab");
@@ -1194,6 +1206,7 @@ export function ReportsCpaView() {
     prevTenantRef.current = activeTenant;
     const requestedTab = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
     setReportTab(requestedTab);
+    setTrace(null);
     setGlAccountFilter("");
     setConsolSlugs([activeTenant]);
     setConsolResult(null);
@@ -1274,7 +1287,7 @@ export function ReportsCpaView() {
     retry: false,
   });
 
-  const scheduleFTaxYear = typeof range.period === "number" ? range.period : undefined;
+  const scheduleFTaxYear = sample ? Number(fromDate.slice(0,4)) : typeof range.period === "number" ? range.period : undefined;
 
   const scheduleFQuery = useQuery({
     queryKey: ["schedule-f", activeTenant, fromDate, toDate, scheduleFTaxYear ?? "all", basis],
@@ -1825,6 +1838,7 @@ export function ReportsCpaView() {
   }, [isLiveServerConnected, statementsQuery.data, basis, isAgFarm]);
 
   const scheduleFModel = useMemo<ScheduleFModel | null>(() => {
+    if (sample) return extractScheduleF(sample.report[basis]);
     if (!isLiveServerConnected) {
       return buildPreviewScheduleF(basis, fromDate, toDate);
     }
@@ -1832,7 +1846,7 @@ export function ReportsCpaView() {
       extractScheduleF(scheduleFQuery.data) ??
       extractScheduleF(statementsQuery.data)
     );
-  }, [isLiveServerConnected, scheduleFQuery.data, statementsQuery.data, basis, fromDate, toDate]);
+  }, [isLiveServerConnected, scheduleFQuery.data, statementsQuery.data, basis, fromDate, toDate, sample]);
 
   const bridgeModels = useMemo<{
     accrual: StatementsModel | null;
@@ -2677,16 +2691,21 @@ export function ReportsCpaView() {
     );
   };
 
+  if (inBrowserSample && !sample) return orchard.isError
+    ? <p role="alert">Couldn’t open the sample reports. <button className="btn-link" onClick={() => void orchard.retry()}>Try again</button></p>
+    : <p className="cell-muted">Opening reports…</p>;
+  const openTrace = sample || liveAuthenticated ? setTrace : undefined;
   return (
     <>
+      {trace && <ScheduleFEntries trace={trace} dates={dates} sample={sample} basis={basis} onClose={() => setTrace(null)} />}
       <div className="page-header">
         <div className="page-header-left">
-          <h1 className="page-title">Reports &amp; CPA</h1>
+          <h1 className="page-title">{sample ? "Reports" : "Reports & CPA"}</h1>
         </div>
         <div className="page-actions" style={{ flexWrap: "wrap", gap: 6 }}>
           {reportTab !== "cpa-close" && (
           <>
-          <div
+          {sample ? <span className="cell-muted">{formatReportDates(dates)}</span> : <div
             className="segmented"
             role="group"
             aria-label="Tax year"
@@ -2711,7 +2730,7 @@ export function ReportsCpaView() {
                 {label}
               </button>
             ))}
-          </div>
+          </div>}
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
@@ -2739,7 +2758,7 @@ export function ReportsCpaView() {
               </button>
             )}
           </div>
-          <button
+          {!sample && <button
             type="button"
             className="btn num"
             style={{
@@ -2756,11 +2775,11 @@ export function ReportsCpaView() {
             aria-expanded={showCustomDates}
             title="Choose custom report date range"
           >
-            {formatReportDates(range.dates)}
-          </button>
+            {formatReportDates(dates)}
+          </button>}
           </>
           )}
-          {reportTab !== "cpa-close" && caps.can_export_financials && !nothingRecorded && (
+          {!sample && reportTab !== "cpa-close" && caps.can_export_financials && !nothingRecorded && (
             <button
               type="button"
               className="btn"
@@ -2812,7 +2831,7 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      {range.excludedPosting && (reportTab === "pnl" || reportTab === "schedule-f") && (
+      {!sample && range.excludedPosting && (reportTab === "pnl" || reportTab === "schedule-f") && (
         <div className="banner banner-warn" style={{ flexWrap: "wrap", alignItems: "center" }}>
           <span>Depreciation dated {formatShortDate(range.excludedPosting, true)} falls outside this report.</span>
           <button type="button" className="btn" onClick={() => range.select(Number(excludedYear))}>
@@ -2821,6 +2840,7 @@ export function ReportsCpaView() {
         </div>
       )}
 
+      {!sample && <>
       <div className="subtabs books-report-tabs" role="tablist">
         {reportTabs.map((t) => (
           <button
@@ -2848,6 +2868,7 @@ export function ReportsCpaView() {
           </option>
         ))}
       </select>
+      </>}
 
       {/* Chart of Accounts */}
       {reportTab === "chart-of-accounts" && (
@@ -3156,7 +3177,7 @@ export function ReportsCpaView() {
                   <tr className="schedule-f-paper">
                     <th colSpan={5}>
                       <strong>{companyName}</strong>
-                      Schedule F (Form 1040) · {basis === "cash" ? "Cash" : "Accrual"} basis · {formatReportDates(range.dates)}
+                      Schedule F (Form 1040) · {basis === "cash" ? "Cash" : "Accrual"} basis · {formatReportDates(dates)}
                     </th>
                   </tr>
                   <tr>
@@ -3190,6 +3211,7 @@ export function ReportsCpaView() {
                         <ScheduleFRow
                           key={line.line}
                           line={line}
+                          trace={openTrace}
                           column={RECEIVED_ONLY_LINES.has(key) ? "Received" : "Taxable"}
                           review={source && Math.abs(received) >= 0.005 ? { line: source, amount: received } : undefined}
                         />
@@ -3215,7 +3237,7 @@ export function ReportsCpaView() {
                     </tr>
                   ) : (
                     visiblePartII.map((line) => (
-                      <ScheduleFRow key={line.line} line={line} column="Expense" />
+                      <ScheduleFRow key={line.line} line={line} column="Expense" trace={openTrace} />
                     ))
                   )}
                   <tr className="stmt-subtotal-row" data-testid="schedule-f-total-expenses">

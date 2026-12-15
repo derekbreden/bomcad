@@ -15,6 +15,7 @@ import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
 import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
+import "./checkbookDeposit.css";
 import { ContactPickerField } from "./ContactsBookPanel";
 
 export interface CheckbookAccountOption {
@@ -664,6 +665,7 @@ export function CheckbookWriteCheckModal({
 }
 
 export interface CheckbookRecordDepositModalProps {
+  samplePeriod?: { from: string; to: string };
   open: boolean;
   onClose: () => void;
   defaultBankAccount: string;
@@ -679,6 +681,7 @@ export function CheckbookRecordDepositModal({
   bankAccounts,
   allAccounts,
   onPreviewPosted,
+  samplePeriod,
 }: CheckbookRecordDepositModalProps) {
   const { activeTenant, activeTenantProfile, isLiveServerConnected, pushToast, reportApiError } =
     useAppState();
@@ -715,7 +718,8 @@ export function CheckbookRecordDepositModal({
     const defRev = defaultRevenueAccount(allAccounts, resolvedBank);
     setBankAccount(resolvedBank);
     setDepositKind("direct");
-    setDate(todayIsoDate());
+    const today = todayIsoDate();
+    setDate(samplePeriod && (today < samplePeriod.from || today > samplePeriod.to) ? samplePeriod.to : today);
     setFromName("");
     setRetainerAmount("");
     setReference("");
@@ -723,7 +727,7 @@ export function CheckbookRecordDepositModal({
     setSplitLines([
       { id: "dep-l-1", accountCode: defRev, amount: "", enterprise: "", fieldTract: "", memo: "" },
     ]);
-  }, [open, defaultBankAccount, bankAccounts, allAccounts]);
+  }, [open, defaultBankAccount, bankAccounts, allAccounts, samplePeriod]);
 
   const effectiveBankAccount = depositKind === "undeposited" ? "1120" : bankAccount;
   const depositSourceAccounts = useMemo(
@@ -753,7 +757,7 @@ export function CheckbookRecordDepositModal({
         const bankName =
           bankAccounts.find((a) => a.code === bankAccount)?.name ?? `Account ${bankAccount}`;
         onPreviewPosted?.(bankAccount, {
-          id: `JE-DEP-${Date.now().toString().slice(-5)}`,
+          id: `JE-DEP-${Date.now()}`,
           date,
           description: desc,
           reference: reference.trim() || "DEPOSIT",
@@ -811,16 +815,20 @@ export function CheckbookRecordDepositModal({
       return;
     }
 
+    if (splitLines.some((l) => !l.accountCode && l.amount.trim())) {
+      pushToast({ tone: "warn", title: "Choose a source account for each amount." });
+      return;
+    }
     const hasInvalidLine = splitLines.some((l) => {
       const raw = l.amount.trim();
       if (!raw) return false;
       const parsed = Number(raw.replace(/[$,\s]/g, ""));
-      return !Number.isFinite(parsed) || normalizeZero(parsed) === 0;
+      return !Number.isFinite(parsed) || normalizeZero(parsed) === 0 || Math.abs(parsed * 100 - Math.round(parsed * 100)) > 0.00001;
     });
     if (hasInvalidLine) {
       pushToast({
         tone: "warn",
-        title: "Give each line an amount",
+        title: "Enter each amount in dollars and cents",
         detail: "A deduction, such as a drying or checkoff fee, goes in as a negative amount.",
       });
       return;
@@ -863,37 +871,42 @@ export function CheckbookRecordDepositModal({
       const grossCredits = cleanedSplits
         .filter((cl) => cl.signedAmount > 0)
         .reduce((sum, cl) => sum + cl.signedAmount, 0);
-      onPreviewPosted?.(effectiveBankAccount, {
-        id: `JE-DEP-${Date.now().toString().slice(-5)}`,
-        date,
-        description: desc,
-        reference: reference.trim() || "DEPOSIT",
-        is_reversed: false,
-        total_debit: grossCredits.toFixed(2),
-        total_credit: grossCredits.toFixed(2),
-        account_delta: netTotal.toFixed(2),
-        running_balance: "0.00",
-        lines: [
-          {
-            account: effectiveBankAccount,
-            account_name: bankName,
-            debit: netTotal.toFixed(2),
-            credit: "0.00",
-            memo: desc,
-          },
-          ...cleanedSplits.map((cl) => ({
-            account: cl.account,
-            account_name: allAccounts.find((a) => a.code === cl.account)?.name ?? `Account ${cl.account}`,
-            debit: "debit" in cl ? cl.debit : "0.00",
-            credit: "credit" in cl ? cl.credit : "0.00",
-            memo: cl.memo,
-          })),
-        ],
-      });
+      try {
+        onPreviewPosted?.(effectiveBankAccount, {
+          id: `JE-DEP-${Date.now()}`,
+          date,
+          description: desc,
+          reference: reference.trim() || "DEPOSIT",
+          is_reversed: false,
+          total_debit: grossCredits.toFixed(2),
+          total_credit: grossCredits.toFixed(2),
+          account_delta: netTotal.toFixed(2),
+          running_balance: "0.00",
+          lines: [
+            {
+              account: effectiveBankAccount,
+              account_name: bankName,
+              debit: netTotal.toFixed(2),
+              credit: "0.00",
+              memo: desc,
+            },
+            ...cleanedSplits.map((cl) => ({
+              account: cl.account,
+              account_name: allAccounts.find((a) => a.code === cl.account)?.name ?? `Account ${cl.account}`,
+              debit: "debit" in cl ? cl.debit : "0.00",
+              credit: "credit" in cl ? cl.credit : "0.00",
+              memo: [cl.memo, cl.dimensions?.enterprise, cl.dimensions?.field_tract].filter(Boolean).join(" · "),
+            })),
+          ],
+        });
+      } catch (err) {
+        pushToast({ tone: "warn", title: err instanceof Error ? err.message : "Check the deposit lines." });
+        return;
+      }
       pushToast({
         tone: "ok",
-        title: `Recorded Deposit (${formatMoney(netTotal)})`,
-        detail: `Added to ${effectiveBankAccount} preview register.`,
+        title: samplePeriod ? `Added ${formatMoney(netTotal)} to the sample checkbook` : `Recorded Deposit (${formatMoney(netTotal)})`,
+        detail: samplePeriod ? "Reload to reset the sample." : `Added to ${effectiveBankAccount} preview register.`,
       });
       onClose();
       return;
@@ -940,6 +953,7 @@ export function CheckbookRecordDepositModal({
       open={open}
       onClose={onClose}
       title="Record deposit"
+      subtitle={samplePeriod ? "Sample checkbook · Grain sales and fees" : undefined}
       variant="modal"
       width="lg"
       testId="checkbook-record-deposit-drawer"
@@ -965,7 +979,7 @@ export function CheckbookRecordDepositModal({
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <div className="segmented" role="group" aria-label="Deposit type" style={{ alignSelf: "flex-start" }}>
+        {!samplePeriod && <div className="segmented" role="group" aria-label="Deposit type" style={{ alignSelf: "flex-start" }}>
           <button
             type="button"
             className={depositKind === "direct" ? "active" : ""}
@@ -988,7 +1002,7 @@ export function CheckbookRecordDepositModal({
           >
             Customer Prepayment (2400)
           </button>
-        </div>
+        </div>}
 
         <div className="form-grid">
           {depositKind !== "undeposited" ? (
@@ -1017,6 +1031,8 @@ export function CheckbookRecordDepositModal({
             <label htmlFor="cb-dep-date">Date</label>
             <input
               id="cb-dep-date"
+              min={samplePeriod?.from}
+              max={samplePeriod?.to}
               type="date"
               className="input mono"
               value={date}
@@ -1106,14 +1122,7 @@ export function CheckbookRecordDepositModal({
                     borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
                   }}
                 >
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "minmax(220px, 1.8fr) minmax(135px, 0.9fr) auto",
-                      gap: 8,
-                      alignItems: "end",
-                    }}
-                  >
+                  <div className="deposit-source">
                     <div className="field">
                       <label htmlFor={`cb-dep-cat-${idx}`}>Source / Income Account</label>
                       <AccountSearchSelect
@@ -1136,6 +1145,7 @@ export function CheckbookRecordDepositModal({
                       </label>
                       <input
                         id={`cb-dep-amt-${idx}`}
+                        inputMode="decimal"
                         className="input mono num"
                         placeholder="0.00"
                         value={line.amount}
