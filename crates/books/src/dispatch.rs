@@ -51,10 +51,10 @@ use crate::checks::{
     void_check, write_check_v2,
 };
 use crate::crm_service::{
-    DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE, RecordRouteVisitV2Request,
+    DEFAULT_CREW_HOURLY_RATE, DEFAULT_SERVICE_MILEAGE_RATE,
     attach_visit_photo, job_profitability_report, job_profitability_report_with_rates,
     list_chemical_applications, list_recurring_routes, list_route_visits, list_service_customers,
-    record_route_visit_v2, run_batch_invoicing, upsert_recurring_route, upsert_service_customer,
+    bill_service, record_route_visit, upsert_recurring_route, upsert_service_customer,
 };
 use crate::export_zip::{
     build_1099_iris_export_with_branding, build_accountant_zip_bytes_extended,
@@ -394,7 +394,7 @@ pub fn dispatch_json_with_workspace(
         "books.service.routes.upsert" => post_ws(ws, &params, upsert_recurring_route),
         "books.service.routes.list" => to_val(list_recurring_routes(ws)?),
         "books.service.visits.record" | "books.crm.record_visit" => {
-            post_ws::<RecordRouteVisitV2Request, _>(ws, &params, record_route_visit_v2)
+            post_ws(ws, &params, record_route_visit)
         }
         "books.service.visits.attach_photo" => post_ws(ws, &params, attach_visit_photo),
         "books.service.jobs.list" => to_val(crate::crm_service::list_jobs(ws)?),
@@ -407,7 +407,7 @@ pub fn dispatch_json_with_workspace(
             let to = opt_date(&params, "to")?;
             to_val(list_chemical_applications(ws, from, to)?)
         }
-        "books.service.batch_invoice" => post_ws(ws, &params, run_batch_invoicing),
+        "books.service.batch_invoice" => post_ws(ws, &params, bill_service),
         "books.service.profitability" => {
             let to = opt_date(&params, "to")?.unwrap_or_else(today_utc);
             let from = opt_date(&params, "from")?

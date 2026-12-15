@@ -1,9 +1,13 @@
 //! Local service CRM, customer properties, recurring route schedules, visit logging,
 //! 1-click atomic batch invoicing, and job/property profitability reporting.
 
+mod billing;
 mod customers;
+mod field;
 mod jobs;
+pub use billing::*;
 pub use customers::*;
+pub use field::*;
 pub use jobs::*;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,34 +44,6 @@ fn default_true() -> bool {
 
 fn default_one() -> Decimal {
     Decimal::ONE
-}
-
-fn de_tax_rate_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, Decimal>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RawRate {
-        Str(String),
-        Float(f64),
-        Int(i64),
-    }
-    let raw: BTreeMap<String, RawRate> = BTreeMap::deserialize(deserializer)?;
-    let mut out = BTreeMap::new();
-    for (k, v) in raw {
-        let dec = match v {
-            RawRate::Str(s) => s
-                .trim()
-                .trim_end_matches('%')
-                .parse::<Decimal>()
-                .map_err(serde::de::Error::custom)?,
-            RawRate::Float(f) => Decimal::try_from(f).map_err(serde::de::Error::custom)?,
-            RawRate::Int(i) => Decimal::from(i),
-        };
-        out.insert(k, dec);
-    }
-    Ok(out)
 }
 
 /// Recurring route cadence for scheduled service visits and billing.
@@ -268,74 +244,6 @@ pub struct RouteVisit {
     pub batch_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordRouteVisitRequest {
-    pub visit_id: String,
-    pub route_id: String,
-    pub visit_date: NaiveDate,
-    pub status: VisitStatus,
-    #[serde(default)]
-    pub add_on_lines: Vec<VisitAddOnLine>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crew_id: Option<String>,
-    #[serde(default)]
-    pub duration_minutes: u32,
-    #[serde(default, deserialize_with = "de_decimal_flex")]
-    pub mileage: Decimal,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Extended v2 route visit request supporting crew headcount, EPA chemical application logs,
-/// and proof-of-service photos (backward-compatible superset of [`RecordRouteVisitRequest`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordRouteVisitV2Request {
-    pub visit_id: String,
-    pub route_id: String,
-    pub visit_date: NaiveDate,
-    pub status: VisitStatus,
-    #[serde(default)]
-    pub add_on_lines: Vec<VisitAddOnLine>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crew_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crew_headcount: Option<u32>,
-    #[serde(default)]
-    pub duration_minutes: u32,
-    #[serde(default, deserialize_with = "de_decimal_flex")]
-    pub mileage: Decimal,
-    #[serde(default)]
-    pub chemical_applications: Vec<VisitChemicalApplication>,
-    #[serde(default)]
-    pub photos: Vec<VisitProofPhoto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-impl From<RecordRouteVisitRequest> for RecordRouteVisitV2Request {
-    fn from(r: RecordRouteVisitRequest) -> Self {
-        Self {
-            visit_id: r.visit_id,
-            route_id: r.route_id,
-            visit_date: r.visit_date,
-            status: r.status,
-            add_on_lines: r.add_on_lines,
-            crew_id: r.crew_id,
-            crew_headcount: None,
-            duration_minutes: r.duration_minutes,
-            mileage: r.mileage,
-            chemical_applications: Vec::new(),
-            photos: Vec::new(),
-            notes: r.notes,
-            sign_off: r.sign_off,
-        }
-    }
-}
-
 /// Request to attach a proof-of-service photo to an existing route visit (`books.service.visits.attach_photo`).
 /// Supports both C7 direct base64 upload (`filename`, `mime_type`, `content_base64`) and linking an existing `attachment_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,81 +282,6 @@ pub struct ChemicalLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crew_id: Option<String>,
     pub application: VisitChemicalApplication,
-}
-
-/// Batch invoicing selector mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BatchInvoicingMode {
-    /// Bills all unbilled `VisitStatus::Completed` visits on or before `through_date`.
-    #[default]
-    CompletedVisits,
-    /// Bills all active recurring routes whose `next_due_date <= through_date` and advances their schedules.
-    RecurringDue,
-}
-
-/// Request to generate and post ALL N customer invoices in ONE atomic owner sign-off transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BatchInvoicingRequest {
-    pub batch_id: String,
-    #[serde(default)]
-    pub mode: BatchInvoicingMode,
-    pub invoice_date: NaiveDate,
-    /// Cutoff date for completed visits or recurring routes due (defaults to `invoice_date`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub through_date: Option<NaiveDate>,
-    /// Optional explicit subset of `visit_id`s (for `CompletedVisits`) or `route_id`s (for `RecurringDue`).
-    #[serde(default)]
-    pub filter_ids: Vec<String>,
-    /// Optional per-tax-zone decimal tax rates (e.g. `{"NE-OMAHA": "0.07", "NE-SARPY": 0.055}`).
-    #[serde(default, deserialize_with = "de_tax_rate_map")]
-    pub tax_zone_rates: BTreeMap<String, Decimal>,
-    /// Optional invoice ID prefix (defaults to `batch_id` when it already starts with `BATCH-`,
-    /// otherwise `format!("BATCH-{}", batch_id)`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invoice_prefix: Option<String>,
-    #[serde(default)]
-    pub sign_off: ActionSignOff,
-}
-
-/// Summary of a single invoice posted inside a 1-click atomic batch invoicing run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchInvoicedItem {
-    pub invoice_id: String,
-    pub journal_entry_id: String,
-    pub customer_id: String,
-    pub customer_name: String,
-    pub property_id: String,
-    pub route_ids: Vec<String>,
-    pub visit_ids: Vec<String>,
-    pub revenue_account: AccountCode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tax_zone: Option<String>,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub subtotal: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub tax_amount: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub grand_total: Decimal,
-}
-
-/// Result of an atomic batch invoicing run (all N invoices posted under 1 sign-off!).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchInvoicingResult {
-    pub batch_id: String,
-    pub mode: BatchInvoicingMode,
-    pub invoice_date: NaiveDate,
-    pub idempotent_replay: bool,
-    pub invoice_count: usize,
-    pub billed_visit_count: usize,
-    pub advanced_route_count: usize,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_subtotal: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_tax: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub total_grand_total: Decimal,
-    pub invoices: Vec<BatchInvoicedItem>,
 }
 
 /// Single customer / property / job profitability row.
@@ -547,28 +380,6 @@ fn default_cost_source() -> String {
 struct RouteVisitPhotoAttachedPayload {
     visit_id: String,
     photo: VisitProofPhoto,
-}
-
-/// Exact payload schema expected by `builds_sales::list_customer_invoices` (`books.invoice_recorded`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BatchInvoiceMetaPayload {
-    invoice_id: String,
-    date: NaiveDate,
-    due_date: NaiveDate,
-    customer_id: String,
-    customer_name: String,
-    shipment_id: Option<String>,
-    estimate_id: Option<String>,
-    revenue_account: AccountCode,
-    lines: Vec<InvoiceLineInput>,
-    #[serde(with = "rust_decimal::serde::str")]
-    subtotal: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    tax_amount: Decimal,
-    tax_note: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    grand_total: Decimal,
-    journal_entry_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -756,149 +567,6 @@ pub fn list_recurring_routes(ws: &BooksWorkspace) -> ErpResult<Vec<RecurringRout
     Ok(latest.into_values().collect())
 }
 
-/// Records a crew route visit (`Completed`, `SkippedRain`/`rainout`, `SkippedLockedGate`,
-/// `Skipped`, or `Rescheduled`), optional add-ons, crew headcount, EPA chemical applications,
-/// duration, mileage, and proof photos. Accepts [`RecordRouteVisitRequest`] or [`RecordRouteVisitV2Request`].
-pub fn record_route_visit(
-    ws: &BooksWorkspace,
-    req: impl Into<RecordRouteVisitV2Request>,
-) -> ErpResult<RouteVisit> {
-    record_route_visit_v2(ws, req.into())
-}
-
-/// Concrete-typed v2 entry point supporting crew headcount, EPA chemical applications, and photos.
-pub fn record_route_visit_v2(
-    ws: &BooksWorkspace,
-    req: RecordRouteVisitV2Request,
-) -> ErpResult<RouteVisit> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.crm.record_visit")?;
-    let visit_id = req.visit_id.trim();
-    if visit_id.is_empty() {
-        return Err(ErpError::Validation("visit_id must not be empty".into()));
-    }
-    if req.mileage < Decimal::ZERO {
-        return Err(ErpError::Validation("mileage cannot be negative".into()));
-    }
-
-    let routes = list_recurring_routes(ws)?;
-    let route = routes
-        .into_iter()
-        .find(|r| r.route_id == req.route_id.trim())
-        .ok_or_else(|| {
-            ErpError::NotFound(format!("recurring route '{}' not found", req.route_id))
-        })?;
-
-    let ccy = ws.currency();
-    let mut norm_addons = Vec::with_capacity(req.add_on_lines.len());
-    for a in req.add_on_lines {
-        let desc = a.description.trim();
-        if desc.is_empty() {
-            return Err(ErpError::Validation(
-                "add-on line description must not be empty".into(),
-            ));
-        }
-        if a.quantity <= Decimal::ZERO || a.unit_price < Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "add-on quantity must be positive and unit_price non-negative".into(),
-            ));
-        }
-        norm_addons.push(VisitAddOnLine {
-            description: desc.to_string(),
-            quantity: a.quantity,
-            unit_price: round_ccy(a.unit_price, ccy),
-            taxable: a.taxable,
-        });
-    }
-
-    let mut norm_chems = Vec::with_capacity(req.chemical_applications.len());
-    for mut ch in req.chemical_applications {
-        ch.product_name = ch.product_name.trim().to_string();
-        if ch.product_name.is_empty() {
-            return Err(ErpError::Validation(
-                "chemical application product_name must not be empty".into(),
-            ));
-        }
-        if ch.total_applied_amount < Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "chemical total_applied_amount cannot be negative".into(),
-            ));
-        }
-        ch.unit = ch.unit.trim().to_string();
-        ch.notes = ch.notes.trim().to_string();
-        norm_chems.push(ch);
-    }
-
-    if req.status == VisitStatus::Scheduled {
-        return Err(ErpError::Validation("Schedule the visit from Jobs.".into()));
-    }
-    let visit = RouteVisit {
-        appointment: None,
-        visit_id: visit_id.to_string(),
-        route_id: route.route_id,
-        customer_id: route.customer_id,
-        property_id: route.property_id,
-        visit_date: req.visit_date,
-        status: req.status,
-        add_on_lines: norm_addons,
-        crew_id: req
-            .crew_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(route.assigned_crew_id),
-        crew_headcount: req.crew_headcount.unwrap_or(1).max(1),
-        duration_minutes: req.duration_minutes,
-        mileage: req.mileage.round_dp(2),
-        chemical_applications: norm_chems,
-        photos: req.photos,
-        notes: req
-            .notes
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
-        billed_invoice_id: None,
-        billed_invoice_date: None,
-        batch_id: None,
-    };
-
-    // Idempotency guard on `visit_id`.
-    if let Some(prev) = list_route_visits(ws)?
-        .into_iter()
-        .find(|v| v.visit_id == visit_id)
-    {
-        if prev.route_id == visit.route_id
-            && prev.visit_date == visit.visit_date
-            && prev.status == visit.status
-            && prev.add_on_lines == visit.add_on_lines
-            && prev.duration_minutes == visit.duration_minutes
-            && prev.mileage == visit.mileage
-        {
-            return Ok(prev);
-        }
-        return Err(ErpError::Validation(format!(
-            "route visit '{visit_id}' already exists with different details"
-        )));
-    }
-
-    let ev = EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_route_visit",
-        visit_id,
-        "books.route_visit_recorded",
-        serde_json::to_value(&visit)?,
-    )
-    .with_occurred_at(date_to_utc(req.visit_date));
-    ws.store().append_expected("books_route_visit", visit_id, 0, &[ev])?;
-    Ok(visit)
-}
-
 /// Attaches a proof-of-service photo (direct base64 upload per C7 or existing attachment ID)
 /// to an existing route visit.
 pub fn attach_visit_photo(
@@ -1081,7 +749,7 @@ fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<S
     for ev in events {
         *versions.entry(ev.aggregate_id.clone()).or_default() += 1;
         match ev.event_type.as_str() {
-            "books.route_visit_recorded" | "books.route_visit_scheduled" => {
+            "books.route_visit_recorded" | "books.route_visit_scheduled" | "books.route_visit_details" => {
                 if let Ok(v) = serde_json::from_value::<RouteVisit>(ev.payload) {
                     map.insert(v.visit_id.clone(), v);
                 }
@@ -1120,504 +788,6 @@ fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<S
     let mut out: Vec<RouteVisit> = map.into_values().collect();
     out.sort_by(|a, b| a.visit_date.cmp(&b.visit_date).then(a.visit_id.cmp(&b.visit_id)));
     Ok((out, versions))
-}
-
-/// Convenience wrapper for [`run_batch_invoicing`] in `BatchInvoicingMode::CompletedVisits`.
-pub fn batch_invoice_completed_visits(
-    ws: &BooksWorkspace,
-    mut req: BatchInvoicingRequest,
-) -> ErpResult<BatchInvoicingResult> {
-    req.mode = BatchInvoicingMode::CompletedVisits;
-    run_batch_invoicing(ws, req)
-}
-
-/// Convenience wrapper for [`run_batch_invoicing`] in `BatchInvoicingMode::RecurringDue`.
-pub fn batch_invoice_recurring_due(
-    ws: &BooksWorkspace,
-    mut req: BatchInvoicingRequest,
-) -> ErpResult<BatchInvoicingResult> {
-    req.mode = BatchInvoicingMode::RecurringDue;
-    run_batch_invoicing(ws, req)
-}
-
-fn default_batch_invoice_prefix(batch_id: &str) -> String {
-    if batch_id
-        .get(..6)
-        .is_some_and(|head| head.eq_ignore_ascii_case("BATCH-"))
-    {
-        batch_id.to_string()
-    } else {
-        format!("BATCH-{batch_id}")
-    }
-}
-
-/// Generates and posts ALL N customer invoices (e.g. 42 weekly mowing accounts!) in **ONE atomic
-/// sign-off transaction**, honoring each customer's service revenue account (`4300`/`4310`),
-/// property tax zone, exemption status, and add-on lines, while keeping AR (`1200`), Sales Tax
-/// Payable (`2200`), and `builds_sales::list_customer_invoices` 100% reconciled.
-/// Strictly idempotent by `batch_id`.
-pub fn run_batch_invoicing(
-    ws: &BooksWorkspace,
-    req: BatchInvoicingRequest,
-) -> ErpResult<BatchInvoicingResult> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.crm.batch_invoice")?;
-    let batch_id = req.batch_id.trim();
-    if batch_id.is_empty() {
-        return Err(ErpError::Validation("batch_id must not be empty".into()));
-    }
-
-    // Strict idempotent replay guard on `batch_id`.
-    let prior_batches = ws.store().query(&EventFilter {
-        company: Some(ws.company().clone()),
-        aggregate_type: Some("books_batch_invoicing".to_string()),
-        aggregate_id: Some(batch_id.to_string()),
-        event_type: Some("books.batch_invoicing_completed".to_string()),
-        ..Default::default()
-    })?;
-    if let Some(ev) = prior_batches.into_iter().next() {
-        let mut prev: BatchInvoicingResult = serde_json::from_value(ev.payload)?;
-        prev.idempotent_replay = true;
-        return Ok(prev);
-    }
-
-    let through_date = req.through_date.unwrap_or(req.invoice_date);
-    let filter_set: BTreeSet<String> = req
-        .filter_ids
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    // Normalize caller-supplied tax zone rate table (case-insensitive keys).
-    let mut zone_rates: BTreeMap<String, Decimal> = BTreeMap::new();
-    for (k, &rate) in &req.tax_zone_rates {
-        let key = k.trim().to_ascii_uppercase();
-        if rate < Decimal::ZERO || rate > Decimal::ONE {
-            return Err(ErpError::Validation(format!(
-                "tax rate for zone '{k}' must be a decimal fraction between 0 and 1 (got {rate})"
-            )));
-        }
-        zone_rates.insert(key, rate);
-    }
-
-    let customers_map: BTreeMap<String, ServiceCustomer> = list_service_customers(ws)?
-        .into_iter()
-        .map(|c| (c.customer_id.clone(), c))
-        .collect();
-    let routes_map: BTreeMap<String, RecurringRoute> = list_recurring_routes(ws)?
-        .into_iter()
-        .map(|r| (r.route_id.clone(), r))
-        .collect();
-    let catalog = load_accounts_catalog(ws)?;
-    let ccy = ws.currency();
-
-    struct PendingBillableLine {
-        description: String,
-        quantity: Decimal,
-        unit_price: Decimal,
-        taxable: bool,
-    }
-
-    struct PendingCustomerInvoiceGroup {
-        customer_id: String,
-        property_id: String,
-        revenue_account: AccountCode,
-        route_ids: BTreeSet<String>,
-        visit_ids: Vec<String>,
-        routes_to_advance: Vec<(String, NaiveDate, NaiveDate)>,
-        lines: Vec<PendingBillableLine>,
-    }
-
-    let mut groups: BTreeMap<(String, String, String), PendingCustomerInvoiceGroup> = BTreeMap::new();
-
-    let mut expected_owned: Vec<(&'static str, String, u64)> =
-        vec![("books_batch_invoicing", batch_id.to_string(), 0)];
-
-    match req.mode {
-        BatchInvoicingMode::CompletedVisits => {
-            let (visits, versions) = visit_snapshot(ws)?;
-            for v in visits {
-                if v.status != VisitStatus::Completed
-                    || v.billed_invoice_id.is_some()
-                    || v.visit_date > through_date
-                {
-                    continue;
-                }
-                if !filter_set.is_empty() && !filter_set.contains(&v.visit_id) {
-                    continue;
-                }
-                let route = routes_map.get(&v.route_id).ok_or_else(|| {
-                    ErpError::NotFound(format!("route '{}' for visit '{}' not found", v.route_id, v.visit_id))
-                })?;
-                let cust = customers_map.get(&v.customer_id).ok_or_else(|| {
-                    ErpError::NotFound(format!("customer '{}' for visit '{}' not found", v.customer_id, v.visit_id))
-                })?;
-                let rev_code = resolve_revenue_account(&catalog, route, cust)?;
-                let key = (
-                    cust.customer_id.clone(),
-                    v.property_id.clone(),
-                    rev_code.as_str().to_string(),
-                );
-                let grp = groups.entry(key).or_insert_with(|| PendingCustomerInvoiceGroup {
-                    customer_id: cust.customer_id.clone(),
-                    property_id: v.property_id.clone(),
-                    revenue_account: rev_code.clone(),
-                    route_ids: BTreeSet::new(),
-                    visit_ids: Vec::new(),
-                    routes_to_advance: Vec::new(),
-                    lines: Vec::new(),
-                });
-                grp.route_ids.insert(route.route_id.clone());
-                grp.visit_ids.push(v.visit_id.clone());
-                expected_owned.push(("books_route_visit", v.visit_id.clone(), versions[&v.visit_id]));
-
-                for item in jobs::visit_charges(&v, route) {
-                    grp.lines.push(PendingBillableLine {
-                        description: format!("{} ({})", item.description, v.visit_date),
-                        quantity: item.quantity,
-                        unit_price: item.unit_price,
-                        taxable: item.taxable,
-                    });
-                }
-            }
-        }
-        BatchInvoicingMode::RecurringDue => {
-            for route in routes_map.values() {
-                if route.cadence == RouteCadence::Once || !route.active || route.next_due_date > through_date {
-                    continue;
-                }
-                if route.end_date.is_some_and(|end| route.next_due_date > end) {
-                    continue;
-                }
-                if !filter_set.is_empty() && !filter_set.contains(&route.route_id) {
-                    continue;
-                }
-                let cust = customers_map.get(&route.customer_id).ok_or_else(|| {
-                    ErpError::NotFound(format!(
-                        "customer '{}' for route '{}' not found",
-                        route.customer_id, route.route_id
-                    ))
-                })?;
-                if !cust.active {
-                    continue;
-                }
-                let rev_code = resolve_revenue_account(&catalog, route, cust)?;
-                let key = (
-                    cust.customer_id.clone(),
-                    route.property_id.clone(),
-                    rev_code.as_str().to_string(),
-                );
-                let grp = groups.entry(key).or_insert_with(|| PendingCustomerInvoiceGroup {
-                    customer_id: cust.customer_id.clone(),
-                    property_id: route.property_id.clone(),
-                    revenue_account: rev_code.clone(),
-                    route_ids: BTreeSet::new(),
-                    visit_ids: Vec::new(),
-                    routes_to_advance: Vec::new(),
-                    lines: Vec::new(),
-                });
-                grp.route_ids.insert(route.route_id.clone());
-                let next_due = advance_cadence_date(
-                    route.next_due_date,
-                    route.cadence,
-                    route.day_of_week,
-                );
-                grp.routes_to_advance.push((
-                    route.route_id.clone(),
-                    route.next_due_date,
-                    next_due,
-                ));
-                for item in &route.line_items {
-                    grp.lines.push(PendingBillableLine {
-                        description: format!("{} (due {})", item.description, route.next_due_date),
-                        quantity: item.quantity,
-                        unit_price: item.unit_price,
-                        taxable: item.taxable,
-                    });
-                }
-            }
-        }
-    }
-
-    if groups.is_empty() {
-        return Err(ErpError::Validation(format!(
-            "no billable {} found through {through_date} for batch '{batch_id}'",
-            match req.mode {
-                BatchInvoicingMode::CompletedVisits => "completed route visits",
-                BatchInvoicingMode::RecurringDue => "due recurring routes",
-            }
-        )));
-    }
-
-    let prefix = req
-        .invoice_prefix
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| default_batch_invoice_prefix(batch_id));
-
-    let engine = build_finance_engine(ws)?;
-    let seller_info = company_party_info(ws);
-
-    let mut all_events: Vec<EventEnvelope> = Vec::new();
-    let mut billed_items: Vec<BatchInvoicedItem> = Vec::with_capacity(groups.len());
-
-    let mut total_subtotal = Decimal::ZERO;
-    let mut total_tax = Decimal::ZERO;
-    let mut total_grand = Decimal::ZERO;
-    let mut billed_visit_count = 0usize;
-    let mut advanced_route_count = 0usize;
-
-    for (idx, grp) in groups.into_values().enumerate() {
-        let cust = &customers_map[&grp.customer_id];
-        let prop = cust
-            .properties
-            .iter()
-            .find(|p| p.property_id == grp.property_id);
-
-        let inv_id = format!("{prefix}-{:03}", idx + 1);
-        let due_date = req.invoice_date + chrono::Duration::days(cust.payment_terms_days as i64);
-
-        let (tax_zone, tax_rate, tax_note_base) =
-            resolve_tax_zone_rate(cust, prop, &zone_rates);
-
-        let mut subtotal = Decimal::ZERO;
-        let mut taxable_subtotal = Decimal::ZERO;
-        let mut inv_lines_input = Vec::with_capacity(grp.lines.len());
-        let mut tax_lines = Vec::with_capacity(grp.lines.len());
-
-        for (l_idx, bl) in grp.lines.iter().enumerate() {
-            let lt = round_ccy(bl.quantity * bl.unit_price, ccy);
-            subtotal += lt;
-            let line_tax_rate = if bl.taxable { tax_rate } else { Decimal::ZERO };
-            if bl.taxable {
-                taxable_subtotal += lt;
-            }
-            inv_lines_input.push(InvoiceLineInput {
-                part_id: grp.property_id.clone(),
-                description: bl.description.clone(),
-                quantity: bl.quantity,
-                unit_price: bl.unit_price,
-                is_service: true,
-            });
-            tax_lines.push(TaxInvoiceLine {
-                line_no: (l_idx + 1) as u32,
-                part_id: PartId::new(&grp.property_id),
-                description: bl.description.clone(),
-                quantity: bl.quantity,
-                unit: Unit::Ea,
-                unit_price: bl.unit_price,
-                line_total: lt,
-                commodity_code: None,
-                tax_category: if bl.taxable && tax_rate > Decimal::ZERO {
-                    "TAXABLE".to_string()
-                } else {
-                    "EXEMPT".to_string()
-                },
-                tax_rate: line_tax_rate,
-                tax_amount: Decimal::ZERO,
-                withholding_rate: Decimal::ZERO,
-                withholding_amount: Decimal::ZERO,
-            });
-        }
-
-        let tax_amount = round_ccy(taxable_subtotal * tax_rate, ccy);
-        let grand_total = subtotal + tax_amount;
-        if grand_total <= Decimal::ZERO {
-            continue;
-        }
-        let tax_note = if tax_amount > Decimal::ZERO {
-            tax_note_base
-        } else if cust.tax_exempt {
-            tax_note_base
-        } else {
-            "No sales tax charged".to_string()
-        };
-
-        let tax_inv = TaxInvoice {
-            invoice_id: inv_id.clone(),
-            company: ws.company().clone(),
-            series: "SRV".to_string(),
-            folio: inv_id.clone(),
-            kind: InvoiceKind::Standard,
-            issue_datetime: date_to_utc(req.invoice_date),
-            due_date,
-            currency: ccy,
-            fx_rate_to_functional: Decimal::ONE,
-            seller: seller_info.clone(),
-            buyer: PartyTaxInfo {
-                legal_name: cust.name.clone(),
-                tax_id: cust.customer_id.clone(),
-                country_iso2: "US".to_string(),
-                postal_code: prop.map(|p| p.postal_code.clone()).unwrap_or_default(),
-                state: prop.map(|p| p.state.clone()).unwrap_or_default(),
-                city: prop.map(|p| p.city.clone()).unwrap_or_default(),
-                street: prop.map(|p| p.street.clone()).unwrap_or_default(),
-                tax_regime: tax_zone.clone(),
-                email: cust.email.clone(),
-                electronic_address: None,
-                electronic_scheme: None,
-                exemption_certificate: cust.exemption_cert_no.clone(),
-            },
-            payment_terms: format!("Net {}", cust.payment_terms_days),
-            payment_method: "AR".to_string(),
-            payment_form: "card_or_check".to_string(),
-            buyer_reference: Some(grp.property_id.clone()),
-            export_code: None,
-            lines: tax_lines,
-            subtotal,
-            tax_total: tax_amount,
-            withholding_total: Decimal::ZERO,
-            grand_total,
-            reference_po: None,
-            reference_so: Some(batch_id.to_string()),
-            wbs_id: None,
-            partner_company: None,
-        };
-
-        let (posted, ar_events) = engine.prepare_ar_invoice(
-            ws.store(),
-            &actor,
-            &tax_inv,
-            ccy,
-            Some(grp.revenue_account.clone()),
-        )?;
-        let je_id = posted.journal.entry.id.clone();
-        all_events.extend(ar_events);
-
-        let meta = BatchInvoiceMetaPayload {
-            invoice_id: inv_id.clone(),
-            date: req.invoice_date,
-            due_date,
-            customer_id: cust.customer_id.clone(),
-            customer_name: cust.name.clone(),
-            shipment_id: None,
-            estimate_id: None,
-            revenue_account: grp.revenue_account.clone(),
-            lines: inv_lines_input,
-            subtotal,
-            tax_amount,
-            tax_note,
-            grand_total,
-            journal_entry_id: je_id.clone(),
-        };
-        all_events.push(
-            EventEnvelope::new(
-                ws.company().clone(),
-                None,
-                &actor.id,
-                BOOKS_WRITER_ID,
-                "books_invoice",
-                &inv_id,
-                "books.invoice_recorded",
-                serde_json::to_value(&meta)?,
-            )
-            .with_occurred_at(date_to_utc(req.invoice_date)),
-        );
-        expected_owned.push(("books_invoice", inv_id.clone(), 0));
-        expected_owned.push(("journal", je_id.clone(), 0));
-
-        for vid in &grp.visit_ids {
-            all_events.push(
-                EventEnvelope::new(
-                    ws.company().clone(),
-                    None,
-                    &actor.id,
-                    BOOKS_WRITER_ID,
-                    "books_route_visit",
-                    vid,
-                    "books.route_visit_billed",
-                    serde_json::to_value(&RouteVisitBilledPayload {
-                        visit_id: vid.clone(),
-                        invoice_id: inv_id.clone(),
-                        batch_id: batch_id.to_string(),
-                    })?,
-                )
-                .with_occurred_at(date_to_utc(req.invoice_date)),
-            );
-            billed_visit_count += 1;
-        }
-
-        for (rid, prev_due, next_due) in &grp.routes_to_advance {
-            all_events.push(
-                EventEnvelope::new(
-                    ws.company().clone(),
-                    None,
-                    &actor.id,
-                    BOOKS_WRITER_ID,
-                    "books_recurring_route",
-                    rid,
-                    "books.recurring_route_advanced",
-                    serde_json::to_value(&RouteAdvancedPayload {
-                        route_id: rid.clone(),
-                        previous_due_date: *prev_due,
-                        next_due_date: *next_due,
-                        batch_id: batch_id.to_string(),
-                        invoice_id: inv_id.clone(),
-                    })?,
-                )
-                .with_occurred_at(date_to_utc(req.invoice_date)),
-            );
-            advanced_route_count += 1;
-        }
-
-        total_subtotal += subtotal;
-        total_tax += tax_amount;
-        total_grand += grand_total;
-        billed_items.push(BatchInvoicedItem {
-            invoice_id: inv_id,
-            journal_entry_id: je_id,
-            customer_id: cust.customer_id.clone(),
-            customer_name: cust.name.clone(),
-            property_id: grp.property_id,
-            route_ids: grp.route_ids.into_iter().collect(),
-            visit_ids: grp.visit_ids,
-            revenue_account: grp.revenue_account,
-            tax_zone,
-            subtotal,
-            tax_amount,
-            grand_total,
-        });
-    }
-
-    let result = BatchInvoicingResult {
-        batch_id: batch_id.to_string(),
-        mode: req.mode,
-        invoice_date: req.invoice_date,
-        idempotent_replay: false,
-        invoice_count: billed_items.len(),
-        billed_visit_count,
-        advanced_route_count,
-        total_subtotal,
-        total_tax,
-        total_grand_total: total_grand,
-        invoices: billed_items,
-    };
-
-    all_events.push(
-        EventEnvelope::new(
-            ws.company().clone(),
-            None,
-            &actor.id,
-            BOOKS_WRITER_ID,
-            "books_batch_invoicing",
-            batch_id,
-            "books.batch_invoicing_completed",
-            serde_json::to_value(&result)?,
-        )
-        .with_occurred_at(date_to_utc(req.invoice_date)),
-    );
-
-    let expected: Vec<(&str, &str, u64)> = expected_owned
-        .iter()
-        .map(|(k, id, ver)| (*k, id.as_str(), *ver))
-        .collect();
-    ws.store().append_expected_all(&expected, &all_events)?;
-
-    Ok(result)
 }
 
 /// Computes job/customer/property profitability comparing invoiced & dimension-tagged revenue
@@ -1669,7 +839,7 @@ fn job_profitability_report_inner(
         .into_iter()
         .map(|c| (c.customer_id.clone(), c))
         .collect();
-    let mut prop_to_customer: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+    let mut sites: BTreeMap<&str, Vec<(&ServiceCustomer, &ServiceProperty, String)>> = BTreeMap::new();
     for c in customers.values() {
         for p in &c.properties {
             let area = if !p.postal_code.trim().is_empty() {
@@ -1683,10 +853,7 @@ fn job_profitability_report_inner(
             } else {
                 "Unassigned Area".to_string()
             };
-            prop_to_customer.insert(
-                p.property_id.clone(),
-                (c.customer_id.clone(), c.name.clone(), p.label.clone(), area),
-            );
+            sites.entry(&p.property_id).or_default().push((c, p, area));
         }
     }
 
@@ -1729,14 +896,20 @@ fn job_profitability_report_inner(
                            cust_id: Option<&str>,
                            prop_id: &str|
      -> String {
-        let key = format!("PROP:{prop_id}");
+        let site = sites.get(prop_id).and_then(|matches| match cust_id {
+            Some(id) => matches.iter().find(|(customer, _, _)| customer.customer_id == id),
+            None if matches.len() == 1 => matches.first(),
+            None => None,
+        });
+        let account = site.map(|(customer, _, _)| customer.customer_id.as_str()).or(cust_id);
+        let key = format!("PROP:{account:?}:{prop_id}");
         map.entry(key.clone()).or_insert_with(|| {
-            if let Some((cid, cname, plabel, area)) = prop_to_customer.get(prop_id) {
+            if let Some((customer, property, area)) = site {
                 Acc {
-                    customer_id: Some(cid.clone()),
-                    customer_name: cname.clone(),
+                    customer_id: Some(customer.customer_id.clone()),
+                    customer_name: customer.name.clone(),
                     property_id: Some(prop_id.to_string()),
-                    property_or_job_label: plabel.clone(),
+                    property_or_job_label: property.label.clone(),
                     job_id: None,
                     area_key: area.clone(),
                     ..Default::default()
@@ -1762,7 +935,7 @@ fn job_profitability_report_inner(
 
     // 1. Visits in window -> completed/skipped counts, crew duration, headcount-weighted minutes, mileage.
     for v in &visits {
-        if v.visit_date < from || v.visit_date > to {
+        if v.status == VisitStatus::Scheduled || v.visit_date < from || v.visit_date > to {
             continue;
         }
         let key = ensure_prop_row(&mut rows_map, Some(&v.customer_id), &v.property_id);
@@ -1845,7 +1018,7 @@ fn job_profitability_report_inner(
             let target_key = if let Some(pid) = dim_prop {
                 Some(ensure_prop_row(&mut rows_map, None, pid))
             } else if let Some(jid) = dim_job {
-                if prop_to_customer.contains_key(jid) {
+                if sites.contains_key(jid) {
                     Some(ensure_prop_row(&mut rows_map, None, jid))
                 } else if let Some(route) = routes.get(jid) {
                     Some(ensure_prop_row(
@@ -2214,6 +1387,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    mod field_billing;
     use super::*;
     use std::str::FromStr;
 
@@ -2390,8 +1564,12 @@ mod tests {
                     status,
                     add_on_lines: add_ons,
                     crew_id: None,
-                    duration_minutes: if status == VisitStatus::Completed { 30 } else { 0 },
-                    mileage: if status == VisitStatus::Completed { dec("4.0") } else { dec("0") },
+                    field_entry_id: None,
+                    crew_headcount: None,
+                    chemical_applications: Vec::new(),
+                    photos: Vec::new(),
+                    duration_minutes: (status == VisitStatus::Completed).then_some(30),
+                    mileage: (status == VisitStatus::Completed).then_some(dec("4.0")),
                     notes: None,
                     sign_off: owner(),
                 },
@@ -2518,7 +1696,7 @@ mod tests {
 
         // Wave 1: Verify rainout alias, chemical applicator log, separate proof photo attachment (C7),
         // and neighborhood/ZIP rollup on profitability!
-        let rainout_req: RecordRouteVisitV2Request = serde_json::from_value(serde_json::json!({
+        let rainout_req: RecordRouteVisitRequest = serde_json::from_value(serde_json::json!({
             "visit_id": "VIS-RAIN-001",
             "route_id": "ROUTE-001",
             "customer_id": "SC-001",
@@ -2543,7 +1721,7 @@ mod tests {
             "sign_off": { "confirmed": true, "actor_id": "owner" }
         }))
         .unwrap();
-        let rain_visit = record_route_visit_v2(&ws, rainout_req).unwrap();
+        let rain_visit = record_route_visit(&ws, rainout_req).unwrap();
         assert_eq!(rain_visit.status, VisitStatus::SkippedRain);
         assert_eq!(rain_visit.chemical_applications.len(), 1);
 
