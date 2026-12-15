@@ -1,3 +1,4 @@
+import { useServerStatus } from "../api/useServerStatus";
 import React, { useEffect, useState } from "react";
 import {
   Activity,
@@ -115,6 +116,7 @@ function getCompanyInitials(name: string): string {
 }
 
 export function Sidebar() {
+  const hosted = useServerStatus(false).data?.hosted;
   const {
     area,
     destination,
@@ -251,16 +253,18 @@ export function Sidebar() {
             <ChevronDown size={12} />
           </span>
         </div>
-        <button
-          type="button"
-          className="icon-btn"
-          style={{ width: 22, height: 22, minWidth: 22, padding: 0, flexShrink: 0, opacity: 0.72 }}
-          title="Add a company"
-          aria-label="Add a company"
-          onClick={() => setCreateTenantOpen(true)}
-        >
-          <Plus size={13} />
-        </button>
+        {!hosted && (
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 22, height: 22, minWidth: 22, padding: 0, flexShrink: 0, opacity: 0.72 }}
+            title="Add a company"
+            aria-label="Add a company"
+            onClick={() => setCreateTenantOpen(true)}
+          >
+            <Plus size={13} />
+          </button>
+        )}
       </div>
 
       {/* The SAP system a company's copy came from, for companies that have one. */}

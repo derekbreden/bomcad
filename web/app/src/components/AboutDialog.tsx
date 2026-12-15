@@ -1,10 +1,11 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Updates } from "./Updates";
 import { X } from "lucide-react";
-import { bomcadApi } from "../api/client";
+import { bomcadApi, isTauriRuntime } from "../api/client";
 
 /** Who made Bomcad and which version is running. */
-export function AboutDialog({ onClose }: { onClose: () => void }) {
+export function AboutDialog({ onClose, busy = false }: { onClose: () => void; busy?: boolean }) {
   const status = useQuery({ queryKey: ["server-status"], queryFn: () => bomcadApi.health(), retry: false, staleTime: 60_000 });
   const version = typeof status.data?.version === "string" ? status.data.version : "";
 
@@ -27,6 +28,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
         </div>
         <div className="modal-body about-body">
           <div className="about-name">Bomcad{version ? ` ${version}` : ""}</div>
+          {isTauriRuntime() && <Updates busy={busy} />}
           <p>
             Made by Derek Bredensteiner ·{" "}
             <a href="https://derekbreden.com" target="_blank" rel="noopener noreferrer">

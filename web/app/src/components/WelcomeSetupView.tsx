@@ -1,5 +1,8 @@
+import { useServerStatus } from "../api/useServerStatus";
+import { forgetInvitation, invitation } from "../lib/invitation";
+import { supportAddress } from "./WriteToDerek";
 import React, { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, Sparkles, Sprout, Truck } from "lucide-react";
 import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken } from "../api/client";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
@@ -79,19 +82,19 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
 
-  const serverStatusQuery = useQuery({
-    queryKey: ["server-status"],
-    queryFn: () => bomcadApi.health(),
-    retry: false,
-    staleTime: 60_000,
-  });
+  const serverStatusQuery = useServerStatus();
+  const hosted = Boolean(serverStatusQuery.data?.hosted);
   const authMode = String(serverStatusQuery.data?.auth_mode ?? "").trim().toLowerCase();
   const teamServer =
     (authMode !== "" && authMode !== "local_single_owner") || serverStatusQuery.data?.loopback_enabled === false;
 
   useEffect(() => {
-    setAuthForm(needsSetup ? "register" : "login");
-  }, [needsSetup]);
+    setAuthForm((hosted ? invitation : needsSetup) ? "register" : "login");
+  }, [needsSetup, hosted]);
+
+  useEffect(() => {
+    if (hosted && path === "choose") setPath("own");
+  }, [hosted, path]);
 
   const hydrateAfterAuth = async () => {
     const me = await bomcadApi.authMe();
@@ -129,9 +132,11 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     try {
       const cleanEmail = email.trim();
       if (authForm === "register") {
-        await bomcadApi.register(cleanEmail, displayName.trim() || cleanEmail.split("@")[0], password);
+        await bomcadApi.register(cleanEmail, displayName.trim() || cleanEmail.split("@")[0], password, invitation);
+        forgetInvitation();
+      } else {
+        await bomcadApi.login(cleanEmail, password);
       }
-      await bomcadApi.login(cleanEmail, password);
       await hydrateAfterAuth();
     } catch (err) {
       setAuthError(formatApiError(err).message || "That email and password didn't work.");
@@ -219,8 +224,8 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   };
 
   if (mode === "auth") {
-    const firstPerson = needsSetup;
-    const heading = firstPerson
+    const firstPerson = hosted ? Boolean(invitation) : needsSetup;
+    const heading = hosted && invitation ? "Choose your password" : firstPerson
       ? teamServer
         ? "Create the administrator account"
         : "Create your account"
@@ -238,6 +243,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             </div>
           )}
 
+          {hosted && invitation && <p>Enter the email address that received the link.</p>}
           <form onSubmit={handleAuthSubmit} className="welcome-form">
             {authForm === "register" && (
               <div className="field">
@@ -277,14 +283,16 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
               />
             </div>
             <button type="submit" className="btn btn-primary welcome-submit" disabled={authBusy}>
-              <span>{authBusy ? "Signing in…" : authForm === "register" ? "Create account" : "Sign in"}</span>
+              <span>{authBusy ? "Signing in…" : hosted && invitation ? "Save password and sign in" : authForm === "register" ? "Create account" : "Sign in"}</span>
               <ArrowRight size={14} />
             </button>
           </form>
 
           {!firstPerson && (
             <div className="welcome-foot">
-              <button
+              {hosted ? (
+                <a href={`mailto:${supportAddress}?subject=Bomcad%20sign-in%20help`}>Ask Derek for a new sign-in link</a>
+              ) : <button
                 type="button"
                 className="btn-link"
                 onClick={() => {
@@ -293,7 +301,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 }}
               >
                 {authForm === "register" ? "Already have an account? Sign in" : "New here? Create an account"}
-              </button>
+              </button>}
               <details data-testid="welcome-token-disclosure">
                 <summary>
                   <KeyRound size={12} />
@@ -329,7 +337,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
   return (
     <section className="welcome-shell welcome-start" data-testid="welcome-onboarding-view" aria-label="Start with your company or a sample">
       <div className="welcome-onboarding">
-        {path !== "choose" && (
+        {!hosted && path !== "choose" && (
           <button type="button" className="btn-link welcome-back" data-testid="onboarding-back" onClick={() => setPath("choose")}>
             <ArrowLeft size={13} />
             <span>Back</span>

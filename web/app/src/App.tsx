@@ -1,3 +1,4 @@
+import { invitation } from "./lib/invitation";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -163,7 +164,7 @@ function WorkspaceShell() {
       try {
         const health = await bomcadApi.health();
         serverLive = true;
-        serverNeedsSetup = Boolean(health.needs_setup);
+        serverNeedsSetup = health.hosted ? Boolean(invitation) : Boolean(health.needs_setup);
       } catch {
         // Offline or static Local Studio Preview without backend.
       }

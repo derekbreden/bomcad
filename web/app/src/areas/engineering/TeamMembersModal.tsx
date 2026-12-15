@@ -1,3 +1,4 @@
+import { useServerStatus } from "../../api/useServerStatus";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, Lock, Plus, Shield, UserPlus, Users } from "lucide-react";
@@ -123,6 +124,8 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
     useAppState();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
+  const hosted = useServerStatus(open).data?.hosted === true;
+  const [link, setLink] = useState<{email: string; url: string} | null>(null);
   const membersQuery = useQuery({
     queryKey: ["tenant-members", activeTenant],
     queryFn: () => bomcadApi.listTenantMembers(activeTenant),
@@ -190,15 +193,16 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
         display_name: newName.trim() || undefined,
         roles: rolesToSave,
         role: rolesToSave[0],
-        password: newPassword.trim() || undefined,
+        password: hosted ? undefined : newPassword.trim() || undefined,
         allowed_companies: activeCompany ? [activeCompany] : undefined,
       });
+      setLink(res.invitation ? { email, url: window.location.origin + "/#access=" + res.invitation } : null);
       await queryClient.invalidateQueries({ queryKey: ["tenant-members", activeTenant] });
       pushToast({
         tone: "ok",
         title: `Added ${res.member.display_name || res.member.email}`,
         detail: `${normalizeRoleList(res.member.roles).map(formatRoleLabel).join(", ")}${
-          res.temporary_password_generated ? " · temporary password created" : ""
+          res.temporary_password_generated && !res.invitation ? " · temporary password created" : ""
         }.`,
       });
       setNewEmail("");
@@ -333,7 +337,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                 data-testid="team-add-name-input"
               />
             </label>
-            <label className="form-field">
+            {!hosted && <label className="form-field">
               <span>Password (optional)</span>
               <input
                 type="password"
@@ -343,7 +347,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
               />
-            </label>
+            </label>}
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600 }}>
@@ -382,7 +386,15 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
           </div>
         </form>
 
-        {/* Active Members Table */}
+        {link && (
+          <div className="card card-body" role="status">
+            <label className="form-field">
+              <span>Share this private link with {link.email}. It expires in one hour.</span>
+              <input className="input" readOnly value={link.url} onFocus={(e) => e.target.select()} />
+            </label>
+            <button className="btn" type="button" onClick={() => setLink(null)}>Done</button>
+          </div>
+        )}
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">

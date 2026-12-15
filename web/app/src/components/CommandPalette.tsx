@@ -1,3 +1,4 @@
+import { useServerStatus } from "../api/useServerStatus";
 /**
  * Command Palette (⌘K)
  * Searches workspace views, shortcut aliases, workspace records (items, customers, quotes,
@@ -355,6 +356,7 @@ function asStr(val: unknown, fallback = ""): string {
 }
 
 export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}) {
+  const hosted = useServerStatus(false).data?.hosted;
   const {
     commandPaletteOpen,
     setCommandPaletteOpen,
@@ -1138,7 +1140,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     }
 
     const actions: CommandEntry[] = [
-      {
+      ...(hosted ? [] : [{
         id: "act-create-tenant",
         group: "ACTIONS",
         label: "Create New Company",
@@ -1149,7 +1151,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
           setCommandPaletteOpen(false);
           setCreateTenantOpen(true);
         },
-      },
+      } as CommandEntry]),
       ...(isLiveServerConnected &&
       (caps.can_download_backup || caps.can_restore_backup) &&
       onOpenBackupRestore
@@ -1259,6 +1261,7 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     density,
     hanaMeta.active,
     inspect,
+    hosted,
     isLiveServerConnected,
     liveCustomersQuery.data,
     liveEcosQuery.data,

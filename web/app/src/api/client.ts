@@ -899,10 +899,10 @@ export const bomcadApi = {
       "/auth/login",
       { method: "POST", body: { email, password } },
     ),
-  register: (email: string, displayName: string, password: string) =>
+  register: (email: string, displayName: string, password: string, code?: string) =>
     apiRequest<{ user: { user_id: string; email: string; display_name: string } }>("/auth/register", {
       method: "POST",
-      body: { email, display_name: displayName, password },
+      body: { email, display_name: displayName, password, access_code: code },
     }),
   logout: () => {
     forgetLoopbackSession();

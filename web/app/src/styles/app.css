@@ -5621,3 +5621,20 @@ button.customer-record-row:hover {
     flex-wrap: wrap;
   }
 }
+
+dialog.support-note {
+  margin: auto;
+  padding: 0;
+  width: min(30rem, calc(100% - 2rem));
+  color: var(--ink-primary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+dialog.support-note:not([open]) { display: none; }
+dialog.support-note::backdrop { background: rgb(0 0 0 / 35%); }
+.support-note .modal-body, .release-action { display: grid; gap: 0.85rem; }
+.support-note .modal-body p { margin: 0; color: var(--text-secondary); line-height: 1.5; }
+.support-note textarea.input { width: 100%; height: auto; min-height: 7rem; resize: vertical; }
+.support-note .modal-footer { flex-wrap: wrap; }
+.support-context { display: flex; gap: 0.5rem; align-items: center; }
+.release-action { justify-items: center; white-space: normal; }

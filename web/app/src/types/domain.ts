@@ -4192,6 +4192,7 @@ export interface AddTenantMemberResponse {
   member: TenantMemberDto;
   created_user: boolean;
   temporary_password_generated: boolean;
+  invitation?: string;
 }
 
 export interface UpdateTenantMemberRequest {

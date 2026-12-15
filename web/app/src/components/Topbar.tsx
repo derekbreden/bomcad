@@ -3,6 +3,10 @@ import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Termi
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
 import { useShowSapCodes } from "../lib/preferences";
+import { Updates } from "./Updates";
+import { isTauriRuntime } from "../api/client";
+import { WriteToDerek } from "./WriteToDerek";
+import { TeamMembersModal } from "../areas/engineering/TeamMembersModal";
 import { AboutDialog } from "./AboutDialog";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
@@ -32,8 +36,9 @@ export function getUserInitials(name?: string | null, email?: string | null): st
   return fallback ? fallback[0].toUpperCase() : "U";
 }
 
-export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarProps) {
+export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupRestore }: TopbarProps) {
   const {
+    destination,
     theme,
     setTheme,
     density,
@@ -57,6 +62,7 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
   const [showSapCodes, setShowSapCodes] = useShowSapCodes();
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [teamOpen, setTeamOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -170,7 +176,11 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
           {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
         </button>
 
-        {/* Quiet User Menu */}
+        {!isColdStartGate && !isTauriRuntime() && isLiveServerConnected && !authUser?.localOwner && (
+          <Updates busy={!offlineSync.isOnline || offlineSync.isFlushing || offlineSync.queued.length > 0} />
+        )}
+        <WriteToDerek destination={isColdStartGate ? undefined : destination} />
+        {teamOpen && <TeamMembersModal open onClose={() => setTeamOpen(false)} />}
         {!isColdStartGate && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>
             <button
@@ -248,6 +258,12 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
                     <span className="topbar-switch-thumb" />
                   </span>
                 </button>
+                {caps.can_manage_members && isLiveServerConnected && !authUser?.localOwner && (
+                  <button type="button" role="menuitem" className="topbar-menu-item"
+                    onClick={() => { setUserMenuOpen(false); setTeamOpen(true); }}>
+                    <UserCheck size={14} />Team members
+                  </button>
+                )}
                 {canBackupOrRestore && (
                   <>
                     <div className="topbar-menu-divider" />
@@ -300,7 +316,7 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
                 </button>
               </div>
             )}
-            {aboutOpen && <AboutDialog onClose={() => setAboutOpen(false)} />}
+            {aboutOpen && <AboutDialog busy={!offlineSync.isOnline || offlineSync.isFlushing || offlineSync.queued.length > 0} onClose={() => setAboutOpen(false)} />}
           </div>
         )}
 

@@ -1,0 +1,51 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, expect, it, vi } from "vitest";
+import * as client from "../api/client";
+import { listQueuedMutations } from "../offline/queue";
+import { version } from "../../package.json";
+import { supportAddress, supportDraft } from "./WriteToDerek";
+import { Updates } from "./Updates";
+
+vi.mock("../offline/queue", () => ({ listQueuedMutations: vi.fn() }));
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+it("only includes a screen and version in a message on request", () => {
+  const draft = supportDraft("  Ship & print?\nThanks!  ");
+  const link = new URL(draft.href);
+  expect(link.pathname).toBe(supportAddress);
+  expect([...link.searchParams]).toEqual([["subject", "Bomcad"], ["body", "Ship & print?\nThanks!"]]);
+  expect(supportDraft(draft.body, "Orders").subject).toBe(`Bomcad · Orders · ${version}`);
+});
+
+it("only checks on demand, waits for sync and asks before installing the selected version", async () => {
+  vi.spyOn(client, "isTauriRuntime").mockReturnValue(true);
+  const invoke = vi.spyOn(client, "tauriInvoke").mockResolvedValue("20.0.0");
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.mocked(listQueuedMutations).mockResolvedValue([]);
+  const view = (busy: boolean) => <QueryClientProvider client={query}><Updates busy={busy} /></QueryClientProvider>;
+  const query = new QueryClient();
+  const { rerender } = render(view(true));
+  expect(invoke).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Check for updates"));
+  fireEvent.click(await screen.findByText("Install 20.0.0"));
+  expect((await screen.findByRole("status")).textContent).toContain("waiting changes");
+  expect(confirm).not.toHaveBeenCalled();
+  rerender(view(false));
+  fireEvent.click(screen.getByText("Install 20.0.0"));
+  await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+  expect(invoke).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText("Install 20.0.0"));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("install_update", {version: "20.0.0"}));
+});
+
+it("offers a refresh when a hosted company has a newer build", () => {
+  vi.spyOn(client, "isTauriRuntime").mockReturnValue(false);
+  const query = new QueryClient();
+  query.setQueryData(["server-status"], {hosted: true, version: "20.0.0"});
+  render(<QueryClientProvider client={query}><Updates busy={false} /></QueryClientProvider>);
+  expect(screen.getByText("Refresh for 20.0.0")).toBeTruthy();
+});
