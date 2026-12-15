@@ -776,7 +776,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Synced/i);
+      expect(screen.getByTestId("dock-sync-status")).toHaveTextContent(/Saved locally/i);
     });
     expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();

@@ -148,7 +148,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
                 {isBooksCalm
                   ? `Saved locally · ${companyLabel}`
                   : streamStatus === "live" || isLiveServerConnected
-                    ? "Synced"
+                    ? "Saved locally"
                     : "Local preview"}
               </span>
             </span>
@@ -156,7 +156,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
         </div>
 
         <div className="dock-right">
-          {isBooksCalm && caps.can_download_backup && isLiveServerConnected && (
+          {caps.can_download_backup && isLiveServerConnected && (
             <button
               type="button"
               className="dock-trigger"
