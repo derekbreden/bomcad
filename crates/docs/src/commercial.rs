@@ -12,11 +12,11 @@ use bomcad_books::{
     list_vendor_bills, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
 };
 use bomcad_docs_pdf::{
-    BankReconPdfDoc, QuotePdfDoc, ReconLineItem, VoucherCheckDoc, VoucherCheckRenderOptions,
-    render_bank_recon_pdf, render_quote_pdf, render_voucher_check_batch_pdf,
-    render_voucher_check_pdf_with_options,
+    BankReconPdfDoc, CheckStubLine, QuotePdfDoc, ReconLineItem, VoucherCheckDoc,
+    VoucherCheckRenderOptions, render_bank_recon_pdf, render_quote_pdf,
+    render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options,
 };
-use bomcad_erp_core::{AccountType, CompanyBranding};
+use bomcad_erp_core::{AccountType, CompanyBranding, Currency};
 use bomcad_platform_db::TenantDb;
 use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -29,16 +29,12 @@ use crate::{
     resolve_department_display_name,
 };
 
+/// A print run of written checks, by id, on one kind of stock.
 #[derive(Debug, Deserialize)]
 pub struct BatchVoucherCheckPdfRequest {
     #[serde(default)]
     pub company: Option<String>,
-    #[serde(default)]
     pub check_ids: Vec<String>,
-    #[serde(default)]
-    pub checks: Vec<VoucherCheckDoc>,
-    #[serde(default)]
-    pub branding: Option<CompanyBranding>,
     #[serde(default)]
     pub preprinted_stock: Option<bool>,
     #[serde(default)]
@@ -47,10 +43,19 @@ pub struct BatchVoucherCheckPdfRequest {
     pub offset_x_mm: f64,
     #[serde(default)]
     pub offset_y_mm: f64,
+}
+
+/// A VOID specimen check for lining up a printer with the check stock.
+#[derive(Debug, Deserialize)]
+pub struct CheckAlignmentTestRequest {
     #[serde(default)]
-    pub bank_address_lines: Vec<String>,
+    pub company: Option<String>,
     #[serde(default)]
-    pub account_names: BTreeMap<String, String>,
+    pub preprinted_stock: Option<bool>,
+    #[serde(default)]
+    pub offset_x_mm: f64,
+    #[serde(default)]
+    pub offset_y_mm: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,71 +204,47 @@ pub fn render_checks_batch(
     req: BatchVoucherCheckPdfRequest,
 ) -> DocsResult<PdfArtifact> {
     let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
-    if req.check_ids.is_empty() && req.checks.is_empty() {
+    let ids: Vec<&str> = req
+        .check_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
         return Err(DocsError::Validation(
-            "provide at least one check_id or inline check in batch check print request".into(),
+            "provide at least one check_id to print".into(),
         ));
     }
 
-    let default_branding = req
-        .branding
-        .clone()
-        .unwrap_or(company_branding_from_master(db, &company)?);
-    let mut opts = VoucherCheckRenderOptions {
-        offset_x_mm: req.offset_x_mm,
-        offset_y_mm: req.offset_y_mm,
-        bank_address_lines: req.bank_address_lines,
-        account_names: req.account_names,
-    };
-
-    let mut docs: Vec<VoucherCheckDoc> = Vec::with_capacity(req.check_ids.len() + req.checks.len());
-    let ws_opt = if !req.check_ids.is_empty() {
-        Some(open_books_workspace(db, tenant_dir, &company)?)
-    } else {
-        open_books_workspace(db, tenant_dir, &company).ok()
-    };
-
-    if let Some(ref ws) = ws_opt {
-        for raw_id in &req.check_ids {
-            let cid = raw_id.trim();
-            if cid.is_empty() {
-                continue;
-            }
-            let mut doc = build_voucher_check_doc(ws, cid)?;
-            if req.branding.is_some() || doc.branding.legal_name.trim().is_empty() {
-                doc.branding = default_branding.clone();
-            }
-            docs.push(doc);
+    let ws = open_books_workspace(db, tenant_dir, &company)?;
+    let fallback_branding = company_branding_from_master(db, &company)?;
+    let mut docs: Vec<VoucherCheckDoc> = Vec::with_capacity(ids.len());
+    for cid in ids {
+        let mut doc = build_voucher_check_doc(&ws, cid)?;
+        if doc.branding.legal_name.trim().is_empty() {
+            doc.branding = fallback_branding.clone();
         }
-    }
-
-    for mut inline_doc in req.checks {
-        if req.branding.is_some() || inline_doc.branding.legal_name.trim().is_empty() {
-            inline_doc.branding = default_branding.clone();
-        }
-        docs.push(inline_doc);
-    }
-
-    if docs.is_empty() {
-        return Err(DocsError::Validation("no valid checks found to render".into()));
-    }
-
-    for doc in &mut docs {
         if let Some(preprinted) = req.preprinted_stock {
             doc.draw_form_guides = !preprinted;
         }
         if let Some(draw_guides) = req.draw_form_guides {
             doc.draw_form_guides = draw_guides;
         }
+        docs.push(doc);
     }
-    if let Some(ref ws) = ws_opt {
-        let as_of = docs
-            .iter()
-            .map(|d| d.date)
-            .max()
-            .unwrap_or_else(|| Utc::now().date_naive());
-        enrich_voucher_check_account_names(ws, as_of, &mut opts.account_names);
-    }
+
+    let mut opts = VoucherCheckRenderOptions {
+        offset_x_mm: req.offset_x_mm,
+        offset_y_mm: req.offset_y_mm,
+        bank_address_lines: Vec::new(),
+        account_names: BTreeMap::new(),
+    };
+    let as_of = docs
+        .iter()
+        .map(|d| d.date)
+        .max()
+        .unwrap_or_else(|| Utc::now().date_naive());
+    enrich_voucher_check_account_names(&ws, as_of, &mut opts.account_names);
 
     let batch_pairs: Vec<(VoucherCheckDoc, VoucherCheckRenderOptions)> = docs
         .into_iter()
@@ -274,6 +255,57 @@ pub fn render_checks_batch(
         DocsError::Validation(format!("batch voucher check PDF rendering failed: {e}"))
     })?;
     Ok(pdf_artifact(bytes, &format!("checks-batch-{count}")))
+}
+
+/// Prints the company's VOID alignment specimen: a fixed check, on the requested stock and
+/// offsets, that is never in the checkbook.
+pub fn render_check_alignment_test(
+    db: &Arc<TenantDb>,
+    tenant_dir: &Path,
+    caller: DocsCaller<'_>,
+    req: CheckAlignmentTestRequest,
+) -> DocsResult<PdfArtifact> {
+    let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
+    let ws = open_books_workspace(db, tenant_dir, &company).ok();
+    let branding = ws
+        .as_ref()
+        .map(company_branding_from_workspace)
+        .filter(|b| !b.legal_name.trim().is_empty())
+        .map_or_else(|| company_branding_from_master(db, &company), Ok)?;
+    let today = Utc::now().date_naive();
+    let amount = Decimal::new(123_456, 2);
+    let doc = VoucherCheckDoc {
+        check_number: "0000".to_string(),
+        date: today,
+        branding,
+        bank_name: None,
+        bank_account_label: None,
+        payee_name: "ALIGNMENT TEST — VOID".to_string(),
+        payee_address_lines: Vec::new(),
+        amount,
+        currency: ws.as_ref().map_or(Currency::USD, BooksWorkspace::currency),
+        memo: "Printer alignment test".to_string(),
+        stub_lines: vec![CheckStubLine {
+            reference: "ALIGNMENT".to_string(),
+            date: Some(today),
+            account_code: None,
+            description: "Hold over the check stock to see where each field prints".to_string(),
+            class_or_enterprise: None,
+            amount,
+        }],
+        micr: None,
+        draw_form_guides: !req.preprinted_stock.unwrap_or(false),
+        is_void: true,
+    };
+    let opts = VoucherCheckRenderOptions {
+        offset_x_mm: req.offset_x_mm,
+        offset_y_mm: req.offset_y_mm,
+        bank_address_lines: Vec::new(),
+        account_names: BTreeMap::new(),
+    };
+    let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
+        .map_err(|e| DocsError::Validation(format!("alignment test PDF rendering failed: {e}")))?;
+    Ok(pdf_artifact(bytes, "check-alignment-test"))
 }
 
 pub fn render_books_check_by_id(

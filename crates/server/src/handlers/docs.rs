@@ -1,7 +1,8 @@
 use axum::http::{HeaderName, StatusCode};
 use bomcad_docs::commercial::{
-    BankReconciliationPdfRequest, BatchVoucherCheckPdfRequest, render_bank_reconciliation,
-    render_books_check_by_id, render_check, render_checks_batch, render_quote,
+    BankReconciliationPdfRequest, BatchVoucherCheckPdfRequest, CheckAlignmentTestRequest,
+    render_bank_reconciliation, render_books_check_by_id, render_check,
+    render_check_alignment_test, render_checks_batch, render_quote,
 };
 use bomcad_docs::compliance::{
     render_work_order_cert_packet, render_work_order_coc, render_work_order_fai,
@@ -81,15 +82,24 @@ impl ApiSchema for BatchVoucherCheckPdfRequest {
         reg.register("BatchVoucherCheckPdfRequest", |r| {
             object_schema(vec![
                 ("company", String::schema(r), false),
-                ("check_ids", Vec::<String>::schema(r), false),
-                ("checks", Vec::<JsonValue>::schema(r), false),
-                ("branding", JsonValue::schema(r), false),
+                ("check_ids", Vec::<String>::schema(r), true),
                 ("preprinted_stock", bool::schema(r), false),
                 ("draw_form_guides", bool::schema(r), false),
                 ("offset_x_mm", f64::schema(r), false),
                 ("offset_y_mm", f64::schema(r), false),
-                ("bank_address_lines", Vec::<String>::schema(r), false),
-                ("account_names", JsonValue::schema(r), false),
+            ])
+        })
+    }
+}
+
+impl ApiSchema for CheckAlignmentTestRequest {
+    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
+        reg.register("CheckAlignmentTestRequest", |r| {
+            object_schema(vec![
+                ("company", String::schema(r), false),
+                ("preprinted_stock", bool::schema(r), false),
+                ("offset_x_mm", f64::schema(r), false),
+                ("offset_y_mm", f64::schema(r), false),
             ])
         })
     }
@@ -170,6 +180,16 @@ pub async fn post_checks_batch(
     let tenant_dir = ctx.tenant_dir()?;
     with_docs_caller(&ctx, |caller| {
         render_checks_batch(&ctx.db, &tenant_dir, caller, body)
+    })
+}
+
+pub async fn post_check_alignment_test(
+    ctx: TenantContext,
+    JsonBody(body): JsonBody<CheckAlignmentTestRequest>,
+) -> Result<BinaryReply, ApiError> {
+    let tenant_dir = ctx.tenant_dir()?;
+    with_docs_caller(&ctx, |caller| {
+        render_check_alignment_test(&ctx.db, &tenant_dir, caller, body)
     })
 }
 

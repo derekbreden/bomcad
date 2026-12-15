@@ -67,6 +67,7 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         "/api/tenants/{tenant}/docs/traveler",
         "/api/tenants/{tenant}/docs/check",
         "/api/tenants/{tenant}/docs/checks/batch",
+        "/api/tenants/{tenant}/docs/checks/alignment-test",
         "/api/tenants/{tenant}/docs/purchase-order",
         "/api/tenants/{tenant}/docs/bank-reconciliation",
         "/api/tenants/{tenant}/books/checks/{id}/pdf",
@@ -575,6 +576,19 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     )
     .await;
     assert_valid_inline_pdf(st, &hdrs, &batch_chk_pdf, "POST /docs/checks/batch");
+
+    let (st, hdrs, align_pdf) = send(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/docs-mfg/docs/checks/alignment-test",
+            Some(&owner_auth),
+            None,
+            Some(json!({ "company": "MP01", "offset_x_mm": 1.5, "offset_y_mm": -0.5 })),
+        ),
+    )
+    .await;
+    assert_valid_inline_pdf(st, &hdrs, &align_pdf, "POST /docs/checks/alignment-test");
 
     let (st, hdrs, get_chk_pdf) = send(
         &router,

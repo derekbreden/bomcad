@@ -1000,16 +1000,6 @@ fn draw_voucher_stub(
         SLATE_DARK,
         Align::Right,
     );
-    if include_account_details && data.draw_form_guides {
-        doc.draw_text(
-            margin + 4.0,
-            bottom_y + 1.0,
-            "Blank-stock layout omits the MICR encoding line; formatted for voucher/draft use or printing onto pre-printed MICR check stock.",
-            Font::Helvetica,
-            6.3,
-            SLATE_MUTED,
-        );
-    }
 }
 
 fn format_usd_signed(val: Decimal) -> String {
@@ -1166,8 +1156,7 @@ mod tests {
         let blank_text = decompress_pdf_text(&blank_pdf);
         assert!(blank_text.contains("One Thousand Two Hundred Fifty and 50/100 Dollars ***"));
         assert_eq!(blank_text.matches("Corn-North80").count(), 1);
-        assert!(blank_text.contains("Blank-stock layout omits the MICR encoding line"));
-        assert!(blank_text.contains("pre-printed MICR check stock"));
+        assert!(!blank_text.contains("Blank-stock layout"));
         assert!(!blank_text.contains("certified magnetic MICR"));
     }
 

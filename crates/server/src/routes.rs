@@ -257,6 +257,7 @@ pub fn route_table() -> RouteTable {
         .route("/api/tenants/{tenant}/docs/traveler", post(docs::post_traveler), gate::tenant_read(), doc("docs", "render_traveler_pdf", "Render a shop-floor QR production traveler PDF"))
         .route("/api/tenants/{tenant}/docs/check", post(docs::post_check), gate::tenant_read(), doc("docs", "render_check_pdf", "Render a single voucher check PDF"))
         .route("/api/tenants/{tenant}/docs/checks/batch", post(docs::post_checks_batch), gate::tenant_read(), doc("docs", "render_checks_batch_pdf", "Render a multi-check voucher print run PDF"))
+        .route("/api/tenants/{tenant}/docs/checks/alignment-test", post(docs::post_check_alignment_test), gate::tenant_read(), doc("docs", "render_check_alignment_test_pdf", "Render a VOID specimen check for lining up a printer with check stock"))
         .route("/api/tenants/{tenant}/docs/purchase-order", post(docs::post_purchase_order), gate::tenant_read(), doc("docs", "render_purchase_order_pdf", "Render a vendor purchase order PDF with optional released PDM drawings"))
         .route("/api/tenants/{tenant}/docs/bank-reconciliation", post(docs::post_bank_reconciliation), gate::tenant_read(), doc("docs", "render_bank_reconciliation_pdf", "Render a bank reconciliation audit summary PDF"))
         .route("/api/tenants/{tenant}/books/checks/{id}/pdf", get(docs::get_books_check_pdf), gate::tenant_read(), doc("docs", "get_books_check_pdf", "Render a stored Books voucher check PDF by check ID"))

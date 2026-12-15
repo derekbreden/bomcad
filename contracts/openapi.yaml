@@ -266,18 +266,9 @@ components:
       type: object
     BatchVoucherCheckPdfRequest:
       properties:
-        account_names: {}
-        bank_address_lines:
-          items:
-            type: string
-          type: array
-        branding: {}
         check_ids:
           items:
             type: string
-          type: array
-        checks:
-          items: {}
           type: array
         company:
           type: string
@@ -291,6 +282,8 @@ components:
           type: number
         preprinted_stock:
           type: boolean
+      required:
+        - check_ids
       type: object
     BlanketLineInput:
       properties:
@@ -593,6 +586,19 @@ components:
         - can_manage_credit_and_blocks
         - can_create_draft_po
         - can_create_requisition
+      type: object
+    CheckAlignmentTestRequest:
+      properties:
+        company:
+          type: string
+        offset_x_mm:
+          format: double
+          type: number
+        offset_y_mm:
+          format: double
+          type: number
+        preprinted_stock:
+          type: boolean
       type: object
     ClosePeriodBody:
       properties:
@@ -9077,6 +9083,46 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Render a single voucher check PDF
+      tags:
+        - docs
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
+  /api/tenants/{tenant}/docs/checks/alignment-test:
+    post:
+      operationId: render_check_alignment_test_pdf
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          "application/json":
+            schema:
+              $ref: "#/components/schemas/CheckAlignmentTestRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            "*/*":
+              schema:
+                format: binary
+                type: string
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Render a VOID specimen check for lining up a printer with check stock
       tags:
         - docs
       x-bomcad-access:

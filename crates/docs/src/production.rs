@@ -417,6 +417,20 @@ fn build_pick_list_document_meta(
     meta
 }
 
+/// The work order's status as the warehouse reads it, and whether its material is to be picked:
+/// a held or finished order has nothing to pick, whatever the stock says.
+fn pick_status(status: MasterWorkOrderStatus) -> (&'static str, BadgeStyle, bool) {
+    match status {
+        MasterWorkOrderStatus::Planned => ("PLANNED", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::Released => ("RELEASED", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::InProgress => ("IN PROGRESS", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::OnHold => ("ON HOLD", BadgeStyle::Warn, false),
+        MasterWorkOrderStatus::Completed => ("COMPLETED", BadgeStyle::Neutral, false),
+        MasterWorkOrderStatus::Closed => ("CLOSED", BadgeStyle::Neutral, false),
+        MasterWorkOrderStatus::Cancelled => ("CANCELLED", BadgeStyle::Fail, false),
+    }
+}
+
 fn render_hydrated_work_order_pick_list_pdf(
     db: &TenantDb,
     actor: &Actor,
@@ -516,6 +530,7 @@ fn render_hydrated_work_order_pick_list_pdf(
             "work order plant is outside caller scope".into(),
         ));
     }
+    let (status_label, status_style, pickable) = pick_status(wo_status);
 
     let parent_item = db.with_reader(|conn| {
         Ok(MasterStore::get::<ItemRecord>(conn, part_id.as_str())?.map(|s| s.data))
@@ -835,7 +850,11 @@ fn render_hydrated_work_order_pick_list_pdf(
             ("KITTED", BadgeStyle::Pass)
         } else if available >= remaining {
             ready_count += 1;
-            ("READY", BadgeStyle::Teal)
+            if pickable {
+                ("READY", BadgeStyle::Teal)
+            } else {
+                ("IN STOCK", BadgeStyle::Neutral)
+            }
         } else if available > Decimal::ZERO {
             short_count += 1;
             ("PARTIAL", BadgeStyle::Warn)
@@ -886,16 +905,6 @@ fn render_hydrated_work_order_pick_list_pdf(
         ]));
     }
 
-    // A work order that is held or finished has nothing to pick, whatever the stock says.
-    let (status_label, status_style, pickable) = match wo_status {
-        MasterWorkOrderStatus::Planned => ("PLANNED", BadgeStyle::Neutral, true),
-        MasterWorkOrderStatus::Released => ("RELEASED", BadgeStyle::Neutral, true),
-        MasterWorkOrderStatus::InProgress => ("IN PROGRESS", BadgeStyle::Neutral, true),
-        MasterWorkOrderStatus::OnHold => ("ON HOLD", BadgeStyle::Warn, false),
-        MasterWorkOrderStatus::Completed => ("COMPLETED", BadgeStyle::Neutral, false),
-        MasterWorkOrderStatus::Closed => ("CLOSED", BadgeStyle::Neutral, false),
-        MasterWorkOrderStatus::Cancelled => ("CANCELLED", BadgeStyle::Fail, false),
-    };
     let readiness = if short_count > 0 {
         Some(("SHORTAGE", BadgeStyle::Fail))
     } else if !pickable {
@@ -984,7 +993,15 @@ fn render_hydrated_work_order_pick_list_pdf(
     pdf.draw_totals_box(&[
         ("Total Component Lines", components.len().to_string(), false),
         ("Fully Kitted Lines", kitted_count.to_string(), false),
-        ("Lines Ready to Pick", ready_count.to_string(), false),
+        (
+            if pickable {
+                "Lines Ready to Pick"
+            } else {
+                "Lines in Stock"
+            },
+            ready_count.to_string(),
+            false,
+        ),
         ("Lines Short / Backordered", short_count.to_string(), true),
     ]);
 
