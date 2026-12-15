@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { useState } from "react";
+import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { MaterialsBomView } from "./MaterialsBomView";
 
 afterEach(() => {
@@ -64,8 +65,10 @@ describe("BOM availability at the plant that builds it", () => {
               {
                 part_id: "SPOOL",
                 by_plant: [
-                  { plant_id: "P100", available: "18", net_atp: "-9", open_po_qty: "0", in_transit_in: "0" },
-                  { plant_id: "P200", available: "28", net_atp: "13", open_po_qty: "0", in_transit_in: "0" },
+                  { plant_id: "P100", unrestricted: "18", available: "18", net_atp: "-9",
+                    open_demand_qty: "12", safety_stock: "15", open_po_qty: "0", in_transit_in: "0" },
+                  { plant_id: "P200", unrestricted: "28", available: "28", transferable_qty: "13",
+                    net_atp: "13", safety_stock: "15", open_po_qty: "0", in_transit_in: "0" },
                 ],
                 transfer_recommendations: [
                   { from_plant_id: "P200", to_plant_id: "P100", transferable_qty: "13", shortage_qty: "9", suggested_transfer_qty: "9" },
@@ -73,7 +76,12 @@ describe("BOM availability at the plant that builds it", () => {
               },
               {
                 part_id: "COIL",
-                by_plant: [{ plant_id: "P100", available: "55", net_atp: "41", open_po_qty: "0", in_transit_in: "0" }],
+                by_plant: [
+                  { plant_id: "P100", unrestricted: "59", available: "55", reserved: "4", net_atp: "41",
+                    safety_stock: "20", open_po_qty: "2", in_transit_in: "1", open_wo_qty: "3" },
+                  { plant_id: "P200", unrestricted: "30", available: "30", safety_stock: "25",
+                    net_atp: "5", transferable_qty: "5" },
+                ],
                 transfer_recommendations: [],
               },
             ],
@@ -88,6 +96,7 @@ describe("BOM availability at the plant that builds it", () => {
       return <>
         <button onClick={() => setShowBom(!showBom)}>Switch view</button>
         {showBom && <MaterialsBomView />}
+        <PropertiesInspector />
       </>;
     }
     renderLive("midwest-hydraulic", "enterprise_mfg", <Workspace />, {
@@ -95,14 +104,30 @@ describe("BOM availability at the plant that builds it", () => {
     });
 
     const spool = await screen.findByTestId("bom-stock-P100|SPOOL");
-    await waitFor(() => expect(spool.textContent).toContain("ATP -9"));
-    expect(spool.textContent).toContain("18");
-    expect(spool.textContent).not.toContain("46");
-    expect(spool.textContent).toContain("9 from P200 by transfer");
-    const coil = screen.getByTestId("bom-stock-P100|COIL");
-    expect(coil.textContent).toContain("55");
-    expect(coil.textContent).not.toContain("ATP");
-    expect(screen.getByTestId("bom-coverage").textContent).toContain("0 assemblies from stock at P100");
+    expect(await within(spool).findByText("18")).toBeInTheDocument();
+    expect(within(spool).getByText("12 committed")).toBeInTheDocument();
+    expect(within(spool).getByText("15 safety stock")).toBeInTheDocument();
+    expect(spool).toHaveAttribute("data-label", "On hand");
+    const usable = screen.getByTestId("bom-usable-P100|SPOOL");
+    expect(usable).toHaveAttribute("data-label", "Usable");
+    expect(within(usable).getByText("0")).toBeInTheDocument();
+    expect(within(usable).getByText("9 short before build")).toBeInTheDocument();
+    expect(within(usable).getByText("Suggested 9 from P200")).toBeInTheDocument();
+    expect(within(spool.closest("tr")!).getByText("Short 15").closest("td")).toHaveAttribute("data-label", "This build");
+    const coil = within(screen.getByTestId("bom-stock-P100|COIL"));
+    for (const label of ["59", "4 reserved", "20 safety stock", "2 on order", "1 in transit", "3 in production"]) {
+      expect(coil.getByText(label)).toBeInTheDocument();
+    }
+    const coilUsable = within(screen.getByTestId("bom-usable-P100|COIL"));
+    expect(coilUsable.getByText("41")).toBeInTheDocument();
+    expect(coilUsable.getByText("5 transferable from P200")).toBeInTheDocument();
+    expect(screen.getByTestId("bom-coverage")).toHaveTextContent("0 assemblies covered at P100");
+    fireEvent.click(spool);
+    const detail = within(await screen.findByTestId("properties-inspector"));
+    for (const label of ["Balance before build", "-9 ea", "Usable", "0 ea", "Suggested transfer", "9 ea from P200"]) {
+      expect(detail.getByText(label)).toBeInTheDocument();
+    }
+    fireEvent.click(detail.getByRole("button", { name: /Close Properties Inspector/ }));
     expect(document.body.textContent).toContain("1 of 2 components short");
     fireEvent.change(screen.getByLabelText("Build quantity"), { target: { value: "30" } });
     await waitFor(() => expect(screen.getByLabelText("Build quantity")).toHaveValue(30));

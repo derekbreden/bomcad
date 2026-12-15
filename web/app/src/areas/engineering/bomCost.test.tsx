@@ -42,7 +42,7 @@ function openValve(options: {
       { id: "SUP1", data: { id: "SUP1", name: "Coil Works" } },
     ] } });
     if (path.endsWith("/ops/multi-plant-stock")) return jsonResp({ ok: true, data: {
-      parts: [{ part_id: "CAST", by_plant: [{ plant_id: "P100", available: "90", net_atp: "90" }] }],
+      parts: [{ part_id: "CAST", by_plant: [{ plant_id: "P100", unrestricted: "90", available: "90", net_atp: "90" }] }],
     } });
     return jsonResp({ ok: true, data: {} });
   });
@@ -54,7 +54,9 @@ function openValve(options: {
 it("keeps a missing replacement pending in the lines, assembly and inspector without assigning a source", async () => {
   openValve({});
   const row = (await screen.findByTestId("bom-stock-P100|COIL")).closest("tr")!;
-  expect(within(row).getAllByText("Pending")).toHaveLength(2);
+  const pending = within(row).getByText("Pending");
+  expect(pending.closest("td")).toHaveAttribute("colspan", "2");
+  expect(pending.closest("td")).toHaveAttribute("data-label", "Cost");
   expect(within(row).getByText("Open Master Data")).toBeEnabled();
   expect(row).not.toHaveTextContent(/Make|Buy|\$0\.00/);
   expect(screen.getByText("Cost pending for 15 units")).toBeInTheDocument();
@@ -65,7 +67,7 @@ it("keeps a missing replacement pending in the lines, assembly and inspector wit
   expect(await screen.findByText("Cost pending for 50 units")).toBeInTheDocument();
   fireEvent.click(row);
   const details = await screen.findByTestId("properties-inspector");
-  expect(within(details).getAllByText("Pending")).toHaveLength(2);
+  expect(within(details).getByText("Pending")).toBeInTheDocument();
 });
 
 it("preserves an explicit zero price and never charges again for a casting inside a priced spool", async () => {
@@ -87,7 +89,7 @@ it("excludes an unpriced child already covered by a parent cost", async () => {
   openValve({ coilCost: "36.50", noCastingRecord: true });
   expect(await screen.findByText("$165.00 each")).toBeInTheDocument();
   expect(screen.getByText("$2,475.00")).toBeInTheDocument();
-  expect(within(screen.getByTestId("bom-stock-P100|CAST").closest("tr")!).getAllByText("Pending")).toHaveLength(2);
+  expect(within(screen.getByTestId("bom-stock-P100|CAST").closest("tr")!).getByText("Pending")).toBeInTheDocument();
 });
 
 it("counts only the extra casting when a part is also required outside a priced assembly", async () => {

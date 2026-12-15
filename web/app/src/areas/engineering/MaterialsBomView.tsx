@@ -33,15 +33,10 @@ interface BomExplosionLine {
   qtyPerAssembly: number;
   scrapPct: number;
   requiredQty: number;
-  /** Unrestricted stock less reservations at the line's plant. */
-  freeQty: number;
-  /** Available to promise at the line's plant after open demand and safety stock; null when unknown. */
-  atpQty: number | null;
-  /** Open purchase orders and inbound transfers into the line's plant. */
-  incomingQty: number;
+  stock: PlantStock | null;
   /** The transfer planning recommends into the line's plant. */
-  transferIn: { from: string; qty: number } | null;
-  /** The most free stock of this component at another plant. */
+  suggestedTransfer: { from: string; qty: number } | null;
+  /** Stock the other plant can send after its own commitments. */
   elsewhere: { plant: string; qty: number } | null;
   /** What this build can draw on at the line's plant. */
   usableQty: number;
@@ -67,14 +62,19 @@ function priced(line: BomExplosionLine): line is BomExplosionLine & { unitCost: 
 }
 
 interface PlantStock {
-  free: number;
-  atp: number;
-  incoming: number;
+  onHand: number | null;
+  projected: number;
+  transferable: number;
+  details: [string, number][];
+}
+
+function stockDetails(...fields: PlantStock["details"]) {
+  return fields.filter(([, qty]) => qty > 0);
 }
 
 interface PartStock {
   byPlant: Map<string, PlantStock>;
-  transfersIn: Map<string, { from: string; qty: number }>;
+  suggestedTransfers: Map<string, { from: string; qty: number }>;
 }
 
 function asRows(raw: unknown): Array<Record<string, unknown>> {
@@ -91,21 +91,30 @@ function parseMultiPlantStock(raw: Record<string, unknown> | undefined): Map<str
     for (const row of asRows(part.by_plant)) {
       const plant = String(row.plant_id ?? "").trim();
       if (!plant) continue;
+      const quantity = (field: string) => parseDecimal(String(row[field] ?? "0"));
       byPlant.set(plant, {
-        free: parseDecimal(String(row.available ?? "0")),
-        atp: parseDecimal(String(row.net_atp ?? "0")),
-        incoming: parseDecimal(String(row.open_po_qty ?? "0")) + parseDecimal(String(row.in_transit_in ?? "0")),
+        onHand: row.unrestricted == null ? null : quantity("unrestricted"),
+        projected: quantity("net_atp"),
+        transferable: quantity("transferable_qty"),
+        details: stockDetails(
+          ["reserved", quantity("reserved")],
+          ["committed", quantity("open_demand_qty")],
+          ["safety stock", quantity("safety_stock")],
+          ["on order", quantity("open_po_qty")],
+          ["in transit", quantity("in_transit_in")],
+          ["in production", quantity("open_wo_qty")],
+        ),
       });
     }
-    const transfersIn = new Map<string, { from: string; qty: number }>();
+    const suggestedTransfers = new Map<string, { from: string; qty: number }>();
     for (const rec of asRows(part.transfer_recommendations)) {
       const to = String(rec.to_plant_id ?? "").trim();
       const qty = parseDecimal(String(rec.suggested_transfer_qty ?? "0"));
       if (!to || qty <= 0) continue;
-      const current = transfersIn.get(to);
-      if (!current || qty > current.qty) transfersIn.set(to, { from: String(rec.from_plant_id ?? ""), qty });
+      const current = suggestedTransfers.get(to);
+      if (!current || qty > current.qty) suggestedTransfers.set(to, { from: String(rec.from_plant_id ?? ""), qty });
     }
-    map.set(partId, { byPlant, transfersIn });
+    map.set(partId, { byPlant, suggestedTransfers });
   }
   return map;
 }
@@ -408,10 +417,13 @@ export function MaterialsBomView() {
             qtyPerAssembly: per,
             scrapPct: 0,
             requiredQty: req,
-            freeQty: free,
-            atpQty: free,
-            incomingQty: p.stockOnOrder,
-            transferIn: null,
+            stock: {
+              onHand: p.stockOnHand,
+              projected: free,
+              transferable: free,
+              details: stockDetails(["reserved", p.stockReserved], ["on order", p.stockOnOrder]),
+            },
+            suggestedTransfer: null,
             elsewhere: null,
             usableQty: free,
             shortageQty: shortage,
@@ -428,10 +440,8 @@ export function MaterialsBomView() {
     // read there: other plants' stock is a transfer, never free stock.
     type Requirement = Omit<
       BomExplosionLine,
-      | "freeQty"
-      | "atpQty"
-      | "incomingQty"
-      | "transferIn"
+      | "stock"
+      | "suggestedTransfer"
       | "elsewhere"
       | "usableQty"
       | "shortageQty"
@@ -528,10 +538,12 @@ export function MaterialsBomView() {
       let elsewhere: BomExplosionLine["elsewhere"] = null;
       if (part) {
         for (const [plant, stock] of part.byPlant) {
-          if (plant !== req.plantId && stock.free > (elsewhere?.qty ?? 0)) elsewhere = { plant, qty: stock.free };
+          if (plant !== req.plantId && stock.transferable > (elsewhere?.qty ?? 0)) {
+            elsewhere = { plant, qty: stock.transferable };
+          }
         }
       }
-      const usable = at ? Math.max(0, at.atp) : 0;
+      const usable = at ? Math.max(0, at.projected) : 0;
       const shortage = Math.max(0, Math.ceil((req.requiredQty - usable) * 1000) / 1000);
       const plantMrp = itemById.get(req.id)?.plant_mrp?.[req.plantId];
       const minLot = parseDecimal(plantMrp?.min_lot_size ?? "0");
@@ -541,10 +553,8 @@ export function MaterialsBomView() {
       if (orderQty > 0 && roundVal > 0) orderQty = Math.ceil(orderQty / roundVal) * roundVal;
       return {
         ...req,
-        freeQty: round3(at?.free ?? 0),
-        atpQty: at ? round3(at.atp) : null,
-        incomingQty: round3(at?.incoming ?? 0),
-        transferIn: part?.transfersIn.get(req.plantId) ?? null,
+        stock: at ?? null,
+        suggestedTransfer: part?.suggestedTransfers.get(req.plantId) ?? null,
         elsewhere,
         usableQty: round3(usable),
         shortageQty: round3(shortage),
@@ -948,7 +958,7 @@ export function MaterialsBomView() {
     setSelectedId(line.id);
     inspect({
       id: line.id,
-      kind: line.makeOrBuy ? `BOM ${line.makeOrBuy} Line` : "BOM component",
+      kind: line.makeOrBuy === "Buy" ? "Purchased part" : line.makeOrBuy === "Make" ? "Made in-house" : "BOM component",
       area: "engineering",
       title: line.name,
       status: {
@@ -962,43 +972,44 @@ export function MaterialsBomView() {
           items: [
             { label: showSapCodes ? "Effective Date (DATUV)" : "Effective Date", value: datuv, mono: true },
             { label: "Level in the BOM", value: String(line.level), mono: true },
-            { label: "Qty / Assembly", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
+            { label: "Per unit", value: `${line.qtyPerAssembly} ${line.unit}`, mono: true },
             ...(line.scrapPct > 0
               ? [{ label: "Component Scrap", value: `${line.scrapPct}%`, mono: true }]
               : []),
-            { label: "Total Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
+            { label: "Required", value: `${line.requiredQty} ${line.unit}`, mono: true },
             ...(line.plantId ? [{ label: "Plant", value: line.plantId, mono: true }] : []),
-            { label: "Free Stock", value: `${line.freeQty} ${line.unit}`, mono: true },
-            ...(line.atpQty !== null
+            ...(line.stock ? [
+              { label: "On hand", value: line.stock.onHand === null ? "—" : `${round3(line.stock.onHand)} ${line.unit}`, mono: true },
+              ...line.stock.details.map(([label, qty]) => ({
+                label: label.charAt(0).toUpperCase() + label.slice(1), value: `${round3(qty)} ${line.unit}`, mono: true,
+              })),
+              {
+                label: "Balance before build",
+                value: `${round3(line.stock.projected)} ${line.unit}`,
+                mono: true,
+                tone: line.stock.projected < 0 ? ("red" as const) : undefined,
+              },
+            ] : []),
+            { label: "Usable", value: `${line.usableQty} ${line.unit}`, mono: true },
+            ...(line.suggestedTransfer
               ? [
                   {
-                    label: "Available to Promise",
-                    value: `${line.atpQty} ${line.unit}`,
-                    mono: true,
-                    tone: line.atpQty < 0 ? ("red" as const) : undefined,
-                  },
-                ]
-              : []),
-            { label: "On Order", value: `${line.incomingQty} ${line.unit}`, mono: true },
-            ...(line.transferIn
-              ? [
-                  {
-                    label: "Transfer",
-                    value: `${line.transferIn.qty} ${line.unit} from ${line.transferIn.from}`,
+                    label: "Suggested transfer",
+                    value: `${line.suggestedTransfer.qty} ${line.unit} from ${line.suggestedTransfer.from}`,
                     mono: true,
                   },
                 ]
               : line.elsewhere
                 ? [
                     {
-                      label: `At ${line.elsewhere.plant}`,
+                      label: `Transferable from ${line.elsewhere.plant}`,
                       value: `${line.elsewhere.qty} ${line.unit}`,
                       mono: true,
                     },
                   ]
                 : []),
             {
-              label: "Net Shortage",
+              label: "Short for this build",
               value: `${line.shortageQty} ${line.unit}`,
               mono: true,
               tone: line.shortageQty > 0 ? "red" : "green",
@@ -1012,8 +1023,10 @@ export function MaterialsBomView() {
                   },
                 ]
               : []),
-            { label: "Unit Cost", value: formatCost(line.unitCost), mono: true },
-            { label: "Extended Cost", value: formatCost(line.unitCost, line.requiredQty), mono: true },
+            ...(line.unitCost === null ? [{ label: "Cost", value: "Pending" }] : [
+              { label: "Unit cost", value: formatMoney(line.unitCost), mono: true },
+              { label: "Extended cost", value: formatMoney(line.unitCost * line.requiredQty), mono: true },
+            ]),
           ],
         },
       ],
@@ -1025,7 +1038,7 @@ export function MaterialsBomView() {
     : activeBom
       ? `${activeBom.parent_item_id} · Rev ${activeBom.revision || "A"}`
       : "";
-  const bomLoading = isLiveServerConnected && (bomsQuery.isLoading || itemsQuery.isLoading);
+  const bomLoading = isLiveServerConnected && (bomsQuery.isLoading || itemsQuery.isLoading || multiPlantQuery.isLoading);
   const showPoAction = canCreatePo && buyShortageLines.length > 0;
   const showProposeAction = isLiveServerConnected && canRunAnalyzer && !canCreatePo && buyShortageLines.length > 0;
 
@@ -1130,7 +1143,7 @@ export function MaterialsBomView() {
             <div className="bom-coverage" data-testid="bom-coverage">
               <strong>{limitingCoverage.toLocaleString()}</strong>{" "}
               <span>
-                {limitingCoverage === 1 ? "assembly" : "assemblies"} from stock{bomPlantId ? ` at ${bomPlantId}` : ""}
+                {limitingCoverage === 1 ? "assembly" : "assemblies"} covered{bomPlantId ? ` at ${bomPlantId}` : ""}
                 {limitingPartId ? ` · ${limitingPartId} runs out first` : ""}
               </span>
             </div>
@@ -1255,8 +1268,9 @@ export function MaterialsBomView() {
                 <col style={{ width: 58 }} />
                 <col style={{ width: 72 }} />
                 <col style={{ width: 72 }} />
-                <col style={{ width: 132 }} />
-                <col style={{ width: 96 }} />
+                <col style={{ width: 104 }} />
+                <col style={{ width: 147 }} />
+                <col style={{ width: 84 }} />
                 <col style={{ width: 84 }} />
                 <col style={{ width: 92 }} />
                 <col style={{ width: showSapCodes ? 170 : 130 }} />
@@ -1267,8 +1281,9 @@ export function MaterialsBomView() {
                   <th>Source</th>
                   <th className="align-right">Per unit</th>
                   <th className="align-right">Required</th>
-                  <th className="align-right">Free stock</th>
-                  <th className="align-right">Status</th>
+                  <th className="align-right">On hand</th>
+                  <th className="align-right">Usable</th>
+                  <th className="align-right">This build</th>
                   <th className="align-right">Unit cost</th>
                   <th className="align-right">Extended</th>
                   <th className="align-right">Actions</th>
@@ -1276,7 +1291,6 @@ export function MaterialsBomView() {
               </thead>
               <tbody>
                 {lines.map((line) => {
-                  const atpShort = line.atpQty !== null && line.atpQty < line.requiredQty;
                   return (
                     <tr
                       key={line.key}
@@ -1293,11 +1307,7 @@ export function MaterialsBomView() {
                         )}
                         {line.unitCost === null && (
                           <div className="bom-component-name">
-                            {line.makeOrBuy ? "No standard cost" : "No part record"} ·{" "}
-                            <button type="button" className="btn-link" onClick={(event) => {
-                              event.stopPropagation();
-                              openMasterItem(line);
-                            }}>Open Master Data</button>
+                            {line.makeOrBuy ? "No standard cost" : "No part record"}
                           </div>
                         )}
                       </td>
@@ -1310,22 +1320,27 @@ export function MaterialsBomView() {
                         {line.qtyPerAssembly} {line.unit}
                       </td>
                       <td className="align-right mono num nowrap" data-label="Required">{line.requiredQty}</td>
-                      <td className="align-right mono num nowrap bom-stock-cell" data-label="Free stock" data-testid={`bom-stock-${line.key}`}>
+                      <td className="align-right num" data-label="On hand" data-testid={`bom-stock-${line.key}`}>
                         <div>
-                          {line.freeQty}
+                          {line.stock?.onHand == null ? "—" : round3(line.stock.onHand)}
                           {line.plantId && line.plantId !== bomPlantId && <span className="bom-stock-plant"> at {line.plantId}</span>}
                         </div>
-                        {atpShort && line.atpQty !== null && line.atpQty !== line.freeQty && (
-                          <div className={line.atpQty < 0 ? "bom-stock-note err" : "bom-stock-note warn"}>ATP {line.atpQty}</div>
+                        {line.stock?.details.map(([label, qty]) => (
+                          <div className="bom-stock-note" key={label}>{round3(qty)} {label}</div>
+                        ))}
+                      </td>
+                      <td className="align-right num" data-label="Usable" data-testid={`bom-usable-${line.key}`}>
+                        <strong>{line.usableQty}</strong>
+                        {line.stock && line.stock.projected < 0 && (
+                          <div className="bom-stock-note warn">{round3(-line.stock.projected)} short before build</div>
                         )}
-                        {line.incomingQty > 0 && <div className="bom-stock-note accent">+{line.incomingQty} on order</div>}
-                        {line.transferIn ? (
-                          <div className="bom-stock-note">{line.transferIn.qty} from {line.transferIn.from} by transfer</div>
+                        {line.suggestedTransfer ? (
+                          <div className="bom-stock-note">Suggested {line.suggestedTransfer.qty} from {line.suggestedTransfer.from}</div>
                         ) : (
-                          line.elsewhere && <div className="bom-stock-note">{line.elsewhere.qty} at {line.elsewhere.plant}</div>
+                          line.elsewhere && <div className="bom-stock-note">{line.elsewhere.qty} transferable from {line.elsewhere.plant}</div>
                         )}
                       </td>
-                      <td className="align-right nowrap" data-label="Status">
+                      <td className="align-right nowrap" data-label="This build">
                         {line.shortageQty > 0 ? (
                           <span className="status-signal err mono num">
                             <span className="dot" />
@@ -1338,15 +1353,30 @@ export function MaterialsBomView() {
                           </span>
                         )}
                       </td>
-                      <td className="align-right money nowrap hide-on-phone">{formatCost(line.unitCost)}</td>
-                      <td
-                        className="align-right money nowrap"
-                        data-label="Extended"
-                        style={line.rollupQty === 0 ? { color: "var(--text-muted)" } : undefined}
-                        title={line.rollupQty === 0 ? "Included in the subassembly's own cost" : undefined}
-                      >
-                        {formatCost(line.unitCost, line.requiredQty)}
-                      </td>
+                      {line.unitCost === null ? (
+                        <td colSpan={2} className="align-right" data-label="Cost">
+                          <span className="status-signal warn"><span className="dot" />Pending</span>
+                          <div>
+                            <button type="button" className="btn-link" title={`Set the standard cost for ${line.id}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openMasterItem(line);
+                              }}>Open Master Data</button>
+                          </div>
+                        </td>
+                      ) : (
+                        <>
+                          <td className="align-right money nowrap hide-on-phone">{formatMoney(line.unitCost)}</td>
+                          <td
+                            className="align-right money nowrap"
+                            data-label="Extended"
+                            style={line.rollupQty === 0 ? { color: "var(--text-muted)" } : undefined}
+                            title={line.rollupQty === 0 ? "Included in the subassembly's own cost" : undefined}
+                          >
+                            {formatMoney(line.unitCost * line.requiredQty)}
+                          </td>
+                        </>
+                      )}
                       <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
                         <RowActionMenu
                           menuLabel={`Actions for ${line.id}`}
