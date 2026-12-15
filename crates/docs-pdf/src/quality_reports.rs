@@ -21,6 +21,9 @@ use crate::{format_money, format_qty, PdfError, PdfResult};
 pub struct NcrReportPdfDoc {
     pub branding: CompanyBranding,
     pub ncr: Ncr,
+    /// The plant's name as the record holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_name: Option<String>,
     /// Quarantine inventory GL account reference (defaults to `"1340 Quarantine Inventory"`).
@@ -91,6 +94,9 @@ pub struct NcrQuarantineInfo {
 pub struct Capa8dReportPdfDoc {
     pub branding: CompanyBranding,
     pub capa: Capa,
+    /// The plant's name as the record holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plant_name: Option<String>,
     #[serde(default)]
     pub notes: Vec<String>,
     #[serde(default)]
@@ -271,7 +277,10 @@ pub fn render_ncr_report_pdf_with_quarantine(
 
     // Traceability & Linked Records card.
     let trace_left = vec![
-        format!("Plant / Facility: {}", ncr.plant),
+        format!(
+            "Plant / Facility: {}",
+            data.plant_name.as_deref().unwrap_or(ncr.plant.as_str())
+        ),
         format!(
             "Linked Work Order: {}",
             ncr.work_order_id.as_deref().unwrap_or("None")
@@ -471,7 +480,11 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let subtitle = format!("Plant {} · Linked NCRs: {}", capa.plant, ncr_list);
+    let plant = data
+        .plant_name
+        .clone()
+        .unwrap_or_else(|| capa.plant.as_str().to_string());
+    let subtitle = format!("{plant} · Linked NCRs: {ncr_list}");
 
     doc.draw_header_banner(
         "8D CAPA REPORT",
@@ -515,7 +528,7 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
     let opened_by = clean_person(&capa.opened_by, &data.branding.legal_name);
     let mut kv_items = vec![
         ("CAPA #", capa.id.as_str().to_string()),
-        ("Plant", capa.plant.as_str().to_string()),
+        ("Plant", plant.clone()),
         ("Opened Date", capa.opened_at.to_string()),
         ("Opened By", opened_by.clone()),
         ("Linked NCRs", ncr_list.clone()),
@@ -573,7 +586,7 @@ pub fn render_capa_8d_pdf(data: &Capa8dReportPdfDoc) -> PdfResult<Vec<u8>> {
     // D4 Root Cause Analysis
     let mut d4_lines = Vec::new();
     if !capa.root_cause.trim().is_empty() {
-        d4_lines.push(format!("Verified Root Cause: {}", capa.root_cause.trim()));
+        d4_lines.push(format!("Root Cause: {}", capa.root_cause.trim()));
     }
     if let Some(method) = d8
         .and_then(|x| x.d4_root_cause_method.as_deref())
@@ -919,6 +932,7 @@ mod tests {
         };
         let bytes = render_capa_8d_pdf(&Capa8dReportPdfDoc {
             branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            plant_name: None,
             capa,
             notes: Vec::new(),
             page_size_a4: false,
@@ -966,6 +980,7 @@ mod tests {
         let ncr = sample_ncr();
         let doc = NcrReportPdfDoc {
             branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            plant_name: None,
             ncr,
             part_name: Some("Hardened Valve Spool".to_string()),
             quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
@@ -1016,6 +1031,7 @@ mod tests {
         });
         let doc = NcrReportPdfDoc {
             branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            plant_name: None,
             ncr,
             part_name: Some("Hardened Valve Spool".to_string()),
             quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
@@ -1069,6 +1085,7 @@ mod tests {
 
         let doc = NcrReportPdfDoc {
             branding: CompanyBranding::minimal("Midwest Hydraulic Components Inc."),
+            plant_name: None,
             ncr: sample_ncr(),
             part_name: Some("Hardened Valve Spool".to_string()),
             quarantine_gl_account: "1340 Quarantine Inventory".to_string(),

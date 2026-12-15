@@ -17,9 +17,11 @@ use bomcad_books::BooksWorkspace;
 use bomcad_books::finance_service::{FinanceError, open_books_workspace, resolve_company_code};
 use bomcad_docs_pdf::PartyAddress;
 use bomcad_erp_core::{
-    Actor, Authorizer, CompanyBranding, CompanyCode, ErpError, Permission,
+    Actor, Authorizer, CompanyBranding, CompanyCode, ErpError, Permission, PlantId,
 };
-use bomcad_master::{BomRecord, CompanyRecord, ItemRecord, ListQuery, MasterStore, PostalAddress};
+use bomcad_master::{
+    BomRecord, CompanyRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, PostalAddress,
+};
 use bomcad_platform_db::{TenantDb, TenantFileRow};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -250,6 +252,15 @@ pub(crate) fn party_from_postal_address(
         email,
         phone,
     }
+}
+
+/// The plant's name as the record holds it, for documents read outside the plant.
+pub(crate) fn plant_name(db: &TenantDb, plant: &PlantId) -> Option<String> {
+    db.with_reader(|conn| Ok(MasterStore::get::<PlantRecord>(conn, plant.as_str())?.map(|s| s.data)))
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty())
 }
 
 pub(crate) fn is_placeholder_owner(raw: &str) -> bool {

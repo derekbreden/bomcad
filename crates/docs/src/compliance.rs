@@ -11,13 +11,13 @@ use bomcad_docs_pdf::{
     QaSignOff, merge_pdf_bytes, render_as9102_fai_pdf, render_coc_pdf, validate_coc_doc,
 };
 use bomcad_erp_core::{
-    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, PartId, PlantId, Qty, Revision,
-    Unit, WbsId,
+    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, PartId, Qty, Revision, Unit,
+    WbsId,
 };
 use bomcad_ledger::{RemnantLedger, StockEventPayload};
 use bomcad_master::{
-    BomRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, SalesOrderRecord,
-    VendorRecord, WorkOrderRecord,
+    BomRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, SalesOrderRecord, VendorRecord,
+    WorkOrderRecord,
 };
 use bomcad_ops::{OpsEngine, OutsideProcessRecord, WorkOrderId};
 use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
@@ -31,7 +31,7 @@ use crate::{
     DocsCaller, DocsError, DocsResult, HydratedPdfQuery, PdfArtifact, collect_entity_tenant_files,
     company_branding_from_master, enforce_pdm_release_policy, is_blocked_pdm_state,
     is_cad_or_drawing_file, is_pdf_tenant_file, party_from_branding, party_from_postal_address,
-    pdf_artifact, push_unique_pdf, read_tenant_file_bytes, resolve_actor_id_label_opt,
+    pdf_artifact, plant_name, push_unique_pdf, read_tenant_file_bytes, resolve_actor_id_label_opt,
     resolve_and_enforce_read, resolve_attachment_pdf_bytes,
 };
 
@@ -260,7 +260,8 @@ fn hydrate_wo_context(
                 },
                 lot_id: rec.lot_id.clone(),
                 child_serial_no: None,
-                supplier_or_plant: plant_label(db, &rec.plant),
+                supplier_or_plant: plant_name(db, &rec.plant)
+                    .unwrap_or_else(|| rec.plant.as_str().to_string()),
                 quantity: Qty::new(consumed_in, Unit::In),
             });
         }
@@ -298,7 +299,8 @@ fn hydrate_wo_context(
                     .unwrap_or_else(|| p.part_id.as_str().to_string()),
                 lot_id: p.lot_id.clone(),
                 child_serial_no: p.serial_no.clone(),
-                supplier_or_plant: plant_label(db, &src_plant),
+                supplier_or_plant: plant_name(db, &src_plant)
+                    .unwrap_or_else(|| src_plant.as_str().to_string()),
                 quantity: Qty::new(p.base_qty.abs(), p.base_unit),
             });
         }
@@ -324,16 +326,6 @@ fn hydrate_wo_context(
         mtr_attachment_ids,
         remnant_ids,
     })
-}
-
-/// The plant's name as the record holds it, for documents read outside the company.
-fn plant_label(db: &TenantDb, plant: &PlantId) -> String {
-    db.with_reader(|conn| Ok(MasterStore::get::<PlantRecord>(conn, plant.as_str())?.map(|s| s.data)))
-        .ok()
-        .flatten()
-        .map(|p| p.name)
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| plant.as_str().to_string())
 }
 
 fn collect_wo_inspections(

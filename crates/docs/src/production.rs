@@ -444,7 +444,7 @@ fn render_hydrated_work_order_pick_list_pdf(
         qty_ordered,
         start_date,
         due_date,
-        status_label,
+        wo_status,
         priority_label,
         is_rush,
         sales_order_id,
@@ -465,7 +465,7 @@ fn render_hydrated_work_order_pick_list_pdf(
                 m.qty_ordered,
                 m.start_date,
                 m.due_date,
-                m.status.as_str().to_ascii_uppercase(),
+                m.status,
                 m.priority.clone(),
                 m.is_rush || m.priority.eq_ignore_ascii_case("rush"),
                 m.sales_order_id.clone(),
@@ -487,7 +487,15 @@ fn render_hydrated_work_order_pick_list_pdf(
                 o.planned_qty.value,
                 o.planned_start,
                 o.planned_due,
-                format!("{:?}", o.status).to_ascii_uppercase(),
+                match o.status {
+                    WorkOrderStatus::Planned => MasterWorkOrderStatus::Planned,
+                    WorkOrderStatus::Released | WorkOrderStatus::Kitted => {
+                        MasterWorkOrderStatus::Released
+                    }
+                    WorkOrderStatus::InProgress => MasterWorkOrderStatus::InProgress,
+                    WorkOrderStatus::Completed => MasterWorkOrderStatus::Completed,
+                    WorkOrderStatus::Closed => MasterWorkOrderStatus::Closed,
+                },
                 "normal".to_string(),
                 false,
                 None,
@@ -878,18 +886,28 @@ fn render_hydrated_work_order_pick_list_pdf(
         ]));
     }
 
-    let (readiness_badge, readiness_style) = if short_count > 0 {
-        ("SHORTAGE", BadgeStyle::Fail)
+    // A work order that is held or finished has nothing to pick, whatever the stock says.
+    let (status_label, status_style, pickable) = match wo_status {
+        MasterWorkOrderStatus::Planned => ("PLANNED", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::Released => ("RELEASED", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::InProgress => ("IN PROGRESS", BadgeStyle::Neutral, true),
+        MasterWorkOrderStatus::OnHold => ("ON HOLD", BadgeStyle::Warn, false),
+        MasterWorkOrderStatus::Completed => ("COMPLETED", BadgeStyle::Neutral, false),
+        MasterWorkOrderStatus::Closed => ("CLOSED", BadgeStyle::Neutral, false),
+        MasterWorkOrderStatus::Cancelled => ("CANCELLED", BadgeStyle::Fail, false),
+    };
+    let readiness = if short_count > 0 {
+        Some(("SHORTAGE", BadgeStyle::Fail))
+    } else if !pickable {
+        None
     } else if !components.is_empty() && kitted_count == components.len() {
-        ("FULLY KITTED", BadgeStyle::Pass)
+        Some(("FULLY KITTED", BadgeStyle::Pass))
     } else {
-        ("READY TO PICK", BadgeStyle::Teal)
+        Some(("READY TO PICK", BadgeStyle::Teal))
     };
 
-    let mut badges: Vec<(&str, BadgeStyle)> = vec![
-        (status_label.as_str(), BadgeStyle::Neutral),
-        (readiness_badge, readiness_style),
-    ];
+    let mut badges: Vec<(&str, BadgeStyle)> = vec![(status_label, status_style)];
+    badges.extend(readiness);
     if is_rush {
         badges.push(("RUSH PRIORITY", BadgeStyle::Fail));
     }

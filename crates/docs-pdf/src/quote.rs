@@ -49,7 +49,9 @@ pub struct QtyBreakTier {
     pub unit_price: Decimal,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub setup_nre_fee: Decimal,
-    pub lead_time: String,
+    /// The lead time quoted for this option, when one was quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -82,7 +84,8 @@ pub enum QuotePricing {
     /// Mutually exclusive quantity-break pricing matrix (e.g., CNC Qty 1 / 5 / 10 / 25).
     /// Tiers represent independent ordering options and are NEVER summed together.
     QtyBreakMatrix {
-        part_number: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part_number: Option<String>,
         part_description: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
@@ -103,7 +106,8 @@ pub enum QuotePricing {
 pub struct QuotePdfDoc {
     pub quote_number: String,
     pub quote_date: NaiveDate,
-    pub valid_until: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<NaiveDate>,
     pub currency: Currency,
     pub branding: CompanyBranding,
     pub customer: PartyAddress,
@@ -140,10 +144,12 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             "branding.legal_name cannot be empty".into(),
         ));
     }
-    if data.valid_until < data.quote_date {
+    if let Some(valid_until) = data.valid_until
+        && valid_until < data.quote_date
+    {
         return Err(PdfError::InvalidInput(format!(
-            "quote valid_until ({}) cannot precede quote_date ({})",
-            data.valid_until, data.quote_date
+            "quote valid_until ({valid_until}) cannot precede quote_date ({})",
+            data.quote_date
         )));
     }
 
@@ -156,14 +162,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                 )));
             }
         }
-        QuotePricing::QtyBreakMatrix {
-            part_number, tiers, ..
-        } => {
-            if part_number.trim().is_empty() {
-                return Err(PdfError::InvalidInput(
-                    "qty-break quote part_number cannot be empty".into(),
-                ));
-            }
+        QuotePricing::QtyBreakMatrix { tiers, .. } => {
             if tiers.is_empty() {
                 return Err(PdfError::InvalidInput(format!(
                     "qty-break quote '{}' must include at least one quantity tier",
@@ -186,24 +185,29 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
         PageSize::Letter
     };
 
-    let (doc_heading, mode_badge) = match &data.pricing {
-        QuotePricing::LineItems { .. } => ("ESTIMATE / QUOTE", "SERVICE ESTIMATE"),
-        QuotePricing::QtyBreakMatrix { .. } => ("QUOTATION", "QTY-BREAK OPTIONS"),
-    };
-
     let mut meta = DocumentMeta::from_branding(
         format!("Quote {} — {}", data.quote_number, data.branding.legal_name),
-        format!(
-            "{} · Quote {} · Valid Until {}",
-            data.branding.legal_name, data.quote_number, data.valid_until
-        ),
+        match data.valid_until {
+            Some(day) => format!(
+                "{} · Quote {} · Valid Until {day}",
+                data.branding.legal_name, data.quote_number
+            ),
+            None => format!("{} · Quote {}", data.branding.legal_name, data.quote_number),
+        },
         &data.branding,
     );
     meta.subject = format!("Quotation {} for {}", data.quote_number, data.customer.name);
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let valid_badge = format!("VALID UNTIL {}", data.valid_until);
+    let valid_badge = data.valid_until.map(|day| format!("VALID UNTIL {day}"));
+    let mut badges: Vec<(&str, BadgeStyle)> = Vec::new();
+    if matches!(data.pricing, QuotePricing::QtyBreakMatrix { .. }) {
+        badges.push(("QTY-BREAK OPTIONS", BadgeStyle::Teal));
+    }
+    if let Some(ref vb) = valid_badge {
+        badges.push((vb.as_str(), BadgeStyle::Neutral));
+    }
     let subtitle = match &data.project_title {
         Some(title) if !title.trim().is_empty() => {
             format!("{} · Currency: {}", title.trim(), data.currency)
@@ -212,30 +216,23 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     };
 
     doc.draw_header_banner(
-        doc_heading,
+        "QUOTATION",
         &data.quote_number,
         &subtitle,
-        &[
-            (mode_badge, BadgeStyle::Teal),
-            (valid_badge.as_str(), BadgeStyle::Neutral),
-        ],
+        &badges,
         Some(&data.quote_number),
     )?;
 
-    let mut kv = vec![
-        ("Quote Date", data.quote_date.to_string()),
-        ("Valid Until", data.valid_until.to_string()),
-        ("Currency", data.currency.to_string()),
-        (
-            "Payment Terms",
-            data.payment_terms
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Due Upon Acceptance".into()),
-        ),
-    ];
+    let mut kv = vec![("Quote Date", data.quote_date.to_string())];
+    if let Some(day) = data.valid_until {
+        kv.push(("Valid Until", day.to_string()));
+    }
+    kv.push(("Currency", data.currency.to_string()));
+    if let Some(terms) = data.payment_terms.as_deref().filter(|s| !s.trim().is_empty()) {
+        kv.push(("Payment Terms", terms.trim().to_string()));
+    }
     if let QuotePricing::QtyBreakMatrix {
-        part_number,
+        part_number: Some(part_number),
         revision,
         ..
     } = &data.pricing
@@ -355,7 +352,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
         } => {
             doc.draw_section_heading("Part & Manufacturing Specification");
             let mut spec_kv = vec![
-                ("Part Number", part_number.clone()),
+                ("Part Number", part_number.clone().unwrap_or_default()),
                 (
                     "Revision",
                     revision
@@ -427,7 +424,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                     )),
                     CellContent::Monospace(setup_str),
                     CellContent::Bold(format_money(Money::new(opt_total, data.currency))),
-                    CellContent::Text(tier.lead_time.clone()),
+                    CellContent::Text(tier.lead_time.clone().unwrap_or_default()),
                     CellContent::Text(tier.notes.clone().unwrap_or_else(|| "-".into())),
                 ]));
             }
@@ -441,10 +438,11 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     }
 
     let mut terms = data.terms_and_conditions.clone();
-    if terms.is_empty() {
+    if terms.is_empty()
+        && let Some(day) = data.valid_until
+    {
         terms.push(format!(
-            "This quote is valid through {}. Pricing and lead times are subject to confirmation after expiration.",
-            data.valid_until
+            "This quote is valid through {day}. Pricing and lead times are subject to confirmation after expiration."
         ));
     }
     if !data.branding.remit_to_note.trim().is_empty() {

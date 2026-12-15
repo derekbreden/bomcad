@@ -31,7 +31,8 @@ use serde_json::Value;
 
 use crate::{
     DocsCaller, DocsError, DocsResult, HydratedPdfQuery, PdfArtifact, company_branding_from_master,
-    is_placeholder_owner, pdf_artifact, resolve_actor_id_label, resolve_actor_id_label_opt,
+    is_placeholder_owner, pdf_artifact, plant_name, resolve_actor_id_label,
+    resolve_actor_id_label_opt,
     resolve_and_enforce_read, resolve_department_display_name,
 };
 
@@ -782,14 +783,10 @@ pub fn render_eco_packet(
                     .get("impacted_qty")
                     .and_then(Value::as_str)
                     .unwrap_or("0");
-                let orig_date = entry
-                    .get("original_promised_date")
-                    .and_then(Value::as_str)
-                    .unwrap_or("TBD");
-                let rev_date = entry
+                let requested = entry.get("requested_date").and_then(Value::as_str);
+                let projected = entry
                     .get("revised_projected_ship_date")
-                    .and_then(Value::as_str)
-                    .unwrap_or(orig_date);
+                    .and_then(Value::as_str);
                 let so_slip = entry
                     .get("delivery_slip_days")
                     .and_then(Value::as_u64)
@@ -817,8 +814,16 @@ pub fn render_eco_packet(
                 } else {
                     "Sales Order"
                 };
+                let dates = match (requested, projected) {
+                    (Some(req), Some(proj)) if proj != req => {
+                        format!(" · Requested {req} \u{2013} Projected {proj} (+{so_slip}d)")
+                    }
+                    (Some(req), _) => format!(" · Requested {req}"),
+                    (None, Some(proj)) => format!(" · Projected {proj}"),
+                    (None, None) => String::new(),
+                };
                 packet_notes.push(format!(
-                    "Impacted {order_kind} {so_id_s}: Customer {cust_name} ({cust_id}) · Qty {qty} · Promised {orig_date} \u{2013} Revised {rev_date} (+{so_slip}d) · Cost Delta {so_cost} · Margin Delta {so_margin}"
+                    "Impacted {order_kind} {so_id_s}: Customer {cust_name} ({cust_id}) · Qty {qty}{dates} · Cost Delta {so_cost} · Margin Delta {so_margin}"
                 ));
             }
         }
@@ -856,13 +861,13 @@ pub fn render_eco_packet(
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| cust_id.to_string());
-            let promised = so_opt
+            let requested = so_opt
                 .as_ref()
                 .and_then(|s| s.requested_date)
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "TBD".to_string());
+                .map(|d| format!(" · Requested {d}"))
+                .unwrap_or_default();
             packet_notes.push(format!(
-                "Linked Customer Special Order {trimmed_so}: Customer {cust_name} ({cust_id}) · Promised {promised}"
+                "Linked Customer Special Order {trimmed_so}: Customer {cust_name} ({cust_id}){requested}"
             ));
         }
     }
@@ -1350,6 +1355,7 @@ pub fn render_ncr_report(
 
     let doc = NcrReportPdfDoc {
         branding,
+        plant_name: plant_name(db, &ncr.plant),
         ncr,
         part_name,
         quarantine_gl_account: "1340 Quarantine Inventory".to_string(),
@@ -1476,6 +1482,7 @@ pub fn render_capa_8d(
     let branding = company_branding_from_master(db, &company)?;
     let bytes = render_capa_8d_pdf(&Capa8dReportPdfDoc {
         branding,
+        plant_name: plant_name(db, &capa.plant),
         capa,
         notes: capa_notes,
         page_size_a4: false,

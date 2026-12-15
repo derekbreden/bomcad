@@ -535,6 +535,7 @@ pub fn render_bank_reconciliation(
             statement_period_start: period_start,
             statement_period_end: statement_date,
             currency: ws.currency(),
+            statement_on_file: rec.status != "missing_statement",
             statement_beginning_balance: rec.statement_opening,
             statement_ending_balance: rec.statement_closing,
             cleared_deposits,
@@ -619,28 +620,22 @@ pub fn render_bank_reconciliation(
         let missing_statement =
             explicit_ending.is_none() && matched_recon_id.is_none() && !report.is_completed;
 
-        let mut notes = Vec::new();
-        if missing_statement {
-            notes.push(
-                "No bank statement ending balance entered or imported for this period (missing statement)."
-                    .to_string(),
-            );
+        let notes = if missing_statement {
+            Vec::new()
         } else if report.is_completed {
-            notes.push(
-                "Paper-statement reconciliation completed and locked in Books ledger.".to_string(),
-            );
+            vec!["Paper-statement reconciliation completed and locked in Books ledger.".to_string()]
         } else if report.is_balanced {
-            notes.push(
+            vec![
                 "Paper-statement reconciliation is balanced ($0.00 difference) and ready to finalize."
                     .to_string(),
-            );
+            ]
         } else {
-            notes.push(format!(
+            vec![format!(
                 "In-progress paper-statement reconciliation (current difference: {} {}).",
                 report.difference,
                 ws.currency()
-            ));
-        }
+            )]
+        };
 
         let reconciled_date = (!missing_statement
             && (report.is_completed || (explicit_ending.is_some() && report.is_balanced)))
@@ -654,6 +649,7 @@ pub fn render_bank_reconciliation(
             statement_period_start: period_start,
             statement_period_end: statement_date,
             currency: ws.currency(),
+            statement_on_file: !missing_statement,
             statement_beginning_balance: report.opening_cleared_balance,
             statement_ending_balance: report.ending_balance,
             cleared_deposits,

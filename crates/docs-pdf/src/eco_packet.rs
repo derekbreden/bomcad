@@ -1253,7 +1253,7 @@ mod tests {
             note: Some("Upgrade to high-temp Viton elastomer".to_string()),
         }];
         doc.notes = vec![
-            "Impacted Special Order SO-2026-8001: Customer Northstar Heavy Equipment (CUST-01) · Qty 10 · Promised 2026-06-01 - Revised 2026-06-05 (+4d) · Cost Delta +$48.00 · Margin Delta -$48.00"
+            "Impacted Special Order SO-2026-8001: Customer Northstar Heavy Equipment (CUST-01) · Qty 10 · Requested 2026-06-01 - Projected 2026-06-05 (+4d) · Cost Delta +$48.00 · Margin Delta -$48.00"
                 .to_string(),
         ];
         doc.impact = EcoImpactSummary {

@@ -3556,6 +3556,7 @@ fn build_bank_reconciliation_pdf(
                 statement_period_start: from,
                 statement_period_end: latest_paper.statement_date,
                 currency: ws.currency(),
+                statement_on_file: true,
                 statement_beginning_balance: latest_paper.opening_cleared_balance,
                 statement_ending_balance: latest_paper.ending_balance,
                 cleared_deposits,
@@ -3620,14 +3621,7 @@ fn build_bank_reconciliation_pdf(
                 })
                 .collect();
 
-            let mut notes = Vec::new();
-            if rec.status == "missing_statement" {
-                notes.push(
-                    "No bank statement was imported for this account through the cutoff date."
-                        .to_string(),
-                );
-            }
-            notes.extend(rec.modified_cleared_warnings.iter().cloned());
+            let notes = rec.modified_cleared_warnings.clone();
 
             BankReconPdfDoc {
                 report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
@@ -3637,6 +3631,7 @@ fn build_bank_reconciliation_pdf(
                 statement_period_start: from,
                 statement_period_end: to,
                 currency: ws.currency(),
+                statement_on_file: rec.status != "missing_statement",
                 statement_beginning_balance: rec.statement_opening,
                 statement_ending_balance: rec.statement_closing,
                 cleared_deposits,

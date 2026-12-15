@@ -456,6 +456,7 @@ mod w1_1d_tests {
             statement_period_start: nd(2025, 1, 1),
             statement_period_end: nd(2025, 12, 31),
             currency: Currency::USD,
+            statement_on_file: true,
             statement_beginning_balance: d("45000.00"),
             statement_ending_balance: d("52000.00"),
             cleared_deposits: vec![ReconLineItem {
@@ -830,6 +831,7 @@ mod w1_1d_tests {
         };
         let ncr_pdf = render_ncr_report_pdf(&NcrReportPdfDoc {
             branding: branding.clone(),
+            plant_name: None,
             ncr,
             part_name: Some("4140 Alloy Manifold Block".into()),
             quarantine_gl_account: "1340 Quarantine Inventory".into(),
@@ -886,6 +888,7 @@ mod w1_1d_tests {
         };
         let capa_pdf = render_capa_8d_pdf(&Capa8dReportPdfDoc {
             branding,
+            plant_name: None,
             capa,
             notes: Vec::new(),
             page_size_a4: false,

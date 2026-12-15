@@ -1256,14 +1256,16 @@ pub fn render_quote_pdf_bytes(
 
     let branding = company_branding(db, &company)?;
     let currency = company_currency(db, &company)?;
-    let customer = db
-        .with_reader(|conn| {
-            Ok(
-                MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?
-                    .map(|s| s.data),
-            )
-        })?
-        .map(|c| {
+    let customer_record = db.with_reader(|conn| {
+        Ok(MasterStore::get::<CustomerRecord>(conn, quote.customer_id.as_str())?.map(|s| s.data))
+    })?;
+    let payment_terms = customer_record
+        .as_ref()
+        .map(|c| c.payment_terms_days)
+        .filter(|days| *days > 0)
+        .map(|days| format!("Net {days}"));
+    let customer = match customer_record {
+        Some(c) => {
             let addr = c.billing_address.as_ref().or(c.shipping_address.as_ref());
             PartyAddress {
                 name: c.name,
@@ -1272,35 +1274,32 @@ pub fn render_quote_pdf_bytes(
                 city: addr.map(|a| a.city.clone()).unwrap_or_default(),
                 state: addr.map(|a| a.state.clone()).unwrap_or_default(),
                 postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
-                country_iso2: addr
-                    .map(|a| a.country_iso2.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "US".to_string()),
-                tax_id: c.exemption_cert_no,
+                country_iso2: addr.map(|a| a.country_iso2.clone()).unwrap_or_default(),
+                tax_id: None,
                 email: c.email,
                 phone: c.phone,
             }
-        })
-        .unwrap_or_else(|| PartyAddress {
+        }
+        None => PartyAddress {
             name: quote.customer_id.as_str().to_string(),
             attention: None,
             street: String::new(),
             city: String::new(),
             state: String::new(),
             postal_code: String::new(),
-            country_iso2: "US".to_string(),
+            country_iso2: String::new(),
             tax_id: None,
             email: None,
             phone: None,
-        });
+        },
+    };
 
     let pricing = if !quote.qty_options.is_empty() {
         let part_num = quote
             .lines
             .first()
             .and_then(|l| l.item_id.as_ref())
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_else(|| quote.id.clone());
+            .map(|p| p.as_str().to_string());
         let tiers: Vec<PdfQtyBreakTier> = quote
             .qty_options
             .iter()
@@ -1308,10 +1307,7 @@ pub fn render_quote_pdf_bytes(
                 quantity: o.qty,
                 unit_price: o.unit_price,
                 setup_nre_fee: o.setup_fee,
-                lead_time: o
-                    .lead_time_days
-                    .map(|d| format!("{d} business days"))
-                    .unwrap_or_else(|| "10 business days".to_string()),
+                lead_time: o.lead_time_days.map(|d| format!("{d} business days")),
                 notes: Some(o.label.clone()),
             })
             .collect();
@@ -1350,15 +1346,13 @@ pub fn render_quote_pdf_bytes(
     let doc = QuotePdfDoc {
         quote_number: quote.id.clone(),
         quote_date: quote.quote_date,
-        valid_until: quote
-            .valid_until
-            .unwrap_or(quote.quote_date + chrono::Duration::days(30)),
+        valid_until: quote.valid_until,
         currency,
         branding,
         customer,
         service_or_property_address: None,
         project_title: Some(quote.title.clone()),
-        payment_terms: Some("Net 30".to_string()),
+        payment_terms,
         pricing,
         scope_notes: quote.notes.into_iter().collect(),
         terms_and_conditions: Vec::new(),

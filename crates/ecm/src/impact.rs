@@ -767,7 +767,7 @@ pub fn compute_special_order_eco_impact(
         so: &'a SalesOrderRecord,
         explicit_link: Option<&'a ExplicitEcoSoLink>,
         impacted_qty: Decimal,
-        original_promised_date: Option<NaiveDate>,
+        requested_date: Option<NaiveDate>,
     }
 
     let mut candidates: Vec<CandidateSo<'_>> = Vec::new();
@@ -892,7 +892,7 @@ pub fn compute_special_order_eco_impact(
             continue;
         };
 
-        let original_promised_date = so
+        let requested_date = so
             .requested_date
             .or(earliest_matched_line_date)
             .or_else(|| so.lines.iter().filter_map(|l| l.requested_date).min());
@@ -901,13 +901,13 @@ pub fn compute_special_order_eco_impact(
             so,
             explicit_link,
             impacted_qty,
-            original_promised_date,
+            requested_date,
         });
     }
 
     candidates.sort_by(|a, b| {
-        a.original_promised_date
-            .cmp(&b.original_promised_date)
+        a.requested_date
+            .cmp(&b.requested_date)
             .then(a.so.id.cmp(&b.so.id))
     });
 
@@ -1000,7 +1000,7 @@ pub fn compute_special_order_eco_impact(
             };
 
         let revised_projected_ship_date = cand
-            .original_promised_date
+            .requested_date
             .map(|d| (d + Duration::days(i64::from(delivery_slip_days))).to_string());
 
         let linked_wos = linked_wos_by_so.get(&so.id).cloned().unwrap_or_default();
@@ -1048,7 +1048,7 @@ pub fn compute_special_order_eco_impact(
             "setup_cost_delta": fmt_money_2dp(setup_ext),
             "total_cost_delta": fmt_money_2dp(total_cost_delta),
             "margin_delta": fmt_money_2dp(margin_delta),
-            "original_promised_date": cand.original_promised_date.map(|d| d.to_string()),
+            "requested_date": cand.requested_date.map(|d| d.to_string()),
             "delivery_slip_days": delivery_slip_days,
             "revised_projected_ship_date": revised_projected_ship_date,
             "customer_notified": customer_notified,

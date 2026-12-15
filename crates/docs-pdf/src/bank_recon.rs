@@ -39,6 +39,10 @@ pub struct BankReconPdfDoc {
     pub statement_period_start: NaiveDate,
     pub statement_period_end: NaiveDate,
     pub currency: Currency,
+    /// Whether a bank statement for the period is on file; without one there is nothing to
+    /// reconcile against.
+    #[serde(default)]
+    pub statement_on_file: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub statement_beginning_balance: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -197,17 +201,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     let dit_total = data.deposits_in_transit_total();
     let oc_total = data.outstanding_checks_total();
     let uncleared_net = data.uncleared_net_total();
-    let missing_statement = data.notes.iter().any(|n| {
-        let low = n.to_ascii_lowercase();
-        low.contains("no bank statement")
-            || low.contains("missing statement")
-            || low.contains("missing_statement")
-            || low.contains("not imported")
-    }) || (data.reconciled_date.is_none()
-        && data.cleared_deposits.is_empty()
-        && data.cleared_payments.is_empty()
-        && data.statement_beginning_balance.is_zero()
-        && data.statement_ending_balance.is_zero());
+    let missing_statement = !data.statement_on_file;
     let is_reconciled = data.reconciled_date.is_some() && !missing_statement && diff.is_zero();
 
     let fmt_ccy = |val: Decimal| format_recon_money(val, data.currency);
@@ -639,6 +633,7 @@ mod tests {
             statement_period_start: NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
             statement_period_end: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
             currency: Currency::USD,
+            statement_on_file: false,
             statement_beginning_balance: Decimal::ZERO,
             statement_ending_balance: Decimal::ZERO,
             cleared_deposits: vec![],
@@ -709,6 +704,7 @@ mod tests {
             statement_period_start: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
             statement_period_end: NaiveDate::from_ymd_opt(2026, 6, 30).unwrap(),
             currency: Currency::USD,
+            statement_on_file: true,
             statement_beginning_balance: "10000.00".parse().unwrap(),
             statement_ending_balance: "12050.00".parse().unwrap(),
             cleared_deposits: vec![ReconLineItem {
