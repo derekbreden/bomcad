@@ -1729,11 +1729,12 @@ pub fn get_sales_orders_readiness_summary(
         } else {
             needs_attention += 1;
         }
-        let top_blocker = diag
+        let holds: Vec<_> = diag
             .blockers
             .iter()
-            .find(|b| b.severity == "error")
-            .or_else(|| diag.blockers.first());
+            .filter(|b| b.severity == "error")
+            .collect();
+        let top_blocker = holds.first().copied().or_else(|| diag.blockers.first());
         let mut blocker_departments: Vec<String> = Vec::new();
         for b in &diag.blockers {
             if b.severity == "error" && !blocker_departments.contains(&b.department) {
@@ -1753,7 +1754,12 @@ pub fn get_sales_orders_readiness_summary(
                 "awaiting_production_until": diag.awaiting_production_until,
                 "can_release": diag.can_release,
                 "error_count": diag.error_count,
-                "scheduled_count": diag.blockers.iter().filter(|b| b.scheduled_for.is_some()).count(),
+                "scheduled_count": holds.iter().filter(|b| b.scheduled_for.is_some()).count(),
+                "shipment_holds": holds.iter().map(|b| json!({
+                    "line_no": b.line_no,
+                    "title": b.title,
+                    "scheduled_for": b.scheduled_for,
+                })).collect::<Vec<_>>(),
                 "warning_count": diag.warning_count,
                 "top_blocker_code": top_blocker.map(|b| b.code.as_str()),
                 "top_blocker_department": top_blocker.map(|b| b.department.as_str()),

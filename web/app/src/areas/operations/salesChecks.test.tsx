@@ -210,6 +210,56 @@ it("saves the priced part with one setup fee and awards it independently of late
   expect(award).not.toHaveProperty("part_id");
 });
 
+function exportedLines(blob: Blob) {
+  return new Promise<string[]>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(/\r?\n/));
+    reader.readAsText(blob);
+  });
+}
+
+it("exports the order status and each delivery’s own holds on a split order", async () => {
+  const part = { item_id: "VALVE", unit: "ea", unit_price: "590", qty_shipped: "0" };
+  const order = {
+    id: "SO1", company: "US01", customer_id: "C1", plant_id: "P100", currency: "USD",
+    status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
+    lines: [
+      { ...part, line_no: 1, qty_ordered: "26", requested_date: "2026-12-29" },
+      { ...part, line_no: 2, qty_ordered: "4", requested_date: "2027-01-05" },
+    ],
+  };
+  const readiness = {
+    can_ship: false, error_count: 3, scheduled_count: 1, warning_count: 0,
+    top_blocker_title: "4 short by Jan 5",
+    shipment_holds: [
+      { line_no: 2, title: "4 short by Jan 5" },
+      { line_no: null, title: "Account review" },
+      { line_no: 1, title: "In production", scheduled_for: "2026-12-21" },
+    ],
+  };
+  const download = vi.spyOn(format, "triggerBlobDownload").mockImplementation(() => {});
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
+    if (path.endsWith("/readiness-summary")) return ok({
+      by_order: { SO1: readiness }, open_orders: 1, ready_to_ship: 0, needs_attention: 1, open_order_value: "17700",
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  renderLive("midwest", "enterprise_mfg", <SalesCpqView />);
+  const card = await screen.findByTestId("so-mobile-card-SO1");
+  expect(card).toHaveTextContent("Dec 29, 2026 · Jan 5, 2027");
+  await waitFor(() => expect(card).toHaveTextContent("Blocked"));
+  fireEvent.click(screen.getByTestId("sales-export-open-orders"));
+  const [headers, first, second] = await exportedLines(download.mock.calls[0][0]);
+  expect(headers).toContain("Order hold,Line hold");
+  expect(first).toContain("2026-12-29,P100,Blocked,1");
+  expect(first).toContain("Account review,Awaiting stock due 2026-12-21");
+  expect(first).not.toContain("4 short");
+  expect(second).toContain("2027-01-05,P100,Blocked,2");
+  expect(second).toContain("Account review,4 short by Jan 5");
+});
+
 it("uses scheduled production for the escalation and exports only outstanding sales lines", async () => {
   const order = {
     id: "SO-MH-8001", customer_id: "C1", customer_po: "=1+1", plant_id: "P100", currency: "USD",
@@ -246,11 +296,7 @@ it("uses scheduled production for the escalation and exports only outstanding sa
   fireEvent.click(await screen.findByTestId("sales-export-open-orders"));
   const [blob, name] = download.mock.calls[0];
   expect(name).toMatch(/^open-sales-orders-US01-/);
-  const csv = await new Promise<string>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.readAsText(blob);
-  });
+  const csv = (await exportedLines(blob)).join("\n");
   expect(csv).toContain("SO-MH-8001,Northstar,'=1+1");
   expect(csv).toContain('"Valve, hydraulic",30,0,30,ea,590,17700.00,USD');
   expect(csv).not.toMatch(/SO-DONE|Already shipped/);

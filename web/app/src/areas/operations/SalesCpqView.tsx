@@ -530,6 +530,17 @@ function isOrderClosedStatus(status?: string): boolean {
   return s === "shipped" || s === "invoiced" || s === "closed" || s === "cancelled";
 }
 
+function requestedShipDates(order: ExtendedSalesOrderRecord) {
+  const dates = (order.lines ?? []).map((line) => line.requested_date || order.requested_date);
+  if (!dates.length) dates.push(order.requested_date);
+  const distinct = [...new Set(dates.filter((date): date is string => Boolean(date)))].sort();
+  return distinct.length ? distinct.map((date) => formatShortDate(date, true)) : ["Not set"];
+}
+
+function requestedShipLabel(order: ExtendedSalesOrderRecord) {
+  return requestedShipDates(order).join(" · ");
+}
+
 function isOrderPartiallyShipped(order?: ExtendedSalesOrderRecord | null): boolean {
   if (!order) return false;
   const s = (order.status ?? "").trim().toLowerCase();
@@ -2648,6 +2659,8 @@ export function SalesCpqView() {
         dateInvalid);
     const ready = !closed && !blocked && !awaiting && (rowReadiness?.can_ship ?? !isLiveServerConnected);
     const sortBucket = blocked ? 0 : needsReview ? 1 : awaiting ? 2 : ready ? 3 : !closed ? 4 : 5;
+    const label = blocked ? "Blocked" : awaiting ? "Awaiting stock" : needsReview ? "Needs review"
+      : ready ? "Ready to ship" : humanOrderStatus(ord.status).label;
     return {
       closed,
       rowReadiness,
@@ -2661,6 +2674,7 @@ export function SalesCpqView() {
       topBlockerDept,
       blockerDepts,
       sortBucket,
+      label,
       awaiting,
     };
   };
@@ -2826,25 +2840,33 @@ export function SalesCpqView() {
 
   const openOrders = filteredOrderEntries.filter(({ data }) => !isOrderClosedStatus(data.status));
   const exportOpenOrders = () => {
-    const rows = openOrders.flatMap(({ data: order }) => (order.lines ?? []).flatMap((line) => {
-      const openQty = parseDecimal(line.qty_ordered) - parseDecimal(line.qty_shipped);
-      if (openQty <= 0) return [];
-      const cells = [
-        order.id, resolveCustomerName(order.customer_id, order), order.customer_po, order.order_date,
-        line.requested_date || order.requested_date, resolveLineFulfillmentPlant(line, order.plant_id),
-        humanOrderStatus(order.status).label, line.line_no, line.configured_sku || line.item_id,
-        line.description, line.qty_ordered, line.qty_shipped ?? "0", openQty, line.unit,
-        line.unit_price, (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
-        readinessByOrder[order.id]?.awaiting_production_until
-          ? `Awaiting stock due ${readinessByOrder[order.id].awaiting_production_until}`
-          : readinessByOrder[order.id]?.top_blocker_title,
-      ];
-      return [cells.map((v) => typeof v === "string" && /^\s*[=+@-]/.test(v) ? `'${v}` : v)];
-    }));
+    const rows = openOrders.flatMap((entry) => {
+      const order = entry.data;
+      const { label, rowReadiness } = classifyOrderRow(entry);
+      const holds = rowReadiness?.shipment_holds ?? [];
+      const reason = (lineNo: number | null) => holds
+        .filter((hold) => hold.line_no === lineNo)
+        .map((hold) => hold.scheduled_for ? `Awaiting stock due ${hold.scheduled_for}` : hold.title)
+        .join(" · ");
+      const orderHold = reason(null);
+      return (order.lines ?? []).flatMap((line) => {
+        const openQty = parseDecimal(line.qty_ordered) - parseDecimal(line.qty_shipped);
+        if (openQty <= 0) return [];
+        const cells = [
+          order.id, resolveCustomerName(order.customer_id, order), order.customer_po, order.order_date,
+          line.requested_date || order.requested_date, resolveLineFulfillmentPlant(line, order.plant_id),
+          label, line.line_no, line.configured_sku || line.item_id,
+          line.description, line.qty_ordered, line.qty_shipped ?? "0", openQty, line.unit,
+          line.unit_price, (openQty * parseDecimal(line.unit_price)).toFixed(2), order.currency,
+          orderHold, reason(line.line_no),
+        ];
+        return [cells.map((v) => typeof v === "string" && /^\s*[=+@-]/.test(v) ? `'${v}` : v)];
+      });
+    });
     exportRowsToCsv(`open-sales-orders-${activeCompany}-${todayIsoDate()}.csv`, [
-      "Order", "Customer", "Customer PO", "Order date", "Requested ship date", "Plant", "Status",
+      "Order", "Customer", "Customer PO", "Order date", "Requested ship date", "Plant", "Order status",
       "Line", "Part", "Description", "Ordered", "Shipped", "Open", "Unit", "Unit price",
-      "Open amount", "Currency", "Top blocker",
+      "Open amount", "Currency", "Order hold", "Line hold",
     ], rows);
   };
 
@@ -2945,7 +2967,7 @@ export function SalesCpqView() {
             { label: "Order Date", value: formatShortDate(order.order_date), mono: true },
             {
               label: "Requested Ship",
-              value: order.requested_date ? formatShortDate(order.requested_date) : "Not set",
+              value: requestedShipLabel(order),
               mono: true,
             },
             { label: "Plant", value: order.plant_id, mono: true },
@@ -5580,8 +5602,8 @@ export function SalesCpqView() {
                   return {
                     order: ord.id,
                     customer: resolveCustomerName(ord.customer_id, ord),
-                    date: formatShortDate(ord.requested_date),
-                    status: state.awaiting ? `Awaiting stock due ${formatShortDate(state.awaiting)}` : state.blocked ? "Blocked" : humanOrderStatus(ord.status).label,
+                    date: requestedShipLabel(ord),
+                    status: state.awaiting ? `${state.label} due ${formatShortDate(state.awaiting)}` : state.label,
                     amount: computeOrderTotal(ord),
                     currency: ord.currency || "USD",
                   };
@@ -5594,6 +5616,7 @@ export function SalesCpqView() {
                 className="btn"
                 style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
                 data-testid="sales-export-open-orders"
+                disabled={readinessSummaryQuery.isFetching}
                 title={`Export ${countOf(openOrders.length, "open order")} in this list, one row per open line`}
                 onClick={exportOpenOrders}
               >
@@ -5926,11 +5949,11 @@ export function SalesCpqView() {
                             title={
                               cls.dateInvalid
                                 ? `Requested ship (${formatShortDate(ord.requested_date, true)}) precedes order date (${formatShortDate(ord.order_date, true)})`
-                                : ord.requested_date || undefined
+                                : requestedShipLabel(ord)
                             }
                             style={cls.dateInvalid ? { color: "var(--warn-ink)", fontWeight: 550 } : undefined}
                           >
-                            {formatShortDate(ord.requested_date, true)}
+                            {requestedShipDates(ord).map((date) => <div key={date}>{date}</div>)}
                           </td>
                           <td
                             style={{
@@ -5959,7 +5982,7 @@ export function SalesCpqView() {
                                   >
                                     <span className="dot" />
                                     <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                      {cls.awaiting ? "Awaiting stock" : cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                      {cls.label}{cls.blocked && cls.errorCount > 1 ? ` · ${cls.errorCount}` : ""}
                                     </span>
                                   </span>
                                   {escPill}
@@ -5996,7 +6019,7 @@ export function SalesCpqView() {
                                   >
                                     <span className="dot" />
                                     <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                      Needs review
+                                      {cls.label}
                                       {cls.topBlockerDept ? ` · ${cls.topBlockerDept}` : ""}
                                     </span>
                                   </span>
@@ -6033,7 +6056,7 @@ export function SalesCpqView() {
                                 >
                                   <span className="dot" />
                                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                                    Ready to ship
+                                    {cls.label}
                                   </span>
                                 </span>
                                 {escPill}
@@ -6299,18 +6322,18 @@ export function SalesCpqView() {
                             <span className={`status-signal ${cls.awaiting ? "warn" : "err"}`}>
                               <span className="dot" />
                               <span>
-                                {cls.awaiting ? "Awaiting stock" : cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                                {cls.label}{cls.blocked && cls.errorCount > 1 ? ` · ${cls.errorCount}` : ""}
                               </span>
                             </span>
                           ) : cls.needsReview ? (
                             <span className="status-signal warn">
                               <span className="dot" />
-                              <span>Needs review</span>
+                              <span>{cls.label}</span>
                             </span>
                           ) : cls.ready ? (
                             <span className="status-signal ok">
                               <span className="dot" />
-                              <span>Ready to ship</span>
+                              <span>{cls.label}</span>
                             </span>
                           ) : cls.statusLower === "draft" ? (
                             <span className="status-signal neutral">
@@ -6385,7 +6408,7 @@ export function SalesCpqView() {
                                 : undefined
                             }
                           >
-                            Ship {formatShortDate(ord.requested_date, true)}
+                            Ship {requestedShipLabel(ord)}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>
@@ -7623,6 +7646,9 @@ export function SalesCpqView() {
                                     >
                                       {line.description}
                                     </div>
+                                    {line.requested_date && (
+                                      <div className="cell-muted num">Ship {formatShortDate(line.requested_date, true)}</div>
+                                    )}
                                   </td>
                                   <td data-label="Quantity" className="r mono num" style={{ fontSize: "12px" }}>
                                     <div>
@@ -7776,12 +7802,9 @@ export function SalesCpqView() {
                         <span className="kv-k">Requested Ship</span>
                         <span
                           className="kv-v num"
-                          title={activeSelectedOrder.requested_date || undefined}
                           style={dateMismatch ? { color: "var(--warn-ink)" } : undefined}
                         >
-                          {activeSelectedOrder.requested_date
-                            ? formatShortDate(activeSelectedOrder.requested_date, true)
-                            : "Not set"}
+                          {requestedShipLabel(activeSelectedOrder)}
                         </span>
                         <span className="kv-k">Plant</span>
                         <span className="kv-v mono">{activeSelectedOrder.plant_id}</span>

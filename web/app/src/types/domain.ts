@@ -3276,6 +3276,7 @@ export interface ItemWhereUsedResponse {
 // --- Sales Workbench (Shari) ---
 
 export interface SalesOrderReadinessEntry {
+  shipment_holds?: { line_no: number | null; title: string; scheduled_for: string | null }[];
   awaiting_production_until?: string | null;
   scheduled_count?: number;
   can_ship: boolean;
