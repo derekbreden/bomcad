@@ -31,6 +31,24 @@ use crate::types::{
 };
 use crate::vault::BooksWorkspace;
 
+/// The check number on a register entry imported without a separate check record.
+pub fn check_number_from_reference(reference: &str) -> Option<String> {
+    let up = reference.trim().to_ascii_uppercase();
+    for prefix in ["CHK-", "CHK#", "CHK #", "CHK ", "CHECK-", "CHECK #", "CHECK#"] {
+        if let Some(rest) = up.strip_prefix(prefix) {
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
 /// Lifecycle status of a written check in the Check Register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

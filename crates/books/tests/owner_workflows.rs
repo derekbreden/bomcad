@@ -72,6 +72,45 @@ fn a_verified_close_needs_evidence_for_a_funded_bank_account() {
 }
 
 #[test]
+fn a_blank_statement_is_not_a_zero_balance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    let mut params = json!({"account_code":"1100", "statement_date":"2026-06-30"});
+    let missing = request(dir, "reconcile.paper_status", params.clone()).unwrap();
+    assert_eq!(missing["is_balanced"], false);
+    assert_eq!(missing["ending_balance"], Value::Null);
+    assert_eq!(missing["difference"], Value::Null);
+    params["ending_balance"] = json!("0.00");
+    let entered = request(dir, "reconcile.paper_status", params).unwrap();
+    assert_eq!(amount(&entered["ending_balance"]), Decimal::ZERO);
+    assert_eq!(amount(&entered["difference"]), Decimal::from(-1000));
+}
+
+#[test]
+fn offsetting_unmatched_items_still_need_attention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    open_shop(dir);
+    request(dir, "statements.import", json!({
+        "account_code":"1100", "format":"csv", "source_label":"bank.csv", "statement_id":"June",
+        "period_start":"2026-06-01", "period_end":"2026-06-30",
+        "opening_balance":"1000", "closing_balance":"1000",
+        "raw_content":"date,id,description,amount\n2026-06-15,CHARGE,Service fee,-5.00\n2026-06-16,CREDIT,Fee refund,5.00\n"
+    })).unwrap();
+    let report = request(dir, "reconcile.status", json!({
+        "account_code":"1100", "cutoff_date":"2026-06-30"
+    })).unwrap();
+    assert_eq!(amount(&report["reconciliation_difference"]), Decimal::ZERO);
+    assert_eq!(report["is_reconciled"], false);
+    let reason = request(dir, "reconcile.complete", json!({
+        "account_code":"1100", "cutoff_date":"2026-06-30", "reconciliation_id":"June",
+        "statement_opening":"1000", "statement_closing":"1000"
+    })).unwrap_err();
+    assert!(reason.contains("Match the remaining 2 bank transactions"), "{reason}");
+}
+
+#[test]
 fn a_second_statement_uses_its_own_opening_and_keeps_the_first_close_intact() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

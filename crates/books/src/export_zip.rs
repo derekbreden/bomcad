@@ -54,7 +54,7 @@ use crate::banking::{
     reconciliation_status,
 };
 use crate::builds_sales::list_customer_invoices;
-use crate::checks::list_checks;
+use crate::checks::{check_number_from_reference, list_checks};
 use crate::pdf::company_branding_from_workspace;
 use crate::purchasing::list_vendor_bills;
 use crate::receipts::list_receipts;
@@ -1358,30 +1358,13 @@ fn build_gl_enrichment(
     // 5. Fallback extraction of CheckNumber from `entry.reference` (e.g., `CHK-1042`, `CHECK #1042`).
     for e in entries {
         if !enrich.check_no_by_je.contains_key(&e.id)
-            && let Some(chk) = extract_check_number_from_ref(&e.reference)
+            && let Some(chk) = check_number_from_reference(&e.reference)
         {
             enrich.check_no_by_je.insert(e.id.clone(), chk);
         }
     }
 
     Ok(enrich)
-}
-
-fn extract_check_number_from_ref(reference: &str) -> Option<String> {
-    let up = reference.trim().to_ascii_uppercase();
-    for prefix in ["CHK-", "CHK#", "CHK ", "CHECK-", "CHECK #", "CHECK#"] {
-        if let Some(rest) = up.strip_prefix(prefix) {
-            let digits: String = rest
-                .trim()
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
-                .collect();
-            if !digits.is_empty() {
-                return Some(digits);
-            }
-        }
-    }
-    None
 }
 
 fn format_class_enterprise(line: &JournalLine) -> String {

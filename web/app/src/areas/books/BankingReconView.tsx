@@ -4,13 +4,11 @@ import type { ColumnDef } from "@tanstack/react-table";
 import {
   Check,
   Landmark,
-  Lock,
   LogIn,
   Plus,
   Printer,
   Search,
   Trash2,
-  Unlock,
   Upload,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
@@ -58,6 +56,7 @@ import {
   type VoidConfirmTarget,
 } from "./components/CheckbookActionModals";
 import { OpeningBalancesModal } from "./components/CompanyTaxInfoModal";
+import { FeedReconciliation } from "./components/FeedReconciliation";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 import { JournalEntrySelect } from "./components/JournalEntrySelect";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
@@ -99,22 +98,6 @@ interface PayeeRuleView {
   active: boolean;
 }
 
-interface ReconcileReportView {
-  account_code: string;
-  account_name: string;
-  cutoff_date: string;
-  statement_opening: string;
-  statement_closing: string;
-  books_balance: string;
-  cleared_balance: string;
-  reconciliation_difference: string;
-  is_reconciled: boolean;
-  status: string;
-  closed_reconciliation_id?: string | null;
-  unmatched_count: number;
-  outstanding_count: number;
-}
-
 function extractPayeeRules(raw: unknown): PayeeRuleView[] {
   const list = Array.isArray(raw)
     ? raw
@@ -134,32 +117,6 @@ function extractPayeeRules(raw: unknown): PayeeRuleView[] {
       priority: Number(r.priority ?? 0),
       active: r.active !== false,
     }));
-}
-
-function extractReconcileReport(raw: unknown): ReconcileReportView | null {
-  if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.account_code !== "string" && typeof r.cleared_balance === "undefined") return null;
-  return {
-    account_code: String(r.account_code ?? ""),
-    account_name: String(r.account_name ?? ""),
-    cutoff_date: String(r.cutoff_date ?? ""),
-    statement_opening: String(r.statement_opening ?? "0.00"),
-    statement_closing: String(r.statement_closing ?? "0.00"),
-    books_balance: String(r.books_balance ?? "0.00"),
-    cleared_balance: String(r.cleared_balance ?? "0.00"),
-    reconciliation_difference: String(r.reconciliation_difference ?? "0.00"),
-    is_reconciled: Boolean(r.is_reconciled),
-    status: String(r.status ?? "open"),
-    closed_reconciliation_id:
-      typeof r.closed_reconciliation_id === "string" ? r.closed_reconciliation_id : null,
-    unmatched_count: Array.isArray(r.unmatched_statement_lines)
-      ? r.unmatched_statement_lines.length
-      : 0,
-    outstanding_count: Array.isArray(r.outstanding_book_items)
-      ? r.outstanding_book_items.length
-      : 0,
-  };
 }
 
 const DEFAULT_RECONCILABLE_ACCOUNTS: CoaAccountOption[] = [
@@ -366,11 +323,7 @@ export function BankingReconView() {
   const [ruleTargetAcct, setRuleTargetAcct] = useState(booksDefaults.expenseAccounts[0] ?? "");
   const [ruleMemoTemplate, setRuleMemoTemplate] = useState("");
 
-  // Statement Reconciliation Close / Lock state
   const [reconcileDrawerOpen, setReconcileDrawerOpen] = useState(false);
-  const [reconCutoffDate, setReconCutoffDate] = useState(todayIsoDate);
-  const [reconOpeningBal, setReconOpeningBal] = useState("0.00");
-  const [reconEndingBal, setReconEndingBal] = useState("0.00");
   const [syncingPlaid, setSyncingPlaid] = useState(false);
 
   // Keep account selector valid when switching between preview and connected workspace
@@ -548,30 +501,6 @@ export function BankingReconView() {
     retry: false,
   });
 
-  const reconcileStatusQuery = useQuery({
-    queryKey: [
-      "books-reconcile-status",
-      activeTenant,
-      activeAccountCode,
-      reconCutoffDate,
-      reconOpeningBal,
-      reconEndingBal,
-    ],
-    queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.reconcile.status", {
-        account_code: activeAccountCode,
-        cutoff_date: reconCutoffDate,
-        ...(reconOpeningBal.trim() !== ""
-          ? { statement_opening: parseDecimal(reconOpeningBal).toFixed(2) }
-          : {}),
-        ...(reconEndingBal.trim() !== ""
-          ? { statement_closing: parseDecimal(reconEndingBal).toFixed(2) }
-          : {}),
-      }),
-    enabled: liveAuthenticated && activeAccountCode !== "ALL",
-    retry: false,
-  });
-
   const integrationsStatusQuery = useQuery({
     queryKey: ["integrations-status", activeTenant],
     queryFn: () => bomcadApi.getIntegrationsStatus(activeTenant),
@@ -623,11 +552,6 @@ export function BankingReconView() {
     }
     return map;
   }, [suggestQuery.data]);
-
-  const reconReport = useMemo(
-    () => extractReconcileReport(reconcileStatusQuery.data),
-    [reconcileStatusQuery.data],
-  );
 
   const undepositedReceipts = useMemo<UndepositedReceiptItem[]>(
     () => extractUndepositedReceipts(undepositedQuery.data),
@@ -1472,52 +1396,6 @@ export function BankingReconView() {
     }
   };
 
-  const handleLockReconciliation = async () => {
-    if (!isLiveServerConnected || activeAccountCode === "ALL") return;
-    setSubmitting(true);
-    try {
-      const reconId = `RECON-${activeAccountCode}-${reconCutoffDate.replace(/-/g, "")}`;
-      await bomcadApi.booksOp(activeTenant, "books.reconcile.complete", {
-        reconciliation_id: reconId,
-        account_code: activeAccountCode,
-        cutoff_date: reconCutoffDate,
-        statement_opening: parseDecimal(reconOpeningBal).toFixed(2),
-        statement_closing: parseDecimal(reconEndingBal).toFixed(2),
-      });
-      await invalidateBankingQueries();
-      pushToast({
-        tone: "ok",
-        title: `Reconciled ${registerAccountMeta?.name ?? activeAccountCode} through ${formatShortDate(reconCutoffDate, true)}`,
-        detail: `Ending balance ${formatMoney(reconEndingBal)}`,
-      });
-      setReconcileDrawerOpen(false);
-    } catch (err) {
-      reportApiError("Close statement reconciliation", err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleReopenReconciliation = async (reconciliationId: string) => {
-    if (!isLiveServerConnected) return;
-    setSubmitting(true);
-    try {
-      await bomcadApi.booksOp(activeTenant, "books.reconcile.reopen", {
-        reconciliation_id: reconciliationId,
-        reason: "Reopened for statement adjustment from Banking & Recon workbench",
-      });
-      await invalidateBankingQueries();
-      pushToast({
-        tone: "info",
-        title: `Reopened Reconciliation ${reconciliationId}`,
-      });
-    } catch (err) {
-      reportApiError("Reopen reconciliation", err);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleSyncPlaidFeed = async () => {
     if (!isLiveServerConnected) return;
     setSyncingPlaid(true);
@@ -1750,10 +1628,10 @@ export function BankingReconView() {
   const columns = useMemo<ColumnDef<BankFeedLine, unknown>[]>(
     () => [
       { accessorKey: "date", header: "Date", cell: ({ row }) => <span className="date-cell num">{row.original.date}</span> },
-      { accessorKey: "account", header: "Bank / Card / LOC", cell: ({ row }) => <span className="num">{row.original.account}</span> },
+      { accessorKey: "account", header: "Account", cell: ({ row }) => <span className="num">{row.original.account}</span> },
       {
         accessorKey: "payee",
-        header: "Payee & Memo",
+        header: "Payee and memo",
         cell: ({ row }) => (
           <div>
             <div style={{ fontWeight: 600 }}>{row.original.payee}</div>
@@ -1776,7 +1654,7 @@ export function BankingReconView() {
       },
       {
         accessorKey: "status",
-        header: "Recon Status",
+        header: "Status",
         cell: ({ row }) => (
           <span
             className={`status-signal ${
@@ -1843,7 +1721,7 @@ export function BankingReconView() {
                   onClick: () => handleActionClick(l, "undeposited"),
                 }}
                 secondary={{
-                  label: "Match Rule",
+                  label: "Match",
                   disabled,
                   onClick: () => handleActionClick(l, "match"),
                 }}
@@ -1868,7 +1746,7 @@ export function BankingReconView() {
             <RowActionMenu
               menuLabel={`Actions for ${l.payee}`}
               primary={{
-                label: "Match Rule",
+                label: "Match",
                 disabled,
                 onClick: () => handleActionClick(l, "match"),
               }}
@@ -2205,7 +2083,7 @@ export function BankingReconView() {
                       testId: "banking-rules-btn",
                     },
                     {
-                      label: "Reconcile statement",
+                      label: "Reconcile bank feed",
                       onClick: () => setReconcileDrawerOpen(true),
                       testId: "banking-reconcile-lock-btn",
                     },
@@ -2939,6 +2817,7 @@ export function BankingReconView() {
        * =================================================================== */}
       {activeTab === "paper" && (
         <PaperReconcilePanel
+          key={`${activeTenant}:${registerAccountCode}`}
           accountCode={registerAccountCode}
           accountName={registerAccountMeta?.name ?? `Account ${registerAccountCode}`}
           isLiabilityAccount={isLiabilityRegister}
@@ -3204,9 +3083,18 @@ export function BankingReconView() {
         </div>
       )}
 
-      {/* ===================================================================
-       * SCREEN 4: BANK FEED & RECONCILIATION
-       * =================================================================== */}
+      {liveAuthenticated && activeAccountCode !== "ALL" && (
+        <FeedReconciliation
+          key={`${activeTenant}:${activeAccountCode}`}
+          accountCode={activeAccountCode}
+          accountName={registerAccountMeta?.name ?? activeAccountCode}
+          showSummary={activeTab === "feed"}
+          open={reconcileDrawerOpen}
+          setOpen={setReconcileDrawerOpen}
+          refresh={invalidateBankingQueries}
+        />
+      )}
+
       {activeTab === "feed" && (
         <>
           {liveAuthenticated && statementsQuery.error && (
@@ -3216,48 +3104,6 @@ export function BankingReconView() {
               testId="banking-error-banner"
               onRetry={() => void statementsQuery.refetch()}
             />
-          )}
-
-          {liveAuthenticated && reconReport && activeAccountCode !== "ALL" && (
-            <div
-              className={`banner ${
-                Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                  ? "banner-ok"
-                  : "banner-info"
-              }`}
-              data-testid="banking-reconcile-summary-bar"
-              style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}
-            >
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-                <span>
-                  <strong>Statement Close ({activeAccountCode})</strong> · Cutoff{" "}
-                  <span className="mono">{reconReport.cutoff_date || reconCutoffDate}</span>
-                </span>
-                <span>
-                  Ending Bal: <strong className="money">{formatMoney(reconReport.statement_closing)}</strong>
-                </span>
-                <span>
-                  Cleared Bal: <strong className="money">{formatMoney(reconReport.cleared_balance)}</strong>
-                </span>
-                <span>
-                  Difference:{" "}
-                  <strong className="money">{formatMoney(reconReport.reconciliation_difference)}</strong>
-                </span>
-                {reconReport.closed_reconciliation_id && (
-                  <span className="status-signal ok">
-                    <span className="dot" />
-                    <span>Reconciled</span>
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setReconcileDrawerOpen(true)}
-              >
-                {reconReport.closed_reconciliation_id ? "View or reopen" : "Finish reconciling"}
-              </button>
-            </div>
           )}
 
           <div className="card">
@@ -3274,7 +3120,6 @@ export function BankingReconView() {
                 {liveAuthenticated && undepositedReceipts.length > 0 && (
                   <span className="cell-muted">{countOf(undepositedReceipts.length, "payment")} waiting to deposit</span>
                 )}
-                <span className="cell-muted">{unmatchedCount} to match</span>
               </div>
             </div>
             <DataTable
@@ -3311,7 +3156,7 @@ export function BankingReconView() {
                   ],
                 });
               }}
-              searchPlaceholder="Filter bank lines by payee, account, or memo…"
+              searchPlaceholder="Search bank transactions…"
             />
           </div>
         </>
@@ -3356,7 +3201,7 @@ export function BankingReconView() {
       <DrawerModal
         open={Boolean(matchModalLine)}
         onClose={() => setMatchModalLine(null)}
-        title="Match Statement Line to Journal Entry"
+        title="Match to a checkbook entry"
         subtitle={
           matchModalLine
             ? `${matchModalLine.date} · ${matchModalLine.payee} (${formatMoney(matchModalLine.amount)})`
@@ -3862,114 +3707,6 @@ export function BankingReconView() {
               </tbody>
             </table>
           </div>
-        </div>
-      </DrawerModal>
-
-      {/* Statement Reconciliation Close & Lock Drawer */}
-      <DrawerModal
-        open={reconcileDrawerOpen}
-        onClose={() => setReconcileDrawerOpen(false)}
-        title={`Finish reconciling ${registerAccountMeta?.name ?? activeAccountCode}`}
-        subtitle="The statement's ending balance has to match what has cleared."
-        width="md"
-        testId="banking-reconcile-drawer"
-        footer={
-          <>
-            <button type="button" className="btn" onClick={() => setReconcileDrawerOpen(false)}>
-              Close
-            </button>
-            {reconReport?.closed_reconciliation_id ? (
-              <button
-                type="button"
-                className="btn"
-                disabled={submitting}
-                onClick={() =>
-                  void handleReopenReconciliation(reconReport.closed_reconciliation_id as string)
-                }
-              >
-                <Unlock size={13} />
-                <span>Reopen Reconciliation</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={
-                  submitting ||
-                  !reconReport ||
-                  Math.abs(parseDecimal(reconReport.reconciliation_difference)) >= 0.01
-                }
-                onClick={() => void handleLockReconciliation()}
-                data-testid="confirm-lock-reconciliation-btn"
-              >
-                <Lock size={13} />
-                <span>{submitting ? "Locking…" : "Lock Reconciliation ($0.00 Diff)"}</span>
-              </button>
-            )}
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="recon-cutoff">Statement Cutoff Date</label>
-              <input
-                id="recon-cutoff"
-                type="date"
-                className="input mono"
-                value={reconCutoffDate}
-                onChange={(e) => setReconCutoffDate(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="recon-open">Statement Opening Balance ($)</label>
-              <input
-                id="recon-open"
-                className="input mono num"
-                value={reconOpeningBal}
-                onChange={(e) => setReconOpeningBal(e.target.value)}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="recon-close">Statement Ending Balance ($)</label>
-              <input
-                id="recon-close"
-                className="input mono num"
-                value={reconEndingBal}
-                onChange={(e) => setReconEndingBal(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {reconReport && (
-            <div className="card" style={{ margin: 0 }}>
-              <div className="card-body">
-                <div className="inspector-kv">
-                  <span className="inspector-k">Statement Ending Balance</span>
-                  <span className="inspector-v money">{formatMoney(reconReport.statement_closing)}</span>
-                  <span className="inspector-k">Cleared Balance</span>
-                  <span className="inspector-v money">{formatMoney(reconReport.cleared_balance)}</span>
-                  <span className="inspector-k">Books GL Balance</span>
-                  <span className="inspector-v money">{formatMoney(reconReport.books_balance)}</span>
-                  <span className="inspector-k">Reconciliation Difference</span>
-                  <span
-                    className={`inspector-v money ${
-                      Math.abs(parseDecimal(reconReport.reconciliation_difference)) < 0.01
-                        ? "money-pos"
-                        : "money-neg"
-                    }`}
-                    style={{ fontWeight: 700 }}
-                  >
-                    {formatMoney(reconReport.reconciliation_difference)}
-                  </span>
-                  <span className="inspector-k">Unmatched Statement Lines</span>
-                  <span className="inspector-v mono">{reconReport.unmatched_count}</span>
-                  <span className="inspector-k">Outstanding Book Items</span>
-                  <span className="inspector-v mono">{reconReport.outstanding_count}</span>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       </DrawerModal>
     </>

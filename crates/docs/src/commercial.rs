@@ -8,7 +8,7 @@ use bomcad_books::finance_service::open_books_workspace;
 use bomcad_books::{
     BooksWorkspace, PaperReconcileHistoryRequest, PaperReconcileStatusRequest,
     ReconcileStatusRequest, build_voucher_check_doc, company_branding_from_workspace,
-    render_estimate_pdf,
+    check_number_from_reference, render_estimate_pdf,
     de_opt_decimal_flex, list_accounts, list_checks, list_receipts, list_statement_lines,
     list_vendor_bills, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
 };
@@ -383,13 +383,13 @@ pub fn render_bank_reconciliation(
     let explicit_opening = req.statement_beginning_balance.or(matched_opening);
 
     let imported_lines = list_statement_lines(&ws, &acct_code).unwrap_or_default();
-    let has_imported_matched = imported_lines.iter().any(|l| {
-        !l.removed && !l.pending && l.date <= statement_date && l.matched_journal_id.is_some()
-    });
+    let has_imported_lines = imported_lines
+        .iter()
+        .any(|line| !line.removed && !line.pending && line.date <= statement_date);
     let use_imported_statement = explicit_ending.is_none()
         && req.reconciliation_id.is_none()
         && matched_recon_id.is_none()
-        && has_imported_matched;
+        && has_imported_lines;
 
     let doc = if use_imported_statement {
         let accts = list_accounts(&ws, statement_date)?;
@@ -456,7 +456,10 @@ pub fn render_bank_reconciliation(
                         &o.reference,
                     ),
                     amount: o.signed_impact,
-                    check_number: check_no_by_je.get(&o.journal_entry_id).cloned(),
+                    check_number: check_no_by_je
+                        .get(&o.journal_entry_id)
+                        .cloned()
+                        .or_else(|| check_number_from_reference(&o.reference)),
                 }
             })
             .collect();
@@ -503,7 +506,7 @@ pub fn render_bank_reconciliation(
             PaperReconcileStatusRequest {
                 account_code: acct_code.clone(),
                 statement_date,
-                ending_balance: explicit_ending.unwrap_or(Decimal::ZERO),
+                ending_balance: explicit_ending,
                 opening_balance: explicit_opening,
             },
         )?;
@@ -535,7 +538,10 @@ pub fn render_bank_reconciliation(
                     &ref_str,
                 ),
                 amount: entry.amount,
-                check_number: check_no_by_je.get(&entry.journal_entry_id).cloned(),
+                check_number: check_no_by_je
+                    .get(&entry.journal_entry_id)
+                    .cloned()
+                    .or_else(|| check_number_from_reference(&entry.reference)),
             };
             if entry.cleared {
                 if entry.amount >= Decimal::ZERO {
@@ -566,8 +572,7 @@ pub fn render_bank_reconciliation(
             .or(matched_recon_id.clone())
             .unwrap_or_else(|| format!("RECON-{}-{statement_date}", report.account_code.as_str()));
 
-        let missing_statement =
-            explicit_ending.is_none() && matched_recon_id.is_none() && !report.is_completed;
+        let missing_statement = report.ending_balance.is_none();
 
         let notes = if missing_statement {
             Vec::new()
@@ -581,7 +586,7 @@ pub fn render_bank_reconciliation(
         } else {
             vec![format!(
                 "In-progress paper-statement reconciliation (current difference: {} {}).",
-                report.difference,
+                report.difference.unwrap_or_default(),
                 ws.currency()
             )]
         };
@@ -600,7 +605,7 @@ pub fn render_bank_reconciliation(
             currency: ws.currency(),
             statement_on_file: !missing_statement,
             statement_beginning_balance: report.opening_cleared_balance,
-            statement_ending_balance: report.ending_balance,
+            statement_ending_balance: report.ending_balance.unwrap_or_default(),
             cleared_deposits,
             cleared_payments,
             uncleared_items,

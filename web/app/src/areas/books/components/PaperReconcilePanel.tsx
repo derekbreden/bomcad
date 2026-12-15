@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Lock,
@@ -23,6 +23,7 @@ import type {
 import { formatCheckbookRef } from "./booksExportUtils";
 import { PREVIEW_CHECKBOOK_ENTRIES } from "./CheckbookActionModals";
 import { resolveRegisterPayeeAndMemo } from "./checkbookRecords";
+import { statementAmount } from "./statementAmount";
 import { LoadErrorBanner } from "./LoadErrorBanner";
 
 type PaperReconcileEntryWithHuman = PaperReconcileEntryDto & {
@@ -45,7 +46,7 @@ export function PaperReconcilePanel({
   const { activeTenant, activeTenantObj, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } =
     useAppState();
   const caps = useCapabilities();
-  const canMutateRecon = caps.can_post_journal || caps.can_close_period;
+  const canMutateRecon = caps.can_post_journal;
   const queryClient = useQueryClient();
   const companyCode = activeTenantObj?.companies?.[0];
   const isLiability =
@@ -60,9 +61,6 @@ export function PaperReconcilePanel({
   const [endingBalance, setEndingBalance] = useState("");
   const [openingBalance, setOpeningBalance] = useState("");
 
-  useEffect(() => {
-    setEndingBalance("");
-  }, [accountCode]);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
@@ -75,8 +73,9 @@ export function PaperReconcilePanel({
   const [previewCompleted, setPreviewCompleted] = useState(false);
   const [previewHistory, setPreviewHistory] = useState<PaperReconcileHistoryItem[]>([]);
 
-  const hasEndingBalance = endingBalance.trim() !== "";
-  const endingBalNum = hasEndingBalance ? parseDecimal(endingBalance) : 0;
+  const ending = statementAmount(endingBalance);
+  const opening = statementAmount(openingBalance);
+  const invalid = (!!endingBalance.trim() && !ending) || (!!openingBalance.trim() && !opening);
 
   const statusQuery = useQuery({
     queryKey: [
@@ -92,10 +91,8 @@ export function PaperReconcilePanel({
         company: companyCode,
         account_code: accountCode,
         statement_date: statementDate,
-        ending_balance: endingBalNum.toFixed(2),
-        ...(openingBalance.trim() !== ""
-          ? { opening_balance: parseDecimal(openingBalance).toFixed(2) }
-          : {}),
+        ending_balance: ending ?? undefined,
+        opening_balance: opening ?? undefined,
       }),
     enabled: liveAuthenticated && Boolean(accountCode) && Boolean(statementDate),
     retry: false,
@@ -119,7 +116,7 @@ export function PaperReconcilePanel({
       return statusQuery.data ?? null;
     }
     const baseEntries = PREVIEW_CHECKBOOK_ENTRIES[accountCode] ?? PREVIEW_CHECKBOOK_ENTRIES["1100"] ?? [];
-    const opening = parseDecimal(openingBalance || "144322.40");
+    const previewOpening = parseDecimal(opening ?? "144322.40");
     const allEntries: PaperReconcileEntryDto[] = baseEntries.map((e) => ({
       journal_entry_id: e.id,
       date: e.date,
@@ -131,24 +128,24 @@ export function PaperReconcilePanel({
     const clearedSum = allEntries
       .filter((e) => e.cleared)
       .reduce((s, e) => s + parseDecimal(e.amount), 0);
-    const clearedBal = opening + clearedSum;
-    const diff = Math.round((endingBalNum - clearedBal) * 100) / 100;
+    const clearedBal = previewOpening + clearedSum;
+    const diff = ending === null ? null : Math.round((parseDecimal(ending) - clearedBal) * 100) / 100;
     return {
       account_code: accountCode,
       account_name: accountName,
       statement_date: statementDate,
-      opening_cleared_balance: opening.toFixed(2),
-      ending_balance: endingBalNum.toFixed(2),
+      opening_cleared_balance: previewOpening.toFixed(2),
+      ending_balance: ending,
       cleared_entries_total: clearedSum.toFixed(2),
       cleared_balance: clearedBal.toFixed(2),
-      difference: diff.toFixed(2),
-      books_balance: (opening + allEntries.reduce((s, e) => s + parseDecimal(e.amount), 0)).toFixed(2),
+      difference: diff?.toFixed(2) ?? null,
+      books_balance: (previewOpening + allEntries.reduce((s, e) => s + parseDecimal(e.amount), 0)).toFixed(2),
       cleared_entry_ids: previewClearedIds,
       uncleared_entries: allEntries.filter((e) => !e.cleared),
       all_entries: allEntries,
-      is_balanced: Math.abs(diff) < 0.005,
+      is_balanced: diff === 0,
       is_completed: previewCompleted,
-      status: previewCompleted ? "completed" : Math.abs(diff) < 0.005 ? "ready" : "in_progress",
+      status: previewCompleted ? "completed" : diff === 0 ? "ready" : "in_progress",
       reconciliation_id: previewCompleted ? `PAPER-${accountCode}-${statementDate}` : undefined,
     };
   }, [
@@ -157,8 +154,8 @@ export function PaperReconcilePanel({
     accountCode,
     accountName,
     statementDate,
-    endingBalNum,
-    openingBalance,
+    ending,
+    opening,
     previewClearedIds,
     previewCompleted,
   ]);
@@ -184,7 +181,7 @@ export function PaperReconcilePanel({
         statement_date: statementDate,
         journal_entry_id: entry.journal_entry_id,
         cleared: nextCleared,
-        ending_balance: endingBalNum.toFixed(2),
+        ending_balance: ending ?? undefined,
       });
       await queryClient.invalidateQueries({
         queryKey: ["paper-reconcile-status", activeTenant, accountCode],
@@ -197,7 +194,8 @@ export function PaperReconcilePanel({
   };
 
   const handleComplete = async () => {
-    if (!canComplete || !report) return;
+    if (!canComplete || !report?.ending_balance) return;
+    const balance = report.ending_balance;
 
     if (!isLiveServerConnected) {
       const reconId = `PAPER-${accountCode}-${statementDate.replace(/-/g, "")}`;
@@ -209,7 +207,7 @@ export function PaperReconcilePanel({
           account_name: accountName,
           statement_date: statementDate,
           opening_cleared_balance: report.opening_cleared_balance,
-          ending_balance: report.ending_balance,
+          ending_balance: balance,
           cleared_balance: report.cleared_balance,
           cleared_count: report.cleared_entry_ids.length,
           cleared_entry_ids: report.cleared_entry_ids,
@@ -235,10 +233,8 @@ export function PaperReconcilePanel({
         reconciliation_id: reconId,
         account_code: accountCode,
         statement_date: statementDate,
-        ending_balance: hasEndingBalance ? endingBalNum.toFixed(2) : report.ending_balance,
-        ...(openingBalance.trim() !== ""
-          ? { opening_balance: parseDecimal(openingBalance).toFixed(2) }
-          : {}),
+        ending_balance: balance,
+        opening_balance: opening ?? undefined,
         cleared_entry_ids: report.cleared_entry_ids,
       });
       await Promise.all([
@@ -265,12 +261,7 @@ export function PaperReconcilePanel({
     reconciliation_id?: string;
   }) => {
     const targetDate = override?.statement_date ?? statementDate;
-    const targetEnding =
-      override?.statement_ending_balance !== undefined
-        ? override.statement_ending_balance
-        : hasEndingBalance
-          ? endingBalNum.toFixed(2)
-          : undefined;
+    const targetEnding = override?.statement_ending_balance ?? ending ?? undefined;
     const targetReconId = override?.reconciliation_id ?? report?.reconciliation_id;
 
     if (!isLiveServerConnected) {
@@ -284,7 +275,8 @@ export function PaperReconcilePanel({
         company: companyCode,
         account_code: accountCode,
         statement_date: targetDate,
-        ...(targetEnding !== undefined ? { statement_ending_balance: targetEnding } : {}),
+        statement_ending_balance: targetEnding,
+        statement_beginning_balance: override ? undefined : opening ?? undefined,
         ...(targetReconId ? { reconciliation_id: targetReconId } : {}),
       });
       triggerBlobDownload(
@@ -321,7 +313,7 @@ export function PaperReconcilePanel({
       await bomcadApi.reopenPaperReconcile(
         activeTenant,
         item.reconciliation_id,
-        "Reopened from Paper Statement Reconcile to adjust cleared items",
+        "Adjust cleared items",
         companyCode,
       );
       await Promise.all([
@@ -341,16 +333,9 @@ export function PaperReconcilePanel({
     }
   };
 
-  const diffNum = report ? parseDecimal(report.difference) : 0;
-  const hasServerProvidedEnding =
-    report != null && Math.abs(parseDecimal(report.ending_balance)) >= 0.005;
-  const showPendingEndingPrompt =
-    !hasEndingBalance && !report?.is_completed && !hasServerProvidedEnding;
-  const isBalanced =
-    report && !showPendingEndingPrompt
-      ? report.is_balanced || Math.abs(diffNum) < 0.005
-      : false;
-  const canComplete = Boolean(report && !report.is_completed && isBalanced);
+  const showPendingEndingPrompt = invalid || report?.ending_balance == null;
+  const isBalanced = !showPendingEndingPrompt && report?.is_balanced === true;
+  const canComplete = isBalanced && !report.is_completed && !togglingId && !statusQuery.error && !statusQuery.isFetching;
   const entries = report?.all_entries ?? [];
   const clearedCount = entries.filter((e) => e.cleared).length;
 
@@ -386,7 +371,11 @@ export function PaperReconcilePanel({
                 className="input mono"
                 style={{ width: 132, height: 28, padding: "2px 6px", fontSize: 12 }}
                 value={statementDate}
-                onChange={(e) => setStatementDate(e.target.value)}
+                onChange={(e) => {
+                  setStatementDate(e.target.value);
+                  setOpeningBalance("");
+                  setEndingBalance("");
+                }}
                 data-testid="paper-recon-date-input"
               />
             </div>
@@ -401,8 +390,9 @@ export function PaperReconcilePanel({
                 id="paper-recon-ending"
                 className="input mono num"
                 style={{ width: 114, height: 28, padding: "2px 8px", fontSize: 12 }}
-                placeholder="0.00"
-                value={endingBalance}
+                inputMode="decimal"
+                disabled={report?.is_completed}
+                value={report?.is_completed ? report.ending_balance ?? "" : endingBalance}
                 onChange={(e) => setEndingBalance(e.target.value)}
                 data-testid="paper-recon-ending-input"
               />
@@ -419,7 +409,9 @@ export function PaperReconcilePanel({
                 className="input mono num"
                 style={{ width: 114, height: 28, padding: "2px 8px", fontSize: 12 }}
                 placeholder={report?.opening_cleared_balance ?? "Auto"}
-                value={openingBalance}
+                inputMode="decimal"
+                disabled={report?.is_completed}
+                value={report?.is_completed ? report.opening_cleared_balance : openingBalance}
                 onChange={(e) => setOpeningBalance(e.target.value)}
               />
             </div>
@@ -430,7 +422,7 @@ export function PaperReconcilePanel({
               type="button"
               className="btn"
               style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
-              disabled={downloadingPdf || !accountCode}
+              disabled={downloadingPdf || !accountCode || invalid || !statementDate}
               onClick={() => void handleDownloadPdf()}
               data-testid="paper-reconcile-pdf-btn"
               title={`Print or download reconciliation PDF for ${accountCode} ${accountName}`}
@@ -468,6 +460,7 @@ export function PaperReconcilePanel({
           </div>
         </div>
 
+        {invalid && <div className="banner banner-error" role="alert">Enter balances in dollars and cents.</div>}
         {liveAuthenticated && statusQuery.error && (
           <div className="card-body">
             <LoadErrorBanner
@@ -508,8 +501,10 @@ export function PaperReconcilePanel({
                 {showPendingEndingPrompt ? "—" : formatMoney(report.difference)}
               </div>
               <div className="books-recon-note">
-                {showPendingEndingPrompt
-                  ? "Enter the statement's ending balance"
+                {report.is_completed
+                  ? "Reconciled"
+                  : showPendingEndingPrompt
+                    ? "Enter the statement's ending balance"
                   : isBalanced
                     ? "Ready to finish"
                     : "Check off items until this is $0.00"}

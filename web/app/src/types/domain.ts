@@ -1748,6 +1748,9 @@ export interface CreateQualityGaugeRequest {
 }
 
 export interface QualityCharacteristicDto {
+  unit?: string;
+  drawing_zone?: string;
+  kind?: string;
   id: string;
   label: string;
   nominal_mm: string | number;
@@ -1764,6 +1767,15 @@ export interface QualityPlanDto {
   [key: string]: unknown;
 }
 
+export interface QualityCertificateDto {
+  ready: boolean;
+  reason: string | null;
+  code: string | null;
+  drawing_plan: QualityPlanDto | null;
+  measurement_count: number;
+  open_ncr_id: string | null;
+}
+
 export interface CreateQualityPlanRequest {
   company?: string;
   plant?: string;
@@ -1777,6 +1789,10 @@ export interface CreateQualityPlanRequest {
 }
 
 export interface QualityMeasurementDto {
+  label?: string;
+  nominal_mm?: string;
+  tol_plus_mm?: string;
+  tol_minus_mm?: string;
   characteristic_id: string;
   gauge_id: string;
   measured_value: string | number;
@@ -1798,6 +1814,8 @@ export interface QualityInspectionDto {
 }
 
 export interface CreateQualityInspectionRequest {
+  company?: string;
+  plant?: string;
   inspection_id?: string;
   plan_id: string;
   work_order_id: string;
@@ -2691,7 +2709,7 @@ export interface PaperReconcileStatusRequest {
   company?: string;
   account_code: string;
   statement_date: string;
-  ending_balance: string | number;
+  ending_balance?: string | number;
   opening_balance?: string | number;
 }
 
@@ -2709,10 +2727,10 @@ export interface PaperReconcileStatusReport {
   account_name: string;
   statement_date: string;
   opening_cleared_balance: string;
-  ending_balance: string;
+  ending_balance: string | null;
   cleared_entries_total: string;
   cleared_balance: string;
-  difference: string;
+  difference: string | null;
   books_balance: string;
   cleared_entry_ids: string[];
   uncleared_entries: PaperReconcileEntryDto[];

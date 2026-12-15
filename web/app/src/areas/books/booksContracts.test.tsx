@@ -139,6 +139,80 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     URL.revokeObjectURL = origRevokeObjectUrl;
   });
 
+  it("shows the saved statement and keeps unmatched items open even if their amounts cancel", async () => {
+    const requests: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).endsWith("/books/op/books.reconcile.status")) return jsonResp({ ok: true, data: {} });
+      const params = JSON.parse(String(init?.body));
+      requests.push(params);
+      const offsetting = params.account_code === "2050";
+      return jsonResp({ ok: true, data: {
+        statement_opening: "42800.00", statement_closing: offsetting ? "42800.00" : "46760.85",
+        books_balance: "58754.05", cleared_balance: "42800.00",
+        reconciliation_difference: offsetting ? "0.00" : "-3960.85",
+        unmatched_statement_lines: [{}, {}, {}, {}], outstanding_book_items: [],
+        modified_cleared_warnings: [], is_reconciled: false, status: "unreconciled",
+      } });
+    });
+    renderLiveView("cedar-ridge", "ag_farm", <BankingReconView />);
+    fireEvent.click(screen.getByTestId("tab-bank-feed-recon"));
+    const bar = await screen.findByTestId("banking-reconcile-summary-bar");
+    await waitFor(() => expect(bar).toHaveTextContent("4 transactions to match"));
+    expect(bar).toHaveTextContent("-$3,960.85");
+    expect(requests[0]).toEqual({ account_code: "1100", cutoff_date: expect.any(String) });
+    fireEvent.click(within(bar).getByRole("button"));
+    expect(screen.getByLabelText("Starting balance")).toHaveValue("42800.00");
+    expect(screen.getByLabelText("Ending balance")).toHaveValue("46760.85");
+    expect(screen.getByTestId("confirm-lock-reconciliation-btn")).toBeDisabled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.change(screen.getByTestId("banking-account-select"), { target: { value: "2050" } });
+    await waitFor(() => expect(screen.getByTestId("banking-reconcile-summary-bar")).toHaveTextContent("$0.00"));
+    fireEvent.click(screen.getByRole("button", { name: "Review statement" }));
+    expect(screen.getByTestId("banking-reconcile-drawer")).toHaveTextContent("4 transactions to match");
+    expect(screen.getByTestId("confirm-lock-reconciliation-btn")).toBeDisabled();
+  });
+
+  it("requires real balances and keeps a rejected close inside the statement drawer", async () => {
+    const closes: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/books/op/books.reconcile.complete")) {
+        closes.push(JSON.parse(String(init?.body)));
+        return jsonResp({ error: { message: "An entry changed. Check your matches." } }, 422);
+      }
+      if (!String(input).endsWith("/books/op/books.reconcile.status")) return jsonResp({ ok: true, data: {} });
+      const params = JSON.parse(String(init?.body));
+      const ready = !!params.statement_opening && !!params.statement_closing;
+      return jsonResp({ ok: true, data: {
+        statement_opening: params.statement_opening ?? "0", statement_closing: params.statement_closing ?? "0",
+        cleared_balance: "0", books_balance: "0", reconciliation_difference: "0",
+        unmatched_statement_lines: [], outstanding_book_items: [], modified_cleared_warnings: [],
+        is_reconciled: ready, status: ready ? "ready_to_lock" : "missing_statement",
+      } });
+    });
+    renderLiveView("cedar-ridge", "ag_farm", <BankingReconView />);
+    fireEvent.click(screen.getByTestId("tab-bank-feed-recon"));
+    await screen.findByText("Enter statement balances");
+    expect(screen.getByTestId("banking-reconcile-summary-bar")).not.toHaveTextContent("$0.00");
+    fireEvent.click(screen.getByRole("button", { name: "Review statement" }));
+    const lock = screen.getByTestId("confirm-lock-reconciliation-btn");
+    expect(lock).toBeDisabled();
+    const starting = screen.getByLabelText("Starting balance");
+    expect(starting).toHaveValue("");
+    fireEvent.change(starting, { target: { value: "$1,235.00" } });
+    fireEvent.change(screen.getByLabelText("Ending balance"), { target: { value: "bad" } });
+    expect(lock).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Ending balance"), { target: { value: "0" } });
+    await waitFor(() => expect(lock).toBeEnabled());
+    fireEvent.click(lock);
+    const drawer = screen.getByTestId("banking-reconcile-drawer");
+    expect(await within(drawer).findByRole("alert")).toHaveTextContent("An entry changed. Check your matches.");
+    expect(closes[0]).toMatchObject({ statement_opening: "1235.00", statement_closing: "0.00" });
+    fireEvent.change(screen.getByLabelText("Statement date"), { target: { value: "2025-03-31" } });
+    await within(drawer).findByText("Enter statement balances");
+    expect(starting).toHaveValue("");
+    expect(lock).toBeDisabled();
+  });
+
   it("BankingReconView switches accounts (2050/2310), imports with format+raw_content+source_label (NOT content_base64), and sends line_id on match/unmatch", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -257,7 +331,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     expect(importReq.body as Record<string, unknown>).not.toHaveProperty("filename");
 
     // Match line -> sends `line_id` (NOT `statement_line_id`)
-    fireEvent.click(screen.getByRole("button", { name: /^Match Rule$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Match$/i }));
     const matchModal = await screen.findByTestId("banking-match-modal");
     fireEvent.click(within(matchModal).getByTestId("banking-match-confirm-btn"));
 

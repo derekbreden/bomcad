@@ -2514,9 +2514,7 @@ pub fn reconciliation_status(
     })
 }
 
-/// Completes and locks an account reconciliation (Checking, Savings, Credit Card, Operating LOC `2310`,
-/// or Loans `2500`) only when `reconciliation_difference == 0.00` and zero unmatched statement lines
-/// exist through `cutoff_date`.
+/// Lock only a statement whose cleared items and outstanding entries explain the books.
 pub fn complete_reconciliation(
     ws: &BooksWorkspace,
     req: CompleteReconciliationRequest,
@@ -2534,13 +2532,25 @@ pub fn complete_reconciliation(
         },
     )?;
     if !report.is_reconciled {
+        let count = report.unmatched_statement_lines.len();
+        let reason = if let Some(warning) = report.modified_cleared_warnings.first() {
+            warning.clone()
+        } else if count > 0 {
+            let items = if count == 1 { "transaction" } else { "transactions" };
+            format!("Match the remaining {count} bank {items} before finishing.")
+        } else if !report.reconciliation_difference.is_zero() {
+            format!(
+                "The cleared balance differs from the statement by {} {}.",
+                fmt_money_2(report.reconciliation_difference.abs()),
+                ws.currency()
+            )
+        } else {
+            "The outstanding entries do not explain the difference between the books and the statement.".into()
+        };
         return Err(ErpError::Validation(format!(
-            "cannot complete reconciliation for account '{}' as of {}: reconciliation_difference={}, books_minus_statement={}, unmatched_lines={}",
+            "Account {} is still open through {}. {reason}",
             report.account_code.as_str(),
             req.cutoff_date,
-            report.reconciliation_difference,
-            report.books_minus_statement,
-            report.unmatched_statement_lines.len()
         )));
     }
     if req.reconciliation_id.trim().is_empty() {
@@ -2646,8 +2656,8 @@ pub struct PaperReconcileStatusRequest {
     pub account_code: String,
     #[serde(alias = "cutoff_date")]
     pub statement_date: NaiveDate,
-    #[serde(alias = "statement_closing", deserialize_with = "de_decimal_flex")]
-    pub ending_balance: Decimal,
+    #[serde(default, alias = "statement_closing", deserialize_with = "de_opt_decimal_flex")]
+    pub ending_balance: Option<Decimal>,
     #[serde(
         default,
         alias = "statement_opening",
@@ -2680,15 +2690,15 @@ pub struct PaperReconcileStatusReport {
     pub statement_date: NaiveDate,
     #[serde(with = "rust_decimal::serde::str")]
     pub opening_cleared_balance: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub ending_balance: Decimal,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub ending_balance: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub cleared_entries_total: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub cleared_balance: Decimal,
     /// `ending_balance - cleared_balance` (must be `0.00` to complete reconciliation).
-    #[serde(with = "rust_decimal::serde::str")]
-    pub difference: Decimal,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub difference: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::str")]
     pub books_balance: Decimal,
     pub cleared_entry_ids: Vec<String>,
@@ -2959,10 +2969,10 @@ fn paper_reconcile_baseline(
         }
     }
 
-    let opening_cleared = if let Some(exp) = explicit_opening {
-        round_ccy(exp, ccy)
-    } else if let Some(ref done) = current_completed {
+    let opening_cleared = if let Some(ref done) = current_completed {
         done.opening_cleared_balance
+    } else if let Some(exp) = explicit_opening {
+        round_ccy(exp, ccy)
     } else if let Some((_, prev_ending)) = latest_prior {
         prev_ending
     } else {
@@ -2999,7 +3009,6 @@ pub fn paper_reconcile_status(
     }
 
     let ccy = ws.currency();
-    let ending_balance = round_ccy(req.ending_balance, ccy);
     let engine = build_finance_engine(ws)?;
     let tb = engine.trial_balance(ws.store(), ws.company(), req.statement_date)?;
     let books_balance = match acct.account_type {
@@ -3029,6 +3038,10 @@ pub fn paper_reconcile_status(
         req.opening_balance,
     )?;
 
+    let ending_balance = current_completed
+        .as_ref()
+        .map(|done| done.ending_balance)
+        .or_else(|| req.ending_balance.map(|balance| round_ccy(balance, ccy)));
     let active_cleared_set: BTreeSet<String> = match &current_completed {
         Some(done) => done.cleared_entry_ids.iter().cloned().collect(),
         None => paper_state.session_cleared.clone(),
@@ -3086,11 +3099,13 @@ pub fn paper_reconcile_status(
     }
 
     let cleared_balance = round_ccy(opening_cleared_balance + cleared_entries_total, ccy);
-    let difference = normalize_zero(round_ccy(ending_balance - cleared_balance, ccy));
-    let is_balanced = difference.is_zero();
+    let difference = ending_balance.map(|balance| normalize_zero(round_ccy(balance - cleared_balance, ccy)));
+    let is_balanced = difference == Some(Decimal::ZERO);
     let is_completed = current_completed.is_some();
     let status = if is_completed {
         "completed".to_string()
+    } else if ending_balance.is_none() {
+        "missing_ending_balance".to_string()
     } else if is_balanced {
         "ready_to_complete".to_string()
     } else {
@@ -3286,7 +3301,7 @@ pub fn paper_reconcile_complete(
                 PaperReconcileStatusRequest {
                     account_code: req.account_code,
                     statement_date: req.statement_date,
-                    ending_balance,
+                    ending_balance: Some(ending_balance),
                     opening_balance: Some(done.opening_cleared_balance),
                 },
             );
@@ -3382,7 +3397,7 @@ pub fn paper_reconcile_complete(
         PaperReconcileStatusRequest {
             account_code: req.account_code,
             statement_date: req.statement_date,
-            ending_balance,
+            ending_balance: Some(ending_balance),
             opening_balance: Some(opening_cleared_balance),
         },
     )
@@ -5668,6 +5683,17 @@ DATA:OFXSGML
         )
         .unwrap();
         assert!(completed.is_completed);
+        let revisited = paper_reconcile_status(
+            &ws,
+            PaperReconcileStatusRequest {
+                account_code: "1100".into(),
+                statement_date: d(2026, 6, 30),
+                ending_balance: None,
+                opening_balance: Some(Decimal::ZERO),
+            },
+        )
+        .unwrap();
+        assert_eq!(revisited, completed);
 
         let cleared_list = list_checks(&ws).unwrap();
         assert_eq!(cleared_list.len(), 1);
