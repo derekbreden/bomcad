@@ -99,25 +99,15 @@ pub struct ComponentAtpLine {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PlantAtpSummary {
-    pub plant_id: String,
-    pub plant_name: String,
-    pub all_components_in_stock: bool,
-    pub missing_components_count: usize,
-    pub bottleneck_lead_time_days: u32,
-    pub total_lead_time_days: u32,
-    pub estimated_ship_date: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct ConfiguratorComponentAtp {
     pub per_component: Vec<ComponentAtpLine>,
-    pub per_plant_summary: Vec<PlantAtpSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recommended_plant_id: Option<String>,
-    pub earliest_ship_date: String,
+    pub production_plant_id: String,
+    pub production_plant_name: String,
+    pub estimated_ship_date: Option<String>,
     pub all_components_available: bool,
-    pub total_lead_time_days: u32,
+    pub material_lead_time_days: Option<u32>,
+    pub total_lead_time_days: Option<u32>,
+    pub quote_note: String,
     pub shop_lead_time_days: u32,
     pub routing_hours: String,
     pub custom_lead_time_delta_days: i64,
@@ -145,8 +135,6 @@ pub(crate) struct LiveConfigurationOutcome {
     pub unit_price: Decimal,
     pub extended_price: Decimal,
     pub extended_cost: Decimal,
-    pub lead_days: u32,
-    pub shop_lead_days: u32,
     pub file_id: Option<String>,
     pub mesh_url: Option<String>,
     pub cad_file_id: Option<String>,
@@ -190,8 +178,8 @@ impl LiveConfigurationOutcome {
             "selling_price": &self.pricing.list_price,
             "extended_cost": self.extended_cost.to_string(),
             "margin_pct": self.pricing.margin_percent.to_string(),
-            "lead_days": self.lead_days,
-            "shop_lead_days": self.shop_lead_days,
+            "lead_days": self.component_atp.total_lead_time_days,
+            "shop_lead_days": self.component_atp.shop_lead_time_days,
             "file_id": &self.file_id,
             "mesh_url": &self.mesh_url,
             "cad_file_id": &self.cad_file_id,
@@ -549,13 +537,11 @@ fn compute_configurator_component_atp(
             .entry(pos.key.plant.clone())
             .or_insert_with(|| pos.key.plant.as_str().to_string());
     }
-    if plant_names.is_empty() {
-        let fallback_pid = custom_family
-            .map(|f| f.plant.clone())
-            .unwrap_or_else(|| PlantId::new("US-01"));
-        let label = fallback_pid.as_str().to_string();
-        plant_names.insert(fallback_pid, label);
-    }
+    let plant = &routing.plant;
+    let production_plant_name = plant_names
+        .entry(plant.clone())
+        .or_insert_with(|| plant.as_str().to_string())
+        .clone();
 
     let mut items_by_id: BTreeMap<String, &ItemRecord> = BTreeMap::new();
     let mut items_by_sku: BTreeMap<String, &ItemRecord> = BTreeMap::new();
@@ -603,117 +589,85 @@ fn compute_configurator_component_atp(
         }
     }
 
-    let mut stock_by_component = Vec::with_capacity(bom_lines.len());
-    let mut plant_avail_matrix: BTreeMap<&str, Vec<(Decimal, Decimal, u32)>> = BTreeMap::new();
     let mut remaining = BTreeMap::new();
+    let mut per_component = Vec::with_capacity(bom_lines.len());
+    let mut material_lead_time_days = Some(0);
     for line in bom_lines {
-        let required_qty = (line.qty.value * qty).normalize();
-        let item_opt = items_by_id
+        let required = (line.qty.value * qty).normalize();
+        let item = items_by_id
             .get(line.part_id.as_str())
             .or_else(|| items_by_sku.get(&line.part_id.as_str().to_ascii_uppercase()))
             .copied();
-
-        let mut stock_by_plant: Vec<ComponentPlantStock> = Vec::with_capacity(plant_names.len());
+        let part = item.map_or(&line.part_id, |it| &it.id);
+        let mut stock_by_plant = Vec::with_capacity(plant_names.len());
+        let mut available = Decimal::ZERO;
         for pid in plant_names.keys() {
-            let sum = ledger.summary_filtered(&line.part_id, Some(pid), None);
+            let sum = ledger.summary_filtered(part, Some(pid), None);
             let balance = remaining
-                .entry((pid, &line.part_id))
+                .entry((pid, part))
                 .or_insert_with(|| sum.available.max(Decimal::ZERO));
-            let avail = *balance;
-            *balance = (avail - required_qty).max(Decimal::ZERO);
-            let lead = resolve_item_lead_time_days(item_opt, Some(pid), line.lead_time_days);
-            plant_avail_matrix
-                .entry(pid.as_str())
-                .or_default()
-                .push((required_qty, avail, lead));
+            if pid == plant {
+                available = *balance;
+            }
             stock_by_plant.push(ComponentPlantStock {
                 plant_id: pid.as_str().to_string(),
                 unrestricted: sum.unrestricted.max(Decimal::ZERO).normalize().to_string(),
-                available: avail.normalize().to_string(),
+                available: balance.normalize().to_string(),
             });
+            *balance = (*balance - required).max(Decimal::ZERO);
         }
-        stock_by_component.push(stock_by_plant);
-    }
-
-    let mut per_plant_summary: Vec<PlantAtpSummary> = Vec::with_capacity(plant_names.len());
-    for (pid, pname) in &plant_names {
-        let entries = plant_avail_matrix
-            .get(pid.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut missing_components_count = 0usize;
-        let mut bottleneck_lead_time_days = 0u32;
-        for &(req_q, avail_q, lt_days) in entries {
-            if avail_q < req_q {
-                missing_components_count += 1;
-                if lt_days > bottleneck_lead_time_days {
-                    bottleneck_lead_time_days = lt_days;
-                }
-            }
+        let short = (required - available).max(Decimal::ZERO).normalize();
+        let item_lead_time_days = resolve_item_lead_time_days(item, plant, line.lead_time_days);
+        if !short.is_zero() {
+            material_lead_time_days = material_lead_time_days
+                .filter(|_| item_lead_time_days > 0)
+                .map(|days| days.max(item_lead_time_days));
         }
-        let all_components_in_stock = missing_components_count == 0;
-        let plant_total_days = (i64::from(bottleneck_lead_time_days)
-            + i64::from(shop_lead_time_days)
-            + custom_lead_time_delta_days)
-            .max(0) as u32;
-        let estimated_ship_date = (today + Duration::days(i64::from(plant_total_days)))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        per_plant_summary.push(PlantAtpSummary {
-            plant_id: pid.as_str().to_string(),
-            plant_name: pname.clone(),
-            all_components_in_stock,
-            missing_components_count,
-            bottleneck_lead_time_days,
-            total_lead_time_days: plant_total_days,
-            estimated_ship_date,
+        per_component.push(ComponentAtpLine {
+            part_id: line.part_id.as_str().to_string(),
+            description: line.description.clone(),
+            required_qty: required.to_string(),
+            stock_by_plant,
+            available_at_plant: available.normalize().to_string(),
+            shortage_qty: short.to_string(),
+            item_lead_time_days,
+            component_ready: short.is_zero(),
         });
     }
 
-    let recommended = per_plant_summary
-        .iter()
-        .min_by(|a, b| {
-            a.missing_components_count
-                .cmp(&b.missing_components_count)
-                .then_with(|| a.total_lead_time_days.cmp(&b.total_lead_time_days))
-                .then_with(|| a.plant_id.cmp(&b.plant_id))
-        })
-        .ok_or_else(|| WorkbenchError::Validation("Choose a plant to check stock.".into()))?;
-
-    let recommended_plant_id = Some(recommended.plant_id.clone());
-    let all_components_available = recommended.all_components_in_stock;
-    let total_lead_time_days = recommended.total_lead_time_days;
-    let earliest_ship_date = recommended.estimated_ship_date.clone();
-    let entries = plant_avail_matrix
-        .remove(recommended.plant_id.as_str())
-        .unwrap_or_default();
-    let per_component = bom_lines
-        .iter()
-        .zip(stock_by_component)
-        .zip(entries)
-        .map(|((line, stock_by_plant), (required, available, item_lead_time_days))| {
-            let short = (required - available).max(Decimal::ZERO).normalize();
-            ComponentAtpLine {
-                part_id: line.part_id.as_str().to_string(),
-                description: line.description.clone(),
-                required_qty: required.to_string(),
-                stock_by_plant,
-                available_at_plant: available.normalize().to_string(),
-                shortage_qty: short.to_string(),
-                item_lead_time_days,
-                component_ready: short.is_zero(),
-            }
-        })
-        .collect();
+    let all_components_available = per_component.iter().all(|line| line.component_ready);
+    let total_lead_time_days = material_lead_time_days.and_then(|days| {
+        let base = i64::from(days) + i64::from(shop_lead_time_days);
+        u32::try_from(base.saturating_add(custom_lead_time_delta_days).max(0)).ok()
+    });
+    let estimate = total_lead_time_days.and_then(|days| {
+        today.checked_add_signed(Duration::days(i64::from(days)))
+    });
+    let quote_note = match (total_lead_time_days, estimate) {
+        (Some(days), Some(date)) => {
+            let unit = if days == 1 { "day" } else { "days" };
+            let condition = if all_components_available {
+                "Production capacity must be confirmed."
+            } else {
+                "Shipment depends on receiving the missing components and confirming production capacity."
+            };
+            format!(
+                "Estimated lead time at {} is {days} calendar {unit} from order acceptance. For an order accepted {today}, estimated shipment is {date}. {condition}",
+                plant.as_str()
+            )
+        }
+        _ => format!("We need to confirm component availability at {} before estimating shipment.", plant.as_str()),
+    };
 
     Ok(ConfiguratorComponentAtp {
         per_component,
-        per_plant_summary,
-        recommended_plant_id,
-        earliest_ship_date,
+        production_plant_id: plant.as_str().to_string(),
+        production_plant_name,
+        estimated_ship_date: estimate.map(|date| date.to_string()),
         all_components_available,
+        material_lead_time_days,
         total_lead_time_days,
+        quote_note,
         shop_lead_time_days,
         routing_hours: routing_hours.to_string(),
         custom_lead_time_delta_days,
@@ -784,8 +738,6 @@ pub(crate) fn execute_live_configuration(
                     unit_price,
                     extended_price,
                     extended_cost,
-                    lead_days: component_atp.total_lead_time_days,
-                    shop_lead_days: component_atp.shop_lead_time_days,
                     file_id: cad_file_id.clone(),
                     mesh_url: cad_model_url.clone(),
                     cad_file_id,
@@ -890,8 +842,6 @@ pub(crate) fn execute_live_configuration(
                 unit_price,
                 extended_price,
                 extended_cost,
-                lead_days: component_atp.total_lead_time_days,
-                shop_lead_days: component_atp.shop_lead_time_days,
                 file_id,
                 mesh_url,
                 cad_file_id,
@@ -1221,7 +1171,7 @@ fn component_stock_at_other_plants_does_not_fill_a_local_shortage() {
         InventoryClass::Raw,
         Currency::USD,
     ));
-    for plant in ["P100", "P200"] {
+    for (plant, qty) in [("P100", 2), ("P200", 12)] {
         LedgerService::post_movement(
             &db,
             &Actor::system_admin("warehouse"),
@@ -1231,7 +1181,7 @@ fn component_stock_at_other_plants_does_not_fill_a_local_shortage() {
                 plant,
                 "MAIN",
                 "SPOOL",
-                Qty::each(2),
+                Qty::each(qty),
                 Decimal::ONE,
                 Utc::now().date_naive(),
                 format!("PO-{plant}"),
@@ -1266,7 +1216,7 @@ fn component_stock_at_other_plants_does_not_fill_a_local_shortage() {
     let result = compute_configurator_component_atp(
         &db,
         &CompanyCode::from("MH01"),
-        &[line],
+        std::slice::from_ref(&line),
         &routing,
         Decimal::from(3),
         None,
@@ -1275,8 +1225,19 @@ fn component_stock_at_other_plants_does_not_fill_a_local_shortage() {
     )
     .unwrap();
     assert!(!result.all_components_available);
-    assert_eq!(result.per_plant_summary.len(), 2);
+    assert_eq!(result.production_plant_id, "P100");
+    assert_eq!(result.per_component[0].stock_by_plant[1].available, "12");
     assert_eq!(result.per_component[0].available_at_plant, "2");
     assert_eq!(result.per_component[0].shortage_qty, "1");
-    assert_eq!(result.total_lead_time_days, 7);
+    assert_eq!(result.total_lead_time_days, Some(7));
+    assert!(result.quote_note.contains("P100 is 7 calendar days"));
+    assert!(result.quote_note.contains("receiving the missing components"));
+    assert!(result.quote_note.contains(result.estimated_ship_date.as_deref().unwrap()));
+    let untimed = ExplodedBomLine { lead_time_days: 0, ..line };
+    let pending = compute_configurator_component_atp(
+        &db, &CompanyCode::from("MH01"), &[untimed], &routing, Decimal::from(3), None, &solved, 2,
+    ).unwrap();
+    assert_eq!(pending.total_lead_time_days, None);
+    assert!(pending.estimated_ship_date.is_none());
+    assert!(pending.quote_note.contains("before estimating shipment"));
 }

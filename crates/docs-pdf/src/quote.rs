@@ -350,9 +350,13 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
         } => {
             doc.draw_section_heading("Scope & Estimate Breakdown");
             let with_units = lines.iter().any(|l| !l.unit.trim().is_empty());
-            let with_items = lines
-                .iter()
-                .any(|l| l.item_code.as_deref().is_some_and(|c| !c.trim().is_empty()));
+            let longest_code = lines.iter()
+                .filter_map(|line| line.item_code.as_deref())
+                .map(|code| code.trim().chars().count())
+                .max()
+                .unwrap_or(0);
+            let stack_items = matches!(data.kind, QuoteKind::Quotation(_)) && longest_code > 14;
+            let with_items = longest_code > 0 && !stack_items;
             let description_w = 206.0
                 + if with_units { 0.0 } else { 42.0 }
                 + if with_items { 0.0 } else { 76.0 };
@@ -360,7 +364,8 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             if with_items {
                 columns.push(TableColumn::new("Item", 76.0, Align::Left));
             }
-            columns.push(TableColumn::new("Description", description_w, Align::Left));
+            let heading = if stack_items { "Part / Description" } else { "Description" };
+            columns.push(TableColumn::new(heading, description_w, Align::Left));
             columns.push(TableColumn::new("Qty", 48.0, Align::Right));
             if with_units {
                 columns.push(TableColumn::new("Unit", 42.0, Align::Center));
@@ -379,7 +384,11 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                 if with_items {
                     cells.push(CellContent::Monospace(l.item_code.clone().unwrap_or_default()));
                 }
-                cells.push(CellContent::Text(l.description.clone()));
+                let description = match l.item_code.as_deref() {
+                    Some(code) if stack_items && !code.is_empty() => format!("{code}\n{}", l.description),
+                    _ => l.description.clone(),
+                };
+                cells.push(CellContent::Text(description));
                 cells.push(CellContent::Monospace(format_qty(l.quantity)));
                 if with_units {
                     cells.push(CellContent::Text(l.unit.clone()));

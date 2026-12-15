@@ -209,6 +209,45 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
 }
 
 #[test]
+fn configured_quote_keeps_the_full_part_number_with_its_options() {
+    let code = "MHC-VLV-CFG-24V-DC-280-SAE-8-CE5585";
+    let quote = QuotePdfDoc {
+        kind: QuoteKind::Quotation(crate::quote::QuoteState::Open),
+        quote_number: "QT-1".into(),
+        quote_date: nd(2026, 12, 15),
+        valid_until: None,
+        currency: Currency::USD,
+        branding: sample_branding("Hydraulic Controls"),
+        customer: sample_party("Northstar", "4820 W Greenfield Ave"),
+        service_or_property_address: None,
+        project_title: None,
+        payment_terms: None,
+        pricing: QuotePricing::LineItems {
+            lines: vec![QuoteLineItem {
+                line_no: 10,
+                item_code: Some(code.into()),
+                description: "Valve, Buna-N seal, 280 bar".into(),
+                quantity: d("4"),
+                unit: "ea".into(),
+                unit_price: d("590"),
+                taxable: false,
+            }],
+            tax_rate_pct: None,
+            tax_amount: Decimal::ZERO,
+            discount_amount: Decimal::ZERO,
+        },
+        scope_notes: vec![],
+        terms_and_conditions: vec![],
+        include_acceptance_signature: true,
+        page_size_a4: false,
+    };
+    let text = crate::page_text::page_text(&render_quote_pdf(&quote).unwrap());
+    assert!(text.contains(code));
+    assert!(text.contains("Buna-N seal, 280 bar"));
+    assert!(text.contains("2,360.00 USD"));
+}
+
+#[test]
 fn cnc_qty_break_matrix_quote_never_sums_mutually_exclusive_tiers() {
     let owen_brand = sample_branding("Heartland Precision CNC LLC");
     let quote = QuotePdfDoc {

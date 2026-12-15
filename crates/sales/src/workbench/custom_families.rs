@@ -13,7 +13,7 @@ use bomcad_erp_core::{
     BusinessCalendar, CompanyCode, Currency, EventEnvelope, EventFilter, EventStore, Money, PartId,
     Permission, PlantId, Revision, Unit,
 };
-use bomcad_master::{ItemRecord, PlantMrpSettings, PlantRecord, WorkCenterRecord};
+use bomcad_master::{ItemRecord, PlantRecord, WorkCenterRecord};
 use bomcad_ops::{WorkCenter, WorkCenterId};
 use bomcad_platform_db::TenantDb;
 use rust_decimal::Decimal;
@@ -137,30 +137,17 @@ pub(crate) fn resolve_model_from_catalog(
 
 pub(crate) fn resolve_item_lead_time_days(
     item: Option<&ItemRecord>,
-    plant_id: Option<&PlantId>,
+    plant_id: &PlantId,
     bom_fallback_days: u32,
 ) -> u32 {
-    let Some(it) = item else {
-        return bom_fallback_days;
-    };
-    let from_mrp = |m: &PlantMrpSettings| -> Option<u32> {
-        m.planned_delivery_days
-            .filter(|&d| d > 0)
-            .or_else(|| m.in_house_production_days.filter(|&d| d > 0))
-            .or_else(|| (m.lead_time_days > 0).then_some(m.lead_time_days))
-    };
-    if let Some(pid) = plant_id
-        && let Some(mrp) = it.plant_mrp.get(pid.as_str())
-        && let Some(d) = from_mrp(mrp)
-    {
-        return d;
-    }
-    for mrp in it.plant_mrp.values() {
-        if let Some(d) = from_mrp(mrp) {
-            return d;
-        }
-    }
-    bom_fallback_days
+    item.and_then(|it| it.plant_mrp.get(plant_id.as_str()))
+        .and_then(|m| {
+            m.planned_delivery_days
+                .filter(|&d| d > 0)
+                .or_else(|| m.in_house_production_days.filter(|&d| d > 0))
+                .or_else(|| (m.lead_time_days > 0).then_some(m.lead_time_days))
+        })
+        .unwrap_or(bom_fallback_days)
 }
 
 fn validate_tenant_cad_file(
@@ -1055,7 +1042,7 @@ fn parse_custom_family_payload(
                 .get("lead_time_days")
                 .and_then(Value::as_u64)
                 .map(|d| d as u32)
-                .unwrap_or_else(|| resolve_item_lead_time_days(item_opt, Some(&plant), 0));
+                .unwrap_or_else(|| resolve_item_lead_time_days(item_opt, &plant, 0));
             let solid_name = b_obj
                 .get("solid_name")
                 .and_then(Value::as_str)

@@ -377,6 +377,8 @@ export function SalesOrderModal({
 
   const [lines, setLines] = useState<DraftLine[]>([makeBlankLine(10)]);
   const hasConfiguredLines = lines.some((line) => line.is_configured_mto);
+  const hasRoutedPrefill = Boolean(prefill?.plantId && lines.some((line) =>
+    line.is_configured_mto && line.configured_routing_json?.plant === prefill.plantId));
   const [linePriceLookups, setLinePriceLookups] = useState<Record<string, SalesPriceLookupResponse>>({});
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -586,7 +588,7 @@ export function SalesOrderModal({
     setOrderId(`SO-${year}-${nextNum}`);
     setPlantId(prefill?.plantId || defaultPlantId);
     setOrderDate(today);
-    setRequestedDate(prefill?.requestedDate || addDaysIso(today, 14));
+    setRequestedDate(prefill?.requestedDate ?? addDaysIso(today, 14));
     setCustomerPo(prefill?.customerPo ?? "");
     setCurrency(prefill?.currency || "USD");
     setStatus("confirmed");
@@ -1035,6 +1037,7 @@ export function SalesOrderModal({
             {plants.length > 0 ? (
               <select
                 id="so-modal-plant"
+                disabled={hasRoutedPrefill}
                 data-testid="so-modal-plant-select"
                 className="select"
                 value={plantId}
@@ -1055,6 +1058,7 @@ export function SalesOrderModal({
             ) : (
               <input
                 id="so-modal-plant"
+                disabled={hasRoutedPrefill}
                 className="input mono"
                 value={plantId}
                 onChange={(e) => setPlantId(e.target.value)}

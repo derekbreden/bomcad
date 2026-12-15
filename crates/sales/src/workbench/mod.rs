@@ -48,7 +48,7 @@ pub use blocks::{
 };
 pub use configurator::{
     ComponentAtpLine, ComponentPlantStock, ConfiguratorComponentAtp, ConfiguratorDomainsRequest,
-    ConfiguratorFamiliesQuery, ConfigureVariantRequest, FlattenedPrunedOption, PlantAtpSummary,
+    ConfiguratorFamiliesQuery, ConfigureVariantRequest, FlattenedPrunedOption,
     configure_variant, evaluate_domains, list_families,
 };
 pub use custom_families::{

@@ -156,6 +156,23 @@ pub fn so_line_fulfillment_plant(line: &SalesOrderLineRecord, fallback_plant: &P
         .unwrap_or_else(|| fallback_plant.clone())
 }
 
+pub(crate) fn line_promise(
+    order: &SalesOrderRecord,
+    line: &SalesOrderLineRecord,
+    previous: Option<&SalesOrderLine>,
+) -> Option<chrono::NaiveDate> {
+    if !line.is_configured_mto {
+        return line.requested_date.or(order.requested_date);
+    }
+    previous
+        .filter(|p| {
+            p.part_id == line.item_id
+                && p.ordered_qty == line.qty_ordered
+                && p.source_plant == Some(so_line_fulfillment_plant(line, &order.plant_id))
+        })
+        .and_then(|p| p.promised_date)
+}
+
 pub fn effective_so_line_plant(
     master_so: Option<&SalesOrderRecord>,
     fallback_plant: &PlantId,
@@ -232,7 +249,7 @@ pub fn ensure_so_in_event_store(
                     };
                     let expected_desc = master_desc(ml);
                     let expected_plant = Some(so_line_fulfillment_plant(ml, &rec.plant_id));
-                    let expected_promised = ml.requested_date.or(rec.requested_date);
+                    let expected_promised = line_promise(rec, ml, Some(sl));
                     sl.part_id != ml.item_id
                         || sl.ordered_qty != ml.qty_ordered
                         || sl.description != expected_desc
@@ -280,7 +297,7 @@ pub fn ensure_so_in_event_store(
                             } else {
                                 None
                             },
-                            promised_date: ml.requested_date.or(rec.requested_date),
+                            promised_date: line_promise(rec, ml, existing),
                         }
                     })
                     .collect();
@@ -345,7 +362,7 @@ pub fn ensure_so_in_event_store(
             wbs_id: l.wbs_id.clone(),
             source_plant: Some(so_line_fulfillment_plant(l, &rec.plant_id)),
             fulfillment_path: None,
-            promised_date: l.requested_date.or(rec.requested_date),
+            promised_date: line_promise(&rec, l, None),
         })
         .collect();
     let sync_actor = Actor::system_admin(&actor.id);

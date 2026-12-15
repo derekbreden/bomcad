@@ -90,7 +90,7 @@ pub fn sync_sales_order_lines_to_event_store(
                 } else {
                     None
                 },
-                promised_date: l.requested_date.or(updated.requested_date),
+                promised_date: crate::orders_service::line_promise(updated, l, existing),
             }
         })
         .collect();

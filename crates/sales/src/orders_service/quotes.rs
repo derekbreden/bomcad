@@ -1,6 +1,8 @@
 //! Quantity-break quote matrix evaluation, persisted sales quotes, quote awarding
 //! (with optional work-order creation and customer deposit), and PDF rendering.
 
+mod configuration;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_docs_pdf::{
@@ -604,13 +606,7 @@ pub fn award_quote(
 ) -> SalesOrdersResult<SalesOrdersOutcome> {
     let lc = caller.as_ledger_caller();
     let company = resolve_company_code(db, caller.actor, req.company.as_deref())?;
-    let plant = match req.plant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => PlantId::new(p),
-        None => default_plant_for_company(db, &company)?,
-    };
-    enforce_write_any(lc, &company, Some(&plant), PERMS_WRITE_OR_CANCEL_SALES)?;
-    Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
-
+    enforce_write_any(lc, &company, None, PERMS_WRITE_OR_CANCEL_SALES)?;
     let stored = db
         .with_reader(|conn| MasterStore::get::<QuoteEstimateRecord>(conn, quote_id))?
         .ok_or_else(|| SalesOrdersError::NotFound(format!("quote '{quote_id}' not found")))?;
@@ -621,6 +617,9 @@ pub fn award_quote(
             company.as_str()
         )));
     }
+
+    let (plant, mut lead_days) = configuration::award_schedule(db, &quote, req.plant.as_deref())?;
+    Authorizer::check(caller.actor, Permission::WriteDraft, &company, Some(&plant))?;
 
     let today = Utc::now().date_naive();
     let prior_lifecycle_status =
@@ -703,12 +702,6 @@ pub fn award_quote(
 
     let currency = company_currency(db, &company)?;
 
-    let mut lead_days = quote.lines.iter()
-        .filter(|line| line.is_configured_mto)
-        .filter_map(|line| line.configuration_json.as_ref()?.get("lead_days")?.as_i64())
-        .filter(|days| (0..=36_500).contains(days))
-        .max()
-        .unwrap_or(14);
     let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
     let mut order_total = Decimal::ZERO;
 
@@ -727,13 +720,7 @@ pub fn award_quote(
             lead_days = ld.max(1) as i64;
         }
         let first_ql = quote.lines.first();
-        let is_mto = first_ql.is_some_and(|l| {
-            l.is_configured_mto
-                || l.configured_sku
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty())
-        });
+        let is_mto = first_ql.is_some_and(configuration::is_configured);
         let raw_item_id = first_ql
             .and_then(|line| line.item_id.as_ref().map(|p| p.as_str()).or(line.configured_sku.as_deref()))
             .or(req.part_id.as_deref())
@@ -783,11 +770,7 @@ pub fn award_quote(
         });
     } else if !quote.lines.is_empty() {
         for l in &quote.lines {
-            let is_mto = l.is_configured_mto
-                || l.configured_sku
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
+            let is_mto = configuration::is_configured(l);
             let raw_item_id = l
                 .item_id
                 .as_ref()
@@ -1097,7 +1080,7 @@ pub fn award_quote(
             wbs_id: None,
             source_plant: Some(plant.clone()),
             fulfillment_path: None,
-            promised_date: Some(requested_date),
+            promised_date: (!l.is_configured_mto).then_some(requested_date),
         })
         .collect();
 
@@ -1492,19 +1475,28 @@ mod tests {
             "lines": [{
                 "line_no": 10, "item_id": "VALVE-VITON", "description": "Valve — Seal: Viton",
                 "configured_sku": "VALVE-VITON", "is_configured_mto": true,
+                "configured_routing_json": { "plant": "P100" },
                 "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" } },
                 "qty": "3", "unit": "ea", "unit_price": "720.00", "line_total": "2160.00"
             }]
         })).unwrap();
         let saved = create_quote(&db, caller, req).unwrap();
         assert_eq!(saved.data["quote"]["status"], "draft");
-        let result = award_quote(&db, caller, "QT-VALVE", default_award_req()).unwrap();
+        let mut award = default_award_req();
+        award.plant = Some("P200".into());
+        assert!(award_quote(&db, caller, "QT-VALVE", award).is_err());
+        let mut award = default_award_req();
+        award.plant = None;
+        let result = award_quote(&db, caller, "QT-VALVE", award).unwrap();
         let order = &result.data["sales_order_record"];
         assert_eq!(order["requested_date"], (Utc::now().date_naive() + chrono::Duration::days(8)).to_string());
         let line = &order["lines"][0];
         assert_eq!(line["qty_ordered"], "3");
         assert_eq!(line["unit_price"], "720.00");
         assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
+        assert_eq!(order["plant_id"], "P100");
+        let (stored, _) = super::super::ensure_so_in_event_store(&db, &rep, &"US01".into(), order["id"].as_str().unwrap()).unwrap();
+        assert!(stored.lines[0].promised_date.is_none());
     }
 
     #[test]
