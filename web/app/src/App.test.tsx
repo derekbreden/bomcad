@@ -23,7 +23,7 @@ function jsonResp(data: unknown, status = 200) {
   });
 }
 
-describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
+describe("Bomcad", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     localStorage.clear();
@@ -880,6 +880,17 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
       clickSpy.mockRestore();
       URL.createObjectURL = originalCreateObjectURL;
       URL.revokeObjectURL = originalRevokeObjectURL;
+    }
+  });
+
+  it("finds actions by the words shown on screen as well as their search terms", () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    renderApp();
+    fireEvent.click(screen.getByRole("button", { name: "Open Command Palette" }));
+    const search = screen.getByPlaceholderText(/Search views/i);
+    for (const query of ["Toggle Properties Inspector", "toggle panel"]) {
+      fireEvent.change(search, { target: { value: query } });
+      expect(screen.getByText(/Toggle Properties Inspector/)).toBeVisible();
     }
   });
 

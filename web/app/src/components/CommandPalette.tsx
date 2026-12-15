@@ -1282,14 +1282,14 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
     const terms = q.split(/\s+/).filter(Boolean);
     const scored: Array<{ entry: CommandEntry; score: number }> = [];
     for (const entry of entries) {
-      if (!terms.every((t) => entry.keywords.includes(t))) continue;
+      const lowerLabel = entry.label.toLowerCase();
+      if (!terms.every((term) => lowerLabel.includes(term) || entry.keywords.includes(term))) continue;
       let score = 0;
       if (entry.tcodeAliases?.some((code) => code === q)) {
         score += 100;
       } else if (entry.tcodeAliases?.some((code) => code.startsWith(q))) {
         score += 75;
       }
-      const lowerLabel = entry.label.toLowerCase();
       if (lowerLabel === q) score += 80;
       else if (lowerLabel.startsWith(q)) score += 50;
       else if (lowerLabel.includes(q)) score += 25;
