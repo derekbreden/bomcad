@@ -1824,33 +1824,27 @@ export function ReportsCpaView() {
   }, [bridgeAccrualQuery.data, bridgeCashQuery.data, isLiveServerConnected, isAgFarm]);
 
   const bridgeAccountRows = useMemo(() => {
-    const a = bridgeModels.accrual;
-    const c = bridgeModels.cash;
-    if (!a || !c) return [];
-
-    const buildSection = (
-      section: string,
-      accLines: StatementLine[],
-      cashLines: StatementLine[],
-    ) => {
-      const map = new Map<string, { code: string; name: string; section: string; accrual: number; cash: number }>();
-      for (const l of accLines) {
-        map.set(l.code, { code: l.code, name: l.name, section, accrual: l.amount, cash: 0 });
-      }
-      for (const l of cashLines) {
-        const existing = map.get(l.code);
-        if (existing) existing.cash = l.amount;
-        else map.set(l.code, { code: l.code, name: l.name, section, accrual: 0, cash: l.amount });
-      }
-      return Array.from(map.values()).sort((x, y) => x.code.localeCompare(y.code));
-    };
-
-    return [
-      ...buildSection("Revenue", a.revenue, c.revenue),
-      ...buildSection("COGS", a.cogs, c.cogs),
-      ...buildSection("Operating Expense", a.opex, c.opex),
-    ];
-  }, [bridgeModels.accrual, bridgeModels.cash]);
+    const { accrual, cash } = bridgeModels;
+    if (!accrual || !cash) return [];
+    const rows = new Map<string, { code: string; name: string; accrual: number; cash: number }>();
+    for (const [key, statement] of [["accrual", accrual], ["cash", cash]] as const) {
+      const include = (lines: StatementLine[], sign: number) => {
+        for (const { code, name, amount } of lines) {
+          const row = rows.get(code) ?? { code, name, accrual: 0, cash: 0 };
+          row[key] = amount * sign;
+          rows.set(code, row);
+        }
+      };
+      include(statement.revenue, 1);
+      include(statement.cogs, -1);
+      include(statement.variances, -1);
+      include(statement.opex, -1);
+      include(statement.fx, 1);
+    }
+    return [...rows.values()]
+      .filter((row) => row.accrual || row.cash)
+      .sort((a, b) => a.code.localeCompare(b.code));
+  }, [bridgeModels]);
 
   const dimensionRows = useMemo<DimensionPnlRow[] | null>(() => {
     const base: DimensionPnlRow[] | null = !isLiveServerConnected
@@ -1958,6 +1952,12 @@ export function ReportsCpaView() {
     );
   };
 
+  const comparingBasis = reportTab === "cash-accrual-bridge";
+  const selectedReport = comparingBasis ? "pnl" : reportTab;
+  const chooseBasis = (choice: "cash" | "accrual") => {
+    setBasis(choice);
+    if (comparingBasis) setReportTab("pnl");
+  };
   const reportTabs: Array<{ id: ReportTabId; label: string; testId?: string }> = [
     ...(booksDefaults.scheduleF ? [{ id: "schedule-f" as const, label: "Schedule F", testId: "tab-schedule-f" }] : []),
     { id: "pnl", label: "Profit & Loss", testId: "tab-pnl" },
@@ -2711,20 +2711,29 @@ export function ReportsCpaView() {
           <div className="segmented" role="group" aria-label="Accounting basis">
             <button
               type="button"
-              className={basis === "cash" ? "active" : ""}
-              onClick={() => setBasis("cash")}
+              className={!comparingBasis && basis === "cash" ? "active" : ""}
+              onClick={() => chooseBasis("cash")}
               data-testid="basis-cash-btn"
             >
               Cash
             </button>
             <button
               type="button"
-              className={basis === "accrual" ? "active" : ""}
-              onClick={() => setBasis("accrual")}
+              className={!comparingBasis && basis === "accrual" ? "active" : ""}
+              onClick={() => chooseBasis("accrual")}
               data-testid="basis-accrual-btn"
             >
               Accrual
             </button>
+            {selectedReport === "pnl" && (
+              <button
+                type="button"
+                className={comparingBasis ? "active" : ""}
+                onClick={() => setReportTab("cash-accrual-bridge")}
+              >
+                Compare
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -2801,8 +2810,8 @@ export function ReportsCpaView() {
             key={t.id}
             type="button"
             role="tab"
-            aria-selected={reportTab === t.id}
-            className={`subtab${reportTab === t.id ? " active" : ""}`}
+            aria-selected={selectedReport === t.id}
+            className={`subtab${selectedReport === t.id ? " active" : ""}`}
             onClick={() => setReportTab(t.id)}
             data-testid={t.testId}
           >
@@ -2813,7 +2822,7 @@ export function ReportsCpaView() {
       <select
         className="select books-report-picker"
         aria-label="Report"
-        value={reportTab}
+        value={selectedReport}
         onChange={(e) => setReportTab(e.target.value as ReportTabId)}
       >
         {reportTabs.map((t) => (
@@ -4122,83 +4131,48 @@ export function ReportsCpaView() {
         </div>
       )}
 
-      {/* 5. Cash-to-Accrual Bridge */}
-      {reportTab === "cash-accrual-bridge" && (
+      {comparingBasis && (
         <div className="card" data-testid="cash-accrual-bridge-statement">
           <div className="card-header">
-            <h2 className="card-title">Cash to accrual</h2>
+            <h2 className="card-title">Cash and accrual profit compared</h2>
           </div>
           {!bridgeModels.accrual || !bridgeModels.cash ? (
             renderLiveStateCardBody(
-              "the cash-to-accrual bridge",
+              "the cash and accrual comparison",
               bridgeAccrualQuery.error ? bridgeAccrualQuery : bridgeCashQuery,
             )
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div className="card-body kpi-grid" style={{ paddingBottom: 0 }}>
-                <div className="kpi-card">
-                  <span className="kpi-label">Accrual Net Income (GAAP)</span>
-                  <span className="kpi-value mono num">{formatMoney(bridgeModels.accrual.netIncome)}</span>
-                  <span className="kpi-sub">Rev {formatMoney(bridgeModels.accrual.totalRevenue)}</span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">IRS Cash Basis Net Income</span>
-                  <span className="kpi-value mono num">{formatMoney(bridgeModels.cash.netIncome)}</span>
-                  <span className="kpi-sub">Rev {formatMoney(bridgeModels.cash.totalRevenue)}</span>
-                </div>
-                <div className="kpi-card">
-                  <span className="kpi-label">Net Cash − Accrual Timing Bridge</span>
-                  <span
-                    className={`kpi-value mono num ${
-                      bridgeModels.cash.netIncome - bridgeModels.accrual.netIncome >= 0
-                        ? "money-pos"
-                        : "money-neg"
-                    }`}
-                  >
-                    {formatMoney(bridgeModels.cash.netIncome - bridgeModels.accrual.netIncome, "USD", true)}
-                  </span>
-                  <span className="kpi-sub">AR / AP / Deferred Revenue timing delta</span>
-                </div>
-              </div>
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 90 }}>GL Code</th>
-                      <th>Account</th>
-                      <th>Section</th>
-                      <th className="align-right">Accrual</th>
-                      <th className="align-right">IRS Cash</th>
-                      <th className="align-right">Bridge (Cash − Accrual)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {bridgeAccountRows.map((row) => {
-                      const diff = row.cash - row.accrual;
-                      return (
-                        <tr key={`${row.section}-${row.code}`}>
-                          <td className="mono">{row.code}</td>
-                          <td>{row.name}</td>
-                          <td className="cell-muted">{row.section}</td>
-                          <td className="align-right money">{formatMoney(row.accrual)}</td>
-                          <td className="align-right money">{formatMoney(row.cash)}</td>
-                          <td className={`align-right money ${Math.abs(diff) > 0.005 ? (diff > 0 ? "money-pos" : "money-neg") : ""}`}>
-                            {formatMoney(diff, "USD", true)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    <tr className="stmt-grand-row">
-                      <td colSpan={3}>Net Income Bridge</td>
-                      <td className="align-right money">{formatMoney(bridgeModels.accrual.netIncome)}</td>
-                      <td className="align-right money">{formatMoney(bridgeModels.cash.netIncome)}</td>
-                      <td className="align-right money">
-                        {formatMoney(bridgeModels.cash.netIncome - bridgeModels.accrual.netIncome, "USD", true)}
+            <div className="table-wrap">
+              <table className="data-table stack-on-phone">
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th className="align-right">Accrual</th>
+                    <th className="align-right">Cash</th>
+                    <th className="align-right">Cash − accrual</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="stmt-grand-row">
+                    <td>Net income</td>
+                    <td data-label="Accrual" className="align-right money">{formatMoney(bridgeModels.accrual.netIncome)}</td>
+                    <td data-label="Cash" className="align-right money">{formatMoney(bridgeModels.cash.netIncome)}</td>
+                    <td data-label="Cash − accrual" className="align-right money">
+                      {formatMoney(bridgeModels.cash.netIncome - bridgeModels.accrual.netIncome, "USD", true)}
+                    </td>
+                  </tr>
+                  {bridgeAccountRows.map((row) => (
+                    <tr key={row.code}>
+                      <td><span className="cell-muted num">{row.code}</span> {row.name}</td>
+                      <td data-label="Accrual" className="align-right money">{formatMoney(row.accrual)}</td>
+                      <td data-label="Cash" className="align-right money">{formatMoney(row.cash)}</td>
+                      <td data-label="Cash − accrual" className="align-right money">
+                        {formatMoney(row.cash - row.accrual, "USD", true)}
                       </td>
                     </tr>
-                  </tbody>
-                </table>
-              </div>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

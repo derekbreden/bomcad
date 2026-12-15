@@ -254,7 +254,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             None
         } else if !diff.is_zero() {
             Some(format!(
-                "Cleared balance {}; statement ending balance {}; difference {}.",
+                "Cleared balance {}. Statement ending balance {}. Difference {}.",
                 fmt_ccy(cleared_bal),
                 fmt_ccy(data.statement_ending_balance),
                 fmt_ccy(diff)
@@ -283,7 +283,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             (
                 Color::from_rgb8(0xFE, 0xF3, 0xC7),
                 Color::from_rgb8(0x92, 0x40, 0x0E),
-                "BALANCED TO THE STATEMENT — NOT YET FINALIZED",
+                "RECONCILIATION STILL OPEN",
             )
         };
         doc.draw_rect(x, y_bottom, cw, banner_h, Some(bg), Some((border, 1.0)));
@@ -302,10 +302,12 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         doc.set_cursor_y(y_bottom - 8.0);
     }
 
-    let stmt_end_display = if missing_statement {
-        "N/A (No statement)".to_string()
-    } else {
-        fmt_ccy(data.statement_ending_balance)
+    let statement_amount = |amount| {
+        if missing_statement {
+            "N/A (No statement)".to_string()
+        } else {
+            fmt_ccy(amount)
+        }
     };
     doc.draw_kv_strip(&[
         (
@@ -319,8 +321,8 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
                 data.statement_period_start, data.statement_period_end
             ),
         ),
-        ("Beginning Balance", fmt_ccy(data.statement_beginning_balance)),
-        ("Ending Balance", stmt_end_display.clone()),
+        ("Beginning Balance", statement_amount(data.statement_beginning_balance)),
+        ("Ending Balance", statement_amount(data.statement_ending_balance)),
         ("Register Balance", fmt_ccy(data.register_balance)),
     ]);
 
@@ -340,16 +342,18 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
     } else {
         CellContent::Badge("DIFF".into(), BadgeStyle::Fail)
     };
-    let diff_row_amount = if missing_statement {
-        CellContent::Text("N/A (No statement)".into())
-    } else {
-        CellContent::Bold(fmt_ccy(diff))
+    let statement_total = |amount| {
+        if missing_statement {
+            CellContent::Text(statement_amount(amount))
+        } else {
+            CellContent::Bold(statement_amount(amount))
+        }
     };
     let sum_rows = vec![
         TableRow::new(vec![
             CellContent::Bold("Statement Beginning Balance".into()),
             CellContent::Monospace("-".into()),
-            CellContent::Monospace(fmt_ccy(data.statement_beginning_balance)),
+            statement_total(data.statement_beginning_balance),
         ]),
         TableRow::new(vec![
             CellContent::Text("Plus: Cleared Deposits & Credits".into()),
@@ -366,21 +370,17 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
             CellContent::Monospace(
                 (data.cleared_deposits.len() + data.cleared_payments.len()).to_string(),
             ),
-            CellContent::Bold(fmt_ccy(cleared_bal)),
+            statement_total(cleared_bal),
         ]),
         TableRow::new(vec![
             CellContent::Bold("Statement Ending Balance".into()),
             CellContent::Monospace("-".into()),
-            if missing_statement {
-                CellContent::Text(stmt_end_display)
-            } else {
-                CellContent::Bold(stmt_end_display)
-            },
+            statement_total(data.statement_ending_balance),
         ]),
         TableRow::new(vec![
             CellContent::Bold("Reconciliation Difference (Cleared - Statement Ending)".into()),
             diff_row_badge,
-            diff_row_amount,
+            statement_total(diff),
         ]),
         TableRow::new(vec![
             CellContent::Text("Plus: Deposits in Transit (Uncleared Inflows)".into()),
@@ -400,7 +400,7 @@ pub fn render_bank_recon_pdf(data: &BankReconPdfDoc) -> PdfResult<Vec<u8>> {
         TableRow::new(vec![
             CellContent::Bold("Adjusted Book Balance (Cleared + Net Uncleared)".into()),
             CellContent::Monospace("-".into()),
-            CellContent::Bold(fmt_ccy(data.adjusted_register_balance())),
+            statement_total(data.adjusted_register_balance()),
         ]),
         TableRow::new(vec![
             CellContent::Bold("Register Balance (GL Book Balance as of Period End)".into()),
@@ -657,6 +657,11 @@ mod tests {
         let text = decompress_pdf_text(&pdf);
         assert!(text.contains("N/A \\(No statement\\)"), "{text}");
         assert!(!text.contains("(DIFF) Tj"), "{text}");
+        for label in ["Statement Beginning Balance", "Cleared Balance", "Adjusted Book Balance"] {
+            let row = text.split_once(label).unwrap().1;
+            let amount = row.find("N/A").unwrap();
+            assert!(!row[..amount].contains("$"), "{label} needs a statement");
+        }
         assert!(text.contains("Deposits in Transit"));
         assert!(text.contains("Outstanding Checks & Withdrawals"));
         assert!(text.contains("Subtotal"));
@@ -756,5 +761,11 @@ mod tests {
         let oc_slice = &text[oc_start..oc_start + net_rel];
         assert!(oc_slice.contains("($500.00)"), "{oc_slice}");
         assert!(!oc_slice.contains("(-$500.00)"), "{oc_slice}");
+        let mut draft = doc;
+        draft.reconciled_date = None;
+        draft.notes = vec!["2 bank transactions still need a match.".into()];
+        let text = decompress_pdf_text(&render_bank_recon_pdf(&draft).unwrap());
+        assert!(text.contains("RECONCILIATION STILL OPEN"));
+        assert!(!text.contains("BALANCED TO THE STATEMENT"));
     }
 }

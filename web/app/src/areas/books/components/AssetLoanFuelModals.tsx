@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Fuel, Landmark, Scale } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { bomcadApi } from "../../../api/client";
-import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
+import { LoadErrorBanner } from "./LoadErrorBanner";
+import { bomcadApi, formatApiError } from "../../../api/client";
+import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 
 export interface RegisterFixedAssetModalProps {
@@ -626,156 +627,200 @@ export interface RunDepreciationModalProps {
   onClose: () => void;
 }
 
+interface DepreciationRun {
+  posting_date: string;
+  idempotent_replay: boolean;
+  total_depreciation: string;
+  section_179_carryforward: string;
+  lines: Array<{ asset_id: string; asset_name: string; total_depreciation: string }>;
+}
+
 export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+  const { activeTenant, liveAuthenticated, pushToast } = useAppState();
   const queryClient = useQueryClient();
   const currentYear = new Date().getFullYear();
   const [taxYear, setTaxYear] = useState(String(currentYear));
   const [postingDate, setPostingDate] = useState(() => `${currentYear}-12-31`);
-  const [runId, setRunId] = useState(() => `DEPR-${currentYear}-ANNUAL`);
   const [taxRegime, setTaxRegime] = useState<"obbba_2025" | "tcja_phase_down">(() =>
     defaultTaxRegimeForYear(currentYear),
   );
   const [businessIncomeLimit, setBusinessIncomeLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [postError, setPostError] = useState("");
+  const valid = /^\d{4}$/.test(taxYear) && Number(taxYear) >= 1900 && !!postingDate &&
+    (!businessIncomeLimit || Number(businessIncomeLimit) >= 0);
+  const params = {
+    run_id: `DEPR-${taxYear}-ANNUAL`,
+    tax_year: Number(taxYear),
+    posting_date: postingDate,
+    tax_regime: taxRegime,
+    ...(businessIncomeLimit ? { business_income_limit: businessIncomeLimit } : {}),
+  };
+  const preview = useQuery({
+    queryKey: ["books-assets", activeTenant, "preview", params],
+    queryFn: () => bomcadApi.booksOp<DepreciationRun>(activeTenant, "books.assets.preview_depreciation", params),
+    enabled: open && liveAuthenticated && valid,
+    staleTime: 0,
+    retry: false,
+  });
+  const run = valid && liveAuthenticated && !preview.isFetching && !preview.isError ? preview.data : undefined;
+  const canPost = run && !run.idempotent_replay && run.lines.length > 0 && !submitting;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const yr = Number(taxYear) || currentYear;
-    const incomeLimitTrimmed = businessIncomeLimit.trim();
-    const parsedIncomeLimit =
-      incomeLimitTrimmed.length > 0 ? Math.max(0, parseDecimal(incomeLimitTrimmed)) : null;
-    if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Not saved", detail: "Bomcad isn't connected to your company." });
-      onClose();
-      return;
-    }
-
+    if (!canPost) return;
     setSubmitting(true);
+    setPostError("");
     try {
-      const res = await bomcadApi.booksOp<Record<string, unknown>>(
-        activeTenant,
-        "books.assets.depreciate",
-        {
-          run_id: runId.trim() || `DEPR-${yr}-ANNUAL`,
-          tax_year: yr,
-          posting_date: postingDate,
-          tax_regime: taxRegime,
-          ...(parsedIncomeLimit !== null
-            ? { business_income_limit: parsedIncomeLimit.toFixed(2) }
-            : {}),
-        },
-      );
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["books-assets", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      const carryforward = parseDecimal(String(res.section_179_carryforward ?? "0"));
-      pushToast({
-        tone: "ok",
-        title: `Posted ${formatMoney(String(res.total_depreciation ?? "0"))} of ${yr} depreciation`,
-        detail: carryforward > 0 ? `${formatMoney(carryforward)} of Section 179 carries forward` : undefined,
+      const saved = await bomcadApi.booksOp<DepreciationRun>(activeTenant, "books.assets.depreciate", {
+        ...params, reviewed: run,
       });
       onClose();
+      await Promise.all(["books-assets", "statements", "schedule-f", "overview", "journal"].map(
+        (root) => queryClient.invalidateQueries({ queryKey: [root, activeTenant] }),
+      ));
+      const carryforward = parseDecimal(saved.section_179_carryforward);
+      pushToast({
+        tone: "ok",
+        title: `${saved.idempotent_replay ? "Already posted" : "Posted"} ${formatMoney(saved.total_depreciation)} of ${taxYear} depreciation`,
+        detail: carryforward > 0 ? `${formatMoney(carryforward)} of Section 179 carries forward` : undefined,
+      });
     } catch (err) {
-      reportApiError("Run depreciation", err);
+      setPostError(formatApiError(err).message);
+      void preview.refetch();
     } finally {
       setSubmitting(false);
     }
   };
 
+  function close() {
+    setPostError("");
+    onClose();
+  }
+
   return (
     <DrawerModal
       open={open}
-      onClose={onClose}
-      title="Run Annual MACRS / §179 Depreciation"
-      subtitle="Posts Depreciation Expense and Accumulated Depreciation (1590) for the selected run"
+      onClose={close}
+      title="Annual depreciation"
       width="sm"
       testId="run-depreciation-drawer"
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
+          <button type="button" className="btn" onClick={close}>
+            {run?.idempotent_replay ? "Close" : "Cancel"}
           </button>
-          <button
-            type="submit"
-            form="run-depr-form"
-            className="btn btn-primary"
-            disabled={submitting}
-          >
-            {submitting ? "Posting…" : "Post Depreciation Run"}
-          </button>
+          {!run?.idempotent_replay && (
+            <button type="submit" form="run-depr-form" className="btn btn-primary" disabled={!canPost}>
+              {submitting ? "Posting…" : canPost ? `Post ${formatMoney(run.total_depreciation)}` : "Post depreciation"}
+            </button>
+          )}
         </>
       }
     >
       <form
         id="run-depr-form"
-        onSubmit={(e) => void handleSubmit(e)}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
+        onSubmit={handleSubmit}
+        onChange={() => setPostError("")}
+        style={{ display: "flex", flexDirection: "column", gap: 14 }}
       >
-        <div className="field">
-          <label htmlFor="depr-year">Tax Year</label>
-          <input
-            id="depr-year"
-            type="number"
-            className="input mono"
-            value={taxYear}
-            onChange={(e) => {
-              setTaxYear(e.target.value);
-              setRunId(`DEPR-${e.target.value}-ANNUAL`);
-              setPostingDate(`${e.target.value}-12-31`);
-              const yrNum = Number(e.target.value);
-              if (Number.isFinite(yrNum) && yrNum >= 1900) {
-                setTaxRegime(defaultTaxRegimeForYear(yrNum));
-              }
-            }}
-            required
-          />
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="depr-year">Tax year</label>
+            <input
+              id="depr-year"
+              type="number"
+              min="1900"
+              max="9999"
+              className="input mono"
+              value={taxYear}
+              disabled={submitting}
+              onChange={(e) => {
+                const year = e.target.value;
+                setTaxYear(year);
+                setPostingDate(year.length === 4 ? `${year}-12-31` : "");
+                setTaxRegime(defaultTaxRegimeForYear(Number(year)));
+              }}
+              required
+            />
+          </div>
+          {!run?.idempotent_replay && (
+            <div className="field">
+              <label htmlFor="depr-date">Posting date</label>
+              <input
+                id="depr-date"
+                type="date"
+                className="input mono"
+                value={postingDate}
+                disabled={submitting}
+                onChange={(e) => setPostingDate(e.target.value)}
+                required
+              />
+            </div>
+          )}
         </div>
-        <div className="field">
-          <label htmlFor="depr-date">GL Posting Date</label>
-          <input
-            id="depr-date"
-            type="date"
-            className="input mono"
-            value={postingDate}
-            onChange={(e) => setPostingDate(e.target.value)}
-            required
-          />
+        {!run?.idempotent_replay && (
+          <>
+            <div className="field">
+              <label htmlFor="depr-tax-regime">Bonus depreciation and Section 179 rules</label>
+              <select
+                id="depr-tax-regime"
+                className="select"
+                value={taxRegime}
+                disabled={submitting}
+                onChange={(e) => setTaxRegime(e.target.value === "tcja_phase_down" ? "tcja_phase_down" : "obbba_2025")}
+                data-testid="depr-tax-regime-select"
+              >
+                <option value="obbba_2025">OBBBA 2025</option>
+                <option value="tcja_phase_down">TCJA phase-down</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="depr-sec179-limit">Section 179 business income limit ($)</label>
+              <input
+                id="depr-sec179-limit"
+                type="number"
+                step="0.01"
+                min="0"
+                className="input mono num"
+                placeholder="Optional"
+                value={businessIncomeLimit}
+                disabled={submitting}
+                onChange={(e) => setBusinessIncomeLimit(e.target.value)}
+                data-testid="depr-sec179-limit-input"
+              />
+            </div>
+          </>
+        )}
+        <div aria-live="polite">
+          {!liveAuthenticated ? <p>Connect to your company to review depreciation.</p>
+            : !valid ? <p>Check the year, date and income limit.</p>
+            : preview.isError ? (
+              <LoadErrorBanner what="depreciation" error={preview.error} onRetry={() => void preview.refetch()} />
+            ) : !run ? <p className="cell-muted">Calculating depreciation…</p>
+            : !run.lines.length ? <p>No assets have depreciation to post for {taxYear}.</p>
+            : (
+              <table className="data-table">
+                <thead><tr><th>Asset</th><th className="align-right num">Depreciation</th></tr></thead>
+                <tbody>
+                  {run.lines.map((line) => (
+                    <tr key={line.asset_id}>
+                      <td style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{line.asset_name}</td>
+                      <td className="align-right num">{formatMoney(line.total_depreciation)}</td>
+                    </tr>
+                  ))}
+                  <tr className="stmt-grand-row">
+                    <td style={{ whiteSpace: "normal" }}>{run.idempotent_replay ? "Posted" : "To post"} {formatShortDate(run.posting_date, true)}</td>
+                    <td className="align-right num">{formatMoney(run.total_depreciation)}</td>
+                  </tr>
+                  {parseDecimal(run.section_179_carryforward) > 0 && (
+                    <tr><td style={{ whiteSpace: "normal" }}>Section 179 carryforward</td><td className="align-right num">{formatMoney(run.section_179_carryforward)}</td></tr>
+                  )}
+                </tbody>
+              </table>
+            )}
         </div>
-        <div className="field">
-          <label htmlFor="depr-tax-regime">Tax Regime (§168(k) Bonus &amp; §179 Limits)</label>
-          <select
-            id="depr-tax-regime"
-            className="select"
-            value={taxRegime}
-            onChange={(e) =>
-              setTaxRegime(e.target.value === "tcja_phase_down" ? "tcja_phase_down" : "obbba_2025")
-            }
-            data-testid="depr-tax-regime-select"
-          >
-            <option value="obbba_2025">OBBBA 2025 (100% Bonus)</option>
-            <option value="tcja_phase_down">TCJA Phase-Down</option>
-          </select>
-        </div>
-        <div className="field">
-          <label htmlFor="depr-sec179-limit">§ 179 Taxable Business Income Limit ($ — Optional)</label>
-          <input
-            id="depr-sec179-limit"
-            type="number"
-            step="0.01"
-            min="0"
-            className="input mono num"
-            placeholder="Leave blank for statutory cap only"
-            value={businessIncomeLimit}
-            onChange={(e) => setBusinessIncomeLimit(e.target.value)}
-            data-testid="depr-sec179-limit-input"
-          />
-          <span style={{ fontSize: "var(--text-xs)", color: "var(--ink-muted)" }}>
-            Caps § 179 expensing under IRC § 179(b)(3); any disallowed excess carries forward.
-          </span>
-        </div>
+        {postError && <div className="banner banner-error" role="alert">{postError}</div>}
       </form>
     </DrawerModal>
   );

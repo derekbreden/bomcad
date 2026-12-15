@@ -508,22 +508,20 @@ impl DepreciationMethod {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::StraightLine => "straight_line",
-            Self::Macrs3 => "macrs_3yr_200db_hy",
-            Self::Macrs5 => "macrs_5yr_200db_hy",
-            Self::Macrs7 => "macrs_7yr_200db_hy",
-            Self::Macrs10 => "macrs_10yr_200db_hy",
-            Self::Macrs15 => "macrs_15yr_150db_hy",
-            Self::Macrs20 => "macrs_20yr_150db_hy",
-            Self::Macrs3_150Db => "macrs_3yr_150db_hy",
-            Self::Macrs5_150Db => "macrs_5yr_150db_hy",
-            Self::Macrs7_150Db => "macrs_7yr_150db_hy",
-            Self::Macrs10_150Db => "macrs_10yr_150db_hy",
-            Self::Macrs15_150Db => "macrs_15yr_150db_hy",
-            Self::Macrs20_150Db => "macrs_20yr_150db_hy",
-            Self::Macrs27_5MidMonth => "macrs_27_5yr_mm",
-            Self::Macrs39MidMonth => "macrs_39yr_mm",
-            Self::Section179 => "section_179",
+            Self::StraightLine => "Straight-line",
+            Self::Macrs3 => "3-year MACRS (200% declining balance)",
+            Self::Macrs5 => "5-year MACRS (200% declining balance)",
+            Self::Macrs7 => "7-year MACRS (200% declining balance)",
+            Self::Macrs10 => "10-year MACRS (200% declining balance)",
+            Self::Macrs3_150Db => "3-year MACRS (150% declining balance)",
+            Self::Macrs5_150Db => "5-year MACRS (150% declining balance)",
+            Self::Macrs7_150Db => "7-year MACRS (150% declining balance)",
+            Self::Macrs10_150Db => "10-year MACRS (150% declining balance)",
+            Self::Macrs15 | Self::Macrs15_150Db => "15-year MACRS (150% declining balance)",
+            Self::Macrs20 | Self::Macrs20_150Db => "20-year MACRS (150% declining balance)",
+            Self::Macrs27_5MidMonth => "27.5-year MACRS (mid-month)",
+            Self::Macrs39MidMonth => "39-year MACRS (mid-month)",
+            Self::Section179 => "Section 179",
         }
     }
 }
@@ -1818,15 +1816,10 @@ pub fn post_depreciation_run(
     post_depreciation_run_v2(ws, req.into())
 }
 
-/// Concrete-typed v2 entry point for annual depreciation runs supporting § 179 caps & carryforward,
-/// § 168(k) bonus depreciation, Mid-Quarter 40% convention, and semantic role COA resolution.
-pub fn post_depreciation_run_v2(
+pub fn preview_depreciation(
     ws: &BooksWorkspace,
-    req: PostDepreciationRunV2Request,
+    req: &PostDepreciationRunV2Request,
 ) -> ErpResult<DepreciationRunResult> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.assets.depreciate")?;
     let run_id = req.run_id.trim();
     if run_id.is_empty() {
         return Err(ErpError::Validation("run_id must not be empty".into()));
@@ -1844,25 +1837,6 @@ pub fn post_depreciation_run_v2(
         prev.idempotent_replay = true;
         return Ok(prev);
     }
-
-    let depr_acct = ensure_role_account(
-        ws,
-        &req.sign_off,
-        AccountRole::Depreciation,
-        accounts::DEPRECIATION_EXPENSE,
-        "Depreciation Expense",
-        AccountType::Expense,
-        Some("Form 4562 / Schedule C Line 13 / Schedule F Line 14"),
-    )?;
-    let accum_acct = ensure_role_account(
-        ws,
-        &req.sign_off,
-        AccountRole::ContraAsset,
-        accounts::ACCUMULATED_DEPRECIATION,
-        "Accumulated Depreciation",
-        AccountType::ContraAsset,
-        Some("Form 4562 Accumulated Depreciation"),
-    )?;
 
     let filter_ids: BTreeSet<String> = req
         .asset_ids
@@ -1944,7 +1918,6 @@ pub fn post_depreciation_run_v2(
     }
 
     let mut lines = Vec::new();
-    let mut je_lines = Vec::new();
     let mut total_depr = Decimal::ZERO;
     let mut total_bonus = Decimal::ZERO;
     let mut total_sec179_carryforward = Decimal::ZERO;
@@ -2069,43 +2042,6 @@ pub fn post_depreciation_run_v2(
             continue;
         }
 
-        if total > Decimal::ZERO {
-            let mut dims = DimensionTags::new()
-                .with_tax_line_hint(if sec179 > Decimal::ZERO && bonus > Decimal::ZERO {
-                    "Form 4562 Part I Section 179 / Part II Sec 168(k) Bonus / Part III MACRS"
-                } else if sec179 > Decimal::ZERO {
-                    "Form 4562 Part I Section 179 / Part III MACRS Depreciation"
-                } else if bonus > Decimal::ZERO {
-                    "Form 4562 Part II Sec 168(k) Bonus / Part III MACRS Depreciation"
-                } else {
-                    "Form 4562 Depreciation Expense"
-                })
-                .with_custom("asset_id", &asset.asset_id)
-                .with_custom("depreciation_method", asset.method.label())
-                .with_custom("convention", conv)
-                .with_custom("tax_year", req.tax_year.to_string());
-            if let Some(ref ent) = asset.enterprise_tag {
-                dims = dims.with_enterprise(ent.clone());
-            }
-
-            let memo = format!(
-                "TY{} depreciation ({} yr {} {}) — {} [{}]",
-                req.tax_year,
-                asset.method.label(),
-                rec_yr,
-                conv,
-                asset.name,
-                asset.asset_id
-            );
-            je_lines.push(
-                JournalLine::debit(depr_acct.clone(), total, ccy, memo.clone())
-                    .with_dimensions(dims.clone()),
-            );
-            je_lines.push(
-                JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
-            );
-        }
-
         let ending_accum = norm_ccy(prior_accum + total, ccy);
         let ending_basis = norm_ccy((as_of_cost - ending_accum).max(Decimal::ZERO), ccy);
         total_depr += total;
@@ -2128,7 +2064,104 @@ pub fn post_depreciation_run_v2(
         });
     }
 
-    let mut journal_entry_id = None;
+    Ok(DepreciationRunResult {
+        run_id: run_id.to_string(),
+        tax_year: req.tax_year,
+        posting_date: req.posting_date,
+        idempotent_replay: false,
+        journal_entry_id: None,
+        total_depreciation: norm_ccy(total_depr, ccy),
+        total_bonus_depreciation: norm_ccy(total_bonus, ccy),
+        section_179_carryforward: norm_ccy(total_sec179_carryforward, ccy),
+        mid_quarter_triggered: mid_quarter_triggered_this_year,
+        lines,
+    })
+}
+
+pub fn post_depreciation_run_v2(
+    ws: &BooksWorkspace,
+    req: PostDepreciationRunV2Request,
+) -> ErpResult<DepreciationRunResult> {
+    post_reviewed_depreciation(ws, req, None)
+}
+
+pub(crate) fn post_reviewed_depreciation(
+    ws: &BooksWorkspace,
+    req: PostDepreciationRunV2Request,
+    reviewed: Option<DepreciationRunResult>,
+) -> ErpResult<DepreciationRunResult> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "books.assets.depreciate")?;
+    let mut result = preview_depreciation(ws, &req)?;
+    if result.idempotent_replay {
+        return Ok(result);
+    }
+    if reviewed.is_some_and(|review| review != result) {
+        return Err(ErpError::Validation(
+            "Depreciation has changed. Review the updated amounts before posting.".into(),
+        ));
+    }
+
+    let run_id = result.run_id.as_str();
+    let ccy = ws.currency();
+    let depr_acct = ensure_role_account(
+        ws,
+        &req.sign_off,
+        AccountRole::Depreciation,
+        accounts::DEPRECIATION_EXPENSE,
+        "Depreciation Expense",
+        AccountType::Expense,
+        Some("Form 4562 / Schedule C Line 13 / Schedule F Line 14"),
+    )?;
+    let accum_acct = ensure_role_account(
+        ws,
+        &req.sign_off,
+        AccountRole::ContraAsset,
+        accounts::ACCUMULATED_DEPRECIATION,
+        "Accumulated Depreciation",
+        AccountType::ContraAsset,
+        Some("Form 4562 Accumulated Depreciation"),
+    )?;
+
+    let mut je_lines = Vec::new();
+    for line in &result.lines {
+        let total = line.total_depreciation;
+        if total.is_zero() {
+            continue;
+        }
+        let sec179 = line.section_179_amount;
+        let bonus = line.bonus_depreciation_amount;
+        let mut dims = DimensionTags::new()
+            .with_tax_line_hint(if sec179 > Decimal::ZERO && bonus > Decimal::ZERO {
+                "Form 4562 Part I Section 179 / Part II Sec 168(k) Bonus / Part III MACRS"
+            } else if sec179 > Decimal::ZERO {
+                "Form 4562 Part I Section 179 / Part III MACRS Depreciation"
+            } else if bonus > Decimal::ZERO {
+                "Form 4562 Part II Sec 168(k) Bonus / Part III MACRS Depreciation"
+            } else {
+                "Form 4562 Depreciation Expense"
+            })
+            .with_custom("asset_id", &line.asset_id)
+            .with_custom("depreciation_method", line.method.label())
+            .with_custom("convention", &line.convention)
+            .with_custom("tax_year", req.tax_year.to_string());
+        if let Some(ref ent) = line.enterprise_tag {
+            dims = dims.with_enterprise(ent.clone());
+        }
+        let memo = format!(
+            "{} depreciation for {} ({})",
+            req.tax_year, line.asset_name, line.asset_id
+        );
+        je_lines.push(
+            JournalLine::debit(depr_acct.clone(), total, ccy, memo.clone())
+                .with_dimensions(dims.clone()),
+        );
+        je_lines.push(
+            JournalLine::credit(accum_acct.clone(), total, ccy, memo).with_dimensions(dims),
+        );
+    }
+
     if !je_lines.is_empty() {
         let je_id = format!("DEPR-{run_id}");
         let entry = JournalEntry {
@@ -2145,21 +2178,8 @@ pub fn post_depreciation_run_v2(
         };
         let engine = build_finance_engine(ws)?;
         let posted = engine.post_journal(ws.store(), &actor, entry)?;
-        journal_entry_id = Some(posted.entry.id);
+        result.journal_entry_id = Some(posted.entry.id);
     }
-
-    let result = DepreciationRunResult {
-        run_id: run_id.to_string(),
-        tax_year: req.tax_year,
-        posting_date: req.posting_date,
-        idempotent_replay: false,
-        journal_entry_id,
-        total_depreciation: norm_ccy(total_depr, ccy),
-        total_bonus_depreciation: norm_ccy(total_bonus, ccy),
-        section_179_carryforward: norm_ccy(total_sec179_carryforward, ccy),
-        mid_quarter_triggered: mid_quarter_triggered_this_year,
-        lines,
-    };
 
     let ev = EventEnvelope::new(
         ws.company().clone(),
@@ -2341,13 +2361,8 @@ pub fn dispose_fixed_asset_v2(
                 dims = dims.with_enterprise(ent.clone());
             }
             let memo = format!(
-                "TY{} disposal-year depreciation ({} yr {} {}) — {} [{}]",
-                disposal_year,
-                asset.method.label(),
-                rec_yr,
-                conv,
-                asset.name,
-                asset.asset_id
+                "{disposal_year} depreciation on disposal of {} ({})",
+                asset.name, asset.asset_id
             );
             let disp_run_id = format!("DISP-{did}");
             let mut disp_je_id = None;

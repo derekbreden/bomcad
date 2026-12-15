@@ -23,10 +23,11 @@ use crate::ag_domain::{
     upsert_grain_contract,
 };
 use crate::assets_loans::{
-    DisposeFixedAssetV2Request, PostDepreciationRunV2Request, RegisterFixedAssetV2Request,
+    DisposeFixedAssetV2Request, RegisterFixedAssetV2Request,
     amortization_schedule, compute_1099_summary, dispose_fixed_asset_v2, fixed_asset_schedule,
     list_fixed_assets, list_loan_draws, list_loan_payments, list_loans, list_vendor_tax_profiles,
-    post_depreciation_run_v2, record_loan_draw, record_loan_payment, record_vendor_1099_payment,
+    post_reviewed_depreciation, preview_depreciation, record_loan_draw, record_loan_payment,
+    record_vendor_1099_payment,
     register_fixed_asset_v2, register_loan, upsert_vendor_tax_profile,
 };
 use crate::banking::{
@@ -130,6 +131,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.fuel.summary"
             | "books.assets.list"
             | "books.assets.schedule"
+            | "books.assets.preview_depreciation"
             | "books.loans.list"
             | "books.loans.draws"
             | "books.loans.payments"
@@ -474,8 +476,10 @@ pub fn dispatch_json_with_workspace(
             post_ws::<RegisterFixedAssetV2Request, _>(ws, &params, register_fixed_asset_v2)
         }
         "books.assets.list" => to_val(list_fixed_assets(ws)?),
+        "books.assets.preview_depreciation" => to_val(preview_depreciation(ws, &parse_req(&params)?)?),
         "books.assets.depreciate" => {
-            post_ws::<PostDepreciationRunV2Request, _>(ws, &params, post_depreciation_run_v2)
+            let reviewed = params.get("reviewed").map(parse_req).transpose()?;
+            to_val(post_reviewed_depreciation(ws, parse_req(&params)?, reviewed)?)
         }
         "books.assets.dispose" => {
             post_ws::<DisposeFixedAssetV2Request, _>(ws, &params, dispose_fixed_asset_v2)

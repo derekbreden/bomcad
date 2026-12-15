@@ -23,7 +23,7 @@ import {
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 import { CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
-import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal } from "./components/AssetLoanFuelModals";
+import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal, RunDepreciationModal } from "./components/AssetLoanFuelModals";
 import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
@@ -137,6 +137,83 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     localStorage.clear();
     URL.createObjectURL = origCreateObjectUrl;
     URL.revokeObjectURL = origRevokeObjectUrl;
+  });
+
+  it("previews each asset with the chosen date and posts only the reviewed amounts", async () => {
+    const posts: Record<string, unknown>[] = [];
+    const onClose = vi.fn();
+    const lines = [
+      { asset_id: "A", asset_name: "Breeding herd", total_depreciation: "2700.00" },
+      { asset_id: "B", asset_name: "Orchard tractor", total_depreciation: "3445.05" },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).includes("/books/op/books.assets.")) return jsonResp({ ok: true, data: {} });
+      const request = JSON.parse(String(init?.body));
+      if (String(input).endsWith("books.assets.depreciate")) {
+        posts.push(request);
+        if (posts.length === 1) {
+          return jsonResp({ error: { message: "Depreciation has changed. Review the updated amounts before posting." } }, 422);
+        }
+      }
+      return jsonResp({ ok: true, data: {
+        ...request, lines, idempotent_replay: request.tax_year === 2023,
+        total_depreciation: "6145.05", section_179_carryforward: "0.00",
+      } });
+    });
+    renderLiveView("cedar-ridge", "ag_farm", <RunDepreciationModal open onClose={onClose} />);
+    const drawer = within(await screen.findByTestId("run-depreciation-drawer"));
+    fireEvent.change(drawer.getByLabelText("Tax year"), { target: { value: "2023" } });
+    await drawer.findByText("Posted Dec 31, 2023");
+    expect(drawer.queryByRole("button", { name: /^Post/ })).toBeNull();
+    fireEvent.change(drawer.getByLabelText("Tax year"), { target: { value: "2025" } });
+    fireEvent.change(drawer.getByLabelText("Posting date"), { target: { value: "2025-11-30" } });
+    await drawer.findByText("To post Nov 30, 2025");
+    expect(drawer.getByText("Orchard tractor").closest("tr")).toHaveTextContent("$3,445.05");
+    expect(drawer.getByText("Breeding herd").closest("tr")).toHaveTextContent("$2,700.00");
+    expect(posts).toHaveLength(0);
+    fireEvent.click(drawer.getByRole("button", { name: "Post $6,145.05" }));
+    expect(await drawer.findByRole("alert")).toHaveTextContent("Review the updated amounts");
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(await drawer.findByRole("button", { name: "Post $6,145.05" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(posts[1]).toMatchObject({
+      tax_year: 2025, posting_date: "2025-11-30",
+      reviewed: { lines, posting_date: "2025-11-30", total_depreciation: "6145.05" },
+    });
+  });
+
+  it("compares the signed effect of each account on profit in both the report and its totals", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (!url.pathname.endsWith("/finance/statements")) return jsonResp({ ok: true, data: {} });
+      const cash = url.searchParams.get("basis") === "cash";
+      return jsonResp({ ok: true, data: {
+        income_statement: {
+          account_sections: { "4120": "revenue", "6170": "opex", "6190": "cogs", "5110": "variance", "6110": "fx" },
+          account_balances: cash
+            ? { "4120": "21683", "6190": "1596", "5110": "25", "6110": "-30" }
+            : { "4120": "31503", "6170": "2480", "6190": "2786", "5110": "25", "6110": "-30" },
+          total_revenue: cash ? "21683" : "31503",
+          net_income: cash ? "20092" : "26242",
+        },
+        balance_sheet: {},
+        trial_balance: { lines: [
+          { account: "6170", name: "Fertilizers & Lime" }, { account: "6190", name: "Fuel" },
+          { account: "5110", name: "Variance" }, { account: "6110", name: "Exchange gain" },
+        ] },
+      } });
+    });
+    renderLiveView("cedar-ridge", "ag_farm", <ReportsCpaView />);
+    fireEvent.click(await screen.findByTestId("tab-pnl"));
+    fireEvent.click(screen.getByRole("button", { name: "Compare" }));
+    const comparison = within(await screen.findByTestId("cash-accrual-bridge-statement"));
+    expect((await comparison.findByText("Net income")).closest("tr")).toHaveTextContent("-$6,150.00");
+    expect(comparison.getByText("Fertilizers & Lime").closest("tr")).toHaveTextContent("-$2,480.00$0.00+$2,480.00");
+    expect(comparison.getByText("Fuel").closest("tr")).toHaveTextContent("+$1,190.00");
+    expect(comparison.getByText("Variance").closest("tr")).toHaveTextContent("-$25.00");
+    expect(comparison.getByText("Exchange gain").closest("tr")).toHaveTextContent("$30.00$30.00");
+    fireEvent.click(screen.getByTestId("basis-cash-btn"));
+    expect(await screen.findByTestId("pnl-statement")).toBeInTheDocument();
   });
 
   it("shows the saved statement and keeps unmatched items open even if their amounts cancel", async () => {

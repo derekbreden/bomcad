@@ -46,12 +46,12 @@ use crate::ag_domain::{
 };
 use crate::assets_loans::{
     Form1099Type, Iris1099Row, LoanKind, build_1099_iris_export, collect_1099_summary_and_journals,
-    fixed_asset_schedule, form_1099_threshold, list_fixed_assets, list_loan_draws,
+    form_1099_threshold, list_fixed_assets, list_loan_draws,
     list_loan_payments, list_loans,
 };
 use crate::banking::{
     ReconcileStatusRequest, active_paper_reconciliations_for_account, list_statement_lines,
-    reconciliation_status,
+    reconcile_statement,
 };
 use crate::builds_sales::list_customer_invoices;
 use crate::checks::{check_number_from_reference, list_checks};
@@ -218,7 +218,9 @@ pub fn build_accountant_zip_bytes_extended(
     ordered_files.push(("07_1099_summary.csv".into(), f1099_csv.into_bytes()));
 
     // 08. Fixed Assets & Depreciation Schedule (with Form 4797 Part I/III columns).
-    let fa_csv = build_fixed_assets_csv(ws, &catalog, &stmts.balance_sheet, &stmts.income_statement, from, to)?;
+    let fa_csv = build_fixed_assets_csv(
+        ws, &catalog, &all_entries, &stmts.balance_sheet, &stmts.income_statement, from, to,
+    )?;
     ordered_files.push((
         "08_fixed_assets_depreciation.csv".into(),
         fa_csv.into_bytes(),
@@ -2246,6 +2248,7 @@ fn mask_tin(raw: &str) -> String {
 fn build_fixed_assets_csv(
     ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
+    entries: &[JournalEntry],
     bs: &bomcad_finance::BalanceSheet,
     is: &bomcad_finance::IncomeStatement,
     from: NaiveDate,
@@ -2260,7 +2263,7 @@ fn build_fixed_assets_csv(
         "method",
         "sec_179_election",
         "prior_depreciation",
-        "current_period_depreciation",
+        "posted_depreciation_in_period",
         "accumulated_depreciation",
         "net_book_value",
         "disposal_date",
@@ -2271,85 +2274,109 @@ fn build_fixed_assets_csv(
     ])
     .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
 
-    // Pull canonical fixed asset & Form 4797 schedule from `assets_loans`.
-    let mut wrote_asset_rows = false;
-    if let (Ok(sched), Ok(assets)) = (fixed_asset_schedule(ws, to.year()), list_fixed_assets(ws))
-        && !sched.rows.is_empty()
-    {
-        let asset_by_id: BTreeMap<String, _> = assets
-            .into_iter()
-            .map(|a| (a.asset_id.clone(), a))
-            .collect();
-        for row in &sched.rows {
-            let extra = asset_by_id.get(&row.asset_id);
-            let sec179 = extra.map(|a| a.section_179_election).unwrap_or(Decimal::ZERO);
-            let mut year_disposals: Vec<&crate::assets_loans::AssetDisposalRecord> = Vec::new();
-            if let Some(a) = extra {
-                for pd in &a.partial_disposals {
-                    if pd.disposal_date.year() == to.year() {
-                        year_disposals.push(pd);
-                    }
-                }
-                if let Some(ref d) = a.disposal
-                    && d.disposal_date.year() == to.year()
-                {
-                    year_disposals.push(d);
-                }
+    let depr_code =
+        resolve_account_in_catalog(catalog, AccountRole::Depreciation, accounts::DEPRECIATION_EXPENSE);
+    let mut depreciation: BTreeMap<&str, (Decimal, Decimal)> = BTreeMap::new();
+    for entry in entries.iter().filter(|e| e.posting_date <= to) {
+        for line in entry.lines.iter().filter(|l| l.account == depr_code) {
+            let Some(asset_id) = line.dimensions.as_ref().and_then(|d| d.custom.get("asset_id")) else {
+                continue;
+            };
+            let (prior, period) = depreciation.entry(asset_id).or_default();
+            let amount = line.functional_debit - line.functional_credit;
+            if entry.posting_date < from {
+                *prior += amount;
+            } else {
+                *period += amount;
             }
-            year_disposals.sort_by(|a, b| {
-                a.disposal_date
-                    .cmp(&b.disposal_date)
-                    .then_with(|| a.disposal_id.cmp(&b.disposal_id))
-            });
-            let disp_date = year_disposals
-                .iter()
-                .map(|d| d.disposal_date.to_string())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let gain_loss: Decimal = year_disposals.iter().map(|d| d.total_gain_loss).sum();
-            let mut seen_parts: Vec<&str> = Vec::new();
-            for d in &year_disposals {
-                let p = d.form_4797_part.trim();
-                if !p.is_empty() && !seen_parts.contains(&p) {
-                    seen_parts.push(p);
-                }
-            }
-            let form_part = seen_parts.join("; ");
-            let sec1231: Decimal = year_disposals
-                .iter()
-                .map(|d| d.section_1231_gain_loss)
-                .sum();
-            let sec1245: Decimal = year_disposals
-                .iter()
-                .map(|d| d.section_1245_recapture)
-                .sum();
-
-            wtr.write_record([
-                &row.asset_id,
-                &row.name,
-                &row.in_service_date.to_string(),
-                &fmt_money_2(row.cost_basis),
-                row.method.label(),
-                &fmt_money_2(sec179),
-                &fmt_money_2(row.beginning_accumulated_depreciation),
-                &fmt_money_2(row.current_year_depreciation),
-                &fmt_money_2(row.ending_accumulated_depreciation),
-                &fmt_money_2(row.adjusted_tax_basis),
-                &disp_date,
-                &fmt_money_2(gain_loss),
-                form_part.as_str(),
-                &fmt_money_2(sec1231),
-                &fmt_money_2(sec1245),
-            ])
-            .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
-            wrote_asset_rows = true;
         }
     }
 
-    // Fallback: summarize directly from live GL balances (role-resolved Fixed Asset / Accum Depr / Depr Exp).
-    if !wrote_asset_rows {
-        let depr_code =
-            resolve_account_in_catalog(catalog, AccountRole::Depreciation, accounts::DEPRECIATION_EXPENSE);
+    let mut unallocated = is.account_balances.get(&depr_code).copied().unwrap_or_default();
+    let mut wrote_asset_rows = false;
+    for asset in list_fixed_assets(ws)? {
+        if asset.in_service_date > to || asset.disposal.as_ref().is_some_and(|d| d.disposal_date < from) {
+            continue;
+        }
+        let (mut prior, period) = depreciation.remove(asset.asset_id.as_str()).unwrap_or_default();
+        unallocated -= period;
+        let mut cost = asset.cost_basis;
+        let mut retired = Decimal::ZERO;
+        for disposal in &asset.partial_disposals {
+            if disposal.disposal_date > to {
+                cost += disposal.cost_basis;
+            } else if disposal.disposal_date < from {
+                prior -= disposal.accumulated_depreciation;
+            } else {
+                retired += disposal.accumulated_depreciation;
+            }
+        }
+        let accumulated = prior + period - retired;
+        let book_value = if asset.disposal.as_ref().is_some_and(|d| d.disposal_date <= to) {
+            Decimal::ZERO
+        } else {
+            cost - accumulated
+        };
+        let mut disposals: Vec<_> = asset.partial_disposals.iter()
+            .chain(&asset.disposal)
+            .filter(|d| (from..=to).contains(&d.disposal_date))
+            .collect();
+        disposals.sort_by(|a, b| {
+            a.disposal_date
+                .cmp(&b.disposal_date)
+                .then_with(|| a.disposal_id.cmp(&b.disposal_id))
+        });
+        let disp_date = disposals
+            .iter()
+            .map(|d| d.disposal_date.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let gain_loss: Decimal = disposals.iter().map(|d| d.total_gain_loss).sum();
+        let mut seen_parts: Vec<&str> = Vec::new();
+        for d in &disposals {
+            let p = d.form_4797_part.trim();
+            if !p.is_empty() && !seen_parts.contains(&p) {
+                seen_parts.push(p);
+            }
+        }
+        let form_part = seen_parts.join("; ");
+        let sec1231: Decimal = disposals
+            .iter()
+            .map(|d| d.section_1231_gain_loss)
+            .sum();
+        let sec1245: Decimal = disposals
+            .iter()
+            .map(|d| d.section_1245_recapture)
+            .sum();
+
+        wtr.write_record([
+            &asset.asset_id,
+            &asset.name,
+            &asset.in_service_date.to_string(),
+            &fmt_money_2(cost),
+            asset.method.label(),
+            &fmt_money_2(asset.section_179_election),
+            &fmt_money_2(prior),
+            &fmt_money_2(period),
+            &fmt_money_2(accumulated),
+            &fmt_money_2(book_value),
+            &disp_date,
+            &fmt_money_2(gain_loss),
+            form_part.as_str(),
+            &fmt_money_2(sec1231),
+            &fmt_money_2(sec1245),
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+        wrote_asset_rows = true;
+    }
+
+    if wrote_asset_rows && !unallocated.is_zero() {
+        wtr.write_record([
+            depr_code.as_str(), "Depreciation without an asset assignment", "", "", "", "", "",
+            &fmt_money_2(unallocated), "", "", "", "", "", "", "",
+        ])
+        .map_err(|e| ErpError::Storage(format!("csv write error: {e}")))?;
+    } else if !wrote_asset_rows {
         let cost: Decimal = bs
             .assets
             .iter()
@@ -2368,11 +2395,7 @@ fn build_fixed_assets_csv(
             })
             .map(|(_, v)| v.abs())
             .sum();
-        let period_depr = is
-            .account_balances
-            .get(&depr_code)
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        let period_depr = unallocated;
         if !cost.is_zero() || !accum.is_zero() || !period_depr.is_zero() {
             let prior = (accum - period_depr).max(Decimal::ZERO);
             let nbv = cost - accum;
@@ -3407,7 +3430,7 @@ fn build_bank_reconciliation_pdf(
             continue;
         }
 
-        let rec = reconciliation_status(
+        let statement = reconcile_statement(
             ws,
             ReconcileStatusRequest {
                 account_code: acct.code.as_str().to_string(),
@@ -3416,6 +3439,7 @@ fn build_bank_reconciliation_pdf(
                 statement_closing: None,
             },
         )?;
+        let rec = statement.report;
 
         let je_signed_impact = |je: &JournalEntry| -> Decimal {
             je.lines
@@ -3436,7 +3460,7 @@ fn build_bank_reconciliation_pdf(
         };
 
         let doc = if let Some(latest_paper) = paper_recs.first()
-            && (rec.status == "missing_statement" || !rec.is_reconciled)
+            && latest_paper.statement_date == to
         {
             let mut cleared_deposits = Vec::new();
             let mut cleared_payments = Vec::new();
@@ -3519,25 +3543,19 @@ fn build_bank_reconciliation_pdf(
         } else {
             let mut cleared_deposits = Vec::new();
             let mut cleared_payments = Vec::new();
-            for line in &lines {
-                if line.removed || line.pending || line.date > to || line.matched_journal_id.is_none()
-                {
-                    continue;
-                }
-                let je_id = line.matched_journal_id.as_deref().unwrap_or("");
-                let signed_amt = je_by_id
-                    .get(je_id)
-                    .map(|je| je_signed_impact(je))
-                    .unwrap_or(line.amount);
-
+            for line in statement.cleared {
                 let item = ReconLineItem {
                     date: line.date,
-                    reference: je_id.to_string(),
-                    payee_or_description: line.description.clone(),
-                    amount: signed_amt,
-                    check_number: enrich.check_no_by_je.get(je_id).cloned(),
+                    check_number: enrich
+                        .check_no_by_je
+                        .get(&line.journal_entry_id)
+                        .cloned()
+                        .or(line.check_number),
+                    reference: line.journal_entry_id,
+                    payee_or_description: line.description,
+                    amount: line.amount,
                 };
-                if signed_amt >= Decimal::ZERO {
+                if line.amount >= Decimal::ZERO {
                     cleared_deposits.push(item);
                 } else {
                     cleared_payments.push(item);
@@ -3568,14 +3586,14 @@ fn build_bank_reconciliation_pdf(
                 })
                 .collect();
 
-            let notes = rec.modified_cleared_warnings.clone();
+            let notes = rec.review_notes();
 
             BankReconPdfDoc {
                 report_id: format!("RECON-{}-{}", acct.code.as_str(), to),
                 branding: branding.clone(),
                 account_code: acct.code.as_str().to_string(),
                 account_name: acct.name.clone(),
-                statement_period_start: from,
+                statement_period_start: statement.period_start.unwrap_or(from),
                 statement_period_end: to,
                 currency: ws.currency(),
                 statement_on_file: rec.status != "missing_statement",
@@ -3587,7 +3605,7 @@ fn build_bank_reconciliation_pdf(
                 register_balance: rec.books_balance,
                 prepared_by: Some(ws.meta().legal_name.clone()),
                 reviewed_by: None,
-                reconciled_date: if rec.is_reconciled { Some(to) } else { None },
+                reconciled_date: (rec.status == "reconciled_locked").then_some(to),
                 notes,
                 page_size_a4: false,
             }
@@ -6048,7 +6066,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_assets_csv_filters_disposals_by_tax_year_and_aggregates_all_partial_culls() {
+    fn fixed_assets_export_counts_only_posted_depreciation_and_disposals_in_the_period() {
         use std::sync::Arc;
 
         use bomcad_erp_core::CompanyCode;
@@ -6161,7 +6179,80 @@ mod tests {
         )
         .unwrap();
 
-        for yr in [2023, 2024, 2025] {
+        let exported_assets = |from, to| -> BTreeMap<String, csv::StringRecord> {
+            let zip = build_accountant_zip_bytes(&ws, from, to, "ag_farm").unwrap();
+            let mut archive = ZipArchive::new(Cursor::new(zip.zip_bytes.as_slice())).unwrap();
+            let bytes = read_zip_entry(&mut archive, "08_fixed_assets_depreciation.csv");
+            let mut reader = csv::Reader::from_reader(bytes.as_slice());
+            assert_eq!(&reader.headers().unwrap()[7], "posted_depreciation_in_period");
+            reader.records().map(|record| {
+                let row = record.unwrap();
+                (row[0].to_owned(), row)
+            }).collect()
+        };
+        let event_count = ws.summary().unwrap().event_count;
+        let mut request = serde_json::json!({
+            "run_id": "DEP-2023", "tax_year": 2023, "posting_date": "2023-12-31",
+        });
+        let preview = |req| crate::dispatch_json_with_workspace(
+            &ws, "books.assets.preview_depreciation", req,
+        ).unwrap();
+        let post = |req| crate::dispatch_json_with_workspace(&ws, "books.assets.depreciate", req);
+        let review = preview(request.clone());
+        assert_eq!(review["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(ws.summary().unwrap().event_count, event_count);
+        let before = exported_assets(nd(2023, 1, 1), nd(2023, 12, 31));
+        assert_eq!(&before["TRACTOR-2023"][4], "7-year MACRS (200% declining balance)");
+        assert_eq!(&before["TRACTOR-2023"][7], "0.00");
+        assert_eq!(&before["TRACTOR-2023"][8], "0.00");
+        assert_eq!(&before["TRACTOR-2023"][9], "40000.00");
+
+        request["confirmed"] = true.into();
+        request["reviewed"] = review.clone();
+        request["reviewed"]["lines"][0]["total_depreciation"] = "0.00".into();
+        assert!(post(request.clone()).unwrap_err().to_string().contains("Review the updated amounts"));
+        assert_eq!(ws.summary().unwrap().event_count, event_count);
+
+        request["reviewed"] = review.clone();
+        let posted = post(request.clone()).unwrap();
+        assert_eq!(posted["lines"], review["lines"]);
+        assert_eq!(preview(request)["idempotent_replay"], true);
+        let before_posting_date = exported_assets(nd(2023, 1, 1), nd(2023, 12, 30));
+        assert_eq!(before, before_posting_date);
+        let after = exported_assets(nd(2023, 12, 31), nd(2023, 12, 31));
+        let following = exported_assets(nd(2024, 1, 1), nd(2024, 12, 31));
+        for line in posted["lines"].as_array().unwrap() {
+            let id = line["asset_id"].as_str().unwrap();
+            let posted_amount = dec(line["total_depreciation"].as_str().unwrap());
+            assert!(posted_amount > Decimal::ZERO);
+            assert_eq!(&after[id][7], fmt_money_2(posted_amount));
+            assert_eq!(&after[id][8], fmt_money_2(posted_amount));
+            assert_eq!(&after[id][9], fmt_money_2(dec(&before[id][3]) - posted_amount));
+            assert_eq!(&following[id][6], fmt_money_2(posted_amount));
+            assert_eq!(&following[id][7], "0.00");
+        }
+
+        let accounts = load_accounts_catalog(&ws).unwrap();
+        let expense = resolve_account_in_catalog(
+            &accounts, AccountRole::Depreciation, accounts::DEPRECIATION_EXPENSE,
+        );
+        let contra = resolve_account_in_catalog(
+            &accounts, AccountRole::ContraAsset, accounts::ACCUMULATED_DEPRECIATION,
+        );
+        let adjustment = format!(
+            "Date,EntryRef,AccountCode,Debit,Credit,Enterprise,Memo,Period\n\
+             2024-03-31,ADJ,{expense},123.45,,,Quarterly depreciation,\n\
+             2024-03-31,ADJ,{contra},,123.45,,Quarterly depreciation,\n",
+            expense = expense.as_str(),
+            contra = contra.as_str(),
+        );
+        import_cpa_adjusting_entries_csv(&ws, &adjustment, owner.clone()).unwrap();
+        let adjusted = exported_assets(nd(2024, 1, 1), nd(2024, 3, 31));
+        assert_eq!(&adjusted[expense.as_str()][7], "123.45");
+        assert_eq!(&adjusted["TRACTOR-2023"][7], "0.00");
+        assert_eq!(&adjusted["HERD-2023"][7], "0.00");
+
+        for yr in [2024, 2025] {
             post_depreciation_run_v2(
                 &ws,
                 PostDepreciationRunV2Request {
@@ -6253,74 +6344,48 @@ mod tests {
         )
         .unwrap();
 
-        let parse_fa_rows = |csv_text: &str| -> BTreeMap<String, Vec<String>> {
-            let mut rdr = csv::Reader::from_reader(csv_text.as_bytes());
-            let mut out = BTreeMap::new();
-            for rec in rdr.records() {
-                let rec = rec.unwrap();
-                let vals: Vec<String> = rec.iter().map(ToOwned::to_owned).collect();
-                out.insert(vals[0].clone(), vals);
-            }
-            out
-        };
-
-        // 2025 ZIP: tractor shows no disposal; herd aggregates both 2025 partial culls only.
-        let zip25 =
-            build_accountant_zip_bytes(&ws, nd(2025, 1, 1), nd(2025, 12, 31), "ag_farm").unwrap();
-        let mut arc25 = ZipArchive::new(Cursor::new(zip25.zip_bytes.as_slice())).unwrap();
-        let fa25_csv =
-            String::from_utf8(read_zip_entry(&mut arc25, "08_fixed_assets_depreciation.csv"))
-                .unwrap();
-        let rows25 = parse_fa_rows(&fa25_csv);
-
+        let rows25 = exported_assets(nd(2025, 1, 1), nd(2025, 12, 31));
         let trac25 = rows25.get("TRACTOR-2023").expect("2025 tractor row");
-        assert_eq!(trac25[10], "");
-        assert_eq!(trac25[11], "0.00");
-        assert_eq!(trac25[12], "");
-        assert_eq!(trac25[13], "0.00");
-        assert_eq!(trac25[14], "0.00");
+        assert_eq!(&trac25[10], "");
+        assert_eq!(&trac25[11], "0.00");
+        assert_eq!(&trac25[12], "");
+        assert_eq!(&trac25[13], "0.00");
+        assert_eq!(&trac25[14], "0.00");
 
         let herd25 = rows25.get("HERD-2023").expect("2025 herd row");
-        assert_eq!(herd25[10], "2025-04-10; 2025-10-15");
+        assert_eq!(&herd25[10], "2025-04-10; 2025-10-15");
         assert_eq!(
-            herd25[11],
+            &herd25[11],
             fmt_money_2(cull1.total_gain_loss + cull2.total_gain_loss)
         );
         assert_eq!(
-            herd25[13],
+            &herd25[13],
             fmt_money_2(cull1.section_1231_gain_loss + cull2.section_1231_gain_loss)
         );
         assert_eq!(
-            herd25[14],
+            &herd25[14],
             fmt_money_2(cull1.section_1245_recapture + cull2.section_1245_recapture)
         );
 
-        let sched25 = fixed_asset_schedule(&ws, 2025).unwrap();
-        assert_eq!(herd25[13], fmt_money_2(sched25.total_section_1231_gain_loss));
-        assert_eq!(herd25[14], fmt_money_2(sched25.total_section_1245_recapture));
+        let sched25 = crate::assets_loans::fixed_asset_schedule(&ws, 2025).unwrap();
+        assert_eq!(&herd25[13], fmt_money_2(sched25.total_section_1231_gain_loss));
+        assert_eq!(&herd25[14], fmt_money_2(sched25.total_section_1245_recapture));
 
         // 2026 ZIP: both assets report only their 2026 disposals.
-        let zip26 =
-            build_accountant_zip_bytes(&ws, nd(2026, 1, 1), nd(2026, 12, 31), "ag_farm").unwrap();
-        let mut arc26 = ZipArchive::new(Cursor::new(zip26.zip_bytes.as_slice())).unwrap();
-        let fa26_csv =
-            String::from_utf8(read_zip_entry(&mut arc26, "08_fixed_assets_depreciation.csv"))
-                .unwrap();
-        let rows26 = parse_fa_rows(&fa26_csv);
-
+        let rows26 = exported_assets(nd(2026, 1, 1), nd(2026, 12, 31));
         let trac26 = rows26.get("TRACTOR-2023").expect("2026 tractor row");
-        assert_eq!(trac26[10], "2026-06-15");
-        assert_eq!(trac26[11], fmt_money_2(tractor_disp_26.total_gain_loss));
+        assert_eq!(&trac26[10], "2026-06-15");
+        assert_eq!(&trac26[11], fmt_money_2(tractor_disp_26.total_gain_loss));
         assert_eq!(
-            trac26[14],
+            &trac26[14],
             fmt_money_2(tractor_disp_26.section_1245_recapture)
         );
 
         let herd26 = rows26.get("HERD-2023").expect("2026 herd row");
-        assert_eq!(herd26[10], "2026-08-20");
-        assert_eq!(herd26[11], fmt_money_2(herd_disp_26.total_gain_loss));
-        assert_eq!(herd26[13], fmt_money_2(herd_disp_26.section_1231_gain_loss));
-        assert_eq!(herd26[14], fmt_money_2(herd_disp_26.section_1245_recapture));
+        assert_eq!(&herd26[10], "2026-08-20");
+        assert_eq!(&herd26[11], fmt_money_2(herd_disp_26.total_gain_loss));
+        assert_eq!(&herd26[13], fmt_money_2(herd_disp_26.section_1231_gain_loss));
+        assert_eq!(&herd26[14], fmt_money_2(herd_disp_26.section_1245_recapture));
     }
 
     #[test]

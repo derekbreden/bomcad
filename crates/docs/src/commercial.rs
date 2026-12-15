@@ -10,13 +10,13 @@ use bomcad_books::{
     ReconcileStatusRequest, build_voucher_check_doc, company_branding_from_workspace,
     check_number_from_reference, render_estimate_pdf,
     de_opt_decimal_flex, list_accounts, list_checks, list_receipts, list_statement_lines,
-    list_vendor_bills, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
+    list_vendor_bills, paper_reconcile_history, paper_reconcile_status, reconcile_statement,
 };
 use bomcad_docs_pdf::{
     BankReconPdfDoc, CheckStubLine, ReconLineItem, VoucherCheckDoc, VoucherCheckRenderOptions,
     render_bank_recon_pdf, render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options,
 };
-use bomcad_erp_core::{AccountType, Currency};
+use bomcad_erp_core::Currency;
 use bomcad_platform_db::TenantDb;
 use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -397,8 +397,7 @@ pub fn render_bank_reconciliation(
             .iter()
             .find(|a| a.code.as_str() == acct_code)
             .ok_or_else(|| DocsError::NotFound(format!("account '{acct_code}' not found")))?;
-        let is_liability = acct.account_type == AccountType::Liability;
-        let rec = reconciliation_status(
+        let statement = reconcile_statement(
             &ws,
             ReconcileStatusRequest {
                 account_code: acct_code.clone(),
@@ -407,34 +406,23 @@ pub fn render_bank_reconciliation(
                 statement_closing: None,
             },
         )?;
+        let rec = statement.report;
 
         let mut cleared_deposits = Vec::new();
         let mut cleared_payments = Vec::new();
         let mut earliest_date: Option<NaiveDate> = None;
 
-        for line in &imported_lines {
-            if line.removed
-                || line.pending
-                || line.date > statement_date
-                || line.matched_journal_id.is_none()
-            {
-                continue;
-            }
+        for line in statement.cleared {
             earliest_date = Some(earliest_date.map_or(line.date, |d| d.min(line.date)));
-            let je_id = line.matched_journal_id.as_deref().unwrap_or("");
-            let signed_amt = if is_liability {
-                -line.amount
-            } else {
-                line.amount
-            };
+            let je_id = line.journal_entry_id.as_str();
             let item = ReconLineItem {
                 date: line.date,
                 reference: je_id.to_string(),
                 payee_or_description: resolve_recon_payee(je_id, &line.description, je_id),
-                amount: signed_amt,
-                check_number: check_no_by_je.get(je_id).cloned(),
+                amount: line.amount,
+                check_number: check_no_by_je.get(je_id).cloned().or(line.check_number),
             };
-            if signed_amt >= Decimal::ZERO {
+            if line.amount >= Decimal::ZERO {
                 cleared_deposits.push(item);
             } else {
                 cleared_payments.push(item);
@@ -468,12 +456,12 @@ pub fn render_bank_reconciliation(
             .unwrap_or(statement_date);
         let period_start = req
             .statement_period_start
+            .or(statement.period_start)
             .or(earliest_date)
             .unwrap_or(month_start)
             .min(statement_date);
 
-        let mut notes = Vec::new();
-        notes.extend(rec.modified_cleared_warnings.iter().cloned());
+        let notes = rec.review_notes();
 
         BankReconPdfDoc {
             report_id: req
@@ -496,7 +484,7 @@ pub fn render_bank_reconciliation(
             register_balance: rec.books_balance,
             prepared_by,
             reviewed_by: None,
-            reconciled_date: rec.is_reconciled.then_some(statement_date),
+            reconciled_date: (rec.status == "reconciled_locked").then_some(statement_date),
             notes,
             page_size_a4: req.page_size_a4,
         }
@@ -591,9 +579,7 @@ pub fn render_bank_reconciliation(
             )]
         };
 
-        let reconciled_date = (!missing_statement
-            && (report.is_completed || (explicit_ending.is_some() && report.is_balanced)))
-            .then_some(statement_date);
+        let reconciled_date = report.is_completed.then_some(statement_date);
 
         BankReconPdfDoc {
             report_id,

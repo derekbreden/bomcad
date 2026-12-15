@@ -2275,12 +2275,43 @@ pub fn suggest_statement_categorizations(
     Ok(suggestions)
 }
 
-/// Computes independent bank, credit card, operating LOC (`2310`), or loan (`2500`) reconciliation
-/// comparing statement opening/closing balances (explicit or imported via OFX `<LEDGERBAL>`) against Books GL.
+pub struct ClearedStatementItem {
+    pub date: NaiveDate,
+    pub journal_entry_id: String,
+    pub description: String,
+    pub amount: Decimal,
+    pub check_number: Option<String>,
+}
+
+pub struct StatementReconciliation {
+    pub report: ReconciliationReport,
+    pub period_start: Option<NaiveDate>,
+    pub cleared: Vec<ClearedStatementItem>,
+}
+
+impl ReconciliationReport {
+    pub fn review_notes(&self) -> Vec<String> {
+        let mut notes = self.modified_cleared_warnings.clone();
+        match self.unmatched_statement_lines.len() {
+            0 => {}
+            1 => notes.push("1 bank transaction still needs a match.".into()),
+            n => notes.push(format!("{n} bank transactions still need a match.")),
+        }
+        notes
+    }
+}
+
 pub fn reconciliation_status(
     ws: &BooksWorkspace,
     req: ReconcileStatusRequest,
 ) -> ErpResult<ReconciliationReport> {
+    Ok(reconcile_statement(ws, req)?.report)
+}
+
+pub fn reconcile_statement(
+    ws: &BooksWorkspace,
+    req: ReconcileStatusRequest,
+) -> ErpResult<StatementReconciliation> {
     let code = AccountCode::from(req.account_code.trim());
     let catalog = load_accounts_catalog(ws)?;
     let acct = catalog
@@ -2336,10 +2367,10 @@ pub fn reconciliation_status(
                     && state.headers.iter().all(|other| other.period_end.is_none())
             })
         });
-    let start = statement
+    let period_start = statement
         .and_then(|h| h.period_start)
-        .or_else(|| previous.and_then(|r| r.cutoff_date.succ_opt()))
-        .unwrap_or(NaiveDate::MIN);
+        .or_else(|| previous.and_then(|r| r.cutoff_date.succ_opt()));
+    let start = period_start.unwrap_or(NaiveDate::MIN);
     let supplied = req.statement_opening.is_some() && req.statement_closing.is_some();
     let has_balances = supplied || statement.is_some() || saved.is_some();
     let stmt_opening = req
@@ -2396,7 +2427,7 @@ pub fn reconciliation_status(
         modified_warnings
             .push("Opening balance differs from the preceding reconciliation".into());
     }
-    let mut cleared_net = Decimal::ZERO;
+    let mut cleared = Vec::new();
     let mut matched_je_ids = BTreeSet::new();
 
     for line in state.lines.values() {
@@ -2427,7 +2458,15 @@ pub fn reconciliation_status(
                         line.line_id
                     ));
                 } else if line.date >= start {
-                    cleared_net += g.signed_impact;
+                    cleared.push(ClearedStatementItem {
+                        date: line.date,
+                        journal_entry_id: g.journal_entry_id.clone(),
+                        description: line.description.clone(),
+                        amount: g.signed_impact,
+                        check_number: line.check_number.clone().or_else(|| {
+                            crate::checks::check_number_from_reference(&g.reference)
+                        }),
+                    });
                 }
             } else {
                 modified_warnings.push(format!(
@@ -2438,7 +2477,8 @@ pub fn reconciliation_status(
         }
     }
 
-    let cleared_balance = stmt_opening + cleared_net;
+    cleared.sort_by_key(|item| item.date);
+    let cleared_balance = stmt_opening + cleared.iter().map(|item| item.amount).sum::<Decimal>();
     let books_minus_statement = books_balance - stmt_closing;
     let reconciliation_difference = cleared_balance - stmt_closing;
 
@@ -2495,7 +2535,7 @@ pub fn reconciliation_status(
         "unreconciled".to_string()
     };
 
-    Ok(ReconciliationReport {
+    let report = ReconciliationReport {
         account_code: code,
         account_name: acct.name.clone(),
         cutoff_date: req.cutoff_date,
@@ -2511,7 +2551,8 @@ pub fn reconciliation_status(
         is_reconciled,
         status,
         closed_reconciliation_id: closed_rec,
-    })
+    };
+    Ok(StatementReconciliation { report, period_start, cleared })
 }
 
 /// Lock only a statement whose cleared items and outstanding entries explain the books.
@@ -4933,9 +4974,7 @@ DATA:OFXSGML
         assert_eq!(fuel_bal, dec("74.20"));
         assert_eq!(card_bal, dec("74.20"));
 
-        // Reconciliation status MUST automatically know statement ending balance from OFX <LEDGERBAL>
-        // (zero `missing_statement`!) and reconcile to 0.00!
-        let rec = reconciliation_status(
+        let statement = reconcile_statement(
             &ws,
             ReconcileStatusRequest {
                 account_code: "2050".into(),
@@ -4945,6 +4984,12 @@ DATA:OFXSGML
             },
         )
         .unwrap();
+        assert_eq!(statement.period_start, Some(d(2026, 6, 1)));
+        let mut matched: Vec<_> = statement.cleared.iter().map(|line| line.amount).collect();
+        matched.sort();
+        assert_eq!(matched, [dec("-333.25"), dec("74.20")]);
+        let rec = statement.report;
+        assert!(rec.review_notes().is_empty());
         assert_eq!(rec.status, "ready_to_lock");
         assert_eq!(rec.statement_opening, dec("333.25"));
         assert_eq!(rec.statement_closing, dec("74.20"));
