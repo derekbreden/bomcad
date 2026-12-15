@@ -260,7 +260,7 @@ pub async fn delete_attachment(
 impl_enum_schema!(BoardKind, "BoardKind", ["kanban", "scrum"]);
 impl_enum_schema!(StatusCategory, "StatusCategory", ["todo", "in_progress", "done"]);
 impl_enum_schema!(WorkflowPreset, "WorkflowPreset", [
-    "service", "standard", "engineering_quality", "customer_escalation"
+    "service", "standard", "engineering_quality", "capex", "software", "support"
 ]);
 impl_enum_schema!(SprintState, "SprintState", ["planned", "active", "completed"]);
 impl_enum_schema!(IssueType, "IssueType", [
@@ -268,10 +268,11 @@ impl_enum_schema!(IssueType, "IssueType", [
 ]);
 impl_enum_schema!(Priority, "Priority", ["lowest", "low", "medium", "high", "highest"]);
 impl_enum_schema!(Resolution, "Resolution", [
-    "done", "fixed", "wont_do", "duplicate", "cannot_reproduce", "superseded"
+    "done", "fixed", "wont_do", "duplicate", "cannot_reproduce", "superseded",
+    "approved", "declined", "limited_approval"
 ]);
 impl_enum_schema!(IssueRelation, "IssueRelation", [
-    "blocks", "is_blocked_by", "relates_to", "duplicates", "clones", "causes", "caused_by"
+    "blocks", "is_blocked_by", "relates_to", "duplicates", "duplicated_by", "clones", "causes", "caused_by"
 ]);
 impl_enum_schema!(LinkedEntityKind, "LinkedEntityKind", [
     "part", "eco", "ncr", "capa", "work_order", "service_visit", "sales_order", "purchase_order",
@@ -293,6 +294,9 @@ impl_object_schema!(WorkflowTransition, "WorkflowTransition", {
     "require_resolution": bool => opt,
     "require_comment": bool => opt,
     "human_only": bool => opt,
+    "lead_only": bool => opt,
+    "require_clear": bool => opt,
+    "outcome": Option<Resolution> => opt,
 });
 
 impl_object_schema!(Workflow, "Workflow", {
@@ -350,6 +354,7 @@ impl_object_schema!(Issue, "Issue", {
     "description": String,
     "status": String,
     "status_category": StatusCategory,
+    "blocked_by": Vec<String>,
     "priority": Priority,
     "resolution": Option<Resolution> => opt,
     "assignee_id": Option<String> => opt,
@@ -562,7 +567,7 @@ impl_object_schema!(UpdateIssueRequest, "UpdateIssueRequest", {
 
 impl_object_schema!(TransitionIssueRequest, "TransitionIssueRequest", {
     "expected_version": u64,
-    "to_status": String,
+    "action": String,
     "resolution": Option<Resolution> => opt,
     "comment": Option<String> => opt,
 });

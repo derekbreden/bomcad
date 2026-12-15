@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::engine::{IssueEngine, clean_optional, ensure_company_scope, validate_non_empty};
 use crate::model::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, IssueAttachment, IssueAttachmentMeta,
-    IssueComment, IssueLink, LinkTarget, LinkedEntityKind, MAX_ATTACHMENT_BYTES,
+    IssueComment, IssueLink, IssueRelation, LinkTarget, LinkedEntityKind, MAX_ATTACHMENT_BYTES,
 };
 use crate::schema::ensure_issues_schema;
 use crate::store::{
@@ -332,6 +332,28 @@ impl IssueEngine {
     }
 }
 
+fn check_dependency(tx: &Transaction<'_>, waiting: &str, prerequisite: &str) -> ErpResult<()> {
+    let cycle: bool = tx.query_row(
+        "WITH RECURSIVE dependencies(key) AS (
+           VALUES (?1)
+           UNION
+           SELECT l.target_key FROM dependencies d JOIN issues_links l ON l.issue_key = d.key
+            WHERE l.relation = 'is_blocked_by'
+           UNION
+           SELECT l.issue_key FROM dependencies d JOIN issues_links l ON l.target_key = d.key
+            WHERE l.relation = 'blocks'
+         ) SELECT EXISTS (SELECT 1 FROM dependencies WHERE key = ?2)",
+        params![prerequisite, waiting],
+        |row| row.get(0),
+    )?;
+    if cycle {
+        return Err(ErpError::Validation(format!(
+            "That would create a circular dependency between {waiting} and {prerequisite}."
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn insert_link_in_tx(
     tx: &Transaction<'_>,
     issue_key: &str,
@@ -355,6 +377,11 @@ pub(crate) fn insert_link_in_tx(
             }
             let target_issue = load_issue(tx, &target_norm)?;
             ensure_company_scope(actor, &target_issue.company, "link_issue")?;
+            match relation {
+                IssueRelation::Blocks => check_dependency(tx, &target_norm, issue_key)?,
+                IssueRelation::IsBlockedBy => check_dependency(tx, issue_key, &target_norm)?,
+                _ => {}
+            }
             let dup: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM issues_links \

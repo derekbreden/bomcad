@@ -4,7 +4,7 @@ use rusqlite::types::Value as SqlValue;
 
 use crate::engine::trimmed;
 use crate::model::{IssueFilter, IssueType, LinkedEntityKind, Priority, StatusCategory};
-use crate::store::format_date;
+use crate::store::{OPEN_BLOCKERS, format_date};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
@@ -22,6 +22,7 @@ pub struct CompiledIssueQuery {
 ///
 /// Supported query clauses (joined by `AND`, case-insensitive keywords):
 /// - `project = ENG`, `project != ENG`
+/// - `blocked = true` or `blocked = false`
 /// - `status = in_progress`, `status != done`
 /// - `category = in_progress` or `status_category = in_progress` (`todo`, `in_progress`, `done`)
 /// - `type = bug` or `issue_type = bug` (`epic`, `story`, `task`, `bug`, `subtask`, `change_request`)
@@ -343,6 +344,13 @@ fn compile_clause(
         "project" => {
             let sql_op = eq_or_ne(field, op)?;
             push_text_cmp("i.project_key", sql_op, raw_value.to_ascii_uppercase(), clauses, params);
+        }
+        "blocked" => {
+            let equal = eq_or_ne(field, op)? == "=";
+            let blocked = raw_value.to_ascii_lowercase().parse::<bool>()
+                .map_err(|_| ErpError::Validation("Try blocked = true or blocked = false.".into()))?;
+            let prefix = if blocked == equal { "" } else { "NOT " };
+            clauses.push(format!("{prefix}EXISTS ({OPEN_BLOCKERS})"));
         }
         "status" => {
             let sql_op = eq_or_ne(field, op)?;

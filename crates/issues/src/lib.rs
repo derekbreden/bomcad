@@ -29,6 +29,6 @@ pub use model::{
 };
 pub use schema::{ISSUES_SCHEMA_SQL, ensure_issues_schema};
 pub use workflow::{
-    TransitionInput, ValidatedTransition, allowed_transitions, preset_workflow,
+    ValidatedTransition, allowed_transitions, preset_workflow,
     validate_transition, validate_workflow,
 };

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useAppState } from "../../state/AppStateContext";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, FolderOpen, Plus } from "lucide-react";
 import { useOpenRecord } from "../../components/RecordLink";
@@ -6,20 +7,26 @@ import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { CreateProjectModal, ProjectSettingsModal } from "./IssueModals";
 import { jobStatus, projectMembers, workBoard, useWork, visitWhen } from "./work";
+import { useTicketAddress } from "./ticketAddress";
 import "./work.css";
 
 export function ProjectsView() {
+  const { activeTenant } = useAppState();
+  return <ProjectList key={activeTenant} />;
+}
+
+function ProjectList() {
   const { tenant, company, jobs, projects, refresh, canEditIssues, openBoard } = useWork();
   const [key, setKey] = useState("");
   const [form, setForm] = useState<"create" | "edit" | null>(null);
   const openRecord = useOpenRecord();
-  useEffect(() => { setKey(""); setForm(null); }, [tenant]);
   useNavHintListener(() => {
     const focus = consumeNavHint("bomcad.work.focusProjectKey");
     if (focus) setKey(focus);
   });
   const all = projects.data ?? [];
   const project = all.find((p) => p.key === key) ?? all[0];
+  useTicketAddress(tenant, project && "#work/projects/" + encodeURIComponent(project.key));
   const related = jobs.data?.filter((job) => job.visit.appointment?.project_key === project?.key || job.issues.some((issue) => issue.key.startsWith(`${project?.key}-`))) ?? [];
   const members = useQuery({
     queryKey: ["tenant-members", tenant],
@@ -46,7 +53,7 @@ export function ProjectsView() {
         : !project ? (
           <div className="work-empty">
             <FolderOpen size={28} />
-            <h2>Keep related jobs and issues together</h2>
+            <h2>Keep related jobs and tickets together</h2>
             <p>A project gives the team a shared board for open questions, work in progress and decisions.</p>
             {create}
           </div>
@@ -65,7 +72,7 @@ export function ProjectsView() {
               {project.description && <p className="cell-muted">{project.description}</p>}
             </div>
             <section>
-              <div className="work-row"><h3>{countOf(open.length, "open issue")}</h3>
+              <div className="work-row"><h3>{countOf(open.length, "open ticket")}</h3>
                 <button className="btn btn-primary" onClick={() => openBoard(project.key)}>Open board <ArrowRight size={14} /></button>
               </div>
               {board.isError && <p role="alert">Couldn’t load this board.</p>}

@@ -61,13 +61,15 @@ impl StatusCategory {
 }
 
 /// Built-in workflow presets available when creating a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowPreset {
     Service,
     Standard,
     EngineeringQuality,
-    CustomerEscalation,
+    Capex,
+    Software,
+    Support,
 }
 
 /// One column/status in a project workflow.
@@ -97,6 +99,12 @@ pub struct WorkflowTransition {
     /// Restricts execution to human actors, rejecting agent tokens.
     #[serde(default)]
     pub human_only: bool,
+    #[serde(default)]
+    pub lead_only: bool,
+    #[serde(default)]
+    pub require_clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Resolution>,
 }
 
 /// Ordered statuses and allowed transitions for a project.
@@ -267,6 +275,9 @@ pub enum Resolution {
     Duplicate,
     CannotReproduce,
     Superseded,
+    Approved,
+    Declined,
+    LimitedApproval,
 }
 
 impl Resolution {
@@ -278,6 +289,9 @@ impl Resolution {
             Self::Duplicate => "duplicate",
             Self::CannotReproduce => "cannot_reproduce",
             Self::Superseded => "superseded",
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+            Self::LimitedApproval => "limited_approval",
         }
     }
 
@@ -289,6 +303,9 @@ impl Resolution {
             "duplicate" => Some(Self::Duplicate),
             "cannot_reproduce" => Some(Self::CannotReproduce),
             "superseded" => Some(Self::Superseded),
+            "approved" => Some(Self::Approved),
+            "declined" => Some(Self::Declined),
+            "limited_approval" => Some(Self::LimitedApproval),
             _ => None,
         }
     }
@@ -306,6 +323,7 @@ pub struct Issue {
     pub description: String,
     pub status: String,
     pub status_category: StatusCategory,
+    pub blocked_by: Vec<String>,
     pub priority: Priority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<Resolution>,
@@ -356,6 +374,7 @@ pub enum IssueRelation {
     IsBlockedBy,
     RelatesTo,
     Duplicates,
+    DuplicatedBy,
     Clones,
     Causes,
     CausedBy,
@@ -368,6 +387,7 @@ impl IssueRelation {
             Self::IsBlockedBy => "is_blocked_by",
             Self::RelatesTo => "relates_to",
             Self::Duplicates => "duplicates",
+            Self::DuplicatedBy => "duplicated_by",
             Self::Clones => "clones",
             Self::Causes => "causes",
             Self::CausedBy => "caused_by",
@@ -379,7 +399,8 @@ impl IssueRelation {
             Self::Blocks => Self::IsBlockedBy,
             Self::IsBlockedBy => Self::Blocks,
             Self::RelatesTo => Self::RelatesTo,
-            Self::Duplicates => Self::Duplicates,
+            Self::Duplicates => Self::DuplicatedBy,
+            Self::DuplicatedBy => Self::Duplicates,
             Self::Clones => Self::Clones,
             Self::Causes => Self::CausedBy,
             Self::CausedBy => Self::Causes,
@@ -392,6 +413,7 @@ impl IssueRelation {
             "is_blocked_by" => Some(Self::IsBlockedBy),
             "relates_to" => Some(Self::RelatesTo),
             "duplicates" => Some(Self::Duplicates),
+            "duplicated_by" => Some(Self::DuplicatedBy),
             "clones" => Some(Self::Clones),
             "causes" => Some(Self::Causes),
             "caused_by" => Some(Self::CausedBy),
@@ -783,9 +805,10 @@ pub struct UpdateIssueRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitionIssueRequest {
     pub expected_version: u64,
-    pub to_status: String,
+    pub action: String,
     #[serde(default)]
     pub resolution: Option<Resolution>,
     #[serde(default)]

@@ -1,3 +1,4 @@
+mod decisions;
 mod software;
 
 use std::path::Path;
@@ -343,6 +344,7 @@ pub(crate) fn seed_local_service_workspace(
 
     seed_jobs(&ws, db, actor, today)?;
     software::seed(db, company, actor, today)?;
+    decisions::seed(db, company, actor)?;
 
     create_customer_invoice(
         &ws,
@@ -537,7 +539,7 @@ fn seed_jobs(
             TransitionIssueRequest {
                 expected_version: issue.issue.version,
                 resolution: (item.status == "resolved").then_some(Resolution::Done),
-                to_status: item.status,
+                action: if item.status == "resolved" { "Resolve ticket" } else { "Start work" }.into(),
                 comment: None,
             },
         )?;
@@ -605,7 +607,12 @@ mod tests {
                 key,
                 TransitionIssueRequest {
                     expected_version: current.issue.version,
-                    to_status: status.to_owned(),
+                    action: match status {
+                        "in_progress" => "Start work",
+                        "resolved" => "Resolve ticket",
+                        "open" => "Reopen",
+                        _ => unreachable!(),
+                    }.into(),
                     resolution: (status == "resolved").then_some(Resolution::Done),
                     comment: None,
                 },

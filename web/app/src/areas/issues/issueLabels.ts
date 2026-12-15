@@ -1,3 +1,4 @@
+import presets from "../../../../../crates/issues/workflows.json";
 import type {
   BoardKind,
   IssuePriority,
@@ -60,6 +61,9 @@ export const RESOLUTION_LABELS: Record<IssueResolution, string> = {
   duplicate: "Duplicate",
   cannot_reproduce: "Cannot Reproduce",
   superseded: "Superseded",
+  approved: "Approved",
+  declined: "Declined",
+  limited_approval: "One order only",
 };
 
 export const RESOLUTION_OPTIONS: IssueResolution[] = [
@@ -76,6 +80,7 @@ export const RELATION_LABELS: Record<IssueRelation, string> = {
   is_blocked_by: "Is blocked by",
   relates_to: "Relates to",
   duplicates: "Duplicates",
+  duplicated_by: "Duplicated by",
   clones: "Clones",
   causes: "Causes",
   caused_by: "Caused by",
@@ -140,37 +145,39 @@ export const STATUS_CATEGORY_LABELS: Record<StatusCategory, string> = {
   done: "Done",
 };
 
-export const WORKFLOW_PRESET_SPECS: Array<{
-  value: WorkflowPreset;
-  label: string;
-  summary: string;
-  columns: string[];
-}> = [
-  {
-    value: "service",
-    label: "Jobs and visits",
-    summary: "Track a question or a blocker until someone resolves it",
-    columns: ["Open", "In progress", "Resolved"],
-  },
-  {
-    value: "standard",
-    label: "Standard",
-    summary: "General product, manufacturing, and cross-functional work",
-    columns: ["Backlog", "To Do", "In Progress", "In Review", "Blocked", "Done", "Cancelled"],
-  },
-  {
-    value: "engineering_quality",
-    label: "Engineering & Quality",
-    summary: "Design investigations, verification, and MRB / CCB sign-off",
-    columns: ["Triage", "Investigating", "In Design", "Verification", "MRB / CCB Review", "Closed"],
-  },
-  {
-    value: "customer_escalation",
-    label: "Customer Escalation",
-    summary: "Order blockers, field issues, and customer follow-ups",
-    columns: ["New", "Triaged", "In Progress", "Waiting on Customer", "Resolved", "Closed"],
-  },
+const projectTypes: Array<{value: WorkflowPreset; label: string; summary: string}> = [
+  { value: "service", label: "Jobs and visits", summary: "A crew can flag a problem that holds up a visit until someone resolves it." },
+  { value: "support", label: "Customer support", summary: "Record an answer or a release, verify delivery and follow up with the customer." },
+  { value: "capex", label: "Capital purchases", summary: "Check the budget before the project lead approves or declines a purchase." },
+  { value: "engineering_quality", label: "Engineering changes", summary: "Verify a change and ask the lead to sign off on the revision or a single order." },
+  { value: "software", label: "Software releases", summary: "Plan a sprint, connect bug reports and track reviews and fixes." },
+  { value: "standard", label: "General work", summary: "Move tasks from backlog to review and completion." },
 ];
+
+export const WORKFLOW_PRESET_SPECS = projectTypes.map((type) => ({
+  ...type,
+  columns: presets[type.value].statuses.map((status) => status.name),
+  requiresLead: presets[type.value].transitions.some((tr) => "lead_only" in tr && tr.lead_only),
+}));
+
+export function actionEvidence(action: string) {
+  switch (action) {
+    case "Submit request": return "Amount, currency and reason for purchase";
+    case "Verify budget": return "Budget and amount available";
+    case "Approve purchase": return "Approved amount, currency and conditions";
+    case "Decline purchase": return "Reason for declining";
+    case "Approve and close": return "Revision and verification results";
+    case "Approve one order": return "Order number and exception approved";
+    case "Record release": return "Version and changes";
+    case "Verify delivery": return "Version received and how you verified it";
+    case "Record answer": return "What did you tell the customer?";
+    case "Wait for customer": return "What do you need from the customer?";
+    case "Confirm resolution": return "How did the customer confirm the result?";
+    case "Return for changes": return "What needs to change?";
+    case "Reopen": return "What still needs attention?";
+    default: return "Reason";
+  }
+}
 
 export function formatIssueStatusLabel(statusKey: string, statusNames?: Map<string, string>): string {
   const mapped = statusNames?.get(statusKey);
@@ -366,9 +373,9 @@ export function formatActivityAction(
     return raw.replace(/_/g, " ");
   };
 
-  if (action === "created") return "created this issue";
+  if (action === "created") return "created this ticket";
   if (action === "transitioned") {
-    return `moved status from ${mapVal(oldValue)} to ${mapVal(newValue)}`;
+    return `${field && field !== "status" ? field + " · " : ""}${mapVal(oldValue)} → ${mapVal(newValue)}`;
   }
   if (action === "commented") return "posted a comment";
   if (action === "linked") return `added link ${newValue ?? ""}`.trim();

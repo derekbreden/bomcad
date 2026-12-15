@@ -6154,6 +6154,7 @@ export type components = {
         };
         Issue: {
             assignee_id?: string | null;
+            blocked_by: string[];
             company: string;
             components: string[];
             /** Format: date-time */
@@ -6272,7 +6273,7 @@ export type components = {
             workflow: components["schemas"]["Workflow"];
         };
         /** @enum {string} */
-        IssueRelation: "blocks" | "is_blocked_by" | "relates_to" | "duplicates" | "clones" | "causes" | "caused_by";
+        IssueRelation: "blocks" | "is_blocked_by" | "relates_to" | "duplicates" | "duplicated_by" | "clones" | "causes" | "caused_by";
         IssueRmaCreditMemoRequest: {
             adjustment_reason?: string | null;
             allow_without_receipt?: boolean;
@@ -6793,7 +6794,7 @@ export type components = {
             start_date?: string;
         };
         /** @enum {string} */
-        Resolution: "done" | "fixed" | "wont_do" | "duplicate" | "cannot_reproduce" | "superseded";
+        Resolution: "done" | "fixed" | "wont_do" | "duplicate" | "cannot_reproduce" | "superseded" | "approved" | "declined" | "limited_approval";
         ResolveBreakdownRequest: {
             /** Format: uint32 */
             actual_downtime_minutes?: number;
@@ -6856,6 +6857,8 @@ export type components = {
             requested_date?: string;
             requested_plant?: string;
             sales_order_id?: string;
+            /** Format: uint32 */
+            sales_order_line?: number;
         };
         SapAuditAnalyzerInput: {
             as_of?: string;
@@ -7103,11 +7106,11 @@ export type components = {
             tokens: components["schemas"]["ApiTokenRecord"][];
         };
         TransitionIssueRequest: {
+            action: string;
             comment?: string | null;
             /** Format: uint64 */
             expected_version: number;
             resolution?: components["schemas"]["Resolution"] | null;
-            to_status: string;
         };
         TravelerPdfRequest: {
             company?: string;
@@ -7404,7 +7407,7 @@ export type components = {
             transitions: components["schemas"]["WorkflowTransition"][];
         };
         /** @enum {string} */
-        WorkflowPreset: "service" | "standard" | "engineering_quality" | "customer_escalation";
+        WorkflowPreset: "service" | "standard" | "engineering_quality" | "capex" | "software" | "support";
         WorkflowStatus: {
             category: components["schemas"]["StatusCategory"];
             is_initial?: boolean;
@@ -7415,7 +7418,10 @@ export type components = {
         WorkflowTransition: {
             from?: string[];
             human_only?: boolean;
+            lead_only?: boolean;
             name: string;
+            outcome?: components["schemas"]["Resolution"] | null;
+            require_clear?: boolean;
             require_comment?: boolean;
             require_resolution?: boolean;
             to: string;

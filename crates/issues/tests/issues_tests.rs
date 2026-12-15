@@ -99,7 +99,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 1,
-                to_status: "closed".into(),
+                action: "Approve and close".into(),
                 resolution: Some(Resolution::Fixed),
                 comment: None,
             },
@@ -114,7 +114,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         "ENG-1",
         TransitionIssueRequest {
             expected_version: 1,
-            to_status: "investigating".into(),
+            action: "Investigate".into(),
             resolution: None,
             comment: None,
         },
@@ -128,7 +128,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         "ENG-1",
         TransitionIssueRequest {
             expected_version: 2,
-            to_status: "verification".into(),
+            action: "Submit for verification".into(),
             resolution: None,
             comment: None,
         },
@@ -144,7 +144,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 3,
-                to_status: "closed".into(),
+                action: "Approve and close".into(),
                 resolution: Some(Resolution::Fixed),
                 comment: Some("Looks good".into()),
             },
@@ -162,7 +162,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             "ENG-1",
             TransitionIssueRequest {
                 expected_version: 3,
-                to_status: "closed".into(),
+                action: "Approve and close".into(),
                 resolution: None,
                 comment: None,
             },
@@ -177,7 +177,7 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
         "ENG-1",
         TransitionIssueRequest {
             expected_version: 3,
-            to_status: "closed".into(),
+            action: "Approve and close".into(),
             resolution: Some(Resolution::Fixed),
             comment: Some("Verified 1.5mm clearance on Rev C print".into()),
         },
@@ -214,6 +214,9 @@ fn project_workflows_enforce_transitions_comments_resolutions_and_human_only_clo
             require_resolution: false,
             require_comment: false,
             human_only: false,
+            lead_only: false,
+            require_clear: false,
+            outcome: None,
         }],
     };
     assert!(matches!(
@@ -500,19 +503,31 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
         "OPS-2",
         TransitionIssueRequest {
             expected_version: 1,
-            to_status: "in_progress".into(),
+            action: "Start work".into(),
             resolution: None,
             comment: None,
         },
     )
     .expect("start OPS-2");
+    let blocked = IssueEngine::list_issues(&db, &admin, &IssueFilter {
+        query: Some("blocked = true".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(blocked.total, 1);
+    assert_eq!(blocked.items[0].blocked_by, ["OPS-3"]);
+    let close = TransitionIssueRequest {
+        expected_version: 2, action: "Complete".into(), resolution: Some(Resolution::Done), comment: None,
+    };
+    let error = IssueEngine::transition_issue(&db, &admin, "OPS-2", close).unwrap_err();
+    assert!(error.to_string().contains("OPS-3"));
+    assert!(IssueEngine::remove_link(&db, &admin, "OPS-3", &link.id).expect("unlink"));
     IssueEngine::transition_issue(
         &db,
         &admin,
         "OPS-2",
         TransitionIssueRequest {
             expected_version: 2,
-            to_status: "done".into(),
+            action: "Complete".into(),
             resolution: Some(Resolution::Done),
             comment: None,
         },
@@ -579,8 +594,7 @@ fn sprint_lifecycle_rollover_hierarchy_cas_links_attachments_and_query_language(
     assert_eq!(metrics.sprint_velocity.len(), 1);
     assert_eq!(metrics.sprint_velocity[0].completed_points, 3);
 
-    // Clean link & attachment deletion.
-    assert!(IssueEngine::remove_link(&db, &admin, "OPS-3", &link.id).expect("unlink"));
+
     assert!(IssueEngine::delete_attachment(&db, &admin, "OPS-3", &att_meta.id).expect("del att"));
 
     // Verify unlink and attachment removal emitted canonical domain events.

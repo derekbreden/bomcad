@@ -69,18 +69,20 @@ pub(super) fn seed(
         let reporter = author.as_ref().unwrap_or(actor);
         let steps: &[&str] = match ticket.status.as_str() {
             "todo" => &[],
-            "review" => &["in_progress", "review"],
-            status => &[status],
+            "review" => &["Start work", "Request review"],
+            "in_progress" => &["Start work"],
+            "done" => &["Resolve"],
+            _ => return Err(ErpError::Validation("Unknown software ticket status".into()).into()),
         };
-        for &status in steps {
+        for &action in steps {
             detail = IssueEngine::transition_issue(
                 db,
                 reporter,
                 &detail.issue.key,
                 TransitionIssueRequest {
                     expected_version: detail.issue.version,
-                    to_status: status.to_owned(),
-                    resolution: (status == "done").then_some(Resolution::Fixed),
+                    action: action.to_owned(),
+                    resolution: (action == "Resolve").then_some(Resolution::Fixed),
                     comment: None,
                 },
             )?;

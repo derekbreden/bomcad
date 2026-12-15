@@ -1,11 +1,11 @@
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, visitWhen, workBoard } from "./work";
 import React, { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Link2 } from "lucide-react";
+import { Link2 } from "lucide-react";
 import { formatApiError } from "../../api/client";
 import { type BoardKind, type IssueDetail, type IssueLinkTarget, type IssuePriority, type IssueProject, type IssueSprint, type IssueType, type LinkedEntityKind, type SprintCompletionReport, type WorkflowPreset } from "../../api/issuesClient";
 import { DrawerModal } from "../../components/DrawerModal";
-import { useAppState } from "../../state/AppStateContext";
+import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
 import { BOARD_KIND_LABELS, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, STATUS_CATEGORY_LABELS, WORKFLOW_PRESET_SPECS, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
@@ -119,6 +119,7 @@ function FormModal({
 
 export interface CreateProjectModalProps {
   open: boolean;
+  firstWorkflow?: WorkflowPreset;
   tenant: string;
   company: string;
   members: TenantMemberDto[];
@@ -131,18 +132,22 @@ function suggestKey(name: string) {
   return words.length > 1 ? words.map((w) => w[0]).join("").slice(0, 8) : words[0]?.slice(0, 5) ?? "";
 }
 
-const EMPTY_PROJECT = { customKey: false, key: "", name: "", description: "", boardKind: "kanban" as BoardKind, preset: "service" as WorkflowPreset, leadId: "", defaultAssigneeId: "" };
+const boardKindFor = (preset: WorkflowPreset): BoardKind => preset === "software" ? "scrum" : "kanban";
 
-export function CreateProjectModal({ open, tenant, company, members, onClose, onCreated }: CreateProjectModalProps) {
+function blankProject(preset: WorkflowPreset = "service") {
+  return { customKey: false, key: "", name: "", description: "", boardKind: boardKindFor(preset), preset, leadId: "", defaultAssigneeId: "" };
+}
+
+export function CreateProjectModal({ open, firstWorkflow, tenant, company, members, onClose, onCreated }: CreateProjectModalProps) {
   const { pushToast } = useAppState();
-  const [form, setForm] = useState(EMPTY_PROJECT);
+  const [form, setForm] = useState(() => blankProject(firstWorkflow));
   const { busy, error, setError, run } = useModalSubmit("Create project");
 
   useEffect(() => {
     if (!open) return;
-    setForm(EMPTY_PROJECT);
+    setForm(blankProject(firstWorkflow));
     setError(null);
-  }, [open, setError]);
+  }, [open, firstWorkflow, setError]);
 
   const presetSpec = useMemo(() => WORKFLOW_PRESET_SPECS.find((p) => p.value === form.preset) ?? WORKFLOW_PRESET_SPECS[0], [form.preset]);
   const canSubmit = !busy && /^[A-Z][A-Z0-9]{1,9}$/.test(form.key) && form.name.trim().length > 0;
@@ -182,7 +187,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
         </Field>
       </div>
       <Field label="Description" htmlFor="project-desc-input">
-        <textarea id="project-desc-input" className="textarea" rows={2} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Scope, ownership, or cadence notes" />
+        <textarea id="project-desc-input" className="textarea" rows={2} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="What work belongs here?" />
       </Field>
       <div className="form-grid">
         <Field label="Board type" htmlFor="project-board-kind-select">
@@ -191,29 +196,25 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
             <option value="scrum">{BOARD_KIND_LABELS.scrum}</option>
           </select>
         </Field>
-        {!inBrowserSample && <Field label="Workflow preset" htmlFor="project-preset-select">
-          <select id="project-preset-select" data-testid="project-preset-select" className="select" value={form.preset} onChange={(ev) => setForm((f) => ({ ...f, preset: ev.target.value as WorkflowPreset }))}>
+        <Field label="Workflow" htmlFor="project-preset-select">
+          <select id="project-preset-select" data-testid="project-preset-select" className="select" value={form.preset} onChange={(ev) => {
+            const preset = ev.target.value as WorkflowPreset;
+            setForm((f) => ({ ...f, preset, boardKind: boardKindFor(preset) }));
+          }}>
             {WORKFLOW_PRESET_SPECS.map((spec) => <option key={spec.value} value={spec.value}>{spec.label}</option>)}
           </select>
-        </Field>}
+        </Field>
       </div>
       <div style={{ ...SUBTLE_BOX, display: "flex", flexDirection: "column", gap: "6px" }}>
         <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{presetSpec.summary}</div>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px" }}>
-          {presetSpec.columns.map((col, idx) => (
-            <React.Fragment key={col}>
-              <span style={{ fontSize: "11px", padding: "2px 7px", borderRadius: "4px", background: "var(--bg-surface, var(--bg-elevated))", border: BORDER, color: "var(--text-primary)", fontWeight: 500 }}>
-                {col}
-              </span>
-              {idx < presetSpec.columns.length - 1 && <ArrowRight size={11} style={{ color: "var(--text-muted)", flexShrink: 0 }} />}
-            </React.Fragment>
-          ))}
+          {presetSpec.columns.map((col) => <span className="badge badge-neutral" key={col}>{col}</span>)}
         </div>
       </div>
       <div className="form-grid">
         <Field label="Project lead" htmlFor="project-lead-select">
           <select id="project-lead-select" className="select" value={form.leadId} onChange={(ev) => setForm((f) => ({ ...f, leadId: ev.target.value }))}>
-            <MemberOptions members={members} currentValue={form.leadId} emptyLabel="No lead" />
+            <MemberOptions members={members} currentValue={form.leadId} emptyLabel={presetSpec.requiresLead ? "Me" : "No lead"} />
           </select>
         </Field>
         <Field label="Default assignee" htmlFor="project-default-assignee-select">
@@ -237,7 +238,8 @@ export interface ProjectSettingsModalProps {
 }
 
 export function ProjectSettingsModal({ open, tenant, project, members, canWrite, onClose, onUpdated }: ProjectSettingsModalProps) {
-  const { pushToast } = useAppState();
+  const { pushToast, authUser } = useAppState();
+  const caps = useCapabilities();
   const [form, setForm] = useState({ name: "", description: "", boardKind: "kanban" as BoardKind, leadId: "", defaultAssigneeId: "" });
   const [wipLimits, setWipLimits] = useState<Record<string, string>>({});
   const { busy, error, setError, run } = useModalSubmit("Update project settings");
@@ -252,7 +254,10 @@ export function ProjectSettingsModal({ open, tenant, project, members, canWrite,
   }, [open, project, setError]);
 
   if (!project) return null;
-  const canSubmit = canWrite && !busy && form.name.trim().length > 0;
+  const requiresLead = project.workflow.transitions.some((tr) => tr.lead_only);
+  const isLead = members.some((m) => m.user_id === project.lead_id && m.email === authUser?.email);
+  const canSetRules = canWrite && (!requiresLead || isLead || caps.is_admin || inBrowserSample);
+  const canSubmit = canWrite && !busy && form.name.trim().length > 0 && (!requiresLead || Boolean(form.leadId));
 
   const handleSubmit = (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -296,8 +301,8 @@ export function ProjectSettingsModal({ open, tenant, project, members, canWrite,
       </Field>
       <div className="form-grid">
         <Field label="Project lead" htmlFor="settings-project-lead">
-          <select id="settings-project-lead" className="select" value={form.leadId} onChange={(ev) => setForm((f) => ({ ...f, leadId: ev.target.value }))} disabled={!canWrite}>
-            <MemberOptions members={members} currentValue={form.leadId} emptyLabel="No lead" />
+          <select id="settings-project-lead" className="select" value={form.leadId} onChange={(ev) => setForm((f) => ({ ...f, leadId: ev.target.value }))} disabled={!canSetRules}>
+            <MemberOptions members={members} currentValue={form.leadId} emptyLabel={requiresLead ? "Choose lead" : "No lead"} />
           </select>
         </Field>
         <Field label="Default assignee" htmlFor="settings-default-assignee">
@@ -316,7 +321,7 @@ export function ProjectSettingsModal({ open, tenant, project, members, canWrite,
                 <span style={{ fontSize: "12.5px", color: "var(--text-primary)", fontWeight: 500 }}>{st.name}</span>
                 <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>{STATUS_CATEGORY_LABELS[st.category]}</span>
               </div>
-              <input type="number" min={1} max={999} className="input num" style={{ width: "92px", textAlign: "right" }} value={wipLimits[st.key] ?? ""} onChange={(ev) => setWipLimits((prev) => ({ ...prev, [st.key]: ev.target.value }))} placeholder="No limit" aria-label={`WIP limit for ${st.name}`} disabled={!canWrite} />
+              <input type="number" min={1} max={999} className="input num" style={{ width: "92px", textAlign: "right" }} value={wipLimits[st.key] ?? ""} onChange={(ev) => setWipLimits((prev) => ({ ...prev, [st.key]: ev.target.value }))} placeholder="No limit" aria-label={`WIP limit for ${st.name}`} disabled={!canSetRules} />
             </div>
           ))}
         </div>
@@ -347,7 +352,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
     assigneeId: "", sprintId: "", parentKey: "", storyPoints: "", dueDate: "", labelsInput: "",
     linkKind: "part" as LinkedEntityKind, linkEntityId: "", linkLabel: "",
   });
-  const { busy, error, setError, run } = useModalSubmit("Create issue");
+  const { busy, error, setError, run } = useModalSubmit("Create ticket");
 
   const defaultLinkKind = defaultLink?.kind ?? (inBrowserSample ? "service_visit" : "part");
   const jobs = useJobs(open && form.linkKind === "service_visit");
@@ -403,14 +408,14 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   };
 
   return (
-    <FormModal open={open} onClose={onClose} title="New issue" width="lg" testId="create-issue-modal" formId="create-issue-form" busy={busy} error={error} submitLabel="Create issue" busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-issue-btn" onSubmit={handleSubmit}>
+    <FormModal open={open} onClose={onClose} title="New ticket" width="lg" testId="create-issue-modal" formId="create-issue-form" busy={busy} error={error} submitLabel="Create ticket" busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-issue-btn" onSubmit={handleSubmit}>
       <div className="form-grid">
         <Field label="Project" htmlFor="issue-project-select">
           <select id="issue-project-select" className="select" value={form.projectKey} onChange={(ev) => handleProjectChange(ev.target.value)}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
         </Field>
-        <Field label="Issue type" htmlFor="issue-type-select">
+        <Field label="Ticket type" htmlFor="issue-type-select">
           <select id="issue-type-select" data-testid="issue-type-select" className="select" value={form.issueType} onChange={(ev) => setForm((f) => ({ ...f, issueType: ev.target.value as IssueType }))}>
             {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
           </select>
@@ -597,7 +602,7 @@ export function CompleteSprintModal({ open, tenant, projectKey, sprint, plannedS
           <div className="num" style={{ fontSize: "18px", fontWeight: 600, color: openIssueCount > 0 ? "var(--warning, var(--warn-ink))" : "var(--text-primary)" }}>{openIssueCount}</div>
         </div>
       </div>
-      <Field label="Move open issues to" htmlFor="rollover-sprint-select" hint={openIssueCount === 0 ? "All issues in this sprint are complete." : `${openIssueCount} open ${openIssueCount === 1 ? "issue" : "issues"} will move on completion.`}>
+      <Field label="Move open tickets to" htmlFor="rollover-sprint-select" hint={openIssueCount === 0 ? "All tickets in this sprint are complete." : `${openIssueCount} open ${openIssueCount === 1 ? "ticket" : "tickets"} will move on completion.`}>
         <select id="rollover-sprint-select" data-testid="rollover-sprint-select" className="select" value={rolloverSprintId} onChange={(ev) => setRolloverSprintId(ev.target.value)}>
           <option value="">Backlog</option>
           {plannedSprints.filter((s) => s.id !== sprint.id).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}

@@ -1,24 +1,15 @@
 import type {
   CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, IssueComment, IssueDetail, IssueLinkTarget,
-  IssueProject, IssueRecord, IssueRelation, IssueSprint, IssueWorkflow, SprintVelocityEntry, issuesApi,
+  IssueProject, IssueRecord, IssueRelation, IssueSprint, IssueWorkflow, SprintVelocityEntry, TransitionIssueRequest, issuesApi,
 } from "../../api/issuesClient";
 import { sampleCompanies } from "../../lib/studios";
 import type { TenantMemberDto } from "../../types/domain";
 import { listSampleIssues } from "./sampleIssueList";
 import seed from "../../../../../crates/samples/src/software_project.json";
 
-const serviceWorkflow: IssueWorkflow = {
-  statuses: [
-    { key: "open", name: "Open", category: "todo", is_initial: true },
-    { key: "in_progress", name: "In progress", category: "in_progress" },
-    { key: "resolved", name: "Resolved", category: "done" },
-  ],
-  transitions: [
-    { name: "Start work", from: ["open"], to: "in_progress" },
-    { name: "Resolve issue", from: ["open", "in_progress"], to: "resolved", require_resolution: true },
-    { name: "Reopen", from: ["resolved"], to: "open" },
-  ],
-};
+import decisions from "../../../../../crates/samples/src/decision_projects.json";
+import presets from "../../../../../crates/issues/workflows.json";
+import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 
 type BoardActions = Pick<typeof issuesApi,
   "listProjects" | "createProject" | "updateProject" | "getBoard" | "getMetrics" |
@@ -30,6 +21,7 @@ const now = () => new Date().toISOString();
 const points = (items: IssueRecord[]) => items.reduce((sum, issue) => sum + (issue.story_points ?? 0), 0);
 const open = (issue: IssueRecord) => issue.status_category !== "done";
 const inverse: Partial<Record<IssueRelation, IssueRelation>> = {
+  duplicates: "duplicated_by", duplicated_by: "duplicates",
   blocks: "is_blocked_by", is_blocked_by: "blocks", causes: "caused_by", caused_by: "causes",
 };
 function checkVersion(record: { version: number }, expected: number) {
@@ -64,10 +56,12 @@ export function sampleIssues(today: string) {
   const projectSprints = (key: string) => sprints.filter((s) => s.project_key === key);
   const addProject = (input: Omit<CreateProjectRequest, "company">) => {
     if (projectFor(input.key)) throw new Error("That project key is already in use.");
+    const workflow = structuredClone(input.workflow ?? presets[input.workflow_preset ?? "service"]) as IssueWorkflow;
+    const lead = input.lead_id ?? (workflow.transitions.some((step) => step.lead_only) ? "You" : null);
     const project: IssueProject = {
       key: input.key, name: input.name, description: input.description ?? "", company,
-      lead_id: input.lead_id, default_assignee_id: input.default_assignee_id,
-      workflow: structuredClone(input.workflow ?? serviceWorkflow), board_kind: input.board_kind ?? "kanban",
+      lead_id: lead, default_assignee_id: input.default_assignee_id,
+      workflow, board_kind: input.board_kind ?? "kanban",
       next_issue_number: 1, version: 1, archived: false, created_at: now(), updated_at: now(),
     };
     projects.push(project);
@@ -84,8 +78,28 @@ export function sampleIssues(today: string) {
   };
   const find = (key: string) => {
     const detail = details.find((d) => d.issue.key === key);
-    if (!detail) throw new Error("No issue matches " + key + ".");
+    if (!detail) throw new Error("No ticket matches " + key + ".");
     return detail;
+  };
+  const dependencies = ({ links }: IssueDetail) => links.flatMap(({ target }) =>
+    target.kind === "issue" && target.relation === "is_blocked_by" ? [target.target_key] : []);
+  const checkDependency = (waiting: string, prerequisite: string) => {
+    const pending = new Set([prerequisite]);
+    for (const key of pending) {
+      if (key === waiting) throw new Error("That would create a circular dependency between " + waiting + " and " + prerequisite + ".");
+      for (const next of dependencies(find(key))) pending.add(next);
+    }
+  };
+  const refreshActions = () => {
+    for (const detail of details) {
+      detail.issue.blocked_by = dependencies(detail).filter((key) => open(find(key).issue)).sort();
+    }
+    for (const detail of details) {
+      const project = projectFor(detail.issue.project_key);
+      detail.allowed_transitions = project.workflow.transitions.filter((step) =>
+        startsHere(step, detail.issue) && !needsBlockerCleared(step, detail.issue, project) &&
+        (!step.lead_only || project.lead_id === "You"));
+    }
   };
   const read = (detail: IssueDetail) => structuredClone({
     ...detail, children: details.filter((d) => d.issue.parent_key === detail.issue.key).map((d) => d.issue),
@@ -95,8 +109,13 @@ export function sampleIssues(today: string) {
     const issue_key = detail.issue.key;
     const link = { id: String(++linkId), issue_key, target, created_by: "You", created_at: now() };
     if (target.kind === "issue") {
-      if (target.target_key === issue_key) throw new Error("Choose a different issue.");
+      if (target.target_key === issue_key) throw new Error("Choose a different ticket.");
       const other = find(target.target_key);
+      if (detail.links.some(({ target: link }) => link.kind === "issue" && link.target_key === target.target_key && link.relation === target.relation)) {
+        throw new Error("That link already exists.");
+      }
+      if (target.relation === "is_blocked_by") checkDependency(issue_key, target.target_key);
+      if (target.relation === "blocks") checkDependency(target.target_key, issue_key);
       other.links.push({ ...link, issue_key: target.target_key, target: {
         kind: "issue", target_key: issue_key, relation: inverse[target.relation] ?? target.relation,
       } });
@@ -111,11 +130,10 @@ export function sampleIssues(today: string) {
     Object.assign(detail.issue, {
       status: key, status_category: status.category, updated_at: now(), resolved_at: status.category === "done" ? now() : null,
     });
-    detail.allowed_transitions = workflow.transitions.filter((tr) => tr.from.includes(key));
   };
   const validate = (issue: IssueRecord) => {
-    if (!issue.title.trim()) throw new Error("Give the issue a title.");
-    if (issue.issue_type === "subtask" && !issue.parent_key) throw new Error("Choose a parent issue for this subtask.");
+    if (!issue.title.trim()) throw new Error("Give the ticket a title.");
+    if (issue.issue_type === "subtask" && !issue.parent_key) throw new Error("Choose a parent ticket for this subtask.");
     if (issue.sprint_id && issue.sprint_id !== details.find((d) => d.issue.key === issue.key)?.issue.sprint_id && !projectSprints(issue.project_key).some((s) => s.id === issue.sprint_id && s.state !== "completed")) {
       throw new Error("Choose an open sprint for this project.");
     }
@@ -132,7 +150,7 @@ export function sampleIssues(today: string) {
         description: "", priority: "medium", issue_type: "task", logged_minutes: 0, labels: [], components: [], custom_fields: {},
         ...fields, key, id: key, title: input.title.trim(), company, reporter_id: "You",
         assignee_id: input.assignee_id ?? project.default_assignee_id,
-        status: "", status_category: "todo", rank: details.length, version: 1, created_at: now(), updated_at: now(),
+        status: "", status_category: "todo", blocked_by: [], rank: details.length, version: 1, created_at: now(), updated_at: now(),
       },
       links: [], activity: [], comments: [], attachments: [], children: [], allowed_transitions: [],
     };
@@ -140,18 +158,49 @@ export function sampleIssues(today: string) {
     activity(detail, "created");
     setStatus(detail, status ?? project.workflow.statuses.find((s) => s.is_initial)!.key);
     if (!open(detail.issue)) detail.issue.resolution = status === "resolved" ? "done" : "fixed";
-    for (const target of initial_links) addLink(detail, target);
     details.push(detail);
+    try {
+      for (const target of initial_links) addLink(detail, target);
+    } catch (error) {
+      details.pop();
+      const linked = new Set(detail.links.map((link) => link.id));
+      for (const other of details) other.links = other.links.filter((link) => !linked.has(link.id));
+      throw error;
+    }
+    refreshActions();
     project.next_issue_number++;
     return detail;
   };
+  const transition = (detail: IssueDetail, request: TransitionIssueRequest) => {
+    const { issue } = detail;
+    checkVersion(issue, request.expected_version);
+    const step = detail.allowed_transitions.find((candidate) => candidate.name === request.action);
+    if (!step) throw new Error(blockerText(issue) || "Choose an available action.");
+    if (step.require_resolution && !request.resolution) throw new Error("Choose a resolution.");
+    if (request.resolution && (!step.require_resolution || ["approved", "declined", "limited_approval"].includes(request.resolution))) {
+      throw new Error("Choose a valid resolution for this action.");
+    }
+    if (step.require_comment && !request.comment?.trim()) throw new Error("Add a note for this action.");
+    if (request.comment && new TextEncoder().encode(request.comment.trim()).length > 16000) throw new Error("Shorten the note to 16,000 bytes or fewer.");
+    activity(detail, "transitioned", step.name, issue.status, step.to);
+    setStatus(detail, step.to);
+    issue.resolution = open(issue) ? null : step.outcome ?? request.resolution ?? "done";
+    issue.version++;
+    if (request.comment?.trim()) addComment(detail, request.comment.trim(), "You");
+    refreshActions();
+    return read(detail);
+  };
   const issues: BoardActions = {
     listProjects: async (_, includeArchived) => structuredClone(projects.filter((p) => includeArchived || !p.archived)),
-    createProject: async (_, input) => structuredClone(addProject(input)),
+    createProject: async (_, input) => structuredClone(addProject({ workflow_preset: "standard", ...input })),
     updateProject: async (_, key, { expected_version, ...patch }) => {
       const project = projectFor(key);
       checkVersion(project, expected_version);
+      if ((patch.workflow ?? project.workflow).transitions.some((step) => step.lead_only) && patch.lead_id === null) {
+        throw new Error("Choose a project lead to sign off decisions.");
+      }
       Object.assign(project, patch, { version: project.version + 1, updated_at: now() });
+      refreshActions();
       return structuredClone(project);
     },
     listSprints: async (_, key) => structuredClone(projectSprints(key)),
@@ -236,27 +285,19 @@ export function sampleIssues(today: string) {
       detail.issue = updated;
       return read(detail);
     },
-    transitionIssue: async (_, key, { expected_version, to_status, resolution, comment }) => {
-      const detail = find(key);
-      checkVersion(detail.issue, expected_version);
-      const action = detail.allowed_transitions.find((tr) => tr.to === to_status);
-      if (!action) throw new Error("Choose an available status.");
-      if (action.require_resolution && !resolution) throw new Error("Choose a resolution.");
-      if (action.require_comment && !comment?.trim()) throw new Error("Add a comment before moving this issue.");
-      activity(detail, "transitioned", "status", detail.issue.status, to_status);
-      setStatus(detail, to_status);
-      detail.issue.resolution = open(detail.issue) ? null : resolution;
-      detail.issue.version++;
-      if (comment?.trim()) addComment(detail, comment.trim(), "You");
-      return read(detail);
-    },
+    transitionIssue: async (_, key, request) => transition(find(key), request),
     addComment: async (_, key, comment) => addComment(find(key), comment.body, "You", comment.internal_only),
-    addLink: async (_, key, { target }) => structuredClone(addLink(find(key), target)),
+    addLink: async (_, key, { target }) => {
+      const link = addLink(find(key), target);
+      refreshActions();
+      return structuredClone(link);
+    },
     removeLink: async (_, key, id) => {
       const detail = find(key);
       if (!detail.links.some((link) => link.id === id)) return { deleted: false };
       for (const d of details) d.links = d.links.filter((link) => link.id !== id);
       activity(detail, "unlinked");
+      refreshActions();
       return { deleted: true };
     },
   };
@@ -280,6 +321,13 @@ export function sampleIssues(today: string) {
     } as CreateIssueRequest, status);
     if (fields.assignee_id) names.add(fields.assignee_id);
     if (comment) addComment(detail, comment, fields.assignee_id ?? "You");
+  }
+  for (const board of decisions) {
+    const project = addProject(board.project as Omit<CreateProjectRequest, "company">);
+    for (const { steps, ...ticket } of board.tickets) {
+      const detail = addIssue({ ...ticket, project_key: project.key });
+      for (const step of steps) transition(detail, { ...step, expected_version: detail.issue.version });
+    }
   }
   const members: TenantMemberDto[] = [...names].map((name) => ({
     user_id: name, display_name: name, email: "", is_active: true, roles: [],

@@ -5,21 +5,7 @@
     "description": "The iPhone and Android app crews use to check in, attach photos and send completed visits back to the office.",
     "lead_id": "Maya Chen",
     "board_kind": "scrum",
-    "workflow": {
-      "statuses": [
-        { "key": "todo", "name": "To do", "category": "todo", "is_initial": true },
-        { "key": "in_progress", "name": "In progress", "category": "in_progress", "wip_limit": 3 },
-        { "key": "review", "name": "In review", "category": "in_progress", "wip_limit": 2 },
-        { "key": "done", "name": "Done", "category": "done" }
-      ],
-      "transitions": [
-        { "name": "Start work", "from": ["todo"], "to": "in_progress" },
-        { "name": "Request review", "from": ["in_progress"], "to": "review" },
-        { "name": "Return to work", "from": ["review"], "to": "in_progress" },
-        { "name": "Resolve", "from": ["todo", "in_progress", "review"], "to": "done", "require_resolution": true },
-        { "name": "Reopen", "from": ["done"], "to": "todo" }
-      ]
-    }
+    "workflow_preset": "software"
   },
   "sprints": [
     { "name": "Friday release", "goal": "Ship reliable photo uploads and offline check-in." },

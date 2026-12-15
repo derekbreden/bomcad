@@ -2692,6 +2692,10 @@ components:
           anyOf:
             - type: string
             - type: "null"
+        blocked_by:
+          items:
+            type: string
+          type: array
         company:
           type: string
         components:
@@ -2786,6 +2790,7 @@ components:
         - description
         - status
         - status_category
+        - blocked_by
         - priority
         - reporter_id
         - logged_minutes
@@ -3037,6 +3042,7 @@ components:
         - is_blocked_by
         - relates_to
         - duplicates
+        - duplicated_by
         - clones
         - causes
         - caused_by
@@ -4304,6 +4310,9 @@ components:
         - duplicate
         - cannot_reproduce
         - superseded
+        - approved
+        - declined
+        - limited_approval
       type: string
     ResolveBreakdownRequest:
       properties:
@@ -4456,6 +4465,10 @@ components:
           type: string
         sales_order_id:
           type: string
+        sales_order_line:
+          format: uint32
+          minimum: 0
+          type: integer
       required:
         - part_id
         - qty_requested
@@ -5041,6 +5054,8 @@ components:
       type: object
     TransitionIssueRequest:
       properties:
+        action:
+          type: string
         comment:
           anyOf:
             - type: string
@@ -5053,11 +5068,9 @@ components:
           anyOf:
             - $ref: "#/components/schemas/Resolution"
             - type: "null"
-        to_status:
-          type: string
       required:
         - expected_version
-        - to_status
+        - action
       type: object
     TravelerPdfRequest:
       properties:
@@ -5830,7 +5843,9 @@ components:
         - service
         - standard
         - engineering_quality
-        - customer_escalation
+        - capex
+        - software
+        - support
       type: string
     WorkflowStatus:
       properties:
@@ -5861,8 +5876,16 @@ components:
           type: array
         human_only:
           type: boolean
+        lead_only:
+          type: boolean
         name:
           type: string
+        outcome:
+          anyOf:
+            - $ref: "#/components/schemas/Resolution"
+            - type: "null"
+        require_clear:
+          type: boolean
         require_comment:
           type: boolean
         require_resolution:

@@ -1,4 +1,4 @@
-use bomcad_erp_core::{Actor, ErpError, ErpResult};
+use bomcad_erp_core::{Actor, ErpError, ErpResult, Role};
 use bomcad_platform_db::TenantDb;
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
@@ -79,6 +79,8 @@ impl IssueEngine {
             (None, None) => preset_workflow(WorkflowPreset::Standard),
         };
         validate_workflow(&workflow)?;
+        let lead_id = clean_optional(req.lead_id.as_deref())
+            .or_else(|| workflow.requires_lead().then(|| actor.id.clone()));
 
         let now = Utc::now();
         let workflow_json = serde_json::to_string(&workflow)?;
@@ -110,7 +112,7 @@ impl IssueEngine {
                     req.description.trim(),
                     req.company.as_str(),
                     req.board_kind.as_str(),
-                    clean_optional(req.lead_id.as_deref()),
+                    lead_id,
                     clean_optional(req.default_assignee_id.as_deref()),
                     &workflow_json,
                     format_utc(now),
@@ -154,6 +156,9 @@ impl IssueEngine {
                 });
             }
 
+            let restricted = project.workflow.requires_lead();
+            let can_change_approval = project.lead_id.as_ref() == Some(&actor.id)
+                || actor.roles.contains(&Role::Admin);
             let mut changed = false;
             if let Some(name) = req.name {
                 let clean = validate_non_empty(&name, "project name", 120)?;
@@ -178,6 +183,12 @@ impl IssueEngine {
             if let Some(lead) = req.lead_id {
                 let clean = clean_optional(lead.as_deref());
                 if clean != project.lead_id {
+                    if restricted && !can_change_approval {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(), permission: "change project lead".into(),
+                            company: project.company.to_string(),
+                        });
+                    }
                     project.lead_id = clean;
                     changed = true;
                 }
@@ -192,6 +203,12 @@ impl IssueEngine {
             if let Some(wf) = req.workflow {
                 validate_workflow(&wf)?;
                 if wf != project.workflow {
+                    if restricted && !can_change_approval {
+                        return Err(ErpError::Unauthorized {
+                            actor: actor.id.clone(), permission: "change approval rules".into(),
+                            company: project.company.to_string(),
+                        });
+                    }
                     let mut stmt = tx.prepare(
                         "SELECT DISTINCT status FROM issues_items WHERE project_key = ?1",
                     )?;
@@ -216,6 +233,9 @@ impl IssueEngine {
                 changed = true;
             }
 
+            if project.workflow.requires_lead() && project.lead_id.is_none() {
+                return Err(ErpError::Validation("Choose a project lead to sign off decisions.".into()));
+            }
             if !changed {
                 return Ok(project);
             }

@@ -1,119 +1,19 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::LazyLock;
 
-use bomcad_erp_core::{ErpError, ErpResult};
+use bomcad_erp_core::{Actor, ErpError, ErpResult};
 
+use crate::engine::is_agent_actor;
 use crate::model::{
-    Resolution, StatusCategory, Workflow, WorkflowPreset, WorkflowStatus, WorkflowTransition,
+    Issue, IssueProject, Resolution, StatusCategory, TransitionIssueRequest, Workflow,
+    WorkflowPreset, WorkflowStatus, WorkflowTransition,
 };
 
-/// Returns one of the built-in workflow presets.
 pub fn preset_workflow(preset: WorkflowPreset) -> Workflow {
-    match preset {
-        WorkflowPreset::Service => Workflow {
-            statuses: vec![
-                status("open", "Open", StatusCategory::Todo, None, true),
-                status("in_progress", "In progress", StatusCategory::InProgress, None, false),
-                status("resolved", "Resolved", StatusCategory::Done, None, false),
-            ],
-            transitions: vec![
-                transition("Start work", &["open"], "in_progress", false, false, false),
-                transition("Resolve issue", &["open", "in_progress"], "resolved", true, false, false),
-                transition("Reopen", &["resolved"], "open", false, false, false),
-            ],
-        },
-        WorkflowPreset::Standard => Workflow {
-            statuses: vec![
-                status("backlog", "Backlog", StatusCategory::Todo, None, true),
-                status("todo", "To Do", StatusCategory::Todo, None, false),
-                status("in_progress", "In Progress", StatusCategory::InProgress, Some(5), false),
-                status("in_review", "In Review", StatusCategory::InProgress, Some(4), false),
-                status("blocked", "Blocked", StatusCategory::InProgress, None, false),
-                status("done", "Done", StatusCategory::Done, None, false),
-                status("cancelled", "Cancelled", StatusCategory::Done, None, false),
-            ],
-            transitions: vec![
-                transition("Move to Backlog", &["todo", "in_progress", "blocked"], "backlog", false, false, false),
-                transition("Ready for Work", &["backlog", "blocked", "in_progress", "done", "cancelled"], "todo", false, false, false),
-                transition("Start Work", &["backlog", "todo", "in_review", "blocked"], "in_progress", false, false, false),
-                transition("Submit for Review", &["in_progress"], "in_review", false, false, false),
-                transition("Block", &["todo", "in_progress", "in_review"], "blocked", false, true, false),
-                transition("Complete", &["in_progress", "in_review", "todo"], "done", true, false, false),
-                transition("Cancel", &[], "cancelled", true, true, true),
-            ],
-        },
-        WorkflowPreset::EngineeringQuality => Workflow {
-            statuses: vec![
-                status("triage", "Triage", StatusCategory::Todo, None, true),
-                status("investigating", "Investigating", StatusCategory::InProgress, Some(6), false),
-                status("in_design", "In Design", StatusCategory::InProgress, Some(6), false),
-                status("verification", "Verification", StatusCategory::InProgress, Some(5), false),
-                status("mrb_review", "MRB / CCB Review", StatusCategory::InProgress, None, false),
-                status("closed", "Closed", StatusCategory::Done, None, false),
-                status("rejected", "Rejected", StatusCategory::Done, None, false),
-            ],
-            transitions: vec![
-                transition("Investigate", &["triage", "in_design", "verification"], "investigating", false, false, false),
-                transition("Start Design", &["triage", "investigating", "verification", "mrb_review"], "in_design", false, false, false),
-                transition("Submit for Verification", &["investigating", "in_design"], "verification", false, false, false),
-                transition("Send to MRB / CCB", &["investigating", "verification"], "mrb_review", false, false, false),
-                transition("Approve and Close", &["verification", "mrb_review"], "closed", true, false, true),
-                transition("Reject", &["triage", "investigating", "mrb_review"], "rejected", true, true, true),
-                transition("Reopen", &["closed", "rejected"], "triage", false, true, true),
-            ],
-        },
-        WorkflowPreset::CustomerEscalation => Workflow {
-            statuses: vec![
-                status("new", "New", StatusCategory::Todo, None, true),
-                status("triaged", "Triaged", StatusCategory::Todo, None, false),
-                status("in_progress", "In Progress", StatusCategory::InProgress, Some(8), false),
-                status("waiting_on_customer", "Waiting on Customer", StatusCategory::InProgress, None, false),
-                status("resolved", "Resolved", StatusCategory::Done, None, false),
-                status("closed", "Closed", StatusCategory::Done, None, false),
-            ],
-            transitions: vec![
-                transition("Triage", &["new", "in_progress"], "triaged", false, false, false),
-                transition("Work Escalation", &["new", "triaged", "waiting_on_customer", "resolved"], "in_progress", false, false, false),
-                transition("Wait on Customer", &["triaged", "in_progress"], "waiting_on_customer", false, true, false),
-                transition("Resolve", &["triaged", "in_progress", "waiting_on_customer"], "resolved", true, false, false),
-                transition("Close", &["resolved"], "closed", false, false, true),
-                transition("Reopen", &["resolved", "closed"], "triaged", false, true, false),
-            ],
-        },
-    }
-}
-
-fn status(
-    key: &str,
-    name: &str,
-    category: StatusCategory,
-    wip_limit: Option<u32>,
-    is_initial: bool,
-) -> WorkflowStatus {
-    WorkflowStatus {
-        key: key.to_string(),
-        name: name.to_string(),
-        category,
-        wip_limit,
-        is_initial,
-    }
-}
-
-fn transition(
-    name: &str,
-    from: &[&str],
-    to: &str,
-    require_resolution: bool,
-    require_comment: bool,
-    human_only: bool,
-) -> WorkflowTransition {
-    WorkflowTransition {
-        name: name.to_string(),
-        from: from.iter().map(|s| (*s).to_string()).collect(),
-        to: to.to_string(),
-        require_resolution,
-        require_comment,
-        human_only,
-    }
+    static PRESETS: LazyLock<BTreeMap<WorkflowPreset, Workflow>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../workflows.json")).expect("ticket workflows")
+    });
+    PRESETS[&preset].clone()
 }
 
 /// Validates workflow structural invariants: unique keys, one initial status, one done status,
@@ -173,7 +73,14 @@ pub fn validate_workflow(workflow: &Workflow) -> ErpResult<()> {
         ));
     }
 
+    let mut actions = BTreeSet::new();
     for tr in &workflow.transitions {
+        if tr.name.trim() != tr.name || !actions.insert(tr.name.to_lowercase()) {
+            return Err(ErpError::Validation(format!(
+                "Choose a unique action name without extra spaces for ‘{}’.",
+                tr.name
+            )));
+        }
         if tr.name.trim().is_empty() || tr.name.len() > 64 {
             return Err(ErpError::Validation(
                 "transition name must be 1..=64 characters".into(),
@@ -183,6 +90,20 @@ pub fn validate_workflow(workflow: &Workflow) -> ErpResult<()> {
             return Err(ErpError::Validation(format!(
                 "transition '{}' references unknown target status '{}'",
                 tr.name, tr.to
+            )));
+        }
+        if tr.require_resolution && tr.outcome.is_some() {
+            return Err(ErpError::Validation(format!(
+                "Choose either a fixed or a selectable outcome for ‘{}’.",
+                tr.name
+            )));
+        }
+        if (tr.outcome.is_some() || tr.require_resolution)
+            && !find_status(workflow, &tr.to).is_some_and(|st| st.category == StatusCategory::Done)
+        {
+            return Err(ErpError::Validation(format!(
+                "Only a closing action can set a resolution for ‘{}’.",
+                tr.name
             )));
         }
         for src in &tr.from {
@@ -243,109 +164,130 @@ pub fn find_status<'a>(workflow: &'a Workflow, key: &str) -> Option<&'a Workflow
     workflow.statuses.iter().find(|s| s.key == key)
 }
 
-/// Lists all transitions permitted from `from_status`, respecting `is_agent`.
+impl Workflow {
+    pub(crate) fn requires_lead(&self) -> bool {
+        self.transitions.iter().any(|action| action.lead_only)
+    }
+}
+
+impl WorkflowTransition {
+    fn starts_from(&self, status: &str) -> bool {
+        self.to != status && (self.from.is_empty() || self.from.iter().any(|s| s == status))
+    }
+
+    fn permits(&self, project: &IssueProject, actor: &Actor) -> bool {
+        if self.lead_only {
+            return !is_agent_actor(actor) && project.lead_id.as_ref() == Some(&actor.id);
+        }
+        !self.human_only || !is_agent_actor(actor)
+    }
+
+    fn blocked(&self, project: &IssueProject, issue: &Issue) -> bool {
+        !issue.blocked_by.is_empty()
+            && (self.require_clear
+                || find_status(&project.workflow, &self.to)
+                    .is_some_and(|st| st.category == StatusCategory::Done))
+    }
+}
+
 pub fn allowed_transitions(
-    workflow: &Workflow,
-    from_status: &str,
-    is_agent: bool,
+    project: &IssueProject,
+    issue: &Issue,
+    actor: &Actor,
 ) -> Vec<WorkflowTransition> {
-    workflow
+    project
+        .workflow
         .transitions
         .iter()
         .filter(|tr| {
-            if tr.to == from_status {
-                return false;
-            }
-            if is_agent && tr.human_only {
-                return false;
-            }
-            tr.from.is_empty() || tr.from.iter().any(|s| s == from_status)
+            tr.starts_from(&issue.status)
+                && tr.permits(project, actor)
+                && !tr.blocked(project, issue)
         })
         .cloned()
         .collect()
 }
 
-/// Outcome of validating a requested status transition against a workflow.
 pub struct ValidatedTransition<'a> {
     pub transition: &'a WorkflowTransition,
     pub target_status: &'a WorkflowStatus,
     pub effective_resolution: Option<Resolution>,
 }
 
-/// Inputs required to validate an issue status transition against a workflow.
-pub struct TransitionInput<'a> {
-    pub from_status: &'a str,
-    pub to_status: &'a str,
-    pub resolution: Option<Resolution>,
-    pub comment: Option<&'a str>,
-    pub is_agent: bool,
-    pub actor_id: &'a str,
-    pub company: &'a str,
-}
-
-/// Checks whether transitioning an issue from `from_status` to `to_status` is permitted.
 pub fn validate_transition<'a>(
-    workflow: &'a Workflow,
-    input: TransitionInput<'_>,
+    project: &'a IssueProject,
+    issue: &Issue,
+    actor: &Actor,
+    request: &TransitionIssueRequest,
 ) -> ErpResult<ValidatedTransition<'a>> {
-    let target_status = find_status(workflow, input.to_status).ok_or_else(|| {
-        ErpError::Validation(format!("unknown workflow status '{}'", input.to_status))
-    })?;
-
-    if input.from_status == input.to_status {
-        return Err(ErpError::Validation(format!(
-            "issue is already in status '{}'",
-            input.to_status
-        )));
-    }
-
-    let matching: Vec<&WorkflowTransition> = workflow
+    let mut matches = project
+        .workflow
         .transitions
         .iter()
-        .filter(|tr| {
-            tr.to == input.to_status
-                && (tr.from.is_empty() || tr.from.iter().any(|s| s == input.from_status))
-        })
-        .collect();
-
-    if matching.is_empty() {
+        .filter(|tr| tr.name == request.action && tr.starts_from(&issue.status));
+    let Some(chosen) = matches.next().filter(|_| matches.next().is_none()) else {
         return Err(ErpError::Validation(format!(
-            "transition from '{}' to '{}' is not allowed by workflow",
-            input.from_status, input.to_status
+            "Choose an available action for {}.",
+            issue.key
         )));
-    }
-
-    let chosen = matching
-        .iter()
-        .copied()
-        .find(|tr| !input.is_agent || !tr.human_only)
-        .ok_or_else(|| ErpError::Unauthorized {
-            actor: input.actor_id.to_string(),
-            permission: format!("transition:{}:human_only", input.to_status),
-            company: input.company.to_string(),
-        })?;
-
-    if chosen.require_comment && input.comment.is_none_or(|c| c.trim().is_empty()) {
-        return Err(ErpError::Validation(format!(
-            "transition '{}' to '{}' requires a non-empty comment",
-            chosen.name, input.to_status
-        )));
-    }
-
-    let effective_resolution = if target_status.category == StatusCategory::Done {
-        if chosen.require_resolution {
-            Some(input.resolution.ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "transition '{}' to '{}' requires a resolution",
-                    chosen.name, input.to_status
-                ))
-            })?)
-        } else {
-            input.resolution.or(Some(Resolution::Done))
-        }
-    } else {
-        None
     };
+    if !chosen.permits(project, actor) {
+        return Err(ErpError::Unauthorized {
+            actor: actor.id.clone(),
+            permission: if chosen.lead_only {
+                "project lead"
+            } else {
+                "human reviewer"
+            }
+            .into(),
+            company: issue.company.to_string(),
+        });
+    }
+    if chosen.blocked(project, issue) {
+        return Err(ErpError::Validation(format!(
+            "{} is waiting on {}.",
+            issue.key,
+            issue.blocked_by.join(", ")
+        )));
+    }
+    let target_status = find_status(&project.workflow, &chosen.to)
+        .ok_or_else(|| ErpError::Validation("The action no longer has a destination.".into()))?;
+    let comment = request.comment.as_deref().unwrap_or_default().trim();
+    if chosen.require_comment && comment.is_empty() {
+        return Err(ErpError::Validation(format!(
+            "Add a note for ‘{}’.",
+            chosen.name
+        )));
+    }
+    if comment.len() > 16_000 {
+        return Err(ErpError::Validation(
+            "Shorten the note to 16,000 bytes or fewer.".into(),
+        ));
+    }
+    if let Some(value) = request.resolution {
+        if !chosen.require_resolution
+            || matches!(
+                value,
+                Resolution::Approved | Resolution::Declined | Resolution::LimitedApproval
+            )
+        {
+            return Err(ErpError::Validation(format!(
+                "That resolution doesn't apply to ‘{}’.",
+                chosen.name
+            )));
+        }
+    } else if chosen.require_resolution {
+        return Err(ErpError::Validation(format!(
+            "Choose a resolution for ‘{}’.",
+            chosen.name
+        )));
+    }
+    let effective_resolution = (target_status.category == StatusCategory::Done).then_some(
+        chosen
+            .outcome
+            .or(request.resolution)
+            .unwrap_or(Resolution::Done),
+    );
 
     Ok(ValidatedTransition {
         transition: chosen,

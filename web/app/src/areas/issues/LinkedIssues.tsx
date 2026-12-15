@@ -128,7 +128,7 @@ export function LinkedIssues({ kind, id, label, onOpenIssue, testId }: LinkedIss
       <div className="card-header">
         <h3 className="card-title">
           <ListChecks size={14} />
-          <span>Issues</span>
+          <span>Tickets</span>
           {issues.length > 0 && <span className="badge badge-neutral mono">{issues.length}</span>}
         </h3>
         {canWrite && (
@@ -141,7 +141,7 @@ export function LinkedIssues({ kind, id, label, onOpenIssue, testId }: LinkedIss
               onClick={() => setLinkOpen((open) => !open)}
             >
               <Link2 size={12} />
-              <span>Link issue</span>
+              <span>Link ticket</span>
             </button>
             {projects.length > 0 && (
               <button
@@ -151,7 +151,7 @@ export function LinkedIssues({ kind, id, label, onOpenIssue, testId }: LinkedIss
                 onClick={() => setCreateOpen(true)}
               >
                 <Plus size={12} />
-                <span>New issue</span>
+                <span>New ticket</span>
               </button>
             )}
           </div>
@@ -166,7 +166,7 @@ export function LinkedIssues({ kind, id, label, onOpenIssue, testId }: LinkedIss
             value={linkKey}
             onChange={(ev) => setLinkKey(ev.target.value.toUpperCase())}
             placeholder="ENG-12"
-            aria-label="Issue key"
+            aria-label="Ticket key"
             data-testid="linked-issues-key-input"
             autoFocus
           />
@@ -192,9 +192,9 @@ export function LinkedIssues({ kind, id, label, onOpenIssue, testId }: LinkedIss
       )}
 
       {linkedQuery.isLoading ? (
-        <div className="linked-issues-empty">Loading issues…</div>
+        <div className="linked-issues-empty">Loading tickets…</div>
       ) : issues.length === 0 ? (
-        <div className="linked-issues-empty">No issues linked.</div>
+        <div className="linked-issues-empty">No tickets linked.</div>
       ) : (
         <ul className="linked-issue-list">
           {issues.map((issue) => (

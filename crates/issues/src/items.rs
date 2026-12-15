@@ -6,7 +6,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::engine::{
-    IssueEngine, clean_optional, ensure_company_scope, is_agent_actor, normalize_tags,
+    IssueEngine, clean_optional, ensure_company_scope, normalize_tags,
     validate_non_empty, validate_optional_points,
 };
 use crate::model::{
@@ -22,7 +22,7 @@ use crate::store::{
     load_links_for_issue, load_project, load_sprint, read_issue_row, record_activity,
 };
 use crate::workflow::{
-    TransitionInput, allowed_transitions, initial_status, validate_transition,
+    allowed_transitions, initial_status, validate_transition,
 };
 
 impl IssueEngine {
@@ -81,7 +81,6 @@ impl IssueEngine {
         actor: &Actor,
         issue_key: &str,
     ) -> ErpResult<IssueDetail> {
-        let is_agent = is_agent_actor(actor);
         db.with_reader(|conn| {
             let issue = load_issue(conn, issue_key)?;
             ensure_company_scope(actor, &issue.company, "read_issue")?;
@@ -104,7 +103,7 @@ impl IssueEngine {
                 .filter(|child| actor.can_access_scope(&child.company, None))
                 .collect();
 
-            let transitions = allowed_transitions(&project.workflow, &issue.status, is_agent);
+            let transitions = allowed_transitions(&project, &issue, actor);
 
             Ok(IssueDetail {
                 issue,
@@ -595,7 +594,6 @@ impl IssueEngine {
         req: TransitionIssueRequest,
     ) -> ErpResult<IssueDetail> {
         let now = Utc::now();
-        let is_agent = is_agent_actor(actor);
         let transitioned_key = db.with_writer_tx(|tx| {
             ensure_issues_schema(tx)?;
             let issue = load_issue(tx, issue_key)?;
@@ -609,18 +607,7 @@ impl IssueEngine {
             }
 
             let project = load_project(tx, &issue.project_key)?;
-            let validated = validate_transition(
-                &project.workflow,
-                TransitionInput {
-                    from_status: &issue.status,
-                    to_status: req.to_status.trim(),
-                    resolution: req.resolution,
-                    comment: req.comment.as_deref(),
-                    is_agent,
-                    actor_id: &actor.id,
-                    company: issue.company.as_str(),
-                },
-            )?;
+            let validated = validate_transition(&project, &issue, actor, &req)?;
 
             let next_version = issue.version + 1;
             let resolved_at = if validated.target_status.category == StatusCategory::Done {
@@ -651,7 +638,7 @@ impl IssueEngine {
                 &issue.key,
                 actor,
                 "transitioned",
-                Some("status"),
+                Some(&validated.transition.name),
                 Some(issue.status.clone()),
                 Some(validated.target_status.key.clone()),
                 now,

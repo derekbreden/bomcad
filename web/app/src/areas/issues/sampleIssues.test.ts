@@ -4,7 +4,7 @@ import { browserWork } from "./sampleWork";
 
 const tenant = "sparkline-exterior";
 
-describe("Work trial", () => {
+describe("Tickets trial", () => {
   it("uses one board for both reports, the owner’s investigation and the Friday release", async () => {
     const { issues } = sampleIssues("2026-12-15");
     const board = await issues.getBoard(tenant, "APP");
@@ -14,7 +14,7 @@ describe("Work trial", () => {
     const original = await issues.getIssue(tenant, "APP-1");
     expect(original.issue).toMatchObject({ assignee_id: "Maya Chen", status: "in_progress" });
     expect(original.links.map((l) => l.target)).toEqual([
-      { kind: "issue", target_key: "APP-2", relation: "duplicates" },
+      { kind: "issue", target_key: "APP-2", relation: "duplicated_by" },
       { kind: "issue", target_key: "APP-4", relation: "blocks" },
     ]);
     const reports = await issues.listIssues(tenant, { project_key: "APP", text: "duplicate", issue_type: "bug" });
@@ -22,7 +22,7 @@ describe("Work trial", () => {
     const query = "priority >= high AND status != done ORDER BY priority DESC";
     const high = () => issues.listIssues(tenant, { project_key: "APP", query });
     expect((await high()).items.map((i) => i.key)).toEqual(["APP-1", "APP-2", "APP-3", "APP-4"]);
-    const move = { expected_version: 1, to_status: "done" };
+    const move = { expected_version: 1, action: "Resolve" };
     await expect(issues.transitionIssue(tenant, "APP-2", move)).rejects.toThrow(/resolution/i);
     await issues.transitionIssue(tenant, "APP-2", { ...move, resolution: "duplicate", comment: "Track this on APP-1." });
     expect((await issues.getIssue(tenant, "APP-2")).comments.at(-1)?.body).toBe("Track this on APP-1.");
@@ -69,5 +69,63 @@ describe("Work trial", () => {
     expect((await issues.getIssue(tenant, child.issue.key)).links).toHaveLength(0);
     expect(jobs()[0].issues).toEqual([blocker]);
     expect((await issues.listIssues(tenant, { project_key: "APP", label: "offline", assignee_id: "Maya Chen" })).total).toBe(2);
+  });
+  it("keeps both purchase outcomes even though they land in the same column", async () => {
+    const { issues } = sampleIssues("2026-12-15");
+    const { issue, allowed_transitions } = await issues.getIssue(tenant, "CAP-1");
+    expect(allowed_transitions.filter((step) => step.to === "decided").map((step) => step.outcome)).toEqual(["approved", "declined"]);
+    const approve = { expected_version: issue.version, action: "Approve purchase", comment: "USD 4,800 on Friday." };
+    await expect(issues.transitionIssue(tenant, issue.key, { ...approve, comment: " " })).rejects.toThrow(/note/);
+    await expect(issues.transitionIssue(tenant, issue.key, { ...approve, resolution: "declined" })).rejects.toThrow(/resolution/);
+    const accepted = await issues.transitionIssue(tenant, issue.key, approve);
+    expect(accepted.issue).toMatchObject({ status: "decided", resolution: "approved" });
+    expect(accepted.comments.at(-1)?.body).toBe(approve.comment);
+    const trailer = await issues.getIssue(tenant, "CAP-2");
+    const check = { expected_version: trailer.issue.version, action: "Verify budget", comment: "Up to USD 2,500." };
+    const reviewed = await issues.transitionIssue(tenant, "CAP-2", check);
+    const declined = await issues.transitionIssue(tenant, "CAP-2", {
+      expected_version: reviewed.issue.version, action: "Decline purchase", comment: "Rent in summer.",
+    });
+    expect(declined.issue).toMatchObject({ status: "decided", resolution: "declined" });
+    expect(declined.activity.some((entry) => entry.field === "Decline purchase")).toBe(true);
+  });
+
+  it("takes a customer through delivery and confirmation, or directly to an answer", async () => {
+    const { issues } = sampleIssues("2026-12-15");
+    const release = (await issues.getIssue(tenant, "SUP-1")).issue;
+    const verify = { action: "Verify delivery", expected_version: release.version };
+    await expect(issues.transitionIssue(tenant, release.key, verify)).rejects.toThrow(/note/);
+    const delivered = await issues.transitionIssue(tenant, release.key, { ...verify, comment: "Portal 4.8 printed all three lines." });
+    expect(delivered.issue.status).toBe("follow_up");
+    const done = await issues.transitionIssue(tenant, release.key, {
+      expected_version: delivered.issue.version, action: "Confirm resolution", comment: "Willow Court confirmed by email.",
+    });
+    expect(done.issue.status).toBe("closed");
+    const question = (await issues.getIssue(tenant, "SUP-2")).issue;
+    const answer = await issues.transitionIssue(tenant, question.key, {
+      expected_version: question.version, action: "Record answer", comment: "Call the office to move just that visit.",
+    });
+    expect(answer.issue.status).toBe("follow_up");
+  });
+
+  it("keeps dependencies consistent across the board, queries and both link directions", async () => {
+    const { issues } = sampleIssues("2026-12-15");
+    const waiting = () => issues.listIssues(tenant, { query: "blocked = true" });
+    expect((await waiting()).items.map((i) => i.key)).toEqual(["APP-4"]);
+    const board = await issues.getBoard(tenant, "APP");
+    const test = board.columns.flatMap((c) => c.issues).find((i) => i.key === "APP-4")!;
+    expect(test.blocked_by).toEqual(["APP-1"]);
+    const start = { expected_version: test.version, action: "Start work" };
+    await expect(issues.transitionIssue(tenant, test.key, start)).rejects.toThrow(/APP-1/);
+    await expect(issues.addLink(tenant, test.key, { target: { kind: "issue", relation: "blocks", target_key: "APP-1" } })).rejects.toThrow(/circular/);
+    await expect(issues.createIssue(tenant, { project_key: "APP", title: "Mistake", initial_links: [
+      { kind: "issue", relation: "blocks", target_key: "APP-1" },
+      { kind: "issue", relation: "is_blocked_by", target_key: "APP-4" },
+    ] })).rejects.toThrow(/circular/);
+    const fix = await issues.getIssue(tenant, "APP-1");
+    expect(fix.links).toHaveLength(2);
+    await issues.transitionIssue(tenant, fix.issue.key, { action: "Resolve", resolution: "fixed", expected_version: fix.issue.version });
+    expect((await waiting()).total).toBe(0);
+    expect((await issues.transitionIssue(tenant, test.key, start)).issue.status).toBe("in_progress");
   });
 });

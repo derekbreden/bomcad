@@ -203,11 +203,26 @@ pub(crate) fn load_sprint(conn: &Connection, project_key: &str, sprint_id: &str)
         })
 }
 
-pub(crate) const ISSUE_SELECT_COLUMNS: &str = "i.id, i.issue_key, i.project_key, i.company, \
+// Both link directions use the same dependency check, including links outside the current sprint.
+macro_rules! blockers {
+    () => {
+        "SELECT b.issue_key, b.company FROM issues_items b
+         WHERE b.status_category != 'done' AND b.issue_key IN (
+           SELECT l.target_key FROM issues_links l WHERE l.issue_key = i.issue_key AND l.relation = 'is_blocked_by'
+           UNION ALL
+           SELECT l.issue_key FROM issues_links l WHERE l.target_key = i.issue_key AND l.relation = 'blocks'
+         ) ORDER BY b.issue_key"
+    };
+}
+
+pub(crate) const OPEN_BLOCKERS: &str = blockers!();
+pub(crate) const ISSUE_SELECT_COLUMNS: &str = concat!("i.id, i.issue_key, i.project_key, i.company, \
     i.issue_type, i.title, i.description, i.status, i.status_category, i.priority, i.resolution, \
     i.assignee_id, i.reporter_id, i.parent_key, i.sprint_id, i.story_points, i.estimate_minutes, \
     i.logged_minutes, i.rank, i.labels_json, i.components_json, i.due_date, i.custom_fields_json, \
-    i.version, i.created_at, i.updated_at, i.resolved_at";
+    i.version, i.created_at, i.updated_at, i.resolved_at,
+    (SELECT json_group_array(CASE WHEN blocker.company = i.company THEN blocker.issue_key ELSE 'another company’s ticket' END)
+        FROM (", blockers!(), ") blocker)");
 
 pub(crate) fn read_issue_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
     let issue_type_raw: String = row.get(4)?;
@@ -290,6 +305,9 @@ pub(crate) fn read_issue_row(row: &Row<'_>) -> rusqlite::Result<Issue> {
         title: row.get(5)?,
         description: row.get(6)?,
         status: row.get(7)?,
+        blocked_by: serde_json::from_str(&row.get::<_, String>(27)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(27, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         status_category,
         priority,
         resolution,

@@ -12,11 +12,14 @@ import type {
   IssueRecord,
   IssueSprint,
   ProjectMetrics,
+  TransitionIssueRequest,
 } from "../../api/issuesClient";
 import { READ_ONLY_CAPABILITIES, type TenantMemberDto, type TenantSummary } from "../../types/domain";
 import { JobsView } from "./JobsView";
 import { browserWork } from "./sampleWork";
 import { IssuesView } from "./IssuesView";
+import { issueLink } from "./ticketAddress";
+import { resolveRouteTarget } from "../../lib/routing";
 
 interface CapturedRequest {
   method: string;
@@ -87,6 +90,7 @@ const SPRINT_2: IssueSprint = {
 function makeIssue(overrides: Partial<IssueRecord> & Pick<IssueRecord, "key" | "title">): IssueRecord {
   return {
     id: `id-${overrides.key}`,
+    blocked_by: [],
     project_key: "ENG",
     company: "US01",
     issue_type: "bug",
@@ -184,7 +188,7 @@ function mockIssuesFetch(handler: (req: CapturedRequest) => Response | Promise<R
   return requests;
 }
 
-describe("Issues Workspace HTTP Wire-Contract Suite", () => {
+describe("Ticket board", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
@@ -209,10 +213,10 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
     expect(await screen.findByText(blocker.title)).toBeInTheDocument();
     expect(screen.queryByText("Complete visit")).not.toBeInTheDocument();
     expect(() => data.complete(job.visit.visit_id)).toThrow(/resolve/i);
-    fireEvent.click(screen.getByText("Open issue"));
+    fireEvent.click(screen.getByText("Open ticket"));
     expect(sessionStorage.getItem("bomcad.issues.focusIssueKey")).toBe(blocker.key);
     held.unmount();
-    await data.issues.transitionIssue(TENANT, blocker.key, { expected_version: 1, to_status: "resolved", resolution: "done" });
+    await data.issues.transitionIssue(TENANT, blocker.key, { expected_version: 1, action: "Resolve ticket", resolution: "done" });
     renderLiveIssues(undefined, <JobsView />);
     fireEvent.click(await screen.findByText("Complete visit"));
     fireEvent.click(await screen.findByText("Review draft"));
@@ -249,6 +253,28 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
       expect(post?.body).toMatchObject({ key: "ENG", name: "Hydraulics Engineering", company: "US01" });
     });
     expect(await screen.findByTestId("issues-project-select")).toHaveValue("ENG");
+  });
+
+  it.each([
+    ["software", "software", "scrum"],
+    ["capex", "capex", "kanban"],
+    ["field", "service", "kanban"],
+    ["support", "support", "kanban"],
+  ])("starts a new company with an empty %s project form and no automatic writes", async (start, workflow, kind) => {
+    const original = window.location.href;
+    try {
+      window.history.replaceState(null, "", "?studio=tickets&start=" + start);
+      const requests = mockIssuesFetch(({ path }) => jsonResp(path.endsWith("/issues/projects") ? [] : {}));
+      renderLiveIssues();
+      expect(await screen.findByTestId("project-preset-select")).toHaveValue(workflow);
+      expect(screen.getByTestId("project-board-kind-select")).toHaveValue(kind);
+      expect(screen.getByTestId("project-name-input")).toHaveValue("");
+      expect(screen.getByTestId("project-key-input")).toHaveValue("");
+      expect(screen.getByTestId("submit-create-project-btn")).toBeDisabled();
+      expect(requests.every((req) => req.method === "GET")).toBe(true);
+    } finally {
+      window.history.replaceState(null, "", original);
+    }
   });
 
   it("renders board columns with WIP exceeded indicator and creates an issue with initial ECO link", async () => {
@@ -351,12 +377,12 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
     fireEvent.change(screen.getByLabelText("Resolution"), { target: { value: "fixed" } });
-    fireEvent.change(screen.getByPlaceholderText("Required comment for this transition"), { target: { value: "Verified on 3500 psi bench" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Verified on 3500 psi bench" } });
     fireEvent.click(screen.getByTestId("issue-transition-confirm-btn"));
 
     await waitFor(() => {
       const trReq = requests.find((r) => r.method === "POST" && r.path.endsWith("/issues/ENG-1/transition"));
-      expect(trReq?.body).toEqual({ expected_version: 3, to_status: "done", resolution: "fixed", comment: "Verified on 3500 psi bench" });
+      expect(trReq?.body).toEqual({ expected_version: 3, action: "Resolve", resolution: "fixed", comment: "Verified on 3500 psi bench" });
     });
 
     fireEvent.change(screen.getByTestId("issue-comment-input"), { target: { value: "Bench cert attached to traveler." } });
@@ -381,6 +407,48 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
     await waitFor(() => {
       expect(requests.some((r) => r.method === "DELETE" && r.path.endsWith("/issues/ENG-1/links/lnk-1"))).toBe(true);
     });
+  });
+
+  it("opens a decision when dropping onto Decided and submits only the selected action with its evidence", async () => {
+    const { issues } = browserWork();
+    const requests = mockIssuesFetch(async ({ path, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "CAP"));
+      if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "CAP"));
+      if (path.endsWith("/sprints")) return jsonResp([]);
+      if (path.endsWith("/issues/CAP-1")) return jsonResp(await issues.getIssue(TENANT, "CAP-1"));
+      if (path.endsWith("/issues/CAP-1/transition")) return jsonResp(await issues.transitionIssue(TENANT, "CAP-1", body as TransitionIssueRequest));
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    await screen.findByTestId("issue-card-CAP-1");
+    fireEvent.drop(screen.getByTestId("board-column-decided"), { dataTransfer: { getData: () => "CAP-1" } });
+    const drawer = within(await screen.findByTestId("issue-detail-drawer"));
+    expect(await drawer.findByRole("button", { name: "Approve purchase" })).toBeInTheDocument();
+    expect(drawer.getByText(/fleet budget has/)).toBeInTheDocument();
+    fireEvent.click(drawer.getByRole("button", { name: "Decline purchase" }));
+    expect(drawer.getByTestId("issue-transition-confirm-btn")).toBeDisabled();
+    expect(requests.some((r) => r.method === "POST")).toBe(false);
+    fireEvent.change(drawer.getByLabelText("Reason for declining"), { target: { value: "Repair the existing lift." } });
+    fireEvent.click(drawer.getByTestId("issue-transition-confirm-btn"));
+    expect(await drawer.findByText("Declined")).toBeInTheDocument();
+    expect(requests.filter((r) => r.method === "POST").map((r) => r.body)).toEqual([
+      { expected_version: 3, action: "Decline purchase", resolution: null, comment: "Repair the existing lift." },
+    ]);
+  });
+
+  it("links a ticket to its tenant, board and drawer while omitting unrelated access parameters", () => {
+    const original = window.location.href;
+    try {
+      window.history.replaceState(null, "", "?access=temporary&tenant=other#work/issues?project=CAP");
+      const link = new URL(issueLink(TENANT, "APP", "APP-4"));
+      expect(link.search).toBe("?tenant=" + TENANT);
+      expect(resolveRouteTarget(link.hash)).toMatchObject({
+        destination: "work.issues",
+        navHints: { "bomcad.issues.focusIssueKey": "APP-4", "bomcad.issues.focusProjectKey": "APP" },
+      });
+    } finally {
+      window.history.replaceState(null, "", original);
+    }
   });
 
   it("starts a planned sprint and completes an active sprint with rollover from the Backlog tab", async () => {
@@ -495,7 +563,7 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
     expect(screen.queryByText("New job")).not.toBeInTheDocument();
     jobs.unmount();
     const emptyRender = renderLiveIssues(auditorSession);
-    expect(await screen.findByText("No issue projects yet")).toBeInTheDocument();
+    expect(await screen.findByText("No projects yet")).toBeInTheDocument();
     expect(screen.queryByTestId("issues-create-first-project-btn")).not.toBeInTheDocument();
     emptyRender.unmount();
 

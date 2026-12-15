@@ -37,6 +37,7 @@ function condition(raw: string) {
     project: ({ issue }) => issue.project_key === value.toUpperCase(),
     type: ({ issue }) => issue.issue_type === match,
     status: ({ issue }) => issue.status === match,
+    blocked: ({ issue }) => Boolean(issue.blocked_by.length) === (match === "true"),
     category: ({ issue }) => issue.status_category === match,
     priority: ({ issue }) => op === ">=" ? rank(issue.priority) <= rank(match) : op === "<=" ? rank(issue.priority) >= rank(match) : issue.priority === match,
     assignee: ({ issue }) => (issue.assignee_id?.toLowerCase() ?? "empty") === (match === "unassigned" ? "empty" : match),
@@ -50,7 +51,7 @@ function condition(raw: string) {
   };
   checks.status_category = checks.category;
   checks.issue_type = checks.type;
-  if (!Object.hasOwn(checks, field) || ((op === ">=" || op === "<=") && field !== "priority")
+  if (!Object.hasOwn(checks, field) || (field === "blocked" && !["true", "false"].includes(match)) || ((op === ">=" || op === "<=") && field !== "priority")
     || (op === "~" && field !== "text") || (field === "priority" && rank(match) < 0)) {
     throw new Error("Choose a filter or try one of the query examples.");
   }

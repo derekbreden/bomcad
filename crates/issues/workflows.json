@@ -1,0 +1,105 @@
+{
+  "service": {
+    "statuses": [
+      { "key": "open", "name": "Open", "category": "todo", "is_initial": true },
+      { "key": "in_progress", "name": "In progress", "category": "in_progress" },
+      { "key": "resolved", "name": "Resolved", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Start work", "from": ["open"], "to": "in_progress" },
+      { "name": "Resolve ticket", "from": ["open", "in_progress"], "to": "resolved", "require_resolution": true },
+      { "name": "Reopen", "from": ["resolved"], "to": "open" }
+    ]
+  },
+  "support": {
+    "statuses": [
+      { "key": "new", "name": "New", "category": "todo", "is_initial": true },
+      { "key": "in_progress", "name": "Investigating", "category": "in_progress" },
+      { "key": "waiting_on_customer", "name": "Waiting for customer", "category": "in_progress" },
+      { "key": "released", "name": "Released", "category": "in_progress" },
+      { "key": "follow_up", "name": "Follow up", "category": "in_progress" },
+      { "key": "closed", "name": "Closed", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Investigate", "from": ["new", "waiting_on_customer"], "to": "in_progress" },
+      { "name": "Wait for customer", "from": ["new", "in_progress"], "to": "waiting_on_customer", "require_comment": true },
+      { "name": "Record release", "from": ["in_progress"], "to": "released", "require_comment": true, "require_clear": true },
+      { "name": "Verify delivery", "from": ["released"], "to": "follow_up", "require_comment": true, "require_clear": true },
+      { "name": "Record answer", "from": ["new", "in_progress"], "to": "follow_up", "require_comment": true, "require_clear": true },
+      { "name": "Confirm resolution", "from": ["follow_up"], "to": "closed", "require_comment": true, "human_only": true },
+      { "name": "Reopen", "from": ["closed", "released", "follow_up"], "to": "in_progress", "require_comment": true }
+    ]
+  },
+  "capex": {
+    "statuses": [
+      { "key": "draft", "name": "Draft", "category": "todo", "is_initial": true },
+      { "key": "review", "name": "Budget review", "category": "in_progress" },
+      { "key": "decision", "name": "Awaiting decision", "category": "in_progress" },
+      { "key": "decided", "name": "Decided", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Submit request", "from": ["draft"], "to": "review", "require_comment": true },
+      { "name": "Verify budget", "from": ["review"], "to": "decision", "human_only": true, "require_comment": true, "require_clear": true },
+      { "name": "Return for changes", "from": ["review", "decision"], "to": "draft", "require_comment": true },
+      { "name": "Approve purchase", "from": ["decision"], "to": "decided", "human_only": true, "lead_only": true, "require_comment": true, "outcome": "approved" },
+      { "name": "Decline purchase", "from": ["decision"], "to": "decided", "human_only": true, "lead_only": true, "require_comment": true, "outcome": "declined" },
+      { "name": "Reopen", "from": ["decided"], "to": "draft", "human_only": true, "lead_only": true, "require_comment": true }
+    ]
+  },
+  "engineering_quality": {
+    "statuses": [
+      { "key": "triage", "name": "Triage", "category": "todo", "is_initial": true },
+      { "key": "investigating", "name": "Investigating", "category": "in_progress", "wip_limit": 6 },
+      { "key": "in_design", "name": "In design", "category": "in_progress", "wip_limit": 6 },
+      { "key": "verification", "name": "Verification", "category": "in_progress", "wip_limit": 5 },
+      { "key": "mrb_review", "name": "MRB / CCB review", "category": "in_progress" },
+      { "key": "closed", "name": "Closed", "category": "done" },
+      { "key": "rejected", "name": "Rejected", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Investigate", "from": ["triage", "in_design", "verification"], "to": "investigating" },
+      { "name": "Start design", "from": ["triage", "investigating", "verification", "mrb_review"], "to": "in_design" },
+      { "name": "Submit for verification", "from": ["investigating", "in_design"], "to": "verification" },
+      { "name": "Send to MRB / CCB", "from": ["investigating", "verification"], "to": "mrb_review" },
+      { "name": "Approve and close", "from": ["verification", "mrb_review"], "to": "closed", "require_resolution": true, "human_only": true, "require_comment": true, "lead_only": true },
+      { "name": "Approve one order", "from": ["verification", "mrb_review"], "to": "closed", "outcome": "limited_approval", "human_only": true, "require_comment": true, "lead_only": true },
+      { "name": "Reject", "from": ["triage", "investigating", "mrb_review"], "to": "rejected", "outcome": "declined", "require_comment": true, "human_only": true, "lead_only": true },
+      { "name": "Reopen", "from": ["closed", "rejected"], "to": "triage", "require_comment": true, "human_only": true }
+    ]
+  },
+  "software": {
+    "statuses": [
+      { "key": "todo", "name": "To do", "category": "todo", "is_initial": true },
+      { "key": "in_progress", "name": "In progress", "category": "in_progress", "wip_limit": 3 },
+      { "key": "review", "name": "In review", "category": "in_progress", "wip_limit": 2 },
+      { "key": "done", "name": "Done", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Start work", "from": ["todo"], "to": "in_progress", "require_clear": true },
+      { "name": "Request review", "from": ["in_progress"], "to": "review", "require_clear": true },
+      { "name": "Return to work", "from": ["review"], "to": "in_progress" },
+      { "name": "Resolve", "from": ["todo", "in_progress", "review"], "to": "done", "require_resolution": true },
+      { "name": "Reopen", "from": ["done"], "to": "todo" }
+    ]
+  },
+  "standard": {
+    "statuses": [
+      { "key": "backlog", "name": "Backlog", "category": "todo", "is_initial": true },
+      { "key": "todo", "name": "To do", "category": "todo" },
+      { "key": "in_progress", "name": "In progress", "category": "in_progress", "wip_limit": 5 },
+      { "key": "in_review", "name": "In review", "category": "in_progress", "wip_limit": 4 },
+      { "key": "blocked", "name": "Blocked", "category": "in_progress" },
+      { "key": "done", "name": "Done", "category": "done" },
+      { "key": "cancelled", "name": "Cancelled", "category": "done" }
+    ],
+    "transitions": [
+      { "name": "Move to backlog", "from": ["todo", "in_progress", "blocked"], "to": "backlog" },
+      { "name": "Ready for work", "from": ["backlog", "blocked", "in_progress", "done", "cancelled"], "to": "todo" },
+      { "name": "Start work", "from": ["backlog", "todo", "in_review", "blocked"], "to": "in_progress" },
+      { "name": "Submit for review", "from": ["in_progress"], "to": "in_review", "require_clear": true },
+      { "name": "Block", "from": ["todo", "in_progress", "in_review"], "to": "blocked", "require_comment": true },
+      { "name": "Complete", "from": ["in_progress", "in_review", "todo"], "to": "done", "require_resolution": true },
+      { "name": "Cancel", "from": [], "to": "cancelled", "outcome": "wont_do", "require_comment": true, "human_only": true }
+    ]
+  }
+}

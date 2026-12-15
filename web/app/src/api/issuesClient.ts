@@ -2,7 +2,7 @@ import { apiDownloadBinary, apiRequest } from "./client";
 
 export type BoardKind = "kanban" | "scrum";
 export type StatusCategory = "todo" | "in_progress" | "done";
-export type WorkflowPreset = "service" | "standard" | "engineering_quality" | "customer_escalation";
+export type WorkflowPreset = "service" | "standard" | "engineering_quality" | "support" | "software" | "capex";
 export type SprintState = "planned" | "active" | "completed";
 export type IssueType = "epic" | "story" | "task" | "bug" | "subtask" | "change_request";
 export type IssuePriority = "lowest" | "low" | "medium" | "high" | "highest";
@@ -12,12 +12,16 @@ export type IssueResolution =
   | "wont_do"
   | "duplicate"
   | "cannot_reproduce"
-  | "superseded";
+  | "superseded"
+  | "approved"
+  | "declined"
+  | "limited_approval";
 export type IssueRelation =
   | "blocks"
   | "is_blocked_by"
   | "relates_to"
   | "duplicates"
+  | "duplicated_by"
   | "clones"
   | "causes"
   | "caused_by";
@@ -51,6 +55,9 @@ export interface WorkflowTransition {
   require_resolution?: boolean;
   require_comment?: boolean;
   human_only?: boolean;
+  lead_only?: boolean;
+  require_clear?: boolean;
+  outcome?: IssueResolution | null;
 }
 
 export interface IssueWorkflow {
@@ -98,6 +105,7 @@ export interface IssueRecord {
   description: string;
   status: string;
   status_category: StatusCategory;
+  blocked_by: string[];
   priority: IssuePriority;
   resolution?: IssueResolution | null;
   assignee_id?: string | null;
@@ -314,7 +322,7 @@ export interface UpdateIssueRequest {
 
 export interface TransitionIssueRequest {
   expected_version: number;
-  to_status: string;
+  action: string;
   resolution?: IssueResolution | null;
   comment?: string | null;
 }

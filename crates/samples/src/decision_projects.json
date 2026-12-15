@@ -1,0 +1,40 @@
+[
+  {
+    "project": { "key": "CAP", "name": "Fleet purchases", "description": "Review equipment requests against the fleet budget.", "workflow_preset": "capex" },
+    "tickets": [
+      {
+        "title": "Replace the lift on truck 6",
+        "description": "The lift stops halfway up. The shop quoted $4,800 for a replacement, including installation, with an opening on Friday.",
+        "steps": [
+          { "action": "Submit request", "comment": "USD 4,800 to replace the failed lift. Renting a truck costs $240 a day." },
+          { "action": "Verify budget", "comment": "The fleet budget has $5,000 available. The quote leaves $200." }
+        ]
+      },
+      {
+        "title": "Buy a second trailer",
+        "description": "A second trailer would let both crews take their equipment directly to the first stop.",
+        "steps": [
+          { "action": "Submit request", "comment": "USD 2,300 for an enclosed trailer. Allow 3 weeks for delivery." }
+        ]
+      }
+    ]
+  },
+  {
+    "project": { "key": "SUP", "name": "Customer support", "description": "Questions and fixes for customers using the service portal.", "workflow_preset": "support" },
+    "tickets": [
+      {
+        "title": "Printed invoice cuts off the service address",
+        "description": "Willow Court needs the full building and unit on the invoice. The last line disappears on the printed copy.",
+        "steps": [
+          { "action": "Investigate", "comment": "Confirmed the address is intact on screen. The print layout fits only two lines." },
+          { "action": "Record release", "comment": "Portal 4.8 now wraps the address on the printed invoice. The Cedar building test shows all three lines." }
+        ]
+      },
+      {
+        "title": "Can we move Tuesday’s route when it rains?",
+        "description": "Oakridge wants to know who to call and whether the rest of the visits will keep their usual dates.",
+        "steps": []
+      }
+    ]
+  }
+]

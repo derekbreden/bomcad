@@ -907,7 +907,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
     assert_eq!(eng2_patched["data"]["issue"]["version"], 2);
 
     // Agent moves ENG-1 triage -> investigating -> verification, then gets 403 trying to close.
-    for (ver, to) in [(1, "investigating"), (2, "verification")] {
+    for (ver, action) in [(1, "Investigate"), (2, "Submit for verification")] {
         let (st, _, _) = send_json(
             &router,
             json_req(
@@ -915,7 +915,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
                 "/api/tenants/volttrack/issues/ENG-1/transition",
                 Some(&agent_bearer),
                 None,
-                Some(json!({ "expected_version": ver, "to_status": to })),
+                Some(json!({ "expected_version": ver, "action": action })),
             ),
         )
         .await;
@@ -931,7 +931,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
             None,
             Some(json!({
                 "expected_version": 3,
-                "to_status": "closed",
+                "action": "Approve and close",
                 "resolution": "fixed"
             })),
         ),
@@ -1001,7 +1001,7 @@ async fn end_to_end_local_session_cors_envelopes_and_issue_tracking_workflow() {
             Some(&cookie_pair),
             Some(json!({
                 "expected_version": 3,
-                "to_status": "closed",
+                "action": "Approve and close",
                 "resolution": "fixed",
                 "comment": "Signed off on Rev C print"
             })),

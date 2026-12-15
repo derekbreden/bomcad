@@ -1,6 +1,8 @@
 import { ArrowRight, Check } from "lucide-react";
 import { inBrowserSample } from "../../lib/browserSample";
 import { useJobs, workBoard } from "./work";
+import { issueLink } from "./ticketAddress";
+import { startsHere } from "./ticketActions";
 import "./work.css";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -13,7 +15,7 @@ import { recordRoute } from "../../lib/records";
 import { useOpenRecord } from "../../components/RecordLink";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-import { ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
+import { actionEvidence, ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, LINKED_ENTITY_LABELS, LINKED_ENTITY_OPTIONS, PRIORITY_LABELS, PRIORITY_OPTIONS, RELATION_LABELS, RELATION_OPTIONS, RESOLUTION_LABELS, RESOLUTION_OPTIONS, fileToBase64Payload, formatActivityAction, formatAttachmentBytes, formatDurationMinutes, formatIssueStatusLabel, formatShortIssueDate, isIssueOverdue, memberInitials, parseDurationToMinutes, priorityTone, resolveIssueMemberName, statusCategoryColor } from "./issueLabels";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const BORDER = "1px solid var(--border-subtle, var(--line-default))";
@@ -98,13 +100,20 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const jobs = useJobs(visitLinks.length > 0);
   const [expanded, setExpanded] = useState(false);
   const [commenting, setCommenting] = useState(false);
-  const serviceIssue = visitLinks.length > 0 || project?.workflow.statuses.some((st) => st.key === "open") &&
-    project.workflow.statuses.some((st) => st.key === "resolved");
+  const compact = visitLinks.length > 0 || project?.workflow.statuses.some(({ key }) =>
+    key === "resolved" || key === "follow_up" || key === "decision");
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [transitionPrompt, setTransitionPrompt] = useState<{ transition: WorkflowTransition; resolution: IssueResolution; comment: string } | null>(null);
   const [linkForm, setLinkForm] = useState(INITIAL_LINK_FORM);
+  const linkText = linkForm.targetKey.trim();
+  const searchIssues = useQuery({
+    queryKey: ["issues", tenant, "link", linkText],
+    queryFn: () => workBoard.listIssues(tenant, { text: linkText, limit: 8 }),
+    enabled: linkForm.open && linkForm.mode === "issue" && linkText.length > 1 && !/^[a-z][a-z0-9]+-\d+$/i.test(linkText),
+    retry: false,
+  });
   const [subtaskForm, setSubtaskForm] = useState({ open: false, title: "" });
   const [logTime, setLogTime] = useState({ open: false, minutes: "" });
   const [newLabel, setNewLabel] = useState("");
@@ -134,7 +143,6 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   }, [issue?.key, issue?.version, issue?.title, issue?.description, issue?.parent_key, issue?.story_points, issue?.estimate_minutes]);
 
   const statusNames = useMemo(() => new Map((project?.workflow.statuses ?? []).map((st) => [st.key, st.name])), [project]);
-  const statusOrder = useMemo(() => new Map((project?.workflow.statuses ?? []).map((st, idx) => [st.key, idx])), [project]);
   const memberNames = useMemo(() => {
     const map = new Map<string, string>();
     for (const m of members) {
@@ -154,6 +162,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const visibleTransitions = useMemo(() => (detail ? detail.allowed_transitions.filter((tr) => !(caps.is_agent && tr.human_only)) : []), [detail, caps.is_agent]);
   const projectSprints = useMemo(() => (issue ? sprints.filter((s) => s.project_key === issue.project_key && (s.state !== "completed" || s.id === issue.sprint_id)) : sprints), [sprints, issue]);
 
+  const leadDecision = issue && project?.workflow.transitions.some((tr) =>
+    tr.lead_only && startsHere(tr, issue) && tr.outcome);
   const runAction = async (label: string, fn: () => Promise<IssueDetail | void>) => {
     setBusyAction(label);
     try {
@@ -162,6 +172,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
       await queryClient.invalidateQueries({ queryKey: ["issues-detail", tenant, issueKey] });
       onMutated();
     } catch (err) {
+      await queryClient.invalidateQueries({ queryKey: ["issues-detail", tenant, issueKey] });
       reportApiError(label, err);
     } finally {
       setBusyAction(null);
@@ -173,22 +184,24 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null) => {
     if (!issue || !canWrite) return;
-    void runAction("Transition issue", async () => {
+    void runAction("Update ticket", async () => {
       const updated = await workBoard.transitionIssue(tenant, issue.key, {
         expected_version: issue.version,
-        to_status: tr.to,
+        action: tr.name,
         resolution: resolution ?? null,
         comment: commentText?.trim() || null,
       });
       setTransitionPrompt(null);
-      pushToast({ tone: "ok", title: `${updated.issue.key} moved to ${formatIssueStatusLabel(updated.issue.status, statusNames)}` });
+      const outcome = updated.issue.resolution;
+      const result = outcome && outcome !== "done" ? RESOLUTION_LABELS[outcome] : formatIssueStatusLabel(updated.issue.status, statusNames);
+      pushToast({ tone: "ok", title: `${updated.issue.key} · ${result}` });
       return updated;
     });
   };
 
   const handleTransitionClick = (tr: WorkflowTransition) => {
     if (!canWrite || busyAction) return;
-    if (tr.require_resolution || tr.require_comment) {
+    if (tr.require_resolution || tr.require_comment || tr.outcome || tr.human_only || tr.lead_only) {
       setTransitionPrompt({ transition: tr, resolution: "done", comment: "" });
       return;
     }
@@ -197,7 +210,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
   const handleConfirmTransition = (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!transitionPrompt || (transitionPrompt.transition.require_comment && !transitionPrompt.comment.trim())) return;
+    if (!transitionPrompt || busyAction || (transitionPrompt.transition.require_comment && !transitionPrompt.comment.trim())) return;
     executeTransition(
       transitionPrompt.transition,
       transitionPrompt.transition.require_resolution ? transitionPrompt.resolution : null,
@@ -331,25 +344,83 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
   const currentSprint = sprints.find((s) => s.id === issue?.sprint_id);
   const reporterName = issue ? resolveIssueMemberName(issue.reporter_id, memberNames, "Team member") : "";
 
-  const handleCopyKey = () => {
+  const copyLink = async () => {
     if (!issue) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(issue.key);
+    const address = issueLink(tenant, issue.project_key, issue.key);
+    try {
+      await navigator.clipboard.writeText(address);
+      pushToast({ tone: "info", title: `Copied link to ${issue.key}` });
+    } catch {
+      pushToast({ tone: "warn", title: "Copy the link from the address bar." });
     }
-    pushToast({ tone: "info", title: `Copied ${issue.key}` });
   };
+  const linkButton = <button type="button" className="btn btn-xs btn-ghost" onClick={copyLink}>
+    <Copy size={12} /> Copy link
+  </button>;
 
-  if (serviceIssue && !expanded && detail && issue) {
+  const requirements = <>
+    {Array.from(new Set(issue?.blocked_by)).map((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)
+      ? <button className="btn-link work-hold" key={key} onClick={() => onSelectIssue(key)}>Waiting on {key}</button>
+      : <span className="work-hold" key={key}>Waiting on {key}</span>)}
+    {leadDecision && <span className="cell-muted">Decision by {resolveIssueMemberName(project?.lead_id, memberNames, "project lead")}</span>}
+  </>;
+  const concise = compact && !expanded;
+  const resolutions = visibleTransitions.filter((tr) => tr.to === "resolved");
+  const actions = canWrite && <>
+    <div className="drawer-actions-row">
+      {visibleTransitions.map((tr) => {
+        const quickResolve = concise && tr.name === "Resolve ticket" && tr.to === "resolved" && resolutions.length === 1 &&
+          tr.require_resolution && !tr.require_comment && !tr.lead_only && !tr.human_only;
+        const active = transitionPrompt?.transition.name === tr.name;
+        return (
+          <button type="button" key={tr.name} className={active || quickResolve ? "btn btn-primary" : "btn"}
+            disabled={Boolean(busyAction)}
+            onClick={() => quickResolve ? executeTransition(tr, "done") : handleTransitionClick(tr)}>
+            {quickResolve && <Check size={14} />}{tr.name}
+          </button>
+        );
+      })}
+      {concise && <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => setCommenting(!commenting)}>{commenting ? "Cancel" : "Add comment"}</button>}
+    </div>
+    {transitionPrompt && visibleTransitions.some((tr) => tr.name === transitionPrompt.transition.name) && (
+    <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+      <span style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
+        {transitionPrompt.transition.name} → {formatIssueStatusLabel(transitionPrompt.transition.to, statusNames)}
+        {transitionPrompt.transition.outcome && " · " + RESOLUTION_LABELS[transitionPrompt.transition.outcome]}
+      </span>
+      {transitionPrompt.transition.require_resolution && (
+        <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
+          {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
+        </select>
+      )}
+      {transitionPrompt.transition.require_comment && (
+        <label style={{ ...COL, flexBasis: "100%", fontSize: "13px" }}>
+          {actionEvidence(transitionPrompt.transition.name)}
+          <textarea className="textarea" autoFocus rows={2} value={transitionPrompt.comment} required
+            onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} />
+        </label>
+      )}
+      <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={Boolean(busyAction) || (Boolean(transitionPrompt.transition.require_comment) && !transitionPrompt.comment.trim())}>Confirm</button>
+      <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
+    </form>
+    )}
+  </>;
+
+  if (concise && detail && issue) {
     const done = issue.status_category === "done";
-    const resolution = visibleTransitions.find((tr) => tr.to === "resolved" && !tr.require_comment);
     const linkedJobs = visitLinks.map((link) => jobs.data?.find((job) => job.visit.visit_id === link.entity_id));
     return (
       <DrawerModal open onClose={onClose} title={issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
         variant="drawer" width="md" testId="issue-detail-drawer">
         <article className="work-detail">
           <div className="work-row">
-            <strong>{linkedJobs[0]?.customer ?? project?.name}</strong>
-            <span className={done ? "work-state" : "work-hold"}>{formatIssueStatusLabel(issue.status, statusNames)}</span>
+            <strong className={done ? "work-state" : "work-hold"}>
+              {linkedJobs[0]?.customer && linkedJobs[0].customer + " · "}
+              {done && issue.resolution && issue.resolution !== "done"
+                ? RESOLUTION_LABELS[issue.resolution] : formatIssueStatusLabel(issue.status, statusNames)}
+            </strong>
+            {requirements}
+            {linkButton}
           </div>
           {issue.description && <p>{issue.description}</p>}
           {detail.comments.map((c) => (
@@ -370,14 +441,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               </button>
             </div>;
           })}
-          {canWrite && <div className="drawer-actions-row">
-            {resolution && <button className="btn btn-primary" disabled={Boolean(busyAction)}
-              onClick={() => executeTransition(resolution, "done")}><Check size={14} />Resolve issue</button>}
-            {visibleTransitions.filter((tr) => tr !== resolution && !tr.require_comment && !tr.require_resolution).map((tr) => (
-              <button key={tr.to} className="btn" disabled={Boolean(busyAction)} onClick={() => executeTransition(tr)}>{tr.name}</button>
-            ))}
-            <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => setCommenting(!commenting)}>{commenting ? "Cancel" : "Add comment"}</button>
-          </div>}
+          {actions}
           {commenting && canWrite && <form className="work-form" onSubmit={handleAddComment}>
             <textarea className="textarea" aria-label="Comment" autoFocus rows={3} value={comment.body}
               onChange={(e) => setComment({ ...comment, body: e.target.value })} />
@@ -387,7 +451,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
               <button className="btn btn-primary" disabled={Boolean(busyAction) || !comment.body.trim()}>Post comment</button>
             </div>
           </form>}
-          <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All issue details <ArrowRight size={14} /></button>
+          <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All ticket details <ArrowRight size={14} /></button>
         </article>
       </DrawerModal>
     );
@@ -397,7 +461,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
     <DrawerModal
       open={Boolean(issueKey)}
       onClose={onClose}
-      title={issue ? `${issue.key} · ${ISSUE_TYPE_LABELS[issue.issue_type]}` : (issueKey ?? "Issue")}
+      title={issue ? `${issue.key} · ${ISSUE_TYPE_LABELS[issue.issue_type]}` : (issueKey ?? "Ticket")}
       subtitle={issue ? `${issue.resolution ? `${RESOLUTION_LABELS[issue.resolution]} · ` : ""}Updated ${formatShortIssueDate(issue.updated_at)}` : undefined}
       variant="drawer"
       width="xl"
@@ -420,52 +484,11 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                   <span style={dotStyle(statusCategoryColor(issue.status_category))} />
                   {formatIssueStatusLabel(issue.status, statusNames)}
                 </span>
-                {issue.resolution && <span className="badge badge-teal">{RESOLUTION_LABELS[issue.resolution]}</span>}
-                {canWrite && visibleTransitions.length > 0 && (
-                  <>
-                    <span style={{ fontSize: "11px", color: "var(--text-muted)", margin: "0 2px" }}>Move to</span>
-                    {visibleTransitions.map((tr) => {
-                      const active = transitionPrompt?.transition.to === tr.to && transitionPrompt?.transition.name === tr.name;
-                      const currentIdx = statusOrder.get(issue.status) ?? -1;
-                      const targetIdx = statusOrder.get(tr.to) ?? -1;
-                      const isForward = targetIdx > currentIdx;
-                      return (
-                        <button
-                          key={`${tr.to}-${tr.name}`}
-                          type="button"
-                          className={active ? "btn btn-xs btn-primary" : "btn btn-xs"}
-                          style={!active && isForward ? { background: "var(--accent-tint)", borderColor: "var(--accent)", color: "var(--accent-ink, var(--accent))" } : undefined}
-                          disabled={Boolean(busyAction)}
-                          onClick={() => handleTransitionClick(tr)}
-                          title={`Move to ${formatIssueStatusLabel(tr.to, statusNames)}`}
-                        >
-                          {tr.name}
-                        </button>
-                      );
-                    })}
-                  </>
-                )}
+                {requirements}
               </div>
-              <button type="button" className="btn btn-xs btn-ghost" onClick={handleCopyKey} title={`Copy ${issue.key}`}>
-                <Copy size={12} /> Copy key
-              </button>
+              {linkButton}
             </div>
-
-            {canWrite && transitionPrompt && (
-              <form onSubmit={handleConfirmTransition} style={{ ...SUBTLE_BOX, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" }}>{transitionPrompt.transition.name}</span>
-                {transitionPrompt.transition.require_resolution && (
-                  <select className="select inline-select" aria-label="Resolution" value={transitionPrompt.resolution} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, resolution: ev.target.value as IssueResolution } : p))}>
-                    {RESOLUTION_OPTIONS.map((res) => <option key={res} value={res}>{RESOLUTION_LABELS[res]}</option>)}
-                  </select>
-                )}
-                {transitionPrompt.transition.require_comment && (
-                  <input className="input" style={{ flex: "1 1 200px" }} value={transitionPrompt.comment} onChange={(ev) => setTransitionPrompt((p) => (p ? { ...p, comment: ev.target.value } : p))} placeholder="Required comment for this transition" required />
-                )}
-                <button type="submit" className="btn btn-primary btn-xs" data-testid="issue-transition-confirm-btn" disabled={Boolean(busyAction) || (Boolean(transitionPrompt.transition.require_comment) && !transitionPrompt.comment.trim())}>Confirm</button>
-                <button type="button" className="btn btn-ghost btn-xs" onClick={() => setTransitionPrompt(null)}>Cancel</button>
-              </form>
-            )}
+            {actions}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", alignItems: "flex-start" }}>
@@ -476,14 +499,14 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                   <>
                     <input
                       className="input"
-                      aria-label="Issue title"
+                      aria-label="Ticket title"
                       value={drafts.title}
                       onChange={(ev) => setDrafts((d) => ({ ...d, title: ev.target.value }))}
                       style={{ fontSize: "16px", fontWeight: 600, padding: "4px 6px", marginLeft: "-6px", border: "1px solid transparent", background: "transparent", boxShadow: "none" }}
                     />
                     <textarea
                       className="textarea"
-                      aria-label="Issue description"
+                      aria-label="Ticket description"
                       rows={3}
                       value={drafts.description}
                       onChange={(ev) => setDrafts((d) => ({ ...d, description: ev.target.value }))}
@@ -492,8 +515,8 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                     />
                     {textDirty && (
                       <div style={{ display: "flex", gap: "6px" }}>
-                        <button type="button" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !drafts.title.trim()} onClick={() => void patchIssue({ title: drafts.title.trim(), description: drafts.description }, "Save issue details")}>
-                          {busyAction === "Save issue details" ? "Saving..." : "Save changes"}
+                        <button type="button" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || !drafts.title.trim()} onClick={() => void patchIssue({ title: drafts.title.trim(), description: drafts.description }, "Save ticket details")}>
+                          {busyAction === "Save ticket details" ? "Saving..." : "Save changes"}
                         </button>
                         <button type="button" className="btn btn-ghost btn-xs" onClick={() => setDrafts((d) => ({ ...d, title: issue.title, description: issue.description }))}>Cancel</button>
                       </div>
@@ -524,7 +547,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                   <form onSubmit={handleAddLink} style={{ ...SUBTLE_BOX, ...COL }}>
                     <div className="segmented" style={{ alignSelf: "flex-start" }}>
                       {!inBrowserSample && <button type="button" className={linkForm.mode === "domain_entity" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "domain_entity" }))}>Bomcad record</button>}
-                      <button type="button" className={linkForm.mode === "issue" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "issue" }))}>Another issue</button>
+                      <button type="button" className={linkForm.mode === "issue" ? "active" : ""} onClick={() => setLinkForm((f) => ({ ...f, mode: "issue" }))}>Another ticket</button>
                     </div>
                     {linkForm.mode === "domain_entity" ? (
                       <div className="form-grid">
@@ -536,14 +559,26 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
                       </div>
                     ) : (
                       <div className="form-grid">
-                        <select className="select" aria-label="Issue link relation" value={linkForm.relation} onChange={(ev) => setLinkForm((f) => ({ ...f, relation: ev.target.value as IssueRelation }))}>
+                        <select className="select" aria-label="Ticket link relation" value={linkForm.relation} onChange={(ev) => setLinkForm((f) => ({ ...f, relation: ev.target.value as IssueRelation }))}>
                           {RELATION_OPTIONS.map((r) => <option key={r} value={r}>{RELATION_LABELS[r]}</option>)}
                         </select>
-                        <input className="input mono" value={linkForm.targetKey} onChange={(ev) => setLinkForm((f) => ({ ...f, targetKey: ev.target.value.toUpperCase() }))} placeholder="ENG-12" required />
+                        <div style={{ minWidth: 0 }}>
+                          <input className="input" aria-label="Ticket key or title" value={linkForm.targetKey}
+                            onChange={(ev) => setLinkForm((f) => ({ ...f, targetKey: ev.target.value }))}
+                            placeholder="Ticket key or title" required />
+                          {searchIssues.data?.items.filter((item) => item.key !== issue.key).map((item) => (
+                            <button type="button" key={item.key} className="btn-link" style={{ display: "block", textAlign: "left", marginTop: 6 }}
+                              onClick={() => setLinkForm((f) => ({ ...f, targetKey: item.key }))}>
+                              {item.key} · {item.title}
+                            </button>
+                          ))}
+                          {searchIssues.isError && <span role="alert">Search failed. Enter the ticket key.</span>}
+                          {searchIssues.data?.total === 0 && <span className="cell-muted">No matching ticket</span>}
+                        </div>
                       </div>
                     )}
                     <div style={{ display: "flex", gap: "6px" }}>
-                      <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction)}>Add link</button>
+                      <button type="submit" className="btn btn-primary btn-xs" disabled={Boolean(busyAction) || (linkForm.mode === "issue" && !/^[a-z][a-z0-9]+-\d+$/i.test(linkText))}>Add link</button>
                       <button type="button" className="btn btn-ghost btn-xs" onClick={() => setLinkForm(INITIAL_LINK_FORM)}>Cancel</button>
                     </div>
                   </form>
@@ -801,7 +836,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
               <MetaRow label="Type">
                 {canWrite ? (
-                  <select className="select" aria-label="Issue type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
+                  <select className="select" aria-label="Ticket type" value={issue.issue_type} disabled={Boolean(busyAction)} onChange={(ev) => void patchIssue({ issue_type: ev.target.value as IssueType }, "Update type")}>
                     {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
                   </select>
                 ) : (
@@ -841,7 +876,7 @@ export function IssueDetailDrawer({ tenant, issueKey, relatedIssues, project, sp
 
               <MetaRow label="Parent" right={issue.parent_key && <button type="button" className="btn-link mono" style={{ fontSize: "11.5px" }} onClick={() => onSelectIssue(issue.parent_key!)}>Open {issue.parent_key}</button>}>
                 {canWrite ? (
-                  <input className={drafts.parent ? "input mono" : "input"} aria-label="Parent issue key" value={drafts.parent} onChange={(ev) => setDrafts((d) => ({ ...d, parent: ev.target.value.toUpperCase() }))} onBlur={commitParent} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); commitParent(); } }} placeholder="Add parent key" />
+                  <input className={drafts.parent ? "input mono" : "input"} aria-label="Parent ticket key" value={drafts.parent} onChange={(ev) => setDrafts((d) => ({ ...d, parent: ev.target.value.toUpperCase() }))} onBlur={commitParent} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); commitParent(); } }} placeholder="Add parent key" />
                 ) : (
                   <span className="mono" style={{ fontSize: "12.5px", color: "var(--text-primary)" }}>{issue.parent_key || "—"}</span>
                 )}

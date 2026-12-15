@@ -4,11 +4,14 @@ import { ArrowDown, ArrowRightLeft, ArrowUp, Check, CheckSquare, GripVertical, H
 import {
   type BoardColumn, type BoardView, type IssueFilterParams, type IssuePriority,
   type IssueProject, type IssueRecord, type IssueSprint, type IssueType, type LinkedEntityKind,
-  type ProjectMetrics, type StatusCategory,
+  type ProjectMetrics, type StatusCategory, type WorkflowPreset,
 } from "../../api/issuesClient";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { requestedStart } from "../../lib/studios";
 import { inBrowserSample } from "../../lib/browserSample";
 import { projectMembers, workBoard } from "./work";
+import { issueHash, useTicketAddress } from "./ticketAddress";
+import { blockerText, needsBlockerCleared, startsHere } from "./ticketActions";
 import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -18,7 +21,7 @@ import {
   formatIssueStatusLabel, formatLeadTimeHours, formatShortIssueDate, formatShortSprintName, isIssueOverdue,
   ISSUE_TYPE_LABELS, ISSUE_TYPE_OPTIONS, ISSUE_TYPE_SHORT_LABELS, LINKED_ENTITY_LABELS,
   parseStructuredQueryHints, PRIORITY_LABELS, PRIORITY_OPTIONS, priorityTone, resolveIssueMemberName,
-  STATUS_CATEGORY_LABELS, statusCategoryColor,
+  RESOLUTION_LABELS, STATUS_CATEGORY_LABELS, statusCategoryColor,
 } from "./issueLabels";
 
 type IssuesTab = "board" | "backlog" | "list" | "metrics";
@@ -29,6 +32,7 @@ const LIST_LINKED_ENTITY_KINDS: LinkedEntityKind[] = [
 ];
 const QUERY_EXAMPLES = [
   "priority >= high AND status != done",
+  "blocked = true",
   "assignee = unassigned",
   "linked_entity = eco:ECO-2026-0001",
   "type = bug ORDER BY due ASC",
@@ -124,6 +128,16 @@ function DistributionColumn({ title, rows, total }: { title: string; rows: Array
   );
 }
 
+function Decision({ issue }: { issue: IssueRecord }) {
+  if (issue.blocked_by?.length) {
+    return <div className="work-hold" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{blockerText(issue)}</div>;
+  }
+  const result = issue.resolution;
+  if (!result || result === "done") return null;
+  const declined = result === "declined" || result === "wont_do";
+  return <div className={declined ? "cell-muted" : "work-state"}>{RESOLUTION_LABELS[result]}</div>;
+}
+
 function BoardTab({
   project, board, sprints, selectedSprintId, onSelectSprintId, memberNames, canWrite,
   onSelectIssue, onDropIssue, onStartSprint, onOpenCreateSprint, onOpenCompleteSprint, startingSprintId,
@@ -141,6 +155,7 @@ function BoardTab({
   const boardRowRef = useRef<HTMLDivElement | null>(null);
 
   const [selectedOwner, setSelectedOwner] = useState<string>();
+  const [waitingOnly, setWaitingOnly] = useState(false);
   const allColumns = board?.columns ?? [];
   const owners = new Map<string, number>();
   for (const column of allColumns) {
@@ -152,10 +167,14 @@ function BoardTab({
   const ownerOptions = [...owners].map(([id, count]) => ({ id, count, name: resolveIssueMemberName(id, memberNames) }))
     .sort((a, b) => Number(!a.id) - Number(!b.id) || a.name.localeCompare(b.name));
   const ownerIndex = ownerOptions.findIndex(({ id }) => id === selectedOwner);
-  const filtered = owners.size > 1 && ownerIndex >= 0;
+  const waiting = allColumns.reduce((n, col) => n + col.issues.filter((i) => i.blocked_by?.length).length, 0);
+  const byOwner = owners.size > 1 && ownerIndex >= 0;
+  const byWaiting = waitingOnly && waiting > 0;
+  const filtered = byOwner || byWaiting;
   const columns = filtered ? allColumns.map((column) => ({
     ...column,
-    issues: column.issues.filter((issue) => (issue.assignee_id ?? "") === selectedOwner),
+    issues: column.issues.filter((issue) => (!byOwner || (issue.assignee_id ?? "") === selectedOwner) &&
+      (!byWaiting || issue.blocked_by?.length)),
   })) : allColumns;
 
   const updateScrollCue = useCallback(() => {
@@ -245,13 +264,13 @@ function BoardTab({
         </div>
       )}
 
-      {owners.size > 1 && (
-        <div role="group" aria-label="Filter by assignee" style={S.row}>
+      {(owners.size > 1 || waiting > 0) && (
+        <div role="group" aria-label="Filter board" style={S.row}>
           {owners.size <= 6 ? (
             <>
-              <button type="button" className={filtered ? "filter-chip" : "filter-chip active"} aria-pressed={!filtered} onClick={() => setSelectedOwner(undefined)}>Everyone</button>
+              <button type="button" className={filtered ? "filter-chip" : "filter-chip active"} aria-pressed={!filtered} onClick={() => { setSelectedOwner(undefined); setWaitingOnly(false); }}>Everyone</button>
               {ownerOptions.map(({ id, name, count }) => (
-                <button type="button" key={id} className={selectedOwner === id ? "filter-chip active" : "filter-chip"} aria-pressed={selectedOwner === id} onClick={() => setSelectedOwner(selectedOwner === id ? undefined : id)}>
+                <button type="button" key={id} className={selectedOwner === id ? "filter-chip active" : "filter-chip"} aria-pressed={selectedOwner === id} onClick={() => { setWaitingOnly(false); setSelectedOwner(selectedOwner === id ? undefined : id); }}>
                   {name} <span className="num">{count}</span>
                 </button>
               ))}
@@ -261,6 +280,12 @@ function BoardTab({
               <option value={-1}>Everyone</option>
               {ownerOptions.map(({ id, name, count }, index) => <option key={id} value={index}>{name} ({count})</option>)}
             </select>
+          )}
+          {waiting > 0 && (
+            <button type="button" className={byWaiting ? "filter-chip active" : "filter-chip"} aria-pressed={byWaiting}
+              onClick={() => { setSelectedOwner(undefined); setWaitingOnly(!byWaiting); }}>
+              Blocked <span className="num">{waiting}</span>
+            </button>
           )}
         </div>
       )}
@@ -329,6 +354,7 @@ function BoardTab({
                           <span style={{ marginLeft: "auto" }}><PriorityLabel priority={issue.priority} /></span>
                         </div>
                         <div style={S.cardTitle}>{issue.title}</div>
+                        <Decision issue={issue} />
                         {issue.labels.length > 0 && (
                           <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                             {issue.labels.slice(0, 2).map((lbl) => (
@@ -427,13 +453,13 @@ function BacklogGroup({
         </div>
         <div style={S.row}>
           {canWrite && onCreateIssueInGroup && (
-            <button type="button" className="btn btn-xs btn-ghost" onClick={onCreateIssueInGroup}><Plus size={12} />Add issue</button>
+            <button type="button" className="btn btn-xs btn-ghost" onClick={onCreateIssueInGroup}><Plus size={12} />Add ticket</button>
           )}
           {action}
         </div>
       </div>
       {issues.length === 0 ? (
-        <div style={{ padding: "12px 14px", fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>No issues assigned here yet.</div>
+        <div style={{ padding: "12px 14px", fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>No tickets assigned here yet.</div>
       ) : (
         <div className="table-wrap">
           <table className="data-table data-table--compact stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
@@ -483,7 +509,7 @@ function BacklogGroup({
                     </td>
                   )}
                   <td className="mono nowrap" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-xs)", verticalAlign: "middle" }}>{issue.key}</td>
-                  <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}</td>
+                  <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}<Decision issue={issue} /></td>
                   <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
                   <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
                   <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
@@ -564,7 +590,7 @@ function MetricsTab({
   const cells = [
     { label: "Open", value: String(metrics.open_issues), sub: `${metrics.unassigned_open} unassigned · all sprints & backlog`, danger: false, onClick: undefined },
     { label: "Done", value: String(metrics.done_issues), sub: `of ${metrics.total_issues} in project`, danger: false, onClick: undefined },
-    { label: "Overdue", value: String(metrics.overdue_open), sub: metrics.overdue_open > 0 ? "View overdue issues →" : "On schedule", danger: metrics.overdue_open > 0, onClick: metrics.overdue_open > 0 ? onOpenOverdue : undefined },
+    { label: "Overdue", value: String(metrics.overdue_open), sub: metrics.overdue_open > 0 ? "View overdue tickets →" : "None overdue", danger: metrics.overdue_open > 0, onClick: metrics.overdue_open > 0 ? onOpenOverdue : undefined },
     { label: "Avg lead time", value: leadTime.value, sub: leadTime.sub, danger: false, onClick: undefined },
   ];
   return (
@@ -632,7 +658,7 @@ function MetricsTab({
         ) : (
           <div className="table-wrap">
             <table className="data-table">
-              <thead><tr><th>Sprint</th><th>Completed</th><th className="r">Issues done</th><th className="r">Points done</th><th className="r">Rolled over</th></tr></thead>
+              <thead><tr><th>Sprint</th><th>Completed</th><th className="r">Tickets done</th><th className="r">Points done</th><th className="r">Rolled over</th></tr></thead>
               <tbody>
                 {metrics.sprint_velocity.map((row) => (
                   <tr key={row.sprint_id} style={{ cursor: "default" }}>
@@ -652,7 +678,17 @@ function MetricsTab({
   );
 }
 
+function firstPreset(start?: string): WorkflowPreset | undefined {
+  if (start === "field") return "service";
+  if (start === "capex" || start === "support" || start === "software") return start;
+}
+
 export function IssuesView() {
+  const { activeTenant } = useAppState();
+  return <TicketBoard key={activeTenant} />;
+}
+
+function TicketBoard() {
   const { activeTenant, activeCompany, authUser, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
   const caps = useCapabilities();
   const canWrite = inBrowserSample || !caps.is_agent && caps.can_write_draft;
@@ -663,7 +699,10 @@ export function IssuesView() {
   const [pendingProjectFromHint, setPendingProjectFromHint] = useState<string | null>(null);
   const [selectedSprintId, setSelectedSprintId] = useState("");
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
-  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [firstWorkflow, setFirstWorkflow] = useState(() => {
+    if (!inBrowserSample) return firstPreset(requestedStart(new URLSearchParams(window.location.search))?.id);
+  });
+  const [createProjectOpen, setCreateProjectOpen] = useState<boolean | undefined>(undefined);
   const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
   const [createIssueOpen, setCreateIssueOpen] = useState(false);
   const [createIssueSprintId, setCreateIssueSprintId] = useState<string | null | undefined>(undefined);
@@ -680,12 +719,9 @@ export function IssuesView() {
   const [filterUnassigned, setFilterUnassigned] = useState(false);
   const [listSort, setListSort] = useState<{ key: ListSortKey; dir: "asc" | "desc" } | null>(null);
 
-  useEffect(() => {
-    setSelectedProjectKey(""); setSelectedSprintId(""); setSelectedIssueKey(null); setCompleteSprintTarget(null);
-    setPendingProjectFromHint(null);
-  }, [activeTenant]);
-
   useNavHintListener(() => {
+    const start = consumeNavHint("bomcad.issues.firstProjectStart");
+    if (start) setFirstWorkflow(firstPreset(start));
     const project = consumeNavHint("bomcad.issues.focusProjectKey");
     if (project) { setPendingProjectFromHint(project); setSelectedIssueKey(null); setSelectedSprintId(""); setActiveTab("board"); }
     const focusKey = consumeNavHint("bomcad.issues.focusIssueKey");
@@ -702,17 +738,23 @@ export function IssuesView() {
 
   const projects = projectsQuery.data ?? [];
   useEffect(() => {
-    if (pendingProjectFromHint && projects.some((p) => p.key === pendingProjectFromHint)) {
+    if (!pendingProjectFromHint || !projectsQuery.isSuccess) return;
+    if (projects.some((p) => p.key === pendingProjectFromHint)) {
       setSelectedProjectKey(pendingProjectFromHint);
-      setPendingProjectFromHint(null);
+    } else {
+      setSelectedIssueKey(null);
+      if (projects.length) pushToast({ tone: "warn", title: "This company has no project " + pendingProjectFromHint });
     }
-  }, [pendingProjectFromHint, projects]);
+    setPendingProjectFromHint(null);
+  }, [pendingProjectFromHint, projects, projectsQuery.isSuccess, pushToast]);
 
   const activeProject = useMemo<IssueProject | null>(
     () => projects.find((p) => p.key === selectedProjectKey) ?? projects.find((p) => !p.archived) ?? projects[0] ?? null,
     [projects, selectedProjectKey],
   );
   const activeProjectKey = activeProject?.key ?? "";
+  useTicketAddress(activeTenant, activeProjectKey && !pendingProjectFromHint
+    ? issueHash(activeProjectKey, selectedIssueKey) : undefined);
   const members = membersQuery.data?.members ?? [];
 
   const memberNames = useMemo(() => {
@@ -767,14 +809,15 @@ export function IssuesView() {
     enabled: queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics", retry: false,
   });
 
-  useQueryErrorToast("issue projects", projectsQuery.error, queriesEnabled);
-  useQueryErrorToast("the issue board", boardQuery.error, queriesEnabled && Boolean(activeProjectKey));
+  useQueryErrorToast("ticket projects", projectsQuery.error, queriesEnabled);
+  useQueryErrorToast("the ticket board", boardQuery.error, queriesEnabled && Boolean(activeProjectKey));
   useQueryErrorToast("sprints", sprintsQuery.error, queriesEnabled && Boolean(activeProjectKey));
-  useQueryErrorToast("issues", issuesQuery.error, queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"));
-  useQueryErrorToast("issue metrics", metricsQuery.error, queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics");
+  useQueryErrorToast("tickets", issuesQuery.error, queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"));
+  useQueryErrorToast("ticket metrics", metricsQuery.error, queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics");
 
   const invalidateIssues = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["issues", activeTenant] });
+    void queryClient.invalidateQueries({ queryKey: ["issues-detail", activeTenant] });
     void queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
   }, [activeTenant, queryClient]);
 
@@ -810,22 +853,22 @@ export function IssuesView() {
 
   const handleDropIssue = useCallback(async (issue: IssueRecord, targetStatus: string) => {
     if (!canWrite || !activeProject) return;
-    const transition = (board?.project.workflow ?? activeProject.workflow).transitions.find(
-      (t) => t.to === targetStatus && (t.from.length === 0 || t.from.includes(issue.status)),
-    );
+    const project = board?.project ?? activeProject;
     const targetName = formatIssueStatusLabel(targetStatus, statusNames);
-    if (!transition) {
-      pushToast({ tone: "warn", title: "Transition not allowed", detail: `${issue.key} cannot move directly to ${targetName}.` });
+    const choices = project.workflow.transitions.filter((step) => step.to === targetStatus && startsHere(step, issue));
+    if (!choices.length) {
+      pushToast({ tone: "warn", title: `${issue.key} cannot move directly to ${targetName}` });
       return;
     }
-    if (transition.require_resolution || transition.require_comment) {
-      const needed = transition.require_resolution && transition.require_comment ? "a resolution and comment" : transition.require_resolution ? "a resolution" : "a comment";
+    const available = choices.filter(step => !needsBlockerCleared(step, issue, project));
+    const [step] = available;
+    if (!step || available.length !== 1 || step.require_resolution || step.require_comment || step.human_only || step.lead_only || step.outcome) {
       setSelectedIssueKey(issue.key);
-      pushToast({ tone: "info", title: `Moving ${issue.key} requires ${needed}`, detail: `Complete the transition to ${targetName} in the issue drawer.` });
+      if (step) pushToast({ tone: "info", title: `Choose how to move ${issue.key} to ${targetName}` });
       return;
     }
     try {
-      await workBoard.transitionIssue(activeTenant, issue.key, { expected_version: issue.version, to_status: targetStatus });
+      await workBoard.transitionIssue(activeTenant, issue.key, { expected_version: issue.version, action: step.name });
       invalidateIssues();
       pushToast({ tone: "ok", title: `${issue.key} moved to ${targetName}` });
     } catch (err) {
@@ -910,23 +953,25 @@ export function IssuesView() {
   if ((!inBrowserSample && !isLiveServerConnected) || projects.length === 0) {
     return (
       <div style={S.stack}>
-        <div className="view-header"><h1 className="view-title">Issues</h1></div>
+        <div className="view-header"><h1 className="view-title">Ticket board</h1></div>
         {!inBrowserSample && !isLiveServerConnected ? (
           <div style={S.emptyBox}>
             <div style={S.emptyIcon}><CheckSquare size={22} strokeWidth={1.75} /></div>
             <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>Connect to your workspace</h2>
             <p style={{ margin: 0, fontSize: "var(--fs-sm)", color: "var(--ink-muted)", lineHeight: 1.5 }}>
-              Issue projects, boards, and cross-module links require an active workspace connection.
+              Reconnect to open your ticket board.
             </p>
           </div>
+        ) : projectsQuery.isError ? (
+          <p role="alert">Couldn’t load projects. <button className="btn-link" onClick={() => void projectsQuery.refetch()}>Try again</button></p>
         ) : projectsQuery.isLoading ? (
-          <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", padding: "12px 0" }}>Loading issue projects…</div>
+          <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", padding: "12px 0" }}>Loading projects…</div>
         ) : (
           <div style={S.emptyBox}>
             <div style={S.emptyIcon}><CheckSquare size={22} strokeWidth={1.75} /></div>
-            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>No issue projects yet</h2>
+            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>No projects yet</h2>
             <p style={{ margin: 0, fontSize: "var(--fs-sm)", color: "var(--ink-muted)", lineHeight: 1.5 }}>
-              Choose a project name to start your board. Each issue can have an owner, a due date and a link to the work it affects.
+              Start a board for a crew, a release, a purchase or a customer request.
             </p>
             {canWrite ? (
               <button type="button" className="btn btn-primary" data-testid="issues-create-first-project-btn" onClick={() => setCreateProjectOpen(true)}>
@@ -937,7 +982,7 @@ export function IssuesView() {
             )}
           </div>
         )}
-        <CreateProjectModal open={createProjectOpen} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
+        <CreateProjectModal firstWorkflow={firstWorkflow} open={canWrite && projectsQuery.isSuccess && (createProjectOpen ?? Boolean(firstWorkflow))} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       </div>
     );
   }
@@ -966,8 +1011,8 @@ export function IssuesView() {
     <div className="work-issues" style={S.stack}>
       <div className="view-header">
         <div className="page-header-left" style={{ alignItems: "center" }}>
-          <h1 className="view-title">Issues</h1>
-          <select className="select inline-select" aria-label="Select issue project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); }}>
+          <h1 className="view-title">Ticket board</h1>
+          <select className="select inline-select" aria-label="Select ticket project" data-testid="issues-project-select" value={activeProjectKey} onChange={(e) => { setSelectedProjectKey(e.target.value); setSelectedSprintId(""); setFilterStatus(""); }}>
             {projects.map((p) => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
           {activeTab === "board" && board && (
@@ -981,12 +1026,12 @@ export function IssuesView() {
           <div className="view-actions">
             <button type="button" className="btn" data-testid="issues-new-project-btn" onClick={() => setCreateProjectOpen(true)}><Plus size={14} />New project</button>
             <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>
-            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />New issue</button>
+            <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />New ticket</button>
           </div>
         )}
       </div>
 
-      <div className="subtabs" role="tablist" aria-label="Issue views">
+      <div className="subtabs" role="tablist" aria-label="Ticket views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
@@ -1014,7 +1059,7 @@ export function IssuesView() {
         <div style={S.stack}>
           <div className="filter-bar">
             <span style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>
-              {activeSprint ? "1 active sprint" : "No active sprint"} · {countOf(plannedSprints.length, "planned sprint")} · {countOf(backlogIssues.length, "backlog issue")}
+              {activeSprint ? "1 active sprint" : "No active sprint"} · {countOf(plannedSprints.length, "planned sprint")} · {countOf(backlogIssues.length, "backlog ticket")}
             </span>
             {canWrite && <button type="button" className="btn" data-testid="issues-create-sprint-btn" onClick={() => setCreateSprintOpen(true)}><Plus size={14} />Create sprint</button>}
           </div>
@@ -1060,7 +1105,7 @@ export function IssuesView() {
               <div style={{ position: "relative", flex: 1, minWidth: 0, display: "flex", alignItems: "center" }}>
                 <Search size={14} style={{ position: "absolute", left: 10, color: "var(--ink-faint)", pointerEvents: "none" }} />
                 <input
-                  type="search" className="input" data-testid="issues-query-input" aria-label="Search or filter issues"
+                  type="search" className="input" data-testid="issues-query-input" aria-label="Search or filter tickets"
                   placeholder="Search text or query: e.g. priority >= high AND status != done ORDER BY priority DESC"
                   value={searchInput} onChange={(e) => setSearchInput(e.target.value)}
                   style={{ width: "100%", paddingLeft: 30 }}
@@ -1103,6 +1148,12 @@ export function IssuesView() {
             </div>
           </div>
 
+          {issuesQuery.isError ? (
+            <div className="banner banner-error" role="alert">
+              {structuredMode ? "Check the query or try one of the examples." : "Couldn’t load tickets."}
+              <button className="btn-link" onClick={() => void issuesQuery.refetch()}>Try again</button>
+            </div>
+          ) : issuesQuery.isLoading ? <p className="cell-muted">Loading tickets…</p> : <>
           <div className="table-wrap">
             <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
               <colgroup>
@@ -1131,7 +1182,7 @@ export function IssuesView() {
               </thead>
               <tbody>
                 {sortedListIssues.length === 0 ? (
-                  <tr style={{ cursor: "default" }}><td colSpan={9} style={{ textAlign: "center", color: "var(--ink-muted)", padding: "24px 12px" }}>No issues match the current filters.</td></tr>
+                  <tr style={{ cursor: "default" }}><td colSpan={9} style={{ textAlign: "center", color: "var(--ink-muted)", padding: "24px 12px" }}>No tickets match the current filters.</td></tr>
                 ) : (
                   sortedListIssues.map((issue) => {
                     const overdue = isIssueOverdue(issue.due_date, issue.status_category);
@@ -1139,7 +1190,7 @@ export function IssuesView() {
                     return (
                       <tr key={issue.key} onClick={() => setSelectedIssueKey(issue.key)}>
                         <td className="mono nowrap" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-xs)", verticalAlign: "middle" }}>{issue.key}</td>
-                        <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}</td>
+                        <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}<Decision issue={issue} /></td>
                         <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
                         <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
                         <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
@@ -1160,7 +1211,8 @@ export function IssuesView() {
                 ? `${sortedListIssues.length} matching ${sortedListIssues.length === 1 ? "issue" : "issues"}`
                 : `Showing ${sortedListIssues.length} of ${countOf(issuesQuery.data?.total ?? sortedListIssues.length, "issue")}`}
             </span>
-          </div>
+          </div></>}
+
         </div>
       )}
 
@@ -1177,14 +1229,18 @@ export function IssuesView() {
         />
       )}
 
-      <CreateProjectModal open={createProjectOpen} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
+      <CreateProjectModal open={Boolean(createProjectOpen)} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       {activeProject && <ProjectSettingsModal open={projectSettingsOpen} tenant={activeTenant} project={activeProject} members={members} canWrite={canWrite} onClose={() => setProjectSettingsOpen(false)} onUpdated={() => { setProjectSettingsOpen(false); invalidateIssues(); }} />}
       <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeBoardSprint?.state === "completed" ? null : activeBoardSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); invalidateIssues(); }} />
       {activeProjectKey && <CreateSprintModal open={createSprintOpen} tenant={activeTenant} projectKey={activeProjectKey} onClose={() => setCreateSprintOpen(false)} onCreated={() => { setCreateSprintOpen(false); invalidateIssues(); }} />}
       {activeProjectKey && completeSprintTarget && (
         <CompleteSprintModal open={Boolean(completeSprintTarget)} tenant={activeTenant} projectKey={activeProjectKey} sprint={completeSprintTarget} plannedSprints={plannedSprints} openIssueCount={sprintCompletionCounts.open} doneIssueCount={sprintCompletionCounts.done} onClose={() => setCompleteSprintTarget(null)} onCompleted={() => { setCompleteSprintTarget(null); setSelectedSprintId(""); invalidateIssues(); }} />
       )}
-      <IssueDetailDrawer tenant={activeTenant} issueKey={selectedIssueKey} relatedIssues={[...(board?.columns.flatMap((c) => c.issues) ?? []), ...allLoadedIssues]} project={activeProject} sprints={sprints} members={members} canWrite={canWrite} onClose={() => setSelectedIssueKey(null)} onSelectIssue={setSelectedIssueKey} onMutated={invalidateIssues} />
+      <IssueDetailDrawer tenant={activeTenant} issueKey={selectedIssueKey} relatedIssues={[...(board?.columns.flatMap((c) => c.issues) ?? []), ...allLoadedIssues]} project={activeProject} sprints={sprints} members={members} canWrite={canWrite} onClose={() => setSelectedIssueKey(null)} onSelectIssue={(next) => {
+        const project = next.split("-")[0];
+        if (project !== activeProjectKey) { setSelectedProjectKey(project); setSelectedSprintId(""); }
+        setSelectedIssueKey(next);
+      }} onMutated={invalidateIssues} />
     </div>
   );
 }
