@@ -646,6 +646,17 @@ pub enum PurchaseRequisitionStatus {
     Cancelled,
 }
 
+impl std::fmt::Display for PurchaseRequisitionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::Approved => "approved",
+            Self::ConvertedToPo => "already a purchase order",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
 /// One material requirement line on a [`PurchaseRequisition`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurchaseRequisitionLine {
@@ -825,7 +836,7 @@ impl PurchaseRequisition {
         Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
         if self.status != PurchaseRequisitionStatus::Open {
             return Err(ErpError::Validation(format!(
-                "purchase requisition '{}' cannot be approved from status {:?}",
+                "Requisition {} is {} and cannot be approved.",
                 self.id, self.status
             )));
         }
@@ -877,7 +888,7 @@ impl PurchaseRequisition {
             PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
         ) {
             return Err(ErpError::Validation(format!(
-                "purchase requisition '{}' cannot be converted from status {:?}",
+                "Requisition {} is {} and cannot be converted.",
                 self.id, self.status
             )));
         }
@@ -889,7 +900,7 @@ impl PurchaseRequisition {
             PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
         ) {
             return Err(ErpError::Validation(format!(
-                "purchase requisition '{}' is already in status {:?} in event store",
+                "Requisition {} is {}. Refresh your list before creating an order.",
                 self.id, store_pr.status
             )));
         }
@@ -1026,7 +1037,7 @@ impl PurchaseRequisition {
             PurchaseRequisitionStatus::Open | PurchaseRequisitionStatus::Approved
         ) {
             return Err(ErpError::Validation(format!(
-                "purchase requisition '{}' cannot be cancelled from status {:?}",
+                "Requisition {} is {} and cannot be cancelled.",
                 self.id, self.status
             )));
         }

@@ -1892,10 +1892,10 @@ pub fn verify_proposal(
         checks.push(
             VerificationCheck::fail(
                 "company_plant_scope",
-                format!(
-                    "Actor '{}' is not authorized for company '{}' / plant {:?}",
-                    actor.id, req.company, req.plant
-                ),
+                match req.plant.as_ref() {
+                    Some(plant) => format!("You do not have access to plant {plant} in {}.", req.company),
+                    None => format!("You do not have access to company {}.", req.company),
+                },
             )
             .with_code("RBAC-SCOPE-001"),
         );
@@ -4450,10 +4450,7 @@ impl ProposalBus {
         let persisted = load_proposal_events(store, &proposal.id)?;
         let (persisted_status, _) = inspect_persisted_bus_state(&persisted)?;
         if persisted_status != ProposalStatus::PendingApproval {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be approved from status {:?}",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let now = Utc::now();
@@ -4538,10 +4535,7 @@ impl ProposalBus {
             let persisted = load_proposal_events(store, id)?;
             let (persisted_status, _) = inspect_persisted_bus_state(&persisted)?;
             if persisted_status != ProposalStatus::PendingApproval {
-                return Err(ErpError::Validation(format!(
-                    "proposal '{id}' cannot be approved from status {:?}",
-                    persisted_status
-                )));
+                return Err(proposal_state_error(id, persisted_status));
             }
             expected_versions.push((id.clone(), persisted.len() as u64));
         }
@@ -4603,10 +4597,7 @@ impl ProposalBus {
             proposal.status,
             ProposalStatus::PendingApproval | ProposalStatus::Draft
         ) {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be rejected from status {:?}",
-                proposal.id, proposal.status
-            )));
+            return Err(proposal_state_error(&proposal.id, proposal.status));
         }
 
         let reason = reason.into();
@@ -4622,10 +4613,7 @@ impl ProposalBus {
             persisted_status,
             ProposalStatus::PendingApproval | ProposalStatus::Draft
         ) {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be rejected from status {:?}",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let now = Utc::now();
@@ -4739,10 +4727,7 @@ impl ProposalBus {
             return Err(ErpError::Validation("proposal already executed".into()));
         }
         if proposal.status != ProposalStatus::Approved {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be executed from status {:?}; human approval is required first",
-                proposal.id, proposal.status
-            )));
+            return Err(proposal_state_error(&proposal.id, proposal.status));
         }
         if !proposal.verification.as_ref().is_some_and(|v| v.passed) {
             return Err(ErpError::Validation(format!(
@@ -4757,10 +4742,7 @@ impl ProposalBus {
             return Err(ErpError::Validation("proposal already executed".into()));
         }
         if persisted_status != ProposalStatus::Approved {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be executed from status {:?}; human approval is required first",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let expected_ver = persisted.len() as u64;
@@ -5043,16 +5025,25 @@ fn verify_bus_human_authority(
     Ok(())
 }
 
+pub(crate) fn proposal_state_error(id: &str, status: impl Into<ProposalStatus>) -> ErpError {
+    let reason = match status.into() {
+        ProposalStatus::Draft => "is still a draft. Submit it for review first",
+        ProposalStatus::Verified => "has passed its checks and still needs review",
+        ProposalStatus::PendingApproval => "is waiting for approval. Review it in Approvals first",
+        ProposalStatus::Approved => "has already been approved",
+        ProposalStatus::Rejected => "was rejected. Submit a new proposal to make this change",
+        ProposalStatus::Executed => "has already been applied",
+    };
+    ErpError::Validation(format!("Proposal {id} {reason}."))
+}
+
 fn validate_approvable(proposal: &ProposalRecord) -> ErpResult<()> {
     if proposal.status != ProposalStatus::PendingApproval {
-        return Err(ErpError::Validation(format!(
-            "proposal '{}' cannot be approved from status {:?}",
-            proposal.id, proposal.status
-        )));
+        return Err(proposal_state_error(&proposal.id, proposal.status));
     }
     if !proposal.verification.as_ref().is_some_and(|v| v.passed) {
         return Err(ErpError::Validation(format!(
-            "proposal '{}' failed deterministic verification and cannot be approved",
+            "Proposal {} failed its checks. Review the failed items before submitting it again.",
             proposal.id
         )));
     }

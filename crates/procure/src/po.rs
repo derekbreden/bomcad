@@ -92,6 +92,17 @@ pub enum RfqStatus {
     Cancelled,
 }
 
+impl std::fmt::Display for RfqStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::Awarded => "already awarded",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RfqLine {
     pub line_no: u32,
@@ -246,7 +257,7 @@ impl Rfq {
     pub fn add_quote(&mut self, quote: VendorQuote) -> ErpResult<()> {
         if self.status != RfqStatus::Open {
             return Err(ErpError::Validation(format!(
-                "cannot add quote to RFQ '{}' in status {:?}",
+                "Request for quotes {} is {}. Only open requests can take quotes.",
                 self.id, self.status
             )));
         }
@@ -400,7 +411,7 @@ pub fn convert_rfq_to_po(
     Authorizer::check(actor, Permission::WriteDraft, &rfq.company, Some(&rfq.plant))?;
     if rfq.status != RfqStatus::Open {
         return Err(ErpError::Validation(format!(
-            "RFQ '{}' cannot be converted from status {:?}",
+            "Request for quotes {} is {}. Only open requests can become orders.",
             rfq.id, rfq.status
         )));
     }
@@ -529,6 +540,20 @@ pub enum PoStatus {
     Invoiced,
     Closed,
     Cancelled,
+}
+
+impl std::fmt::Display for PoStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Draft => "a draft",
+            Self::Approved => "approved",
+            Self::PartiallyReceived => "partially received",
+            Self::Received => "fully received",
+            Self::Invoiced => "invoiced",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,7 +1136,7 @@ impl PurchaseOrder {
         Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
         if self.status != PoStatus::Draft {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot be approved from status {:?}",
+                "Purchase order {} is {}. Only drafts can be approved.",
                 self.id, self.status
             )));
         }
@@ -1154,7 +1179,7 @@ impl PurchaseOrder {
             PoStatus::Approved | PoStatus::PartiallyReceived => Permission::ApprovePo,
             other => {
                 return Err(ErpError::Validation(format!(
-                    "PO '{}' cannot be updated in status {other:?}",
+                    "Purchase order {} is {other} and cannot be edited.",
                     self.id
                 )));
             }
@@ -1185,16 +1210,14 @@ impl PurchaseOrder {
             PoStatus::Cancelled | PoStatus::Closed | PoStatus::Invoiced | PoStatus::Received
         ) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' is in status {:?} in event store and cannot be updated",
+                "Purchase order {} is {} and cannot be edited.",
                 self.id, store_po.status
             )));
         }
         if store_po.receipts.len() != self.receipts.len() {
             return Err(ErpError::Validation(format!(
-                "stale PO '{}' handle: store has {} receipts, in-memory handle has {}",
-                self.id,
-                store_po.receipts.len(),
-                self.receipts.len()
+                "Receipts on purchase order {} changed. Refresh the order before editing it.",
+                self.id
             )));
         }
 
@@ -1370,13 +1393,13 @@ impl PurchaseOrder {
         Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
         if !matches!(self.status, PoStatus::Draft | PoStatus::Approved) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot be cancelled from status {:?}",
+                "Purchase order {} is {} and cannot be cancelled.",
                 self.id, self.status
             )));
         }
         if self.lines.iter().any(|l| l.received_qty > Decimal::ZERO) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' already has goods receipts and cannot be cancelled",
+                "Purchase order {} already has receipts and cannot be cancelled.",
                 self.id
             )));
         }
@@ -1387,10 +1410,8 @@ impl PurchaseOrder {
             || store_po.lines.iter().any(|l| l.received_qty > Decimal::ZERO)
         {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot be cancelled: event store shows status {:?} with {} receipts",
-                self.id,
-                store_po.status,
-                store_po.receipts.len()
+                "Purchase order {} is {}. Check its receipts before cancelling.",
+                self.id, store_po.status
             )));
         }
         let reason = reason.into();
@@ -1433,13 +1454,13 @@ impl PurchaseOrder {
             PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
         ) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot be rescheduled from status {:?}",
+                "Purchase order {} is {}. Its delivery dates can no longer change.",
                 self.id, self.status
             )));
         }
         if line_dates.is_empty() {
             return Err(ErpError::Validation(format!(
-                "PO '{}' reschedule requires at least one line schedule update",
+                "Choose a new delivery date for at least one line of purchase order {}.",
                 self.id
             )));
         }
@@ -1450,7 +1471,7 @@ impl PurchaseOrder {
             PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
         ) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot be rescheduled: store shows status {:?}",
+                "Purchase order {} is {}. Its delivery dates can no longer change.",
                 self.id, store_po.status
             )));
         }
@@ -1665,7 +1686,7 @@ impl PurchaseOrder {
         ensure_period_writable_for_procure(store, actor, &self.company, req.receipt_date)?;
         if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot receive goods in status {:?}",
+                "Purchase order {} is {}. Receive goods against an open, approved order.",
                 self.id, self.status
             )));
         }
@@ -1754,13 +1775,13 @@ impl PurchaseOrder {
             match ev.event_type.as_str() {
                 "po.cancelled" => {
                     return Err(ErpError::Validation(format!(
-                        "PO '{}' has been cancelled in event store and cannot receive goods",
+                        "Purchase order {} was cancelled. The receipt cannot be posted.",
                         self.id
                     )));
                 }
                 "po.closed" => {
                     return Err(ErpError::Validation(format!(
-                        "PO '{}' has been closed in event store and cannot receive goods",
+                        "Purchase order {} is closed. The receipt cannot be posted.",
                         self.id
                     )));
                 }
@@ -1800,7 +1821,7 @@ impl PurchaseOrder {
                 .unwrap_or(Decimal::ZERO);
             if store_rec != po_line.received_qty {
                 return Err(ErpError::Validation(format!(
-                    "stale PO '{}' handle for line {}: in-memory received_qty ({}) diverges from store ({})",
+                    "Purchase order {}, line {} changed. You saw {} received and the order shows {} now. Refresh before posting a receipt.",
                     self.id, po_line.line_no, po_line.received_qty, store_rec
                 )));
             }
@@ -2070,8 +2091,8 @@ impl PurchaseOrder {
         }
         if !matches!(self.status, PoStatus::Approved | PoStatus::PartiallyReceived) {
             return Err(ErpError::Validation(format!(
-                "PO '{}' cannot apply prepared goods receipt '{}' in status {:?}",
-                self.id, prepared.receipt.gr_id, self.status
+                "Purchase order {} is {}. Receipt {} cannot be posted.",
+                self.id, self.status, prepared.receipt.gr_id
             )));
         }
         if self.receipts.iter().any(|r| r.gr_id == prepared.receipt.gr_id) {
@@ -2312,7 +2333,7 @@ impl PurchaseOrder {
         Authorizer::check(actor, Permission::ApprovePo, &self.company, Some(&self.plant))?;
         if self.status != PoStatus::Invoiced {
             return Err(ErpError::Validation(format!(
-                "PO '{}' must be Invoiced before closing, current status: {:?}",
+                "Purchase order {} is {}. Match the invoice before closing the order.",
                 self.id, self.status
             )));
         }
@@ -2431,7 +2452,7 @@ impl PurchaseOrder {
             break;
         }
         let mut po = po_opt.ok_or_else(|| {
-            ErpError::NotFound(format!("PO '{po_id}' not found in event store"))
+            ErpError::NotFound(format!("Purchase order {po_id} was not found."))
         })?;
 
         let mut is_closed = false;

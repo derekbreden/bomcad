@@ -922,7 +922,7 @@ pub fn reschedule_po(
             PoStatus::Draft | PoStatus::Approved | PoStatus::PartiallyReceived
         ) {
             return Err(ProcureServiceError::Validation(format!(
-                "PO '{}' cannot be rescheduled from status {:?}",
+                "Purchase order {} is {}. Its delivery dates can no longer change.",
                 po.id, po.status
             )));
         }

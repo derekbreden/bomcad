@@ -213,10 +213,7 @@ pub fn apply_approved_repairs(
             prop.status,
             ProposalStatus::Approved | ProposalStatus::Executed
         ) {
-            return Err(ErpError::Validation(format!(
-                "refusing to apply unapproved SAP repair proposal '{}' (status {:?}); human approval is required",
-                prop.id, prop.status
-            )));
+            return Err(crate::proposal_bus::proposal_state_error(&prop.id, prop.status));
         }
     }
 

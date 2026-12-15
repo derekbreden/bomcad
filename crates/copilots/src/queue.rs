@@ -30,6 +30,8 @@ use bomcad_procure::{
 };
 use bomcad_sap_bridge::RescueTransferLeg;
 
+use crate::proposal_bus::proposal_state_error;
+
 pub const AGGREGATE_TYPE: &str = "copilot_proposal";
 pub const EVENT_PROPOSED: &str = "copilot.proposed";
 pub const EVENT_APPROVED: &str = "copilot.approved";
@@ -55,6 +57,17 @@ pub enum ProposalStatus {
     Approved,
     Executed,
     Rejected,
+}
+
+impl From<ProposalStatus> for bomcad_erp_core::contracts::ProposalStatus {
+    fn from(status: ProposalStatus) -> Self {
+        match status {
+            ProposalStatus::PendingApproval => Self::PendingApproval,
+            ProposalStatus::Approved => Self::Approved,
+            ProposalStatus::Rejected => Self::Rejected,
+            ProposalStatus::Executed => Self::Executed,
+        }
+    }
 }
 
 /// Identifies which autonomous ERP copilot synthesized a proposal.
@@ -619,10 +632,7 @@ impl ApprovalQueue {
         verify_human_authority(actor, &proposal, "copilot_approve")?;
 
         if proposal.status != ProposalStatus::PendingApproval {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be approved from status {:?}",
-                proposal.id, proposal.status
-            )));
+            return Err(proposal_state_error(&proposal.id, proposal.status));
         }
 
         let persisted = store.query(&EventFilter {
@@ -632,10 +642,7 @@ impl ApprovalQueue {
         })?;
         let persisted_status = derive_persisted_status(&persisted)?;
         if persisted_status != ProposalStatus::PendingApproval {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be approved from status {:?}",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let now = Utc::now();
@@ -690,10 +697,7 @@ impl ApprovalQueue {
         verify_human_authority(actor, &proposal, "copilot_reject")?;
 
         if proposal.status != ProposalStatus::PendingApproval {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be rejected from status {:?}",
-                proposal.id, proposal.status
-            )));
+            return Err(proposal_state_error(&proposal.id, proposal.status));
         }
 
         let reason = reason.into();
@@ -710,10 +714,7 @@ impl ApprovalQueue {
         })?;
         let persisted_status = derive_persisted_status(&persisted)?;
         if persisted_status != ProposalStatus::PendingApproval {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be rejected from status {:?}",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let now = Utc::now();
@@ -789,10 +790,7 @@ impl ApprovalQueue {
             return Err(ErpError::Validation("proposal already executed".into()));
         }
         if proposal.status != ProposalStatus::Approved {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be executed from status {:?}; human approval is required first",
-                proposal.id, proposal.status
-            )));
+            return Err(proposal_state_error(&proposal.id, proposal.status));
         }
 
         // Atomically claim execution via optimistic concurrency BEFORE running side effects
@@ -807,10 +805,7 @@ impl ApprovalQueue {
             return Err(ErpError::Validation("proposal already executed".into()));
         }
         if persisted_status != ProposalStatus::Approved {
-            return Err(ErpError::Validation(format!(
-                "proposal '{}' cannot be executed from status {:?}; human approval is required first",
-                proposal.id, persisted_status
-            )));
+            return Err(proposal_state_error(&proposal.id, persisted_status));
         }
 
         let expected_ver = persisted.len() as u64;
