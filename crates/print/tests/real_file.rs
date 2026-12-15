@@ -1,5 +1,24 @@
-//! A real Bambu Studio slice (`data/limit_switch.gcode.3mf`, made as `PRINT.md` describes),
-//! checked against the slicer's own metadata inside it.
+//! A real Bambu Studio slice, checked against the slicer's own metadata inside it.
+//!
+//! `data/limit_switch.gcode.3mf` is a real Bambu Studio 02.08.02.61 slice of
+//! `examples/bracket/stl/limit_switch.stl` on a Bambu Lab A1 mini with the stock profiles
+//! `Bambu Lab A1 mini 0.4 nozzle`, `0.20mm Standard @BBL A1M` and `Bambu PLA Basic @BBL A1M`.
+//! The command line does not follow a preset's `inherits` chain (a filament loaded by path comes
+//! out with no density), so each stock preset was first merged with its parents, from the
+//! application's `Resources/profiles/BBL` folder, into one JSON file (child keys win, `inherits`
+//! dropped). Then, with an empty data folder:
+//!
+//! ```sh
+//! BambuStudio --datadir "$PWD/data" \
+//!   --load-settings "machine.json;process.json" --load-filaments "filament.json" \
+//!   --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
+//!   --outputdir "$PWD/out" --export-3mf limit_switch.gcode.3mf limit_switch.stl
+//! ```
+//!
+//! The folders are absolute: with a relative `--outputdir` the slice is written but the 3MF is not.
+//!
+//! (`BambuStudio` is `BambuStudio.app/Contents/MacOS/BambuStudio` on a Mac; it opens no window and
+//! takes about a second.)
 use bomcad_print::{Dialect, Feature, PrintFile, Source, TimeSource};
 use std::path::Path;
 

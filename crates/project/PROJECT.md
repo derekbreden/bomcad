@@ -7,11 +7,10 @@ Every path in every file below is relative to the project root, with `/` separat
 key says otherwise. Lengths are millimetres.
 
 A file that is present but cannot be read (bad TOML, bad JSON, a key of the wrong type, an
-unknown key in `bomcad.toml`) is a problem that names the file, the line and the key. Nothing
-is skipped silently and no default stands in for a file that failed: a `bomcad.toml` that is
-not TOML is not read at all, so nothing it governs is read either (no discovery, no catalog);
-a section of it with a problem (`[parts]`, `[files]`, …) is not read, and neither is what that
-section governs. Everything else is read, and every problem is reported.
+unknown key in `bomcad.toml`) is a problem that names the file, the line and the key. A
+`bomcad.toml` that is not TOML is not read at all, so nothing it governs is read either (no
+discovery, no catalog). A section of it with a problem (`[parts]`, `[files]`, …) is not read, and
+neither is what that section governs. Everything else is read, and every problem is reported.
 
 ## With no `bomcad.toml`
 
@@ -20,7 +19,7 @@ bomcad walks the folder, leaving out hidden entries and the folders tools write 
 ignores is walked too: exported models and sliced files are usually kept out of git, and they
 are what bomcad shows. `[files] include` and `exclude` narrow the walk. Discovery reads names,
 sizes and times only; the one model it opens is a glTF whose units the project does not state,
-and only its JSON (see `[files] units`). A folder of 100,000 files is read in well under a second.
+and only its JSON (see `[files] units`).
 
 | Found | Becomes |
 | --- | --- |
@@ -93,8 +92,8 @@ wherever that file is read (parts, links, thumbnails, the stage, measuring); `[f
 or `[stock] file` that does not exist is a problem.
 
 glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
-saying so. bomcad does not guess: a glTF whose units the project does not state and whose
-contents, read as metres, are more than 10 m long is a problem naming the file. Say what it
+saying so. A glTF whose units the project does not state and whose contents, read as metres, are
+more than 10 m long is a problem naming the file. Say what it
 holds with `units = "mm"` under `[files]`, or on the file's `[scenes]` entry:
 
 ```toml
@@ -182,7 +181,7 @@ the four is kept, of kind `other`, and reported. A `bom` entry naming no part, a
 root that is not a part are each reported with their line. A path that leaves the project is
 reported and left out.
 
-A reader also accepts these spellings, and a writer never writes them:
+These spellings are read too, as the names on the right:
 
 | Accepted | Read as |
 | --- | --- |
@@ -250,8 +249,8 @@ labor_rate = 40     # what an hour of work costs. Not stated: labor is time only
 | `parts[].labor_minutes` | Hands-on minutes to make or put together one, not counting what its `bom` lists. |
 
 A part's unit cost is the `price` divided by the `pack` of its first `buy` entry that has a
-price. A part with none has an unknown cost, never 0: the plan's cost is the sum over the parts that
-have one, `unpriced` counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
+price. A part with none has no known cost: the plan's cost is the sum over the parts that have
+one, `unpriced` counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
 with a unit, such as filament counted in `g`, named by a `bom` line of the part made from it.
 Labor is each part's `labor_minutes` times how many of it the build takes, the product's own
 included; with a `labor_rate`, it is also money. A `buy` entry or `labor_minutes` that is
@@ -327,7 +326,7 @@ excludes reservations and orders still in transit. Balances may come from report
 from purchase lots in `purchases.export.json` and `purchases.md`, and from recorded receipts,
 counts and completions. An allowance under `planning` gives the `root` and `perUnit` needed
 for a build. This stock gives no order lines and no buildable count. bomcad reads these files
-and never changes them.
+and leaves them as they are.
 
 ### Parts lists imported into a `bom`
 
@@ -428,7 +427,7 @@ times alone say nothing after a clone or an unzip:
 3. The two files' times, only when they lie more than 10 minutes apart: a slice older than the
    model fails, a newer one passes.
 
-When none of these decides, the check is `unmeasured` and says why; it never fails on a guess.
+When none of these decides, the check is `unmeasured` and says why.
 A print check says what it found in a plain sentence ("Sliced 11 days before the model last
 changed"); its evidence keeps the measures compared, and a failing one carries the next step as
 `next`: the model file to slice again, and the sliced file to save over.
@@ -439,8 +438,8 @@ model or a sliced file: they are measured in the background after the project op
 and after its files change, one at a time at low priority. Each result is kept by a digest of
 everything it depends on (the check as written, and every file it reads), so a check whose
 inputs have not changed is not measured again, even after the app restarts. Until a check has
-been measured it is `measuring`. A check that could not be measured is reported as that, with
-the reason in words, and is never counted as a pass.
+been measured it is `measuring`. A check that could not be measured is `unmeasured`, with the
+reason in words, and is counted apart from the checks that pass.
 
 ## Changes
 

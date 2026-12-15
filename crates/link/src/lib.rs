@@ -4,6 +4,12 @@
 //! and the app as a JSON object (`{"view": "3d", "name": "bracket", "highlight": ["motor"]}`);
 //! [`parse`] reads a link into that object and [`format`] writes the object back as a link, in
 //! canonical form. Either refuses with a reason a person can act on.
+//!
+//! The cases in `fixtures/links.json` hold every writer of links (this crate, the app, the web
+//! viewer) to one form: each writes a case's `link` (and `direct`) from its `view` byte for byte,
+//! and reads each back to the same `view`. `fixtures/accepted.json` lists other spellings a reader
+//! accepts, with the view each reads to and the canonical link a writer then writes.
+//! `fixtures/refused.json` lists links a reader refuses, with the reason it gives.
 
 use serde_json::{Map, Value, json};
 use std::fmt;

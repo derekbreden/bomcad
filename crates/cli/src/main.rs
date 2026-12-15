@@ -27,7 +27,7 @@ use std::{
 #[command(
     name = "bomcad",
     version,
-    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³.\n\nStart with `bomcad reference`: what bomcad answers, how a project folder is laid out, and the topics it prints in full. Every agent tool is a command of the same name with the same answer."
+    about = "Measure, look at and point into any CAD export. Lengths in mm, volumes in mm³.\n\nStart with `bomcad reference`: what bomcad answers, how a project folder is laid out, and the topics it prints in full. Each CAD tool an AI assistant gets is also a command of the same name, with the same answer."
 )]
 struct Args {
     /// Scene alias from bomcad.toml, or a path. Defaults to BOMCAD_SCENE, then bomcad.toml.

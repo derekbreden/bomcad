@@ -1,5 +1,56 @@
 //! The compact move store: one 16-byte record per move in time order, arcs beside it, and the
-//! index of each layer's first move. `PRINT.md` describes the layout for a renderer.
+//! index of each layer's first move, laid out for a renderer to upload as they are.
+//!
+//! `Toolpath::moves` is a `Vec<Move>` in time order: everything up to time `t` is the prefix
+//! `moves[..toolpath.moves_until(t)]`, found by binary search on `time`.
+//!
+//! One move is 16 bytes, `repr(C)`, little-endian, 4-byte aligned:
+//!
+//! | Offset | Size | Field | Meaning |
+//! | --- | --- | --- | --- |
+//! | 0 | 4 | `time: f32` | Seconds from the start of the print at which the move ends. Non-decreasing. |
+//! | 4 | 6 | `end: [u16; 3]` | End point, X Y Z, in hundredths of a millimetre from `Toolpath::origin`. |
+//! | 10 | 2 | `layer: u16` | 0 before the first layer, then 1, 2, ... |
+//! | 12 | 1 | `width: u8` | Bead width, hundredths of a millimetre (up to 2.55 mm); 0 if the move deposits nothing. |
+//! | 13 | 1 | `height: u8` | Bead height, hundredths of a millimetre; 0 if the move deposits nothing. |
+//! | 14 | 1 | `kind: u8` | Low four bits: the feature (table below). High four bits: the tool, 0 to 15. |
+//! | 15 | 1 | `flags: u8` | Bits below. |
+//!
+//! A move starts where the previous one ends; the first starts at `Toolpath::start` (mm). A point
+//! in millimetres is `origin + end / 100` (`dequantise`); `origin` is a whole number of hundredths,
+//! so the round trip is exact to 0.01 mm. The span along each axis is 655.35 mm; a toolpath wider
+//! than that is refused.
+//!
+//! Feature values: 0 `outer_wall`, 1 `inner_wall`, 2 `infill`, 3 `solid_infill`, 4 `top_surface`,
+//! 5 `bottom_surface`, 6 `bridge`, 7 `overhang`, 8 `support`, 9 `support_interface`,
+//! 10 `skirt_brim`, 11 `prime_tower`, 12 `ironing`, 13 `travel`, 14 `wipe`, 15 `custom`.
+//!
+//! Flags: 1 `EXTRUDE` (deposits filament), 2 `ARC`, 4 `RETRACT`, 8 `UNRETRACT`, 16 `WAIT` (stands
+//! still for its duration), 32 `TOOL_CHANGE` (the first move on a new tool).
+//!
+//! **Arcs.** An arc stays one move. `Toolpath::arcs` holds, in move order, 16 bytes per arc:
+//! `index: u32` (the move), `centre: [f32; 2]` (mm, absolute, not quantised), `sweep: f32`
+//! (radians, counter-clockwise positive; ±2π·n for full turns). The arc runs from the move's start
+//! to its end around the centre through the sweep, with Z rising linearly. Quantising the ends can
+//! leave the start and end radii a few micrometres apart; interpolate the radius along the sweep.
+//!
+//! **Layers.** `Toolpath::layers[n - 1]` is layer `n`: `first: u32` (its first move), `z: f32` (its
+//! top, mm), `height: f32` (its thickness, mm). Layer `n`'s moves run to the next layer's `first`.
+//! `layer_moves(n)`, `layer_at(t)` and `layer_seconds(n)` look these up.
+//!
+//! # Drawing it
+//!
+//! - Upload `moves` as one instance buffer; draw instance `i` as a segment from instance `i - 1`'s
+//!   end (or `start`) to its own end. Moves with `width == 0` are travel, retraction or waits:
+//!   thin lines or nothing.
+//! - For playback at time `t`, draw instances `0..moves_until(t)` whole, and the next one partly:
+//!   the fraction `(t - time[i-1]) / (time[i] - time[i-1])` of its length.
+//! - A layer slider at layer `n` draws instances `0..layer_moves(n).end`.
+//! - Colour by feature or tool from `kind`; by height from `layer` or Z; by speed as the move's
+//!   length over its duration (the average speed the head moved at, including acceleration; the
+//!   commanded feed is not stored); by filament from the tool.
+//! - Flagged `ARC` instances take their shape from `arcs`, looked up by `index` (both are in move
+//!   order).
 use anyhow::{Result, bail};
 use serde::Serialize;
 

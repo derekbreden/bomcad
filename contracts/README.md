@@ -1,39 +1,66 @@
-# Bomcad Platform Contracts
+# HTTP and OData API
 
-This directory holds the generated OpenAPI specification and domain event catalog shared across the Bomcad HTTP server (`crates/server`), CLI/MCP tools, and clients (`web/app/`, `Bomcad.app`, Tauri desktop, iOS/Android mobile, and Paired Remote PWA).
+Every Bomcad server answers HTTP under `/api/`. That covers the desktop app on your own computer
+and a [team server](../deploy/README.md) your company runs. Every route, with what it takes and
+what it returns, is in one OpenAPI 3.1 file:
 
-## Contract Files
+- `GET /api/openapi.json` on any running server.
+- [`openapi.yaml`](./openapi.yaml): the same contract, kept with the source.
 
-| File | Purpose |
-| --- | --- |
-| [`openapi.yaml`](./openapi.yaml) | Generated OpenAPI 3.1.0 specification covering every `/api/*` endpoint, typed request/response envelope, query parameters, `expected_version` optimistic concurrency, and route access rules. |
-| [`events_v2.json`](./events_v2.json) | Canonical `EventEnvelope` schema, GL account code table, and `aggregate_type` / `event_type` catalog across all domains. |
+## Signing in
 
-## Server Invariants
+- **People** sign in with `POST /api/auth/login` (email and password). The reply sets an
+  `HttpOnly` session cookie that later requests carry.
+- **Programs** send `Authorization: Bearer <token>`. An administrator issues tokens for one
+  company with `POST /api/tenants/{tenant}/tokens`, and can limit a token to certain roles,
+  companies and plants.
+  - An agent token (it starts `bca_`) can read and propose changes. A person approves each one.
+- **The desktop app** signs its own window in. A program on the same computer uses a token like
+  anywhere else.
 
-1. **Single Typed Route Table:** Every HTTP endpoint is registered once in `crates/server/src/routes.rs` under `/api/*`, with `/api/status`, `/api/openapi.json`, `/api/auth/*`, `/api/tenants*`, `/api/tenants/{tenant}/events` (SSE), `/api/tenants/{tenant}/odata/*` (OData v4), and signed `/api/webhooks/{provider}` routes.
-2. **Code Is the Contract:** `contracts/openapi.yaml` is generated directly from the Rust handler signatures and route table in `crates/server`. The `contracts_openapi_yaml_matches_route_table` test enforces zero drift between the running server and the committed YAML.
-3. **Database-per-Tenant SQLite WAL:** Every `/api/tenants/{tenant}/*` route resolves to `<workspace>/.bomcad/tenants/{tenant}/workspace.sqlite` (pooled concurrent readers, serialized writer, and atomic in-transaction CQRS tables). Authentication state lives in `<workspace>/.bomcad/auth.sqlite`.
-4. **Fail-Closed Auth & Strict CORS:** Every non-public route verifies a `bomcad_session` `HttpOnly` cookie or `Authorization: Bearer <token>` (`bct_...`, `bcl_...`, or draft-only `bca_...`) through the single access layer in `crates/server/src/caller.rs` and `crates/server/src/gate.rs`.
-5. **Exact Decimal Wire Precision:** Monetary amounts, FX rates, tax rates, and inventory quantities serialize as decimal strings (`^-?\d+(\.\d+)?$`), matching `rust_decimal::serde::str`.
+Without credentials, the server answers only `/api/status`, `/api/openapi.json`, the sign-in routes
+and signed webhooks. A web page served from another origin can call the server only when that
+exact origin is listed in the server's `BOMCAD_CORS_ORIGINS` (comma-separated, no wildcards).
 
-## Regenerating the Contract & TypeScript Types
+## Companies
 
-Regenerate `contracts/openapi.yaml` from the Rust route table:
+Each company's records are under `/api/tenants/{tenant}/…`. `GET /api/tenants` lists the companies
+you can open, and `GET /api/auth/me` says who you are and what you may do in each.
 
-```bash
-BOMCAD_WRITE_OPENAPI=1 cargo test -p bomcad-server --test server_tests contracts_openapi_yaml_matches_route_table
+## Amounts and quantities
+
+Money, exchange rates, tax rates and quantities travel as decimal strings such as `"1234.50"`,
+never as floating-point numbers. What you send is what is recorded, to the last digit.
+
+## Changing a record
+
+A change to an existing record sends the version it read as `expected_version`. If someone changed
+the record since, nothing is written and the reply is `409` with the code `CONCURRENCY_CONFLICT`.
+
+## Replies
+
+Every JSON reply has the same envelope:
+
+```json
+{ "ok": true, "data": { "…": "…" }, "meta": { "request_id": "…", "server_time": "…" } }
 ```
 
-Regenerate `web/app/src/api/generated/schema.d.ts` from `contracts/openapi.yaml`:
-
-```bash
-cd web/app && npm run codegen:openapi
+```json
+{ "ok": false, "error": { "code": "VALIDATION_ERROR", "message": "display_name must not be empty", "request_id": "…", "retryable": false } }
 ```
 
-## Validating Contracts
+- `401`: no one is signed in.
+- `403`: the signed-in caller may not do this.
+- `404`: nothing by that name.
+- `409`: the record changed first.
+- `422`: the request asks for something the rules refuse; `message` says which rule.
 
-```bash
-cargo test -p bomcad-server --test server_tests contracts_openapi_yaml_matches_route_table
-python3 -c 'import json; json.load(open("contracts/events_v2.json")); print("events_v2.json OK")'
-```
+## Live changes, OData and webhooks
+
+- `GET /api/tenants/{tenant}/events` streams Server-Sent Events as a company's records change.
+  [The event catalog](./events_v2.json) lists every kind of event and the fields it carries.
+- `/api/tenants/{tenant}/odata/…` serves a company's records as OData v4 entity sets, for reporting
+  tools that query OData.
+- Payment and bank providers post to `/api/webhooks/{provider}` or to a company's own
+  `/api/tenants/{tenant}/webhooks/{provider}`. A request without the provider's valid signature is
+  refused.

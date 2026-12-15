@@ -3,8 +3,23 @@
 //! Open a `.gcode.3mf` (Bambu Studio, OrcaSlicer) or a plain `.gcode` (those two, PrusaSlicer,
 //! Cura) with [`PrintFile::open`], list its plates, and read one into a [`Toolpath`]: every move
 //! in time order in a compact store, the index of each layer's first move, and a [`Summary`].
-//! A plate is read in one streaming pass straight out of the zip. `PRINT.md` beside this crate
-//! describes the formats, the timing and the store's layout.
+//! A plate is read in one streaming pass straight out of the zip.
+//!
+//! ```no_run
+//! # use bomcad_print::PrintFile;
+//! # fn main() -> anyhow::Result<()> {
+//! # let (path, seconds) = (std::path::Path::new("print.gcode.3mf"), 600.0);
+//! let file = PrintFile::open(path)?;          // lists plates; reads no G-code
+//! let toolpath = file.read(1)?;               // one streaming pass over plate 1
+//! let drawn = toolpath.moves_until(seconds);  // moves[..drawn] have finished
+//! let layer = toolpath.layer_moves(240);      // moves of layer 240
+//! # let _ = (drawn, layer);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! `PRINT.md` beside this crate describes the formats and the timing; `src/store.rs` describes
+//! the store's layout for a renderer.
 use anyhow::{Context, Result};
 use std::{io::BufRead, ops::Range};
 

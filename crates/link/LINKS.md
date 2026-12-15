@@ -1,5 +1,15 @@
 # Links, version 1
 
+```
+https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&highlight=motor
+```
+
+This link opens the part `bracket` in 3D:
+
+- `3d/bracket` names the view and the part.
+- `cam=1,-1,0.6` puts the camera to the right, in front and a little above.
+- `highlight=motor` draws the motor in the selection colour.
+
 A link names one view of one project. A person clicks it and the app opens a tab on that view;
 clicking it again later shows the same view of the files as they are then. An agent hands links
 to a person. A person copies a link out of the app (**Copy Link**) to hand a view back.
@@ -7,19 +17,11 @@ to a person. A person copies a link out of the app (**Copy Link**) to hand a vie
 A link never opens anything by itself, and nothing in it reaches a server: everything after
 `#` stays on the Mac.
 
-```
-https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&highlight=motor
-https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&layer=240
-https://bomcad.com/open#fit/spool-in-bore
-bomcad:3d/cad/assembly.glb?only=carriage,rail*&section=0,15,0:1,0,0
-```
-
-The cases in [`fixtures/links.json`](fixtures/links.json) are the contract: every writer
-produces each case's `link` (and `direct`) from its `view` byte for byte, and every reader reads
-each back to the same `view`. [`fixtures/accepted.json`](fixtures/accepted.json) lists other
-spellings a reader accepts, with the view each reads to and the canonical link a writer then
-writes. [`fixtures/refused.json`](fixtures/refused.json) lists links a reader must refuse, with
-the reason it must give.
+| Link | Opens |
+| --- | --- |
+| `https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&layer=240` | The print of part `BVM-0005` at layer 240, in the project folder `/Volumes/work/bench-valve`. |
+| `https://bomcad.com/open#fit/spool-in-bore` | The fit `spool-in-bore`: where the two parts meet, their clearances and sections, seated and apart. |
+| `bomcad:3d/cad/assembly.glb?only=carriage,rail*&section=0,15,0:1,0,0` | The model file `cad/assembly.glb`, straight in the app. The carriage and every solid whose name starts with `rail` are drawn solid and the rest faint. The plane through (0, 15, 0) cuts it and removes the +X side. |
 
 ## Two carriers, one body
 

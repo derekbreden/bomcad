@@ -2,6 +2,11 @@
 //!
 //! [`GRAMMAR.md`](../GRAMMAR.md) states the grammar. [`compose`] writes typed picks as text,
 //! [`parse`] reads text back, and [`read`] locates each pick on a [`bomcad_scene::Scene`].
+//!
+//! The cases in `fixtures/picks.json` hold every writer of picks (this crate and the web viewer's
+//! `pick-text.js`) to one form: each writes a case's `text` from its `request` byte for byte, and
+//! reads each `text` back. `fixtures/refused.json` lists texts a reader refuses, with the line it
+//! names. Numbers round as JavaScript's `Number.prototype.toFixed(3)` rounds them.
 pub mod format;
 pub mod math;
 pub mod parse;

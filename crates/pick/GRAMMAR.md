@@ -1,5 +1,19 @@
 # Pick grammar, version 1
 
+```
+file: pump-mount.mesh
+solid: bracket
+face: plane · n x=0.000 y=0.000 z=1.000 · thru x=30.000 y=30.000 z=9.000
+```
+
+These three lines are what a 3D view copies when a person clicks the flat face of the sample
+pump mount's bracket that its screws sit on:
+
+- `file:` is the model the click was made on.
+- `solid:` is the part clicked.
+- `face:` is the face itself: flat (`plane`), facing straight up (`n`, its normal, is +Z), and
+  passing through the point clicked, 30 mm, 30 mm and 9 mm from the model's origin.
+
 A pick is a line of text that locates geometry: a straight edge, an arc, a circle, a plane, a
 cylinder, a curved face, a point, a face at a point, or a box. A 3D view writes picks when a
 person clicks geometry and copies; an agent reads them, composes its own, and turns them into
@@ -7,11 +21,6 @@ links that light the same spot in the view.
 
 A pick locates geometry. It does not say what the geometry means: whether a face is a seal, a
 datum or a mistake is a question for whoever reads the pick.
-
-The cases in [`fixtures/picks.json`](fixtures/picks.json) are the contract. Every writer must
-produce each case's `text` from its `request` byte for byte, and every reader must read each
-`text` back. [`fixtures/refused.json`](fixtures/refused.json) lists texts a reader must refuse,
-with the line it must name.
 
 ## Frame and units
 
@@ -23,7 +32,6 @@ is written `P` = `x=N y=N z=N`.
 A writer prints every coordinate and length with exactly three decimals, rounding half away
 from zero on the number's exact binary value (`0.0625` → `0.063`, `-0.0625` → `-0.063`,
 `1.0005` → `1.000` because its binary value lies below the half). `-0.000` is written `0.000`.
-This is what JavaScript's `Number.prototype.toFixed(3)` does.
 
 Angles in a `view:` line are degrees, rounded the same way, then written without trailing zeros
 or a bare point: `-70`, `12.5`, `0`.

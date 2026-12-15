@@ -11,13 +11,13 @@ Lengths are millimetres and volumes cubic millimetres, in the world frame (+Z up
 reply names the file's SHA-256 `digest`. Every command that shows a thing prints the link to it
 instead with `--link` ([links](#links)); `--direct` writes `bomcad:` links.
 
-Every agent tool is a command of the same name with the same answer
+Each CAD tool an AI assistant gets is also a command of the same name, with the same answer
 ([agent tools as commands](#agent-tools-as-commands)): `project`, `parts`, `link`,
 `checks` and `pick read` are commands of their own.
 
-The examples run from the repository root on `examples/bracket/bracket.mesh`, through the
-resident daemon. Most show the `--json` reply, with long arrays cut to their first two entries
-(`… N more`); everything else is the real output.
+The examples measure the bracket sample, `examples/bracket/bracket.mesh` in
+[Bomcad's source](https://github.com/derekbreden/bomcad), from the source folder. Most show the
+`--json` reply, with long arrays cut to their first two entries (`… N more`).
 
 ## Choosing a scene
 
@@ -1118,7 +1118,7 @@ link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pu
 
 ## pick
 
-Pick text: `compose` writes typed picks as text, `link` writes the link that lights the picks (a `3d` view of the text's `file:`, else the default scene, with each line as a `pick`: the link `bomcad link 3d FILE pick=…` writes), `read` is the `pick` tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's `file:` else the default scene (`--printed FILE.stl` reads against a printed STL too, as the pick crate's own reading). `demo` prints one pick of every kind. `--json` prints the reading whole.
+Pick text: `compose` writes typed picks as text, `link` writes the link that lights the picks (a `3d` view of the text's `file:`, else the default scene, with each line as a `pick`: the link `bomcad link 3d FILE pick=…` writes), `read` is the `pick` tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's `file:` else the default scene (`--printed FILE.stl` reads them against a printed STL as well). `demo` prints one pick of every kind. `--json` prints the reading whole.
 
 ```sh
 bomcad --root examples/pump-mount pick read "$(pbpaste)"

@@ -1,15 +1,7 @@
 # Sliced prints
 
-`bomcad-print` reads a sliced file into a toolpath that plays back layer by layer: every move in
-time order in a compact store, the index of each layer's first move, and a summary of layers,
-time and filament.
-
-```rust
-let file = PrintFile::open(path)?;          // lists plates; reads no G-code
-let toolpath = file.read(1)?;               // one streaming pass over plate 1
-let drawn = toolpath.moves_until(seconds);  // moves[..drawn] have finished
-let layer = toolpath.layer_moves(240);      // moves of layer 240
-```
+Bomcad reads a sliced print file into a toolpath that plays back move by move and layer by
+layer, and a summary of its layers, time and filament.
 
 ## Recorded previews
 
@@ -103,7 +95,7 @@ wipes and extruder-only moves do not count. It is attributed to the tool selecte
 
 ## Time
 
-**The total a person sees** (`Summary::seconds`) is the slicer's own: the container's plate
+**The total a person sees** (`seconds`) is the slicer's own: the container's plate
 `prediction`, else the G-code header's total. With neither, it is the playback's length, from
 the marks or, with no marks either, from the planner alone (`seconds_source: planner`, an
 estimate).
@@ -122,7 +114,7 @@ so no later move can change it; it holds a few thousand moves, never the print.
 
 Limits come from `M201`/`M203`/`M204`/`M205` in the G-code, else from the configuration's
 `machine_max_*` lines when they come before the first move, else these neutral defaults
-(`Limits::NEUTRAL`):
+:
 
 | | X | Y | Z | E |
 | --- | --- | --- | --- | --- |
@@ -153,76 +145,32 @@ place.
 
 **Stale marks.** When the container's total and the G-code header's (which the marks count down
 from) differ by more than a minute and 1 %, the G-code was changed after the slicer wrote its
-marks (`Summary::stale_marks`), and the marks describe moves that no longer exist. They do not
+marks (`stale_marks`), and the marks describe moves that no longer exist. They do not
 drive playback; every move keeps the planner's time, and then:
 
 - if the planner's total is within 10 % of the container's, the whole timeline is scaled by that
-  one factor so playback ends exactly at the total shown (`Summary::time_scale`);
+  one factor so playback ends exactly at the total shown (`time_scale`);
 - otherwise the planner's times stand, playback is as long as the planner's total, `seconds` is
-  still the container's, and `Summary::time_disagreement` gives both numbers so the app can say
+  still the container's, and `time_disagreement` gives both numbers so the app can say
   the stated time and the toolpath disagree.
 
-`Summary::planner_seconds` is the planner's own total. `Toolpath::marks` lists every mark with the
-planner's time at it, stale or not; `Toolpath::pins` lists what playback is pinned to.
+`planner_seconds` is the planner's own total, and `marks` lists every mark with the planner's time
+at it, stale or not.
 
-## The move store
+## Playback
 
-`Toolpath::moves` is a `Vec<Move>` in time order: everything up to time `t` is the prefix
-`moves[..toolpath.moves_until(t)]`, found by binary search on `time`.
-
-One move is 16 bytes, `repr(C)`, little-endian, 4-byte aligned:
-
-| Offset | Size | Field | Meaning |
-| --- | --- | --- | --- |
-| 0 | 4 | `time: f32` | Seconds from the start of the print at which the move ends. Non-decreasing. |
-| 4 | 6 | `end: [u16; 3]` | End point, X Y Z, in hundredths of a millimetre from `Toolpath::origin`. |
-| 10 | 2 | `layer: u16` | 0 before the first layer, then 1, 2, ... |
-| 12 | 1 | `width: u8` | Bead width, hundredths of a millimetre (up to 2.55 mm); 0 if the move deposits nothing. |
-| 13 | 1 | `height: u8` | Bead height, hundredths of a millimetre; 0 if the move deposits nothing. |
-| 14 | 1 | `kind: u8` | Low four bits: the feature (table below). High four bits: the tool, 0 to 15. |
-| 15 | 1 | `flags: u8` | Bits below. |
-
-A move starts where the previous one ends; the first starts at `Toolpath::start` (mm). A point
-in millimetres is `origin + end / 100` (`dequantise`); `origin` is a whole number of hundredths,
-so the round trip is exact to 0.01 mm. The span along each axis is 655.35 mm; a toolpath wider
-than that is refused.
-
-Feature values: 0 `outer_wall`, 1 `inner_wall`, 2 `infill`, 3 `solid_infill`, 4 `top_surface`,
-5 `bottom_surface`, 6 `bridge`, 7 `overhang`, 8 `support`, 9 `support_interface`,
-10 `skirt_brim`, 11 `prime_tower`, 12 `ironing`, 13 `travel`, 14 `wipe`, 15 `custom`.
-
-Flags: 1 `EXTRUDE` (deposits filament), 2 `ARC`, 4 `RETRACT`, 8 `UNRETRACT`, 16 `WAIT` (stands
-still for its duration), 32 `TOOL_CHANGE` (the first move on a new tool).
-
-**Arcs.** An arc stays one move. `Toolpath::arcs` holds, in move order, 16 bytes per arc:
-`index: u32` (the move), `centre: [f32; 2]` (mm, absolute, not quantised), `sweep: f32`
-(radians, counter-clockwise positive; ±2π·n for full turns). The arc runs from the move's start
-to its end around the centre through the sweep, with Z rising linearly. Quantising the ends can
-leave the start and end radii a few micrometres apart; interpolate the radius along the sweep.
-
-**Layers.** `Toolpath::layers[n - 1]` is layer `n`: `first: u32` (its first move), `z: f32` (its
-top, mm), `height: f32` (its thickness, mm). Layer `n`'s moves run to the next layer's `first`.
-`layer_moves(n)`, `layer_at(t)` and `layer_seconds(n)` look these up.
-
-### Drawing it
-
-- Upload `moves` as one instance buffer; draw instance `i` as a segment from instance `i - 1`'s
-  end (or `start`) to its own end. Moves with `width == 0` are travel, retraction or waits:
-  thin lines or nothing.
-- For playback at time `t`, draw instances `0..moves_until(t)` whole, and the next one partly:
-  the fraction `(t - time[i-1]) / (time[i] - time[i-1])` of its length.
-- A layer slider at layer `n` draws instances `0..layer_moves(n).end`.
-- Colour by feature or tool from `kind`; by height from `layer` or Z; by speed as the move's
-  length over its duration (the average speed the head moved at, including acceleration; the
-  commanded feed is not stored); by filament from the tool.
-- Flagged `ARC` instances take their shape from `arcs`, looked up by `index` (both are in move
-  order).
+Every move is kept in time order with its end point (to 0.01 mm), its layer, its bead width and
+height, its feature and tool, and whether it extrudes, retracts, waits or changes tool. An arc
+stays one move. Playing back to a moment shows every move finished by then and the part of the
+next one under way, and the layer slider shows everything up to the end of a layer. Moves are
+coloured by feature, tool, height, filament, or speed (the move's length over its duration,
+acceleration included).
 
 ## Summary
 
-`Summary` serialises to the fields `print.summary` returns (`plate`, `plates`, `layers`,
-`seconds`, `filament` with `material`, `grams`, `metres`, `color`, `printer`, `nozzle`,
-`sliced_at`, `features` with `type`, `seconds`, `grams`), plus `dialect`, `slicer`,
+A print's summary gives `plate`, `plates`, `layers`, `seconds`, `filament` (with `material`,
+`grams`, `metres` and `color`), `printer`, `nozzle`, `sliced_at` and `features` (with `type`,
+`seconds` and `grams`), plus `dialect`, `slicer`,
 `stated_layers`, `seconds_source`, `playback_seconds`, `planner_seconds`, `marks`,
 `stale_marks`, `time_scale`, `time_disagreement` (`stated_seconds`, `toolpath_seconds`),
 `first_layer_seconds`, `grams`, `bed`, `build_volume` (the box spanned by the
@@ -233,28 +181,6 @@ stated, else computed from the extruder's moves with the filament's diameter and
 and 1.24 g/cm³ when the file states none). Grams per feature are always computed. Seconds per
 feature are the playback's.
 
-`PrintFile::sliced_from` and each `Plate` are what the slice says it was made from: the slicer
-and version, the container's dates, the objects and their source files, the model parts' sizes
-and CRC-32s, the G-code's MD5 and when it was written into the container.
-
-## Test file
-
-`tests/data/limit_switch.gcode.3mf` is a real Bambu Studio 02.08.02.61 slice of
-`examples/bracket/stl/limit_switch.stl` on a Bambu Lab A1 mini with the stock profiles
-`Bambu Lab A1 mini 0.4 nozzle`, `0.20mm Standard @BBL A1M` and `Bambu PLA Basic @BBL A1M`.
-The command line does not follow a preset's `inherits` chain (a filament loaded by path comes
-out with no density), so each stock preset was first merged with its parents, from the
-application's `Resources/profiles/BBL` folder, into one JSON file (child keys win, `inherits`
-dropped). Then, with an empty data folder:
-
-```sh
-BambuStudio --datadir "$PWD/data" \
-  --load-settings "machine.json;process.json" --load-filaments "filament.json" \
-  --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
-  --outputdir "$PWD/out" --export-3mf limit_switch.gcode.3mf limit_switch.stl
-```
-
-The folders are absolute: with a relative `--outputdir` the slice is written but the 3MF is not.
-
-(`BambuStudio` is `BambuStudio.app/Contents/MacOS/BambuStudio` on a Mac; it opens no window and
-takes about a second.)
+Each plate also says what the slice was made from: the slicer and version, the container's dates,
+the objects and their source files, the model parts' sizes and CRC-32s, the G-code's MD5 and when
+it was written into the container.

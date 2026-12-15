@@ -1,16 +1,20 @@
 # How two parts meet
 
-`bomcad_fit::measure(prepared, a, b, around, meant, options)` measures one fit from the triangles
-of a prepared scene, every time. `a` is the part that moves; `b` is what it sits in or against;
-each is one or more solids (file indices). `around` are other solids `a` must not run into when it
-travels. `meant` is the project's `[[fit]]`: `kind`, `gap`, `pull`, `travel`
-([`PROJECT.md`](../project/PROJECT.md), "Fits"). Lengths are millimetres in the scene's world
+Bomcad measures a fit from the triangles of the model, every time it is asked. A fit has two
+sides:
+
+- `a`: the part that moves.
+- `b`: what it sits in or against.
+
+Each side is one or more solids. `around` names other solids `a` must not run into as it travels.
+What the fit should be comes from the project's `[[fit]]`: `kind`, `gap`, `pull` and `travel`
+([Project folders](../project/PROJECT.md), "Fits"). Lengths are millimetres in the model's world
 frame, +Z up.
 
 ## The two sides
 
 Each side is its solids' own triangles (wound outward), and, when every solid is closed, their
-union as one Manifold solid. Near the other side (the overlap of the two sides' boxes, grown by
+union as one closed solid. Near the other side (the overlap of the two sides' boxes, grown by
 twice the band and 5 mm) the side's outer surface is kept as a mesh with merged vertices and
 outward pseudo-normals, so the distance from a point to it is signed: negative inside. A side
 that is not closed has no volume and its distances are never negative.
@@ -24,20 +28,10 @@ is longer than 1 mm. When that would make more than the budget (200,000 triangle
 sides), the edge grows until it does not. Each vertex is measured against the other side's
 surface; triangles with no vertex within the band are dropped.
 
-`FitReport.meeting_a` (on `a`, measured against `b`) and `meeting_b` (on `b`, measured against
-`a`) are `Patch`es, laid out for upload as they are:
-
-| Field | Per | Type | What |
-| --- | --- | --- | --- |
-| `positions` | vertex | `[f32; 3]` | World millimetres. |
-| `clearance` | vertex | `f32` | Signed distance to the other side, mm; negative inside it. |
-| `indices` | triangle | 3 × `u32` | Into `positions`, wound as the solid's own triangle (outward). |
-| `source` | triangle | `[u32; 2]` | The solid's file index, and its own triangle number. |
-
-Vertices are shared between the pieces of one source triangle, and along a source edge that both
-neighbours split alike; elsewhere two source triangles may meet at a T-junction. The patch lies
-on the solid's own surface: draw it over the solid with a depth offset. `triangles`, `vertices`,
-`area_mm2` and `histogram` are the patch's summary; only these are serialised.
+The meeting region of `a` (measured against `b`) and of `b` (measured against `a`) is each a
+patch. A patch holds every vertex with its signed clearance to the other side, and every triangle
+with the solid and the triangle it came from. The app colours each part's surface by clearance
+from its patch. An answer gives each patch's `triangles`, `vertices`, `area_mm2` and `histogram`.
 
 ## Least clearance
 
@@ -53,7 +47,8 @@ of a 10.1 mm pin in a 10 mm bore, all round. It is also reported along the pull 
 `depth_along_pull_mm`: how far `a` must move along the pull before no measured point of either
 patch lies inside the other side (the farthest exit), which for a pressed pin is its whole
 engagement. When the volume says they cut in but no measured point lies inside (edges crossing
-between vertices), the least is minus the depth along the pull. `Least.from` says which.
+between vertices), the least is minus the depth along the pull. The least clearance's `from`
+says which.
 
 When a side is not closed and no point of the other is found inside it, the least is the
 unsigned surface distance, and the verdict is `unmeasured`: a part wholly inside another has a
@@ -61,7 +56,7 @@ positive surface distance too.
 
 ## Interference volume
 
-The volume of the Manifold intersection of the two sides. Touching and coincident faces leave a
+The volume the two sides share, cut as solids. Touching and coincident faces leave a
 residue of either sign; a volume no larger than the touching area (patch area within 0.0001 mm)
 times 0.0001 mm, or than 1e-6 mm³, is zero. `None`, with `volume_error`, when a side is not
 closed.
@@ -105,15 +100,15 @@ contains the pull and the direction across the gap there (the closest points' di
 its part along the pull; when that is nothing, the way most of the region's normals face across
 the pull). A second, at right angles and also containing the pull, is added unless the region is
 the same all the way round: its normals, in eight sectors around the pull, hold like areas
-(each at least half the mean) and like least clearances (within 0.02 mm or 10%). Each `Section`
+(each at least half the mean) and like least clearances (within 0.02 mm or 10%). Each section
 gives `normal` and `offset_mm` (`normal · p = offset_mm`), the point, and `along` (the pull) and
 `across` as the drawn section's up and right.
 
 ## Histogram
 
 Per patch: area in mm² per bin of the mean clearance of each triangle, at most 40 bins of a
-round width from the lowest clearance to the band. `Histogram::mode` and `lowest` give the bin
-with the most area and the lowest bin with any, which `FitReport::summary` puts in a sentence.
+round width from the lowest clearance to the band. The fit's summary sentence names the bin with
+the most area and the lowest bin with any.
 
 ## Verdict
 
