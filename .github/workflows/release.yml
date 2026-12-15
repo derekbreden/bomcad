@@ -682,6 +682,7 @@ jobs:
           # Installers keep one name across releases, so a link to the latest release never changes.
           if [ "${{ runner.os }}" = "macOS" ]; then
             cp "$bundle_dir/dmg/Bomcad_${version}_aarch64.dmg" "$out_dir/Bomcad-mac.dmg"
+            COPYFILE_DISABLE=1 tar -czf "$out_dir/Bomcad.app.tar.gz" -C "$bundle_dir/macos" Bomcad.app
             sign_status="${MACOS_SIGN_STATUS:-unsigned}"
           elif [ "${{ runner.os }}" = "Windows" ]; then
             cp "$bundle_dir/nsis/Bomcad_${version}_x64-setup.exe" "$out_dir/Bomcad-windows-setup.exe"
@@ -692,6 +693,21 @@ jobs:
           echo "### Desktop Installers (${{ matrix.platform }})" >> "$GITHUB_STEP_SUMMARY"
           echo "- Signing status: **${sign_status}**" >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$out_dir"
+
+      - name: Sign desktop updates
+        shell: bash
+        working-directory: desktop/tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          for file in ../../dist-release/*; do
+            case "$file" in
+              *.app.tar.gz|*.msi|*.exe) npx tauri signer sign --app-version "$version" "$file" > /dev/null ;;
+            esac
+          done
 
       - name: Upload desktop installer artifacts
         uses: actions/upload-artifact@v4
@@ -851,6 +867,14 @@ jobs:
           pattern: bomcad-signing-*
           merge-multiple: true
           path: signing-status
+
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          sparse-checkout: scripts/ci
+
+      - name: Publish update locations and signatures
+        run: python3 source/scripts/ci/update_manifest.py "$GITHUB_REF_NAME" release-assets
 
       - name: Generate SHA256SUMS.txt and release notes
         shell: bash

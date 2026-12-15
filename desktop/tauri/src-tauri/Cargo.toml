@@ -17,6 +17,7 @@ serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-deep-link = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 
 # Standalone Cargo root so root Cargo.toml and Cargo.lock remain untouched.
 [workspace]

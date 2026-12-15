@@ -11,6 +11,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updates;
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,7 +31,7 @@ use tauri_plugin_dialog::DialogExt;
 const LOOPBACK_HOST: &str = "127.0.0.1";
 const EXCHANGE_ENDPOINT: &str = "/api/auth/loopback-exchange";
 const HEALTH_ENDPOINT: &str = "/api/status";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const MAX_DEEP_LINK_LEN: usize = 4096;
 
@@ -689,8 +691,34 @@ fn get_pending_deep_link(state: tauri::State<'_, AppServerState>) -> Option<Stri
     state.take_pending_deep_link()
 }
 
+#[tauri::command]
+fn compose_support_email(url: String) -> Result<(), String> {
+    if !url.starts_with("mailto:derekbreden+bomcad@gmail.com?subject=")
+        || url.len() > 16000
+        || url.chars().any(|c| c.is_control() || c == '"' || c.is_whitespace())
+    {
+        return Err("Invalid support address".into());
+    }
+    #[cfg(target_os = "macos")]
+    let mut opener = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut opener = {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut opener = Command::new("xdg-open");
+    let status = opener.arg(url).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("Could not start the email app".into());
+    }
+    Ok(())
+}
+
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
@@ -722,6 +750,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            compose_support_email,
+            updates::check_for_update,
+            updates::install_update,
             get_local_server_info,
             open_project_folder,
             get_pending_deep_link,
