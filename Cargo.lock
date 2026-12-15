@@ -998,6 +998,7 @@ name = "bomcad-mrp"
 version = "2.4.1"
 dependencies = [
  "bomcad-erp-core",
+ "bomcad-master",
  "bomcad-ops",
  "chrono",
  "proptest",

@@ -39,7 +39,7 @@ fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, day).expect("valid document date")
 }
 
-/// Catalog entry persisted in `state/phase2_state.json` describing each real generated PDF.
+/// Catalog entry persisted in `state/operations.json` describing each real generated PDF.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedPdfDoc {
     pub kind: String,

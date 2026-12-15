@@ -43,10 +43,10 @@ use serde_json::Value;
 
 pub(crate) use helpers::{
     ensure_master_schema, list_all_master, list_all_master_stored, master_routing_to_ops,
-    master_wc_to_ops, parse_planning_segment, pct_points_to_fraction,
+    master_wc_to_ops, parse_planning_segment,
 };
 use helpers::{
-    bom_uses_date_effective_features, is_non_stock_po_category, map_item_to_mrp_part,
+    bom_uses_date_effective_features, is_non_stock_po_category,
     parse_iso_date, parse_pm_outages, parse_quota_items_from_payload,
     select_active_boms_by_parent_plant,
 };
@@ -160,7 +160,7 @@ pub fn hydrate_live_tenant_mrp(
                 let scrap_rate = if effective_qty < Decimal::ZERO {
                     Decimal::ZERO
                 } else {
-                    pct_points_to_fraction(line.component_scrap_pct)
+                    bomcad_mrp::scrap_fraction(line.component_scrap_pct)
                 };
 
                 if use_date_effective {
@@ -207,7 +207,7 @@ pub fn hydrate_live_tenant_mrp(
         if item.plant_mrp.is_empty() {
             let plant = default_plant.clone();
             let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-            let mut part = map_item_to_mrp_part(&item, &plant, &PlantMrpSettings::default(), has_bom);
+            let mut part = MrpPartV2::from_master(&item, &plant, &PlantMrpSettings::default(), has_bom);
             if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                 part.is_phantom = true;
             }
@@ -228,7 +228,7 @@ pub fn hydrate_live_tenant_mrp(
                         .or_insert_with(|| BusinessCalendar::from_code(cal_code, "", plan_year));
                 }
                 let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-                let mut part = map_item_to_mrp_part(&item, &plant, settings, has_bom);
+                let mut part = MrpPartV2::from_master(&item, &plant, settings, has_bom);
                 if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
@@ -247,7 +247,7 @@ pub fn hydrate_live_tenant_mrp(
                     .get(plant.as_str())
                     .cloned()
                     .unwrap_or_default();
-                let mut part = map_item_to_mrp_part(item, plant, &settings, is_parent);
+                let mut part = MrpPartV2::from_master(item, plant, &settings, is_parent);
                 if phantom_children_from_bom.contains(&(pid.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
@@ -964,7 +964,7 @@ pub fn hydrate_live_tenant_mrp(
                 let has_bom = bom_parents_by_plant.contains(&(part_id.clone(), plant.clone()));
                 input
                     .parts
-                    .push(map_item_to_mrp_part(it, plant, &settings, has_bom));
+                    .push(MrpPartV2::from_master(it, plant, &settings, has_bom));
             } else {
                 input.parts.push(MrpPartV2::new(
                     part_id.clone(),

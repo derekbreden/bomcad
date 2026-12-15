@@ -1,4 +1,4 @@
-//! End-to-end integration tests for [`bomcad_volttrack_sim::seed_volttrack_v2_tenant`]:
+//! End-to-end integration tests for [`bomcad_volttrack_sim::seed_volttrack_tenant`]:
 //! proves live SQLite WAL `TenantDb` + `MasterStore` + `StockLedger` + `EventStore` seeding
 //! with zero frozen `state/erp_state.json` files on disk, hydrating cleanly into
 //! `bomcad_mrp::run_mrp_v2` and `bomcad_wire::TenantDbODataProvider`.
@@ -22,8 +22,8 @@ use bomcad_mrp::{
 use bomcad_platform_db::TenantRegistry;
 use bomcad_sales::SalesOrder;
 use bomcad_volttrack_sim::{
-    VOLTTRACK_V2_BREAKDOWN_ORDER_ID, VoltTrackV2SeedConfig, hydrate_volttrack_v2_mrp,
-    seed_volttrack_v2_tenant,
+    VOLTTRACK_BREAKDOWN_ORDER_ID, VoltTrackSeedConfig, hydrate_volttrack_mrp,
+    seed_volttrack_tenant,
 };
 use bomcad_wire::{
     CreateSalesOrderItemRequest, CreateSalesOrderRequest, LiveODataProvider, TenantDbODataProvider,
@@ -55,26 +55,26 @@ fn collect_json_files(root: &Path) -> Vec<String> {
 }
 
 #[test]
-fn volttrack_v2_live_seed_zero_json_hydrates_mrp_v2_aps_and_live_odata() {
+fn tenant_planning_observes_sales_orders_entered_through_odata() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let as_of = NaiveDate::from_ymd_opt(2026, 6, 8).expect("anchor date");
-    let cfg = VoltTrackV2SeedConfig::new(tmp.path())
+    let cfg = VoltTrackSeedConfig::new(tmp.path())
         .with_tenant_slug("volttrack-prod")
         .with_as_of(as_of);
 
-    let summary = seed_volttrack_v2_tenant(&cfg).expect("seed_volttrack_v2_tenant");
+    let summary = seed_volttrack_tenant(&cfg).expect("seed_volttrack_tenant");
 
     // 1. Zero frozen JSON files anywhere under tenant root!
     assert!(summary.zero_frozen_erp_state_json);
     let json_files = collect_json_files(tmp.path());
     assert!(
         json_files.is_empty(),
-        "live v2 tenant seed must produce zero JSON snapshot files on disk, found: {json_files:?}"
+        "live tenant seed must produce zero JSON snapshot files on disk, found: {json_files:?}"
     );
 
     // 2. Re-creating the same tenant slug must be rejected to protect live data.
     assert!(
-        seed_volttrack_v2_tenant(&cfg).is_err(),
+        seed_volttrack_tenant(&cfg).is_err(),
         "re-seeding an existing tenant slug must fail cleanly"
     );
 
@@ -124,7 +124,7 @@ fn volttrack_v2_live_seed_zero_json_hydrates_mrp_v2_aps_and_live_odata() {
     let brk_order = pm_replayed
         .orders()
         .values()
-        .find(|o| o.order_id.as_str() == VOLTTRACK_V2_BREAKDOWN_ORDER_ID)
+        .find(|o| o.order_id.as_str() == VOLTTRACK_BREAKDOWN_ORDER_ID)
         .expect("replayed breakdown order");
     assert_eq!(brk_order.work_center_id.as_str(), "WC-US-FAB");
     assert!(brk_order.status.is_open());
@@ -150,10 +150,10 @@ fn volttrack_v2_live_seed_zero_json_hydrates_mrp_v2_aps_and_live_odata() {
 
     // 6. Hydrate into `bomcad_mrp::run_mrp_v2` + `run_fast_multiplant_mrp_v2` + APS!
     let hydrated_before =
-        hydrate_volttrack_v2_mrp(db.as_ref(), as_of).expect("hydrate_volttrack_v2_mrp");
-    let mrp_before = run_mrp_v2(&hydrated_before.mrp_v2).expect("run_mrp_v2");
+        hydrate_volttrack_mrp(db.as_ref(), as_of).expect("hydrate_volttrack_mrp");
+    let mrp_before = run_mrp_v2(&hydrated_before.planning).expect("run_mrp_v2");
     let fast_before =
-        run_fast_multiplant_mrp_v2(&hydrated_before.mrp_v2).expect("run_fast_multiplant_mrp_v2");
+        run_fast_multiplant_mrp_v2(&hydrated_before.planning).expect("run_fast_multiplant_mrp_v2");
     assert_eq!(fast_before.planned_orders, mrp_before.planned_orders);
 
     // Check strict multi-plant MD04 stock isolation & SOBSL=40 STO propagation.
@@ -265,8 +265,8 @@ fn volttrack_v2_live_seed_zero_json_hydrates_mrp_v2_aps_and_live_odata() {
 
     // Re-hydrate MRP directly from TenantDb: the 5-unit OData SO increases US-01 planned Make qty by +5!
     let hydrated_after =
-        hydrate_volttrack_v2_mrp(db.as_ref(), as_of).expect("re-hydrate after OData SO");
-    let mrp_after = run_mrp_v2(&hydrated_after.mrp_v2).expect("run_mrp_v2 after OData SO");
+        hydrate_volttrack_mrp(db.as_ref(), as_of).expect("re-hydrate after OData SO");
+    let mrp_after = run_mrp_v2(&hydrated_after.planning).expect("run_mrp_v2 after OData SO");
     let after_mcr600_planned: Decimal = mrp_after
         .planned_orders
         .iter()

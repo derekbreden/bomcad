@@ -15,6 +15,7 @@ rust_decimal.workspace = true
 chrono.workspace = true
 rayon.workspace = true
 bomcad-erp-core.workspace = true
+bomcad-master.workspace = true
 bomcad-ops.workspace = true
 
 [dev-dependencies]

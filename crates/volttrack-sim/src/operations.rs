@@ -46,7 +46,7 @@ fn dec(s: &str) -> Decimal {
 }
 
 fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, day).expect("valid phase2 date")
+    NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
 }
 
 fn utc_dt(y: i32, m: u32, day: u32, h: u32, min: u32, s: u32) -> chrono::DateTime<Utc> {
@@ -55,12 +55,8 @@ fn utc_dt(y: i32, m: u32, day: u32, h: u32, min: u32, s: u32) -> chrono::DateTim
         .expect("valid UTC datetime")
 }
 
-// ============================================================================
-// Canonical `state/phase2_state.json` Snapshot Schema
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WmsPhase2Snapshot {
+pub struct WmsSnapshot {
     pub bins: Vec<BinLocation>,
     pub slots: Vec<BinStockSlot>,
     pub occupancies: Vec<BinOccupancy>,
@@ -88,7 +84,7 @@ pub struct MesStationOverlayRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MesPhase2Snapshot {
+pub struct MesSnapshot {
     pub stations: Vec<MesStation>,
     pub dispatch_items: Vec<MesDispatchedItemView>,
     pub clearance_overlays: Vec<MesStationOverlayRecord>,
@@ -99,7 +95,7 @@ pub struct MesPhase2Snapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MaintenancePhase2Snapshot {
+pub struct MaintenanceSnapshot {
     pub equipment: Vec<Equipment>,
     pub meter_readings: Vec<MeterReading>,
     pub pm_plans: Vec<PmPlan>,
@@ -119,26 +115,26 @@ pub struct GeneratedWireFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WirePhase2Snapshot {
+pub struct WireSnapshot {
     pub files: Vec<GeneratedWireFile>,
     pub odata_endpoints: Vec<String>,
 }
 
-/// Complete Phase 2 (Wave 5 & Wave 6) operational snapshot persisted at `<out>/state/phase2_state.json`.
+/// Documents and operations from one simulated fiscal year.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Phase2StateSnapshot {
+pub struct OperationsSnapshot {
     pub schema_version: u32,
     pub workspace_name: String,
     pub fiscal_year: i32,
     pub docs: Vec<GeneratedPdfDoc>,
-    pub wms: WmsPhase2Snapshot,
-    pub mes: MesPhase2Snapshot,
-    pub maintenance: MaintenancePhase2Snapshot,
-    pub wire: WirePhase2Snapshot,
+    pub wms: WmsSnapshot,
+    pub mes: MesSnapshot,
+    pub maintenance: MaintenanceSnapshot,
+    pub wire: WireSnapshot,
 }
 
 /// Live simulation inputs for populating WMS, 3D MES, Plant Maintenance, and Enterprise Wire fixtures.
-pub struct Phase2GenerationInput<'a> {
+pub struct OperationsInput<'a> {
     pub fiscal_year: i32,
     pub po_us_001: &'a PurchaseOrder,
     pub us_invoice_001: &'a TaxInvoice,
@@ -150,49 +146,39 @@ pub struct Phase2GenerationInput<'a> {
     pub festoon_trolley_scene: &'a Scene,
 }
 
-/// Intermediate output before PDF generation attaches `docs` and writes `state/phase2_state.json`.
-pub struct Phase2CoreOutput {
-    pub wms: WmsPhase2Snapshot,
-    pub mes: MesPhase2Snapshot,
-    pub maintenance: MaintenancePhase2Snapshot,
-    pub wire: WirePhase2Snapshot,
-    pub primary_sscc18: String,
-}
-
-/// Populates real WMS, 3D MES, and Plant Maintenance events into `server.sqlite` (`wms.*`, `mes.*`,
-/// `pm.*`) and generates all 8 verified EDI X12 + SAP IDoc files under `<out_dir>/wire/`.
-pub fn populate_wms_mes_pm_and_wire(
+/// The labels on the shipment and its printed documents share the same SSCC.
+pub(crate) fn simulate_operations(
     out_dir: &Path,
     store: &dyn EventStore,
     actor: &Actor,
-    input: &Phase2GenerationInput<'_>,
-) -> Result<Phase2CoreOutput> {
+    input: &OperationsInput<'_>,
+) -> Result<(OperationsSnapshot, String)> {
     let (wms, primary_sscc18) = populate_wms(store, actor, input.fiscal_year)?;
     let mes = populate_mes(store, actor, input)?;
     let maintenance = populate_maintenance(store, actor, input.fiscal_year)?;
     let wire = generate_wire_fixtures(out_dir, input, &primary_sscc18)?;
 
-    Ok(Phase2CoreOutput {
+    let snapshot = OperationsSnapshot {
+        schema_version: 1,
+        workspace_name: "VoltTrack Motion Systems".into(),
+        fiscal_year: input.fiscal_year,
+        docs: Vec::new(),
         wms,
         mes,
         maintenance,
         wire,
-        primary_sscc18,
-    })
+    };
+    Ok((snapshot, primary_sscc18))
 }
 
-/// Persists `<out_dir>/state/phase2_state.json`.
-pub fn write_phase2_state_snapshot(
-    out_dir: &Path,
-    snapshot: &Phase2StateSnapshot,
-) -> Result<()> {
-    let state_dir = out_dir.join("state");
-    fs::create_dir_all(&state_dir).with_context(|| format!("create {}", state_dir.display()))?;
-    let path = state_dir.join("phase2_state.json");
-    let json = serde_json::to_string_pretty(snapshot)
-        .context("serialize state/phase2_state.json")?;
-    fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+impl OperationsSnapshot {
+    pub(crate) fn write(&self, out_dir: &Path) -> Result<()> {
+        let state = out_dir.join("state");
+        fs::create_dir_all(&state).with_context(|| format!("create {}", state.display()))?;
+        let path = state.join("operations.json");
+        let json = serde_json::to_vec_pretty(self).context("serialize operations")?;
+        fs::write(&path, json).with_context(|| format!("write {}", path.display()))
+    }
 }
 
 // ============================================================================
@@ -203,7 +189,7 @@ fn populate_wms(
     store: &dyn EventStore,
     actor: &Actor,
     fy: i32,
-) -> Result<(WmsPhase2Snapshot, String)> {
+) -> Result<(WmsSnapshot, String)> {
     let us_session = ScanSession::new("WMS-US01-FY2026", "US01", "US-01", actor.clone())
         .with_writer_id("volttrack-sim-wms")
         .with_gs1_company_prefix("0614141");
@@ -420,7 +406,7 @@ fn populate_wms(
     )?;
 
     // Pick Wave #1 (`WAVE-US-2026-001`): fulfill SO-US-2026-001 (3x VT-MCR-600-ATEX) -> Pick -> Pack -> Ship SSCC-18!
-    let wave1 = PickWave::new_draft(
+    let customer_shipment = PickWave::new_draft(
         "WAVE-US-2026-001",
         "US01",
         "US-01",
@@ -435,7 +421,7 @@ fn populate_wms(
             Unit::Ea,
         )],
     )?;
-    us_session.create_wave(store, wave1)?;
+    us_session.create_wave(store, customer_shipment)?;
     let (released_w1, _) = us_session.release_wave(store, "WAVE-US-2026-001")?;
     ensure!(
         !released_w1.tasks.is_empty(),
@@ -494,7 +480,7 @@ fn populate_wms(
     )?;
 
     // Pick Wave #2 (`WAVE-US-2026-002`): active released wave for Q1 kit + open SSCC-18 HU ready for live scans!
-    let wave2 = PickWave::new_draft(
+    let kit_pick = PickWave::new_draft(
         "WAVE-US-2026-002",
         "US01",
         "US-01",
@@ -519,7 +505,7 @@ fn populate_wms(
             ),
         ],
     )?;
-    us_session.create_wave(store, wave2)?;
+    us_session.create_wave(store, kit_pick)?;
     let (released_w2, _) = us_session.release_wave(store, "WAVE-US-2026-002")?;
     ensure!(
         released_w2.tasks.len() == 2,
@@ -567,7 +553,7 @@ fn populate_wms(
     }
 
     Ok((
-        WmsPhase2Snapshot {
+        WmsSnapshot {
             bins: all_bins,
             slots: all_slots,
             occupancies: all_occupancies,
@@ -589,8 +575,8 @@ fn populate_wms(
 fn populate_mes(
     store: &dyn EventStore,
     actor: &Actor,
-    input: &Phase2GenerationInput<'_>,
-) -> Result<MesPhase2Snapshot> {
+    input: &OperationsInput<'_>,
+) -> Result<MesSnapshot> {
     let mut mes = MesEngine::new("volttrack-sim-mes");
 
     // 1. Register the 3 required 3D shop-floor kiosk stations across US-01, DE-01, MX-01
@@ -1017,7 +1003,7 @@ fn populate_mes(
         },
     ];
 
-    Ok(MesPhase2Snapshot {
+    Ok(MesSnapshot {
         stations: replayed.stations().values().cloned().collect(),
         dispatch_items,
         clearance_overlays: vec![
@@ -1058,7 +1044,7 @@ fn populate_maintenance(
     store: &dyn EventStore,
     actor: &Actor,
     fy: i32,
-) -> Result<MaintenancePhase2Snapshot> {
+) -> Result<MaintenanceSnapshot> {
     let mut pm_us = MaintenanceRegistry::new("US-01", "volttrack-sim-pm")
         .with_default_currency(Currency::USD);
     pm_us.set_spare_unit_cost("VT-BRUSH-V4", dec("24.50"));
@@ -1258,7 +1244,7 @@ fn populate_maintenance(
         ..Default::default()
     })?;
 
-    Ok(MaintenancePhase2Snapshot {
+    Ok(MaintenanceSnapshot {
         equipment,
         meter_readings,
         pm_plans,
@@ -1274,9 +1260,9 @@ fn populate_maintenance(
 
 fn generate_wire_fixtures(
     out_dir: &Path,
-    input: &Phase2GenerationInput<'_>,
+    input: &OperationsInput<'_>,
     wms_sscc18: &str,
-) -> Result<WirePhase2Snapshot> {
+) -> Result<WireSnapshot> {
     let wire_dir = out_dir.join("wire");
     fs::create_dir_all(&wire_dir).with_context(|| format!("create {}", wire_dir.display()))?;
 
@@ -1823,12 +1809,12 @@ fn generate_wire_fixtures(
         SapIdoc::Invoic02(inv) => inv,
         other => anyhow::bail!("expected INVOIC02 IDoc, got {other:?}"),
     };
-    let rt_invoic = parsed_invoic
+    let received_invoice = parsed_invoic
         .to_tax_invoice(CompanyCode::from("DE01"))
         .context("convert INVOIC02 back to TaxInvoice")?;
     ensure!(
-        rt_invoic.invoice_id == input.de_domestic_invoice.invoice_id
-            && rt_invoic.grand_total == input.de_domestic_invoice.grand_total,
+        received_invoice.invoice_id == input.de_domestic_invoice.invoice_id
+            && received_invoice.grand_total == input.de_domestic_invoice.grand_total,
         "INVOIC02 TaxInvoice round-trip mismatch"
     );
     ensure!(
@@ -1859,7 +1845,7 @@ fn generate_wire_fixtures(
         "/sap/opu/odata4/bomcad/API_MATERIAL_DOCUMENT_SRV/A_MaterialDocumentHeader".into(),
     ];
 
-    Ok(WirePhase2Snapshot {
+    Ok(WireSnapshot {
         files,
         odata_endpoints,
     })

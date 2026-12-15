@@ -43,12 +43,12 @@ use bomcad_erp_core::{
 use bomcad_io::LoadOptions;
 use bomcad_ledger::{RemnantLedger, StockBucket, StockLedger, UnifiedStockPositionView};
 use bomcad_master::{
-    BomRecord, CompanyRecord, ItemKind, ItemRecord, ListQuery, MasterEntity, MasterStore,
-    MrpLotSizing, MrpType as MasterMrpType, PlannedOrderKind as MasterPlannedOrderKind,
-    PlannedOrderRecord, PlannedOrderStatus, PlanningStrategy as MasterPlanningStrategy,
+    BomRecord, CompanyRecord, ItemRecord, ListQuery, MasterEntity, MasterStore,
+    PlannedOrderKind as MasterPlannedOrderKind,
+    PlannedOrderRecord, PlannedOrderStatus,
     PlantMrpSettings, PlantRecord, PurchaseOrderRecord, PurchaseOrderStatus,
     PurchaseRequisitionRecord, PurchaseRequisitionStatus, RoutingRecord, SalesOrderRecord,
-    SalesOrderStatus, SpecialProcurement, StoredEntity, WorkCenterRecord, WorkOrderRecord,
+    SalesOrderStatus, StoredEntity, WorkCenterRecord, WorkOrderRecord,
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mcp::ToolResult;
@@ -57,8 +57,8 @@ use bomcad_mrp::sap_extensions::{
     SourceListEntry,
 };
 use bomcad_mrp::{
-    ApsConfig, DemandSource, DependentReservation, IndependentDemand, LotSizingPolicy,
-    LotSizingRule, MakeOrBuyV2, MrpOutput, MrpPartV2, MrpType, MrpV2Input, PlannedOrder,
+    ApsConfig, DemandSource, DependentReservation, IndependentDemand,
+    MakeOrBuyV2, MrpOutput, MrpPartV2, MrpV2Input, PlannedOrder,
     PlannedOrderKind, PlanningSegment, PlanningStrategy, PlantBomEdge, PlantPartKey,
     PmBreakdownOutage, ScheduledReceipt, SupplySource, build_md07_cockpit,
     filter_mrp_output_by_plant, run_mrp_v2, trace_supply_to_root_demands,
@@ -157,162 +157,6 @@ fn list_all_master_safe<T: MasterEntity>(
         .into_iter()
         .map(|s| s.data)
         .collect())
-}
-
-fn pct_points_to_fraction(pct: Decimal) -> Decimal {
-    if pct <= Decimal::ZERO {
-        Decimal::ZERO
-    } else if pct > Decimal::ONE {
-        (pct / Decimal::from(100)).min(Decimal::new(99, 2))
-    } else {
-        pct
-    }
-}
-
-fn map_master_mrp_type(mt: MasterMrpType, settings: &PlantMrpSettings) -> MrpType {
-    match mt {
-        MasterMrpType::PD => MrpType::Pd,
-        MasterMrpType::VB => MrpType::VbReorderPoint {
-            reorder_point: settings
-                .reorder_point
-                .unwrap_or(settings.safety_stock)
-                .max(Decimal::ZERO),
-        },
-        MasterMrpType::ND => MrpType::NdNoPlanning,
-    }
-}
-
-fn map_master_strategy(st: MasterPlanningStrategy) -> PlanningStrategy {
-    match st {
-        MasterPlanningStrategy::MakeToStock10 => PlanningStrategy::Mts10,
-        MasterPlanningStrategy::MakeToOrder20 => PlanningStrategy::Mto20,
-        MasterPlanningStrategy::PlanningWithFinalAssembly40 => {
-            PlanningStrategy::PlanningWithFinalAssembly40 {
-                backward_days: 10,
-                forward_days: 10,
-            }
-        }
-    }
-}
-
-fn map_master_lot_sizing(settings: &PlantMrpSettings) -> (LotSizingRule, LotSizingPolicy) {
-    match settings.lot_sizing {
-        MrpLotSizing::EX => (LotSizingRule::LotForLot, LotSizingPolicy::LotForLot),
-        MrpLotSizing::FX => {
-            let qty = settings.fixed_lot_size.unwrap_or(Decimal::ONE);
-            if qty > Decimal::ZERO {
-                (
-                    LotSizingRule::FixedOrderQty(qty),
-                    LotSizingPolicy::FixedOrderQty(qty),
-                )
-            } else {
-                (LotSizingRule::LotForLot, LotSizingPolicy::LotForLot)
-            }
-        }
-        MrpLotSizing::PK => {
-            let mult = settings
-                .rounding_value
-                .or(settings.fixed_lot_size)
-                .unwrap_or(Decimal::ONE);
-            if mult > Decimal::ZERO {
-                (
-                    LotSizingRule::PackMultiple(mult),
-                    LotSizingPolicy::PackMultiple(mult),
-                )
-            } else {
-                (LotSizingRule::LotForLot, LotSizingPolicy::LotForLot)
-            }
-        }
-        MrpLotSizing::WB => (LotSizingRule::PeriodOfSupply(5), LotSizingPolicy::WeeklyBucket),
-        MrpLotSizing::MB => (
-            LotSizingRule::PeriodOfSupply(20),
-            LotSizingPolicy::MonthlyBucket,
-        ),
-        MrpLotSizing::HB => {
-            let max_stock = settings
-                .max_stock_level
-                .or(settings.max_lot_size)
-                .filter(|v| *v > Decimal::ZERO);
-            match max_stock {
-                Some(max_stock_level) => (
-                    LotSizingRule::LotForLot,
-                    LotSizingPolicy::ReplenishToMax { max_stock_level },
-                ),
-                None => (LotSizingRule::LotForLot, LotSizingPolicy::LotForLot),
-            }
-        }
-    }
-}
-
-fn build_mrp_part_v2(
-    item: &ItemRecord,
-    plant: &PlantId,
-    settings: &PlantMrpSettings,
-    has_bom_in_plant: bool,
-) -> MrpPartV2 {
-    let make_or_buy = match settings.special_procurement {
-        SpecialProcurement::StoTransfer40 => match &settings.source_plant {
-            Some(src) if src != plant => MakeOrBuyV2::Transfer {
-                source_plant: src.clone(),
-                transit_days: settings.lead_time_days,
-            },
-            _ => MakeOrBuyV2::Buy,
-        },
-        SpecialProcurement::Subcontract30 => MakeOrBuyV2::Buy,
-        SpecialProcurement::Phantom50 => MakeOrBuyV2::Make,
-        SpecialProcurement::None => match item.kind {
-            ItemKind::Manufactured | ItemKind::Phantom => MakeOrBuyV2::Make,
-            ItemKind::Purchased
-            | ItemKind::RawBarStock
-            | ItemKind::Service
-            | ItemKind::NonInventory => {
-                if has_bom_in_plant {
-                    MakeOrBuyV2::Make
-                } else {
-                    MakeOrBuyV2::Buy
-                }
-            }
-        },
-    };
-
-    let (lot_sizing_rule, lot_sizing_policy) = map_master_lot_sizing(settings);
-    let mut part = MrpPartV2::new(
-        item.id.clone(),
-        plant.clone(),
-        make_or_buy,
-        settings.lead_time_days,
-        item.standard_unit_cost_6dp,
-    );
-    part.safety_stock = settings.safety_stock.max(Decimal::ZERO);
-    part.lot_sizing = lot_sizing_rule;
-    part.lot_sizing_policy = Some(lot_sizing_policy);
-    part.rounding_value = settings.rounding_value.filter(|v| *v > Decimal::ZERO);
-    part.mrp_type = map_master_mrp_type(settings.mrp_type, settings);
-    part.mrp_controller = (!settings.mrp_controller.trim().is_empty())
-        .then(|| settings.mrp_controller.trim().to_string());
-    part.planning_strategy = map_master_strategy(settings.planning_strategy);
-    part.min_lot_size = settings.min_lot_size.filter(|v| *v > Decimal::ZERO);
-    part.max_lot_size = settings.max_lot_size.filter(|v| *v > Decimal::ZERO);
-    part.safety_time_days = i64::from(settings.safety_time_days);
-    part.gr_processing_days = i64::from(settings.gr_processing_days);
-    part.planning_time_fence_days = i64::from(settings.planning_time_fence_days);
-    part.assembly_scrap_pct = pct_points_to_fraction(settings.assembly_scrap_pct);
-    part.is_phantom = matches!(item.kind, ItemKind::Phantom)
-        || matches!(settings.special_procurement, SpecialProcurement::Phantom50);
-    part.subcontract_vendor =
-        if matches!(settings.special_procurement, SpecialProcurement::Subcontract30) {
-            settings
-                .preferred_vendor_id
-                .as_ref()
-                .map(|v| v.as_str().to_string())
-                .or_else(|| Some("SUBCONTRACT".to_string()))
-        } else {
-            None
-        };
-    part.discontinuation_date = settings.discontinuation_date;
-    part.followup_part = settings.followup_item_id.clone();
-    part.min_remaining_shelf_life_days = item.min_remaining_shelf_life_days.unwrap_or(0);
-    part
 }
 
 fn parse_planning_segment(raw: Option<&str>) -> PlanningSegment {
@@ -735,7 +579,7 @@ pub(crate) fn hydrate_live_mrp_v2(
                 let scrap_rate = if effective_qty < Decimal::ZERO {
                     Decimal::ZERO
                 } else {
-                    pct_points_to_fraction(line.component_scrap_pct)
+                    bomcad_mrp::scrap_fraction(line.component_scrap_pct)
                 };
                 if use_date_effective {
                     mrp_v2.date_effective_bom.push(DateEffectiveBomEdge {
@@ -779,7 +623,7 @@ pub(crate) fn hydrate_live_mrp_v2(
         if item.plant_mrp.is_empty() {
             let plant = default_plant.clone();
             let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-            let mut part = build_mrp_part_v2(&item, &plant, &PlantMrpSettings::default(), has_bom);
+            let mut part = MrpPartV2::from_master(&item, &plant, &PlantMrpSettings::default(), has_bom);
             if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                 part.is_phantom = true;
             }
@@ -800,7 +644,7 @@ pub(crate) fn hydrate_live_mrp_v2(
                         .or_insert_with(|| BusinessCalendar::from_code(cal_code, "", plan_year));
                 }
                 let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-                let mut part = build_mrp_part_v2(&item, &plant, settings, has_bom);
+                let mut part = MrpPartV2::from_master(&item, &plant, settings, has_bom);
                 if phantom_children_from_bom.contains(&(item.id.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
@@ -819,7 +663,7 @@ pub(crate) fn hydrate_live_mrp_v2(
                     .get(plant.as_str())
                     .cloned()
                     .unwrap_or_default();
-                let mut part = build_mrp_part_v2(item, plant, &settings, is_parent);
+                let mut part = MrpPartV2::from_master(item, plant, &settings, is_parent);
                 if phantom_children_from_bom.contains(&(pid.clone(), plant.clone())) {
                     part.is_phantom = true;
                 }
@@ -1385,7 +1229,7 @@ pub(crate) fn hydrate_live_mrp_v2(
                                 .contains(&(line.part_id.clone(), so.plant.clone()));
                             mrp_v2
                                 .parts
-                                .push(build_mrp_part_v2(it, &so.plant, &settings, has_bom));
+                                .push(MrpPartV2::from_master(it, &so.plant, &settings, has_bom));
                         } else {
                             mrp_v2.parts.push(MrpPartV2::new(
                                 line.part_id.clone(),
@@ -1439,7 +1283,7 @@ pub(crate) fn hydrate_live_mrp_v2(
                         .contains(&(line.item_id.clone(), so.plant_id.clone()));
                     mrp_v2
                         .parts
-                        .push(build_mrp_part_v2(it, &so.plant_id, &settings, has_bom));
+                        .push(MrpPartV2::from_master(it, &so.plant_id, &settings, has_bom));
                 } else {
                     mrp_v2.parts.push(MrpPartV2::new(
                         line.item_id.clone(),

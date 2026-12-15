@@ -71,10 +71,7 @@ use crate::compliance_gen::{
     generate_and_validate_compliance_bundle, mx_seller_tax_info, us_seller_tax_info,
 };
 use crate::docs_gen::{DocsGenerationInput, generate_and_verify_pdf_docs};
-use crate::phase2_gen::{
-    Phase2GenerationInput, Phase2StateSnapshot, populate_wms_mes_pm_and_wire,
-    write_phase2_state_snapshot,
-};
+use crate::operations::{OperationsInput, simulate_operations};
 use crate::sap::generate_sap_federation_and_audit;
 use crate::types::{
     EcoMeshPair, EntityCloseSummary, ErpStateSnapshot, FieldPickSummary, FiscalYearSummary,
@@ -1505,10 +1502,8 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         }
     }
 
-    // ---- PHASE 1: Real 3D CAD `.mesh` Exports, Live CPQ & Native Project Files ----
     let cad = generate_cad_and_project_files(out_dir)?;
 
-    // ---- PHASE 2: Open ACID SqliteWalServerStore & Seed Master Data ----
     let store = SqliteWalServerStore::open(&sqlite_path)
         .with_context(|| format!("open {}", sqlite_path.display()))?;
     let actor = admin_actor();
@@ -4284,9 +4279,6 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
 
     run_month_end_close(&finance, &store, &actor, &fx_table, fy, 12)?;
 
-    // =========================================================================
-    // PHASE 3: Hard Accounting, Subledger & Multi-Currency Group Consolidation Invariants
-    // =========================================================================
     let fy_start = d(fy, 1, 1);
     let fy_end = d(fy, 12, 31);
     let mut entity_summaries = Vec::new();
@@ -4372,9 +4364,6 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         "Expected matched ArAp & RevenueCogs intercompany eliminations in consolidation"
     );
 
-    // =========================================================================
-    // PHASE 4: Build Live MrpInput (verified with live `run_mrp` for MD04 & What-If!)
-    // =========================================================================
     let mrp_input = build_live_mrp_input(&store, fy)?;
     let mrp_output = run_mrp(&mrp_input).context("run live MRP check on generated MrpInput")?;
     ensure!(
@@ -4382,9 +4371,6 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         "MRP run on VoltTrack workspace must produce planned orders for live MD04"
     );
 
-    // =========================================================================
-    // PHASE 5: 7-Country Statutory Compliance Artifacts (17/17 Real Validators)
-    // =========================================================================
     let us_inv_001_for_wire = us_invoices_for_return
         .first()
         .cloned()
@@ -4405,15 +4391,8 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
     )?;
     let compliance_records = compliance_bundle.records;
 
-    // =========================================================================
-    // PHASE 6: SAP S/4HANA + SAP Business One Federation & 6-Category Shadow Audit
-    // =========================================================================
     let sap_audit = generate_sap_federation_and_audit(out_dir, &fx_table)?;
 
-    // =========================================================================
-    // PHASE 6B: Wave 5 & Wave 6 Expansion — WMS, 3D MES, Plant Maintenance,
-    //           Enterprise Wire (EDI X12 + SAP IDocs) & 6 Real Printable PDFs
-    // =========================================================================
     let work_centers_vec: Vec<WorkCenter> = ops.work_centers().values().cloned().collect();
     let routings_vec: Vec<Routing> = ops.routings().values().cloned().collect();
     let po_us_001 = all_pos
@@ -4429,11 +4408,11 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         .find(|r| r.id == RoutingId::new("RTG-US-MCR600"))
         .context("missing RTG-US-MCR600 for traveler PDF")?;
 
-    let phase2_core = populate_wms_mes_pm_and_wire(
+    let (mut operations, shipping_code) = simulate_operations(
         out_dir,
         &store,
         &actor,
-        &Phase2GenerationInput {
+        &OperationsInput {
             fiscal_year: fy,
             po_us_001,
             us_invoice_001: &us_inv_001_for_wire,
@@ -4446,7 +4425,7 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
         },
     )?;
 
-    let generated_pdfs = generate_and_verify_pdf_docs(
+    operations.docs = generate_and_verify_pdf_docs(
         out_dir,
         &store,
         &mut quality,
@@ -4462,37 +4441,24 @@ pub fn run_simulation(config: &SimulationConfig) -> Result<SimulationReport> {
             fr_facturx_invoice: &compliance_bundle.fr_facturx_invoice,
             fr_facturx_xml: &compliance_bundle.fr_facturx_xml,
             fr_seller_config: &compliance_bundle.fr_seller_config,
-            wms_sscc18: &phase2_core.primary_sscc18,
+            wms_sscc18: &shipping_code,
         },
     )?;
 
-    let phase2_snapshot = Phase2StateSnapshot {
-        schema_version: 1,
-        workspace_name: "VoltTrack Motion Systems".into(),
-        fiscal_year: fy,
-        docs: generated_pdfs.clone(),
-        wms: phase2_core.wms,
-        mes: phase2_core.mes,
-        maintenance: phase2_core.maintenance,
-        wire: phase2_core.wire,
-    };
-    write_phase2_state_snapshot(out_dir, &phase2_snapshot)?;
+    operations.write(out_dir)?;
 
-    let pdf_docs_list: Vec<String> = generated_pdfs.iter().map(|d| d.filename.clone()).collect();
-    let wire_files_list: Vec<String> = phase2_snapshot
+    let pdf_docs_list: Vec<String> = operations.docs.iter().map(|d| d.filename.clone()).collect();
+    let wire_files_list: Vec<String> = operations
         .wire
         .files
         .iter()
         .map(|f| f.filename.clone())
         .collect();
-    let wms_bins_count = phase2_snapshot.wms.bins.len();
-    let mes_stations_count = phase2_snapshot.mes.stations.len();
-    let pm_equipment_count = phase2_snapshot.maintenance.equipment.len();
-    let pm_due_orders_count = phase2_snapshot.maintenance.orders.len();
+    let wms_bins_count = operations.wms.bins.len();
+    let mes_stations_count = operations.mes.stations.len();
+    let pm_equipment_count = operations.maintenance.equipment.len();
+    let pm_due_orders_count = operations.maintenance.orders.len();
 
-    // =========================================================================
-    // PHASE 7: Persist Canonical `<out>/state/erp_state.json` (SERVER-API-CONTRACT §3)
-    // =========================================================================
     let total_events = store.latest_seq()? as usize;
     let compliance_passed = compliance_records.iter().filter(|r| r.valid).count();
     let compliance_total = compliance_records.len();

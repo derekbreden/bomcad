@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use bomcad_volttrack_sim::{
-    SimulationConfig, VoltTrackV2SeedConfig, run_simulation, seed_volttrack_v2_tenant,
+    SimulationConfig, VoltTrackSeedConfig, run_simulation, seed_volttrack_tenant,
 };
 use clap::Parser;
 
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
             )
         })?;
     }
-    let v2_summary = seed_volttrack_v2_tenant(&VoltTrackV2SeedConfig::new(data_root))
+    let tenant = seed_volttrack_tenant(&VoltTrackSeedConfig::new(data_root))
         .context("seeding VoltTrack tenant vault under .bomcad/tenants")?;
 
     if cli.json {
@@ -108,7 +108,7 @@ fn main() -> Result<()> {
         report.summary.compliance_passed, report.summary.compliance_total
     );
     println!(
-        "Phase 2 Artifacts: {} PDFs (incl. PDF/A-3b Hybrid) | {} Wire EDI/IDocs | {} WMS bins | {} 3D MES stations | {} PM assets ({} due orders)",
+        "Operations: {} PDFs (incl. PDF/A-3b Hybrid) | {} Wire EDI/IDocs | {} WMS bins | {} 3D MES stations | {} PM assets ({} due orders)",
         report.pdf_docs.len(),
         report.wire_files.len(),
         report.wms_bins_count,
@@ -153,11 +153,11 @@ fn main() -> Result<()> {
         report.mrp_planned_orders_count,
     );
     println!(
-        "V2 Tenant Vault: slug='{}' | profile={} | companies={:?} | events={} | ready for `bomcad serve --workspace {}`",
-        v2_summary.tenant_slug,
-        v2_summary.business_profile,
-        v2_summary.health_stats.companies,
-        v2_summary.health_stats.event_count,
+        "Company: slug='{}' | profile={} | companies={:?} | events={} | ready for `bomcad serve --workspace {}`",
+        tenant.tenant_slug,
+        tenant.business_profile,
+        tenant.health_stats.companies,
+        tenant.health_stats.event_count,
         report.out_dir.display(),
     );
 

@@ -1,20 +1,7 @@
-//! Live v2 Multi-Plant VoltTrack Enterprise Seeder (`TenantDb` + `MasterStore` + `StockLedger` + `EventStore`).
+//! VoltTrack's three plants, loaded into a live company.
 //!
-//! Seeds the complete 3-company (`US01`, `DE01`, `MX01`), 3-plant (`US-01`, `DE-01`, `MX-01`)
-//! VoltTrack Motion Systems digital twin **directly into a live SQLite WAL tenant vault**
-//! (`<root>/tenants/<slug>/workspace.sqlite`) with **zero** frozen `state/erp_state.json` or
-//! `state/phase2_state.json` files on disk.
-//!
-//! Every record is written through canonical live v2 APIs:
-//! - [`TenantRegistry`] / [`TenantDb`] (SQLite WAL vault, CQRS materialized projections, `health_stats()`)
-//! - [`MasterStore`] (`enterprise_mfg` COA template for all 3 legal entities, companies, plants,
-//!   work centers, routings, multi-level BOMs, multi-plant SAP MRP 1–4 items with PIR price breaks,
-//!   vendors, customers, open POs, open SOs, and released WOs)
-//! - [`LedgerService`] / [`StockLedger`] (real `101` goods receipts per company currency with strict
-//!   plant isolation and `ProjectQStock` separation — `0.00` GL reconciliation variance)
-//! - [`PurchaseOrder`], [`SalesOrder`], [`OpsEngine`], [`SourcingCatalog`], [`SalesMasterCatalog`],
-//!   and [`MaintenanceRegistry`] (live event-sourced operational aggregates + active persistent
-//!   `pm.breakdown_reported` work-center outage).
+//! Planning reads the same orders, stock and outages that operators change.
+//! No snapshot files are needed to open the company.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -45,8 +32,8 @@ use bomcad_master::{
     WorkOrderStatus as MasterWorkOrderStatus,
 };
 use bomcad_mrp::{
-    ApsConfig, DemandSource, IndependentDemand, LotSizingRule, MakeOrBuyV2, MrpInput, MrpPartV2,
-    MrpType, MrpV2Input, PlanningSegment, PlanningStrategy, PlantBomEdge, PlantPartKey,
+    ApsConfig, DemandSource, IndependentDemand, MakeOrBuyV2, MrpInput, MrpPartV2,
+    MrpV2Input, PlanningSegment, PlantBomEdge, PlantPartKey,
     PmBreakdownOutage, ScheduledReceipt, SupplySource, hydrate_scenario_from_store,
 };
 use bomcad_ops::{
@@ -66,14 +53,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const V2_SEED_WRITER: &str = "volttrack-v2-seeder";
+const SEED_WRITER: &str = "volttrack-seeder";
 
 /// Canonical breakdown order ID persisted via `pm.breakdown_reported` on `WC-US-FAB`.
-pub const VOLTTRACK_V2_BREAKDOWN_ORDER_ID: &str = "MO-BRK-US01-001";
+pub const VOLTTRACK_BREAKDOWN_ORDER_ID: &str = "MO-BRK-US01-001";
 
-/// Configuration for [`seed_volttrack_v2_tenant`].
+/// Configuration for [`seed_volttrack_tenant`].
 #[derive(Debug, Clone)]
-pub struct VoltTrackV2SeedConfig {
+pub struct VoltTrackSeedConfig {
     /// Registry root directory under which `<root>/tenants/<slug>/workspace.sqlite` is created.
     pub root_dir: PathBuf,
     /// Strict lowercase tenant slug matching `[a-z0-9_-]{1,64}` (defaults to `"volttrack"`).
@@ -83,7 +70,7 @@ pub struct VoltTrackV2SeedConfig {
     pub as_of: NaiveDate,
 }
 
-impl VoltTrackV2SeedConfig {
+impl VoltTrackSeedConfig {
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
@@ -126,7 +113,7 @@ pub struct PlantStockBucketTotals {
 
 /// Entity counts persisted into `MasterStore` and live `TenantDb` event streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoltTrackV2EntityCounts {
+pub struct VoltTrackEntityCounts {
     pub companies: usize,
     pub plants: usize,
     pub coa_accounts: usize,
@@ -145,28 +132,28 @@ pub struct VoltTrackV2EntityCounts {
     pub active_pm_outages: usize,
 }
 
-/// Structured summary returned by [`seed_volttrack_v2_tenant`] and [`seed_volttrack_v2_into_db`].
+/// Structured summary returned by [`seed_volttrack_tenant`] and [`seed_volttrack_into_db`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoltTrackV2SeedSummary {
+pub struct VoltTrackSeedSummary {
     pub tenant_slug: String,
     pub business_profile: String,
     pub as_of: NaiveDate,
     pub db_path: Option<PathBuf>,
-    pub counts: VoltTrackV2EntityCounts,
+    pub counts: VoltTrackEntityCounts,
     /// Per-plant live stock totals keyed by plant ID (`"US-01"`, `"DE-01"`, `"MX-01"`).
     pub stock_by_plant: BTreeMap<String, PlantStockBucketTotals>,
     /// Verified O(1) `TenantDb::health_stats()` snapshot read from the live WAL vault.
     pub health_stats: TenantHealthStats,
     /// Active persistent PM breakdown order ID emitted via `pm.breakdown_reported`.
     pub active_breakdown_order_id: String,
-    /// Verified `true` when zero frozen `erp_state.json` / `phase2_state.json` files exist on disk.
+    /// Verified `true` when zero frozen `erp_state.json` / `operations.json` files exist on disk.
     pub zero_frozen_erp_state_json: bool,
 }
 
 /// Complete live-hydrated multi-plant MRP II + APS state read directly from `TenantDb` + `MasterStore`.
 #[derive(Debug, Clone)]
-pub struct VoltTrackV2HydratedMrp {
-    pub mrp_v2: MrpV2Input,
+pub struct VoltTrackHydratedMrp {
+    pub planning: MrpV2Input,
     pub aps_config: ApsConfig,
     pub pm_outages: Vec<PmBreakdownOutage>,
     pub excluded_q_stock_positions: usize,
@@ -178,7 +165,7 @@ fn dec(s: &str) -> Decimal {
 
 fn seeder_actor() -> Actor {
     Actor {
-        id: "volttrack-v2-controller".into(),
+        id: "volttrack-controller".into(),
         display_name: "VoltTrack Global Operations Controller".into(),
         roles: vec![
             Role::Admin,
@@ -282,35 +269,34 @@ impl EventStore for AsOfStampedStore<'_> {
     }
 }
 
-/// Creates a brand-new isolated VoltTrack v2 tenant vault at `<root>/tenants/<slug>/workspace.sqlite`
+/// Creates a brand-new isolated VoltTrack tenant vault at `<root>/tenants/<slug>/workspace.sqlite`
 /// (SQLite WAL mode) and seeds the complete 3-company (`US01`, `DE01`, `MX01`), 3-plant
 /// (`US-01`, `DE-01`, `MX-01`) enterprise directly through live `TenantDb`, `MasterStore`,
 /// `StockLedger`, and `EventStore` APIs.
 ///
-/// Never creates or depends on frozen `state/erp_state.json` or `state/phase2_state.json` files.
-pub fn seed_volttrack_v2_tenant(cfg: &VoltTrackV2SeedConfig) -> Result<VoltTrackV2SeedSummary> {
+pub fn seed_volttrack_tenant(cfg: &VoltTrackSeedConfig) -> Result<VoltTrackSeedSummary> {
     let registry = TenantRegistry::open(&cfg.root_dir)
         .with_context(|| format!("open TenantRegistry at {}", cfg.root_dir.display()))?;
     let db = registry
         .create_tenant(&cfg.tenant_slug, Some(BusinessProfile::EnterpriseMfg.as_str()))
         .with_context(|| format!("create isolated TenantDb vault '{}'", cfg.tenant_slug))?;
 
-    let mut summary = seed_volttrack_v2_into_db(db.as_ref(), &cfg.tenant_slug, cfg.as_of)?;
+    let mut summary = seed_volttrack_into_db(db.as_ref(), &cfg.tenant_slug, cfg.as_of)?;
     summary.zero_frozen_erp_state_json = !contains_frozen_state_json(&cfg.root_dir)?;
     ensure!(
         summary.zero_frozen_erp_state_json,
-        "v2 tenant seeder must never create frozen erp_state.json or phase2_state.json files"
+        "unexpected simulation snapshot in tenant data"
     );
     Ok(summary)
 }
 
-/// Seeds the complete 3-company, 3-plant VoltTrack v2 enterprise directly into an existing
+/// Seeds the complete 3-company, 3-plant VoltTrack enterprise directly into an existing
 /// [`TenantDb`] handle (file-backed WAL or in-memory).
-pub fn seed_volttrack_v2_into_db(
+pub fn seed_volttrack_into_db(
     db: &TenantDb,
     tenant_slug: &str,
     as_of: NaiveDate,
-) -> Result<VoltTrackV2SeedSummary> {
+) -> Result<VoltTrackSeedSummary> {
     let actor = seeder_actor();
     let store = AsOfStampedStore { inner: db, as_of };
     let profile = BusinessProfile::EnterpriseMfg;
@@ -360,7 +346,7 @@ pub fn seed_volttrack_v2_into_db(
         }
         Ok(())
     })
-    .context("persist VoltTrack v2 master records and enterprise_mfg COA into MasterStore")?;
+    .context("persist VoltTrack master records and enterprise_mfg COA into MasterStore")?;
 
     // Emit canonical `company.created` events into `TenantDb` so `proj_companies` + `known_companies()`
     // stay 100% synchronized in O(1).
@@ -376,7 +362,7 @@ pub fn seed_volttrack_v2_into_db(
                 co.company_code.clone(),
                 None,
                 &actor.id,
-                V2_SEED_WRITER,
+                SEED_WRITER,
                 "company",
                 co.company_code.as_str(),
                 "company.created",
@@ -404,7 +390,7 @@ pub fn seed_volttrack_v2_into_db(
 
     // 3. Live plant-isolated Unrestricted stock AND ProjectQStock via real `101` GRs into `TenantDb`.
     let fx_table = build_seed_fx_table(as_of)?;
-    let ledger_policy = build_v2_ledger_policy(&fx_table);
+    let ledger_policy = build_ledger_policy(&fx_table);
     let stock_receipts = seed_opening_stock_101(&store, &actor, &ledger_policy, as_of)?;
 
     // 4. Live open Purchase Orders (EventStore `po.*` + MasterStore `PurchaseOrderRecord`).
@@ -460,12 +446,12 @@ pub fn seed_volttrack_v2_into_db(
         None => true,
     };
 
-    Ok(VoltTrackV2SeedSummary {
+    Ok(VoltTrackSeedSummary {
         tenant_slug: tenant_slug.to_string(),
         business_profile: profile.as_str().to_string(),
         as_of,
         db_path: db.path().map(Path::to_path_buf),
-        counts: VoltTrackV2EntityCounts {
+        counts: VoltTrackEntityCounts {
             companies: companies.len(),
             plants: plants.len(),
             coa_accounts: coa_accounts_total,
@@ -493,10 +479,10 @@ pub fn seed_volttrack_v2_into_db(
 /// Hydrates a complete multi-plant [`MrpV2Input`] and [`ApsConfig`] directly from live
 /// [`TenantDb`] (`StockLedger`, `po.*`, `so.*`, `pm.*`) and [`MasterStore`] (`ItemRecord`,
 /// `BomRecord`, `WorkCenterRecord`, `RoutingRecord`, `WorkOrderRecord`) with zero frozen JSON files.
-pub fn hydrate_volttrack_v2_mrp(
+pub fn hydrate_volttrack_mrp(
     db: &TenantDb,
     planning_date: NaiveDate,
-) -> Result<VoltTrackV2HydratedMrp> {
+) -> Result<VoltTrackHydratedMrp> {
     let calendar = BusinessCalendar::standard_mon_fri("VOLTTRACK-GLOBAL");
     let items = list_all_master_tenant::<ItemRecord>(db)?;
     let boms = list_all_master_tenant::<BomRecord>(db)?;
@@ -509,8 +495,8 @@ pub fn hydrate_volttrack_v2_mrp(
         .map(|c| (c.company_code.as_str().to_string(), c.base_currency))
         .collect();
 
-    let mut mrp_v2 = MrpV2Input::new(planning_date, calendar.clone());
-    mrp_v2.isolate_wbs_segments = true;
+    let mut planning = MrpV2Input::new(planning_date, calendar.clone());
+    planning.isolate_wbs_segments = true;
 
     // 1. Multi-plant BOM edges from MasterStore.
     let mut bom_parents_by_plant: BTreeSet<(PartId, PlantId)> = BTreeSet::new();
@@ -536,12 +522,8 @@ pub fn hydrate_volttrack_v2_mrp(
                 continue;
             }
             let effective_qty = (line.qty_per / base_qty).normalize();
-            let scrap_rate = if line.component_scrap_pct > Decimal::ONE {
-                line.component_scrap_pct / Decimal::from(100)
-            } else {
-                line.component_scrap_pct.max(Decimal::ZERO)
-            };
-            mrp_v2.plant_bom_edges.push(PlantBomEdge {
+            let scrap_rate = bomcad_mrp::scrap_fraction(line.component_scrap_pct);
+            planning.plant_bom_edges.push(PlantBomEdge {
                 plant: bom.plant_id.clone(),
                 parent: bom.parent_item_id.clone(),
                 child: line.component_item_id.clone(),
@@ -558,15 +540,15 @@ pub fn hydrate_volttrack_v2_mrp(
         for (plant_str, settings) in &item.plant_mrp {
             let plant = PlantId::new(plant_str);
             let has_bom = bom_parents_by_plant.contains(&(item.id.clone(), plant.clone()));
-            mrp_v2
+            planning
                 .parts
-                .push(build_mrp_part_v2(&item, &plant, settings, has_bom));
+                .push(MrpPartV2::from_master(&item, &plant, settings, has_bom));
             registered_part_plants.insert((item.id.clone(), plant));
         }
         items_by_id.insert(item.id.clone(), item);
     }
 
-    for edge in &mrp_v2.plant_bom_edges {
+    for edge in &planning.plant_bom_edges {
         for (pid, is_parent) in [(&edge.parent, true), (&edge.child, false)] {
             if registered_part_plants.insert((pid.clone(), edge.plant.clone())) {
                 if let Some(item) = items_by_id.get(pid) {
@@ -575,14 +557,14 @@ pub fn hydrate_volttrack_v2_mrp(
                         .get(edge.plant.as_str())
                         .cloned()
                         .unwrap_or_default();
-                    mrp_v2.parts.push(build_mrp_part_v2(
+                    planning.parts.push(MrpPartV2::from_master(
                         item,
                         &edge.plant,
                         &settings,
                         is_parent,
                     ));
                 } else {
-                    mrp_v2.parts.push(MrpPartV2::new(
+                    planning.parts.push(MrpPartV2::new(
                         pid.clone(),
                         edge.plant.clone(),
                         if is_parent {
@@ -609,7 +591,7 @@ pub fn hydrate_volttrack_v2_mrp(
             }
             match &pos.key.bucket {
                 StockBucket::Unrestricted => {
-                    *mrp_v2
+                    *planning
                         .plant_initial_stock
                         .entry((pos.key.part_id.clone(), pos.key.plant.clone()))
                         .or_insert(Decimal::ZERO) += pos.on_hand;
@@ -621,7 +603,7 @@ pub fn hydrate_volttrack_v2_mrp(
                         pos.key.plant.clone(),
                         wbs.as_str(),
                     );
-                    *mrp_v2
+                    *planning
                         .segment_initial_stock
                         .entry(seg_key)
                         .or_insert(Decimal::ZERO) += pos.on_hand;
@@ -657,12 +639,12 @@ pub fn hydrate_volttrack_v2_mrp(
                 }
                 let rcpt_id = format!("{}-L{}", po.id, line.line_no);
                 if let Some(ref wbs) = line.wbs_id {
-                    mrp_v2.receipt_segments.insert(
+                    planning.receipt_segments.insert(
                         rcpt_id.clone(),
                         PlanningSegment::ProjectWbs(wbs.as_str().to_string()),
                     );
                 }
-                mrp_v2.scheduled_receipts.push(ScheduledReceipt {
+                planning.scheduled_receipts.push(ScheduledReceipt {
                     id: rcpt_id,
                     part_id: line.part_id.clone(),
                     plant: po.plant.clone(),
@@ -689,12 +671,12 @@ pub fn hydrate_volttrack_v2_mrp(
             continue;
         }
         if let Some(ref wbs) = wo.wbs_id {
-            mrp_v2.receipt_segments.insert(
+            planning.receipt_segments.insert(
                 wo.id.clone(),
                 PlanningSegment::ProjectWbs(wbs.as_str().to_string()),
             );
         }
-        mrp_v2.scheduled_receipts.push(ScheduledReceipt {
+        planning.scheduled_receipts.push(ScheduledReceipt {
             id: wo.id.clone(),
             part_id: wo.item_id.clone(),
             plant: wo.plant_id.clone(),
@@ -727,7 +709,7 @@ pub fn hydrate_volttrack_v2_mrp(
                 if open_qty <= Decimal::ZERO {
                     continue;
                 }
-                mrp_v2.independent_demands.push(IndependentDemand {
+                planning.independent_demands.push(IndependentDemand {
                     id: format!("{}-L{}", so.id, line.line_no),
                     part_id: line.part_id.clone(),
                     plant: so.plant.clone(),
@@ -820,8 +802,8 @@ pub fn hydrate_volttrack_v2_mrp(
     let aps_config =
         ApsConfig::new(work_centers, routings_map, Vec::new()).with_pm_outages(pm_outages.clone());
 
-    Ok(VoltTrackV2HydratedMrp {
-        mrp_v2,
+    Ok(VoltTrackHydratedMrp {
+        planning,
         aps_config,
         pm_outages,
         excluded_q_stock_positions,
@@ -2403,7 +2385,7 @@ fn seed_sourcing_catalog_events(
     ];
 
     for (co, v) in vendors {
-        cat.upsert_vendor(v, &co, None, actor, store, V2_SEED_WRITER)?;
+        cat.upsert_vendor(v, &co, None, actor, store, SEED_WRITER)?;
     }
 
     let pirs: Vec<(CompanyCode, PurchasingInfoRecord)> = vec![
@@ -2652,7 +2634,7 @@ fn seed_sourcing_catalog_events(
 
     let count = pirs.len();
     for (co, pir) in pirs {
-        cat.upsert_pir(pir, &co, None, actor, store, V2_SEED_WRITER)?;
+        cat.upsert_pir(pir, &co, None, actor, store, SEED_WRITER)?;
     }
     Ok(count)
 }
@@ -2692,7 +2674,7 @@ fn seed_sales_catalog_events(
             payment_form: "WIRE".into(),
             buyer_reference: Some("PO-MIDWEST-8821".into()),
             credit_limit: Money::new(dec("1500000.00"), Currency::USD),
-            price_list_id: "PL-US-V2".into(),
+            price_list_id: "PL-US".into(),
             negotiated_discount_pct: Decimal::ZERO,
             active: true,
         },
@@ -2722,7 +2704,7 @@ fn seed_sales_catalog_events(
             payment_form: "03".into(),
             buyer_reference: Some("PORT-TACOMA-PO-2026".into()),
             credit_limit: Money::new(dec("3000000.00"), Currency::USD),
-            price_list_id: "PL-US-V2".into(),
+            price_list_id: "PL-US".into(),
             negotiated_discount_pct: Decimal::ZERO,
             active: true,
         },
@@ -2752,7 +2734,7 @@ fn seed_sales_catalog_events(
             payment_form: "58".into(),
             buyer_reference: Some("991-12345-67".into()),
             credit_limit: Money::new(dec("1200000.00"), Currency::EUR),
-            price_list_id: "PL-DE-V2".into(),
+            price_list_id: "PL-DE".into(),
             negotiated_discount_pct: Decimal::ZERO,
             active: true,
         },
@@ -2782,16 +2764,16 @@ fn seed_sales_catalog_events(
             payment_form: "03".into(),
             buyer_reference: Some("G03".into()),
             credit_limit: Money::new(dec("20000000.00"), Currency::MXN),
-            price_list_id: "PL-MX-V2".into(),
+            price_list_id: "PL-MX".into(),
             negotiated_discount_pct: Decimal::ZERO,
             active: true,
         },
     ];
     for c in customers {
-        sales.upsert_customer(c, actor, store, V2_SEED_WRITER)?;
+        sales.upsert_customer(c, actor, store, SEED_WRITER)?;
     }
 
-    let mut pl_us = PriceList::new("PL-US-V2", "US01 Industrial Motion Price List", Currency::USD);
+    let mut pl_us = PriceList::new("PL-US", "US01 Industrial Motion Price List", Currency::USD);
     pl_us.valid_from = Some(eff);
     pl_us.add_entry(PriceListEntry {
         part_id: PartId::from("VT-MCR-600-ATEX"),
@@ -2826,9 +2808,9 @@ fn seed_sales_catalog_events(
         valid_from: Some(eff),
         valid_to: None,
     })?;
-    sales.upsert_price_list(pl_us, &CompanyCode::new("US01"), actor, store, V2_SEED_WRITER)?;
+    sales.upsert_price_list(pl_us, &CompanyCode::new("US01"), actor, store, SEED_WRITER)?;
 
-    let mut pl_de = PriceList::new("PL-DE-V2", "DE01 Europe Conductor Rail Price List", Currency::EUR);
+    let mut pl_de = PriceList::new("PL-DE", "DE01 Europe Conductor Rail Price List", Currency::EUR);
     pl_de.valid_from = Some(eff);
     pl_de.add_entry(PriceListEntry {
         part_id: PartId::from("VT-CR-4P-400A"),
@@ -2842,9 +2824,9 @@ fn seed_sales_catalog_events(
         max_discount_pct: dec("10.00"),
         commodity_code: Some("26121600".into()),
     })?;
-    sales.upsert_price_list(pl_de, &CompanyCode::new("DE01"), actor, store, V2_SEED_WRITER)?;
+    sales.upsert_price_list(pl_de, &CompanyCode::new("DE01"), actor, store, SEED_WRITER)?;
 
-    let mut pl_mx = PriceList::new("PL-MX-V2", "MX01 Monterrey Festoon Price List", Currency::MXN);
+    let mut pl_mx = PriceList::new("PL-MX", "MX01 Monterrey Festoon Price List", Currency::MXN);
     pl_mx.valid_from = Some(eff);
     pl_mx.add_entry(PriceListEntry {
         part_id: PartId::from("VT-FESTOON-TROLLEY"),
@@ -2858,7 +2840,7 @@ fn seed_sales_catalog_events(
         max_discount_pct: dec("10.00"),
         commodity_code: Some("26121600".into()),
     })?;
-    sales.upsert_price_list(pl_mx, &CompanyCode::new("MX01"), actor, store, V2_SEED_WRITER)?;
+    sales.upsert_price_list(pl_mx, &CompanyCode::new("MX01"), actor, store, SEED_WRITER)?;
 
     Ok(())
 }
@@ -2874,9 +2856,9 @@ fn build_seed_fx_table(as_of: NaiveDate) -> Result<FxTable> {
     Ok(fx)
 }
 
-fn build_v2_ledger_policy(fx_table: &FxTable) -> LedgerPolicy {
+fn build_ledger_policy(fx_table: &FxTable) -> LedgerPolicy {
     let mut policy = LedgerPolicy::new(Currency::USD)
-        .with_writer(V2_SEED_WRITER)
+        .with_writer(SEED_WRITER)
         .with_company_currency("US01", Currency::USD)
         .with_company_currency("DE01", Currency::EUR)
         .with_company_currency("MX01", Currency::MXN);
@@ -2975,7 +2957,7 @@ fn seed_opening_stock_101(
             Qty::new(dec(line.qty), line.unit),
             dec(line.unit_cost),
             gr_date,
-            format!("GR-V2-OPEN-{}-{:02}", line.plant, idx + 1),
+            format!("GR-OPEN-{}-{:02}", line.plant, idx + 1),
         )
         .with_lot(line.lot);
         if let Some(wbs_str) = line.wbs {
@@ -3175,10 +3157,10 @@ fn seed_open_purchase_orders(
             spec.lines,
             actor,
             store,
-            V2_SEED_WRITER,
+            SEED_WRITER,
         )
         .with_context(|| format!("draft PO {}", spec.id))?;
-        po.approve(actor, store, V2_SEED_WRITER)
+        po.approve(actor, store, SEED_WRITER)
             .with_context(|| format!("approve PO {}", spec.id))?;
 
         let master_rec = PurchaseOrderRecord {
@@ -3389,7 +3371,7 @@ fn seed_open_sales_orders(
             None,
             actor,
             store,
-            V2_SEED_WRITER,
+            SEED_WRITER,
         )
         .with_context(|| format!("create live SalesOrder {}", spec.id))?;
 
@@ -3429,7 +3411,7 @@ fn seed_open_work_orders(
     let cal_us = BusinessCalendar::standard_mon_fri("US-01");
     let cal_de = BusinessCalendar::standard_mon_fri("DE-01");
     let cal_mx = BusinessCalendar::standard_mon_fri("MX-01");
-    let mut ops = OpsEngine::new(V2_SEED_WRITER);
+    let mut ops = OpsEngine::new(SEED_WRITER);
 
     for wc in [
         WorkCenter::new("WC-US-FAB", PlantId::new("US-01"), "Omaha Drum & Bracket Weld Cell", WorkCenterKind::Cnc, 480, dec("78.00"), dec("45.00"), cal_us.clone()).with_currency(Currency::USD),
@@ -3601,12 +3583,12 @@ fn seed_pm_and_breakdown(
     actor: &Actor,
     as_of: NaiveDate,
 ) -> Result<(usize, String)> {
-    let mut pm_us = MaintenanceRegistry::new("US-01", V2_SEED_WRITER)
+    let mut pm_us = MaintenanceRegistry::new("US-01", SEED_WRITER)
         .with_default_currency(Currency::USD);
     pm_us.set_spare_unit_cost("VT-BRUSH-V4", dec("23.50"));
     pm_us.set_spare_unit_cost("VT-CABLE-400V", dec("19.50"));
 
-    let mut pm_de = MaintenanceRegistry::new("DE-01", V2_SEED_WRITER)
+    let mut pm_de = MaintenanceRegistry::new("DE-01", SEED_WRITER)
         .with_default_currency(Currency::EUR);
     pm_de.set_spare_unit_cost("VT-BRUSH-V4", dec("21.50"));
 
@@ -3669,7 +3651,7 @@ fn seed_pm_and_breakdown(
             store,
             actor,
             ReportBreakdownInput {
-                order_id: Some(MaintenanceOrderId::new(VOLTTRACK_V2_BREAKDOWN_ORDER_ID)),
+                order_id: Some(MaintenanceOrderId::new(VOLTTRACK_BREAKDOWN_ORDER_ID)),
                 equipment_id: EquipmentId::new("EQ-CNC-US01"),
                 reported_date: as_of,
                 estimated_repair_end: as_of + Duration::days(4),
@@ -3781,7 +3763,7 @@ fn contains_frozen_state_json(dir: &Path) -> Result<bool> {
             if path.is_dir() {
                 stack.push(path);
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && matches!(name, "erp_state.json" | "phase2_state.json")
+                && matches!(name, "erp_state.json" | "operations.json")
             {
                 return Ok(true);
             }
@@ -3818,137 +3800,6 @@ fn list_all_master_tenant<T: MasterEntity>(db: &TenantDb) -> Result<Vec<T>> {
     Ok(out)
 }
 
-fn map_master_mrp_type(mt: MasterMrpType, settings: &PlantMrpSettings) -> MrpType {
-    match mt {
-        MasterMrpType::PD => MrpType::Pd,
-        MasterMrpType::VB => MrpType::VbReorderPoint {
-            reorder_point: settings.safety_stock.max(Decimal::ZERO),
-        },
-        MasterMrpType::ND => MrpType::NdNoPlanning,
-    }
-}
-
-fn map_master_strategy(st: MasterPlanningStrategy) -> PlanningStrategy {
-    match st {
-        MasterPlanningStrategy::MakeToStock10 => PlanningStrategy::Mts10,
-        MasterPlanningStrategy::MakeToOrder20 => PlanningStrategy::Mto20,
-        MasterPlanningStrategy::PlanningWithFinalAssembly40 => {
-            PlanningStrategy::PlanningWithFinalAssembly40 {
-                backward_days: 10,
-                forward_days: 10,
-            }
-        }
-    }
-}
-
-fn map_master_lot_sizing(settings: &PlantMrpSettings) -> LotSizingRule {
-    match settings.lot_sizing {
-        MrpLotSizing::EX => LotSizingRule::LotForLot,
-        MrpLotSizing::FX => {
-            let qty = settings.fixed_lot_size.unwrap_or(Decimal::ONE);
-            if qty > Decimal::ZERO {
-                LotSizingRule::FixedOrderQty(qty)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-        MrpLotSizing::PK => {
-            let mult = settings
-                .rounding_value
-                .or(settings.fixed_lot_size)
-                .unwrap_or(Decimal::ONE);
-            if mult > Decimal::ZERO {
-                LotSizingRule::PackMultiple(mult)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-        MrpLotSizing::WB => LotSizingRule::PeriodOfSupply(5),
-        MrpLotSizing::MB => LotSizingRule::PeriodOfSupply(20),
-        MrpLotSizing::HB => {
-            if let Some(max_lot) = settings.max_lot_size.filter(|v| *v > Decimal::ZERO) {
-                LotSizingRule::FixedOrderQty(max_lot)
-            } else {
-                LotSizingRule::LotForLot
-            }
-        }
-    }
-}
-
-fn build_mrp_part_v2(
-    item: &ItemRecord,
-    plant: &PlantId,
-    settings: &PlantMrpSettings,
-    has_bom_in_plant: bool,
-) -> MrpPartV2 {
-    let make_or_buy = match settings.special_procurement {
-        SpecialProcurement::StoTransfer40 => {
-            if let Some(ref src) = settings.source_plant {
-                MakeOrBuyV2::Transfer {
-                    source_plant: src.clone(),
-                    transit_days: settings.lead_time_days,
-                }
-            } else {
-                MakeOrBuyV2::Buy
-            }
-        }
-        SpecialProcurement::Subcontract30 => MakeOrBuyV2::Buy,
-        SpecialProcurement::Phantom50 => MakeOrBuyV2::Make,
-        SpecialProcurement::None => match item.kind {
-            ItemKind::Manufactured | ItemKind::Phantom => MakeOrBuyV2::Make,
-            ItemKind::Purchased
-            | ItemKind::RawBarStock
-            | ItemKind::Service
-            | ItemKind::NonInventory => {
-                if has_bom_in_plant {
-                    MakeOrBuyV2::Make
-                } else {
-                    MakeOrBuyV2::Buy
-                }
-            }
-        },
-    };
-
-    let mut part = MrpPartV2::new(
-        item.id.clone(),
-        plant.clone(),
-        make_or_buy,
-        settings.lead_time_days,
-        item.standard_unit_cost_6dp,
-    );
-    part.safety_stock = settings.safety_stock;
-    part.lot_sizing = map_master_lot_sizing(settings);
-    part.mrp_type = map_master_mrp_type(settings.mrp_type, settings);
-    part.mrp_controller = (!settings.mrp_controller.trim().is_empty())
-        .then(|| settings.mrp_controller.trim().to_string());
-    part.planning_strategy = map_master_strategy(settings.planning_strategy);
-    part.min_lot_size = settings.min_lot_size;
-    part.max_lot_size = settings.max_lot_size;
-    part.safety_time_days = i64::from(settings.safety_time_days);
-    part.gr_processing_days = i64::from(settings.gr_processing_days);
-    part.planning_time_fence_days = i64::from(settings.planning_time_fence_days);
-    part.assembly_scrap_pct = if settings.assembly_scrap_pct > Decimal::ONE {
-        settings.assembly_scrap_pct / Decimal::from(100)
-    } else {
-        settings.assembly_scrap_pct.max(Decimal::ZERO)
-    };
-    part.is_phantom = matches!(item.kind, ItemKind::Phantom)
-        || matches!(settings.special_procurement, SpecialProcurement::Phantom50);
-    part.subcontract_vendor =
-        if matches!(settings.special_procurement, SpecialProcurement::Subcontract30) {
-            settings
-                .preferred_vendor_id
-                .as_ref()
-                .map(|v| v.as_str().to_string())
-                .or_else(|| Some("SUBCONTRACT".to_string()))
-        } else {
-            None
-        };
-    part.discontinuation_date = settings.discontinuation_date;
-    part.followup_part = settings.followup_item_id.clone();
-    part
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -3962,14 +3813,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seed_volttrack_v2_tenant_hydrates_mrp_v2_and_odata_with_zero_frozen_json() {
+    fn seed_volttrack_tenant_supplies_planning_and_odata_without_snapshots() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let as_of = NaiveDate::from_ymd_opt(2026, 6, 8).expect("valid anchor date");
-        let cfg = VoltTrackV2SeedConfig::new(tmp.path())
+        let cfg = VoltTrackSeedConfig::new(tmp.path())
             .with_tenant_slug("volttrack")
             .with_as_of(as_of);
 
-        let summary = seed_volttrack_v2_tenant(&cfg).expect("seed_volttrack_v2_tenant");
+        let summary = seed_volttrack_tenant(&cfg).expect("seed_volttrack_tenant");
 
         // 1. Verify isolated `<root>/tenants/<slug>/workspace.sqlite` WAL vault & ZERO frozen JSON!
         let expected_db = tmp
@@ -3988,7 +3839,7 @@ mod tests {
         );
         assert!(
             !contains_frozen_state_json(tmp.path()).expect("scan tmp"),
-            "no erp_state.json or phase2_state.json may exist anywhere under tenant root"
+            "no erp_state.json or operations.json may exist anywhere under tenant root"
         );
 
         // 2. Verify O(1) health_stats and entity counts.
@@ -4035,7 +3886,7 @@ mod tests {
         assert_eq!(summary.counts.active_pm_outages, 1);
         assert_eq!(
             summary.active_breakdown_order_id,
-            VOLTTRACK_V2_BREAKDOWN_ORDER_ID
+            VOLTTRACK_BREAKDOWN_ORDER_ID
         );
 
         // 3. Verify strict per-plant unrestricted vs ProjectQStock totals and 0.00 GL variance.
@@ -4106,8 +3957,8 @@ mod tests {
         );
 
         // 5. Hydrate live into `bomcad_mrp::run_mrp_v2` + `run_fast_multiplant_mrp_v2` + APS!
-        let hydrated = hydrate_volttrack_v2_mrp(db.as_ref(), as_of)
-            .expect("hydrate_volttrack_v2_mrp");
+        let hydrated = hydrate_volttrack_mrp(db.as_ref(), as_of)
+            .expect("hydrate_volttrack_mrp");
         assert_eq!(hydrated.excluded_q_stock_positions, 4);
         assert_eq!(
             hydrated.pm_outages.len(),
@@ -4116,13 +3967,13 @@ mod tests {
         );
         assert_eq!(
             hydrated.pm_outages[0].order_id,
-            VOLTTRACK_V2_BREAKDOWN_ORDER_ID
+            VOLTTRACK_BREAKDOWN_ORDER_ID
         );
         assert_eq!(hydrated.pm_outages[0].work_center_id.as_str(), "WC-US-FAB");
         assert!(hydrated.pm_outages[0].is_breakdown);
 
-        let mrp_out = run_mrp_v2(&hydrated.mrp_v2).expect("run_mrp_v2 on live VoltTrack v2 tenant");
-        let fast_out = run_fast_multiplant_mrp_v2(&hydrated.mrp_v2)
+        let mrp_out = run_mrp_v2(&hydrated.planning).expect("run_mrp_v2 on live VoltTrack tenant");
+        let fast_out = run_fast_multiplant_mrp_v2(&hydrated.planning)
             .expect("run_fast_multiplant_mrp_v2 parity");
         assert_eq!(
             fast_out.planned_orders, mrp_out.planned_orders,
@@ -4289,20 +4140,20 @@ mod tests {
     }
 
     #[test]
-    fn seed_volttrack_v2_into_in_memory_db_supports_default_today_anchor() {
+    fn seed_volttrack_into_in_memory_db_supports_default_today_anchor() {
         let db = TenantDb::open_in_memory().expect("open in-memory TenantDb");
         let today = Utc::now().date_naive();
         let summary =
-            seed_volttrack_v2_into_db(&db, "volttrack-mem", today).expect("seed in-memory");
+            seed_volttrack_into_db(&db, "volttrack-mem", today).expect("seed in-memory");
         assert_eq!(summary.tenant_slug, "volttrack-mem");
         assert!(summary.zero_frozen_erp_state_json);
         assert_eq!(summary.counts.companies, 3);
         assert_eq!(summary.counts.plants, 3);
         assert_eq!(summary.counts.active_pm_outages, 1);
 
-        let hydrated = hydrate_volttrack_v2_mrp(&db, today).expect("hydrate today");
+        let hydrated = hydrate_volttrack_mrp(&db, today).expect("hydrate today");
         assert_eq!(hydrated.pm_outages.len(), 1);
-        let mrp = run_mrp_v2(&hydrated.mrp_v2).expect("run_mrp_v2 today");
+        let mrp = run_mrp_v2(&hydrated.planning).expect("run_mrp_v2 today");
         assert!(!mrp.planned_orders.is_empty());
     }
 }

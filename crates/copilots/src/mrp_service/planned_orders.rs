@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use crate::mrp_hydration::{
     HydratedTenantMrp, hydrate_live_tenant_mrp, master_routing_to_ops, master_wc_to_ops,
-    parse_planning_segment, pct_points_to_fraction,
+    parse_planning_segment,
 };
 use crate::service::resolve_company_code;
 
@@ -262,7 +262,7 @@ fn explode_wo_component_reservations(
                 {
                     continue;
                 }
-                let scrap_factor = Decimal::ONE + pct_points_to_fraction(line.component_scrap_pct);
+                let scrap_factor = Decimal::ONE + bomcad_mrp::scrap_fraction(line.component_scrap_pct);
                 let line_qty = ((line.qty_per / base_qty) * scrap_factor * parent_qty).normalize();
                 if line_qty <= Decimal::ZERO {
                     continue;
@@ -371,7 +371,7 @@ fn build_wo_components_from_active_bom(
             {
                 continue;
             }
-            let scrap_factor = Decimal::ONE + pct_points_to_fraction(line.component_scrap_pct);
+            let scrap_factor = Decimal::ONE + bomcad_mrp::scrap_fraction(line.component_scrap_pct);
             let line_qty = ((line.qty_per / base_qty) * scrap_factor * parent_qty)
                 .round_dp(6)
                 .normalize();

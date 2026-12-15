@@ -9,6 +9,8 @@ pub mod engine;
 pub mod fast_engine;
 pub mod md07;
 pub mod model;
+mod plant;
+pub use plant::scrap_fraction;
 pub mod sap_extensions;
 pub mod what_if;
 

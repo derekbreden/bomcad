@@ -16,7 +16,7 @@ use bomcad_mes::{MesEngine, StationId};
 use bomcad_mrp::run_mrp;
 use bomcad_sap_bridge::AnomalyCategory;
 use bomcad_volttrack_sim::{
-    ErpStateSnapshot, Phase2StateSnapshot, SimulationConfig, run_simulation,
+    ErpStateSnapshot, OperationsSnapshot, SimulationConfig, run_simulation,
 };
 use bomcad_wire::{Edi810, Edi850, Edi855, Edi856, SapIdoc};
 use bomcad_wms::WmsProjection;
@@ -265,7 +265,7 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     ] {
         assert!(
             out_dir.join(required_comp).exists(),
-            "missing Wave 5 global compliance artifact {required_comp}"
+            "missing compliance artifact {required_comp}"
         );
     }
     // Check GoBD CSVs + MX TimbreFiscalDigital UUIDs
@@ -323,18 +323,17 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
         d16b_check.errors
     );
 
-    // 7C. Verify `state/phase2_state.json`, live `wms.*`, `mes.*`, `pm.*` replay from `server.sqlite`, & `wire/*`!
-    let p2_path = out_dir.join("state/phase2_state.json");
-    assert!(p2_path.exists(), "missing state/phase2_state.json");
-    let p2_text = fs::read_to_string(&p2_path).unwrap();
-    let p2: Phase2StateSnapshot =
-        serde_json::from_str(&p2_text).expect("deserialize state/phase2_state.json");
-    assert_eq!(p2.docs.len(), 6);
-    assert!(p2.wms.conservation_verified);
-    assert!(p2.wms.bins.len() >= 10);
-    assert!(p2.wms.waves.len() >= 2);
-    assert!(p2.wms.handling_units.len() >= 2);
-    assert!(p2.wms.wms_event_count > 10);
+    let operations_path = out_dir.join("state/operations.json");
+    assert!(operations_path.exists(), "missing state/operations.json");
+    let operations_text = fs::read_to_string(&operations_path).unwrap();
+    let operations: OperationsSnapshot =
+        serde_json::from_str(&operations_text).expect("deserialize state/operations.json");
+    assert_eq!(operations.docs.len(), 6);
+    assert!(operations.wms.conservation_verified);
+    assert!(operations.wms.bins.len() >= 10);
+    assert!(operations.wms.waves.len() >= 2);
+    assert!(operations.wms.handling_units.len() >= 2);
+    assert!(operations.wms.wms_event_count > 10);
 
     // Replay WMS live from reopened `server.sqlite`
     let wms_us = WmsProjection::replay(&reloaded, &PlantId::from("US-01"))
@@ -355,10 +354,10 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
             "missing MES station {stn} in server.sqlite replay"
         );
     }
-    assert_eq!(p2.mes.clearance_overlays.len(), 3);
-    assert!(p2.mes.clearance_overlays.iter().all(|o| !o.overlay.has_red()));
-    assert!(!p2.mes.genealogy_links.is_empty());
-    assert!(!p2.mes.frozen_as_built.is_empty());
+    assert_eq!(operations.mes.clearance_overlays.len(), 3);
+    assert!(operations.mes.clearance_overlays.iter().all(|o| !o.overlay.has_red()));
+    assert!(!operations.mes.genealogy_links.is_empty());
+    assert!(!operations.mes.frozen_as_built.is_empty());
 
     // Replay Plant Maintenance live from reopened `server.sqlite`
     let pm_us = MaintenanceRegistry::replay(&reloaded, &PlantId::from("US-01"))
@@ -372,7 +371,7 @@ fn volttrack_12_month_fiscal_year_digital_twin_e2e() {
     assert!(!pm_de.orders().is_empty());
 
     // Verify ALL 8 Enterprise Wire files (EDI X12 850/855/856/810 + SAP IDoc MATMAS05/BOMMAT04/ORDERS05/INVOIC02)
-    assert_eq!(p2.wire.files.len(), 8);
+    assert_eq!(operations.wire.files.len(), 8);
     let raw_850 = fs::read_to_string(out_dir.join("wire/x12-850-po-us-2026-001.edi")).unwrap();
     assert_eq!(Edi850::parse(&raw_850).expect("parse X12 850").1.len(), 1);
     let raw_855 = fs::read_to_string(out_dir.join("wire/x12-855-po-ack-2026-001.edi")).unwrap();
