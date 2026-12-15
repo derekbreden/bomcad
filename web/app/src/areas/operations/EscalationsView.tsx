@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -18,7 +18,7 @@ import { apiDownloadBinary, bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
-import { triggerBlobDownload } from "../../lib/format";
+import { countOf, triggerBlobDownload } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { canRaiseEscalation } from "../../lib/permissions";
 import { RECORD_KIND_LABELS, type RecordKind } from "../../lib/records";
@@ -318,21 +318,6 @@ export function EscalationsView() {
   const [newAssigneeId, setNewAssigneeId] = useState("");
   const [creating, setCreating] = useState(false);
 
-  // Detail drawer state
-  const [patchingDetail, setPatchingDetail] = useState(false);
-  const [linkOrderId, setLinkOrderId] = useState("");
-  const [commentBody, setCommentBody] = useState("");
-  const [commentInternal, setCommentInternal] = useState(false);
-  const [replyParentId, setReplyParentId] = useState<string | null>(null);
-  const [postingComment, setPostingComment] = useState(false);
-
-  const [attachMode, setAttachMode] = useState<"upload" | "existing">("upload");
-  const [attachLabel, setAttachLabel] = useState("");
-  const [attachFileId, setAttachFileId] = useState("");
-  const [uploadingAttachment, setUploadingAttachment] = useState(false);
-  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
   useNavHintListener(() => {
     const deptHint = resolveDepartmentFilterKey(consumeNavHint("bomcad.escalations.department"));
     if (deptHint) setDepartment(deptHint);
@@ -345,25 +330,6 @@ export function EscalationsView() {
       setCreateOpen(true);
     }
   });
-
-  const handleDownloadAttachment = async (att: HubAttachment) => {
-    setDownloadingAttachmentId(att.id);
-    try {
-      const { blob, filename } = await apiDownloadBinary(
-        `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(att.file_id)}`,
-        { method: "GET", accept: "*/*" },
-      );
-      triggerBlobDownload(blob, att.filename || filename);
-    } catch (err) {
-      onError(`Download attachment ${att.filename}`, err);
-    } finally {
-      setDownloadingAttachmentId(null);
-    }
-  };
-
-  const [resolveNote, setResolveNote] = useState("");
-  const [resolveStatus, setResolveStatus] = useState<"resolved" | "closed">("resolved");
-  const [resolving, setResolving] = useState(false);
 
   // Unfiltered summary query keeps department, overdue, and pre-order counts accurate across filters
   const summaryQuery = useQuery({
@@ -405,19 +371,6 @@ export function EscalationsView() {
       }
     },
     enabled: isLiveServerConnected && (createOpen || Boolean(selectedId)),
-    retry: false,
-  });
-
-  const tenantFilesQuery = useQuery({
-    queryKey: ["tenant-files-escalations", tenant, company],
-    queryFn: async () => {
-      try {
-        return await bomcadApi.listTenantFiles(tenant, { company });
-      } catch {
-        return { files: [] };
-      }
-    },
-    enabled: isLiveServerConnected && Boolean(selectedId) && attachMode === "existing",
     retry: false,
   });
 
@@ -551,117 +504,6 @@ export function EscalationsView() {
     }
   };
 
-  const handlePatchTicket = async (
-    ticketId: string,
-    patch: Record<string, unknown>,
-    successTitle: string,
-  ) => {
-    setPatchingDetail(true);
-    try {
-      await bomcadApi.patchHubEscalation(tenant, ticketId, { company, ...patch });
-      await invalidateHub(ticketId);
-      onToast({ tone: "ok", title: successTitle });
-    } catch (err) {
-      onError("Update escalation", err);
-    } finally {
-      setPatchingDetail(false);
-    }
-  };
-
-  const handlePostComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detail || !commentBody.trim()) return;
-    setPostingComment(true);
-    try {
-      await bomcadApi.addHubEscalationComment(tenant, detail.id, {
-        body: commentBody.trim(),
-        parent_comment_id: replyParentId || null,
-        internal_only: commentInternal,
-      });
-      await invalidateHub(detail.id);
-      setCommentBody("");
-      setReplyParentId(null);
-      setCommentInternal(false);
-      onToast({ tone: "ok", title: "Comment posted" });
-    } catch (err) {
-      onError("Post escalation comment", err);
-    } finally {
-      setPostingComment(false);
-    }
-  };
-
-  const handleFileUpload = async (file: File | null) => {
-    if (!detail || !file) return;
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      onToast({ tone: "error", title: "File exceeds the 10 MB attachment limit." });
-      return;
-    }
-    setUploadingAttachment(true);
-    try {
-      const contentBase64 = await fileToBase64(file);
-      await bomcadApi.addHubEscalationAttachment(tenant, detail.id, {
-        company,
-        filename: file.name,
-        mime_type: file.type || undefined,
-        content_base64: contentBase64,
-        label: attachLabel.trim() || undefined,
-      });
-      await invalidateHub(detail.id);
-      setAttachLabel("");
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      onToast({ tone: "ok", title: `Attached ${file.name}` });
-    } catch (err) {
-      onError("Upload escalation attachment", err);
-    } finally {
-      setUploadingAttachment(false);
-    }
-  };
-
-  const handleAttachExistingFile = async () => {
-    if (!detail || !attachFileId.trim()) return;
-    setUploadingAttachment(true);
-    try {
-      await bomcadApi.addHubEscalationAttachment(tenant, detail.id, {
-        company,
-        file_id: attachFileId.trim(),
-        label: attachLabel.trim() || undefined,
-      });
-      await invalidateHub(detail.id);
-      setAttachFileId("");
-      setAttachLabel("");
-      onToast({ tone: "ok", title: "Attached workspace file" });
-    } catch (err) {
-      onError("Attach workspace file", err);
-    } finally {
-      setUploadingAttachment(false);
-    }
-  };
-
-  const handleResolve = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detail || !resolveNote.trim()) {
-      onToast({ tone: "error", title: "Enter a resolution note before resolving." });
-      return;
-    }
-    setResolving(true);
-    try {
-      await bomcadApi.resolveHubEscalation(tenant, detail.id, {
-        resolution_note: resolveNote.trim(),
-        status: resolveStatus,
-      });
-      await invalidateHub(detail.id);
-      setResolveNote("");
-      onToast({
-        tone: "ok",
-        title: `Escalation ${detail.id} ${resolveStatus === "closed" ? "closed" : "resolved"}`,
-      });
-    } catch (err) {
-      onError("Resolve escalation", err);
-    } finally {
-      setResolving(false);
-    }
-  };
-
   const inspectTicket = (item: HubEscalation) => {
     const st = statusMeta(item.status);
     const sla = formatSlaLabel(item);
@@ -704,31 +546,6 @@ export function EscalationsView() {
       ],
     });
   };
-
-  // Organize detail comments into roots and children
-  const commentTree = useMemo(() => {
-    const all = detail?.comments ?? [];
-    const byParent = new Map<string, HubComment[]>();
-    const roots: HubComment[] = [];
-    const idSet = new Set(all.map((c) => c.id));
-    for (const c of all) {
-      if (c.parent_comment_id && idSet.has(c.parent_comment_id)) {
-        const list = byParent.get(c.parent_comment_id) ?? [];
-        list.push(c);
-        byParent.set(c.parent_comment_id, list);
-      } else {
-        roots.push(c);
-      }
-    }
-    return { roots, byParent };
-  }, [detail]);
-
-  const replyTarget = useMemo(
-    () => (detail?.comments ?? []).find((c) => c.id === replyParentId) ?? null,
-    [detail, replyParentId],
-  );
-
-  const isTerminal = isTerminalEscalationStatus(detail?.status);
 
   return (
     <>
@@ -1197,557 +1014,508 @@ export function EscalationsView() {
         </form>
       </DrawerModal>
 
-      {/* Slide-Over Escalation Detail Drawer */}
       <DrawerModal
         open={Boolean(selectedId)}
-        onClose={() => {
-          setSelectedId(null);
-          setReplyParentId(null);
-          setLinkOrderId("");
-        }}
+        onClose={() => setSelectedId(null)}
         variant="drawer"
-        width="lg"
+        width="md"
         testId="escalation-detail-drawer"
-        title={detail ? `${detail.id} — ${detail.title}` : `Escalation ${selectedId ?? ""}`}
-        subtitle={
-          detail
-            ? `${deptLabel(detail.department)} · ${entityKindLabel(detail.entity_kind)}${
-                detail.entity_id ? ` ${detail.entity_id}` : ""
-              }${detail.customer_name ? ` · ${detail.customer_name}` : ""}`
-            : "Loading ticket details…"
-        }
+        title={detail?.title ?? `Escalation ${selectedId ?? ""}`}
+        subtitle={detail ? [
+          detail.id,
+          deptLabel(detail.department),
+          detail.customer_name,
+          !linkedRecord(detail) && detail.entity_id && `${entityKindLabel(detail.entity_kind)} ${detail.entity_id}`,
+        ].filter(Boolean).join(" · ") : undefined}
       >
-        {detailQuery.isLoading || !detail ? (
-          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-            Loading escalation details, SLA state, threaded comments, and attachments…
-          </div>
+        {detail ? (
+          <EscalationResponse
+            key={`${tenant}:${detail.id}`}
+            tenant={tenant}
+            company={company}
+            detail={detail}
+            assignees={availableAssignees}
+            canEdit={canMutateEscalations}
+            onRefresh={() => invalidateHub(detail.id)}
+            onOpen={(kind, id) => {
+              setSelectedId(null);
+              openRecord(kind, id);
+            }}
+          />
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {/* Live SLA & Record Header Banner */}
-            <div
-              className={`issue-row${detail.is_overdue ? "" : " warn"}`}
-              data-testid="escalation-sla-banner"
-              style={{
-                borderLeftColor: detail.is_overdue
-                  ? "var(--err-dot)"
-                  : isTerminal
-                    ? "var(--ok-dot)"
-                    : "var(--accent)",
-              }}
-            >
-              <div className="issue-head">
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {detail.is_overdue ? <AlertTriangle size={13} /> : <Clock size={13} />}
-                  <strong>{formatSlaLabel(detail).text}</strong>
-                  <span className="cell-muted">· Due {formatTs(detail.sla_due_at)}</span>
-                </span>
-                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                  {detail.pre_order && <span className="badge badge-blue">Pre-order</span>}
-                  <span className={`badge ${priorityBadgeClass(detail.priority)}`}>
-                    {formatStatusLabel(detail.priority)}
-                  </span>
-                </div>
-              </div>
-              {detail.summary && <div className="issue-desc">{detail.summary}</div>}
-              <div className="issue-acts" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-                <span className="cell-muted" style={{ fontSize: "11.5px" }}>
-                  Opened by {detail.created_by_name} · {formatTs(detail.created_at)}
-                </span>
-                {(() => {
-                  const record = linkedRecord(detail);
-                  if (!record) return null;
-                  return (
-                    <button
-                      type="button"
-                      className="btn-link"
-                      onClick={() => {
-                        setSelectedId(null);
-                        openRecord(record.kind, record.id);
-                      }}
-                    >
-                      Open {RECORD_KIND_LABELS[record.kind].toLowerCase()} {record.id}{" "}
-                      <ArrowRight size={11} style={{ verticalAlign: "-1px" }} />
-                    </button>
-                  );
-                })()}
-              </div>
-            </div>
-
-            {/* Triage & Routing Controls */}
-            <div className="form-grid">
-              <div className="field">
-                <label htmlFor="detail-status">Status</label>
-                <select
-                  id="detail-status"
-                  data-testid="escalation-detail-status"
-                  className="select"
-                  disabled={!canMutateEscalations || patchingDetail}
-                  value={detail.status}
-                  onChange={(e) =>
-                    void handlePatchTicket(
-                      detail.id,
-                      { status: e.target.value },
-                      `Status set to ${statusMeta(e.target.value).label}`,
-                    )
-                  }
-                >
-                  <option value="open">Open</option>
-                  <option value="in_progress">In Progress</option>
-                  <option value="waiting_on_requester">Waiting on Requester</option>
-                  <option value="resolved">Resolved</option>
-                  <option value="closed">Closed</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="detail-dept">Department</label>
-                <select
-                  id="detail-dept"
-                  className="select"
-                  disabled={!canMutateEscalations || patchingDetail}
-                  value={detail.department}
-                  onChange={(e) =>
-                    void handlePatchTicket(
-                      detail.id,
-                      { department: e.target.value },
-                      `Routed to ${deptLabel(e.target.value)}`,
-                    )
-                  }
-                >
-                  {DEPARTMENTS.filter((d) => d.key !== "All").map((d) => (
-                    <option key={d.key} value={d.key}>
-                      {d.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="detail-priority">Priority</label>
-                <select
-                  id="detail-priority"
-                  className="select"
-                  disabled={!canMutateEscalations || patchingDetail}
-                  value={detail.priority}
-                  onChange={(e) =>
-                    void handlePatchTicket(
-                      detail.id,
-                      { priority: e.target.value },
-                      `Priority set to ${formatStatusLabel(e.target.value)}`,
-                    )
-                  }
-                >
-                  <option value="low">Low</option>
-                  <option value="normal">Normal</option>
-                  <option value="high">High</option>
-                  <option value="urgent">Urgent</option>
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="detail-assignee">Assignee</label>
-                <select
-                  id="detail-assignee"
-                  data-testid="escalation-detail-assignee"
-                  className="select"
-                  disabled={!canMutateEscalations || patchingDetail}
-                  value={detail.assignee_user_id ?? ""}
-                  onChange={(e) =>
-                    void handlePatchTicket(
-                      detail.id,
-                      { assignee_user_id: e.target.value || null },
-                      e.target.value ? "Assignee updated" : "Assignee cleared",
-                    )
-                  }
-                >
-                  <option value="">Unassigned</option>
-                  {availableAssignees.map((m) => (
-                    <option key={m.user_id} value={m.user_id}>
-                      {m.display_name} ({m.email})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* Link Pre-order Ticket to a Sales Order */}
-            {detail.pre_order && canMutateEscalations && (
-              <div
-                style={{
-                  display: "flex",
-                  gap: 6,
-                  alignItems: "center",
-                  padding: "8px 10px",
-                  borderRadius: "var(--radius-sm)",
-                  border: "1px solid var(--border-hairline)",
-                  background: "var(--bg-panel)",
-                }}
-              >
-                <Link2 size={13} className="cell-muted" />
-                <input
-                  className="input mono"
-                  style={{ flex: 1 }}
-                  value={linkOrderId}
-                  onChange={(e) => setLinkOrderId(e.target.value)}
-                  placeholder="Link to Sales Order ID (e.g. SO-2026-104)"
-                  aria-label="Link to Sales Order ID"
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!linkOrderId.trim() || patchingDetail}
-                  onClick={() => {
-                    const targetId = linkOrderId.trim();
-                    void handlePatchTicket(
-                      detail.id,
-                      { entity_kind: "sales_order", entity_id: targetId, pre_order: false },
-                      `Linked to ${targetId}`,
-                    ).then(() => setLinkOrderId(""));
-                  }}
-                >
-                  Link Order
-                </button>
-              </div>
-            )}
-
-            <hr className="drawer-divider" />
-
-            {/* Threaded Comments */}
-            <div data-testid="escalation-comments-section">
-              <h3 className="drawer-section-title">
-                Comments ({(detail.comments ?? []).length})
-              </h3>
-              {(detail.comments ?? []).length === 0 ? (
-                <div className="cell-muted" style={{ fontSize: "var(--text-xs)", marginBottom: 10 }}>
-                  No comments yet. Start the discussion below.
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 12 }}>
-                  {commentTree.roots.map((root) => {
-                    const replies = commentTree.byParent.get(root.id) ?? [];
-                    return (
-                      <div key={root.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div
-                          data-testid={`escalation-comment-${root.id}`}
-                          style={{
-                            padding: "8px 10px",
-                            borderRadius: "var(--radius-sm)",
-                            border: "1px solid var(--border-hairline)",
-                            background: "var(--bg-panel)",
-                          }}
-                        >
-                          <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: "11.5px" }}>
-                            <span style={{ fontWeight: 600 }}>
-                              {root.author_name}
-                              {root.internal_only && (
-                                <span className="badge badge-amber" style={{ marginLeft: 6 }}>
-                                  Internal
-                                </span>
-                              )}
-                            </span>
-                            <span className="cell-muted">{formatTs(root.created_at)}</span>
-                          </div>
-                          <div style={{ fontSize: "var(--text-sm)", marginTop: 4 }}>{root.body}</div>
-                          {canMutateEscalations && (
-                            <div style={{ marginTop: 4 }}>
-                              <button
-                                type="button"
-                                className="btn-link"
-                                style={{ fontSize: "11.5px" }}
-                                onClick={() => setReplyParentId(root.id)}
-                              >
-                                <Reply size={11} style={{ verticalAlign: "-1px", marginRight: 3 }} />
-                                Reply
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {replies.map((child) => (
-                          <div
-                            key={child.id}
-                            data-testid={`escalation-comment-${child.id}`}
-                            style={{
-                              marginLeft: 20,
-                              padding: "7px 10px",
-                              borderLeft: "2px solid var(--border-strong)",
-                              background: "var(--bg-subtle)",
-                              borderRadius: "0 var(--radius-sm) var(--radius-sm) 0",
-                            }}
-                          >
-                            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: "11.5px" }}>
-                              <span style={{ fontWeight: 600 }}>
-                                {child.author_name}
-                                {child.internal_only && (
-                                  <span className="badge badge-amber" style={{ marginLeft: 6 }}>
-                                    Internal
-                                  </span>
-                                )}
-                              </span>
-                              <span className="cell-muted">{formatTs(child.created_at)}</span>
-                            </div>
-                            <div style={{ fontSize: "var(--text-sm)", marginTop: 3 }}>{child.body}</div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {canMutateEscalations && (
-                <form
-                  onSubmit={(e) => void handlePostComment(e)}
-                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                >
-                  {replyTarget && (
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        fontSize: "11.5px",
-                        padding: "4px 8px",
-                        borderRadius: "var(--radius-sm)",
-                        background: "var(--bg-subtle)",
-                      }}
-                    >
-                      <span>Replying to {replyTarget.author_name}</span>
-                      <button
-                        type="button"
-                        className="btn-link"
-                        onClick={() => setReplyParentId(null)}
-                      >
-                        Cancel reply
-                      </button>
-                    </div>
-                  )}
-                  <textarea
-                    className="textarea"
-                    rows={2}
-                    data-testid="escalation-comment-input"
-                    value={commentBody}
-                    onChange={(e) => setCommentBody(e.target.value)}
-                    placeholder={replyTarget ? "Write a reply…" : "Add a comment or status update…"}
-                  />
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-xs)" }}>
-                      <input
-                        type="checkbox"
-                        checked={commentInternal}
-                        onChange={(e) => setCommentInternal(e.target.checked)}
-                      />
-                      <span>Internal only</span>
-                    </label>
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      data-testid="escalation-comment-submit"
-                      disabled={postingComment || !commentBody.trim()}
-                    >
-                      <MessageSquare size={12} />
-                      <span>{postingComment ? "Posting…" : replyTarget ? "Post Reply" : "Post Comment"}</span>
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
-
-            <hr className="drawer-divider" />
-
-            {/* Attachments */}
-            <div data-testid="escalation-attachments-section">
-              <h3 className="drawer-section-title">
-                Attachments ({(detail.attachments ?? []).length})
-              </h3>
-              {(detail.attachments ?? []).length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
-                  {(detail.attachments ?? []).map((att) => (
-                    <div
-                      key={att.id}
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 8,
-                        padding: "6px 10px",
-                        borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
-                        background: "var(--bg-panel)",
-                        fontSize: "var(--text-xs)",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <button
-                          type="button"
-                          className="btn-link mono"
-                          data-testid={`escalation-attachment-download-${att.id}`}
-                          disabled={downloadingAttachmentId === att.id}
-                          onClick={() => void handleDownloadAttachment(att)}
-                          style={{
-                            fontWeight: 600,
-                            padding: 0,
-                            textAlign: "left",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 5,
-                          }}
-                        >
-                          <Download size={12} />
-                          <span>
-                            {downloadingAttachmentId === att.id ? "Downloading…" : att.filename}
-                          </span>
-                        </button>
-                        <div className="cell-muted">
-                          {formatBytes(att.byte_size)}
-                          {att.label ? ` · ${att.label}` : ""} · {att.uploaded_by_name}
-                        </div>
-                      </div>
-                      <Paperclip size={13} className="cell-muted" />
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {canMutateEscalations && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                    <div className="segmented" role="group" aria-label="Attachment source">
-                      <button
-                        type="button"
-                        className={attachMode === "upload" ? "active" : undefined}
-                        onClick={() => setAttachMode("upload")}
-                      >
-                        Upload File
-                      </button>
-                      <button
-                        type="button"
-                        className={attachMode === "existing" ? "active" : undefined}
-                        onClick={() => setAttachMode("existing")}
-                      >
-                        Existing File
-                      </button>
-                    </div>
-                    <input
-                      className="input"
-                      style={{ flex: 1, minWidth: 150 }}
-                      value={attachLabel}
-                      onChange={(e) => setAttachLabel(e.target.value)}
-                      placeholder="Optional label (e.g. Customer Spec PDF)"
-                      aria-label="Attachment label"
-                    />
-                  </div>
-
-                  {attachMode === "upload" ? (
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        data-testid="escalation-attachment-file-input"
-                        disabled={uploadingAttachment}
-                        onChange={(e) => void handleFileUpload(e.target.files?.[0] ?? null)}
-                      />
-                      {uploadingAttachment && (
-                        <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                          <Upload size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />
-                          Uploading…
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <select
-                        className="select"
-                        style={{ flex: 1 }}
-                        value={attachFileId}
-                        onChange={(e) => setAttachFileId(e.target.value)}
-                      >
-                        <option value="">Select workspace file…</option>
-                        {(tenantFilesQuery.data?.files ?? []).map((f) => (
-                          <option key={f.file_id} value={f.file_id}>
-                            {f.filename} ({f.file_id})
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!attachFileId || uploadingAttachment}
-                        onClick={() => void handleAttachExistingFile()}
-                      >
-                        Attach
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <hr className="drawer-divider" />
-
-            {/* Resolution Panel */}
-            <div data-testid="escalation-resolve-section">
-              <h3 className="drawer-section-title">Resolution</h3>
-              {isTerminal ? (
-                <div
-                  style={{
-                    padding: "10px 12px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-subtle)",
-                    fontSize: "var(--text-sm)",
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: "var(--ok-ink)" }}>
-                    {statusMeta(detail.status).label}
-                    {detail.resolved_by_name ? ` by ${detail.resolved_by_name}` : ""}
-                    {detail.resolved_at ? ` · ${formatTs(detail.resolved_at)}` : ""}
-                  </div>
-                  {detail.resolution_note && (
-                    <div style={{ marginTop: 4 }}>{detail.resolution_note}</div>
-                  )}
-                </div>
-              ) : canMutateEscalations ? (
-                <form
-                  onSubmit={(e) => void handleResolve(e)}
-                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
-                >
-                  <textarea
-                    className="textarea"
-                    rows={2}
-                    data-testid="escalation-resolution-note"
-                    value={resolveNote}
-                    onChange={(e) => setResolveNote(e.target.value)}
-                    placeholder="Document final outcome or workaround to resolve this ticket…"
-                  />
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <select
-                      className="select"
-                      style={{ width: 150 }}
-                      value={resolveStatus}
-                      onChange={(e) => setResolveStatus(e.target.value as "resolved" | "closed")}
-                    >
-                      <option value="resolved">Mark Resolved</option>
-                      <option value="closed">Close Ticket</option>
-                    </select>
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      data-testid="escalation-resolve-btn"
-                      disabled={resolving || !resolveNote.trim()}
-                    >
-                      <CheckCircle2 size={13} />
-                      <span>{resolving ? "Resolving…" : "Resolve Escalation"}</span>
-                    </button>
-                  </div>
-                </form>
-              ) : (
-                <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                  Your role has read-only access to escalations.
-                </div>
-              )}
-            </div>
-          </div>
+          <div className="cell-muted">{detailQuery.isError ? "Couldn’t open this escalation." : "Loading escalation…"}</div>
         )}
       </DrawerModal>
     </div>
     </>
+  );
+}
+
+function ResponseDeadline({ ticket }: { ticket: HubEscalation }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const due = Date.parse(ticket.sla_due_at);
+  const remaining = Number.isFinite(due) ? (due - now) / 60_000 : ticket.hours_remaining * 60;
+  const overdue = remaining < 0;
+  const minutes = overdue ? Math.floor(-remaining) : Math.ceil(remaining);
+  const hours = Math.floor(minutes / 60);
+  const duration = [hours && countOf(hours, "hour"), minutes % 60 && `${minutes % 60} min`].filter(Boolean).join(" ");
+  const color = overdue ? "var(--err-ink)" : remaining <= 240 ? "var(--warn-ink)" : "var(--accent-ink)";
+  return (
+    <div className="issue-row" style={{ borderLeftColor: color }} data-testid="escalation-sla-banner">
+      <div className="drawer-amount num" style={{ margin: 0, color }}>
+        {overdue ? `${duration || "Less than a minute"} overdue` : minutes === 0 ? "Due now" : `${duration} left`}
+      </div>
+      <div className="drawer-actions-row" style={{ fontWeight: 550 }}>
+        {overdue ? <AlertTriangle size={14} /> : <Clock size={14} />}
+        <time dateTime={ticket.sla_due_at}>Response due {formatTs(ticket.sla_due_at)}</time>
+      </div>
+    </div>
+  );
+}
+
+type ResponseAction = "assign" | "details" | "comment" | "attach" | "resolve" | "link";
+
+function EscalationResponse({
+  detail, company, tenant, assignees, canEdit, onRefresh, onOpen,
+}: {
+  detail: HubEscalation;
+  company: string;
+  tenant: string;
+  assignees: HubAssignee[];
+  canEdit: boolean;
+  onRefresh: () => Promise<void>;
+  onOpen: (kind: RecordKind, id: string) => void;
+}) {
+  const { pushToast, reportApiError, authUser } = useAppState();
+  const [action, setAction] = useState<ResponseAction | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [linkOrderId, setLinkOrderId] = useState("");
+  const [commentBody, setCommentBody] = useState("");
+  const [commentInternal, setCommentInternal] = useState(false);
+  const [replyParentId, setReplyParentId] = useState<string | null>(null);
+  const [attachMode, setAttachMode] = useState<"upload" | "existing">("upload");
+  const [attachLabel, setAttachLabel] = useState("");
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [attachFileId, setAttachFileId] = useState("");
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
+  const [resolveNote, setResolveNote] = useState("");
+  const [resolveStatus, setResolveStatus] = useState<"resolved" | "closed">("resolved");
+
+  const files = useQuery({
+    queryKey: ["tenant-files-escalations", tenant, company],
+    queryFn: () => bomcadApi.listTenantFiles(tenant, { company }),
+    enabled: canEdit && action === "attach" && attachMode === "existing",
+    retry: false,
+  });
+  const terminal = isTerminalEscalationStatus(detail.status);
+  const status = statusMeta(detail.status);
+  const record = linkedRecord(detail);
+  const me = assignees.find((person) => person.email.toLowerCase() === authUser?.email.toLowerCase());
+  const assignee = detail.assignee_user_name || detail.assignee_user_email ||
+    assignees.find((person) => person.user_id === detail.assignee_user_id)?.display_name;
+  const workspaceFiles = files.data?.files ?? [];
+  const attachments = detail.attachments ?? [];
+  const comments = detail.comments ?? [];
+  const replyTarget = comments.find((comment) => comment.id === replyParentId);
+  const threads = useMemo(() => {
+    const rows = detail.comments ?? [];
+    const groups = new Map<string, HubComment[]>(rows.map((c) => [c.id, []]));
+    const roots: HubComment[] = [];
+    for (const comment of rows) {
+      const parent = comment.parent_comment_id && groups.get(comment.parent_comment_id);
+      (parent || roots).push(comment);
+    }
+    return { roots, groups };
+  }, [detail.comments]);
+
+  const toggle = (next: ResponseAction) => setAction(action === next ? null : next);
+
+  async function save(request: () => Promise<unknown>, success: string) {
+    setSaving(true);
+    try {
+      await request();
+      await onRefresh();
+      if (action === "comment") {
+        setCommentBody("");
+        setReplyParentId(null);
+        setCommentInternal(false);
+      } else if (action === "attach") {
+        setAttachLabel("");
+        setAttachFileId("");
+      } else if (action === "resolve") {
+        setResolveNote("");
+        setResolveStatus("resolved");
+      } else if (action === "link") {
+        setLinkOrderId("");
+      }
+      setAction(null);
+      pushToast({ tone: "ok", title: success });
+    } catch (err) {
+      reportApiError(`Update ${detail.id}`, err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const patch = (fields: Record<string, unknown>, message: string) =>
+    save(() => bomcadApi.patchHubEscalation(tenant, detail.id, { company, ...fields }), message);
+
+  function assign(id: string) {
+    const person = assignees.find((member) => member.user_id === id);
+    void patch({ assignee_user_id: id || null }, person ? `Assigned to ${person.display_name}` : "Assignment cleared");
+  }
+
+  function attach(file?: File) {
+    if (!file && !attachFileId) return;
+    if (file && file.size > MAX_ATTACHMENT_BYTES) {
+      pushToast({ tone: "error", title: "File exceeds the 10 MB attachment limit." });
+      return;
+    }
+    void save(async () => bomcadApi.addHubEscalationAttachment(tenant, detail.id, {
+      company,
+      label: attachLabel.trim() || undefined,
+      ...(file ? {
+        filename: file.name,
+        mime_type: file.type || undefined,
+        content_base64: await fileToBase64(file),
+      } : { file_id: attachFileId }),
+    }), file ? `Attached ${file.name}` : "Attached workspace file");
+  }
+
+  async function download(att: HubAttachment) {
+    setDownloadingAttachmentId(att.id);
+    try {
+      const { blob, filename } = await apiDownloadBinary(
+        `/tenants/${encodeURIComponent(tenant)}/files/${encodeURIComponent(att.file_id)}`,
+        { method: "GET", accept: "*/*" },
+      );
+      triggerBlobDownload(blob, att.filename || filename);
+    } catch (err) {
+      reportApiError(`Download attachment ${att.filename}`, err);
+    } finally {
+      setDownloadingAttachmentId(null);
+    }
+  }
+
+  const reply = (comment: HubComment) => {
+    setReplyParentId(comment.id);
+    setAction("comment");
+  };
+
+  function renderComment(comment: HubComment, nested = false): React.ReactNode {
+    return (
+      <div
+        key={comment.id}
+        data-testid={`escalation-comment-${comment.id}`}
+        style={nested ? { borderLeft: "2px solid var(--line-default)", paddingLeft: 12, margin: "10px 0 0 8px" } : undefined}
+      >
+        <div className="drawer-actions-row">
+          <strong>{comment.author_name}</strong>
+          {comment.internal_only && <span className="badge badge-amber">Internal</span>}
+          <span className="cell-muted">{formatTs(comment.created_at)}</span>
+          {canEdit && !nested && (
+            <button type="button" className="btn-link" disabled={saving} onClick={() => reply(comment)} style={{ marginLeft: "auto" }}>
+              <Reply size={13} /> Reply
+            </button>
+          )}
+        </div>
+        <div style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>{comment.body}</div>
+        {threads.groups.get(comment.id)?.map((child) => renderComment(child, true))}
+      </div>
+    );
+  }
+
+  const actionButton = (name: ResponseAction, label: string, icon?: React.ReactNode) => (
+    <button
+      type="button"
+      className={icon ? `btn${action === name || (!action && name === "comment") ? " btn-primary" : ""}` : "btn-link"}
+      style={icon ? { paddingInline: "clamp(5px, 9vw - 24px, var(--btn-px))" } : undefined}
+      aria-expanded={action === name}
+      disabled={saving}
+      onClick={() => toggle(name)}
+    >
+      {icon}{action === name && !icon ? "Cancel" : label}
+    </button>
+  );
+
+  const cancel = <button type="button" className="btn btn-ghost" disabled={saving} onClick={() => setAction(null)}>Cancel</button>;
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 18, overflowWrap: "anywhere" }}>
+      {terminal ? (
+        <div className="issue-row" style={{ borderLeftColor: "var(--ok-dot)", gap: 6 }} data-testid="escalation-resolve-section">
+          <strong className="drawer-actions-row" style={{ color: "var(--ok-ink)" }}>
+            <CheckCircle2 size={15} /> {status.label}
+            {detail.resolved_by_name && ` by ${detail.resolved_by_name}`}
+            {detail.resolved_at && ` · ${formatTs(detail.resolved_at)}`}
+          </strong>
+          {detail.resolution_note && <div style={{ whiteSpace: "pre-wrap" }}>{detail.resolution_note}</div>}
+          <span className="cell-muted">Response was due {formatTs(detail.sla_due_at)}</span>
+        </div>
+      ) : <ResponseDeadline ticket={detail} />}
+
+      <div>
+        {detail.summary && <p style={{ fontSize: 15, lineHeight: 1.5, margin: "0 0 6px", whiteSpace: "pre-wrap" }}>{detail.summary}</p>}
+        <div className="cell-muted">Opened by {detail.created_by_name} · {formatTs(detail.created_at)}</div>
+        {record && (
+          <button className="btn-link" style={{ marginTop: 10 }} type="button" onClick={() => onOpen(record.kind, record.id)}>
+            Open {RECORD_KIND_LABELS[record.kind].toLowerCase()} {record.id} <ArrowRight size={13} />
+          </button>
+        )}
+      </div>
+
+      <hr className="drawer-divider" />
+      <div style={{ display: "grid", gap: 10 }}>
+        <div className="drawer-actions-row" style={{ justifyContent: "space-between" }}>
+          <div className="drawer-actions-row">
+            <span className={`status-signal ${status.signal}`}><span className="dot" />{status.label}</span>
+            {detail.priority === "urgent" || detail.priority === "high" ? (
+              <span className={`badge ${priorityBadgeClass(detail.priority)}`}>{formatStatusLabel(detail.priority)} priority</span>
+            ) : <span className="cell-muted">· {formatStatusLabel(detail.priority)} priority</span>}
+            {detail.pre_order && <span className="badge badge-blue">Pre-order</span>}
+          </div>
+          {canEdit ? actionButton("details", "Edit details") : <span className="cell-muted">Read only</span>}
+        </div>
+        <div className="drawer-actions-row" style={{ justifyContent: "space-between" }}>
+          <span>
+            {detail.assignee_user_id ? <>Assigned{assignee && <> to <strong>{assignee}</strong></>}</> : (
+              <><strong>Unassigned</strong>{detail.assignee_role && <span className="cell-muted"> · {formatEnumLabel(detail.assignee_role)} queue</span>}</>
+            )}
+          </span>
+          {canEdit && actionButton("assign", detail.assignee_user_id ? "Reassign" : "Assign")}
+        </div>
+        {detail.pre_order && canEdit && actionButton("link", "Link a sales order")}
+      </div>
+
+      {canEdit && action === "assign" && (
+        <div className="drawer-actions-row">
+          <label className="field" style={{ flex: "1 1 210px", minWidth: 0 }}>
+            <span>Assignee</span>
+            <select
+              className="select"
+              autoFocus
+              data-testid="escalation-detail-assignee"
+              value={detail.assignee_user_id ?? ""}
+              disabled={saving}
+              onChange={(e) => assign(e.target.value)}
+            >
+              <option value="">Unassigned</option>
+              {assignees.map((person) => (
+                <option key={person.user_id} value={person.user_id}>{person.display_name} ({person.email})</option>
+              ))}
+            </select>
+          </label>
+          {me && me.user_id !== detail.assignee_user_id && (
+            <button type="button" className="btn" disabled={saving} onClick={() => assign(me.user_id)} style={{ alignSelf: "end" }}>Assign to me</button>
+          )}
+        </div>
+      )}
+      {canEdit && action === "details" && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const data = new FormData(e.currentTarget);
+            const changes = (["status", "department", "priority"] as const)
+              .filter((key) => data.get(key) !== detail[key])
+              .map((key) => [key, data.get(key)]);
+            if (changes.length) void patch(Object.fromEntries(changes), "Details updated");
+            else setAction(null);
+          }}
+          style={{ display: "grid", gap: 10 }}
+        >
+          <div className="form-grid">
+            <label className="field">Status
+              <select name="status" className="select" defaultValue={detail.status} data-testid="escalation-detail-status">
+                {["open", "in_progress", "waiting_on_requester", "resolved", "closed"].map((value) => (
+                  <option key={value} value={value}>{statusMeta(value).label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field">Department
+              <select name="department" className="select" defaultValue={detail.department}>
+                {DEPARTMENTS.filter((d) => d.key !== "All").map((d) => (
+                  <option key={d.key} value={d.key}>{d.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field">Priority
+              <select name="priority" className="select" defaultValue={detail.priority}>
+                {["low", "normal", "high", "urgent"].map((value) => (
+                  <option key={value} value={value}>{formatStatusLabel(value)}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="drawer-actions-row">
+            <button type="submit" className="btn btn-primary" disabled={saving}>Save details</button>
+          </div>
+        </form>
+      )}
+      {canEdit && action === "link" && detail.pre_order && (
+        <form className="drawer-actions-row" onSubmit={(e) => {
+          e.preventDefault();
+          if (linkOrderId.trim()) void patch({ entity_kind: "sales_order", entity_id: linkOrderId.trim(), pre_order: false }, `Linked to ${linkOrderId.trim()}`);
+        }}>
+          <input className="input mono" autoFocus style={{ flex: "1 1 170px" }} value={linkOrderId}
+            onChange={(e) => setLinkOrderId(e.target.value)} placeholder="Sales order ID" aria-label="Sales order ID" />
+          <button type="submit" className="btn" disabled={!linkOrderId.trim() || saving}><Link2 size={13} />Link order</button>
+        </form>
+      )}
+
+      {canEdit && (
+        <div className="drawer-actions-row">
+          {actionButton("comment", "Comment", <MessageSquare size={13} />)}
+          {actionButton("attach", "Attach file", <Paperclip size={13} />)}
+          {!terminal && actionButton("resolve", "Resolve", <CheckCircle2 size={13} />)}
+        </div>
+      )}
+
+      {canEdit && action === "comment" && (
+        <form
+          style={{ display: "grid", gap: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!commentBody.trim()) return;
+            void save(() => bomcadApi.addHubEscalationComment(tenant, detail.id, {
+              body: commentBody.trim(),
+              parent_comment_id: replyParentId,
+              internal_only: commentInternal,
+            }), "Comment posted");
+          }}
+        >
+          {replyTarget && (
+            <div className="drawer-actions-row">
+              <span>Replying to {replyTarget.author_name}</span>
+              <button type="button" className="btn-link" onClick={() => setReplyParentId(null)}>Cancel reply</button>
+            </div>
+          )}
+          <textarea
+            key={replyParentId}
+            className="textarea"
+            autoFocus
+            rows={3}
+            data-testid="escalation-comment-input"
+            value={commentBody}
+            disabled={saving}
+            onChange={(e) => setCommentBody(e.target.value)}
+            aria-label={replyTarget ? "Reply" : "Comment"}
+            placeholder={replyTarget ? "Write a reply…" : "Add a comment or status update…"}
+          />
+          <div className="drawer-actions-row">
+            <label className="drawer-actions-row" style={{ marginRight: "auto" }}>
+              <input type="checkbox" checked={commentInternal} onChange={(e) => setCommentInternal(e.target.checked)} />
+              Internal only
+            </label>
+            {cancel}
+            <button type="submit" className="btn btn-primary" data-testid="escalation-comment-submit" disabled={saving || !commentBody.trim()}>
+              <Send size={12} />{saving ? "Posting…" : replyTarget ? "Post reply" : "Post comment"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {canEdit && action === "attach" && (
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10 }}>
+          <div className="drawer-actions-row" style={{ justifyContent: "space-between" }}>
+            <div className="segmented" role="group" aria-label="Attachment source">
+              <button type="button" disabled={saving} className={attachMode === "upload" ? "active" : undefined} onClick={() => setAttachMode("upload")}>Upload file</button>
+              <button type="button" disabled={saving} className={attachMode === "existing" ? "active" : undefined} onClick={() => setAttachMode("existing")}>Existing file</button>
+            </div>
+            {cancel}
+          </div>
+          <input className="input" disabled={saving} value={attachLabel} onChange={(e) => setAttachLabel(e.target.value)} placeholder="Optional label" aria-label="Attachment label" />
+          {attachMode === "upload" ? (
+            <div className="drawer-actions-row">
+              <button type="button" className="btn" disabled={saving} onClick={() => fileInput.current?.click()}>
+                <Upload size={13} />{saving ? "Uploading…" : "Choose file"}
+              </button>
+              <input ref={fileInput} type="file" hidden data-testid="escalation-attachment-file-input" disabled={saving} onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) attach(file);
+              }} />
+              <span className="cell-muted">Up to 10 MB</span>
+            </div>
+          ) : files.isError ? (
+            <span className="cell-muted">Couldn’t load the workspace files.</span>
+          ) : (
+            <div className="drawer-actions-row">
+              <select className="select" aria-label="Workspace file" style={{ flex: "1 1 205px", minWidth: 0 }}
+                value={attachFileId} onChange={(e) => setAttachFileId(e.target.value)} disabled={saving || !workspaceFiles.length}>
+                <option value="">{files.isLoading ? "Loading files…" : workspaceFiles.length ? "Choose a file" : "No workspace files"}</option>
+                {workspaceFiles.map((file) => (
+                  <option key={file.file_id} value={file.file_id}>
+                    {[file.filename, file.revision && `Rev ${file.revision}`, formatBytes(file.size_bytes), file.uploaded_at && formatTs(file.uploaded_at)].filter(Boolean).join(" · ")}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="btn btn-primary" disabled={!attachFileId || saving} onClick={() => attach()}>Attach</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {canEdit && action === "resolve" && !terminal && (
+        <form
+          data-testid="escalation-resolve-section"
+          style={{ display: "grid", gap: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!resolveNote.trim()) return;
+            void save(() => bomcadApi.resolveHubEscalation(tenant, detail.id, {
+              resolution_note: resolveNote.trim(),
+              status: resolveStatus,
+            }), `Escalation ${detail.id} ${resolveStatus}`);
+          }}
+        >
+          <label className="field">
+            <span>Resolution</span>
+            <textarea className="textarea" rows={3} autoFocus required data-testid="escalation-resolution-note"
+              disabled={saving} value={resolveNote} onChange={(e) => setResolveNote(e.target.value)} placeholder="What did you decide?" />
+          </label>
+          <div className="drawer-actions-row">
+            <select className="select" aria-label="Final status" disabled={saving} style={{ width: "auto", marginRight: "auto" }}
+              value={resolveStatus} onChange={(e) => setResolveStatus(e.target.value as "resolved" | "closed")}>
+              <option value="resolved">Mark resolved</option>
+              <option value="closed">Close ticket</option>
+            </select>
+            {cancel}
+            <button type="submit" className="btn btn-primary" data-testid="escalation-resolve-btn" disabled={saving || !resolveNote.trim()}>
+              <CheckCircle2 size={13} />{saving ? "Saving…" : resolveStatus === "closed" ? "Close ticket" : "Resolve escalation"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {attachments.length > 0 && (
+        <section data-testid="escalation-attachments-section">
+          <h3 className="drawer-section-title">Attachments ({attachments.length})</h3>
+          {attachments.map((att) => (
+            <div key={att.id} style={{ padding: "10px 0", borderTop: "1px solid var(--line-subtle)" }}>
+              <button className="btn-link" type="button" data-testid={`escalation-attachment-download-${att.id}`}
+                style={{ maxWidth: "100%", textAlign: "left" }} disabled={downloadingAttachmentId === att.id} onClick={() => void download(att)}>
+                <Download size={13} />
+                <span>{downloadingAttachmentId === att.id ? "Downloading…" : att.filename}</span>
+              </button>
+              <div className="cell-muted">{formatBytes(att.byte_size)}{att.label && ` · ${att.label}`} · {att.uploaded_by_name}</div>
+            </div>
+          ))}
+        </section>
+      )}
+      {comments.length > 0 && (
+        <section data-testid="escalation-comments-section">
+          <h3 className="drawer-section-title">Comments ({comments.length})</h3>
+          {threads.roots.map((comment) => (
+            <div key={comment.id} style={{ padding: "10px 0", borderTop: "1px solid var(--line-subtle)" }}>
+              {renderComment(comment)}
+            </div>
+          ))}
+        </section>
+      )}
+    </div>
   );
 }
