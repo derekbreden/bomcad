@@ -1,0 +1,65 @@
+.schedule-f-paper,
+.schedule-f-columns {
+  display: none;
+}
+
+@media print {
+  @page farm-report { margin: 11mm; }
+
+  html:has(.books-schedule-f),
+  body:has(.books-schedule-f) {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    color-scheme: light;
+    background: white !important;
+  }
+
+  body:has(.books-schedule-f) > :not(:has(.books-schedule-f), .books-schedule-f),
+  body :has(.books-schedule-f) > :not(:has(.books-schedule-f), .books-schedule-f),
+  .books-schedule-f > :not(.table-wrap) {
+    display: none !important;
+  }
+
+  body :has(.books-schedule-f) {
+    display: contents !important;
+  }
+
+  .books-schedule-f,
+  .books-schedule-f .table-wrap {
+    display: block;
+    overflow: visible;
+    height: auto;
+    width: 100%;
+    color: #142335;
+  }
+
+  .books-schedule-f { page: farm-report; }
+  .books-schedule-f .schedule-f-paper { display: table-row; }
+  .books-schedule-f .schedule-f-paper th { font-weight: 400; }
+  .books-schedule-f .schedule-f-paper strong { display: block; font-size: 13pt; margin-bottom: 4pt; }
+  .books-schedule-f .schedule-f-expenses { break-before: page; }
+  .books-schedule-f table { table-layout: fixed; }
+  .books-schedule-f .schedule-f-columns { display: table-column-group; }
+  .books-schedule-f col:first-child { width: 9%; }
+  .books-schedule-f col:nth-child(2) { width: 36%; }
+  .books-schedule-f col:nth-child(3) { width: 23%; }
+  .books-schedule-f col:nth-child(n+4) { width: 16%; }
+  .books-schedule-f .data-table tr { height: auto !important; break-inside: avoid; }
+  .books-schedule-f .stmt-section-row { break-after: avoid; }
+  .books-schedule-f thead { display: table-header-group; }
+  .books-schedule-f .data-table :is(th, td) {
+    position: static;
+    color: #142335 !important;
+    background: white !important;
+    border-bottom: 0.5pt solid #ccd2d9;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 9pt !important;
+    line-height: 1.15;
+    height: auto;
+    padding: 3pt !important;
+  }
+
+  .books-schedule-f .stmt-grand-row td { border-top: 1pt solid #142335; }
+}

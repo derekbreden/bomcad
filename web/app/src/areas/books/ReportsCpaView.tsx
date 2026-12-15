@@ -40,6 +40,8 @@ import { exportRowsToCsv, printLedgerTable } from "./components/booksExportUtils
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { LoadErrorBanner } from "./components/LoadErrorBanner";
 import { CompanyTaxInfoModal, TaxYearSelect } from "./components/CompanyTaxInfoModal";
+import { formatReportDates, useReportPeriod } from "./reportPeriod";
+import "./scheduleF.css";
 import { GeneralLedgerPanel } from "./components/GeneralLedgerPanel";
 import { JournalEntrySelect } from "./components/JournalEntrySelect";
 import { pickDefaultAccount } from "./components/SearchSelect";
@@ -67,7 +69,6 @@ import {
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
-  yearStartIsoDate,
 } from "../../lib/format";
 import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig, isHanaActiveFromCoverage } from "../../lib/profiles";
@@ -1040,48 +1041,20 @@ export function ReportsCpaView() {
     return null;
   };
 
-  const [reportTab, setReportTab] = useState<ReportTabId>(() => {
-    const requested = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
-    if (requested) return requested;
-    return isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab;
-  });
+  const [requestedReport, setReportTab] = useState<ReportTabId | null>(() =>
+    mapReportTabHint(consumeNavHint("bomcad.books.reportsTab")),
+  );
+  const reportTab = requestedReport ?? (isBkqTenant && showHanaTab ? "hana-finance" : landingReportTab);
   const [glAccountFilter, setGlAccountFilter] = useState("");
   const [dimensionKey, setDimensionKey] = useState("enterprise");
   const currentCalendarYear = new Date().getFullYear();
   const priorTaxYear = currentCalendarYear - 1;
-  type TaxYearChoice = "prior" | "current" | "ytd" | "all";
-  const [taxYearChoice, setTaxYearChoice] = useState<TaxYearChoice>("ytd");
-  const [fromDate, setFromDate] = useState(yearStartIsoDate);
-  const [toDate, setToDate] = useState(todayIsoDate);
+  const range = useReportPeriod(activeTenant, isAgFarm);
+  const { from: fromDate, to: toDate } = range.dates;
+  const excludedYear = range.excludedPosting?.slice(0, 4);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [extendedZip, setExtendedZip] = useState<boolean>(booksDefaults.cpaExtendedSchedules);
   const [cpaImportPeriod13, setCpaImportPeriod13] = useState(false);
-
-  const handleSelectTaxYear = (choice: TaxYearChoice) => {
-    setTaxYearChoice(choice);
-    if (choice === "prior") {
-      setFromDate(`${priorTaxYear}-01-01`);
-      setToDate(`${priorTaxYear}-12-31`);
-    } else if (choice === "current") {
-      setFromDate(`${currentCalendarYear}-01-01`);
-      setToDate(`${currentCalendarYear}-12-31`);
-    } else if (choice === "ytd") {
-      setFromDate(yearStartIsoDate());
-      setToDate(todayIsoDate());
-    } else {
-      setFromDate("2000-01-01");
-      setToDate(todayIsoDate());
-    }
-  };
-
-  const effectiveTaxYear: number | undefined =
-    taxYearChoice === "prior"
-      ? priorTaxYear
-      : taxYearChoice === "current"
-        ? currentCalendarYear
-        : taxYearChoice === "ytd"
-          ? Number(toDate.slice(0, 4)) || currentCalendarYear
-          : undefined;
 
   // Enterprise Acres inline edit state
   const [editingAcresKey, setEditingAcresKey] = useState<string | null>(null);
@@ -1161,7 +1134,7 @@ export function ReportsCpaView() {
     if (prevTenantRef.current === activeTenant) return;
     prevTenantRef.current = activeTenant;
     const requestedTab = mapReportTabHint(consumeNavHint("bomcad.books.reportsTab"));
-    setReportTab(requestedTab ?? (isHanaSandboxTenant(activeTenant) ? "hana-finance" : landingReportTab));
+    setReportTab(requestedTab);
     setGlAccountFilter("");
     setConsolSlugs([activeTenant]);
     setConsolResult(null);
@@ -1242,12 +1215,7 @@ export function ReportsCpaView() {
     retry: false,
   });
 
-  const scheduleFTaxYear =
-    effectiveTaxYear !== undefined &&
-    (!fromDate || fromDate.startsWith(`${effectiveTaxYear}-`)) &&
-    (!toDate || toDate.startsWith(`${effectiveTaxYear}-`))
-      ? effectiveTaxYear
-      : undefined;
+  const scheduleFTaxYear = typeof range.period === "number" ? range.period : undefined;
 
   const scheduleFQuery = useQuery({
     queryKey: ["schedule-f", activeTenant, fromDate, toDate, scheduleFTaxYear ?? "all", basis],
@@ -2138,36 +2106,11 @@ export function ReportsCpaView() {
       ],
     ];
     exportRowsToCsv(
-      `schedule-f-${scheduleFTaxYear ?? (fromDate && toDate ? `${fromDate}_to_${toDate}` : "all")}-${basis}.csv`,
+      `schedule-f-${scheduleFTaxYear ?? `${fromDate}_to_${toDate}`}-${basis}.csv`,
       ["Section", "IRS Line / Code", "Description", "Amount"],
       rows,
     );
     pushToast({ tone: "ok", title: "Exported IRS Schedule F CSV" });
-  };
-
-  const handlePrintScheduleF = () => {
-    if (!scheduleFModel) return;
-    const rows: string[][] = [
-      ...scheduleFModel.partIIncome.map((l) => [`Line ${l.line}`, l.label, formatMoney(l.amount)]),
-      ["Line 9", "Gross Farm Income", formatMoney(scheduleFModel.grossFarmIncomeLine9)],
-      ...scheduleFModel.partIIExpenses.map((l) => [`Line ${l.line}`, l.label, formatMoney(l.amount)]),
-      ["Line 33", "Total Farm Expenses", formatMoney(scheduleFModel.totalFarmExpensesLine33)],
-      ["Line 34", "Net Farm Profit or (Loss)", formatMoney(scheduleFModel.netFarmProfitLine34)],
-      ...scheduleFModel.form4797Dispositions.map((d) => [
-        d.accountCode,
-        `${d.accountName} — ${d.formPart}`,
-        formatMoney(d.netAmount),
-      ]),
-      ["Form 4797", "Net Dispositions (Not Subject to SE Tax)", formatMoney(scheduleFModel.form4797NetTotal)],
-      ["Total", "Total Comprehensive Net Income", formatMoney(scheduleFModel.totalComprehensiveNetIncome)],
-    ];
-    printLedgerTable({
-      title: `IRS Schedule F (Form 1040) — ${basis === "cash" ? "Cash Basis" : "Accrual Basis"}`,
-      subtitle: `${companyName} · ${formatShortDate(scheduleFModel.from || fromDate, true)} to ${formatShortDate(scheduleFModel.to || toDate, true)}`,
-      headers: ["Line / Code", "Description", "Amount"],
-      rows,
-      rightAlignCols: [2],
-    });
   };
 
   const handleExportPnlCsv = () => {
@@ -2418,8 +2361,9 @@ export function ReportsCpaView() {
         profile: cpaProfileParam,
         ...(extendedZip ? { extended: true } : {}),
       });
-      triggerBlobDownload(res.blob, res.filename);
-      pushToast({ tone: "ok", title: "Downloaded the package for your CPA", detail: res.filename });
+      const filename = `${companyName.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "")}-CPA-${range.from}-to-${range.to}.zip`;
+      triggerBlobDownload(res.blob, filename);
+      pushToast({ tone: "ok", title: `CPA package · ${formatReportDates(range)}`, detail: filename });
     } catch (err) {
       if (isLiveServerConnected) {
         reportApiError("Download the package for your CPA", err);
@@ -2691,8 +2635,8 @@ export function ReportsCpaView() {
           >
             {(
               [
-                ["prior", String(priorTaxYear), `tax-year-${priorTaxYear}-btn`],
-                ["current", String(currentCalendarYear), `tax-year-${currentCalendarYear}-btn`],
+                [priorTaxYear, String(priorTaxYear), `tax-year-${priorTaxYear}-btn`],
+                [currentCalendarYear, String(currentCalendarYear), `tax-year-${currentCalendarYear}-btn`],
                 ["ytd", "YTD", "tax-year-ytd-btn"],
                 ["all", "All", "tax-year-all-btn"],
               ] as const
@@ -2700,8 +2644,9 @@ export function ReportsCpaView() {
               <button
                 key={key}
                 type="button"
-                className={taxYearChoice === key ? "active" : ""}
-                onClick={() => handleSelectTaxYear(key)}
+                aria-pressed={range.period === key}
+                className={range.period === key ? "active" : ""}
+                onClick={() => range.select(key)}
                 data-testid={testId}
               >
                 {label}
@@ -2745,11 +2690,14 @@ export function ReportsCpaView() {
               fontSize: 12,
               color: showCustomDates ? "var(--ink-primary)" : "var(--ink-secondary)",
             }}
-            onClick={() => setShowCustomDates((v) => !v)}
+            onClick={() => {
+              range.cancelEdit();
+              setShowCustomDates((v) => !v);
+            }}
             aria-expanded={showCustomDates}
             title="Choose custom report date range"
           >
-            {formatShortDate(fromDate)} – {formatShortDate(toDate, true)}
+            {formatReportDates(range.dates)}
           </button>
           </>
           )}
@@ -2758,9 +2706,9 @@ export function ReportsCpaView() {
               type="button"
               className="btn"
               onClick={() => void handleDownloadCpaZip()}
-              disabled={downloadingZip}
+              disabled={downloadingZip || range.invalid}
               data-testid="books-download-cpa-zip-btn"
-              title={`Export CPA package for ${profileConfig.copy.taxScheduleLabel}`}
+              title={`Download ${profileConfig.copy.taxScheduleLabel} and statements for ${formatReportDates(range.dates)}`}
             >
               {downloadingZip ? "Preparing package…" : "Send to CPA"}
             </button>
@@ -2768,7 +2716,7 @@ export function ReportsCpaView() {
         </div>
       </div>
 
-      {showCustomDates && (
+      {showCustomDates && reportTab !== "cpa-close" && (
         <div
           style={{
             display: "flex",
@@ -2785,8 +2733,8 @@ export function ReportsCpaView() {
               type="date"
               className="input num"
               style={{ width: 132, height: 28, padding: "2px 6px", fontSize: 12 }}
-              value={fromDate}
-              onChange={(e) => setFromDate(e.target.value)}
+              value={range.inputs.from}
+              onChange={(e) => range.edit({ from: e.target.value })}
               aria-label="Report start date"
             />
           </label>
@@ -2796,11 +2744,21 @@ export function ReportsCpaView() {
               type="date"
               className="input num"
               style={{ width: 132, height: 28, padding: "2px 6px", fontSize: 12 }}
-              value={toDate}
-              onChange={(e) => setToDate(e.target.value)}
+              value={range.inputs.to}
+              onChange={(e) => range.edit({ to: e.target.value })}
               aria-label="Report end date"
             />
           </label>
+          {range.invalid && <span role="alert">Choose an end date on or after the start date.</span>}
+        </div>
+      )}
+
+      {range.excludedPosting && (reportTab === "pnl" || reportTab === "schedule-f") && (
+        <div className="banner banner-warn" style={{ flexWrap: "wrap", alignItems: "center" }}>
+          <span>Depreciation dated {formatShortDate(range.excludedPosting, true)} falls outside this report.</span>
+          <button type="button" className="btn" onClick={() => range.select(Number(excludedYear))}>
+            View all of {excludedYear}
+          </button>
         </div>
       )}
 
@@ -3043,7 +3001,7 @@ export function ReportsCpaView() {
           (line) => !hideZeroScheduleFLines || Math.abs(normalizeZero(line.amount)) >= 0.005,
         );
         return (
-        <div data-testid="schedule-f-statement">
+        <div className="books-schedule-f" data-testid="schedule-f-statement">
           <div
             style={{
               display: "flex",
@@ -3106,7 +3064,7 @@ export function ReportsCpaView() {
                   <button
                     type="button"
                     className="btn"
-                    disabled={!scheduleFModel}
+                    disabled={!scheduleFModel || range.invalid}
                     onClick={handleExportScheduleFCsv}
                     data-testid="schedule-f-export-csv-btn"
                   >
@@ -3115,8 +3073,8 @@ export function ReportsCpaView() {
                   <button
                     type="button"
                     className="btn"
-                    disabled={!scheduleFModel}
-                    onClick={handlePrintScheduleF}
+                    disabled={!scheduleFModel || range.invalid}
+                    onClick={() => window.print()}
                     data-testid="schedule-f-print-btn"
                   >
                     Print
@@ -3132,7 +3090,16 @@ export function ReportsCpaView() {
           ) : (
             <div className="table-wrap">
               <table className="data-table">
+                <colgroup className="schedule-f-columns">
+                  <col /><col /><col /><col /><col />
+                </colgroup>
                 <thead>
+                  <tr className="schedule-f-paper">
+                    <th colSpan={5}>
+                      <strong>{companyName}</strong>
+                      Schedule F (Form 1040) · {basis === "cash" ? "Cash" : "Accrual"} basis · {formatReportDates(range.dates)}
+                    </th>
+                  </tr>
                   <tr>
                     <th style={{ width: 64 }}>IRS Line</th>
                     <th>Description</th>
@@ -3259,7 +3226,7 @@ export function ReportsCpaView() {
                     </td>
                   </tr>
 
-                  <tr className="stmt-section-row">
+                  <tr className={hideZeroScheduleFLines ? "stmt-section-row" : "stmt-section-row schedule-f-expenses"}>
                     <td colSpan={5}>Part II — Farm expenses</td>
                   </tr>
                   {visiblePartII.length === 0 ? (

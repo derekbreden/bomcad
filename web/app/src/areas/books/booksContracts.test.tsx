@@ -11,6 +11,7 @@ import { BooksOverviewView } from "./BooksOverviewView";
 import { MoneyOutView } from "./MoneyOutView";
 import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView, formatAssetMacrsLabel } from "./AssetsLoansTaxView";
+import { rememberAnnualPosting } from "./reportPeriod";
 import { ReportsCpaView } from "./ReportsCpaView";
 import { emitNavHints } from "../../lib/navHints";
 import {
@@ -135,6 +136,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
+    sessionStorage.clear();
     URL.createObjectURL = origCreateObjectUrl;
     URL.revokeObjectURL = origRevokeObjectUrl;
   });
@@ -180,6 +182,51 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       tax_year: 2025, posting_date: "2025-11-30",
       reviewed: { lines, posting_date: "2025-11-30", total_depreciation: "6145.05" },
     });
+  });
+
+  it("keeps the chosen dates per company and includes December depreciation only within the selected dates", async () => {
+    const year = new Date().getFullYear();
+    const yearEnd = `${year}-12-31`;
+    const queries: URLSearchParams[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/finance/schedule-f")) {
+        queries.push(url.searchParams);
+        return jsonResp({ ok: true, data: {
+          part_i_income: [], part_ii_expenses: [],
+          net_farm_profit_line_34: url.searchParams.get("to") === yearEnd ? "11727.38" : "17872.43",
+        } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+    const renderReports = (tenant: string) => renderLiveView(tenant, "ag_farm", <ReportsCpaView />);
+    const reports = renderReports("cedar-ridge");
+    expect(await screen.findByTestId("schedule-f-net-profit")).toHaveTextContent("$11,727.38");
+    expect(queries.at(-1)?.get("to")).toBe(yearEnd);
+    fireEvent.click(screen.getByTitle("Choose custom report date range"));
+    fireEvent.change(screen.getByLabelText("Report start date"), { target: { value: `${year - 1}-12-05` } });
+    fireEvent.change(screen.getByLabelText("Report end date"), { target: { value: `${year}-12-15` } });
+    await waitFor(() => expect(screen.getByTestId("schedule-f-net-profit")).toHaveTextContent("$17,872.43"));
+    reports.unmount();
+    rememberAnnualPosting("cedar-ridge", yearEnd);
+    const other = renderReports("second-farm");
+    expect(await screen.findByTestId("schedule-f-net-profit")).toHaveTextContent("$11,727.38");
+    other.unmount();
+    const custom = renderReports("cedar-ridge");
+    expect(await screen.findByTestId("schedule-f-net-profit")).toHaveTextContent("$17,872.43");
+    expect(queries.at(-1)?.get("from")).toBe(`${year - 1}-12-05`);
+    expect(queries.at(-1)?.get("to")).toBe(`${year}-12-15`);
+    expect(queries.at(-1)?.has("tax_year")).toBe(false);
+    expect(screen.getByTitle("Choose custom report date range")).toHaveTextContent(`Dec 5, ${year - 1} – Dec 15, ${year}`);
+    fireEvent.click(screen.getByRole("button", { name: `View all of ${year}` }));
+    await waitFor(() => expect(screen.getByTestId("schedule-f-net-profit")).toHaveTextContent("$11,727.38"));
+    custom.unmount();
+    renderReports("cedar-ridge");
+    expect(await screen.findByTestId("schedule-f-net-profit")).toHaveTextContent("$11,727.38");
+    expect(screen.getByTestId(`tax-year-${year}-btn`)).toHaveAttribute("aria-pressed", "true");
+    const print = vi.spyOn(window, "print").mockImplementation(() => {});
+    fireEvent.click(screen.getByTestId("schedule-f-print-btn"));
+    expect(print).toHaveBeenCalledOnce();
   });
 
   it("compares the signed effect of each account on profit in both the report and its totals", async () => {

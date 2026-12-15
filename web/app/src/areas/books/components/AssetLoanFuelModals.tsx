@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Fuel, Landmark, Scale } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
+import { rememberAnnualPosting } from "../reportPeriod";
 import { LoadErrorBanner } from "./LoadErrorBanner";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
@@ -632,6 +633,8 @@ interface DepreciationRun {
   idempotent_replay: boolean;
   total_depreciation: string;
   section_179_carryforward: string;
+  total_bonus_depreciation: string;
+  mid_quarter_triggered: boolean;
   lines: Array<{ asset_id: string; asset_name: string; total_depreciation: string }>;
 }
 
@@ -675,6 +678,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       const saved = await bomcadApi.booksOp<DepreciationRun>(activeTenant, "books.assets.depreciate", {
         ...params, reviewed: run,
       });
+      rememberAnnualPosting(activeTenant, saved.posting_date);
       onClose();
       await Promise.all(["books-assets", "statements", "schedule-f", "overview", "journal"].map(
         (root) => queryClient.invalidateQueries({ queryKey: [root, activeTenant] }),
@@ -682,7 +686,7 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
       const carryforward = parseDecimal(saved.section_179_carryforward);
       pushToast({
         tone: "ok",
-        title: `${saved.idempotent_replay ? "Already posted" : "Posted"} ${formatMoney(saved.total_depreciation)} of ${taxYear} depreciation`,
+        title: `${saved.idempotent_replay ? "Already posted" : "Posted"} ${formatMoney(saved.total_depreciation)} for ${formatShortDate(saved.posting_date, true)}`,
         detail: carryforward > 0 ? `${formatMoney(carryforward)} of Section 179 carries forward` : undefined,
       });
     } catch (err) {
@@ -800,24 +804,37 @@ export function RunDepreciationModal({ open, onClose }: RunDepreciationModalProp
             ) : !run ? <p className="cell-muted">Calculating depreciation…</p>
             : !run.lines.length ? <p>No assets have depreciation to post for {taxYear}.</p>
             : (
-              <table className="data-table">
-                <thead><tr><th>Asset</th><th className="align-right num">Depreciation</th></tr></thead>
-                <tbody>
-                  {run.lines.map((line) => (
-                    <tr key={line.asset_id}>
-                      <td style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{line.asset_name}</td>
-                      <td className="align-right num">{formatMoney(line.total_depreciation)}</td>
+              <>
+                {!run.idempotent_replay && run.posting_date > todayIsoDate() && (
+                  <div className="banner banner-warn">
+                    The posting date is after today. Reports through {formatShortDate(todayIsoDate())} will exclude this entry.
+                  </div>
+                )}
+                <table className="data-table">
+                  <thead><tr><th>Asset</th><th className="align-right num">Depreciation</th></tr></thead>
+                  <tbody>
+                    {run.lines.map((line) => (
+                      <tr key={line.asset_id}>
+                        <td style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{line.asset_name}</td>
+                        <td className="align-right num">{formatMoney(line.total_depreciation)}</td>
+                      </tr>
+                    ))}
+                    <tr className="stmt-grand-row">
+                      <td style={{ whiteSpace: "normal" }}>{run.idempotent_replay ? "Posted" : "To post"} {formatShortDate(run.posting_date, true)}</td>
+                      <td className="align-right num">{formatMoney(run.total_depreciation)}</td>
                     </tr>
-                  ))}
-                  <tr className="stmt-grand-row">
-                    <td style={{ whiteSpace: "normal" }}>{run.idempotent_replay ? "Posted" : "To post"} {formatShortDate(run.posting_date, true)}</td>
-                    <td className="align-right num">{formatMoney(run.total_depreciation)}</td>
-                  </tr>
-                  {parseDecimal(run.section_179_carryforward) > 0 && (
-                    <tr><td style={{ whiteSpace: "normal" }}>Section 179 carryforward</td><td className="align-right num">{formatMoney(run.section_179_carryforward)}</td></tr>
-                  )}
-                </tbody>
-              </table>
+                    {parseDecimal(run.section_179_carryforward) > 0 && (
+                      <tr><td style={{ whiteSpace: "normal" }}>Section 179 carryforward</td><td className="align-right num">{formatMoney(run.section_179_carryforward)}</td></tr>
+                    )}
+                  </tbody>
+                </table>
+                <p className="cell-muted">
+                  {run.mid_quarter_triggered && "Mid-quarter convention. "}
+                  {parseDecimal(run.total_bonus_depreciation) > 0
+                    ? `The total includes ${formatMoney(run.total_bonus_depreciation)} in bonus depreciation.`
+                    : "No bonus depreciation is included."}
+                </p>
+              </>
             )}
         </div>
         {postError && <div className="banner banner-error" role="alert">{postError}</div>}
