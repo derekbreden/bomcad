@@ -65,7 +65,9 @@
 
 .visit-week { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); }
 .visit-controls, .visit-shift { display: flex; align-items: center; gap: 8px; }
-.visit-controls .input, .visit-week .select { width: auto; min-width: 0; max-width: 100%; }
+.work-row > .visit-controls { flex: 0 1 auto; flex-wrap: wrap; }
+.visit-controls .input { width: auto; min-width: 10.5em; }
+.visit-week .select { width: auto; min-width: 0; max-width: 100%; }
 .visit-shift { gap: 14px; border-bottom: 1px solid var(--line-default); }
 .visit-shift .work-entry { border: 0; }
 .visit-shift .work-entry span:first-child { flex: 1; }
