@@ -52,12 +52,13 @@ it("shows the first item immediately and retries a failed opening count without 
   enter("Quantity counted", "45");
   expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
   enter("Unit cost (USD)", "0.25");
+  enter("Selling price (USD)", "0.59");
   expect(screen.getByText("$11.25")).toBeVisible();
   save();
   expect(await screen.findByRole("alert")).toHaveTextContent("Item saved. Count unconfirmed.");
   save();
   await waitFor(() => expect(movements).toHaveLength(1));
-  expect(items).toMatchObject([{ id: "M8-HEX-BOLTS", data: { name: "M8 hex bolts", standard_unit_cost_6dp: "0.25" } }]);
+  expect(items).toMatchObject([{ id: "M8-HEX-BOLTS", data: { name: "M8 hex bolts", standard_unit_cost_6dp: "0.25", default_sell_price: "0.59" } }]);
   expect(movements[0]).toMatchObject({
     movement_type: "701", part_id: "M8-HEX-BOLTS", qty: "45", storage_location: "Blue crate", unit_cost: "0.25",
     expected_on_hand: "0", expected_reserved: "0",
@@ -140,4 +141,20 @@ it("keeps fractional counts exact", () => {
   expect(countDifference("0", "1.000001")).toBe("-1.000001");
   expect(countDifference("12.0", "12")).toBe("0");
   expect(countDifference("-1", "1")).toBe("");
+});
+
+it("receives into a chosen bin without requiring a purchase order or a bill of materials", async () => {
+  const {movements} = shelf([each, {...each, plant: "P2", storage_location: "Shop", on_hand: "22"}]);
+  fireEvent.click(await screen.findByTestId("shelf-receive-stock-btn"));
+  expect(screen.getByLabelText("Plant")).toHaveValue("");
+  enter("Plant", "P2");
+  expect(screen.getByLabelText("Storage Location")).toHaveValue("Shop");
+  enter("Unit cost (USD)", "0.50");
+  enter("Quantity", "8");
+  expect(screen.getByText("22 → 30 ea")).toBeVisible();
+  fireEvent.click(screen.getByTestId("submit-stock-movement-btn"));
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(movements[0]).toMatchObject({
+    plant: "P2", storage_location: "Shop", part_id: "M8", qty: "8", unit_cost: "0.50", movement_type: "101",
+  });
 });

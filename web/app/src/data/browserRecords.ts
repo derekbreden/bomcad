@@ -6,7 +6,7 @@ import midwest from "./midwest.json";
 
 export function loadBrowserRecords(client: QueryClient) {
   function supply(key: string[], data: unknown) {
-    client.setQueryDefaults(key, { initialData: data, staleTime: Infinity });
+    client.setQueryDefaults(key, { initialData: data, staleTime: Infinity, gcTime: Infinity });
   }
 
   for (const [company, records] of [
@@ -17,6 +17,7 @@ export function loadBrowserRecords(client: QueryClient) {
     supply(["master", slug, "items"], records.items);
     supply(["master", slug, "plants"], records.plants);
     supply(["ledger-stock", slug], records.ledger);
+    supply(["ledger-movements", slug, ""], {company: code, movements: [], count: 0});
     supply(["ops-multi-plant-stock", slug, code], records.stock);
   }
 

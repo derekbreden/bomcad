@@ -13,6 +13,7 @@ import {
   Truck,
 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
+import { checkSampleStock } from "./SalesSampleOrders";
 import { useSalesCheck } from "./useSalesCheck";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
@@ -33,6 +34,7 @@ export interface SalesAtpInitialContext {
   qtyRequested: string;
   requestedDate?: string;
   salesOrderId?: string;
+  salesOrderLine?: number;
 }
 
 export interface SalesAtpModalProps {
@@ -122,7 +124,8 @@ function SalesAvailability({
   const sample = inBrowserSample
     ? client.getQueryData<Record<string, SalesAtpResponse>>(["sales-sample-stock", tenant])
     : undefined;
-  const example = sample?.["30"];
+  const demo = sample?.["30"];
+  const example = demo && (!initial || initial.salesOrderId === demo.sales_order_id) ? demo : undefined;
   const [showSapCodes] = useShowSapCodes();
   const canStageSto =
     caps.can_write_sales || caps.can_write_draft || caps.can_edit_planning_params || caps.is_admin;
@@ -131,7 +134,8 @@ function SalesAvailability({
   const [requestedPlant, setRequestedPlant] = useState(initial?.requestedPlant || example?.requested_plant || defaultPlant);
   const [qtyRequested, setQtyRequested] = useState(initial?.qtyRequested || example?.qty_requested || "1");
   const [requestedDate, setRequestedDate] = useState(initial?.requestedDate || example?.requested_date || todayIsoDate());
-  const salesOrderId = initial?.salesOrderId;
+  const salesOrderId = initial?.partId === partId ? initial?.salesOrderId : undefined;
+  const salesOrderLine = salesOrderId ? initial?.salesOrderLine : undefined;
   const [allowSplit, setAllowSplit] = useState(true);
   const [allowCtp, setAllowCtp] = useState(false);
   const request = useMemo(() => {
@@ -146,10 +150,12 @@ function SalesAvailability({
       allow_split: allowSplit,
       allow_ctp: allowCtp,
       sales_order_id: salesOrderId?.trim() || undefined,
+      sales_order_line: salesOrderLine,
     };
-  }, [company, isLiveServerConnected, sample, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId]);
+  }, [company, isLiveServerConnected, sample, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId, salesOrderLine]);
   const check = useSalesCheck(tenant, request, sample
-    ? async (_tenant, body) => sample[body.allow_ctp ? "capacity" : String(body.qty_requested)]
+    ? async (_tenant, body) => example ? sample[body.allow_ctp ? "capacity" : String(body.qty_requested)]
+      : checkSampleStock(client, tenant, body)
     : bomcadApi.evaluateSalesAtp, allowCtp ? "capacity" : "stock");
   const { result, checking: evaluating } = check;
   const shortage = parseDecimal(result?.shortage_qty);
@@ -229,7 +235,7 @@ function SalesAvailability({
           : "Multi-Plant Availability & Delivery Promise"
       }
       subtitle={
-        initial?.description
+        initial?.description && initial.partId === partId
           ? `${initial.partId} — ${initial.description}`
           : "Check stock, incoming orders and transfers before you give the customer a date."
       }
@@ -252,7 +258,7 @@ function SalesAvailability({
           className="card"
         >
           <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {sample ? (
+            {example ? (
               <div className="form-grid">
                 <div className="field"><strong>{partId} · {requestedPlant}</strong>
                   <span>Requested {formatShortDate(requestedDate, true)}</span>
@@ -316,7 +322,7 @@ function SalesAvailability({
                       const pid = p.data.plant_id || p.id;
                       return (
                         <option key={pid} value={pid}>
-                          {p.data.name ? `${p.data.name} (${pid})` : pid}
+                          {p.data.name ? `${pid} · ${p.data.name}` : pid}
                         </option>
                       );
                     })}
@@ -368,6 +374,7 @@ function SalesAvailability({
                 gap: 10,
               }}
             >
+              {sample && !example && <small>Sample check · stock on hand after existing orders</small>}
               {!sample && <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-sm)" }}>
                 <input type="checkbox" checked={allowSplit} onChange={(e) => setAllowSplit(e.target.checked)} />
                 <span>Combine stock from multiple plants</span>
@@ -419,14 +426,14 @@ function SalesAvailability({
                 </div>
                 <div className="blocker-banner-detail">
                   Requested {formatShortDate(result.requested_date, true)} · {onHand} on hand at {result.requested_plant}
-                  {earlierDemand > 0 && ` · ${earlierDemand} needed for earlier orders`}
+                  {earlierDemand > 0 && ` · ${earlierDemand} needed for earlier ${salesOrderLine ? "deliveries" : "orders"}`}
                   {parseDecimal(onHand) !== parseDecimal(result.local_available) && ` · ${result.local_available} available now`}
                   {result.ctp_date
                     ? ` · Possible build ${formatShortDate(result.ctp_date)} · no work order yet`
                     : allowCtp && !onSchedule && " · No earlier build date available"}
                 </div>
               </div>
-              {!allowCtp && !onSchedule && (
+              {(!sample || example) && !allowCtp && !onSchedule && (
                 <button type="button" className="btn" onClick={() => setAllowCtp(true)}>
                   {shortage > 0 ? `Check capacity for ${result.shortage_qty} more` : "Check for an earlier build"}
                 </button>
@@ -434,7 +441,7 @@ function SalesAvailability({
             </div>
 
             {/* Rescue STO Staging Card */}
-            {(result.rescue_sto_recommended ||
+            {!sample && (result.rescue_sto_recommended ||
               result.recommended_rescue_sto ||
               alternativeStockPlants.length > 0) && (
               <div className="card" data-testid="atp-rescue-sto-card">

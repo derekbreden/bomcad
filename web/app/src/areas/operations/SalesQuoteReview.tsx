@@ -19,17 +19,29 @@ interface ReviewProps {
   canRevise: boolean;
   canOrder: boolean;
   busy: boolean;
-  onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<void>;
-  onOrder: () => void;
+  onRecord: (action: RecordAction, email?: string, notes?: string) => Promise<boolean>;
+  onOrder: (plant: string, reference: string) => void;
+  plants: {id: string; name: string}[];
+  onCheck: (part: string, quantity: number, plant: string) => void;
   onOpenOrder: (id: string) => void;
   onRevise: () => void;
   onHistory: () => void;
 }
 
-export function SalesQuoteReview({ tenant, company, seller, quote, email, live, canWrite, canRevise, canOrder, busy, onRecord, onOrder, onOpenOrder, onRevise, onHistory }: ReviewProps) {
+export function SalesQuoteReview({ tenant, company, seller, quote, email, live, canWrite, canRevise, canOrder, busy, onRecord, onOrder, plants, onCheck, onOpenOrder, onRevise, onHistory }: ReviewProps) {
   const [recipient, setRecipient] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<RecordAction | null>(null);
   const [notes, setNotes] = useState("");
+  const [reference, setReference] = useState("");
+  const [selectedPlant, setSelectedPlant] = useState("");
+  const routing = quote.lines.find((line) => line.is_configured_mto)?.configured_routing_json?.plant;
+  const plant = typeof routing === "string" ? routing : selectedPlant || (plants.length === 1 ? plants[0].id : "");
+  const demand = new Map<string, number>();
+  for (const line of quote.lines) {
+    if (line.item_id && !line.is_configured_mto && line.item_id !== "SERVICE") {
+      demand.set(line.item_id, (demand.get(line.item_id) ?? 0) + Number(line.qty));
+    }
+  }
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
@@ -126,14 +138,14 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
         )}
       </section>
       <aside className="sq-summary">
-        {active && steps.includes(stage) && (
+        {!estimate && steps.includes(stage) && (
           <ol className="sq-steps">
             {["Draft", "Sent", "Accepted", "Order"].map((step, index) => (
               <li key={step} className={index <= steps.indexOf(stage) ? "reached" : ""} aria-current={index === steps.indexOf(stage) ? "step" : undefined}>{step}</li>
             ))}
           </ol>
         )}
-        <h2>{!live ? "Sample document" : estimate ? "Customer estimate"
+        <h2>{estimate ? "Customer estimate"
           : stage === "draft" ? "Share with customer" : stage === "sent" ? "Customer reply"
             : stage === "accepted" ? "Ready for an order" : stage === "converted" ? "Order created" : label}</h2>
         {active && stage === "draft" && <label className="sq-field">Email address
@@ -153,7 +165,7 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
         )}
         {!live && <small>Print the downloaded file or save it as a PDF. This quote stays in the sample.</small>}
         {error && <p role="alert">{error}</p>}
-        {active && canWrite && (stage === "draft" || stage === "sent") && (
+        {!estimate && canWrite && (stage === "draft" || stage === "sent") && (
           <div className="sq-record-action">
             {confirm ? (
               <>
@@ -161,7 +173,9 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
                   <input className="input" placeholder="Optional" value={notes} onChange={(e) => setNotes(e.target.value)} />
                 </label>
                 <button type="button" className="btn btn-primary" disabled={busy} onClick={async () => {
-                  await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined);
+                  const recorded = await onRecord(confirm, confirm === "send" ? address : undefined, notes.trim() || undefined);
+                  if (!recorded) return;
+                  if (confirm === "accept") setReference(notes.trim());
                   setNotes("");
                   setConfirm(null);
                 }}><Check size={14}/>{confirm === "send" ? "I sent this quote" : confirm === "accept" ? "Customer accepted" : "Expire this quote"}</button>
@@ -177,8 +191,25 @@ export function SalesQuoteReview({ tenant, company, seller, quote, email, live, 
             )}
           </div>
         )}
-        {live && canOrder && !confirm && <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
-            data-testid={`quote-award-${quote.id}`} onClick={onOrder}>Create order <ArrowRight size={14}/></button>}
+        {!confirm && stage !== "closed" && stage !== "converted" && !estimate && demand.size > 0 && (
+          <section className="sq-supply">
+            <strong>Check availability</strong>
+            {plants.length > 1 && !routing && <label className="sq-field">Ship from
+              <select className="select" value={plant} onChange={(e) => setSelectedPlant(e.target.value)}>
+                <option value="" disabled>Choose a plant…</option>
+                {plants.map((p) => <option key={p.id} value={p.id}>{p.id} · {p.name}</option>)}
+              </select>
+            </label>}
+            {[...demand].map(([part, qty]) => (
+              <button key={part} type="button" className="btn" data-testid={`quote-stock-${part}`}
+                disabled={!plant && plants.length > 1} onClick={() => onCheck(part, qty, plant)}>
+                <span>{Number(qty.toFixed(6))} × {part}</span><ArrowRight size={13} />
+              </button>
+            ))}
+          </section>
+        )}
+        {canOrder && !confirm && <button className={stage === "accepted" ? "btn btn-primary" : "btn-link"}
+            data-testid={`quote-award-${quote.id}`} onClick={() => onOrder(plant, reference)}>Create order <ArrowRight size={14}/></button>}
         {quote.convertedSoId && <button type="button" className="btn btn-primary" onClick={() => onOpenOrder(quote.convertedSoId!)}>
           Open {quote.convertedSoId} <ArrowRight size={14}/>
         </button>}

@@ -33,3 +33,29 @@ export interface UnifiedQuoteRow {
   }>;
   notes?: string;
 }
+
+export const VALID_UNITS = [
+  "ea",
+  "set",
+  "pair",
+  "pack",
+  "roll",
+  "in",
+  "ft",
+  "mm",
+  "cm",
+  "m",
+  "lb",
+  "kg",
+  "oz",
+  "hr",
+  "day",
+] as const;
+
+export function normalizeOrderUnit(raw?: string | null): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if ((VALID_UNITS as readonly string[]).includes(cleaned)) {
+    return cleaned;
+  }
+  return "ea";
+}

@@ -348,8 +348,8 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "work.issues",
     area: "work",
-    label: "Issues",
-    shortLabel: "Issues",
+    label: "Ticket board",
+    shortLabel: "Ticket board",
     route: "/work/issues",
     description: "Track tasks and tickets on boards, plan a sprint or review the backlog",
   },
@@ -3407,6 +3407,7 @@ export interface SalesAtpRequest {
   allow_split?: boolean;
   allow_ctp?: boolean;
   sales_order_id?: string;
+  sales_order_line?: number;
 }
 
 export interface SalesAtpRecommendedRescueSto {

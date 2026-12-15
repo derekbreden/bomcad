@@ -269,6 +269,7 @@ impl ApiSchema for SalesAtpRequest {
                 ("allow_split", bool::schema(r), false),
                 ("allow_ctp", bool::schema(r), false),
                 ("sales_order_id", String::schema(r), false),
+                ("sales_order_line", u32::schema(r), false),
             ])
         })
     }

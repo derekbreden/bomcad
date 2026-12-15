@@ -276,6 +276,7 @@ impl Supply {
         mut self,
         orders: &[SalesOrderRecord],
         order_id: Option<&str>,
+        line_no: Option<u32>,
         part: &PartId,
         plant: &PlantId,
         requested: NaiveDate,
@@ -283,6 +284,7 @@ impl Supply {
         let (firm, _) = commitments(orders, None);
         let checked = firm.iter().find(|d| {
             Some(d.order.id.as_str()) == order_id
+                && line_no.is_none_or(|n| n == d.line.line_no)
                 && &d.line.item_id == part
                 && d.qty() > Decimal::ZERO
         });
@@ -294,7 +296,7 @@ impl Supply {
                 requested.max(d.due),
                 d.order.order_date,
                 d.order.id.as_str(),
-                u32::MAX,
+                line_no.unwrap_or(u32::MAX),
             )
         });
         for d in &firm {
@@ -309,9 +311,10 @@ impl Supply {
             else {
                 continue;
             };
-            // The check already includes the order's open quantity. Keep its share while
-            // intervening commitments draw only on the remaining balance.
+            // Return only the checked demand's share. Earlier deliveries on the same
+            // order keep their place when the buyer asks about a later line.
             let checking = Some(d.order.id.as_str()) == order_id
+                && line_no.is_none_or(|n| n == d.line.line_no)
                 && &d.line.item_id == part
                 && &location.0 == plant
                 && location.1.is_none();

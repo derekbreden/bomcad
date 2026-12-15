@@ -395,6 +395,34 @@ mod tests {
     }
 
     #[test]
+    fn later_line_cannot_reuse_stock_or_receipts_needed_by_the_first_delivery() {
+        let (db, _, _) = valves();
+        split(&db, false, 28);
+        let actor = Actor::system_admin("sales");
+        let check = |line: u32, qty: i64| {
+            evaluate_sales_atp(
+                &db,
+                &caller(&actor),
+                serde_json::from_value(json!({
+                    "company": "MH01", "sales_order_id": "SO1", "sales_order_line": line,
+                    "part_id": "VALVE", "requested_plant": "P100", "qty_requested": qty,
+                    "requested_date": Utc::now().date_naive() + Duration::days(28),
+                    "allow_ctp": false
+                })).unwrap(),
+            )
+        };
+        assert_eq!(check(1, 26).unwrap()["promised_qty"], "26");
+        let later = check(2, 4).unwrap();
+        assert_eq!(later["shortage_qty"], "4");
+        assert_eq!(later["local_available"], "0");
+        assert_eq!(later["plant_stocks"][0]["earlier_demand"], "14");
+        assert_eq!(check(2, 1).unwrap()["shortage_qty"], "1");
+        assert!(check(9, 4).is_err());
+        receive(&db, 3, "PO2", None);
+        assert_eq!(check(2, 4).unwrap()["shortage_qty"], "1");
+    }
+
+    #[test]
     fn separate_backorder_cannot_spend_stock_owed_on_the_original() {
         let (db, _, existing) = valves();
         let actor = Actor::system_admin("warehouse");

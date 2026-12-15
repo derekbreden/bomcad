@@ -1,0 +1,166 @@
+import type { QueryClient } from "@tanstack/react-query";
+import { todayIsoDate } from "../../lib/format";
+import type {
+  CustomerRecord, SalesAtpRequest, SalesAtpResponse, SalesOrderBlocker, SalesOrderDiagnosticsResponse,
+  SalesOrderRecord, SalesOrdersReadinessSummaryResponse,
+} from "../../types/domain";
+import type { MultiPlantPartDto } from "./InventoryRemnantsView";
+import type { UnifiedQuoteRow } from "./SalesQuoteModel";
+
+interface Orders { items: { id: string; data: SalesOrderRecord; archived: boolean; version: number }[] }
+interface Stock { parts: MultiPlantPartDto[] }
+
+function original<T>(client: QueryClient, key: string[]) {
+  return client.getQueryDefaults(key).initialData as T;
+}
+
+function sampleData<T>(client: QueryClient, key: string[]) {
+  return client.getQueryData<T>(key) ?? original<T>(client, key);
+}
+
+export function recordSampleQuote(client: QueryClient, tenant: string, company: string, id: string, status: string, order?: string) {
+  client.setQueryData<{quotes: Record<string, unknown>[] }>(["sales-quotes", tenant, company], (data) => data && ({
+    ...data,
+    quotes: data.quotes.map((q) => q.id !== id ? q : {
+      ...q, status, lifecycle_status: status, converted_so_id: order,
+    }),
+  }));
+}
+
+export function sampleQuoteOrder(client: QueryClient, tenant: string, company: string, quote: UnifiedQuoteRow,
+  plant: string, customerPo: string, part: string, requestedDate: string) {
+  const customer = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant])
+    .items.find(({data}) => data.id === quote.customerId)?.data;
+  const orders = sampleData<Orders>(client, ["master-sales-orders", tenant]);
+  const date = todayIsoDate();
+  let number = 1001 + orders.items.length;
+  const next = () => `SO-${date.slice(0, 4)}-${number}`;
+  while (orders.items.some((o) => o.id === next())) number++;
+  const order: SalesOrderRecord = {
+    id: next(), company, customer_id: quote.customerId, customer_po: customerPo.trim() || undefined,
+    order_date: date, requested_date: requestedDate, plant_id: plant, currency: "USD", status: "confirmed",
+    payment_terms_days: customer?.payment_terms_days ?? 30,
+    bill_to: customer?.billing_address, ship_to: customer?.shipping_address,
+    lines: quote.lines.map(({qty, ...line}) => ({
+      ...line, qty_ordered: qty, qty_shipped: "0", requested_date: requestedDate,
+      item_id: line.item_id || line.configured_sku || part,
+    })),
+  };
+  saveSampleOrder(client, tenant, order);
+  recordSampleQuote(client, tenant, company, quote.id, "converted", order.id);
+  return order.id;
+}
+
+export function saveSampleOrder(client: QueryClient, tenant: string, order: SalesOrderRecord) {
+  const key = ["master-sales-orders", tenant];
+  const {items} = sampleData<Orders>(client, key);
+  if (items.some((o) => o.id === order.id)) throw new Error("That order number is already in use.");
+  client.setQueryData(key, { items: [{ id: order.id, data: order, version: 1, archived: false }, ...items] });
+  refreshSampleSupply(client, tenant, order.company);
+}
+
+const decimal = (value: number) => String(Number(value.toFixed(6)));
+
+// The initial stock includes the original order. Allocate additional orders in
+// entry order, so a later sale cannot use the same shelf balance a second time.
+export function refreshSampleSupply(client: QueryClient, tenant: string, company: string) {
+  const ordersKey = ["master-sales-orders", tenant];
+  const stockKey = ["ops-multi-plant-stock", tenant, company];
+  const readyKey = ["sales-orders-readiness", tenant, company];
+  const base = original<Orders>(client, ordersKey);
+  if (!base) return;
+  const added = sampleData<Orders>(client, ordersKey).items.filter((o) => !base.items.some((b) => b.id === o.id)).reverse();
+  if (!added.length) return;
+  const stock = sampleData<Stock>(client, stockKey);
+  const originalStock = original<Stock>(client, stockKey);
+  const parts = stock.parts.map((row) => {
+    const start = originalStock.parts.find((p) => p.part_id === row.part_id);
+    return { ...row, by_plant: row.by_plant.map((p) => {
+      const initial = start?.by_plant.find((b) => b.plant_id === p.plant_id);
+      return { ...p, open_demand_qty: initial?.open_demand_qty ?? "0",
+        net_atp: initial?.net_atp ?? p.available, transferable_qty: initial?.transferable_qty ?? p.available };
+    }) };
+  });
+  const initial = original<SalesOrdersReadinessSummaryResponse>(client, readyKey);
+  const summary = { ...initial, by_order: { ...initial.by_order } };
+  const customers = sampleData<{items: {data: CustomerRecord}[]}>(client, ["master-customers-cpq", tenant]);
+  const value = (o: SalesOrderRecord) => o.lines.reduce((sum, l) => sum + Number(l.qty_ordered) * Number(l.unit_price), 0);
+  for (const { id, data: order } of added) {
+    const blockers: SalesOrderBlocker[] = [];
+    const customer = customers.items.find((c) => c.data.id === order.customer_id)?.data;
+    const exposure = [...base.items, ...added].reduce((sum, item) =>
+      sum + (item.data.customer_id === order.customer_id ? value(item.data) : 0), 0);
+    const lines = order.lines.map((line) => {
+      const plant = parts.find((p) => p.part_id === line.item_id)?.by_plant.find((p) => p.plant_id === order.plant_id);
+      const qty = Number(line.qty_ordered);
+      const ahead = Number(plant?.open_demand_qty ?? 0);
+      const available = Math.max(0, Number(plant?.available ?? 0) - ahead);
+      const short = decimal(Math.max(0, qty - available));
+      if (plant) {
+        plant.open_demand_qty = decimal(ahead + qty);
+        plant.net_atp = decimal(Number(plant.net_atp) - qty);
+        plant.transferable_qty = decimal(Math.max(0, Number(plant.transferable_qty) - qty));
+      }
+      if (short !== "0") blockers.push({
+        line_no: line.line_no, code: "STOCK_PARTIAL_SHORTAGE", department: "Operations", severity: "error",
+        title: `${line.item_id} · ${short} ${line.unit} short`,
+        detail: `Line ${line.line_no} needs ${line.qty_ordered} ${line.unit}. ${order.plant_id} has ${decimal(available)} after earlier orders.`,
+        suggested_action: "Check another plant or receive more stock before promising delivery.",
+      });
+      return {
+        ...line, part_id: line.item_id, qty_shipped: "0", qty_open: line.qty_ordered,
+        on_hand: plant?.unrestricted ?? "0", available: decimal(available), shortfall: short, short_by_date: short,
+        status: short === "0" ? "available" : available > 0 ? "partial" : "short",
+      };
+    });
+    const diagnostics: SalesOrderDiagnosticsResponse = {
+      company, order, line_availability: lines, blockers, error_count: blockers.length, warning_count: 0, can_ship: !blockers.length,
+      customer: { id: order.customer_id, name: customer?.name ?? order.customer_id, credit_hold: false,
+        open_ar_estimate: "0", this_order_open_value: value(order).toFixed(2),
+        other_open_so_backlog: (exposure - value(order)).toFixed(2), order_total: value(order).toFixed(2),
+        total_exposure: exposure.toFixed(2) },
+    };
+    client.setQueryData(["sales-order-diagnostics", tenant, id, company], diagnostics);
+    summary.open_orders++;
+    if (blockers.length) summary.needs_attention++;
+    else summary.ready_to_ship++;
+    summary.open_order_value = (Number(summary.open_order_value) + value(order)).toFixed(2);
+    summary.by_order[id] = {
+      can_ship: diagnostics.can_ship, error_count: blockers.length, warning_count: 0,
+      top_blocker_code: blockers[0]?.code, top_blocker_department: blockers[0]?.department,
+      top_blocker_title: blockers[0]?.title, blocker_departments: blockers.length ? ["Operations"] : [],
+    };
+  }
+  client.setQueryData(readyKey, summary);
+  client.setQueryData(stockKey, { ...stock, parts });
+}
+
+export function checkSampleStock(client: QueryClient, tenant: string, request: SalesAtpRequest): SalesAtpResponse {
+  const company = request.company!;
+  const stock = sampleData<Stock>(client, ["ops-multi-plant-stock", tenant, company]);
+  const part = stock.parts.find((p) => p.part_id === request.part_id);
+  const plant = request.requested_plant || part?.by_plant[0]?.plant_id || "";
+  const order = request.sales_order_id && client.getQueryData<SalesOrderDiagnosticsResponse>(
+    ["sales-order-diagnostics", tenant, request.sales_order_id, company]);
+  const first = order && order.order.plant_id === plant && order.line_availability.find((l) =>
+    l.item_id === request.part_id && (request.sales_order_line === undefined || l.line_no === request.sales_order_line));
+  const stocks = (part?.by_plant ?? []).map((p) => {
+    const earlier = Number(p.open_demand_qty);
+    const available = first && p.plant_id === plant ? Number(first.available) : Math.max(0, Number(p.available) - earlier);
+    return { plant: p.plant_id, on_hand: p.unrestricted, available: decimal(available),
+      earlier_demand: first && p.plant_id === plant ? decimal(Number(p.available) - available) : decimal(earlier) };
+  });
+  const local = stocks.find((p) => p.plant === plant)?.available ?? "0";
+  const requested = Number(request.qty_requested);
+  const covered = Math.min(Number(local), requested);
+  const today = todayIsoDate();
+  return {
+    company, part_id: request.part_id, requested_plant: plant, source_plant: plant,
+    qty_requested: String(request.qty_requested), requested_date: request.requested_date ?? today, promised_date: today,
+    promised_qty: decimal(covered), shortage_qty: decimal(requested - covered), local_available: local,
+    can_promise_on_time: covered === requested && today <= (request.requested_date ?? today),
+    fulfillment_path: "local", plant_stocks: stocks, cross_plant_legs: [], scheduled_receipts: [],
+    rescue_sto_recommended: false,
+    legs: covered > 0 ? [{ qty: decimal(covered), available_date: today, source_company: company, source_plant: plant, kind: {kind:"local_unrestricted"} }] : [],
+  };
+}

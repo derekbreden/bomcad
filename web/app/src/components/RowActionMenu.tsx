@@ -1,9 +1,4 @@
-/**
- * Shared Stripe/Mercury RowActionMenu primitive.
- * Enforces the visual craft floor: max 1–2 concise inline actions + a laser-aligned `⋯` overflow
- * menu in every table row, eliminating multi-row stacked button towers across Bomcad.
- */
-import React, { useEffect, useRef, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 
 export interface RowActionItem {
@@ -37,50 +32,64 @@ export function RowActionMenu({
   reserveOverflowSlot = false,
 }: RowActionMenuProps) {
   const [open, setOpen] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const lastFirst = useRef(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (ev: MouseEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(ev.target as Node) &&
-        triggerRef.current &&
-        !triggerRef.current.contains(ev.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
-
-  const handleToggle = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!open && triggerRef.current) {
-      const rect = triggerRef.current.getBoundingClientRect();
-      const menuW = 196;
-      const estimatedH = Math.min(280, overflow.length * 32 + 16);
-      const top =
-        rect.bottom + estimatedH + 8 > window.innerHeight
-          ? Math.max(8, rect.top - estimatedH - 4)
-          : rect.bottom + 4;
-      const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
-      setMenuPos({ top, left });
-    }
-    setOpen((v) => !v);
-  };
-
   const visibleOverflow = overflow.filter(Boolean);
+  const entryCount = visibleOverflow.length;
+
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!open || !trigger || !menu) return;
+
+    menu.showPopover?.();
+    const place = () => {
+      const anchor = trigger.getBoundingClientRect();
+      const above = anchor.top - 12;
+      const below = window.innerHeight - anchor.bottom - 12;
+      const up = menu.scrollHeight > below && above > below;
+      menu.style.maxHeight = Math.max(40, up ? above : below) + "px";
+      menu.style.top = Math.max(8, up ? anchor.top - menu.offsetHeight - 4 : anchor.bottom + 4) + "px";
+      menu.style.left = Math.max(8, Math.min(anchor.right, window.innerWidth - 8) - menu.offsetWidth) + "px";
+    };
+    const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>("button:enabled"));
+    const dismissOutside = (ev: Event) => {
+      if (ev.target instanceof Node && !menu.contains(ev.target) && !trigger.contains(ev.target)) setOpen(false);
+    };
+    const navigate = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setOpen(false);
+        trigger.focus({ preventScroll: true });
+        return;
+      }
+      if (!["Home", "End", "ArrowDown", "ArrowUp"].includes(ev.key) || !buttons.length) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const current = buttons.findIndex(b => b === document.activeElement);
+      const index = ev.key === "Home" ? 0 : ev.key === "End" ? buttons.length - 1 :
+        (current + (ev.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
+      buttons[index].focus();
+    };
+    place();
+    buttons.at(lastFirst.current ? -1 : 0)?.focus({ preventScroll: true });
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", navigate, true);
+    document.addEventListener("scroll", dismissOutside, true);
+    window.addEventListener("resize", place);
+    return () => {
+      if (menu.isConnected) menu.hidePopover?.();
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("keydown", navigate, true);
+      document.removeEventListener("scroll", dismissOutside, true);
+      window.removeEventListener("resize", place);
+    };
+  }, [open, entryCount]);
 
   return (
     <div
@@ -126,7 +135,13 @@ export function RowActionMenu({
           aria-label={menuLabel}
           aria-expanded={open}
           aria-haspopup="menu"
-          onClick={handleToggle}
+          onClick={() => { lastFirst.current = false; setOpen(!open); }}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+            e.preventDefault();
+            lastFirst.current = e.key === "ArrowUp";
+            setOpen(true);
+          }}
         >
           <MoreHorizontal size={14} />
         </button>
@@ -138,7 +153,9 @@ export function RowActionMenu({
           ref={menuRef}
           className="row-overflow-popover"
           role="menu"
-          style={{ top: menuPos.top, left: menuPos.left }}
+          aria-label={menuLabel}
+          popover="manual"
+          style={{ inset: "auto", margin: 0, overflowY: "auto", maxWidth: "calc(100vw - 16px)", zIndex: 120 }}
         >
           {visibleOverflow.map((item, idx) => (
             <React.Fragment key={`${item.label}-${idx}`}>
@@ -146,6 +163,8 @@ export function RowActionMenu({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
+                style={{ flexShrink: 0, minHeight: 34, height: "auto", whiteSpace: "normal", overflowWrap: "anywhere" }}
                 className={`popover-item${item.tone === "danger" ? " popover-item--danger" : ""}`}
                 disabled={item.disabled}
                 title={item.title}

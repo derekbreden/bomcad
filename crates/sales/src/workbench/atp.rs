@@ -59,6 +59,8 @@ pub struct SalesAtpRequest {
     pub allow_ctp: bool,
     #[serde(default)]
     pub sales_order_id: Option<String>,
+    #[serde(default)]
+    pub sales_order_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -239,9 +241,23 @@ pub fn evaluate_sales_atp(
     }
 
     let orders = list_all_master::<SalesOrderRecord>(db, &company)?;
+    if let Some(number) = req.sales_order_line {
+        let found = orders.iter().any(|order| {
+            Some(order.id.as_str()) == req.sales_order_id.as_deref()
+                && order.lines.iter().any(|line| {
+                    line.line_no == number && line.item_id == part_id && line.qty_ordered > line.qty_shipped
+                })
+        });
+        if !found {
+            return Err(WorkbenchError::Validation(format!(
+                "This order no longer has {part_id_str} open on line {number}. Reopen it to check stock."
+            )));
+        }
+    }
     let mut supply = super::supply::Supply::new(&ledger, &wos, receipts, today).for_check(
         &orders,
         req.sales_order_id.as_deref(),
+        req.sales_order_line,
         &part_id,
         &requested_plant,
         requested_date,

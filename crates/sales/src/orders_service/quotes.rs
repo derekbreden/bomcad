@@ -969,11 +969,7 @@ pub fn award_quote(
         order_date: today,
         requested_date: Some(requested_date),
         currency,
-        payment_terms_days: if customer.payment_terms_days > 0 {
-            customer.payment_terms_days
-        } else {
-            30
-        },
+        payment_terms_days: customer.payment_terms_days,
         bill_to: customer.billing_address.clone(),
         ship_to: customer.shipping_address.clone(),
         status: MasterSalesOrderStatus::Confirmed,
@@ -1421,7 +1417,8 @@ mod tests {
             "id": "CUST-DEP-1",
             "company": "US01",
             "code": "CDEP1",
-            "name": "Apex Fabrication"
+            "name": "Apex Fabrication",
+            "payment_terms_days": 0
         }))
         .expect("customer");
         let item: ItemRecord = serde_json::from_value(json!({
@@ -1906,6 +1903,7 @@ mod tests {
 
         let first = award_quote(&db, caller, "QT-DOUBLE-1", default_award_req())
             .expect("initial award succeeds");
+        assert_eq!(first.data["sales_order_record"]["payment_terms_days"], 0);
         let so_id = first.data["sales_order_record"]["id"]
             .as_str()
             .expect("so id")

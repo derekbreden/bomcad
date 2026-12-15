@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { ItemRecord, StockMovementDto } from "../../types/domain";
+import { refreshSampleSupply } from "./SalesSampleOrders";
 import { todayIsoDate } from "../../lib/format";
 
 interface SamplePosition {
@@ -22,7 +23,7 @@ interface SampleStock {
   parts: { part_id: string }[];
 }
 
-interface Count {
+interface Movement {
   tenant: string;
   company: string;
   currency: string;
@@ -33,14 +34,14 @@ interface Count {
   lot: string;
   unit: string;
   price: string;
-  quantity: string;
   difference: string;
   reason: string;
   newItem?: ItemRecord;
+  receipt?: string;
 }
 
-export function recordSampleCount(client: QueryClient, count: Count) {
-  const { tenant, company, part, plant, location, lot, name, unit, price, quantity, difference, newItem } = count;
+export function recordSampleMovement(client: QueryClient, count: Movement) {
+  const { tenant, company, part, plant, location, lot, name, unit, price, difference, newItem, receipt } = count;
   const catalogKey = ["master", tenant, "items"];
   const stockKey = ["ops-multi-plant-stock", tenant, company];
   const ledgerKey = ["ledger-stock", tenant];
@@ -56,12 +57,15 @@ export function recordSampleCount(client: QueryClient, count: Count) {
   const matches = (p: SamplePosition) => p.part_id === part && p.plant === plant
     && p.storage_location === location && (p.lot_id ?? "") === lot;
   const prior = ledger.positions.find(matches);
-  const total = (Number(quantity) * Number(price)).toFixed(2);
+  const quantity = String(Number((Number(prior?.on_hand ?? 0) + Number(difference)).toFixed(6)));
+  const total = (receipt ? Number(prior?.total_value ?? 0) + Number(difference) * Number(price)
+    : Number(quantity) * Number(price)).toFixed(2);
+  const cost = receipt && Number(quantity) > 0 ? (Number(total) / Number(quantity)).toFixed(6) : price;
   const change = Number(total) - Number(prior?.total_value ?? 0);
   const positions = [...ledger.positions.filter((p) => !matches(p)), {
     kind: "standard", company, plant, part_id: part, storage_location: location,
     bucket: { kind: "unrestricted" }, lot_id: lot || null, base_unit: unit, serial_no: null,
-    on_hand: quantity, reserved: "0", available: quantity, unit_cost: price, total_value: total,
+    on_hand: quantity, reserved: "0", available: quantity, unit_cost: cost, total_value: total,
   }];
   const byPlant = stock.plants.map(({ plant_id, name }) => {
     const onHand = positions.filter((p) => p.part_id === part && p.plant === plant_id)
@@ -78,10 +82,11 @@ export function recordSampleCount(client: QueryClient, count: Count) {
     transfer_recommendations: [],
   };
   const movement: StockMovementDto = {
-    id: `COUNT-${history.length + 1}`, seq: history.length + 1, date: todayIsoDate(), recorded_at: new Date().toISOString(),
-    movement_type: "CycleCountAdjustment", sap_code: Number(difference) > 0 ? "701" : "702", part_id: part,
+    id: `${receipt ? "RCV" : "COUNT"}-${history.length + 1}`, seq: history.length + 1, date: todayIsoDate(), recorded_at: new Date().toISOString(),
+    movement_type: receipt ? "GoodsReceipt" : "CycleCountAdjustment",
+    sap_code: receipt ? "101" : Number(difference) > 0 ? "701" : "702", part_id: part,
     plant, sloc: location, lot_id: lot || null, qty: difference, unit, unit_cost: price, total_value: Math.abs(change).toFixed(2),
-    currency: count.currency, reference: "COUNT", reason: count.reason, actor: "Sample", reversed: false,
+    currency: count.currency, reference: receipt || "COUNT", reason: count.reason, actor: "Sample", reversed: false,
   };
   if (newItem) {
     const items = [...catalog.items, { id: part, data: newItem, version: 1, archived: false }];
@@ -94,4 +99,5 @@ export function recordSampleCount(client: QueryClient, count: Count) {
   });
   client.setQueryData(stockKey, { ...stock, parts: [...stock.parts.filter((p) => p.part_id !== part), summary] });
   client.setQueryData(historyKey, { company, movements: [movement, ...history], count: history.length + 1 });
+  refreshSampleSupply(client, tenant, company);
 }

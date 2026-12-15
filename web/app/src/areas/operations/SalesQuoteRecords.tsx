@@ -2,12 +2,13 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
+import type { CustomerRecord } from "../../types/domain";
 import type { SalesCustomer, SalesItem } from "./SalesQuoteModel";
-import { normalizeOrderUnit } from "./SalesOrderModal";
+import { normalizeOrderUnit } from "./SalesQuoteModel";
 
 export function NewCustomer({ customers, tenant, company, onClose, onCreated }: {
   customers: SalesCustomer[]; tenant: string; company: string;
-  onClose: () => void; onCreated: (customer: SalesCustomer) => void;
+  onClose: () => void; onCreated: (customer: CustomerRecord) => void;
 }) {
   const client = useQueryClient();
   const [name, setName] = useState("");
@@ -24,10 +25,11 @@ export function NewCustomer({ customers, tenant, company, onClose, onCreated }: 
     if (!name.trim() || !code.trim() || busy) return;
     setBusy(true);
     try {
-      const customer = { id: code.trim(), name: name.trim(), email: email.trim() || undefined };
-      const saved = await bomcadApi.createMaster(tenant, "customers", {
-        ...customer, company, code: customer.id, payment_terms_days: Number(terms), customer_tier: "Standard",
-      });
+      const customer = {
+        id: code.trim(), name: name.trim(), email: email.trim() || undefined,
+        company, code: code.trim(), payment_terms_days: Number(terms), customer_tier: "Standard",
+      };
+      const saved = await bomcadApi.createMaster(tenant, "customers", customer);
       await Promise.all([
         client.invalidateQueries({ queryKey: ["master-customers-cpq", tenant] }),
         client.invalidateQueries({ queryKey: ["master", tenant, "customers"] }),

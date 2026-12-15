@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 function startTrial() {
-  window.history.replaceState(null, "", "/try/?studio=inventory");
+  window.history.replaceState(null, "", "/try/?studio=bom&start=inventory");
   const client = new QueryClient();
   loadBrowserRecords(client);
   render(

@@ -5,7 +5,7 @@ import { bomcadApi, formatApiError } from "../../api/client";
 import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { QuoteLineRecord, SalesPriceLookupResponse } from "../../types/domain";
-import { normalizeOrderUnit } from "./SalesOrderModal";
+import { normalizeOrderUnit } from "./SalesQuoteModel";
 import { makeEntry, readInquiry, readQuoteSheet, type QuoteEntry } from "./SalesQuoteInput";
 import type { QuoteStart, SalesCustomer, SalesItem } from "./SalesQuoteModel";
 

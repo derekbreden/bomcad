@@ -43,3 +43,93 @@
     margin-top: auto;
   }
 }
+
+.so-lines, .so-lines tbody {
+  display: block;
+  width: 100%;
+}
+.so-lines tr {
+  display: grid;
+  padding: 14px;
+  gap: 10px 12px;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-areas:
+    "no part part part part part desc desc desc desc desc remove"
+    "qty qty unit unit price price price date date date total total";
+}
+.so-lines tr + tr { border-top: 1px solid var(--line-default); }
+.so-lines td { min-width: 0; padding: 0; overflow-wrap: anywhere; }
+.so-lines td[data-label]:not(.so-remove)::before {
+  content: attr(data-label);
+  display: block;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  margin: 0 0 5px;
+}
+.so-lines :is(.input, .select) { min-width: 0; width: 100%; }
+.so-lines .badge { white-space: normal; }
+.so-lines input::-webkit-inner-spin-button { appearance: none; }
+.so-lines .so-number { grid-area: no; color: var(--text-muted); }
+.so-lines .so-item { grid-area: part; }
+.so-lines .so-desc { grid-area: desc; }
+.so-lines .so-qty { grid-area: qty; }
+.so-lines .so-unit { grid-area: unit; }
+.so-lines .so-price { grid-area: price; }
+.so-lines .so-date { grid-area: date; }
+.so-lines .so-amount { grid-area: total; font-weight: 650; white-space: normal; }
+.so-lines .so-remove { grid-area: remove; align-self: center; }
+.so-customer, .so-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+  gap: 4px 10px;
+}
+.so-customer .btn-link { font-size: var(--text-xs); }
+.so-repeat { color: var(--warn-ink); }
+.so-addresses summary { cursor: pointer; color: var(--accent-ink); padding-block: 6px; }
+.so-address-grid, .so-city {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.so-city { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.so-entries { container-type: inline-size; }
+@container (width < 690px) {
+  .so-lines tr {
+    grid-template-areas:
+      "no no part part part part part part part part remove remove"
+      "desc desc desc desc desc desc desc desc desc desc desc desc"
+      "qty qty qty qty unit unit unit price price price price price"
+      "date date date date date date date total total total total total";
+  }
+}
+@container (width < 415px) {
+  .so-lines tr {
+    gap: 10px 8px;
+    padding: 10px;
+    grid-template-areas:
+      "no no no no no no no no no no remove remove"
+      "part part part part part part part part part part part part"
+      "desc desc desc desc desc desc desc desc desc desc desc desc"
+      "qty qty qty qty qty qty unit unit unit unit unit unit"
+      "price price price price price price total total total total total total"
+      "date date date date date date date date date date date date";
+  }
+}
+
+.so-lines .so-shelf {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding-top: 10px;
+  font-size: var(--text-xs);
+  border-top: 1px solid var(--line-default);
+  color: var(--text-secondary);
+}

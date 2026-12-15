@@ -839,12 +839,6 @@ fn build_sales_order_ack_doc(
         });
     }
 
-    let terms_days = if so.payment_terms_days > 0 {
-        so.payment_terms_days
-    } else {
-        customer.as_ref().map(|c| c.payment_terms_days).unwrap_or(0)
-    };
-
     let mut branding = company_branding_from_master(db, &company)?;
     if branding.street.trim().is_empty()
         && branding.city.trim().is_empty()
@@ -881,7 +875,15 @@ fn build_sales_order_ack_doc(
         currency: so.currency,
         status,
         holds: shipment_holds(&so, &diagnostics),
-        payment_terms: (terms_days > 0).then(|| format!("Net {terms_days}")),
+        payment_terms: match so.payment_terms_days {
+            0 if so.status == MasterSalesOrderStatus::Draft => customer
+                .as_ref()
+                .map(|c| c.payment_terms_days)
+                .filter(|days| *days > 0)
+                .map(|days| format!("Net {days}")),
+            0 => Some("Due on receipt".to_owned()),
+            days => Some(format!("Net {days}")),
+        },
         bill_to,
         ship_to,
         lines,
@@ -1099,6 +1101,7 @@ mod tests {
             "currency": Currency::USD,
             "status": MasterSalesOrderStatus::Confirmed,
             "credit_status": "blocked",
+            "payment_terms_days": 0,
             "lines": ack_line()
         }))
         .expect("credit-blocked so");
@@ -1121,6 +1124,7 @@ mod tests {
         let credit = build_sales_order_ack_doc(&db, caller, "SO-CREDIT-1", &query)
             .expect("build credit-blocked ack doc");
         assert_eq!(credit.status, AckStatus::Confirmed);
+        assert_eq!(credit.payment_terms.as_deref(), Some("Due on receipt"));
         assert!(credit.holds.contains(&ShipmentHold::AccountReview), "{:?}", credit.holds);
         assert!(!credit.holds.contains(&ShipmentHold::DeliveryHold), "{:?}", credit.holds);
     }

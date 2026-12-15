@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { X } from "lucide-react";
 
 export interface DrawerModalProps {
@@ -39,13 +39,15 @@ export function DrawerModal({
   testId,
   children,
 }: DrawerModalProps) {
+  const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        onClose();
-      }
+      if (ev.key !== "Escape" || ev.defaultPrevented) return;
+      const stack = document.querySelectorAll('.modal-card[aria-modal="true"]');
+      if (stack[stack.length - 1] !== dialog.current) return;
+      ev.preventDefault();
+      onClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
@@ -93,6 +95,7 @@ export function DrawerModal({
       }}
     >
       <div
+        ref={dialog}
         className="modal-card"
         style={cardStyle}
         role="dialog"

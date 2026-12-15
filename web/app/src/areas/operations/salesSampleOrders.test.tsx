@@ -1,0 +1,122 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { loadBrowserRecords } from "../../data/browserRecords";
+import { sampleCompanies } from "../../lib/studios";
+import { AppStateProvider } from "../../state/AppStateContext";
+import { InventoryRemnantsView } from "./InventoryRemnantsView";
+import { SalesCpqView } from "./SalesCpqView";
+import { checkSampleStock } from "./SalesSampleOrders";
+import type { SalesOrderRecord } from "../../types/domain";
+
+vi.mock("../../lib/browserSample", async (original) => ({
+  ...await original<typeof import("../../lib/browserSample")>(), inBrowserSample: true,
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  sessionStorage.clear();
+  window.history.replaceState(null, "", "/");
+});
+
+const {slug, code} = sampleCompanies.enterprise_mfg;
+const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+const fill = (field: string, value: string) => fireEvent.change(screen.getByLabelText(field), {target: {value}});
+function firstOrder(client: QueryClient) {
+  return client.getQueryData<{items: {data: SalesOrderRecord}[]}>(["master-sales-orders", slug])!.items[0].data;
+}
+
+function visit(client: QueryClient, page: "orders" | "quotes" | "inventory") {
+  cleanup();
+  window.history.replaceState(null, "", "/try/?studio=" + (page === "inventory" ? "bom" : "sales") + "&start=" + page);
+  render(<QueryClientProvider client={client}><AppStateProvider>
+    {page === "inventory" ? <InventoryRemnantsView section="stock" /> : <SalesCpqView workspace={page} />}
+  </AppStateProvider></QueryClientProvider>);
+}
+
+it("carries a shelf count, selling price and plant into an order and keeps the unsold balance distinct from the count", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  visit(client, "inventory");
+  click("shelf-add-item");
+  fill("Item name", "Bicycle tube 27 × 1 1/4");
+  fill("Part number", "TUBE");
+  fill("Plant", "P100");
+  fill("Location", "Blue crate");
+  fill("Quantity counted", "12");
+  fill("Unit cost (USD)", "4.50");
+  fill("Selling price (USD)", "12.95");
+  click("save-inventory-count");
+  await screen.findByTestId("shelf-row-TUBE");
+  fill("Find a part or location", "27x1 1/4");
+  click("shelf-sell-TUBE");
+  visit(client, "orders");
+  expect(await screen.findByTestId("so-line-price-0")).toHaveValue(12.95);
+  expect(screen.getByTestId("so-modal-plant-select")).toHaveValue("P100");
+  expect(screen.getByTestId("so-line-item-select-0")).toHaveValue("TUBE");
+  fill("Line 1 quantity", "7");
+  fill("Payment Terms (Days)", "0");
+  expect(screen.getByTestId("so-modal-grand-total")).toHaveTextContent("$90.65");
+  expect(screen.getByTestId("so-stock-0")).toHaveTextContent("5 left after this order");
+  click("so-modal-save-btn");
+  await screen.findByTestId("sales-order-detail-panel");
+  expect(firstOrder(client)).toMatchObject({ payment_terms_days: 0, lines: [{qty_ordered: "7", unit_price: "12.95"}] });
+  expect(checkSampleStock(client, slug, {company: code, part_id: "TUBE", requested_plant: "P100", qty_requested: "6"}))
+    .toMatchObject({ promised_qty: "5", shortage_qty: "1" });
+  visit(client, "inventory");
+  const row = await screen.findByTestId("shelf-row-TUBE");
+  expect(row).toHaveTextContent("12 ea");
+  expect(row).toHaveTextContent("5 to spare");
+  click("shelf-count-TUBE");
+  fill("Quantity counted (ea)", "16");
+  click("save-inventory-count");
+  await waitFor(() => expect(row).toHaveTextContent("9 to spare"));
+  click("shelf-receive-stock-btn");
+  fill("Quantity", "3");
+  fill("Unit cost (USD)", "5.00");
+  fill("Reference", "DELIVERY-7");
+  expect(screen.getByText("16 → 19 ea")).toBeVisible();
+  click("submit-stock-movement-btn");
+  await waitFor(() => expect(row).toHaveTextContent("12 to spare"));
+  expect(client.getQueryData(["ledger-movements", slug, ""])).toMatchObject({
+    movements: expect.arrayContaining([expect.objectContaining({sap_code: "101", reference: "DELIVERY-7", total_value: "15.00"})]),
+  });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("checks a new quote behind existing demand, records acceptance, converts once and keeps the quoted PO and amounts", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call"));
+  const client = new QueryClient();
+  loadBrowserRecords(client);
+  visit(client, "quotes");
+  const quote = "QT-MH-2026-01";
+  click("quote-row-" + quote);
+  fill("Ship from", "P100");
+  click("quote-stock-MHC-VALVE-ASSY");
+  const verdict = await screen.findByTestId("atp-verdict-banner");
+  expect(verdict).toHaveTextContent("0 of 15 covered");
+  expect(verdict).toHaveTextContent("30 needed for earlier orders");
+  fireEvent.click(within(screen.getByRole("dialog")).getAllByRole("button", { name: "Close" })[0]);
+  click("quote-accept-" + quote);
+  fill("Customer reference or PO", "PO-811");
+  fireEvent.click(screen.getByRole("button", {name:"Customer accepted"}));
+  await screen.findByText("Ready for an order");
+  click("quote-award-" + quote);
+  expect(screen.getByLabelText("Fulfillment plant")).toHaveValue("P100");
+  expect(screen.getByLabelText("Customer PO Number")).toHaveValue("PO-811");
+  fireEvent.click(screen.getByRole("button", {name:"Create sales order"}));
+  const order = firstOrder(client);
+  expect(order).toMatchObject({
+    customer_po: "PO-811", plant_id: "P100",
+    lines: [{qty_ordered: "15", unit_price: "560.00"}, {qty_ordered: "10", unit_price: "78.00"}],
+  });
+  visit(client, "orders");
+  expect(await screen.findByTestId("sales-order-detail-panel")).toHaveTextContent(order.id);
+  visit(client, "quotes");
+  click("quote-row-" + quote);
+  expect(screen.queryByTestId("quote-award-" + quote)).toBeNull();
+  expect(screen.getByRole("button", {name:"Open " + order.id})).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
+});

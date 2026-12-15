@@ -72,7 +72,6 @@ import type {
 } from "../../types/domain";
 import {
   SalesOrderModal,
-  normalizeOrderUnit,
   type ExtendedCustomerRecord,
   type ExtendedSalesOrderRecord,
   type SalesOrderPrefill,
@@ -83,9 +82,10 @@ import { SalesCustomFamilyDrawer } from "./SalesCustomFamilyDrawer";
 import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
 import { SalesQuotes } from "./SalesQuotes";
-import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
+import { normalizeOrderUnit, type QuoteStart, type UnifiedQuoteRow } from "./SalesQuoteModel";
 import { NewQuoteItem } from "./SalesQuoteRecords";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
+import { recordSampleQuote, sampleQuoteOrder, saveSampleOrder } from "./SalesSampleOrders";
 import { SalesQuoteReview } from "./SalesQuoteReview";
 import { inBrowserSample } from "../../lib/browserSample";
 import "./SalesQuotes.css";
@@ -1756,6 +1756,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     version: number;
     data: ExtendedSalesOrderRecord;
   } | null>(null);
+  const [stockPick, setStockPick] = useState<{part: string; plant: string} | null>(null);
   const [soPrefill, setSoPrefill] = useState<SalesOrderPrefill | null>(null);
 
   // Ship Sales Order Drawer
@@ -1896,7 +1897,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   // --------------------------------------------------------------------------
   const [quoteBuilderOpen, setQuoteBuilderOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<QuoteStart | null>(null);
-  const canStartQuote = inBrowserSample || caps.can_write_sales;
+  const canStartSale = inBrowserSample || caps.can_write_sales;
 
   // CNC quantity-break quoting state.
   const [quoteNumber, setQuoteNumber] = useState("");
@@ -2013,6 +2014,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     if (workspace === "orders") {
       const id = consumeNavHint("bomcad.sales.focusOrderId");
       if (id) openOrder(id);
+      const pick = consumeNavHint("bomcad.sales.stock");
+      if (!id && pick && (inBrowserSample || caps.can_write_sales)) {
+        try {
+          const { tenant, company, part, plant } = JSON.parse(pick);
+          if (tenant === activeTenant && company === activeCompany && typeof part === "string" && typeof plant === "string") {
+            setStockPick({ part, plant });
+          }
+        } catch { /* Ignore malformed navigation. */ }
+      }
     } else {
       const id = consumeNavHint("bomcad.sales.focusQuoteId");
       if (id) openQuote(id);
@@ -2042,6 +2052,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     setOrdersSort({ col: "default", dir: "asc" });
     setFocusedQuoteId(null);
     setAwardQuoteTarget(null);
+    setStockPick(null);
     setReviseQuoteTarget(null);
     setQuoteBuilderOpen(false);
     setSoModalOpen(false);
@@ -2220,17 +2231,18 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     const line = selected ?? open[0];
     const plant = resolveLineFulfillmentPlant(line, order.plant_id);
     const demand = open.filter((l) => l.item_id === line?.item_id &&
-      (!selected || byRequest(l, selected) <= 0) && resolveLineFulfillmentPlant(l, order.plant_id) === plant);
+      (!selected || l.line_no === selected.line_no) && resolveLineFulfillmentPlant(l, order.plant_id) === plant);
     const qty = demand.reduce((sum, l) => sum + parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"), 0);
     setAtpInitial(line ? {
       partId: line.item_id,
-      description: demand.length > 1
+      description: selected ? `Line ${selected.line_no} · ${order.id} · ${line.description}` : demand.length > 1
         ? `${order.id} · open quantity on lines ${demand.map((l) => l.line_no).join(", ")}`
         : line.description,
       requestedPlant: plant,
       qtyRequested: String(qty),
       requestedDate: due(selected ?? demand.at(-1) ?? line),
       salesOrderId: order.id,
+      salesOrderLine: selected?.line_no,
     } : null);
     setAtpModalOpen(true);
   };
@@ -2383,6 +2395,24 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const liveCustomers = useMemo(() => customersQuery.data?.items ?? [], [customersQuery.data]);
   const liveItems = useMemo(() => itemsQuery.data?.items ?? [], [itemsQuery.data]);
   const livePlants = useMemo(() => plantsQuery.data?.items ?? [], [plantsQuery.data]);
+  const orderLoading = salesOrdersQuery.isLoading || customersQuery.isLoading || itemsQuery.isLoading || plantsQuery.isLoading;
+  useEffect(() => {
+    if (!stockPick || orderLoading) return;
+    setStockPick(null);
+    const item = liveItems.find((i) => !i.archived && [i.id, i.data.id, i.data.sku].includes(stockPick.part))?.data;
+    if (!item) {
+      pushToast({ tone: "warn", title: `Couldn’t load ${stockPick.part} for sale`, detail: "Check the item in the catalog." });
+      return;
+    }
+    setEditingOrderEntry(null);
+    setSoPrefill({
+      plantId: stockPick.plant,
+      lines: [{ item_id: item.id, description: item.name, unit: item.base_unit, qty_ordered: "1",
+        unit_price: parseDecimal(item.default_sell_price) > 0 ? parseDecimal(item.default_sell_price).toFixed(2) : "" }],
+    });
+    setSoModalOpen(true);
+  }, [stockPick, orderLoading, liveItems, pushToast]);
+
 
   const customerMap = useMemo(() => {
     const map = new Map<string, ExtendedCustomerRecord>();
@@ -2938,7 +2968,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             { label: "Plant", value: order.plant_id, mono: true },
             { label: "Line Items", value: `${(order.lines ?? []).length}`, mono: true },
             { label: "Order Total", value: formatMoney(total, order.currency), mono: true },
-            { label: "Payment Terms", value: `Net ${order.payment_terms_days ?? 30} days` },
+            { label: "Payment Terms", value: order.payment_terms_days === 0 ? "Due on receipt" : `Net ${order.payment_terms_days ?? 30} days` },
           ],
         },
         {
@@ -4183,6 +4213,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     recipientEmail?: string,
     notes?: string,
   ) => {
+    if (inBrowserSample) {
+      const next = { send: "sent", accept: "approved", expire: "expired" };
+      recordSampleQuote(queryClient, activeTenant, activeCompany, quoteId, next[action]);
+      return true;
+    }
     setQuoteLifecycleBusyId(quoteId);
     try {
       if (action === "send") {
@@ -4204,8 +4239,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["quote-revisions", activeTenant] }),
       ]);
+      return true;
     } catch (err) {
       reportApiError(`Quote ${action} (${quoteId})`, err);
+      return false;
     } finally {
       setQuoteLifecycleBusyId(null);
     }
@@ -4585,14 +4622,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   }, [quotesQuery.data, booksEstimatesQuery.data, customerMap]);
 
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
-  const beginOrder = (q: UnifiedQuoteRow) => {
-    if (!isLiveServerConnected || getQuoteAwardBlockReason(q, todayIsoDate())) return;
+  const beginOrder = (q: UnifiedQuoteRow, selectedPlant: string, reference: string) => {
+    if ((!isLiveServerConnected && !inBrowserSample) || getQuoteAwardBlockReason(q, todayIsoDate())) return;
     setAddAwardPart(false);
     setAwardQuoteTarget(q);
     setAwardPartId("");
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
-    setAwardPlant(typeof plant === "string" ? plant : "");
-    setAwardCustomerPo("");
+    setAwardPlant(typeof plant === "string" ? plant : selectedPlant);
+    setAwardCustomerPo(reference);
     setAwardDepositPct("0");
     setAwardSelectedQty(q.qtyOptions[0]?.qty ?? q.lines[0]?.qty ?? "1");
     setAwardCreateWo(false);
@@ -4600,7 +4637,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
   const handleAwardQuote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!awardQuoteTarget || !isLiveServerConnected) return;
+    if (!awardQuoteTarget || (!isLiveServerConnected && !inBrowserSample)) return;
     const latestQuote = unifiedQuotes.find((row) => row.id === awardQuoteTarget.id);
     const awardBlockReason = getQuoteAwardBlockReason(
       latestQuote ?? awardQuoteTarget,
@@ -4630,7 +4667,10 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           ? awardDepositPct.trim()
           : undefined;
 
-      if (isMasterPersisted) {
+      if (inBrowserSample) {
+        createdSoId = sampleQuoteOrder(queryClient, activeTenant, activeCompany, awardQuoteTarget,
+          awardPlant, awardCustomerPo, awardPartId, addDaysIso(todayIsoDate(), 14));
+      } else if (isMasterPersisted) {
         const res = await bomcadApi.awardSalesQuote(activeTenant, awardQuoteTarget.id, {
           selected_qty:
             awardQuoteTarget.mode === "mutually_exclusive_qty_breaks"
@@ -4681,7 +4721,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         createdSoId = converted.sales_order?.id || "";
       }
 
-      await Promise.all([
+      if (!inBrowserSample) await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["sales-quotes", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-quotes", activeTenant] }),
@@ -4689,6 +4729,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["master-items", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
@@ -5358,7 +5399,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           {profileConfig.showHanaTabs && subtab === "orders" && (
             <button type="button" className="btn" data-testid="sales-tab-hana" onClick={() => setSubtab("hana-sd")}>SAP sales</button>
           )}
-          {subtab === "orders" && caps.can_write_sales && !noOrdersYet && !inBrowserSample && (
+          {subtab === "orders" && canStartSale && !noOrdersYet && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -7323,14 +7364,14 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                   <td className="lead-on-phone">
                                     <div
                                       className="cell-focal mono"
-                                      title={line.item_id}
+                                      title={line.configured_sku || line.item_id}
                                       style={{
                                         fontSize: "12px",
                                         overflowWrap: "anywhere",
                                         whiteSpace: "normal",
                                       }}
                                     >
-                                      {line.item_id}
+                                      {line.configured_sku || line.item_id}
                                       {isConfiguredMto && " · Configured"}
                                       {linePlant !== activeSelectedOrder.plant_id &&
                                         ` · ${linePlant}`}
@@ -7396,7 +7437,19 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                         {
                                           label: "Check availability",
                                           testId: `so-line-atp-${line.line_no}`,
+                                          disabled: lineOpenQty <= 0,
                                           onClick: () => checkOrderStock(activeSelectedOrder, line),
+                                        },
+                                        {
+                                          label: "View in inventory",
+                                          testId: `so-line-inventory-${line.line_no}`,
+                                          onClick: () => {
+                                            emitNavHints({
+                                              "bomcad.inventory.tab": "shelf",
+                                              [`bomcad.inventory.item.${activeTenant}.${activeCompany}`]: line.item_id,
+                                            });
+                                            navigate("ops.inventory");
+                                          },
                                         },
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&
@@ -7509,7 +7562,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         <span className="kv-v mono">{activeSelectedOrder.plant_id}</span>
                         <span className="kv-k">Payment Terms</span>
                         <span className="kv-v">
-                          Net {activeSelectedOrder.payment_terms_days ?? 30} days
+                          {activeSelectedOrder.payment_terms_days === 0 ? "Due on receipt" : `Net ${activeSelectedOrder.payment_terms_days ?? 30} days`}
                         </span>
                         <span className="kv-k">Credit Status</span>
                         <span
@@ -8073,7 +8126,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       {subtab === "quotes" && (
         <>
-          {editingQuote && canStartQuote ? (
+          {editingQuote && canStartSale ? (
             <SalesQuoteEditor
               source={editingQuote}
               canAddItems={canEditCatalog}
@@ -8095,21 +8148,30 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               seller={activeTenantObj?.legal_name || activeCompany}
               email={customerMap.get(focusedQuote.customerId)?.email ?? ""}
               live={isLiveServerConnected}
-              canWrite={!caps.is_agent && (caps.can_write_sales || caps.is_admin)}
+              canWrite={inBrowserSample || (!caps.is_agent && (caps.can_write_sales || caps.is_admin))}
               canRevise={!caps.is_agent && (caps.can_write_sales || caps.can_configure_quote || caps.is_admin)}
-              canOrder={caps.can_write_sales && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
+              canOrder={canStartSale && (isLiveServerConnected || inBrowserSample) && !getQuoteAwardBlockReason(focusedQuote, todayIsoDate())}
               busy={quoteLifecycleBusyId === focusedQuote.id}
               onRecord={(action, email, notes) => handleQuoteLifecycleAction(focusedQuote.id, action, email, notes)}
               onRevise={() => openQuoteReviseModal(focusedQuote)}
               onHistory={() => setQuoteRevisionsModalId(focusedQuote.id)}
-              onOrder={() => beginOrder(focusedQuote)}
+              plants={livePlants.filter((p) => !p.archived).map(({id, data}) => ({ id: data.plant_id || id, name: data.name || id }))}
+              onCheck={(partId, qty, plant) => {
+                setAtpInitial({
+                  partId, requestedPlant: plant, qtyRequested: String(Number(qty.toFixed(6))),
+                  requestedDate: addDaysIso(todayIsoDate(), 14),
+                  description: `${focusedQuote.id} · ${focusedQuote.customerName}`,
+                });
+                setAtpModalOpen(true);
+              }}
+              onOrder={(plant, reference) => beginOrder(focusedQuote, plant, reference)}
               onOpenOrder={openOrder}
             />
           ) : (
             <SalesQuotes
               quotes={unifiedQuotes}
               live={isLiveServerConnected}
-              canWrite={canStartQuote}
+              canWrite={canStartSale}
               loading={quotesQuery.isLoading}
               error={quotesQuery.isError}
               onRetry={() => void quotesQuery.refetch()}
@@ -8461,7 +8523,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           data-testid="sales-configurator-panel"
           style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
-          {liveItems.some(({data}) => data.cad_file || data.cad_part_id) && canStartQuote && (
+          {liveItems.some(({data}) => data.cad_file || data.cad_part_id) && canStartSale && (
             <div>
               <button type="button" className="btn" onClick={() => {
                 setFocusedQuoteId(null);
@@ -10399,7 +10461,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
 
       {/* Create / Edit Multi-Line Sales Order Modal */}
       <SalesOrderModal
-        open={soModalOpen}
+        open={soModalOpen && !orderLoading}
         onClose={() => {
           setSoModalOpen(false);
           setEditingOrderEntry(null);
@@ -10413,10 +10475,12 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         plants={livePlants}
         editingOrder={editingOrderEntry}
         prefill={soPrefill}
-        existingOrderCount={salesOrderEntries.length}
+        existingOrders={salesOrderEntries}
         showHanaTabs={profileConfig.showHanaTabs}
         onSaved={(savedOrder, isEdit) => {
-          if (!isLiveServerConnected) {
+          if (inBrowserSample) {
+            saveSampleOrder(queryClient, activeTenant, savedOrder);
+          } else if (!isLiveServerConnected) {
             setPreviewOrders((prev) =>
               isEdit
                 ? prev.map((o) => (o.id === savedOrder.id ? savedOrder : o))
@@ -10425,6 +10489,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           } else {
             void Promise.all([
               queryClient.invalidateQueries({ queryKey: ["master-sales-orders", activeTenant] }),
+              queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
               queryClient.invalidateQueries({ queryKey: ["sales-customer-360", activeTenant] }),
               queryClient.invalidateQueries({
                 queryKey: ["sales-order-diagnostics", activeTenant],
@@ -10858,7 +10923,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                 {liveItems.filter((it) => !it.archived).map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
                 {awardPartId && !liveItems.some((it) => it.id === awardPartId) && <option value={awardPartId}>{awardPartId}</option>}
               </select>
-              {canEditCatalog && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
+              {!inBrowserSample && canEditCatalog && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
                 onClick={() => setAddAwardPart(true)}>+ New catalog item</button>}
             </div>
           )}
@@ -10882,8 +10947,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           {awardQuoteTarget?.source === "sales_quote" && (awardPlant || livePlants.length > 0) && (
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="award-plant">Fulfillment plant</label>
-              <select id="award-plant" className="select" disabled={Boolean(routedPlant)} value={awardPlant} onChange={(e) => setAwardPlant(e.target.value)}>
-                <option value="">Company default</option>
+              <select id="award-plant" className="select" required disabled={Boolean(routedPlant)} value={awardPlant} onChange={(e) => setAwardPlant(e.target.value)}>
+                <option value="" disabled>Choose a plant…</option>
                 {livePlants.map(({ id, data }) => (
                   <option key={id} value={data.plant_id || id}>{data.name || id} ({data.plant_id || id})</option>
                 ))}
@@ -10905,6 +10970,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             />
           </div>
 
+          {!inBrowserSample && <>
           {canPostDeposit ? (
             <div className="field">
               <label htmlFor="award-deposit">Customer Deposit (%)</label>
@@ -10940,6 +11006,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               <span>Also create a work order</span>
             </label>
           </div>
+          </>}
         </form>
       </DrawerModal>
 

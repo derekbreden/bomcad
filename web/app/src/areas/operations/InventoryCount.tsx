@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { inBrowserSample } from "../../lib/browserSample";
 import type { ItemKind } from "../../types/domain";
-import { recordSampleCount } from "./InventorySample";
+import { recordSampleMovement } from "./InventorySample";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { StockPositionRow } from "./InventoryRemnantsView";
@@ -65,6 +65,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
   const [unit, setUnit] = useState(item?.unit ?? "ea");
   const [kind, setKind] = useState<ItemKind>("purchased");
   const [count, setCount] = useState("");
+  const [sellPrice, setSellPrice] = useState("");
   const [plant, setPlant] = useState(initialPlant);
   const [positions, setPositions] = useState(item?.positions ?? []);
   const [selection, setSelection] = useState(() => {
@@ -129,15 +130,15 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
     let catalogSaved = created;
     const newItem = opening ? {
       id: part, company, sku: part, name: name.trim(), base_unit: unit, kind,
-      standard_unit_cost_6dp: price.trim(), default_sell_price: "0.00",
+      standard_unit_cost_6dp: price.trim(), default_sell_price: sellPrice ? Number(sellPrice).toFixed(2) : "0.00",
     } : undefined;
     const reason = `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`;
     try {
       if (inBrowserSample) {
-        if (difference !== "0") recordSampleCount(client, {
+        if (difference !== "0") recordSampleMovement(client, {
           tenant, company, currency, name: name.trim(), part, plant, location, lot: lotId, unit,
           price: needsValue ? price.trim() : selected?.unitCost ?? price.trim(),
-          quantity: count.trim(), difference, reason, newItem,
+          difference, reason, newItem,
         });
       } else {
         if (await balanceChanged()) return;
@@ -236,6 +237,10 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, p
             <input className="input" inputMode="decimal" value={price} required disabled={created} placeholder="Unit cost"
               onChange={(e) => setCost(e.target.value)} pattern="[0-9]+([.][0-9]{1,6})?" />
           </label>
+          {!item && <label className="field">Selling price ({currency})
+            <input className="input" inputMode="decimal" value={sellPrice} disabled={created} placeholder="Optional"
+              onChange={(e) => setSellPrice(e.target.value)} pattern="[0-9]+([.][0-9]{1,2})?" />
+          </label>}
           {!item && <label className="field">Item type
             <select className="select" disabled={created} value={kind} onChange={(e) => setKind(e.target.value as ItemKind)}>
               <option value="purchased">Purchased</option>

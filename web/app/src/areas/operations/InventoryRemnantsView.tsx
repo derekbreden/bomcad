@@ -29,6 +29,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { recordSampleMovement } from "./InventorySample";
 import { InventoryCount, type CountItem } from "./InventoryCount";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -225,7 +226,7 @@ interface MultiPlantTransferRecDto {
   suggested_transfer_qty: string;
 }
 
-interface MultiPlantPartDto {
+export interface MultiPlantPartDto {
   part_id: string;
   name: string;
   total_unrestricted: string;
@@ -473,6 +474,10 @@ function formatItemCategoryLabel(kind?: string): string {
     default:
       return kind ? formatEnumLabel(kind) : "Part";
   }
+}
+
+function shelfSearchKey(text: string) {
+  return text.toLowerCase().replace(/×/g, "x").replace(/\s+/g, "");
 }
 
 function formatQty(val: number): string {
@@ -978,6 +983,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         hintedTab = "hana-mmbe";
       }
     }
+    if (section === "stock") {
+      const item = consumeNavHint(`bomcad.inventory.item.${activeTenant}.${activeCompany}`);
+      if (item) {
+        setShelfSearch(item);
+        setShelfFilter("all");
+        setShelfPlantFilter("");
+        setSelectedId(item);
+        hintedTab = "shelf";
+      }
+    }
     const focusPo = section === "purchasing" ? consumeNavHint("bomcad.purchasing.focusPoId") : null;
     if (focusPo) {
       setSelectedId(focusPo);
@@ -1063,7 +1078,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
     setMmbeFilter("all");
     setCounting(null);
-    setShelfSearch("");
+    if (!consumed) setShelfSearch("");
     setShelfFilter("all");
   }, [activeTenant, isLiveServerConnected, hanaMeta.active]);
 
@@ -1170,7 +1185,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const multiPlantStockQuery = useQuery({
     queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
     gcTime: inBrowserSample ? Infinity : undefined,
-    queryFn: () => bomcadApi.getMultiPlantStock(activeTenant),
+    queryFn: () => bomcadApi.getMultiPlantStock(activeTenant, { company: activeCompany }),
     enabled: liveAuthenticated && subtab === "shelf",
     retry: false,
   });
@@ -1857,18 +1872,18 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [shelfRows, purchaseOrders]);
 
   const filteredShelfRows = useMemo(() => {
-    const q = shelfSearch.trim().toLowerCase();
+    const q = shelfSearchKey(shelfSearch);
     return shelfRows.filter((row) => {
       if (shelfFilter === "low_or_out" && row.status === "in_stock") return false;
       if (shelfFilter === "on_order" && row.onOrder <= 0) return false;
       if (!q) return true;
       return (
-        row.partId.toLowerCase().includes(q) ||
-        row.sku.toLowerCase().includes(q) ||
-        row.name.toLowerCase().includes(q) ||
-        row.category.toLowerCase().includes(q) ||
+        shelfSearchKey(row.partId).includes(q) ||
+        shelfSearchKey(row.sku).includes(q) ||
+        shelfSearchKey(row.name).includes(q) ||
+        shelfSearchKey(row.category).includes(q) ||
         row.positions.some((p) =>
-          [p.storageLocation, p.lotId, p.serialNo, p.plant].some((value) => value?.toLowerCase().includes(q)),
+          [p.storageLocation, p.lotId, p.serialNo, p.plant].some((value) => shelfSearchKey(value ?? "").includes(q)),
         )
       );
     });
@@ -2069,6 +2084,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       queryClient.invalidateQueries({ queryKey: ["ledger-reconcile", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ledger-remnants", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-multi-plant-stock", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["sales-order-diagnostics", activeTenant] }),
+      queryClient.invalidateQueries({ queryKey: ["sales-orders-readiness", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["ops-transfers", activeTenant] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "purchase-orders"] }),
       queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "requisitions"] }),
@@ -2146,7 +2163,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [otvRequests, otvStatusFilter]);
 
   const filteredMultiPlantParts = useMemo(() => {
-    const needle = shelfSearch.trim().toLowerCase();
+    const needle = shelfSearchKey(shelfSearch);
     return multiPlantParts.filter((p) => {
       const needsAMove =
         p.transfer_recommendations.length > 0 ||
@@ -2155,8 +2172,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       if (!needsAMove) return false;
       if (!needle) return true;
       return (
-        p.part_id.toLowerCase().includes(needle) ||
-        p.name.toLowerCase().includes(needle)
+        shelfSearchKey(p.part_id).includes(needle) ||
+        shelfSearchKey(p.name).includes(needle)
       );
     });
   }, [multiPlantParts, shelfSearch]);
@@ -2337,21 +2354,30 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }, () => setManualTransferOpen(false));
   };
 
-  // Modal openers
-  const openQuickMovementModal = (mode: "full" | "receive", part?: ShelfPartRow) => {
-    setMovementQuickMode(mode);
-    setMvtType("101");
+  const receiptParts = inBrowserSample ? shelfRows.filter((r) => countedParts.has(r.partId)) : shelfRows;
+  const chooseReceiptPart = (part?: ShelfPartRow, selectedPlant?: string) => {
     setMvtPartId(part?.partId ?? "");
     setMvtUnit(part?.unit ?? "ea");
     setMvtUnitCost(part && parseDecimal(part.unitCost) > 0 ? part.unitCost : "");
-    const plant = shelfPlantFilter || part?.positions[0]?.plant || defaultPlantId;
+    const locations = part?.positions.filter((p) => p.bucket === "Unrestricted") ?? [];
+    const plants = new Set(locations.map((p) => p.plant));
+    const plant = selectedPlant || shelfPlantFilter || (plants.size === 1 ? [...plants][0]
+      : availableShelfPlants.length <= 1 ? defaultPlantId : "");
+    const bins = new Set(locations.filter((p) => p.plant === plant).map((p) => p.storageLocation));
     setMvtPlant(plant);
-    setMvtSloc(part?.positions.find((p) => p.plant === plant)?.storageLocation ?? "MAIN");
+    setMvtSloc(bins.size === 1 ? [...bins][0] : bins.size ? "" : "MAIN");
+    setMvtLotId("");
+  };
+
+  const openQuickMovementModal = (mode: "full" | "receive", part?: ShelfPartRow) => {
+    setMovementQuickMode(mode);
+    setMvtType("101");
+    chooseReceiptPart(part ?? (mode === "receive" && receiptParts.length === 1 ? receiptParts[0] : undefined),
+      mode === "full" ? shelfPlantFilter || defaultPlantId : undefined);
     setMvtQty("");
     setMvtVendorId("");
     setMvtServiceFee("");
     setMvtOrderId("");
-    setMvtLotId("");
     setMvtReference(mode === "receive" ? "RCV-SHELF" : "");
     setMvtReason("");
     setMovementDrawerOpen(true);
@@ -3273,9 +3299,22 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({ tone: "error", title: "Part ID and non-zero quantity are required" });
       return;
     }
+    if (mvtType === "101" && (qtyNum < 0 || !mvtSloc.trim() || !mvtPlant.trim())) {
+      pushToast({ tone: "error", title: "Choose a plant and location and enter a positive quantity." });
+      return;
+    }
     setSubmittingMovement(true);
     try {
-      if (isLiveServerConnected) {
+      if (inBrowserSample) {
+        const part = receiptParts.find((row) => row.partId === partId);
+        if (!part || movementQuickMode !== "receive") throw new Error("Choose an item you added to this sample.");
+        recordSampleMovement(queryClient, {
+          tenant: activeTenant, company: activeCompany, currency: companyCurrency, name: part.name,
+          part: partId, plant: mvtPlant, location: mvtSloc.trim(), lot: mvtLotId.trim(), unit: part.unit,
+          price: mvtUnitCost.trim(), difference: mvtQty.trim(), receipt: mvtReference.trim() || "Receipt",
+          reason: mvtReason.trim() || `Received at ${mvtSloc.trim()}`,
+        });
+      } else if (isLiveServerConnected) {
         await bomcadApi.postStockMovement(activeTenant, {
           movement_type: mvtType,
           company: activeCompany,
@@ -3303,7 +3342,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({
         tone: "ok",
         title: actionLabel,
-        detail: "Inventory on shelf and accounting books updated.",
+        detail: movementQuickMode === "receive" ? `${mvtPlant} · ${mvtSloc.trim()}` : undefined,
       });
       setMovementDrawerOpen(false);
     } catch (err) {
@@ -3703,7 +3742,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <>
               {canAddItem && <button type="button" className={inBrowserSample ? "btn btn-primary" : "btn"} data-testid="shelf-add-item"
                 onClick={() => setCounting("new")}><Plus size={13} />Add item</button>}
-              {canPostStock && (
+              {(canPostStock || countedParts.size > 0) && (
                 <button
                   type="button"
                   className="btn"
@@ -3959,7 +3998,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                   <thead>
                     <tr>
                       <th>Part</th>
-                      <th className="align-right">{shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}</th>
+                      <th className="align-right">{shelfPlantFilter ? `Unreserved at ${shelfPlantFilter}` : "Unreserved"}</th>
                       <th className="align-right">On order</th>
                       <th className="align-right">Reorder at</th>
                       <th>Notes</th>
@@ -3977,7 +4016,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             }
                           : canCreateDraftPo
                             ? {
-                                label: canApprovePo ? "Order" : "Draft PO",
+                                label: canApprovePo ? "Buy" : "Draft PO",
                                 testId: `shelf-order-more-${row.partId}`,
                                 onClick: () => openNewPoModal(row),
                               }
@@ -3998,6 +4037,26 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         : canPostStock ? receive : undefined;
                       const overflow: RowActionItem[] = [];
                       const mpPart = multiPlantByPart.get(row.partId);
+                      const supply = mpPart?.by_plant.filter((p) => !shelfPlantFilter || p.plant_id === shelfPlantFilter);
+                      const needed = supply?.reduce((sum, p) => sum + parseDecimal(p.open_demand_qty), 0) ?? 0;
+                      const spare = supply?.reduce((sum, p) => sum + parseDecimal(p.transferable_qty), 0) ?? 0;
+                      const buffer = supply?.reduce((sum, p) => sum + parseDecimal(p.safety_stock), 0) ?? 0;
+                      const stocked = new Set(row.positions.filter((p) => parseDecimal(p.onHand) > 0).map((p) => p.plant));
+                      const sell: RowActionItem | undefined = inBrowserSample || (liveAuthenticated && caps.can_write_sales && !caps.is_agent)
+                        ? {
+                            label: "Sell",
+                            testId: `shelf-sell-${row.partId}`,
+                            title: `Start a sales order for ${row.name}`,
+                            onClick: () => {
+                              const plant = shelfPlantFilter || (stocked.size === 1 ? [...stocked][0] : "");
+                              emitNavHints({
+                                "bomcad.sales.tab": "orders",
+                                "bomcad.sales.stock": JSON.stringify({ tenant: activeTenant, company: activeCompany, part: row.partId, plant }),
+                              });
+                              navigate("ops.sales");
+                            },
+                          }
+                        : undefined;
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
                       if (topTransferRec && canRequest) {
                         overflow.push({
@@ -4020,7 +4079,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           onClick: () => openNewPoModal(row),
                         });
                       }
-                      if (canCount) overflow.push(receive);
+                      if (canCount || countedParts.has(row.partId)) overflow.push(receive);
                       if (canEditMaterial) {
                         overflow.push({
                           label: "Planning settings",
@@ -4059,11 +4118,17 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           </td>
                           <td
                             className="align-right num"
-                            data-label={shelfPlantFilter ? `Available at ${shelfPlantFilter}` : "Available"}
+                            data-label={shelfPlantFilter ? `Unreserved at ${shelfPlantFilter}` : "Unreserved"}
                           >
                             <div style={{ fontWeight: 650, whiteSpace: "nowrap" }}>
                               {formatQty(row.available)} {row.unit}
                             </div>
+                            {(needed > 0 || buffer > 0) && (
+                              <div className="cell-muted" style={{ fontSize: "var(--text-xs)", whiteSpace: "normal" }}>
+                                {formatQty(spare)} to spare
+                                <br />{[needed > 0 && `${formatQty(needed)} needed`, buffer > 0 && `${formatQty(buffer)} buffer`].filter(Boolean).join(" · ")}
+                              </div>
+                            )}
                             {row.quarantined > 0 && (
                               <div
                                 data-testid={`shelf-quarantine-breakdown-${row.partId}`}
@@ -4185,8 +4250,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             )}
                           </td>
                           <td className="row-actions align-right" style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
+                            {primary && sell && <button type="button" className="row-act-btn" title={sell.title}
+                              data-testid={sell.testId} onClick={sell.onClick}>{sell.label}</button>}
                             <RowActionMenu
-                              primary={primary}
+                              primary={primary ?? sell}
                               secondary={secondary}
                               overflow={overflow}
                               menuLabel={`Actions for ${row.partId}`}
@@ -6994,7 +7061,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         }
         subtitle={
           movementQuickMode === "receive"
-            ? "Adds incoming stock directly onto the shelf and updates inventory value."
+            ? (inBrowserSample ? "Receive more of an item you added to this sample." : "Use a purchase order to receive against a supplier order.")
             : profileConfig.showHanaTabs
                 ? "Records a balanced stock movement (Receive 101, Issue 261, Transfer 311, Subcontract 541, Adjust 701)."
                 : "Records a stock receipt, work-order issue, transfer, subcontract shipment, or cycle-count adjustment."
@@ -7071,6 +7138,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </select>
             </div>
           )}
+          {movementQuickMode === "receive" && receiptParts.length > 0 ? (
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
+              <label htmlFor="mvt-part">Item</label>
+              <select id="mvt-part" className="select" required value={mvtPartId}
+                onChange={(e) => chooseReceiptPart(receiptParts.find((row) => row.partId === e.target.value))}>
+                <option value="" disabled>Choose an item…</option>
+                {receiptParts.map((row) => <option key={row.partId} value={row.partId}>{row.name} · {row.sku}</option>)}
+              </select>
+            </div>
+          ) : (
           <div className="field">
             <label htmlFor="mvt-part">Part ID</label>
             <input
@@ -7090,10 +7167,12 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               placeholder="Choose or enter part ID"
             />
           </div>
+          )}
           <div className="field">
             <label htmlFor="mvt-qty">{mvtType === "701" ? "Change in quantity (+ or −)" : "Quantity"}</label>
             <input
               id="mvt-qty"
+              type="number" step="any" min={mvtType === "101" ? 0.000001 : undefined}
               className="input mono num"
               required
               value={mvtQty}
@@ -7104,6 +7183,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <label htmlFor="mvt-unit">Unit</label>
             <select
               id="mvt-unit"
+              disabled={movementQuickMode === "receive" && Boolean(mvtPartId)}
               className="select mono"
               value={mvtUnit}
               onChange={(e) => setMvtUnit(e.target.value)}
@@ -7119,6 +7199,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <label htmlFor="mvt-sloc">Storage Location</label>
             <input
               id="mvt-sloc"
+              required={movementQuickMode === "receive"}
               className="input mono"
               value={mvtSloc}
               onChange={(e) => setMvtSloc(e.target.value)}
@@ -7127,6 +7208,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           {(movementQuickMode === "full" || availableShelfPlants.length > 1) && (
             <div className="field">
               <label htmlFor="mvt-plant">Plant</label>
+              {movementQuickMode === "receive" ? (
+                <select id="mvt-plant" className="select" required value={mvtPlant}
+                  onChange={(e) => chooseReceiptPart(receiptParts.find((row) => row.partId === mvtPartId), e.target.value)}>
+                  <option value="" disabled>Choose a plant…</option>
+                  {availableShelfPlants.map((plant) => <option key={plant} value={plant}>{plant}</option>)}
+                </select>
+              ) : (
               <input
                 id="mvt-plant"
                 className="input mono"
@@ -7134,6 +7222,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 onChange={(e) => setMvtPlant(e.target.value)}
                 placeholder={defaultPlantId}
               />
+              )}
             </div>
           )}
           {mvtType === "311" && (
@@ -7174,9 +7263,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           )}
           {(mvtType === "101" || mvtType === "531" || mvtType === "701") && (
             <div className="field">
-              <label htmlFor="mvt-cost">Unit Cost ($)</label>
+              <label htmlFor="mvt-cost">Unit cost ({companyCurrency})</label>
               <input
                 id="mvt-cost"
+                type="number" min="0" step="any" required={movementQuickMode === "receive"}
                 className="input mono num"
                 value={mvtUnitCost}
                 onChange={(e) => setMvtUnitCost(e.target.value)}
@@ -7184,6 +7274,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               />
             </div>
           )}
+          {movementQuickMode === "receive" && mvtPartId && mvtPlant && mvtSloc.trim() && parseDecimal(mvtQty) > 0 && (() => {
+            const held = stockPositions.filter((p) => p.partId === mvtPartId && p.plant === mvtPlant && p.bucket === "Unrestricted"
+              && p.storageLocation === mvtSloc.trim() && (p.lotId ?? "") === mvtLotId.trim())
+              .reduce((sum, p) => sum + parseDecimal(p.onHand), 0);
+            return <div style={{ gridColumn: "1 / -1" }} role="status">
+              <strong>{formatQty(held)} → {formatQty(held + parseDecimal(mvtQty))} {mvtUnit}</strong> at {mvtSloc.trim()}
+              {mvtUnitCost && ` · Receiving ${formatMoney(parseDecimal(mvtQty) * parseDecimal(mvtUnitCost), companyCurrency)}`}
+            </div>;
+          })()}
           {movementQuickMode === "full" && (
             <div className="field">
               <label htmlFor="mvt-order">Order ID (optional)</label>

@@ -390,7 +390,6 @@ pub fn convert_estimate_to_sales_order(
         payment_terms_days: resolved_customer
             .as_ref()
             .map(|c| c.payment_terms_days)
-            .filter(|&d| d > 0)
             .unwrap_or(30),
         bill_to: resolved_customer
             .as_ref()

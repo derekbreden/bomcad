@@ -216,3 +216,19 @@
   .sq-document-bar { gap: 8px; }
   .sq-document-bar .btn-link { font-size: 12px; }
 }
+.sq-supply {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border-top: 1px solid var(--line-default);
+  padding-top: 14px;
+}
+.sq-supply .btn {
+  justify-content: space-between;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  padding-block: 8px;
+  min-width: 0;
+}
+.sq-supply .select { max-width: 100%; }

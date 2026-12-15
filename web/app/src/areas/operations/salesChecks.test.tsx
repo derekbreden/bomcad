@@ -416,7 +416,8 @@ it.each([1, 2])("counts each incoming valve once when line %i is due first", asy
   expect(second).toHaveTextContent("4 ea short");
   expect(second).not.toHaveTextContent("WO1");
   fireEvent.click(within(second).getByText(/Check other plants/));
-  expect(await screen.findByTestId("atp-qty-input")).toHaveValue(30);
+  expect(await screen.findByTestId("atp-qty-input")).toHaveValue(4);
+  expect(screen.getByTestId("sales-atp-modal")).toHaveTextContent(`Line ${later} · SO1`);
   expect(screen.getByTestId("atp-date-input")).toHaveValue("2027-01-12");
 });
 
