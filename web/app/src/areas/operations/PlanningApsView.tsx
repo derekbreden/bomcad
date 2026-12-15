@@ -20,6 +20,7 @@ import {
   Truck,
   Wrench,
 } from "lucide-react";
+import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
 import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
@@ -209,6 +210,8 @@ interface Md04OtherPlantRow {
   reserved_qty: string;
   in_transit_in_qty: string;
   net_available_qty: string;
+  safety_stock_qty: string;
+  open_demand_qty: string;
   active_plant_id: string;
   active_plant_shortage_qty: string;
   can_cover_shortage: boolean;
@@ -365,16 +368,6 @@ function formatInlineExceptionDates(text: string): string {
     );
 }
 
-function extractProjectedStockFromMessage(message: string): number | null {
-  const m = /Projected stock\s*\((-?\d+(?:\.\d+)?)\)/i.exec(message);
-  return m ? Number(m[1]) : null;
-}
-
-function isNegativeProjectedStockException(exc: LiveMrpExceptionRow): boolean {
-  const proj = extractProjectedStockFromMessage(exc.message);
-  return proj !== null && proj < 0;
-}
-
 function formatPeggedDemandLabel(rawPeg: string): string {
   const trimmed = rawPeg.trim();
   const soLineQty = /^([A-Z0-9]+-[A-Z0-9-]+)-L(\d+)\s*\((\d+(?:\.\d+)?)\)$/i.exec(trimmed);
@@ -390,62 +383,6 @@ function formatPeggedDemandLabel(rawPeg: string): string {
     return `For ${docQty[1]} · ${docQty[2]} ea`;
   }
   return `For ${trimmed}`;
-}
-
-function formatPlanningExceptionMessage(exc: LiveMrpExceptionRow): string {
-  const raw = exc.message.trim();
-  const safetyMatch =
-    /^Projected stock\s*\((-?\d+(?:\.\d+)?)\)\s*breaches safety stock\s*\((\d+(?:\.\d+)?)\)\s*on\s*(\d{4}-\d{2}-\d{2})(.*)$/i.exec(
-      raw,
-    );
-  if (safetyMatch) {
-    const proj = Number(safetyMatch[1]);
-    const safety = Number(safetyMatch[2]);
-    const dateStr = formatShortDate(safetyMatch[3]);
-    const shortfall = Math.max(0, Math.round((safety - proj) * 100) / 100);
-    const trailing = safetyMatch[4] ? formatInlineExceptionDates(safetyMatch[4]) : "";
-    if (proj < 0) {
-      return `Short ${Math.abs(proj)} on ${dateStr} (${shortfall} below safety stock of ${safety})${trailing}`;
-    }
-    return `Stock falls to ${proj} on ${dateStr} (${shortfall} below safety stock)${trailing}`;
-  }
-  const lateStart =
-    /^Planned order\s+['"]?([^'"]+)['"]?\s+start\s+(\d{4}-\d{2}-\d{2})\s+precedes planning date\s+(\d{4}-\d{2}-\d{2})/i.exec(raw);
-  if (lateStart) {
-    return `Should have started ${formatShortDate(lateStart[2])}; the earliest start now is ${formatShortDate(lateStart[3])}`;
-  }
-  const leadTime =
-    /^Shortage on\s+(\d{4}-\d{2}-\d{2})\s+for\s+['"]?([^'"]+)['"]?:\s*lead time \((\d+)d\) pushes earliest receipt to\s+(\d{4}-\d{2}-\d{2})/i.exec(raw);
-  if (leadTime) {
-    return `Needed ${formatShortDate(leadTime[1])}; with a ${leadTime[3]}-day lead time it can arrive ${formatShortDate(leadTime[4])} at the earliest`;
-  }
-  const pastDueDemand = /^Demand\s+['"]?([^'"]+)['"]?\s+is past due\s+\((\d{4}-\d{2}-\d{2})\s*<\s*(\d{4}-\d{2}-\d{2})\)/i.exec(raw);
-  if (pastDueDemand) {
-    return `Was needed ${formatShortDate(pastDueDemand[2])}`;
-  }
-  const deferMatch =
-    /^Defer\s+['"]?([^'"]+)['"]?\s+from\s+(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})(.*)$/i.exec(raw);
-  if (deferMatch) {
-    const doc = formatPlanningDocumentLabel(deferMatch[1]).label;
-    const extra = deferMatch[4].trim();
-    const hasCustomExtra = extra.length > 0 && !/^\(supply not needed earlier\)$/i.test(extra);
-    if (hasCustomExtra) {
-      const sep = extra.startsWith(";") || extra.startsWith(",") ? "" : " ";
-      return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])}${sep}${formatInlineExceptionDates(extra)}`;
-    }
-    return `Push ${doc} from ${formatShortDate(deferMatch[2])} to ${formatShortDate(deferMatch[3])} — not needed earlier`;
-  }
-  const cancelMatch = /^Cancel\s+['"]?([^'"]+)['"]?(.*)$/i.exec(raw);
-  if (cancelMatch) {
-    const doc = formatPlanningDocumentLabel(cancelMatch[1]).label;
-    const extra = cancelMatch[2].trim();
-    if (extra) {
-      const sep = extra.startsWith(";") || extra.startsWith(",") ? "" : " ";
-      return `Cancel ${doc}${sep}${formatInlineExceptionDates(extra)}`;
-    }
-    return `Cancel ${doc} — no remaining demand`;
-  }
-  return formatInlineExceptionDates(raw);
 }
 
 type OmduActionVerb = "expedite" | "defer" | "cancel" | "create_order";
@@ -501,7 +438,7 @@ function resolveExceptionTriageMeta(
   const createOrConvertLabel = isPloRef
     ? formatPlannedOrderConvertLabel(plannedOrder, isTransferPartPlant)
     : "Create order";
-  if (isNegativeProjectedStockException(exc)) {
+  if (exc.sapGroup === 7 && k.includes("safety")) {
     return {
       badgeClass: "badge-red",
       badgeLabel: "Short",
@@ -1501,13 +1438,8 @@ export function PlanningApsView() {
     !isLiveServerConnected || caps.can_create_draft_po || caps.can_approve_po || caps.can_manage_procurement;
   const canCreateReq =
     !isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params;
-  const canExpediteTransfer =
-    !isLiveServerConnected ||
-    caps.can_edit_planning_params ||
-    caps.can_post_stock ||
-    caps.can_manage_procurement;
+  const { canRequest, requesting, requestTransfer } = useTransferRequest();
   const [omduStatusByRef, setOmduStatusByRef] = useState<Record<string, string>>({});
-  const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
 
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
@@ -1864,6 +1796,8 @@ export function PlanningApsView() {
       reserved_qty: String(item.reserved_qty ?? "0"),
       in_transit_in_qty: String(item.in_transit_in_qty ?? "0"),
       net_available_qty: String(item.net_available_qty ?? "0"),
+      safety_stock_qty: String(item.safety_stock_qty ?? "0"),
+      open_demand_qty: String(item.open_demand_qty ?? "0"),
       active_plant_id: String(item.active_plant_id ?? plantFilter ?? ""),
       active_plant_shortage_qty: String(item.active_plant_shortage_qty ?? "0"),
       can_cover_shortage: Boolean(item.can_cover_shortage),
@@ -1936,33 +1870,7 @@ export function PlanningApsView() {
     return map;
   }, [md04InboundTransfers]);
 
-  const rawLiveExceptions = useMemo<LiveMrpExceptionRow[]>(
-    () => md04Extracted?.exceptions ?? [],
-    [md04Extracted],
-  );
-
-  const negativeStockPartPlants = useMemo(() => {
-    const set = new Set<string>();
-    for (const exc of rawLiveExceptions) {
-      if (isNegativeProjectedStockException(exc)) {
-        set.add(`${exc.plant}::${exc.partId}`);
-      }
-    }
-    return set;
-  }, [rawLiveExceptions]);
-
-  const liveExceptions = useMemo<LiveMrpExceptionRow[]>(() => {
-    return rawLiveExceptions.filter((exc) => {
-      const k = exc.kind.toLowerCase();
-      if (
-        (k.includes("defer") || k.includes("reschedule_out")) &&
-        negativeStockPartPlants.has(`${exc.plant}::${exc.partId}`)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [rawLiveExceptions, negativeStockPartPlants]);
+  const liveExceptions = md04Extracted?.exceptions ?? [];
 
   const transferPartPlants = useMemo(() => {
     const set = new Set<string>();
@@ -2021,25 +1929,11 @@ export function PlanningApsView() {
       }
       const convertibleStoOrderIds = Array.from(stoSet);
       const transferOrderCount = Math.max(row.transferOrderCount, convertibleStoOrderIds.length);
-      const baseWithSto = {
+      return {
         ...row,
         convertiblePrOrderIds: remainingPrIds,
         convertibleStoOrderIds,
         transferOrderCount,
-      };
-      if (!negativeStockPartPlants.has(partPlantKey)) return baseWithSto;
-      const nextGroups: Record<number, number> = { ...row.exceptionGroupCounts };
-      if (nextGroups[8]) {
-        nextGroups[7] = (nextGroups[7] ?? 0) + nextGroups[8];
-        delete nextGroups[8];
-      }
-      if (nextGroups[5]) {
-        delete nextGroups[5];
-      }
-      return {
-        ...baseWithSto,
-        actionPriority: "critical" as const,
-        exceptionGroupCounts: nextGroups,
       };
     });
     const totalConvertibleWo = adjustedRows.reduce((acc, r) => acc + r.convertibleWoOrderIds.length, 0);
@@ -2058,7 +1952,7 @@ export function PlanningApsView() {
       totalConvertiblePr,
       totalConvertibleSto,
     };
-  }, [md07Query.data, isLiveServerConnected, negativeStockPartPlants, transferPartPlants, transferPloIdsByPartPlant]);
+  }, [md07Query.data, isLiveServerConnected, transferPartPlants, transferPloIdsByPartPlant]);
 
   const plannedOrderById = useMemo(() => {
     const map = new Map<string, PlannedOrderSummary>(md04Extracted?.plannedOrderById);
@@ -2354,48 +2248,18 @@ export function PlanningApsView() {
     ]);
   };
 
-  const handleExpediteMd04Transfer = async (row: Md04OtherPlantRow) => {
-    if (!canExpediteTransfer) return;
-    const recQty = parseDecimal(row.recommended_expedite_qty);
-    const netAvail = parseDecimal(row.net_available_qty);
-    const transferQty = recQty > 0 ? recQty : netAvail;
-    if (transferQty <= 0) {
-      pushToast({ tone: "warn", title: `No transferable stock available at ${row.plant_id}` });
-      return;
-    }
-    const key = `${row.part_id}|${row.plant_id}|${row.active_plant_id}`;
-    const dispatchNow = caps.can_post_stock;
-    setExpeditingTransferKey(key);
-    try {
-      const res = await bomcadApi.expediteTransfer(activeTenant, {
-        company: activeCompany,
-        from_plant_id: row.plant_id,
-        to_plant_id: row.active_plant_id,
-        part_id: row.part_id,
-        qty: String(transferQty),
-        required_date: planningDate || todayIsoDate(),
-        priority: "expedite",
-        dispatch_now: dispatchNow,
-        notes: `Planning rescue transfer from ${row.plant_id} to ${row.active_plant_id}`,
-      });
-      await invalidatePlanningQueries();
-      const stoId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
-      const wasDispatched = res.dispatched !== undefined ? Boolean(res.dispatched) : dispatchNow;
-      pushToast({
-        tone: "ok",
-        title: wasDispatched
-          ? `Dispatched Expedite Transfer ${stoId}`
-          : `Queued Expedite Transfer ${stoId}`,
-        detail: wasDispatched
-          ? `${transferQty} of ${row.part_id} shipped${showSapCodes ? " (SAP 641)" : ""} from ${row.plant_id} to ${row.active_plant_id}.`
-          : `Expedited transfer created and queued for warehouse shipment (${transferQty} of ${row.part_id}, ${row.plant_id} → ${row.active_plant_id}).`,
-      });
-    } catch (err) {
-      reportApiError(`Expedite transfer ${row.part_id}`, err);
-    } finally {
-      setExpeditingTransferKey(null);
-    }
-  };
+  const transferAction = (row: Md04OtherPlantRow, testId: string): RowActionItem => ({
+    label: requesting ? "Requesting…" : `Request ${row.recommended_expedite_qty} from ${row.plant_id}`,
+    disabled: requesting,
+    testId,
+    onClick: () => requestTransfer({
+      partId: row.part_id,
+      fromPlantId: row.plant_id,
+      toPlantId: row.active_plant_id,
+      qty: row.recommended_expedite_qty,
+      requiredDate: planningDate,
+    }),
+  });
 
   const handleToggleCm25Rush = async (bar: Cm25Bar) => {
     const woId = bar.workOrderId;
@@ -2787,10 +2651,7 @@ export function PlanningApsView() {
     if (!isLiveServerConnected) return;
     try {
       const targetDate = resolveOmduTargetDate(exc, action, effectivePlanDate);
-      const parsedQty = Math.abs(parseDecimal(exc.qty));
-      const fallbackProj = extractProjectedStockFromMessage(exc.message);
-      const resolvedQty =
-        parsedQty > 0 ? parsedQty : fallbackProj !== null && fallbackProj < 0 ? Math.abs(fallbackProj) : 0;
+      const resolvedQty = Math.abs(parseDecimal(exc.qty));
       const resolvedPlant = exc.plant || plantFilter || undefined;
       const payload: ExecuteMrpExceptionRequest & { planning_date?: string } = {
         exception_code: exc.kind,
@@ -3209,8 +3070,11 @@ export function PlanningApsView() {
   }, [liveMd07Cockpit, partFilter, md07Sort, showAllMd07PlannedOrders]);
 
   const selectedMd07Row = filteredSortedMd07Rows.find((r) => r.id === selectedId) ?? null;
-  const shownExceptions = selectedMd07Row
-    ? liveExceptions.filter((e) => e.partId === selectedMd07Row.partId && e.plant === selectedMd07Row.plantId)
+  const visibleRows = selectedMd07Row ? [selectedMd07Row] : filteredSortedMd07Rows;
+  const filtering = selectedMd07Row || controllerFilter || partFilter.trim();
+  const visibleParts = new Set(visibleRows.map((r) => `${r.plantId}::${r.partId}`));
+  const shownExceptions = filtering
+    ? liveExceptions.filter((e) => visibleParts.has(`${e.plant}::${e.partId}`))
     : liveExceptions;
 
   const md07Groups = useMemo(
@@ -3308,23 +3172,9 @@ export function PlanningApsView() {
       const rescue = (otherPlantsByPart.get(r.partId) ?? []).find(
         (s) => s.active_plant_id === r.plant && parseDecimal(s.recommended_expedite_qty) > 0,
       );
-      const rescueKey = rescue ? `${rescue.part_id}|${rescue.plant_id}|${rescue.active_plant_id}` : "";
-      const secondary: RowActionItem | undefined =
-        rescue && canExpediteTransfer
-          ? {
-              label:
-                expeditingTransferKey === rescueKey
-                  ? caps.can_post_stock
-                    ? "Dispatching…"
-                    : "Queueing…"
-                  : caps.can_post_stock
-                    ? `Expedite ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`
-                    : `Queue ${rescue.recommended_expedite_qty} from ${rescue.plant_id}`,
-              disabled: expeditingTransferKey === rescueKey,
-              testId: `md04-row-expedite-${r.docRef}`,
-              onClick: () => void handleExpediteMd04Transfer(rescue),
-            }
-          : undefined;
+      const secondary = rescue && canRequest
+        ? transferAction(rescue, `md04-row-expedite-${r.docRef}`)
+        : undefined;
       return (
         <div onClick={(e) => e.stopPropagation()}>
           <RowActionMenu
@@ -3347,8 +3197,7 @@ export function PlanningApsView() {
     const rescue = (otherPlantsByPart.get(r.partId) ?? []).find(
       (s) => s.active_plant_id === r.plant && parseDecimal(s.recommended_expedite_qty) > 0,
     );
-    if (rescue && canExpediteTransfer && (r.exception || r.projectedAvail < 0)) {
-      const rescueKey = `${rescue.part_id}|${rescue.plant_id}|${rescue.active_plant_id}`;
+    if (rescue && canRequest && (r.exception || r.projectedAvail < 0)) {
       return (
         <div
           style={{ display: "inline-flex", alignItems: "center", gap: 6, justifyContent: "flex-end" }}
@@ -3356,19 +3205,7 @@ export function PlanningApsView() {
         >
           {r.exception && <span className="badge badge-red">{r.exception}</span>}
           <RowActionMenu
-            primary={{
-              label:
-                expeditingTransferKey === rescueKey
-                  ? caps.can_post_stock
-                    ? "Dispatching…"
-                    : "Queueing…"
-                  : caps.can_post_stock
-                    ? `Expedite from ${rescue.plant_id}`
-                    : `Queue from ${rescue.plant_id}`,
-              disabled: expeditingTransferKey === rescueKey,
-              testId: `md04-row-expedite-${r.docRef}`,
-              onClick: () => void handleExpediteMd04Transfer(rescue),
-            }}
+            primary={transferAction(rescue, `md04-row-expedite-${r.docRef}`)}
             menuLabel={`Transfer actions for ${r.partId}`}
           />
         </div>
@@ -3497,7 +3334,7 @@ export function PlanningApsView() {
                               className={`badge ${parseDecimal(s.recommended_expedite_qty) > 0 ? "badge-teal" : "badge-neutral"} num`}
                               style={{ fontSize: 10 }}
                             >
-                              {s.plant_id}: {s.net_available_qty} avail
+                              {s.plant_id}: {s.net_available_qty} to spare
                             </span>
                           ))}
                           {inbound.slice(0, 1).map((t) => (
@@ -4345,14 +4182,14 @@ export function PlanningApsView() {
               <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                 <h2 className="card-title">
                   <Truck size={14} />
-                  <span>Sibling plant stock &amp; inbound transfers</span>
+                  <span>Stock at other plants and incoming transfers</span>
                 </h2>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge badge-teal num">
-                    {countOf(filteredMd04OtherPlants.filter((r) => parseDecimal(r.recommended_expedite_qty) > 0).length, "rescue recommendation")}
+                    {countOf(filteredMd04OtherPlants.filter((r) => parseDecimal(r.recommended_expedite_qty) > 0).length, "suggested transfer")}
                   </span>
                   <span className="badge badge-blue num">
-                    {countOf(filteredMd04InboundTransfers.length, "active inbound STO")}
+                    {countOf(filteredMd04InboundTransfers.length, "incoming transfer")}
                   </span>
                 </div>
               </div>
@@ -4363,27 +4200,24 @@ export function PlanningApsView() {
                     <thead>
                       <tr>
                         <th>Part</th>
-                        <th>Active plant shortage</th>
-                        <th>Sibling plant</th>
-                        <th className="align-right">Unrestricted / Net avail</th>
-                        <th className="align-right">Recommended rescue</th>
+                        <th>Needed at</th>
+                        <th>Source plant</th>
+                        <th className="align-right">Stock to spare</th>
+                        <th className="align-right">Suggested transfer</th>
                         <th className="align-right">Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredMd04OtherPlants.map((row) => {
-                        const netAvail = parseDecimal(row.net_available_qty);
                         const recQty = parseDecimal(row.recommended_expedite_qty);
                         const shortage = parseDecimal(row.active_plant_shortage_qty);
-                        const transferKey = `${row.part_id}|${row.plant_id}|${row.active_plant_id}`;
-                        const isBusy = expeditingTransferKey === transferKey;
                         return (
                           <tr
                             key={`${row.part_id}-${row.plant_id}-${row.active_plant_id}`}
                             data-testid={`md04-sibling-row-${row.part_id}-${row.plant_id}`}
                           >
                             <td className="mono nowrap" style={{ fontWeight: 650 }}>{row.part_id}</td>
-                            <td data-label="Active plant shortage">
+                            <td data-label="Needed at">
                               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                 <span>{row.active_plant_id}</span>
                                 {shortage > 0 ? (
@@ -4393,22 +4227,23 @@ export function PlanningApsView() {
                                 )}
                               </div>
                             </td>
-                            <td data-label="Sibling plant">
+                            <td data-label="Source plant">
                               <div style={{ fontWeight: 600 }}>{row.plant_name}</div>
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                                 {row.plant_id}
                               </div>
                             </td>
-                            <td data-label="Unrestricted / Net avail" className="align-right num">
-                              <div>{row.net_available_qty} avail</div>
+                            <td data-label="Stock to spare" className="align-right num">
+                              <div>{row.net_available_qty} to spare</div>
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                                {row.unrestricted_qty} shelf · {row.in_transit_in_qty} in transit
+                                {row.unrestricted_qty} on hand · {row.open_demand_qty} needed · {row.safety_stock_qty} safety stock
+                                {parseDecimal(row.reserved_qty) > 0 && ` · ${row.reserved_qty} reserved`}
                               </div>
                             </td>
-                            <td data-label="Recommended rescue" className="align-right num">
+                            <td data-label="Suggested transfer" className="align-right num">
                               {recQty > 0 ? (
                                 <span className={`badge ${row.can_cover_shortage ? "badge-green" : "badge-amber"} num`}>
-                                  {row.recommended_expedite_qty} {row.can_cover_shortage ? "(Covers full)" : "(Partial)"}
+                                  {row.recommended_expedite_qty} {row.can_cover_shortage ? "covers shortage" : "partial"}
                                 </span>
                               ) : (
                                 <span style={{ color: "var(--text-muted)" }}>—</span>
@@ -4417,19 +4252,8 @@ export function PlanningApsView() {
                             <td className="align-right" onClick={(e) => e.stopPropagation()}>
                               <RowActionMenu
                                 primary={
-                                  canExpediteTransfer && netAvail > 0
-                                    ? {
-                                        label: isBusy
-                                          ? caps.can_post_stock
-                                            ? "Dispatching…"
-                                            : "Queueing…"
-                                          : caps.can_post_stock
-                                            ? "Expedite transfer"
-                                            : "Queue expedite transfer",
-                                        disabled: isBusy,
-                                        testId: `md04-expedite-transfer-${row.part_id}-${row.plant_id}`,
-                                        onClick: () => void handleExpediteMd04Transfer(row),
-                                      }
+                                  canRequest && recQty > 0
+                                    ? transferAction(row, `md04-expedite-transfer-${row.part_id}-${row.plant_id}`)
                                     : undefined
                                 }
                                 menuLabel={`Transfer actions for ${row.part_id} from ${row.plant_id}`}
@@ -4847,7 +4671,7 @@ export function PlanningApsView() {
                 </table>
               </div>
 
-              {liveExceptions.length > 0 && (
+              {shownExceptions.length > 0 && (
                 <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
                     <h2 className="card-title">
@@ -4897,7 +4721,7 @@ export function PlanningApsView() {
                             matchedPlo,
                             isTransferPartPlant,
                           );
-                          const humanMessage = formatPlanningExceptionMessage(exc);
+                          const humanMessage = formatInlineExceptionDates(exc.message.trim());
                           const partName = partNameById.get(exc.partId);
                           const docPeg = peggedByDocRef.get(exc.referenceId);
                           const isPloRef = /^PLO-/i.test(trimmedRef) || Boolean(matchedPlo);

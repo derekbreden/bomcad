@@ -278,6 +278,7 @@ pub fn build_md07_cockpit(
                         // FXHOR planning time fence push-out is a Warning unless also past due/short.
                         has_warning_exc = true;
                     }
+                    MrpExceptionKind::SafetyStockBreach if grp == 7 => has_critical_exc = true,
                     MrpExceptionKind::Shortage | MrpExceptionKind::PastDue => {
                         has_critical_exc = true;
                     }

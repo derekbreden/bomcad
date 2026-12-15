@@ -124,10 +124,10 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       mandt?: string;
       tables_excluded_gdpr?: Array<{ sap_table?: string } | string>;
       excluded_clients?: string[];
-      decoy_rows_filtered?: number;
+      other_client_rows_left_out?: number;
     }>(`/tenants/${tenant}/hana/coverage`);
     expect(covData.mandt).toBe("300");
-    expect((covData.decoy_rows_filtered ?? 0)).toBeGreaterThan(0);
+    expect((covData.other_client_rows_left_out ?? 0)).toBeGreaterThan(0);
     const gdprList = (covData.tables_excluded_gdpr ?? []).map((t) =>
       typeof t === "string" ? t : t.sap_table ?? "",
     );

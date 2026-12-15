@@ -160,6 +160,7 @@ pub fn run_shortage_analyzer(
         }
     }
 
+    let mut rush_demand = None;
     if let (Some(rush_part), Some(rush_qty)) = (
         req_body
             .rush_part_id
@@ -190,6 +191,7 @@ pub fn run_shortage_analyzer(
                     .unwrap_or(Decimal::ZERO),
             ));
         }
+        rush_demand = Some((rush_pid.clone(), rush_qty));
         hydrated
             .mrp_input
             .independent_demands
@@ -284,7 +286,7 @@ pub fn run_shortage_analyzer(
     }
 
     let ledger = StockLedger::project(db, &company)?;
-    let mut plant_unrestricted: BTreeMap<(PlantId, PartId), (Decimal, StorageLocation, Unit)> =
+    let mut available_by_location: BTreeMap<(PlantId, PartId, StorageLocation), (Decimal, Unit)> =
         BTreeMap::new();
     let mut plant_q_stock: BTreeMap<(PlantId, PartId), Decimal> = BTreeMap::new();
     for pos in ledger.positions() {
@@ -293,16 +295,8 @@ pub fn run_shortage_analyzer(
         }
         match &pos.key.bucket {
             StockBucket::Unrestricted => {
-                let entry = plant_unrestricted
-                    .entry((pos.key.plant.clone(), pos.key.part_id.clone()))
-                    .or_insert_with(|| {
-                        (
-                            Decimal::ZERO,
-                            pos.key.storage_location.clone(),
-                            pos.base_unit,
-                        )
-                    });
-                entry.0 += pos.on_hand;
+                let key = (pos.key.plant.clone(), pos.key.part_id.clone(), pos.key.storage_location.clone());
+                available_by_location.entry(key).or_insert((Decimal::ZERO, pos.base_unit)).0 += pos.available();
             }
             StockBucket::ProjectQStock(_) => {
                 *plant_q_stock
@@ -319,37 +313,28 @@ pub fn run_shortage_analyzer(
         }
     }
 
-    let mut plant_open_demands: BTreeMap<(PlantId, PartId), Decimal> = BTreeMap::new();
-    for dem in &hydrated.mrp_input.independent_demands {
-        *plant_open_demands
-            .entry((dem.plant.clone(), dem.part_id.clone()))
-            .or_insert(Decimal::ZERO) += dem.qty;
-    }
-    for res in &hydrated.mrp_input.wo_reservations {
-        *plant_open_demands
-            .entry((res.plant.clone(), res.part_id.clone()))
-            .or_insert(Decimal::ZERO) += res.open_qty;
-    }
-
+    let stock = bomcad_ops::service::transfers::plant_stock_report(db, actor, &company, None)
+        .map_err(|err| ErpError::Validation(err.to_string()))?;
     let mut cross_plant_excess = Vec::new();
-    for ((donor_plant, part_id), (unrestricted_qty, from_sloc, unit)) in &plant_unrestricted {
+    let mut sources = BTreeMap::new();
+    for ((plant, part, location), (available, unit)) in available_by_location {
+        let best = sources.entry((plant, part)).or_insert((Decimal::ZERO, location.clone(), unit));
+        if available > best.0 {
+            *best = (available, location, unit);
+        }
+    }
+    for ((donor_plant, part_id), (available, from_sloc, unit)) in &sources {
         if (!scope_all_plants && donor_plant == &target_plant)
             || !actor.can_access_scope(&company, Some(donor_plant))
         {
             continue;
         }
-        let donor_safety = hydrated
-            .items_by_id
-            .get(part_id)
-            .and_then(|it| it.plant_mrp.get(donor_plant.as_str()))
-            .map(|s| s.safety_stock.max(Decimal::ZERO))
-            .unwrap_or(Decimal::ZERO);
-        let donor_demand = plant_open_demands
-            .get(&(donor_plant.clone(), part_id.clone()))
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        let reserved = donor_safety + donor_demand;
-        let excess = (*unrestricted_qty - reserved).max(Decimal::ZERO);
+        let donor = stock.stock(part_id.as_str(), donor_plant.as_str());
+        let rush = match &rush_demand {
+            Some((part, qty)) if part == part_id && donor_plant == &target_plant => *qty,
+            _ => Decimal::ZERO,
+        };
+        let excess = (donor.transferable() - rush).min(*available).max(Decimal::ZERO);
         let excluded_q = plant_q_stock
             .get(&(donor_plant.clone(), part_id.clone()))
             .copied()
@@ -361,8 +346,8 @@ pub fn run_shortage_analyzer(
                 from_storage_location: from_sloc.clone(),
                 to_storage_location: StorageLocation::new("RAW1"),
                 part_id: part_id.clone(),
-                source_unrestricted_qty: *unrestricted_qty,
-                source_reserved_qty: reserved,
+                source_unrestricted_qty: donor.unrestricted,
+                source_reserved_qty: donor.reserved,
                 excess_available_qty: excess,
                 excluded_project_q_qty: excluded_q,
                 unit: *unit,

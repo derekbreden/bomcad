@@ -28,6 +28,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
+import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { bomcadApi, BomcadApiError } from "../../api/client";
@@ -209,6 +210,8 @@ interface MultiPlantByPlantDto {
   open_wo_qty?: string;
   open_demand_qty: string;
   available: string;
+  transferable_qty: string;
+  safety_stock: string;
   net_atp: string;
 }
 
@@ -239,7 +242,6 @@ interface MultiPlantActiveTransferDto {
   receiving_plant?: string;
   part_id: string;
   qty_ordered: string;
-  qty_shipped?: string;
   qty_in_transit: string;
   qty_received: string;
   open_qty: string;
@@ -249,6 +251,10 @@ interface MultiPlantActiveTransferDto {
   from_storage_location?: string | null;
   dest_storage_location?: string | null;
   notes?: string | null;
+}
+
+function unshipped(transfer: MultiPlantActiveTransferDto): number {
+  return Math.max(0, parseDecimal(transfer.open_qty) - parseDecimal(transfer.qty_in_transit));
 }
 
 type StockBucketCode =
@@ -807,11 +813,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     caps.can_manage_procurement ||
     caps.can_manage_finance_master ||
     caps.is_admin;
-  const canExpediteTransfer =
-    !isLiveServerConnected ||
-    caps.can_edit_planning_params ||
-    caps.can_post_stock ||
-    caps.can_manage_procurement;
+  const { canRequest, requesting, requestTransfer } = useTransferRequest();
   const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
   const canEditMaterial =
     !isLiveServerConnected || caps.can_edit_engineering_master || caps.can_edit_planning_params;
@@ -932,7 +934,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [rejectOtvReason, setRejectOtvReason] = useState("");
   const [submittingOtvReject, setSubmittingOtvReject] = useState(false);
   const [tracePrId, setTracePrId] = useState<string | null>(null);
-  const [expeditingTransferKey, setExpeditingTransferKey] = useState<string | null>(null);
   const [shippingTransferId, setShippingTransferId] = useState<string | null>(null);
   const [receivingTransferId, setReceivingTransferId] = useState<string | null>(null);
   const [manualTransferOpen, setManualTransferOpen] = useState(false);
@@ -941,7 +942,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const [manualTransferToPlant, setManualTransferToPlant] = useState("");
   const [manualTransferQty, setManualTransferQty] = useState("1");
   const [manualTransferNotes, setManualTransferNotes] = useState("");
-  const [submittingManualTransfer, setSubmittingManualTransfer] = useState(false);
+  const [shipment, setShipment] = useState<MultiPlantActiveTransferDto | null>(null);
 
   // Modal: Edit PO Line Cost / Qty / Cost Center / WO (`PATCH /procure/purchase-orders/{id}/lines/{line_no}`)
   const [editingPoLinesPo, setEditingPoLinesPo] = useState<ExtendedPoRecord | null>(null);
@@ -2258,69 +2259,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return nonTransit ? nonTransit.storageLocation.trim() : undefined;
   };
 
-  const handleExpediteShelfTransfer = async (params: {
-    partId: string;
-    fromPlantId: string;
-    toPlantId: string;
-    qty: string;
-    notes?: string;
-  }) => {
-    if (!canExpediteTransfer) return;
-    const qtyNum = parseDecimal(params.qty);
-    if (qtyNum <= 0) {
-      pushToast({ tone: "warn", title: "Transfer quantity must be greater than zero" });
-      return;
-    }
-    const key = `${params.partId}|${params.fromPlantId}|${params.toPlantId}`;
-    const destSloc = resolveDestinationStorageLocation(params.toPlantId, params.partId);
-    const dispatchNow = caps.can_post_stock;
-    setExpeditingTransferKey(key);
-    try {
-      const res = await bomcadApi.expediteTransfer(activeTenant, {
-        company: activeCompany,
-        from_plant_id: params.fromPlantId,
-        to_plant_id: params.toPlantId,
-        part_id: params.partId,
-        qty: String(qtyNum),
-        required_date: todayIsoDate(),
-        priority: "expedite",
-        dispatch_now: dispatchNow,
-        ...(destSloc ? { dest_storage_location: destSloc } : {}),
-        notes: params.notes?.trim() || `Expedite transfer from ${params.fromPlantId} to ${params.toPlantId}`,
-      });
-      await invalidateInventoryQueries();
-      const transferId = String(res.transfer_id ?? res.sto_id ?? "STO-EXP");
-      const wasDispatched = res.dispatched !== undefined ? Boolean(res.dispatched) : dispatchNow;
-      pushToast({
-        tone: "ok",
-        title: wasDispatched ? `Dispatched Transfer ${transferId}` : `Queued Expedite Transfer ${transferId}`,
-        detail: wasDispatched
-          ? `${qtyNum} of ${params.partId} shipped${profileConfig.showHanaTabs ? " (SAP 641)" : ""} from ${params.fromPlantId} to ${params.toPlantId}${destSloc ? ` (${destSloc})` : ""}.`
-          : `Expedited transfer created and queued for warehouse shipment (${qtyNum} of ${params.partId}, ${params.fromPlantId} → ${params.toPlantId}${destSloc ? `, ${destSloc}` : ""}).`,
-      });
-    } catch (err) {
-      reportApiError(`Expedite transfer ${params.partId}`, err);
-    } finally {
-      setExpeditingTransferKey(null);
-    }
-  };
-
   const handleShipShelfTransfer = async (transfer: MultiPlantActiveTransferDto) => {
     if (!caps.can_post_stock) return;
     const transferId = transfer.transfer_id || transfer.sto_id;
     if (!transferId) return;
-    const inTransitNum = parseDecimal(transfer.qty_in_transit);
-    const orderedNum = parseDecimal(transfer.qty_ordered);
-    const receivedNum = parseDecimal(transfer.qty_received);
-    const shippedNum =
-      transfer.qty_shipped !== undefined && transfer.qty_shipped !== null
-        ? parseDecimal(transfer.qty_shipped)
-        : inTransitNum + receivedNum;
-    const openNum = parseDecimal(transfer.open_qty);
-    const unshippedNum = Math.max(
-      0,
-      orderedNum > 0 ? orderedNum - shippedNum : openNum - inTransitNum,
-    );
+    const unshippedNum = unshipped(transfer);
     if (unshippedNum <= 0) return;
     const unshippedQty = String(unshippedNum);
     const srcSloc =
@@ -2337,6 +2280,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         ...(destSloc ? { dest_storage_location: destSloc } : {}),
         qty: unshippedQty,
       });
+      setShipment(null);
       await invalidateInventoryQueries();
       const shippedQty = String(res.shipped_qty ?? unshippedQty);
       const resolvedDest = String(res.dest_storage_location ?? destSloc ?? "").trim();
@@ -2394,19 +2338,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({ tone: "warn", title: "Source and destination plants must be different" });
       return;
     }
-    setSubmittingManualTransfer(true);
-    try {
-      await handleExpediteShelfTransfer({
-        partId: manualTransferPartId.trim(),
-        fromPlantId: manualTransferFromPlant,
-        toPlantId: manualTransferToPlant,
-        qty: manualTransferQty,
-        notes: manualTransferNotes,
-      });
-      setManualTransferOpen(false);
-    } finally {
-      setSubmittingManualTransfer(false);
-    }
+    requestTransfer({
+      partId: manualTransferPartId.trim(),
+      fromPlantId: manualTransferFromPlant,
+      toPlantId: manualTransferToPlant,
+      qty: manualTransferQty,
+      destination: resolveDestinationStorageLocation(manualTransferToPlant, manualTransferPartId.trim()),
+      notes: manualTransferNotes,
+    }, () => setManualTransferOpen(false));
   };
 
   // Modal openers
@@ -3018,9 +2957,45 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
+  const requisitionVendor = (req: ExtendedRequisitionRecord) =>
+    req.preferred_vendor_id?.trim() || reqVendorOverride[req.id]?.trim() || "";
+
+  const supplierForRequest = (req: ExtendedRequisitionRecord) => {
+    const pending = buyerQueueOpenPrById.get(req.id)?.pending_one_time_vendor_request_id;
+    const supplier = otvRequests.find((r) =>
+      r.status === "pending" && (r.id === pending || r.linked_pr_id === req.id),
+    );
+    if (supplier || pending) {
+      return (
+        <div>
+          {supplier?.vendor_name}
+          <div style={{ color: "var(--warn-ink)" }}>Awaiting supplier approval</div>
+        </div>
+      );
+    }
+    if (req.preferred_vendor_id) {
+      return vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id;
+    }
+    const field = {
+      "aria-label": `Supplier for ${req.id}`,
+      value: requisitionVendor(req),
+      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+        const id = e.target.value;
+        setReqVendorOverride((prev) => ({ ...prev, [req.id]: id }));
+      },
+    };
+    return vendorsList.length > 0 ? (
+      <select className="select inline-select" {...field}>
+        <option value="">Choose supplier</option>
+        {vendorsList.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+      </select>
+    ) : (
+      <input className="input" placeholder="Supplier" {...field} />
+    );
+  };
+
   const handleConvertReqToPo = async (req: ExtendedRequisitionRecord) => {
-    const resolvedVendor =
-      reqVendorOverride[req.id]?.trim() || req.preferred_vendor_id?.trim() || vendorsList[0]?.id || "";
+    const resolvedVendor = requisitionVendor(req);
     if (!resolvedVendor) {
       pushToast({ tone: "error", title: "Choose a supplier before converting this requisition to a PO" });
       return;
@@ -3355,6 +3330,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const inspectShelfRow = (row: ShelfPartRow) => {
     setSelectedId(row.partId);
+    const stock = multiPlantByPart.get(row.partId)?.by_plant.filter(
+      (p) => !shelfPlantFilter || p.plant_id === shelfPlantFilter,
+    ) ?? [];
     const statusLabel =
       row.status === "out_of_stock"
         ? "Out of Stock"
@@ -3378,7 +3356,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           items: [
             { label: "Part ID / SKU", value: row.sku, mono: true },
             { label: "On Hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
-            { label: "Available to Use", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
+            { label: "Unreserved", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
+            ...stock.map((p) => ({
+              label: `To spare at ${p.plant_id}`,
+              value: `${p.transferable_qty} ${row.unit} · ${p.open_demand_qty} needed · ${p.safety_stock} safety stock`,
+            })),
             ...(row.quarantined > 0
               ? [
                   {
@@ -3983,19 +3965,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       const overflow: RowActionItem[] = [];
                       const mpPart = multiPlantByPart.get(row.partId);
                       const topTransferRec = mpPart?.transfer_recommendations?.[0] ?? null;
-                      if (topTransferRec && canExpediteTransfer) {
-                        const tKey = `${row.partId}|${topTransferRec.from_plant_id}|${topTransferRec.to_plant_id}`;
+                      if (topTransferRec && canRequest) {
                         overflow.push({
-                          label:
-                            expeditingTransferKey === tKey
-                              ? "Moving…"
-                              : caps.can_post_stock
-                                ? `Move ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`
-                                : `Ask to move ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
-                          disabled: expeditingTransferKey === tKey,
+                          label: requesting ? "Requesting…" : `Request ${topTransferRec.suggested_transfer_qty} from ${topTransferRec.from_plant_id}`,
+                          disabled: requesting,
                           testId: `shelf-row-expedite-${row.partId}`,
                           onClick: () =>
-                            void handleExpediteShelfTransfer({
+                            requestTransfer({
                               partId: row.partId,
                               fromPlantId: topTransferRec.from_plant_id,
                               toPlantId: topTransferRec.to_plant_id,
@@ -4199,7 +4175,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                     <span>Stock across plants</span>
                   </h2>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    {canExpediteTransfer && multiPlantPlants.length >= 2 && (
+                    {canRequest && multiPlantPlants.length >= 2 && (
                       <button
                         type="button"
                         className="btn"
@@ -4215,7 +4191,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         }}
                       >
                         <ArrowRightLeft size={11} />
-                        <span>{caps.can_post_stock ? "Move stock" : "Ask to move stock"}</span>
+                        <span>Request transfer</span>
                       </button>
                     )}
                   </div>
@@ -4227,7 +4203,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       <thead>
                         <tr>
                           <th>Part</th>
-                          <th>Available by plant</th>
+                          <th>Stock by plant</th>
                           <th>Suggested move</th>
                           <th className="align-right" aria-label="Actions" />
                         </tr>
@@ -4235,10 +4211,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       <tbody>
                         {filteredMultiPlantParts.map((mp) => {
                           const rec = mp.transfer_recommendations[0] ?? null;
-                          const recKey = rec
-                            ? `${mp.part_id}|${rec.from_plant_id}|${rec.to_plant_id}`
-                            : "";
-                          const isBusy = expeditingTransferKey === recKey;
                           return (
                             <tr key={mp.part_id} data-testid={`multi-plant-part-row-${mp.part_id}`}>
                               <td className="lead-on-phone">
@@ -4249,13 +4221,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   </div>
                                 )}
                               </td>
-                              <td data-label="Available by plant">
+                              <td data-label="Stock by plant">
                                 {mp.by_plant.map((bp) => {
                                   const atp = parseDecimal(bp.net_atp);
                                   const inTransit = parseDecimal(bp.in_transit_in);
                                   return (
                                     <div key={`${mp.part_id}-${bp.plant_id}`} className="num">
-                                      <span className="cell-muted">{bp.plant_id}</span> {bp.available}
+                                      <span className="cell-muted">{bp.plant_id}</span> {bp.available} unreserved · {bp.transferable_qty} to spare
                                       {inTransit > 0 ? `, ${bp.in_transit_in} on the way` : ""}
                                       {atp < 0 && (
                                         <span style={{ color: "var(--err-ink)" }}> · short {Math.abs(atp)}</span>
@@ -4276,13 +4248,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               <td className="align-right" onClick={(e) => e.stopPropagation()}>
                                 <RowActionMenu
                                   primary={
-                                    rec && canExpediteTransfer
+                                    rec && canRequest
                                       ? {
-                                          label: isBusy ? "Moving…" : caps.can_post_stock ? "Move" : "Ask to move",
-                                          disabled: isBusy,
+                                          label: requesting ? "Requesting…" : "Request transfer",
+                                          disabled: requesting,
                                           testId: `shelf-expedite-transfer-${mp.part_id}-${rec.from_plant_id}-${rec.to_plant_id}`,
                                           onClick: () =>
-                                            void handleExpediteShelfTransfer({
+                                            requestTransfer({
                                               partId: mp.part_id,
                                               fromPlantId: rec.from_plant_id,
                                               toPlantId: rec.to_plant_id,
@@ -4341,19 +4313,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               statusNorm === "cancelled";
                             const transferId = t.transfer_id || t.sto_id;
                             const inTransitNum = parseDecimal(t.qty_in_transit);
-                            const openNum = parseDecimal(t.open_qty);
-                            const orderedNum = parseDecimal(t.qty_ordered);
-                            const receivedNum = parseDecimal(t.qty_received);
-                            const shippedNum =
-                              t.qty_shipped !== undefined && t.qty_shipped !== null
-                                ? parseDecimal(t.qty_shipped)
-                                : inTransitNum + receivedNum;
-                            const unshippedNum = Math.max(
-                              0,
-                              orderedNum > 0 ? orderedNum - shippedNum : openNum - inTransitNum,
-                            );
                             const canReceiveRow = !isFinished && inTransitNum > 0;
-                            const canShipRow = !isFinished && unshippedNum > 0;
+                            const canShipRow = !isFinished && unshipped(t) > 0;
                             const isShipping = shippingTransferId === transferId;
                             const isReceiving = receivingTransferId === transferId;
                             return (
@@ -4362,7 +4323,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 <td data-label="Part" className="mono">{t.part_id}</td>
                                 <td data-label="From">{t.from_plant_id} to {t.to_plant_id}</td>
                                 <td data-label="Shipped" className="align-right num">
-                                  {t.qty_in_transit} of {t.qty_ordered}
+                                  {formatQty(parseDecimal(t.qty_received) + inTransitNum)} of {t.qty_ordered}
                                 </td>
                                 <td data-label="Due" className="num">{formatShortDate(t.due_date)}</td>
                                 <td data-label="Status">
@@ -4382,7 +4343,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                             style={{ padding: "3px 10px", fontSize: "var(--text-xs)" }}
                                             data-testid={`shelf-ship-sto-${transferId}`}
                                             disabled={isShipping || isReceiving}
-                                            onClick={() => void handleShipShelfTransfer(t)}
+                                            onClick={() => setShipment(t)}
                                           >
                                             {isShipping ? "Shipping…" : "Ship"}
                                           </button>
@@ -4614,8 +4575,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       </thead>
                       <tbody>
                         {openRequisitions.map((req) => {
-                          const chosenVendor =
-                            reqVendorOverride[req.id] ?? req.preferred_vendor_id ?? vendorsList[0]?.id ?? "";
                           const isBusy = convertingReqId === req.id;
                           const reqCat = String(req.item_category ?? "stock").toLowerCase();
                           const bqMeta = buyerQueueOpenPrById.get(req.id);
@@ -4624,7 +4583,6 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             reqCat === "service" ||
                             Boolean(bqMeta?.is_non_stock) ||
                             req.id.toUpperCase().startsWith("PR-NS-");
-                          const pendingOtvId = bqMeta?.pending_one_time_vendor_request_id ?? null;
                           const estimate =
                             req.estimated_unit_cost && parseDecimal(req.estimated_unit_cost) > 0
                               ? `about ${formatMoney(req.estimated_unit_cost, req.currency || companyCurrency)} each`
@@ -4646,46 +4604,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                     .filter(Boolean)
                                     .join(" · ")}
                                 </div>
-                                {pendingOtvId && (
-                                  <div style={{ fontSize: "var(--text-xs)", color: "var(--warn-ink)" }}>
-                                    Waiting for the new supplier to be approved in the buyer queue
-                                  </div>
-                                )}
                               </td>
                               <td data-label="Quantity" className="align-right num">
                                 {req.qty} {req.unit}
                               </td>
                               <td data-label="Needed by" className="num">{formatShortDate(req.needed_date)}</td>
                               <td data-label="Supplier" onClick={(e) => e.stopPropagation()}>
-                                {req.preferred_vendor_id ? (
-                                  <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
-                                ) : vendorsList.length > 0 ? (
-                                  <select
-                                    className="select inline-select"
-                                    aria-label={`Supplier for ${req.id}`}
-                                    value={chosenVendor}
-                                    onChange={(e) =>
-                                      setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
-                                    }
-                                  >
-                                    {vendorsList.map((v) => (
-                                      <option key={v.id} value={v.id}>
-                                        {v.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : (
-                                  <input
-                                    className="input mono"
-                                    style={{ width: 140 }}
-                                    placeholder="Supplier"
-                                    aria-label={`Supplier for ${req.id}`}
-                                    value={chosenVendor}
-                                    onChange={(e) =>
-                                      setReqVendorOverride((prev) => ({ ...prev, [req.id]: e.target.value }))
-                                    }
-                                  />
-                                )}
+                                {supplierForRequest(req)}
                               </td>
                               <td className="row-actions align-right" onClick={(e) => e.stopPropagation()}>
                                 <RowActionMenu
@@ -4693,8 +4618,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                     canApprovePo
                                       ? {
                                           label: isBusy ? "Ordering…" : "Order",
-                                          disabled: isBusy || Boolean(pendingOtvId),
-                                          title: pendingOtvId
+                                          disabled: isBusy || !bqMeta?.ready_to_convert || !requisitionVendor(req),
+                                          title: bqMeta?.pending_one_time_vendor_request_id
                                             ? "Approve the new supplier in the buyer queue first"
                                             : undefined,
                                           testId: `pr-convert-btn-${req.id}`,
@@ -4978,18 +4903,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             </div>
                           </td>
                           <td data-label="Supplier / Status">
-                            {!pr.ready_to_convert && pr.pending_one_time_vendor_request_id ? (
-                              <span className="badge badge-orange mono">
-                                Blocked · {pr.pending_one_time_vendor_request_id}
-                              </span>
-                            ) : (
-                              <span style={{ fontSize: "var(--text-xs)" }}>
-                                {pr.preferred_vendor_name ||
-                                  (pr.preferred_vendor_id
-                                    ? vendorNameById.get(pr.preferred_vendor_id) ?? pr.preferred_vendor_id
-                                    : "Select vendor")}
-                              </span>
-                            )}
+                            {supplierForRequest(reqRecord)}
                           </td>
                           <td data-label="Needed" className="mono date-cell">{pr.needed_date}</td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
@@ -4998,7 +4912,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 canApprovePo
                                   ? {
                                       label: isBusy ? "Converting…" : "Convert to PO",
-                                      disabled: isBusy || !pr.ready_to_convert,
+                                      disabled: isBusy || !pr.ready_to_convert || !requisitionVendor(reqRecord),
                                       title: !pr.ready_to_convert
                                         ? "Approve pending one-time vendor first"
                                         : undefined,
@@ -6419,17 +6333,33 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       </DrawerModal>
 
       {/* Modal: Manual inter-plant expedite transfer */}
+      {shipment && (
+        <DrawerModal
+          open
+          onClose={() => setShipment(null)}
+          title={`Ship ${shipment.transfer_id}?`}
+          variant="modal"
+          width="sm"
+          footer={
+            <>
+              <button className="btn" onClick={() => setShipment(null)}>Cancel</button>
+              <button className="btn btn-primary" disabled={Boolean(shippingTransferId)}
+                onClick={() => void handleShipShelfTransfer(shipment)}>
+                {shippingTransferId ? "Shipping…" : "Ship now"}
+              </button>
+            </>
+          }
+        >
+          <p>
+            Move {formatQty(unshipped(shipment))} of{" "}
+            <strong>{shipment.part_id}</strong> from {shipment.from_plant_id} into transit to {shipment.to_plant_id}.
+          </p>
+        </DrawerModal>
+      )}
       <DrawerModal
         open={manualTransferOpen}
         onClose={() => setManualTransferOpen(false)}
-        title="Expedite Inter-Plant Stock Transfer"
-        subtitle={
-          caps.can_post_stock
-            ? profileConfig.showHanaTabs
-              ? "Dispatch an expedited Stock Transfer Order (SAP 641) between sibling plants."
-              : "Dispatch an expedited stock transfer order between plants."
-            : "Create an expedited stock transfer order queued for warehouse shipment."
-        }
+        title="Request a stock transfer"
         variant="modal"
         width="sm"
         testId="shelf-expedite-transfer-modal"
@@ -6442,21 +6372,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               type="submit"
               form="shelf-expedite-transfer-form"
               className="btn btn-primary"
-              disabled={submittingManualTransfer}
+              disabled={requesting}
               data-testid="shelf-expedite-transfer-submit-btn"
             >
               <Truck size={12} />
-              <span>
-                {submittingManualTransfer
-                  ? caps.can_post_stock
-                    ? "Dispatching…"
-                    : "Queueing…"
-                  : caps.can_post_stock
-                    ? profileConfig.showHanaTabs
-                      ? "Dispatch Transfer (641)"
-                      : "Dispatch Transfer"
-                    : "Queue Expedite Transfer"}
-              </span>
+              {requesting ? "Requesting…" : "Request transfer"}
             </button>
           </div>
         }

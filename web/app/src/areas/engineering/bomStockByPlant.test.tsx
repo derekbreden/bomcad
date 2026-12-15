@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { jsonResp, renderLive } from "../../test/liveView";
+import { useState } from "react";
 import { MaterialsBomView } from "./MaterialsBomView";
 
 afterEach(() => {
@@ -13,6 +14,11 @@ describe("BOM availability at the plant that builds it", () => {
   it("MaterialsBomView reads each component's stock at the BOM's plant and shows other plants as a transfer", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/vendors")) {
+        return jsonResp({ ok: true, data: { items: [
+          { id: "SUP1", archived: false, data: { id: "SUP1", name: "Coil Works" } },
+        ] } });
+      }
       if (url.pathname.endsWith("/master/boms")) {
         return jsonResp({
           ok: true,
@@ -77,7 +83,16 @@ describe("BOM availability at the plant that builds it", () => {
       return jsonResp({ ok: true, data: {} });
     });
 
-    renderLive("midwest-hydraulic", "enterprise_mfg", <MaterialsBomView />);
+    function Workspace() {
+      const [showBom, setShowBom] = useState(true);
+      return <>
+        <button onClick={() => setShowBom(!showBom)}>Switch view</button>
+        {showBom && <MaterialsBomView />}
+      </>;
+    }
+    renderLive("midwest-hydraulic", "enterprise_mfg", <Workspace />, {
+      capabilities: { can_create_draft_po: true },
+    });
 
     const spool = await screen.findByTestId("bom-stock-P100|SPOOL");
     await waitFor(() => expect(spool.textContent).toContain("ATP -9"));
@@ -89,5 +104,16 @@ describe("BOM availability at the plant that builds it", () => {
     expect(coil.textContent).not.toContain("ATP");
     expect(screen.getByTestId("bom-coverage").textContent).toContain("0 assemblies from stock at P100");
     expect(document.body.textContent).toContain("1 of 2 components short");
+    fireEvent.change(screen.getByLabelText("Build quantity"), { target: { value: "30" } });
+    await waitFor(() => expect(screen.getByLabelText("Build quantity")).toHaveValue(30));
+    fireEvent.click(screen.getByText("Switch view"));
+    fireEvent.click(screen.getByText("Switch view"));
+    await waitFor(() => expect(screen.getByLabelText("Build quantity")).toHaveValue(30));
+    fireEvent.click(await screen.findByTestId("create-shortage-po-btn"));
+    const submit = screen.getByTestId("confirm-create-shortage-po-btn");
+    expect(submit).toBeDisabled();
+    const vendor = await screen.findByRole("option", { name: /Coil Works/ });
+    fireEvent.change(vendor.parentElement!, { target: { value: "SUP1" } });
+    expect(submit).toBeEnabled();
   });
 });

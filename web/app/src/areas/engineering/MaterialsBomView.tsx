@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, GitBranch, Layers, Pencil, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink, useOpenRecord } from "../../components/RecordLink";
@@ -193,7 +193,6 @@ export function MaterialsBomView() {
     caps.can_edit_engineering_master;
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
-  const [buildQty, setBuildQty] = useState(15);
   const [datuv, setDatuv] = useState<string>(() => todayIsoDate());
   const [selectedBomId, setSelectedBomId] = useState<string>("");
   const [bomSelectionTouched, setBomSelectionTouched] = useState(false);
@@ -204,7 +203,7 @@ export function MaterialsBomView() {
   const [poSaveAsDraft, setPoSaveAsDraft] = useState(!canIssuePoDirectly);
   const [creatingPo, setCreatingPo] = useState(false);
   const [runningAnalyzer, setRunningAnalyzer] = useState(false);
-  const [proposedCount, setProposedCount] = useState(0);
+  const [proposalSummary, setProposalSummary] = useState("");
 
   // Inline Edit BOM Drawer state
   const [editBomOpen, setEditBomOpen] = useState(false);
@@ -289,7 +288,7 @@ export function MaterialsBomView() {
   const defaultPlantId = tenantPlants[0]?.id ?? `${activeCompany}-01`;
 
   useEffect(() => {
-    setProposedCount(0);
+    setProposalSummary("");
     setBomSelectionTouched(false);
   }, [activeTenant]);
 
@@ -336,10 +335,6 @@ export function MaterialsBomView() {
     }
   }, [bomSelectionTouched, liveBoms, preferredBom, selectedBomId]);
 
-  useEffect(() => {
-    if (liveVendors.length > 0 && !poVendorId) setPoVendorId(liveVendors[0].id);
-  }, [liveVendors, poVendorId]);
-
   const stockByPart = useMemo(
     () => parseMultiPlantStock(multiPlantQuery.data as Record<string, unknown> | undefined),
     [multiPlantQuery.data],
@@ -350,6 +345,17 @@ export function MaterialsBomView() {
     [liveBomEntries, preferredBom?.id, selectedBomId],
   );
   const activeBom = activeBomEntry?.data ?? null;
+  const buildKey = ["bom-build-quantity", activeTenant, activeCompany, activeBom?.id] as const;
+  const { data: buildQty = 15 } = useQuery<number>({
+    queryKey: buildKey,
+    queryFn: skipToken,
+    gcTime: Infinity,
+  });
+  const setBuildQty = (qty: number) => queryClient.setQueryData(buildKey, qty);
+  useEffect(() => {
+    setProposalSummary("");
+  }, [activeBom?.id, buildQty]);
+
 
   const isActiveBomReleased = useMemo(() => {
     if (!activeBom) return false;
@@ -599,23 +605,19 @@ export function MaterialsBomView() {
       const report = (
         res.report && typeof res.report === "object" ? res.report : res
       ) as Record<string, unknown>;
-      const stagedArr = Array.isArray(report.staged_proposals)
-        ? (report.staged_proposals as unknown[])
-        : Array.isArray(res.staged_proposals)
-          ? (res.staged_proposals as unknown[])
-          : [];
-      const stagedCount =
-        stagedArr.length > 0
-          ? stagedArr.length
-          : Number(report.proposals_created ?? report.staged_count ?? res.proposals_created ?? res.staged_count ?? 0);
-      setProposedCount(stagedCount);
-      pushToast(
-        stagedCount > 0
-          ? { tone: "ok", title: `${countOf(stagedCount, "purchase proposal")} sent to Approvals` }
-          : { tone: "info", title: "No new purchases to propose" },
-      );
+      const pending = asRows(report.staged_proposals).filter((p) => p.status === "pending_approval");
+      const summary = [
+        ["purchase_order", "purchase order"],
+        ["stock_transfer", "stock transfer"],
+        ["bom_substitute", "substitution"],
+      ].flatMap(([kind, label]) => {
+        const total = pending.filter((p) => p.kind === kind).length;
+        return total ? [countOf(total, label)] : [];
+      }).join(" · ");
+      setProposalSummary(summary);
+      if (!summary) pushToast({ tone: "info", title: "No new proposals to review" });
     } catch (err) {
-      reportApiError("Propose purchases", err);
+      reportApiError("Propose ways to cover shortages", err);
     } finally {
       setRunningAnalyzer(false);
     }
@@ -652,9 +654,13 @@ export function MaterialsBomView() {
       return;
     }
 
-    const vendorId = poVendorId.trim() || liveVendors[0]?.id || "VEND-SHORTAGE";
+    const vendorId = poVendorId.trim();
     const selectedVendor = liveVendors.find((v) => v.id === vendorId);
-    const poCurrency = selectedVendor?.currency?.trim().toUpperCase() || "USD";
+    if (!selectedVendor) {
+      pushToast({ tone: "warn", title: "Choose a supplier for this order." });
+      return;
+    }
+    const poCurrency = selectedVendor.currency?.trim().toUpperCase() || "USD";
     const effectiveDraft = !canIssuePoDirectly || poSaveAsDraft;
     const poStatus = effectiveDraft ? "draft" : "issued";
     const expectedDate = poExpectedDate || addDaysIso(14);
@@ -1144,7 +1150,7 @@ export function MaterialsBomView() {
               {showProposeAction && (
                 <button type="button" className="btn" disabled={runningAnalyzer} onClick={() => void handleRunShortageAnalyzer()}>
                   <Sparkles size={13} />
-                  <span>{runningAnalyzer ? "Proposing…" : "Propose purchases"}</span>
+                  <span>{runningAnalyzer ? "Checking…" : "Propose ways to cover shortages"}</span>
                 </button>
               )}
               {showPoAction && (
@@ -1154,6 +1160,7 @@ export function MaterialsBomView() {
                   data-testid="create-shortage-po-btn"
                   onClick={() => {
                     if (!canIssuePoDirectly) setPoSaveAsDraft(true);
+                    setPoVendorId("");
                     setPoModalOpen(true);
                   }}
                 >
@@ -1166,9 +1173,9 @@ export function MaterialsBomView() {
         </div>
       )}
 
-      {proposedCount > 0 && (
+      {proposalSummary && (
         <div className="banner banner-ok bom-banner" data-testid="shortage-analyzer-result-banner">
-          <span>{countOf(proposedCount, "purchase proposal")} waiting in Approvals.</span>
+          <span>{proposalSummary} waiting in Approvals.</span>
           <button type="button" className="btn" data-testid="open-approvals-from-bom-btn" onClick={() => navigate("ops.review")}>
             <ArrowUpRight size={13} />
             <span>Review in Approvals</span>
@@ -1342,7 +1349,7 @@ export function MaterialsBomView() {
               type="button"
               className="btn btn-primary"
               data-testid="confirm-create-shortage-po-btn"
-              disabled={creatingPo || buyShortageLines.length === 0}
+              disabled={creatingPo || buyShortageLines.length === 0 || (isLiveServerConnected && !poVendorId)}
               onClick={() => void handleCreateShortagePo()}
             >
               <ShoppingCart size={13} />
@@ -1368,27 +1375,21 @@ export function MaterialsBomView() {
           )}
 
           <label className="form-field">
-            <span>Supplier / Vendor</span>
-            {liveVendors.length > 0 ? (
-              <select
-                className="select"
-                value={poVendorId}
-                onChange={(e) => setPoVendorId(e.target.value)}
-              >
-                {liveVendors.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.code || v.id} — {v.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                className="input mono"
-                value={poVendorId}
-                onChange={(e) => setPoVendorId(e.target.value)}
-                placeholder="VEND-SUPPLIER-01"
-              />
-            )}
+            <span>Supplier</span>
+            <select
+              className="select"
+              value={poVendorId}
+              onChange={(e) => setPoVendorId(e.target.value)}
+            >
+              <option value="">
+                {vendorsQuery.isLoading ? "Loading suppliers…" : liveVendors.length ? "Choose a supplier" : "No suppliers available"}
+              </option>
+              {liveVendors.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.code || v.id} — {v.name}
+                </option>
+              ))}
+            </select>
           </label>
 
           <label className="form-field">

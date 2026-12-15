@@ -678,6 +678,10 @@ impl TenantDb {
         self.with_reader(|conn| read_sto_by_id(conn, sto_id))
     }
 
+    pub fn get_sto_in_tx(tx: &rusqlite::Transaction<'_>, sto_id: &str) -> ErpResult<Option<StoRow>> {
+        read_sto_by_id(tx, sto_id)
+    }
+
     pub fn list_stos(
         &self,
         company: &CompanyCode,

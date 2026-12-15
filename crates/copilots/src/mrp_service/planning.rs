@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use bomcad_erp_core::{
     EventEnvelope, EventStore, InMemoryEventStore, PartId, PlantId,
 };
-use bomcad_ledger::{StockBucket, StockLedger};
+use bomcad_ops::service::transfers::plant_stock_report;
 use bomcad_master::{
     MasterEntity, MasterStore, PlannedOrderKind as MasterPlannedOrderKind, PlannedOrderRecord,
     PlannedOrderStatus, StoredEntity,
 };
 use bomcad_mrp::{
-    Md04ElementKind, Md04List, MrpOutput, PlannedOrderKind, WhatIfDelta, build_md07_cockpit,
+    MrpOutput, PlannedOrderKind, WhatIfDelta, build_md07_cockpit,
     filter_mrp_output_by_plant, run_mrp_v2, run_what_if_v2_diff_with_aps,
     trace_supply_to_root_demands,
 };
@@ -109,51 +109,6 @@ pub struct WhatIfRequest {
     pub include_aps: bool,
 }
 
-fn compute_md04_shortage(list: &Md04List) -> Decimal {
-    let min_raw_avail = list
-        .rows
-        .iter()
-        .map(|r| r.available_qty)
-        .min()
-        .unwrap_or(Decimal::ZERO);
-    let mut running_firm = Decimal::ZERO;
-    let mut min_firm_avail: Option<Decimal> = None;
-    for row in &list.rows {
-        if !matches!(row.kind, Md04ElementKind::PlannedOrder(_)) {
-            running_firm += row.change_qty;
-            min_firm_avail = Some(match min_firm_avail {
-                Some(prev) => prev.min(running_firm),
-                None => running_firm,
-            });
-        }
-    }
-    let firm_min = min_firm_avail.unwrap_or(Decimal::ZERO);
-    let min_projected = min_raw_avail.min(firm_min);
-    let target_floor = list.safety_stock.max(Decimal::ZERO);
-    (target_floor - min_projected).max(Decimal::ZERO)
-}
-
-fn compute_sibling_rescue_availability(
-    unrestricted: Decimal,
-    reserved: Decimal,
-    firm_demand: Decimal,
-    safety_stock: Decimal,
-    active_shortage: Decimal,
-) -> (Decimal, bool, Decimal) {
-    let available_shelf = (unrestricted - reserved).max(Decimal::ZERO);
-    let net_available =
-        (available_shelf - firm_demand.max(Decimal::ZERO) - safety_stock.max(Decimal::ZERO))
-            .max(Decimal::ZERO);
-    let can_cover_shortage =
-        active_shortage > Decimal::ZERO && net_available >= active_shortage;
-    let recommended_expedite_qty = if active_shortage > Decimal::ZERO {
-        active_shortage.min(net_available)
-    } else {
-        Decimal::ZERO
-    };
-    (net_available, can_cover_shortage, recommended_expedite_qty)
-}
-
 pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResult<Value> {
     let company = resolve_company_code(db, &caller.actor, query.company.as_deref())?;
     enforce_tenant_read(caller, &company)?;
@@ -219,69 +174,9 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             .retain(|k, _| kept_parts.contains(&k.part_id));
     }
 
-    let ledger = StockLedger::project(db, &company)?;
-    let sto_rows = db.list_stos(&company, None, None)?;
-
-    let mut plant_names: BTreeMap<PlantId, String> = BTreeMap::new();
-    for pl in &hydrated.plants {
-        if caller.actor.can_access_scope(&company, Some(&pl.plant_id)) {
-            plant_names.insert(pl.plant_id.clone(), pl.name.clone());
-        }
-    }
-
-    #[derive(Default, Clone)]
-    struct SiblingStockAgg {
-        unrestricted: Decimal,
-        reserved: Decimal,
-        quarantined: Decimal,
-        ledger_in_transit_in: Decimal,
-        sto_in_transit_in: Decimal,
-    }
-    let mut stock_by_part_plant: BTreeMap<(PartId, PlantId), SiblingStockAgg> = BTreeMap::new();
-    for pos in ledger.positions() {
-        if !caller
-            .actor
-            .can_access_scope(&pos.key.company, Some(&pos.key.plant))
-        {
-            continue;
-        }
-        plant_names
-            .entry(pos.key.plant.clone())
-            .or_insert_with(|| pos.key.plant.as_str().to_string());
-        let agg = stock_by_part_plant
-            .entry((pos.key.part_id.clone(), pos.key.plant.clone()))
-            .or_default();
-        match &pos.key.bucket {
-            StockBucket::Unrestricted => {
-                agg.unrestricted += pos.on_hand;
-                agg.reserved += pos.reserved;
-            }
-            StockBucket::Quarantine => {
-                agg.quarantined += pos.on_hand;
-            }
-            StockBucket::InTransit => {
-                agg.ledger_in_transit_in += pos.on_hand;
-            }
-            _ => {}
-        }
-    }
-
-    let mut firm_demand_by_part_plant: BTreeMap<(PartId, PlantId), Decimal> = BTreeMap::new();
-    for dem in &hydrated.mrp_input.independent_demands {
-        if dem.qty > Decimal::ZERO {
-            *firm_demand_by_part_plant
-                .entry((dem.part_id.clone(), dem.plant.clone()))
-                .or_insert(Decimal::ZERO) += dem.qty;
-        }
-    }
-    for res in &hydrated.mrp_input.wo_reservations {
-        if res.open_qty > Decimal::ZERO {
-            *firm_demand_by_part_plant
-                .entry((res.part_id.clone(), res.plant.clone()))
-                .or_insert(Decimal::ZERO) += res.open_qty;
-        }
-    }
-
+    let report = plant_stock_report(
+        db, &caller.actor, &company, requested_part_id.as_ref().map(ToString::to_string),
+    ).map_err(|err| super::MrpError::Internal(err.to_string()))?;
     let target_parts: Vec<PartId> = if let Some(ref tp) = requested_part_id {
         vec![tp.clone()]
     } else {
@@ -289,78 +184,13 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
     };
     let target_part_set: BTreeSet<PartId> = target_parts.iter().cloned().collect();
 
-    let mut active_inbound_transfers = Vec::new();
-    for sto in &sto_rows {
-        let st_lower = sto.status.trim().to_ascii_lowercase();
-        if matches!(st_lower.as_str(), "received" | "closed" | "cancelled") {
-            continue;
-        }
-        let qty_ordered = sto
-            .qty_ordered_str
-            .trim()
-            .parse::<Decimal>()
-            .unwrap_or(Decimal::ZERO);
-        let qty_in_transit = sto
-            .qty_in_transit_str
-            .trim()
-            .parse::<Decimal>()
-            .unwrap_or(Decimal::ZERO);
-        let qty_received = sto
-            .qty_received_str
-            .trim()
-            .parse::<Decimal>()
-            .unwrap_or(Decimal::ZERO);
-        let open_qty = (qty_ordered - qty_received).max(Decimal::ZERO);
-        if open_qty <= Decimal::ZERO {
-            continue;
-        }
-        let effective_in_transit = qty_in_transit.min(open_qty);
-        let part_id = PartId::new(&sto.part_id);
-        let recv_plant = PlantId::new(&sto.receiving_plant);
-        let sup_plant = PlantId::new(&sto.supplying_plant);
-        if caller.actor.can_access_scope(&company, Some(&recv_plant)) {
-            plant_names
-                .entry(recv_plant.clone())
-                .or_insert_with(|| sto.receiving_plant.clone());
-            stock_by_part_plant
-                .entry((part_id.clone(), recv_plant.clone()))
-                .or_default()
-                .sto_in_transit_in += effective_in_transit;
-        }
-        if caller.actor.can_access_scope(&company, Some(&sup_plant)) {
-            plant_names
-                .entry(sup_plant.clone())
-                .or_insert_with(|| sto.supplying_plant.clone());
-        }
-
-        let part_matches = target_part_set.is_empty() || target_part_set.contains(&part_id);
-        let plant_matches = match &requested_plant_id {
-            Some(rp) => &recv_plant == rp,
-            None => caller.actor.can_access_scope(&company, Some(&recv_plant)),
-        };
-        if part_matches && plant_matches {
-            let extra: Value =
-                serde_json::from_str(&sto.payload_json).unwrap_or_else(|_| json!({}));
-            active_inbound_transfers.push(json!({
-                "sto_id": sto.sto_id,
-                "transfer_id": sto.sto_id,
-                "part_id": sto.part_id,
-                "supplying_plant": sto.supplying_plant,
-                "from_plant_id": sto.supplying_plant,
-                "receiving_plant": sto.receiving_plant,
-                "to_plant_id": sto.receiving_plant,
-                "qty_ordered": qty_ordered.normalize().to_string(),
-                "qty_in_transit": effective_in_transit.normalize().to_string(),
-                "qty_received": qty_received.normalize().to_string(),
-                "open_qty": open_qty.normalize().to_string(),
-                "due_date": sto.due_date,
-                "status": sto.status,
-                "priority": extra.get("priority").and_then(|v| v.as_str()).unwrap_or("normal"),
-                "dest_storage_location": extra.get("dest_storage_location").and_then(|v| v.as_str()),
-                "notes": extra.get("notes").and_then(|v| v.as_str()),
-            }));
-        }
-    }
+    let active_inbound_transfers: Vec<_> = report.active_transfers.iter().filter(|transfer| {
+        let plant = PlantId::new(transfer["receiving_plant"].as_str().unwrap_or_default());
+        let part = PartId::new(transfer["part_id"].as_str().unwrap_or_default());
+        (target_part_set.is_empty() || target_part_set.contains(&part))
+            && requested_plant_id.as_ref().is_none_or(|p| *p == plant)
+            && caller.actor.can_access_scope(&company, Some(&plant))
+    }).collect();
 
     let mut other_plants_availability = Vec::new();
     let mut other_plants_availability_by_part: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -370,59 +200,30 @@ pub fn get_md04(db: &TenantDb, caller: &MrpCaller, query: &Md04Query) -> MrpResu
             .or_else(|| output.md04.get(part_id).map(|l| l.plant.clone()))
             .unwrap_or_else(|| hydrated.default_plant.clone());
 
-        let mut active_shortage = Decimal::ZERO;
-        let mut matched_key = false;
-        for (k, list) in &output.md04_by_key {
-            if &k.part_id == part_id && k.plant_id == active_plant {
-                matched_key = true;
-                active_shortage = active_shortage.max(compute_md04_shortage(list));
-            }
-        }
-        if !matched_key
-            && let Some(list) = output.md04.get(part_id)
-            && list.plant == active_plant
-        {
-            active_shortage = compute_md04_shortage(list);
-        }
+        let active_shortage = output.md04_for_plant_part(part_id, &active_plant)
+            .and_then(|list| list.firm_shortage())
+            .map_or(Decimal::ZERO, |(_, qty)| qty);
 
         let mut part_rows = Vec::new();
-        for (sib_plant, sib_name) in &plant_names {
-            if sib_plant == &active_plant {
+        for (sib_plant, sib_name) in &report.plant_names {
+            if sib_plant == active_plant.as_str() {
                 continue;
             }
-            let agg = stock_by_part_plant
-                .get(&(part_id.clone(), sib_plant.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let in_transit_in = agg.ledger_in_transit_in.max(agg.sto_in_transit_in);
-            let sib_demand = firm_demand_by_part_plant
-                .get(&(part_id.clone(), sib_plant.clone()))
-                .copied()
-                .unwrap_or(Decimal::ZERO);
-            let sib_safety_stock = hydrated
-                .items_by_id
-                .get(part_id)
-                .and_then(|item| item.plant_mrp.get(sib_plant.as_str()))
-                .map(|cfg| cfg.safety_stock.max(Decimal::ZERO))
-                .unwrap_or(Decimal::ZERO);
-            let (net_available, can_cover_shortage, recommended_expedite_qty) =
-                compute_sibling_rescue_availability(
-                    agg.unrestricted,
-                    agg.reserved,
-                    sib_demand,
-                    sib_safety_stock,
-                    active_shortage,
-                );
+            let stock = report.stock(part_id.as_str(), sib_plant);
+            let net_available = stock.transferable();
+            let can_cover_shortage = active_shortage > Decimal::ZERO && net_available >= active_shortage;
+            let recommended_expedite_qty = active_shortage.min(net_available);
 
             let row = json!({
                 "part_id": part_id.as_str(),
                 "plant_id": sib_plant.as_str(),
                 "plant_name": sib_name,
-                "unrestricted_qty": agg.unrestricted.normalize().to_string(),
-                "quarantined_qty": agg.quarantined.normalize().to_string(),
-                "reserved_qty": agg.reserved.normalize().to_string(),
-                "safety_stock_qty": sib_safety_stock.normalize().to_string(),
-                "in_transit_in_qty": in_transit_in.normalize().to_string(),
+                "unrestricted_qty": stock.unrestricted.normalize().to_string(),
+                "quarantined_qty": stock.quarantined.normalize().to_string(),
+                "reserved_qty": stock.reserved.normalize().to_string(),
+                "safety_stock_qty": stock.safety_stock.normalize().to_string(),
+                "open_demand_qty": stock.open_demand_qty.normalize().to_string(),
+                "in_transit_in_qty": stock.in_transit().normalize().to_string(),
                 "net_available_qty": net_available.normalize().to_string(),
                 "active_plant_id": active_plant.as_str(),
                 "active_plant_shortage_qty": active_shortage.normalize().to_string(),
@@ -829,46 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn sibling_rescue_subtracts_donor_safety_stock() {
-        // Donor shelf 20, demand 4, safety stock 12 -> transferable surplus is 4.
-        let (net, can_cover, rec) = compute_sibling_rescue_availability(
-            Decimal::from(20),
-            Decimal::ZERO,
-            Decimal::from(4),
-            Decimal::from(12),
-            Decimal::from(10),
-        );
-        assert_eq!(net, Decimal::from(4));
-        assert!(!can_cover);
-        assert_eq!(rec, Decimal::from(4));
-
-        // Donor shelf 15, demand 4, safety stock 12 -> zero transferable surplus.
-        let (net_zero, can_cover_zero, rec_zero) = compute_sibling_rescue_availability(
-            Decimal::from(15),
-            Decimal::ZERO,
-            Decimal::from(4),
-            Decimal::from(12),
-            Decimal::from(10),
-        );
-        assert_eq!(net_zero, Decimal::ZERO);
-        assert!(!can_cover_zero);
-        assert_eq!(rec_zero, Decimal::ZERO);
-
-        // Donor shelf 30, demand 4, safety stock 12 -> 14 transferable covers 10 shortage.
-        let (net_full, can_cover_full, rec_full) = compute_sibling_rescue_availability(
-            Decimal::from(30),
-            Decimal::ZERO,
-            Decimal::from(4),
-            Decimal::from(12),
-            Decimal::from(10),
-        );
-        assert_eq!(net_full, Decimal::from(14));
-        assert!(can_cover_full);
-        assert_eq!(rec_full, Decimal::from(10));
-    }
-
-    #[test]
-    fn get_md04_sibling_rescue_preserves_donor_safety_stock() {
+    fn planning_and_inventory_protect_local_orders_before_offering_transfers() {
+        use bomcad_ops::service::OpsCaller;
+        use bomcad_ops::service::transfers::{
+            MultiPlantStockQuery, expedite_transfer, get_multi_plant_stock,
+        };
+        use crate::mrp_service::exceptions::execute_exception;
         let db = TenantDb::open_in_memory().expect("in-memory db");
         let co = CompanyCode::new("US01");
         let actor = Actor::system_admin("planner");
@@ -1027,7 +794,7 @@ mod tests {
         )
         .expect("seed P200 stock");
 
-        let resp = get_md04(
+        let plan = || get_md04(
             &db,
             &caller,
             &Md04Query {
@@ -1041,6 +808,7 @@ mod tests {
         )
         .expect("get_md04");
 
+        let resp = plan();
         let rows = resp["other_plants_availability"].as_array().unwrap();
         let p200_row = rows
             .iter()
@@ -1050,6 +818,44 @@ mod tests {
         assert_eq!(p200_row["net_available_qty"], "4");
         assert_eq!(p200_row["can_cover_shortage"], false);
         assert_eq!(p200_row["recommended_expedite_qty"], "4");
+
+        let ops = OpsCaller { actor: &actor, is_agent: false };
+        let inventory = || get_multi_plant_stock(&db, ops, &MultiPlantStockQuery {
+            company: Some("US01".into()),
+            part_id: Some("BOLT-X".into()),
+            shortages_only: None,
+        }).unwrap();
+        let request = |from, to, qty| expedite_transfer(&db, ops, serde_json::from_value(json!({
+            "company": "US01", "from_plant_id": from, "to_plant_id": to,
+            "part_id": "BOLT-X", "qty": qty, "required_date": "2026-12-21"
+        })).unwrap()).unwrap().data;
+        assert_eq!(inventory()["parts"][0]["transfer_recommendations"][0]["suggested_transfer_qty"], "4");
+        let inbound = request("P100", "P200", "20");
+        assert_eq!(inbound["dispatched"], false);
+        assert_eq!(inventory()["parts"][0]["transfer_recommendations"][0]["suggested_transfer_qty"], "4");
+        let outgoing = request("P200", "P100", "4");
+        assert_eq!(outgoing["dispatched"], false);
+        let matrix = inventory();
+        assert_eq!(matrix["parts"][0]["by_plant"][1]["available"], "20");
+        assert_eq!(matrix["parts"][0]["by_plant"][1]["transferable_qty"], "0");
+        assert_eq!(matrix["parts"][0]["transfer_recommendations"], json!([]));
+        assert_eq!(plan()["other_plants_availability"][0]["net_available_qty"], "0");
+
+        let change = |action: &str, plant: &str| execute_exception(&db, &caller, serde_json::from_value(json!({
+            "reference_id": outgoing["transfer_id"], "action": action, "plant": plant,
+            "company": "US01", "part_id": "BOLT-X", "target_date": "2026-12-18",
+        })).unwrap());
+        assert!(change("expedite", "P200").is_err());
+        change("expedite", "P100").unwrap();
+        let scheduled = plan();
+        let delivery = &scheduled["active_inbound_transfers"][0];
+        assert_eq!(delivery["due_date"], "2026-12-18");
+        assert_eq!(delivery["priority"], "expedite");
+        assert_eq!(delivery["qty_in_transit"], "0");
+        change("cancel", "P100").unwrap();
+        assert!(change("expedite", "P100").is_err());
+        assert_eq!(plan()["active_inbound_transfers"], json!([]));
+        assert_eq!(inventory()["parts"][0]["by_plant"][1]["transferable_qty"], "4");
     }
 
     #[test]

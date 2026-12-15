@@ -1,5 +1,7 @@
 //! Persistent MRP exception triage and one-click OMDU exception execution across purchase orders,
-//! work orders, persisted or ephemeral planned orders, and bucket shortage proposals.
+//! work orders, stock transfers, planned orders and shortages.
+
+mod transfer;
 
 use std::collections::BTreeSet;
 
@@ -773,6 +775,15 @@ pub fn execute_exception(
                 }
             }
         }
+    } else if let Some(sto) = db.get_sto(ref_id)?.filter(|row| row.company == company) {
+        if req_plant_opt.as_ref().is_some_and(|p| p.as_str() != sto.receiving_plant)
+            || req_part_opt.as_ref().is_some_and(|p| p.as_str() != sto.part_id)
+        {
+            return Err(MrpError::Validation(format!(
+                "Transfer {ref_id} does not match this part and destination."
+            )));
+        }
+        transfer::change_transfer(db, caller, sto, &action_norm, target_date, &reason)?
     } else if event_po.is_some() || master_po.is_some() {
         let plant_id = event_po
             .as_ref()
@@ -1554,7 +1565,7 @@ pub fn execute_exception(
                 )?
             } else {
                 return Err(MrpError::NotFound(format!(
-                    "document '{ref_id}' not found as PurchaseOrder, WorkOrder, or PlannedOrder"
+                    "Could not find order {ref_id}. Refresh Planning to see the current orders."
                 )));
             }
         }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_erp_core::{
-    EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
+    Actor, CompanyCode, EventEnvelope, EventStore, PartId, Permission, PlantId, Qty, StorageLocation,
 };
 use bomcad_ledger::inventory_service::{
     FlexDec, apply_sto_receipt_to_row, apply_sto_ship_to_row, build_tenant_ledger_policy,
@@ -39,16 +39,54 @@ pub struct MultiPlantStockQuery {
 }
 
 #[derive(Debug, Default, Clone)]
-struct PlantPartMetrics {
-    unrestricted: Decimal,
-    quarantined: Decimal,
-    reserved: Decimal,
+pub struct PlantStock {
+    pub unrestricted: Decimal,
+    pub quarantined: Decimal,
+    pub reserved: Decimal,
+    pub safety_stock: Decimal,
+    pub open_demand_qty: Decimal,
     ledger_in_transit_in: Decimal,
     sto_in_transit_in: Decimal,
     sto_in_transit_out: Decimal,
     open_po_qty: Decimal,
     open_wo_qty: Decimal,
-    open_demand_qty: Decimal,
+}
+
+impl PlantStock {
+    pub fn in_transit(&self) -> Decimal {
+        self.ledger_in_transit_in.max(self.sto_in_transit_in)
+    }
+
+    fn available(&self) -> Decimal {
+        (self.unrestricted - self.reserved).max(Decimal::ZERO)
+    }
+
+    fn after_commitments(&self) -> Decimal {
+        self.available() - self.open_demand_qty - self.safety_stock
+    }
+
+    /// An incoming delivery can cover a future shortage but cannot be sent to another plant today.
+    pub fn transferable(&self) -> Decimal {
+        self.after_commitments().max(Decimal::ZERO)
+    }
+
+    fn projected(&self) -> Decimal {
+        self.after_commitments() + self.in_transit() + self.open_po_qty + self.open_wo_qty
+    }
+}
+
+pub struct PlantStockReport {
+    pub plant_names: BTreeMap<String, String>,
+    pub active_transfers: Vec<Value>,
+    item_names: BTreeMap<String, String>,
+    part_ids: BTreeSet<String>,
+    metrics: BTreeMap<(String, String), PlantStock>,
+}
+
+impl PlantStockReport {
+    pub fn stock(&self, part: &str, plant: &str) -> PlantStock {
+        self.metrics.get(&(part.into(), plant.into())).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,35 +147,34 @@ pub struct ReceiveTransferBody {
     pub posting_date: Option<String>,
 }
 
-pub fn get_multi_plant_stock(
+pub fn plant_stock_report(
     db: &TenantDb,
-    caller: OpsCaller<'_>,
-    query: &MultiPlantStockQuery,
-) -> OpsServiceResult<Value> {
-    let lcaller = caller.as_ledger_caller();
-    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
-    enforce_read(lcaller, &company)?;
-
-    let part_filter = trim_non_empty(query.part_id.as_deref());
-    let shortages_only = query.shortages_only.unwrap_or(false);
-
-    let mut plant_records = list_all_master::<PlantRecord>(db, &company)?;
+    actor: &Actor,
+    company: &CompanyCode,
+    part_filter: Option<String>,
+) -> OpsServiceResult<PlantStockReport> {
+    let mut plant_records = list_all_master::<PlantRecord>(db, company)?;
     plant_records.sort_by(|a, b| a.plant_id.as_str().cmp(b.plant_id.as_str()));
     let mut plant_names: BTreeMap<String, String> = BTreeMap::new();
     for pl in &plant_records {
-        if caller.actor.can_access_scope(&company, Some(&pl.plant_id)) {
+        if actor.can_access_scope(company, Some(&pl.plant_id)) {
             plant_names.insert(pl.plant_id.as_str().to_string(), pl.name.clone());
         }
     }
 
-    let items = list_all_master::<ItemRecord>(db, &company)?;
+    let items = list_all_master::<ItemRecord>(db, company)?;
     let mut item_names: BTreeMap<String, String> = BTreeMap::new();
-    let mut items_by_id: BTreeMap<String, &ItemRecord> = BTreeMap::new();
     let mut part_ids: BTreeSet<String> = BTreeSet::new();
+    let mut metrics: BTreeMap<(String, String), PlantStock> = BTreeMap::new();
     for item in &items {
         let pid = item.id.as_str().to_string();
         item_names.insert(pid.clone(), item.name.clone());
-        items_by_id.insert(pid.clone(), item);
+        if part_filter.as_deref().is_none_or(|f| f == pid) {
+            for (plant, cfg) in &item.plant_mrp {
+                metrics.entry((pid.clone(), plant.clone())).or_default().safety_stock =
+                    cfg.safety_stock.max(Decimal::ZERO);
+            }
+        }
         if part_filter.as_deref().is_none_or(|f| f == pid)
             && !matches!(item.kind, ItemKind::Service | ItemKind::NonInventory)
         {
@@ -148,12 +185,9 @@ pub fn get_multi_plant_stock(
         part_ids.insert(pf.clone());
     }
 
-    let mut metrics: BTreeMap<(String, String), PlantPartMetrics> = BTreeMap::new();
-
-    let ledger = StockLedger::project(db, &company)?;
+    let ledger = StockLedger::project(db, company)?;
     for pos in ledger.positions() {
-        if !caller
-            .actor
+        if !actor
             .can_access_scope(&pos.key.company, Some(&pos.key.plant))
         {
             continue;
@@ -183,7 +217,7 @@ pub fn get_multi_plant_stock(
         }
     }
 
-    let sto_rows = db.list_stos(&company, None, None)?;
+    let sto_rows = db.list_stos(company, None, None)?;
     let mut active_transfers = Vec::new();
     for sto in &sto_rows {
         let st_lower = sto.status.trim().to_ascii_lowercase();
@@ -195,8 +229,8 @@ pub fn get_multi_plant_stock(
         }
         let sup_pid = PlantId::new(&sto.supplying_plant);
         let rec_pid = PlantId::new(&sto.receiving_plant);
-        let sup_ok = caller.actor.can_access_scope(&company, Some(&sup_pid));
-        let rec_ok = caller.actor.can_access_scope(&company, Some(&rec_pid));
+        let sup_ok = actor.can_access_scope(company, Some(&sup_pid));
+        let rec_ok = actor.can_access_scope(company, Some(&rec_pid));
         if !sup_ok && !rec_ok {
             continue;
         }
@@ -267,7 +301,7 @@ pub fn get_multi_plant_stock(
         }));
     }
 
-    let pos = list_all_master::<PurchaseOrderRecord>(db, &company)?;
+    let pos = list_all_master::<PurchaseOrderRecord>(db, company)?;
     for po in &pos {
         if !matches!(
             po.status,
@@ -275,7 +309,7 @@ pub fn get_multi_plant_stock(
         ) {
             continue;
         }
-        if !caller.actor.can_access_scope(&company, Some(&po.plant_id)) {
+        if !actor.can_access_scope(company, Some(&po.plant_id)) {
             continue;
         }
         let pl_id = po.plant_id.as_str().to_string();
@@ -299,8 +333,8 @@ pub fn get_multi_plant_stock(
     }
 
     let mut ops_replay = OpsEngine::new("ops-multi-plant-stock");
-    let _ = ops_replay.replay_orders_from_store(db, Some(&company));
-    let wos = list_all_master::<WorkOrderRecord>(db, &company)?;
+    ops_replay.replay_orders_from_store(db, Some(company))?;
+    let wos = list_all_master::<WorkOrderRecord>(db, company)?;
     let mut seen_wos: BTreeSet<String> = BTreeSet::new();
     for wo in &wos {
         seen_wos.insert(wo.id.clone());
@@ -317,7 +351,7 @@ pub fn get_multi_plant_stock(
         ) {
             continue;
         }
-        if !caller.actor.can_access_scope(&company, Some(&wo.plant_id)) {
+        if !actor.can_access_scope(company, Some(&wo.plant_id)) {
             continue;
         }
         let pl_id = wo.plant_id.as_str().to_string();
@@ -391,7 +425,7 @@ pub fn get_multi_plant_stock(
         ) {
             continue;
         }
-        if !caller.actor.can_access_scope(&company, Some(&ops_wo.plant)) {
+        if !actor.can_access_scope(company, Some(&ops_wo.plant)) {
             continue;
         }
         let pl_id = ops_wo.plant.as_str().to_string();
@@ -428,7 +462,7 @@ pub fn get_multi_plant_stock(
         }
     }
 
-    let sos = list_all_master::<SalesOrderRecord>(db, &company)?;
+    let sos = list_all_master::<SalesOrderRecord>(db, company)?;
     for so in &sos {
         if !matches!(
             so.status,
@@ -456,7 +490,7 @@ pub fn get_multi_plant_stock(
                 .filter(|s| !s.is_empty())
                 .map(PlantId::new)
                 .unwrap_or_else(|| so.plant_id.clone());
-            if !caller.actor.can_access_scope(&company, Some(&line_plant)) {
+            if !actor.can_access_scope(company, Some(&line_plant)) {
                 continue;
             }
             let pl_id = line_plant.as_str().to_string();
@@ -471,13 +505,30 @@ pub fn get_multi_plant_stock(
         }
     }
 
+    Ok(PlantStockReport { plant_names, active_transfers, item_names, part_ids, metrics })
+}
+
+pub fn get_multi_plant_stock(
+    db: &TenantDb,
+    caller: OpsCaller<'_>,
+    query: &MultiPlantStockQuery,
+) -> OpsServiceResult<Value> {
+    let lcaller = caller.as_ledger_caller();
+    let company = resolve_company_code(db, caller.actor, query.company.as_deref())?;
+    enforce_read(lcaller, &company)?;
+
+    let part_filter = trim_non_empty(query.part_id.as_deref());
+    let shortages_only = query.shortages_only.unwrap_or(false);
+
+    let report = plant_stock_report(db, caller.actor, &company, part_filter)?;
+    let PlantStockReport { plant_names, item_names, part_ids, .. } = &report;
     let plants_json: Vec<Value> = plant_names
         .iter()
         .map(|(plant_id, name)| json!({ "plant_id": plant_id, "name": name }))
         .collect();
 
     let mut parts_json = Vec::new();
-    for pid in &part_ids {
+    for pid in part_ids {
         let mut total_unrestricted = Decimal::ZERO;
         let mut total_quarantined = Decimal::ZERO;
         let mut total_in_transit = Decimal::ZERO;
@@ -486,37 +537,19 @@ pub fn get_multi_plant_stock(
         let mut surpluses: Vec<(String, Decimal)> = Vec::new();
         let mut has_shortage = false;
 
-        for (pl_id, pl_name) in &plant_names {
-            let m = metrics
-                .get(&(pid.clone(), pl_id.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let safety_stock = items_by_id
-                .get(pid)
-                .and_then(|item| item.plant_mrp.get(pl_id))
-                .map(|cfg| cfg.safety_stock.max(Decimal::ZERO))
-                .unwrap_or(Decimal::ZERO);
-            let in_transit_in = m.ledger_in_transit_in.max(m.sto_in_transit_in);
-            let available = (m.unrestricted - m.reserved).max(Decimal::ZERO);
-            let net_atp = available
-                + in_transit_in
-                + m.open_po_qty
-                + m.open_wo_qty
-                - m.open_demand_qty
-                - safety_stock;
-
+        for (pl_id, pl_name) in plant_names {
+            let m = report.stock(pid, pl_id);
+            let net_atp = m.projected();
+            let transferable = m.transferable();
             total_unrestricted += m.unrestricted;
             total_quarantined += m.quarantined;
-            total_in_transit += in_transit_in;
+            total_in_transit += m.in_transit();
 
             if net_atp < Decimal::ZERO {
                 has_shortage = true;
                 deficits.push((pl_id.clone(), -net_atp));
-            } else if available > Decimal::ZERO && net_atp > Decimal::ZERO {
-                let transferable = available.min(net_atp);
-                if transferable > Decimal::ZERO {
-                    surpluses.push((pl_id.clone(), transferable));
-                }
+            } else if transferable > Decimal::ZERO {
+                surpluses.push((pl_id.clone(), transferable));
             }
 
             by_plant.push(json!({
@@ -525,13 +558,14 @@ pub fn get_multi_plant_stock(
                 "unrestricted": m.unrestricted.normalize().to_string(),
                 "quarantined": m.quarantined.normalize().to_string(),
                 "reserved": m.reserved.normalize().to_string(),
-                "safety_stock": safety_stock.normalize().to_string(),
-                "in_transit_in": in_transit_in.normalize().to_string(),
+                "safety_stock": m.safety_stock.normalize().to_string(),
+                "in_transit_in": m.in_transit().normalize().to_string(),
                 "in_transit_out": m.sto_in_transit_out.normalize().to_string(),
                 "open_po_qty": m.open_po_qty.normalize().to_string(),
                 "open_wo_qty": m.open_wo_qty.normalize().to_string(),
                 "open_demand_qty": m.open_demand_qty.normalize().to_string(),
-                "available": available.normalize().to_string(),
+                "available": m.available().normalize().to_string(),
+                "transferable_qty": transferable.normalize().to_string(),
                 "net_atp": net_atp.normalize().to_string(),
             }));
         }
@@ -586,7 +620,7 @@ pub fn get_multi_plant_stock(
         "company": company.as_str(),
         "plants": plants_json,
         "parts": parts_json,
-        "active_transfers": active_transfers,
+        "active_transfers": report.active_transfers,
     }))
 }
 
@@ -604,7 +638,7 @@ pub fn expedite_transfer(
     let part_id_str = req.part_id.trim().to_string();
     if from_plant_str.is_empty() || to_plant_str.is_empty() {
         return Err(OpsServiceError::Validation(
-            "Both from_plant_id and to_plant_id are required.".into(),
+            "Choose a source plant and a destination plant.".into(),
         ));
     }
     if from_plant_str == to_plant_str {
@@ -613,7 +647,7 @@ pub fn expedite_transfer(
         ));
     }
     if part_id_str.is_empty() {
-        return Err(OpsServiceError::Validation("part_id is required.".into()));
+        return Err(OpsServiceError::Validation("Choose a part to transfer.".into()));
     }
     let qty = req.qty.parse("qty")?;
     if qty <= Decimal::ZERO {
@@ -685,7 +719,7 @@ pub fn expedite_transfer(
         Some(true) => {
             if !can_post_stock {
                 return Err(OpsServiceError::Forbidden(
-                    "Dispatching physical 641 transfer goods issue requires human PostStock permission; omit dispatch_now or set dispatch_now=false to queue an open expedited STO for Warehouse."
+                    "Ask the warehouse to ship this transfer. Your account can request stock but cannot ship it."
                         .into(),
                 ));
             }
@@ -698,8 +732,7 @@ pub fn expedite_transfer(
             }
             true
         }
-        Some(false) => false,
-        None => can_post_stock && available_at_from >= qty,
+        Some(false) | None => false,
     };
 
     let seq = db.next_sequence(&format!("STO-EXP-{}", company.as_str()))?;

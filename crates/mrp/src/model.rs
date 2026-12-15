@@ -1336,6 +1336,32 @@ pub struct Md04List {
     pub mrp_controller: Option<String>,
 }
 
+impl Md04List {
+    /// Earliest need and largest uncovered quantity without counting proposed orders as receipts.
+    pub fn firm_shortage(&self) -> Option<(NaiveDate, Decimal)> {
+        let mut balance = Decimal::ZERO;
+        let mut first = None;
+        let mut short = Decimal::ZERO;
+        let floor = self.safety_stock.max(Decimal::ZERO);
+        let today = self.rows.first()?.date;
+        let mut firm = self.rows.iter()
+            .filter(|row| !matches!(row.kind, Md04ElementKind::PlannedOrder(_)))
+            .peekable();
+        while let Some(row) = firm.next() {
+            let day = row.date.max(today);
+            balance += row.change_qty;
+            if firm.peek().is_some_and(|next| next.date <= day) {
+                continue;
+            }
+            if balance < floor {
+                first.get_or_insert(day);
+                short = short.max(floor - balance);
+            }
+        }
+        first.map(|date| (date, short))
+    }
+}
+
 /// Summary of how a lower-level planned order traces all the way to a root demand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootPegChain {

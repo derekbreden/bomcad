@@ -1753,7 +1753,7 @@ fn plan_single_segment(
                 ),
                 plant: Some(part.plant.clone()),
                 segment: key.segment.clone(),
-                sap_exception_group: 8,
+                sap_exception_group: stock_exception_group(initial_on_hand),
             });
         }
         let target_level = reorder_point.max(seg_safety_stock);
@@ -1955,7 +1955,7 @@ fn plan_single_segment(
                 ),
                 plant: Some(part.plant.clone()),
                 segment: key.segment.clone(),
-                sap_exception_group: 8,
+                sap_exception_group: stock_exception_group(initial_on_hand),
             });
         }
 
@@ -2402,7 +2402,7 @@ fn plan_single_segment(
                             ),
                             plant: Some(part.plant.clone()),
                             segment: key.segment.clone(),
-                            sap_exception_group: 8,
+                            sap_exception_group: stock_exception_group(initial_effective_projected),
                         });
                     }
                     continue;
@@ -2621,7 +2621,7 @@ fn plan_single_segment(
                                     ),
                                     plant: Some(part.plant.clone()),
                                     segment: key.segment.clone(),
-                                    sap_exception_group: 8,
+                                    sap_exception_group: stock_exception_group(initial_effective_projected),
                                 });
                             }
                         }
@@ -2640,7 +2640,7 @@ fn plan_single_segment(
                                 ),
                                 plant: Some(part.plant.clone()),
                                 segment: key.segment.clone(),
-                                sap_exception_group: 8,
+                                sap_exception_group: stock_exception_group(initial_effective_projected),
                             });
                         }
                     }
@@ -4335,7 +4335,10 @@ fn build_md04_list(
 }
 
 
-/// Stock falling below its safety level on `date`, as a planner says it.
+fn stock_exception_group(projected: Decimal) -> u8 {
+    if projected < Decimal::ZERO { 7 } else { 8 }
+}
+
 fn low_stock_words(projected: Decimal, safety: Decimal, date: NaiveDate) -> String {
     if projected < Decimal::ZERO {
         format!(
