@@ -29,15 +29,27 @@ export function decodeSceneFile(input, options = {}) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const name = typeof options === "string" ? options : options?.name;
   if (name && /\.stl$/i.test(String(name).split(/[?#]/)[0])) {
-    return decodeStl(bytes, fileStem(name, "stl"));
+    return inModelUnits(decodeStl(bytes, fileStem(name, "stl")), options?.inputUnit);
   }
   if (bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true) === GLB_MAGIC) {
-    return decodeGlb(bytes);
+    return inModelUnits(decodeGlb(bytes), options?.inputUnit);
   }
   if (looksLikeStl(bytes)) {
-    return decodeStl(bytes, fileStem(name, "stl"));
+    return inModelUnits(decodeStl(bytes, fileStem(name, "stl")), options?.inputUnit);
   }
   return decodeFlat(bytes);
+}
+
+// STL leaves units out. Some CAD exporters write millimetre coordinates in a glTF.
+function inModelUnits(scene, unit) {
+  if (!unit) return scene;
+  const mm = { m: 1000, mm: 1, in: 25.4 }[unit];
+  if (!Number.isFinite(mm)) fail("Choose m, mm or in for the file units");
+  const scale = mm / (scene.format === "glb" ? 1000 : 1);
+  if (scale !== 1) {
+    for (const solid of scene.solids) solid.positions = solid.positions.map(value => value * scale);
+  }
+  return scene;
 }
 
 function fileStem(path, fallback) {

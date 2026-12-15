@@ -1,6 +1,8 @@
 for (const list of document.querySelectorAll('[role="tablist"]')) {
   const tabs = [...list.querySelectorAll('[role="tab"]')];
   const panel = tab => document.getElementById(tab.getAttribute("aria-controls"));
+  const trial = document.querySelector(".install a.button");
+  const start = trial.href;
 
   function show(tab) {
     for (const other of tabs) {
@@ -9,6 +11,7 @@ for (const list of document.querySelectorAll('[role="tablist"]')) {
       other.tabIndex = selected ? 0 : -1;
       panel(other).hidden = !selected;
     }
+    trial.href = panel(tab).querySelector("figcaption a:not([download])")?.href ?? start;
   }
 
   function openLink() {
@@ -20,8 +23,7 @@ for (const list of document.querySelectorAll('[role="tablist"]')) {
 
   function select(tab) {
     show(tab);
-    const id = list.classList.contains("topics") ? panel(tab).id : tab.id;
-    history.replaceState(null, "", `#${id}`);
+    history.replaceState(null, "", `#${tab.id}`);
   }
 
   openLink();

@@ -5,9 +5,9 @@
 //
 //   (cd web/app && npm run build) && cargo build -p bomcad
 //   node web/app/scripts/capture-site-screens.mjs            # every picture
-//   node web/app/scripts/capture-site-screens.mjs sales-mobile books-mobile   # only these
+//   node web/app/scripts/capture-site-screens.mjs sales-orders books-checkbook   # only these
 //
-// Needs Google Chrome and python3 with Pillow. Runs one server and one browser at a time.
+// Needs Google Chrome and python3 with Pillow. The STEP shot also needs (cd step && npm ci).
 
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -17,35 +17,32 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const OUT = path.join(REPO, "docs/images/app");
-const DIST = path.join(REPO, "web/app/dist");
-const SERVER = path.join(REPO, "target/debug/bomcad");
+const OUT = process.env.SCREENS_DIR ?? path.join(REPO, "docs/images/app");
+const DIST = process.env.WEB_DIR ?? path.join(REPO, "web/app/dist");
+const SERVER = process.env.BOMCAD_BIN ?? path.join(REPO, "target/debug/bomcad");
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const PORT = 3597;
+const PORT = Number(process.env.PORT ?? 3597);
+fs.mkdirSync(OUT, { recursive: true });
 const only = new Set(process.argv.slice(2));
 const wanted = (name) => only.size === 0 || only.has(name);
 
 const DESKTOP = { width: 1280, height: 800 };
 const PHONE = { width: 390, height: 844 };
 
-function saveWebp(png, name, { maxWidth, crop } = {}) {
+function saveWebp(png, name, maxWidth) {
   const dest = path.join(OUT, `${name}.webp`);
   const script = `
 import sys
 from PIL import Image
 im = Image.open(sys.argv[1])
-crop = sys.argv[3]
-if crop:
-    box = [int(v) for v in crop.split(",")]
-    im = im.crop((box[0], box[1], min(box[2], im.width), min(box[3], im.height)))
-limit = int(sys.argv[4])
+limit = int(sys.argv[3])
 if im.width > limit:
     im = im.resize((limit, round(im.height * limit / im.width)), Image.Resampling.LANCZOS)
 im.save(sys.argv[2], "WEBP", quality=90, method=6)
 print(sys.argv[2], im.size)
 `;
   process.stdout.write(
-    execFileSync("python3", ["-c", script, png, dest, crop ? crop.join(",") : "", String(maxWidth)], {
+    execFileSync("python3", ["-c", script, png, dest, String(maxWidth)], {
       encoding: "utf8",
     }),
   );
@@ -53,9 +50,16 @@ print(sys.argv[2], im.size)
 }
 
 async function startServer(workspace) {
+  let web = DIST;
+  if (!only.size || [...only].some((name) => name.startsWith("cad-step"))) {
+    web = path.join(workspace, "web");
+    fs.cpSync(DIST, web, { recursive: true });
+    fs.copyFileSync(path.join(REPO, "docs/viewer/pump-mount.mesh"), path.join(web, "viewer/pump-mount.mesh"));
+    execFileSync("bash", ["scripts/stage-browser-sample.sh", path.join(web, "try"), DIST], { cwd: REPO });
+  }
   const proc = spawn(
     SERVER,
-    ["serve", "--workspace", workspace, "--port", String(PORT), "--web-dir", DIST],
+    ["serve", "--workspace", workspace, "--port", String(PORT), "--web-dir", web],
     { env: { PATH: "/usr/bin:/bin", HOME: workspace }, stdio: ["ignore", "pipe", "pipe"] },
   );
   const signIn = await new Promise((resolve, reject) => {
@@ -84,36 +88,40 @@ const { proc, signIn, base } = await startServer(workspace);
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 
 try {
-  // Every context signs in through the link the server prints, as the desktop app does at launch.
   const first = await browser.newContext({ viewport: DESKTOP, deviceScaleFactor: 2 });
   const firstPage = await first.newPage();
   await firstPage.goto(signIn, { waitUntil: "networkidle" });
 
-  async function open(viewport, theme, route = "", tenant = "") {
+  const profile = await firstPage.request.patch(`${base}/api/auth/me`, { data: { display_name: "Sam Rivera" } });
+  if (!profile.ok()) throw new Error(`sample owner: ${profile.status()}`);
+  const storageState = await first.storageState();
+
+  async function open(viewport, theme, route, tenant, studio) {
     const context = await browser.newContext({
       viewport,
       deviceScaleFactor: 2,
       colorScheme: theme,
+      storageState,
     });
     const page = await context.newPage();
-    await page.goto(signIn, { waitUntil: "networkidle" });
-    const query = new URLSearchParams({ theme, ...(tenant ? { tenant } : {}) });
-    await page.goto(`${base}/?${query}${route ? `#${route}` : ""}`, { waitUntil: "networkidle" });
-    await page.waitForTimeout(900);
+    const query = new URLSearchParams({ theme, ...(studio ? { studio } : { tenant }) });
+    await page.goto(`${base}/${studio ? "try/" : ""}?${query}#${route}`, { waitUntil: "networkidle" });
+    page.setDefaultTimeout(6000);
+    await page.waitForTimeout(500);
     return { context, page };
   }
 
-  async function shoot(name, viewport, route, tenant, { crop, settle = 0, before } = {}) {
+  async function shoot(name, viewport, route, tenant, { settle = 0, before, studio } = {}) {
     for (const theme of ["light", "dark"]) {
       const file = `${name}-${theme}`;
-      if (!wanted(name) && !wanted(file)) continue;
-      const { context, page } = await open(viewport, theme, route, tenant);
+      if (!wanted(name) && !wanted(file) && !wanted(name.replace(/-mobile$/, ""))) continue;
+      const { context, page } = await open(viewport, theme, route, tenant, studio);
       if (before) await before(page);
       if (settle) await page.waitForTimeout(settle);
       await page.evaluate(() => document.querySelectorAll(".toast-stack").forEach((el) => el.remove()));
       const png = path.join(workspace, `${file}.png`);
       await page.screenshot({ path: png });
-      saveWebp(png, file, { maxWidth: viewport === PHONE ? 780 : 1600, crop });
+      saveWebp(png, file, viewport === PHONE ? 780 : 1600);
       await context.close();
     }
   }
@@ -133,34 +141,191 @@ try {
   const sparkline = slugs.local_service;
   const midwest = slugs.enterprise_mfg;
 
-  await shoot("eng-3d-studio", DESKTOP, "engineering/parts", sunpulse, { settle: 1500 });
-  await shoot("eng-3d-studio-mobile", PHONE, "engineering/parts", sunpulse, { settle: 1500 });
+  async function pair(name, route, tenant, options = {}) {
+    await shoot(name, DESKTOP, route, tenant, options);
+    await shoot(`${name}-mobile`, PHONE, route, tenant, options);
+  }
 
-  await shoot("books-checkbook", DESKTOP, "books/checkbook", cedarRidge);
+  await pair("jobs", "work/jobs", sparkline);
+  await pair("work-calendar", "work/jobs", sparkline, {
+    before: (page) => page.getByRole("button", { name: "Calendar", exact: true }).click(),
+    settle: 350,
+  });
+  await pair("jobs-ready", "work/jobs", sparkline, {
+    before: (page) => page.getByRole("button", { name: "To invoice" }).click(),
+    settle: 300,
+  });
+  const fieldService = "work/issues?project=SITE";
+  await pair("work-issues", fieldService, sparkline);
+  await pair("work-project", "work/projects/SITE", sparkline);
+  await pair("work-ticket", fieldService, sparkline, {
+    before: (page) => page.getByText("Side gate locked", { exact: true }).first().click(),
+    settle: 500,
+  });
+  const software = "work/issues?project=APP";
+  const duplicate = (page) => page.getByText("Oakridge sees two copies of one photo", { exact: true }).first();
+  await pair("software-board", software, sparkline, {
+    before: (page) => duplicate(page).waitFor(),
+    settle: 350,
+  });
+  await pair("software-duplicate", software, sparkline, {
+    before: async (page) => {
+      await duplicate(page).click();
+      await page.getByTestId("issue-detail-drawer").getByText("APP-1", { exact: true }).first().waitFor();
+    },
+    settle: 450,
+  });
+  await pair("software-investigation", software, sparkline, {
+    before: async (page) => {
+      await duplicate(page).click();
+      const detail = page.getByTestId("issue-detail-drawer");
+      await detail.getByText("APP-1", { exact: true }).first().click();
+      await detail.getByText(/I reproduced this on Android/).first().waitFor();
+    },
+    settle: 450,
+  });
+  await pair("software-backlog", software, sparkline, {
+    before: async (page) => {
+      await duplicate(page).waitFor();
+      await page.getByRole("tab", { name: "Backlog" }).click();
+      await page.getByText("Search visit history by street", { exact: true }).first().waitFor();
+    },
+    settle: 350,
+  });
+  await pair("quotes", "operations/quotes", midwest);
+  const draft = async (page) => {
+    await page.getByTestId("quote-from-inquiry").click();
+    await page.getByRole("button", { name: "Use example" }).click();
+    await page.getByRole("button", { name: "Review items" }).click();
+    await page.getByTestId("quote-item-0").waitFor();
+  };
+  await pair("quote-draft", "operations/quotes", midwest, { before: draft, settle: 750 });
+  await pair("quote-review", "operations/quotes", midwest, {
+    before: async (page) => {
+      await draft(page);
+      await page.getByTestId("save-standard-quote-btn").click();
+      await page.locator('[data-testid^="quote-review-"]').first().waitFor();
+    },
+    settle: 500,
+  });
+  const assembly = async (page, quantity) => {
+    await page.getByLabel("Assembly", { exact: true }).selectOption("BOM-SP-UNIT-01");
+    await page.getByLabel("Build quantity", { exact: true }).fill(String(quantity));
+    await page.getByLabel("Build quantity", { exact: true }).blur();
+    await page.getByTestId("bom-explosion-table").getByText("SP-PCBA-01").first().waitFor();
+  };
+  await pair("assembly", "engineering/materials", sunpulse, { before: (page) => assembly(page, 1) });
+  await pair("assembly-run", "engineering/materials", sunpulse, { before: (page) => assembly(page, 50) });
+  await pair("assembly-uses", "engineering/materials", sunpulse, {
+    before: async (page) => {
+      await assembly(page, 1);
+      const row = page.getByRole("row").filter({ hasText: "SP-PCBA-01" }).first();
+      await row.getByText("Where used", { exact: true }).click();
+      await page.getByTestId("where-used-results-table").waitFor();
+    },
+    settle: 400,
+  });
+  await pair("books-deposit", "books/banking", cedarRidge, {
+    before: async (page) => {
+      await page.getByTestId("checkbook-record-deposit-btn").click();
+      await page.locator("#cb-dep-from").fill("Oak Valley Grain");
+      await page.locator("#cb-dep-ref").fill("DEP-127");
+      await page.locator("#cb-dep-amt-0").fill("425.00");
+      await page.locator("#cb-dep-ent-0").fill("corn");
+      await page.locator("#cb-dep-ent-0").blur();
+    },
+    settle: 300,
+  });
+  await pair("books-reconcile", "books/banking", cedarRidge, {
+    before: (page) => page.getByTestId("tab-paper-reconcile").click(),
+  });
+  await pair("books-loan", "books/banking", cedarRidge, {
+    before: (page) => page.locator(".register-entry").filter({ hasText: "Combine & Machinery Term Loan" }).first().click(),
+    settle: 400,
+  });
+  await pair("cad-bracket", "engineering/parts", sunpulse, {
+    before: async (page) => {
+      const bracket = page.getByTestId("studio-solid-row-bracket").first();
+      const rail = page.getByTestId("studio-toggle-rail-btn");
+      if (await rail.getAttribute("aria-expanded") === "false") await rail.click();
+      await bracket.click();
+      if (page.viewportSize().width < 640 && await rail.getAttribute("aria-expanded") === "true") await rail.click();
+      await page.getByTestId("studio-unit-mm-btn").click();
+    },
+    settle: 900,
+  });
+  await pair("sales-list", "operations/orders", midwest);
+  await pair("ops-supply", "operations/planning", midwest, {
+    before: (page) => page.getByTestId("planning-tab-md04").click(),
+    settle: 400,
+  });
+  await pair("ops-purchasing", "operations/purchasing", midwest);
+  await pair("ops-shop", "operations/mes", midwest);
+  await pair("cad-bom", "engineering/parts", sunpulse, {
+    before: (page) => page.getByTestId("studio-tab-bom").click(),
+    settle: 500,
+  });
+  await pair("eng-3d-studio", "engineering/parts", sunpulse, { settle: 1500 });
+  const openBracket = async (page) => {
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Open model", exact: true }).click();
+    await (await chooser).setFiles(path.join(workspace, "web/try/step/bracket.step"));
+    await page.getByLabel("Length unit", { exact: true }).waitFor({ timeout: 20000 });
+  };
+  await pair("cad-step", "engineering/parts", null, { studio: "cad", before: openBracket, settle: 750 });
+  await pair("cad-step-cover", "engineering/parts", null, {
+    studio: "cad",
+    before: async (page) => {
+      await openBracket(page);
+      const modal = page.getByRole("dialog").last();
+      const canvas = modal.locator("canvas").first();
+      const box = await canvas.boundingBox();
+      await canvas.click({ position: { x: box.width * .465, y: box.height * .324 } });
+      await modal.getByText("cover", { exact: true }).waitFor();
+      await modal.getByRole("button", { name: "Show all" }).waitFor();
+    },
+    settle: 600,
+  });
+
+  await pair("books-checkbook", "books/banking", cedarRidge);
   const farmStatement = {
     before: (page) => page.getByTestId("schedule-f-hide-empty-btn").click(),
   };
-  await shoot("books-reports", DESKTOP, "books/reports", cedarRidge, farmStatement);
-  await shoot("books-reports-mobile", PHONE, "books/reports", cedarRidge, farmStatement);
-  await shoot("books-mobile", PHONE, "books/checkbook", cedarRidge);
+  await pair("books-reports", "books/reports", cedarRidge, farmStatement);
+  await pair("books-interest", "books/reports", cedarRidge, {
+    before: async (page) => {
+      await farmStatement.before(page);
+      await page.locator(".account-trace").filter({ hasText: "Interest" }).first().click();
+      await page.getByTestId("schedule-f-entries").getByText(/Machinery Term Loan/).first().waitFor();
+    },
+    settle: 350,
+  });
 
-  await shoot("ops-planning", DESKTOP, "operations/planning", midwest);
-  await shoot("ops-planning-mobile", PHONE, "operations/planning", midwest);
-  await shoot("ops-inventory", DESKTOP, "operations/inventory", midwest);
-  await shoot("ops-inventory-mobile", PHONE, "operations/inventory", midwest);
+  await pair("ops-planning", "operations/planning", midwest);
+  await pair("ops-inventory", "operations/inventory", midwest);
   const northstar = async (page) => {
     const row = page.getByTestId("so-row-SO-MH-8001");
     await (await row.isVisible() ? row : page.getByTestId("so-mobile-card-SO-MH-8001")).click();
     await page.getByTestId("sales-order-detail-panel").waitFor();
   };
-  await shoot("sales-orders", DESKTOP, "operations/sales", midwest, { before: northstar, settle: 500 });
-  await shoot("sales-mobile", PHONE, "operations/sales", midwest, { before: northstar, settle: 500 });
+  await pair("sales-orders", "operations/orders", midwest, { before: northstar, settle: 500 });
+  await pair("sales-split", "operations/orders", midwest, {
+    before: async (page) => {
+      await northstar(page);
+      await page.locator('[data-testid^="so-blocker-split-"]').first().click();
+      const requested = page.getByTestId("rescue-bo-date-input");
+      const nextWeek = new Date(await requested.inputValue());
+      nextWeek.setUTCDate(nextWeek.getUTCDate() + 7);
+      await requested.fill(nextWeek.toISOString().slice(0, 10));
+      await requested.blur();
+    },
+    settle: 500,
+  });
   const configure = {
     settle: 1500,
     before: (page) => page.getByTestId("sales-tab-configurator").click(),
   };
-  await shoot("sales-configurator", DESKTOP, "operations/sales", midwest, configure);
-  await shoot("sales-configurator-mobile", PHONE, "operations/sales", midwest, configure);
+  await pair("sales-configurator", "operations/quotes", midwest, configure);
 
   const api = async (method, url, data) => {
     const res = await firstPage.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
@@ -187,70 +352,36 @@ try {
       await section.getByText("SO-MH-8001").first().waitFor();
       await section.evaluate((el) => el.scrollIntoView({ block: "center" }));
     };
-    await shoot("engineering-change", DESKTOP, "engineering/eco", midwest, { before: impact, settle: 300 });
-    await shoot("engineering-change-mobile", PHONE, "engineering/eco", midwest, { before: impact, settle: 300 });
+    await pair("engineering-change", "engineering/eco", midwest, { before: impact, settle: 300 });
   }
-
-  // The sample company starts with no issue projects; the board picture shows one in use,
-  // made through the same requests the Issues screen sends.
-  if (!only.size || [...only].some((name) => name.startsWith("issues-board"))) {
-    await api("POST", "/issues/projects", {
-      key: "VALVE",
-      name: "Proportional valve Rev B",
-      company: "MH01",
-      board_kind: "scrum",
-      workflow_preset: "engineering_quality",
-    });
-    const sprint = await api("POST", "/issues/projects/VALVE/sprints", {
-      name: "Rev B release",
-      goal: "Coil and seal checks",
-      start_date: "2026-12-08",
-      end_date: "2026-12-22",
-    });
-    await api("POST", `/issues/projects/VALVE/sprints/${sprint.id}/start`, {});
-    const work = [
-      ["Verify 24 VDC coil temperature rise at 65 °C ambient", "bug", "high", 3, "triage"],
-      ["Add O-ring groove tolerance to the Rev B drawing", "task", "medium", 2, "triage"],
-      ["Spool bore runout on P100 lot 2026-11", "bug", "highest", 5, "investigating"],
-      ["Viton seal lead time from the supplier", "task", "high", 2, "investigating"],
-      ["Chamfer the manifold edge for burr relief", "story", "medium", 3, "in_design"],
-      ["Safety stock for MHC-CAST-01 across plants", "task", "medium", 2, "in_design"],
-      ["50,000-cycle pressure endurance report", "task", "high", 2, "verification"],
-    ];
-    for (const [title, issue_type, priority, story_points, status] of work) {
-      const { issue } = await api("POST", "/issues", {
-        project_key: "VALVE",
-        title,
-        issue_type,
-        priority,
-        story_points,
-        sprint_id: sprint.id,
-      });
-      let version = issue.version;
-      for (const step of ["investigating", "in_design", "verification"]) {
-        if (status === "triage") break;
-        const moved = await api("POST", `/issues/${issue.key}/transition`, {
-          expected_version: version,
-          to_status: step,
-        });
-        version = moved.issue.version;
-        if (step === status) break;
-      }
-    }
-  }
-  await shoot("issues-board", DESKTOP, "operations/issues", midwest);
-  await shoot("issues-board-mobile", PHONE, "operations/issues", midwest, {
-    before: (page) => page.getByTestId("issues-tab-backlog").click(),
-    settle: 400,
-  });
 
   const inspectionPlans = async (page) => {
     await page.getByTestId("quality-tab-plans-gauges").click();
   };
-  await shoot("example-redstone", DESKTOP, "operations/quality", redstone, { before: inspectionPlans });
-  await shoot("example-redstone-mobile", PHONE, "operations/quality", redstone, { before: inspectionPlans });
-  await shoot("example-sparkline", DESKTOP, "books/money-in", sparkline);
-  await shoot("example-sparkline-mobile", PHONE, "books/money-in", sparkline);
+  await pair("example-redstone", "operations/quality", redstone, { before: inspectionPlans });
+  await pair("example-sparkline", "books/money-in", sparkline);
+
+  // Completing a visit changes the sample for every subsequent capture.
+  await pair("work-invoice", "work/jobs", sparkline, {
+    before: async (page) => {
+      const button = (name) => page.getByRole("button", { name, exact: true });
+      const willow = page.getByRole("button", { name: /Willow Court/ });
+      if (await willow.isVisible()) {
+        await willow.click();
+        await button("Open issue").click();
+        await button("Resolve issue").click();
+        await button("Resolve issue").waitFor({ state: "hidden" });
+        await button("Return to job").click();
+        await button("Complete visit").click();
+      } else {
+        await button("To invoice").click();
+        await willow.click();
+      }
+      await button("Review draft").click();
+      await page.getByText("Invoice total", { exact: true }).first().waitFor();
+    },
+    settle: 450,
+  });
 
   await first.close();
 } finally {

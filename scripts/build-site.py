@@ -4,7 +4,7 @@ and sync the web assets.
 
     python3 scripts/build-site.py                  # credits, pages and assets
     python3 scripts/build-site.py --credits-only   # the contributors list
-    python3 scripts/build-site.py --pages-only     # reference pages, header and footer
+    python3 scripts/build-site.py --pages-only     # home, studios, workflows, reference and navigation
 
 Standard library only. The converter reads what the references use: ATX headings, paragraphs,
 fenced code, tables, nested lists, rules, inline code, links, bold and italics.
@@ -18,6 +18,8 @@ import shutil
 import subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
+
+import studios
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -55,9 +57,6 @@ PAGES = SETUP_PAGES + CAD_PAGES + TOOL_PAGES
 # Hand-written pages that carry the shared header and footer: the page under docs/, the way back
 # to docs/, and the header link it sits under.
 HAND_WRITTEN_PAGES = [
-    ("index.html", "", None),
-    ("erp/index.html", "../", "erp"),
-    ("samples/index.html", "../", "samples"),
     ("support/index.html", "../", "support"),
     ("privacy/index.html", "../", None),
     ("contributors/index.html", "../", None),
@@ -87,27 +86,40 @@ def wordmark():
     return WORDMARK.format(paths=group.replace('fill="#1F2629"', 'fill="currentColor"').replace("\n", ""))
 
 
-def header(prefix, current):
+def header(prefix, current, route=None):
     def item(href, label, key):
         here = ' aria-current="page"' if key == current else ""
         return f'<a href="{prefix}{href}"{here}>{label}</a>'
 
+    get = f"?studio={current}#get" if current in studios.STUDIOS else "#get"
+    if current in studios.STUDIOS:
+        start = route or studios.STUDIOS[current].route
+        trial = f'<a class="button" href="{prefix}try/?studio={current}#{start}">Try in browser <span aria-hidden="true">→</span></a>'
+    else:
+        choices = "".join(
+            f'<a href="{prefix}try/?studio={key}#{studio.route}">{studios.icon(key, prefix)}{studio.name}<small>{studio.task}</small></a>'
+            for key, studio in studios.STUDIOS.items()
+        )
+        trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary><div class="trial-menu">{choices}</div></details>'
     return (
         '<header class="site">\n<div class="bar">\n'
-        f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="22" height="22" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
-        f'<a class="mobile-dl" href="{prefix}#get">Download</a>\n'
+        f'<a class="brand" href="{prefix or "./"}"><img src="{prefix}brand/mark.svg" width="28" height="28" alt="">{wordmark()}<span class="visually-hidden">Bomcad home</span></a>\n'
         '<nav aria-label="Site">'
+        + item("#studios", "Studios", "studios")
         + item("erp/", "Workflows", "erp")
         + item("samples/", "Samples", "samples")
-        + item("reference/", "Reference", "reference")
+        + item(get, "Pricing", "pricing")
+        + item("reference/", "Guides", "reference")
         + item("support/", "Support", "support")
-        + f'<a href="{REPO}">GitHub</a>'
-        + f'<a class="nav-cta" href="{prefix}#get">Download</a>'
-        + "</nav>\n</div>\n</header>"
+        + '</nav>\n<div class="install">'
+        + f'<a href="{prefix}{get}">Download</a>'
+        + trial
+        + '</div>\n</div>\n</header>'
     )
 
 
-def footer(prefix):
+def footer(prefix, current):
+    get = f"?studio={current}#get" if current in studios.STUDIOS else "#get"
     return (
         '<footer class="site">\n<div class="bar">\n'
         f'<p>Made by Derek Bredensteiner · <a class="maker" href="{MAKER}">derekbreden.com</a>. Free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
@@ -116,15 +128,17 @@ def footer(prefix):
         + f'<a href="{prefix}samples/">Samples</a>'
         + f'<a href="{prefix}reference/">Reference</a>'
         + f'<a href="{prefix}support/">Support</a>'
+        + f'<a href="{prefix}reference/plugin/">Connect an assistant</a>'
         + f'<a href="{prefix}privacy/">Privacy</a>'
         + f'<a href="{prefix}contributors/">Contributors</a>'
         + f'<a href="{REPO}">GitHub</a>'
-        + f'<a href="{prefix}#get">Download</a>'
-        + "</nav>\n</div>\n</footer>"
+        + f'<a href="{prefix}{get}">Download</a>'
+        + "</nav>\n</div>\n"
+        + f'<script type="module" src="{prefix}site.js"></script>\n</footer>'
     )
 
 
-def page(title, description, prefix, current, body):
+def page(title, description, prefix, current, body, extra="", route=None):
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -134,13 +148,13 @@ def page(title, description, prefix, current, body):
 <meta name="description" content="{html.escape(description)}">
 <link rel="icon" href="{prefix}brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="{prefix}brand/favicon-180.png">
-<link rel="stylesheet" href="{prefix}site.css">
+<link rel="stylesheet" href="{prefix}site.css">{extra}
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
-{header(prefix, current)}
+{header(prefix, current, route)}
 {body}
-{footer(prefix)}
+{footer(prefix, current)}
 </body>
 </html>
 """
@@ -506,7 +520,7 @@ def sync_site_chrome():
         path = DOCS / rel
         original = path.read_text()
         updated = re.sub(r'<header class="site">.*?</header>', lambda _: header(prefix, current), original, count=1, flags=re.S)
-        updated = re.sub(r'<footer class="site">.*?</footer>', lambda _: footer(prefix), updated, count=1, flags=re.S)
+        updated = re.sub(r'<footer class="site">.*?</footer>', lambda _: footer(prefix, current), updated, count=1, flags=re.S)
         if updated != original:
             path.write_text(updated)
 
@@ -591,7 +605,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--credits-only", action="store_true", help="refresh only the contributors list")
-    only.add_argument("--pages-only", action="store_true", help="rebuild the reference pages and the shared header and footer, nothing else")
+    only.add_argument("--pages-only", action="store_true", help="rebuild home, studios, workflows, reference and shared navigation")
     options = parser.parse_args()
     if not options.pages_only:
         update_credits()
@@ -607,7 +621,8 @@ def main():
         (folder / "index.html").write_text(reference_page(source, label, summary))
     remove_unlisted_reference_pages(out)
     sync_site_chrome()
-    print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")
+    studios.write_pages(DOCS, page)
+    print(f"wrote home, {len(studios.STUDIOS)} studios, {len(studios.WORKFLOWS)} workflows, samples and {len(PAGES) + 1} reference pages")
     if not options.pages_only:
         copy_brand()
         copy_viewer()

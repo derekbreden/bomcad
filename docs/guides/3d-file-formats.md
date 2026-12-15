@@ -6,12 +6,12 @@ Bomcad opens 3D models and PDF drawings in the desktop app and in the browser, w
 
 | File | Extensions | What it's for |
 | --- | --- | --- |
-| **STEP** | `.step`, `.stp` | The way to bring an assembly in from SolidWorks, Fusion, Inventor, Creo, NX or Onshape. Keeps each part's name, the assembly's structure and real dimensions. Opens in the Mac app and on a team server. |
-| **PDF drawings** | `.pdf` | A part's controlled drawings, kept in **Engineering → Parts & 3D → Drawings & Vault** with their revisions. |
+| **STEP** | `.step`, `.stp` | Bring an assembly in from SolidWorks, Fusion, Inventor, Creo, NX or Onshape. Check a file on your device in the [browser viewer](https://bomcad.com/step-viewer/). To keep it with a part, use the Mac app or a team server. |
+| **PDF drawings** | `.pdf` | A part's controlled drawings, kept in **CAD → Parts & 3D → Drawings & Vault** with their revisions. |
 | **3MF** | `.3mf` | Assemblies of several parts, and sliced print files: Bomcad reads a slice's print time and filament. |
 | **glTF** | `.glb`, `.gltf` | Light models that load quickly, with their colors. |
 | **STL and OBJ** | `.stl`, `.obj` | Single meshes for 3D printing, quick checks and scans. |
-| **G-code** | `.gcode` | Sliced toolpaths, for the time, filament and cost of a print in **Engineering → CNC & 3D Print**. |
+| **G-code** | `.gcode` | Sliced toolpaths, for the time, filament and cost of a print in **CAD → CNC & 3D Print**. |
 
 ## Exporting from SolidWorks
 

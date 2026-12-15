@@ -1,0 +1,341 @@
+"""The public introductions to Bomcad and its studios."""
+
+from html import escape
+from pathlib import Path
+
+from workflows import STUDIOS, WORKFLOWS
+
+
+def icon(key, prefix=""):
+    return f'<svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="{prefix}brand/studios.svg#{key}"/></svg>'
+
+
+def entrances(prefix=""):
+    return '<nav class="entrances" aria-label="Studios">\n' + '\n'.join(
+        f'<a href="{prefix}{key}/" data-key="{key}" data-company="{studio.company}" data-route="{studio.route}">{icon(key, prefix)}<strong>{studio.name}</strong><span>{studio.task}</span></a>'
+        for key, studio in STUDIOS.items()
+    ) + '\n</nav>'
+
+
+def model(prefix=""):
+    return f"""<figure class="model">
+  <div class="model-stage" id="model">
+    <picture class="model-poster">
+      <source media="(max-width:40rem)" srcset="{prefix}images/ranch-water-monitor-square.webp">
+      <img src="{prefix}images/ranch-water-monitor.webp" width="2000" height="1600" fetchpriority="high"
+           alt="Ranch Water Monitor with a pump on a teal bracket under a vented cover.">
+    </picture>
+    <button type="button" class="model-button" id="model-turn">Turn it in 3D</button>
+  </div>
+  <figcaption id="model-hint" hidden>Drag to rotate. Pinch or scroll to zoom.</figcaption>
+  <p class="model-error" id="model-error" role="status"></p>
+</figure>
+<script type="module" src="{prefix}model.js"></script>"""
+
+
+def home():
+    return f"""<main id="content">
+  <section class="wrap welcome" aria-labelledby="studios">
+    <h1 id="studios">What are you working on?</h1>
+    <p class="lead">Seven studios for one business. Free and open source on your computer or server.</p>
+    {entrances()}
+  </section>
+  <div class="wrap">
+    <section class="showcase" aria-labelledby="tour">
+      <div>
+        <p class="eyebrow">Sunpulse Telemetry <span> / </span> Product design</p>
+        <h2 id="tour">What does one monitor cost to build?</h2>
+        <p>Turn the Ranch Water Monitor in 3D. Open its bill of materials, then change the build from one to 50 to see which parts run short.</p>
+        <p class="actions"><a class="button" href="try/?studio=bom#engineering/materials">Try BOM <span aria-hidden="true">→</span></a><a class="text-link" href="assembly-costing/">Explore assembly costing</a></p>
+        <p class="free">Sample records · No sign-up or download</p>
+      </div>
+      {model()}
+    </section>
+  </div>
+  <section class="wrap band" aria-labelledby="home-tasks">
+    <div class="section-row"><h2 id="home-tasks">Find a task</h2><a href="erp/" class="text-link">All workflows →</a></div>
+    {directory("")}
+  </section>
+  <section class="wrap with-agents" aria-labelledby="agent-heading">
+    <div>
+      <h2 id="agent-heading">Bring your own AI assistant</h2>
+      <p>Ask about a part, an order or last month’s spending. Connect Claude Code, Codex, Antigravity or another assistant through MCP. You review a proposed change in Bomcad before it goes through.</p>
+      <p class="links"><a href="reference/plugin/">Connect an assistant</a><a href="reference/agent-tools/">What it can do</a><a href="privacy/#ai-assistants">What you share</a></p>
+    </div>
+    <blockquote>“Which orders would we hold up if we changed this valve?”</blockquote>
+  </section>
+{Path(__file__).with_name("get-bomcad.html").read_text()}</main>"""
+
+
+def directory(prefix, expanded=False):
+    entries = []
+    def add(key, href, title, terms, summary=""):
+        extra = f'<small>{escape(summary)}</small>' if expanded and summary else ""
+        search_only = "" if summary else " data-search-only hidden"
+        entries.append(f'<li data-terms="{escape(terms)}"{search_only}><a href="{prefix}{href}">{icon(key, prefix)}'
+                       f'<span>{escape(title)}{extra}</span><span aria-hidden="true">↗</span></a></li>')
+
+    for slug, tour in WORKFLOWS.items():
+        studio = STUDIOS[tour.studio]
+        terms = f"{tour.keywords} {studio.name} {tour.title} {tour.heading}"
+        add(tour.studio, f"{slug}/", tour.title, terms, tour.summary)
+    add("work", "samples/#redstone", "Quality inspections at Redstone", "quality inspection certificates calibration gauges machinist FAI drawing")
+    add("inventory", "inventory/#view-ops-purchasing", "Purchasing and open orders", "purchase orders purchasing requisitions buyer suppliers vendors receiving")
+    add("books", "reference/quickbooks-pcmars/#at-tax-time", "Equipment and depreciation", "assets fixed equipment depreciation loans tax")
+    add("books", "reference/quickbooks-pcmars/#bringing-your-prior-books-in", "Bring in prior books", "import migrate QuickBooks PcMars CSV")
+    add("orders", "reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find customer accounts and contacts", "customers contacts accounts CRM SAP")
+    add("cad", "reference/print/", "Estimate a 3D print", "print printing 3d slicing filament 3mf cost gcode")
+    add("cad", "reference/fit/", "Check a fit", "clearance interference fits tolerances")
+    return f"""<div class="directory">
+    <label class="task-search" hidden>
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="7.5"/><path d="M16 16l5 5" stroke-linecap="round"/>
+      </svg>
+      <input type="search" aria-label="Find a task" placeholder="Search jobs, issues, farm books…" autocomplete="off">
+    </label>
+    <ul class="task-links">{''.join(entries)}</ul>
+    <p role="status" class="none" hidden>No matching tasks. Try a shorter search or <a href="{prefix}support/">ask Derek</a>.</p>
+  </div>"""
+
+
+def workflows_page():
+    return f"""<main id="content" class="page-head">
+  <div class="wrap">
+    <h1>Workflows</h1>
+    <p class="lead">Follow a job, a bug or a payment through a sample company. Pick a task to see the screens and try it yourself.</p>
+    {directory("../", expanded=True)}
+  </div>
+  <div class="wrap band">
+    <h2>Coming from another app?</h2>
+    <p class="links pathways"><a href="../reference/quickbooks-pcmars/">QuickBooks and PcMars</a><a href="../reference/formats/">SolidWorks</a><a href="../reference/sap-crosswalk/">SAP</a></p>
+  </div>
+</main>"""
+
+
+def bracket_link():
+    return '<a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download the practice bracket</a>'
+
+
+def try_it(key, action="", route="", *, bracket=False):
+    studio = STUDIOS[key]
+    link = f"../try/?studio={key}#{route or studio.route}"
+    button = f'<a class="button" href="{link}">{escape(action or studio.action)} <span aria-hidden="true">→</span></a>'
+    if bracket:
+        return f'<div class="actions">{button}{bracket_link()}</div><p class="free">No sign-up or installation</p>'
+    return button + '<p class="free">Sample records · No sign-up or download</p>'
+
+
+# The desktop image is 1600 by 1000. Drawers and dialogs start at their own edge.
+CROPS = {
+    "assembly": (283, 58, 1300, 625),
+    "assembly-run": (283, 58, 1300, 625),
+    "assembly-uses": (700, 0, 900, 485),
+    "books-deposit": (351, 138, 898, 724),
+    "books-loan": (1060, 0, 540, 785),
+    "books-interest": (900, 0, 700, 455),
+    "sales-orders": (845, 0, 755, 672),
+    "sales-split": (450, 257, 700, 486),
+    "sales-list": (283, 58, 1300, 365),
+    "quotes": (283, 58, 1300, 520),
+    "quote-review": (283, 58, 1300, 690),
+    "quote-draft": (283, 58, 1300, 845),
+    "ops-purchasing": (283, 58, 1300, 350),
+    "ops-inventory": (283, 58, 1300, 792),
+    "jobs": (283, 58, 1300, 694),
+    "jobs-ready": (283, 58, 1300, 555),
+    "work-issues": (283, 58, 1300, 435),
+    "work-ticket": (900, 0, 700, 558),
+    "work-calendar": (283, 58, 1300, 512),
+    "software-board": (283, 58, 1300, 790),
+    "software-duplicate": (500, 0, 1100, 745),
+    "software-investigation": (500, 0, 1100, 806),
+    "software-backlog": (283, 58, 1300, 815),
+    "work-invoice": (900, 0, 700, 700),
+    "cad-bom": (565, 163, 1035, 510),
+    "cad-bracket": (567, 162, 1033, 795),
+    "cad-step": (250, 120, 1100, 760),
+    "cad-step-cover": (250, 120, 1100, 760),
+    "example-redstone": (286, 58, 1300, 610),
+    "ops-shop": (286, 58, 1300, 534),
+    "engineering-change": (501, 0, 1099, 989),
+    "example-sparkline": (286, 58, 1300, 570),
+}
+
+
+def screenshot(file, alt, *, full=False, eager=False):
+    left, top, width, height = (0, 0, 1600, 1000) if full else CROPS.get(file, (285, 58, 1300, 855))
+    trim = {"software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86}.get(file, 0)
+    path = f"../images/app/{file}"
+    loading = 'fetchpriority="high"' if eager else 'loading="lazy"'
+    return f"""<a class="screen" href="{path}-light.webp" aria-label="Enlarge {escape(alt)}"
+    style="--x:{left};--y:{top};--w:{width};--h:{height};--trim:{trim}">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="{path}-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="{path}-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="{path}-dark.webp">
+      <img src="{path}-light.webp" width="1600" height="1000" {loading} alt="{escape(alt)}">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>"""
+
+
+def sample_link(file, key):
+    if file == "cad-step":
+        return " " + bracket_link()
+    links = {
+        "books-reports": ("books/reports", "Open Reports"),
+        "work-issues": ("work/issues?project=SITE", "Open the crew board"),
+        "work-project": ("work/projects/SITE", "Open Projects"),
+        "software-board": ("work/issues?project=APP", "Open the software board"),
+        "ops-planning": ("operations/planning", "Open Planning"),
+        "ops-supply": ("operations/planning", "Open Planning"),
+    }
+    if file not in links:
+        return ""
+    route, label = links[file]
+    return f' <a class="text-link" href="../try/?studio={key}#{route}">{label} →</a>'
+
+
+def examples(key):
+    studio = STUDIOS[key]
+    tabs, panels = [], []
+    for i, (file, label, detail) in enumerate(studio.scenes):
+        tab = f"view-{file}"
+        selected = 'aria-selected="true"' if not i else 'aria-selected="false" tabindex="-1"'
+        tabs.append(f'<button type="button" role="tab" id="{tab}" aria-controls="{file}" {selected}>{escape(label)}</button>')
+        panels.append(f"""<figure id="{file}" role="tabpanel" aria-labelledby="{tab}"{(" hidden" if i else "")}>
+          <figcaption>{escape(detail)}{sample_link(file, key)}</figcaption>
+          {screenshot(file, f'{studio.company} · {label}', full=True, eager=not i)}
+        </figure>""")
+    return f"""<section class="demonstration" aria-label="{studio.company}">
+      <div role="tablist" class="selector" aria-label="Explore {studio.name}">{''.join(tabs)}</div>
+      {''.join(panels)}
+    </section>"""
+
+
+def pathways(key, omit=None):
+    studio = STUDIOS[key]
+    links = [(f"{slug}/", tour.title) for slug, tour in WORKFLOWS.items() if tour.studio == key and slug != omit]
+    if omit:
+        links.insert(0, (f"{key}/", f"All of Bomcad {studio.name}"))
+    rows = "".join(f'<li><a href="../{url}">{escape(title)} <span aria-hidden="true">→</span></a></li>' for url, title in [*links, *studio.reading])
+    return f"""<section class="paths" aria-label="Related guides">
+    <div><h2>More in {studio.name}</h2>
+      <p>Free on your computer or team server. Hosting by invitation is $20 a month for your whole company.</p>
+      <a href="../?studio={key}#get" class="text-link">Get Bomcad {studio.name} →</a>
+    </div>
+    <ul>{rows}</ul>
+  </section>"""
+
+
+def studio_page(key):
+    studio = STUDIOS[key]
+    return f"""<main class="wrap tone-{key}" id="content">
+  <header class="studio-head">
+    <div class="identity">{icon(key, "../")}<h1>Bomcad {studio.name}</h1></div>
+    <p class="lead">{escape(studio.pitch)}</p>
+    <div class="studio-try">{try_it(key)}</div>
+  </header>
+  {examples(key)}
+  {pathways(key)}
+</main>
+<script type="module" src="../tabs.js"></script>"""
+
+
+def tour_page(slug):
+    tour = WORKFLOWS[slug]
+    key = tour.studio
+    studio = STUDIOS[key]
+    start = tour.start or key
+    intro = f"""<header class="tour-intro">
+    <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
+    <h1>{escape(tour.heading)}</h1>
+    <p class="lead">{escape(tour.summary)}</p>
+    {try_it(start, tour.action, tour.route, bracket=slug == "step-viewer")}
+  </header>"""
+    sections = []
+    for i, (file, title, text) in enumerate(tour.steps):
+        sections.append(f"""<section class="step">
+      <div class="lesson">
+        <p class="eyebrow">{STUDIOS[start].company} <span>/</span> {i+1} of {len(tour.steps)}</p>
+        <h2>{escape(title)}</h2>
+        <p>{escape(text)}{sample_link(file, key) if i else ""}</p>
+      </div>
+      <div class="illustration">{screenshot(file, title, eager=not i)}</div>
+    </section>""")
+    return f"""<main id="content" class="wrap tone-{key}">
+  {intro}
+  {''.join(sections)}
+  {pathways(key, slug)}
+</main>"""
+
+
+
+SAMPLES = [
+    ("sunpulse", "Product design", "Sunpulse Telemetry", "cad", "eng-3d-studio",
+     "Turn the Ranch Water Monitor over to see how the pump is mounted. The same company has a bill of materials you can cost for one unit or a batch of 50.",
+     "assembly-costing", "Price the assembly"),
+    ("cedar-ridge", "Farm", "Cedar Ridge Orchard", "books", "books-checkbook",
+     "Find grain sales, fuel purchases and a machinery loan in the checkbook. Follow the interest on one payment to Schedule F.",
+     "farm-bookkeeping", "Trace the tractor payment"),
+    ("sparkline", "Field service", "Sparkline Exterior", "work", "jobs",
+     "Check the crew’s next lawn care job, read a customer’s reply about a locked gate and see which visits are ready to bill.",
+     "service-invoices", "Review Friday’s billing"),
+    ("midwest", "Two plants", "Midwest Hydraulic Controls", "orders", "sales-orders",
+     "Northstar needs 30 valves. Check the work already in the shop, see what the other plant can spare and plan a split delivery.",
+     "engineering-change-orders", "Review a special request"),
+    ("redstone", "Machine shop", "Redstone Precision", "work", "example-redstone",
+     "On the first screen of the installed app, choose Browse companies, then Redstone Precision. Under Work, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
+     "reference/formats", "Bring in a drawing"),
+]
+
+
+def samples_page():
+    buttons, sections = [], []
+    for anchor, tag, company, key, file, copy, slug, more in SAMPLES:
+        buttons.append(f'<a href="#{anchor}">{tag}</a>')
+        studio = STUDIOS[key]
+        if anchor == "redstone":
+            button = '<a class="button" href="../?studio=work#get">Get the desktop app →</a>'
+        else:
+            button = f'<a class="button" href="../try/?studio={key}#{studio.route}">Try {studio.name} →</a>'
+        sections.append(f"""<section class="step tone-{key}" id="{anchor}">
+          <div class="lesson">
+            <p class="eyebrow">{tag}</p>
+            <h2>{company}</h2><p>{copy}</p>
+            <p class="actions">{button}<a href="../{slug}/" class="text-link">{more}</a></p>
+          </div>
+          <div class="illustration">{screenshot(file, company, eager=anchor == "sunpulse")}</div>
+        </section>""")
+    return f"""<main class="wrap" id="content">
+      <header class="page-head">
+        <h1>Sample companies</h1>
+        <p class="lead">Try a studio in your browser. The desktop app and team server include all five companies, each separate from your own records.</p>
+        <nav class="links pathways" aria-label="Choose a sample">{''.join(buttons)}</nav>
+      </header>
+      {''.join(sections)}
+    </main>"""
+
+
+def write_pages(docs, page):
+    def publish(path, title, description, body, current=None, image="eng-3d-studio", route=None):
+        out = docs / path
+        out.mkdir(exist_ok=True)
+        prefix = "../" if path else ""
+        extra = f"""
+<link rel="canonical" href="https://bomcad.com/{path}">
+<meta property="og:title" content="{escape(title)}">
+<meta property="og:description" content="{escape(description)}">
+<meta property="og:image" content="https://bomcad.com/images/app/{image}-light.webp">
+<link rel="stylesheet" href="{prefix}studios.css">
+<script type="module" src="{prefix}studios.js"></script>"""
+        (out / "index.html").write_text(page(title, description, prefix, current, body, extra, route))
+
+    publish("", "Bomcad · Free software for design, jobs, inventory, sales and bookkeeping",
+            "Price a job, open a CAD model, cost an assembly or balance a checkbook. Use any Bomcad studio on its own or together in one company.", home())
+    publish("samples/", "Sample companies · Bomcad", "Browse records from a hardware maker, a farm, a service company, a two-plant manufacturer and a machine shop.", samples_page(), "samples")
+    publish("erp/", "Workflows · Bomcad", "See real examples of bookkeeping, job scheduling, CAD, assembly costing, inventory, orders and quotes.", workflows_page(), "erp")
+    for key, studio in STUDIOS.items():
+        publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
+    for slug, tour in WORKFLOWS.items():
+        publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.start or tour.studio, tour.steps[0][0], tour.route)
