@@ -211,11 +211,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        receive(&db, 14, "PO1");
+        receive(&db, 14, "PO1", None);
         (db, order, existing)
     }
 
-    fn receive(db: &TenantDb, qty: i64, id: &str) {
+    fn receive(db: &TenantDb, qty: i64, id: &str, lot: Option<&str>) {
         let actor = Actor::system_admin("warehouse");
         let today = Utc::now().date_naive();
         let mut policy = LedgerPolicy::new(Currency::USD);
@@ -226,22 +226,18 @@ mod tests {
             InventoryClass::Raw,
             Currency::USD,
         ));
-        LedgerService::post_movement(
-            db,
-            &actor,
-            &policy,
-            MovementRequest::goods_receipt_po(
-                "MH01",
-                "P100",
-                "MAIN",
-                "VALVE",
-                Qty::each(qty),
-                Decimal::ONE,
-                today,
-                id,
-            ),
-        )
-        .unwrap();
+        let mut receipt = MovementRequest::goods_receipt_po(
+            "MH01",
+            "P100",
+            "MAIN",
+            "VALVE",
+            Qty::each(qty),
+            Decimal::ONE,
+            today,
+            id,
+        );
+        receipt.lot_id = lot.map(bomcad_erp_core::LotId::new);
+        LedgerService::post_movement(db, &actor, &policy, receipt).unwrap();
     }
 
     #[test]
@@ -303,7 +299,7 @@ mod tests {
         assert_eq!(summary["by_order"]["SO1"]["scheduled_count"], 1);
         order.delivery_block = Some("credit_hold".into());
         assert!(check(&order).awaiting_production_until.is_none());
-        receive(&db, 16, "PO2");
+        receive(&db, 16, "PO2", None);
         assert!(!check(&order).can_ship);
         order.delivery_block = None;
         assert!(check(&order).can_ship);
@@ -362,6 +358,43 @@ mod tests {
     }
 
     #[test]
+    fn numbered_and_unnumbered_stock_ship_only_from_the_chosen_lot() {
+        let (db, _, _) = valves();
+        receive(&db, 16, "PO2", Some("L2"));
+        let actor = Actor::system_admin("warehouse");
+        let post = |lot: Option<&str>, qty: i64| {
+            ship_order(
+                &db,
+                SalesOrdersCaller {
+                    actor: &actor,
+                    is_agent: false,
+                },
+                "SO1",
+                serde_json::from_value(json!({
+                    "company": "MH01", "lines": [{
+                        "line_no": 1, "quantity_shipped": qty, "storage_location": "MAIN",
+                        "lot_id": lot
+                    }]
+                }))
+                .unwrap(),
+            )
+        };
+        let missing = post(None, 16).unwrap_err().to_string();
+        assert!(missing.contains("Choose a lot for VALVE on line 1"));
+        assert!(missing.contains("14 ea"));
+        let wrong = post(Some("L3"), 16).unwrap_err().to_string();
+        assert!(wrong.contains("No VALVE from lot L3"));
+        assert!(wrong.contains("MAIN at P100"));
+        let too_many = post(Some("L2"), 17).unwrap_err().to_string();
+        assert!(too_many.contains("Lot L2 has 16 ea"));
+        let partial = post(None, 14).unwrap();
+        assert!(partial.data["shipment"]["lines"][0]["lot_id"].is_null());
+        let shipped = post(Some("L2"), 16).unwrap();
+        assert_eq!(shipped.data["shipment"]["lines"][0]["lot_id"], "L2");
+        assert_eq!(shipped.data["shipment"]["lines"][0]["quantity_shipped"], "16");
+    }
+
+    #[test]
     fn separate_backorder_cannot_spend_stock_owed_on_the_original() {
         let (db, _, existing) = valves();
         let actor = Actor::system_admin("warehouse");
@@ -410,7 +443,7 @@ mod tests {
         assert_eq!(stock(&db, "SO1", 18, 14)["local_available"], "6");
         assert_eq!(stock(&db, "SO1-BO1", 4, 28)["shortage_qty"], "4");
         assert!(!child().can_ship);
-        receive(&db, 14, "PO2");
+        receive(&db, 14, "PO2", None);
         assert_eq!(stock(&db, "SO1-BO1", 4, 28)["local_available"], "2");
         assert!(!child().can_ship);
         ship(&db, "SO1-BO1", 1, 2).unwrap();

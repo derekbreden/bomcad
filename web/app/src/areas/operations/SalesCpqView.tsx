@@ -69,6 +69,7 @@ import type {
   SalesOrderLineRecord,
   SalesOrderNoteRecord,
   SalesPriceLookupResponse,
+  ShipSalesOrderRequest,
   StatusTone,
 } from "../../types/domain";
 import {
@@ -1783,6 +1784,7 @@ export function SalesCpqView() {
   const [shipDate, setShipDate] = useState(todayIsoDate);
   const [shipLineQtys, setShipLineQtys] = useState<Record<number, string>>({});
   const [shipLineSlocs, setShipLineSlocs] = useState<Record<number, string>>({});
+  const [shipLineLots, setShipLineLots] = useState<Record<number, { warehouse: string; lot: string }>>({});
   const [submittingShip, setSubmittingShip] = useState(false);
   const [shipErrorBanner, setShipErrorBanner] = useState<string | null>(null);
 
@@ -2153,6 +2155,7 @@ export function SalesCpqView() {
   const plantWarehouseIndex = useMemo(() => {
     const byPlant = new Map<string, Map<string, number>>();
     const byPlantPart = new Map<string, Map<string, number>>();
+    const lotsByWarehouse = new Map<string, Map<string, number>>();
     const allSlocs = new Map<string, number>();
     const raw = stockLedgerQuery.data;
     if (raw && Array.isArray(raw.positions)) {
@@ -2168,13 +2171,30 @@ export function SalesCpqView() {
             : bucketRaw && typeof bucketRaw === "object"
               ? String((bucketRaw as Record<string, unknown>).kind ?? "unrestricted").toLowerCase()
               : "unrestricted";
-        if (bucketStr !== "unrestricted") continue;
+        const wbs = bucketStr === "project_q_stock"
+          ? String((bucketRaw as Record<string, unknown>).wbs_id ?? "")
+          : "";
+        if (bucketStr !== "unrestricted" && !wbs) continue;
         const oh = parseDecimal(String(pos.on_hand ?? "0"));
         const res = parseDecimal(String(pos.reserved ?? "0"));
         const av =
           pos.available !== undefined
             ? Math.max(0, parseDecimal(String(pos.available)))
             : Math.max(0, oh - res);
+        if (plant && pid) {
+          const pk = JSON.stringify([plant, pid, wbs]);
+          const warehouses = byPlantPart.get(pk) ?? new Map<string, number>();
+          warehouses.set(sloc, (warehouses.get(sloc) ?? 0) + av);
+          byPlantPart.set(pk, warehouses);
+          if (av > 0) {
+            const key = JSON.stringify([plant, pid, wbs, sloc]);
+            const lots = lotsByWarehouse.get(key) ?? new Map<string, number>();
+            const lot = String(pos.lot_id ?? "").trim();
+            lots.set(lot, (lots.get(lot) ?? 0) + av);
+            lotsByWarehouse.set(key, lots);
+          }
+        }
+        if (wbs) continue;
         allSlocs.set(sloc, (allSlocs.get(sloc) ?? 0) + av);
         if (plant) {
           let plantMap = byPlant.get(plant);
@@ -2183,15 +2203,6 @@ export function SalesCpqView() {
             byPlant.set(plant, plantMap);
           }
           plantMap.set(sloc, (plantMap.get(sloc) ?? 0) + av);
-          if (pid) {
-            const pk = `${plant}::${pid}`;
-            let ppMap = byPlantPart.get(pk);
-            if (!ppMap) {
-              ppMap = new Map<string, number>();
-              byPlantPart.set(pk, ppMap);
-            }
-            ppMap.set(sloc, (ppMap.get(sloc) ?? 0) + av);
-          }
         }
       }
     }
@@ -2212,14 +2223,15 @@ export function SalesCpqView() {
     return {
       warehousesByPlant,
       warehousesByPlantPart,
+      lotsByWarehouse,
       allWarehouses: sortSlocs(allSlocs),
     };
   }, [stockLedgerQuery.data]);
 
   const defaultWarehouseForLine = useCallback(
-    (plantId: string, itemId?: string): string => {
+    (plantId: string, itemId?: string, wbs?: string): string => {
       if (plantId && itemId) {
-        const partSlocs = plantWarehouseIndex.warehousesByPlantPart.get(`${plantId}::${itemId}`);
+        const partSlocs = plantWarehouseIndex.warehousesByPlantPart.get(JSON.stringify([plantId, itemId, wbs ?? ""]));
         if (partSlocs && partSlocs.length > 0) return partSlocs[0];
       }
       if (plantId) {
@@ -2238,7 +2250,7 @@ export function SalesCpqView() {
       const next = { ...prev };
       for (const l of shipOrderTarget.lines ?? []) {
         const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
-        const preferred = defaultWarehouseForLine(linePlant, l.item_id);
+        const preferred = defaultWarehouseForLine(linePlant, l.item_id, l.wbs_id);
         const current = (next[l.line_no] ?? "").trim();
         if (!current || (current === "MAIN" && preferred !== "MAIN")) {
           next[l.line_no] = preferred;
@@ -2250,6 +2262,7 @@ export function SalesCpqView() {
     const headerPreferred = defaultWarehouseForLine(
       shipOrderTarget.plant_id,
       shipOrderTarget.lines?.[0]?.item_id,
+      shipOrderTarget.lines?.[0]?.wbs_id,
     );
     setShipSloc((prev) => (!prev.trim() || (prev === "MAIN" && headerPreferred !== "MAIN") ? headerPreferred : prev));
   }, [shipOrderTarget, defaultWarehouseForLine]);
@@ -3115,37 +3128,57 @@ export function SalesCpqView() {
       const rem = Math.max(0, parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"));
       initQtys[l.line_no] = String(rem);
       const linePlant = resolveLineFulfillmentPlant(l, so.plant_id);
-      initSlocs[l.line_no] = defaultWarehouseForLine(linePlant, l.item_id);
+      initSlocs[l.line_no] = defaultWarehouseForLine(linePlant, l.item_id, l.wbs_id);
     }
     setShipLineQtys(initQtys);
     setShipLineSlocs(initSlocs);
+    setShipLineLots({});
+    if (liveAuthenticated) void stockLedgerQuery.refetch();
     const firstLine = so.lines?.[0];
     setShipSloc(
       (firstLine ? initSlocs[firstLine.line_no] : "") ||
-        defaultWarehouseForLine(so.plant_id, firstLine?.item_id),
+        defaultWarehouseForLine(so.plant_id, firstLine?.item_id, firstLine?.wbs_id),
     );
   };
+
+  const shippingLines = shipOrderTarget?.lines?.map((line) => {
+    const plant = resolveLineFulfillmentPlant(line, shipOrderTarget.plant_id);
+    const warehouse = shipLineSlocs[line.line_no]?.trim() ||
+      defaultWarehouseForLine(plant, line.item_id, line.wbs_id);
+    const stockKey = JSON.stringify([plant, line.item_id, line.wbs_id ?? "", warehouse]);
+    const stock = plantWarehouseIndex.lotsByWarehouse.get(stockKey);
+    const lots = Array.from(stock ?? []).filter(([id]) => id !== "");
+    const withoutLot = stock?.get("") ?? 0;
+    const selected = shipLineLots[line.line_no];
+    const lot = selected?.warehouse === warehouse ? selected.lot : "";
+    const unavailable = lot !== "" && !stock?.has(lot);
+    const qty = (shipLineQtys[line.line_no] ?? "0").trim();
+    return { line, plant, warehouse, qty, lots, withoutLot, lot, unavailable };
+  }) ?? [];
 
   const handleShipSalesOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shipOrderTarget) return;
     setShipErrorBanner(null);
 
-    const linesToShip = (shipOrderTarget.lines ?? [])
-      .map((l) => {
-        const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
-        const lineSloc =
-          (shipLineSlocs[l.line_no] ?? "").trim() ||
-          defaultWarehouseForLine(linePlant, l.item_id) ||
-          shipSloc.trim() ||
-          "MAIN";
-        return {
-          line_no: l.line_no,
-          quantity_shipped: (shipLineQtys[l.line_no] ?? "0").trim(),
-          storage_location: lineSloc,
-        };
-      })
-      .filter((l) => parseDecimal(l.quantity_shipped) > 0);
+    const linesToShip: ShipSalesOrderRequest["lines"] = [];
+    for (const { line, warehouse, qty, lots, withoutLot, lot, unavailable } of shippingLines) {
+      const quantity = parseDecimal(qty);
+      if (!(quantity > 0)) continue;
+      if (unavailable || (lots.length && !lot && quantity > withoutLot)) {
+        setShipErrorBanner(unavailable
+          ? `Lot ${lot} is no longer available in ${warehouse}. Check the warehouse and lot on line ${line.line_no}.`
+          : `Choose a lot for ${line.item_id} on line ${line.line_no} in ${warehouse}.`);
+        document.getElementById(`ship-line-lot-${line.line_no}`)?.focus();
+        return;
+      }
+      linesToShip.push({
+        line_no: line.line_no,
+        quantity_shipped: qty,
+        storage_location: warehouse,
+        lot_id: lot || undefined,
+      });
+    }
 
     if (linesToShip.length === 0) {
       setShipErrorBanner("Enter a shipment quantity greater than zero on at least one line.");
@@ -3217,6 +3250,7 @@ export function SalesCpqView() {
       const formatted = formatApiError(err);
       setShipErrorBanner(formatted.message);
       reportApiError(`Ship order ${shipOrderTarget.id}`, err);
+      void stockLedgerQuery.refetch();
     } finally {
       setSubmittingShip(false);
     }
@@ -11895,7 +11929,7 @@ export function SalesCpqView() {
               form="ship-so-form"
               className="btn btn-primary"
               data-testid="ship-so-submit-btn"
-              disabled={submittingShip || !caps.can_post_stock}
+              disabled={submittingShip || stockLedgerQuery.isLoading || !caps.can_post_stock}
               title={!caps.can_post_stock ? "Warehouse or shipping permission required to post goods issue" : undefined}
             >
               <Truck size={13} />
@@ -11946,6 +11980,7 @@ export function SalesCpqView() {
                 const nextSloc = e.target.value;
                 const prevSloc = shipSloc;
                 setShipSloc(nextSloc);
+                setShipErrorBanner(null);
                 if (shipOrderTarget) {
                   const uniquePlants = new Set(
                     (shipOrderTarget.lines ?? []).map((l) =>
@@ -11953,6 +11988,9 @@ export function SalesCpqView() {
                     ),
                   );
                   if (uniquePlants.size <= 1) {
+                    setShipLineLots((prev) => Object.fromEntries(
+                      Object.entries(prev).filter(([, selected]) => selected.warehouse !== prevSloc),
+                    ));
                     setShipLineSlocs((prev) => {
                       const next = { ...prev };
                       for (const l of shipOrderTarget.lines ?? []) {
@@ -12005,12 +12043,15 @@ export function SalesCpqView() {
                       </tr>
                     </thead>
                     <tbody>
-                      {shipLines.map((l) => {
-                        const linePlant = resolveLineFulfillmentPlant(l, shipOrderTarget.plant_id);
-                        const plantWarehouses =
-                          plantWarehouseIndex.warehousesByPlant.get(linePlant) ?? [];
-                        const currentLineSloc =
-                          shipLineSlocs[l.line_no] ?? defaultWarehouseForLine(linePlant, l.item_id);
+                      {shippingLines.map(({ line: l, plant: linePlant, warehouse: currentLineSloc }) => {
+                        const plantWarehouses = (l.wbs_id
+                          ? plantWarehouseIndex.warehousesByPlantPart.get(JSON.stringify([linePlant, l.item_id, l.wbs_id]))
+                          : plantWarehouseIndex.warehousesByPlant.get(linePlant)) ?? [];
+                        const changeWarehouse = (warehouse: string) => {
+                          setShipErrorBanner(null);
+                          setShipLineSlocs((prev) => ({ ...prev, [l.line_no]: warehouse }));
+                          setShipLineLots((prev) => ({ ...prev, [l.line_no]: { warehouse, lot: "" } }));
+                        };
                         const slocOptions = Array.from(
                           new Set([
                             ...plantWarehouses,
@@ -12040,12 +12081,7 @@ export function SalesCpqView() {
                                   aria-label={`Warehouse for line ${l.line_no} (${linePlant})`}
                                   style={{ minWidth: 112 }}
                                   value={currentLineSloc}
-                                  onChange={(e) =>
-                                    setShipLineSlocs((prev) => ({
-                                      ...prev,
-                                      [l.line_no]: e.target.value,
-                                    }))
-                                  }
+                                  onChange={(e) => changeWarehouse(e.target.value)}
                                 >
                                   {slocOptions.map((wh) => (
                                     <option key={wh} value={wh}>
@@ -12060,12 +12096,7 @@ export function SalesCpqView() {
                                   aria-label={`Warehouse for line ${l.line_no} (${linePlant})`}
                                   style={{ width: 112 }}
                                   value={currentLineSloc}
-                                  onChange={(e) =>
-                                    setShipLineSlocs((prev) => ({
-                                      ...prev,
-                                      [l.line_no]: e.target.value,
-                                    }))
-                                  }
+                                  onChange={(e) => changeWarehouse(e.target.value)}
                                 />
                               )}
                             </td>
@@ -12092,6 +12123,33 @@ export function SalesCpqView() {
                       })}
                     </tbody>
                   </table>
+                  {shippingLines.map(({ line, plant, warehouse, qty, lots, withoutLot, lot, unavailable }) => {
+                    if ((!lots.length && !unavailable) || !(parseDecimal(qty) > 0)) return null;
+                    const id = `ship-line-lot-${line.line_no}`;
+                    const required = parseDecimal(qty) > withoutLot;
+                    return (
+                      <div key={line.line_no} className="field">
+                        <label htmlFor={id}>Lot for line {line.line_no} · {line.item_id} · {warehouse} ({plant})</label>
+                        <select
+                          id={id}
+                          className="select"
+                          value={lot}
+                          aria-required={required}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setShipErrorBanner(null);
+                            setShipLineLots((prev) => ({ ...prev, [line.line_no]: { warehouse, lot: value } }));
+                          }}
+                        >
+                          <option value="">{required ? "Choose a lot" : `No lot · ${withoutLot} ${line.unit} available`}</option>
+                          {unavailable && <option disabled value={lot}>{lot} · unavailable</option>}
+                          {lots.map(([name, available]) => (
+                            <option key={name} value={name}>{name} · {available} {line.unit} available</option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })()}

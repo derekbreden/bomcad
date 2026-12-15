@@ -293,37 +293,27 @@ pub fn ship_order(
     }
 
     let ledger = StockLedger::project(db, &so.company)?;
-    let mut avail_by_plant_part_bucket: BTreeMap<
-        (PlantId, PartId, StockBucket, Option<LotId>),
-        BTreeMap<StorageLocation, Decimal>,
+    type LotBalances = BTreeMap<Option<LotId>, Decimal>;
+    let mut stock: BTreeMap<
+        (PlantId, PartId, StockBucket),
+        BTreeMap<StorageLocation, LotBalances>,
     > = BTreeMap::new();
     for pos in ledger.positions() {
         let avail = pos.available();
         if avail <= Decimal::ZERO {
             continue;
         }
-        *avail_by_plant_part_bucket
+        *stock
             .entry((
                 pos.key.plant.clone(),
                 pos.key.part_id.clone(),
                 pos.key.bucket.clone(),
-                None,
             ))
             .or_default()
             .entry(pos.key.storage_location.clone())
-            .or_insert(Decimal::ZERO) += avail;
-        if let Some(ref lot) = pos.key.lot_id {
-            *avail_by_plant_part_bucket
-                .entry((
-                    pos.key.plant.clone(),
-                    pos.key.part_id.clone(),
-                    pos.key.bucket.clone(),
-                    Some(lot.clone()),
-                ))
-                .or_default()
-                .entry(pos.key.storage_location.clone())
-                .or_insert(Decimal::ZERO) += avail;
-        }
+            .or_default()
+            .entry(pos.key.lot_id.clone())
+            .or_default() += avail;
     }
 
     let header_sloc = req
@@ -350,51 +340,47 @@ pub fn ship_order(
             .filter(|s| !s.is_empty())
             .map(StorageLocation::new);
 
-        let so_line_opt = so.lines.iter().find(|sl| sl.line_no == l.line_no);
-        let resolved_sloc = if let Some(explicit) = explicit_line_sloc {
-            explicit
-        } else if let Some(so_line) = so_line_opt {
-            let bucket = match &so_line.wbs_id {
+        let so_line = so.lines.iter().find(|sl| sl.line_no == l.line_no);
+        let warehouses = so_line.map(|line| {
+            let bucket = match &line.wbs_id {
                 Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
                 None => StockBucket::Unrestricted,
             };
-            let key = (
-                line_plant.clone(),
-                so_line.part_id.clone(),
-                bucket,
-                line_lot.clone(),
-            );
-            let sloc_map = avail_by_plant_part_bucket.get(&key);
-            let best_stocked = |require_full_qty: bool| -> Option<StorageLocation> {
-                sloc_map.and_then(|m| {
-                    m.iter()
-                        .filter(|(_, avail)| {
-                            if require_full_qty {
-                                **avail >= ship_qty
-                            } else {
-                                **avail > Decimal::ZERO
-                            }
-                        })
-                        .max_by(|(sl_a, qty_a), (sl_b, qty_b)| {
-                            qty_a.cmp(qty_b).then_with(|| sl_b.cmp(sl_a))
-                        })
-                        .map(|(sl, _)| sl.clone())
-                })
+            stock
+                .entry((line_plant.clone(), line.part_id.clone(), bucket))
+                .or_default()
+        });
+        let resolved_sloc = if let Some(explicit) = explicit_line_sloc {
+            explicit
+        } else if let Some(locations) = warehouses.as_ref() {
+            let available = |lots: &LotBalances| -> Decimal {
+                if line_lot.is_some() {
+                    lots.get(&line_lot).copied().unwrap_or_default()
+                } else {
+                    lots.values().sum()
+                }
             };
-            if let Some(ref hdr) = header_sloc {
-                let hdr_avail = sloc_map
-                    .and_then(|m| m.get(hdr))
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                if hdr_avail > Decimal::ZERO {
+            let best_stocked = |minimum: Decimal| {
+                locations
+                    .iter()
+                    .map(|(sl, lots)| (sl, available(lots)))
+                    .filter(|(_, qty)| *qty > Decimal::ZERO && *qty >= minimum)
+                    .max_by(|(sl_a, qty_a), (sl_b, qty_b)| {
+                        qty_a.cmp(qty_b).then_with(|| sl_b.cmp(sl_a))
+                    })
+                    .map(|(sl, _)| sl.clone())
+            };
+            if let Some(hdr) = &header_sloc {
+                if locations
+                    .get(hdr)
+                    .is_some_and(|lots| available(lots) > Decimal::ZERO)
+                {
                     hdr.clone()
                 } else {
-                    best_stocked(true).unwrap_or_else(|| hdr.clone())
+                    best_stocked(ship_qty).unwrap_or_else(|| hdr.clone())
                 }
             } else {
-                best_stocked(true)
-                    .or_else(|| best_stocked(false))
-                    .unwrap_or_else(|| StorageLocation::new("MAIN"))
+                best_stocked(Decimal::ZERO).unwrap_or_else(|| StorageLocation::new("MAIN"))
             }
         } else {
             header_sloc
@@ -402,22 +388,37 @@ pub fn ship_order(
                 .unwrap_or_else(|| StorageLocation::new("MAIN"))
         };
 
-        if let Some(so_line) = so_line_opt {
-            let bucket = match &so_line.wbs_id {
-                Some(wbs) => StockBucket::ProjectQStock(wbs.clone()),
-                None => StockBucket::Unrestricted,
-            };
-            for lot_key in [None, line_lot.clone()] {
-                if let Some(m) = avail_by_plant_part_bucket.get_mut(&(
-                    line_plant.clone(),
-                    so_line.part_id.clone(),
-                    bucket.clone(),
-                    lot_key,
-                )) && let Some(bal) = m.get_mut(&resolved_sloc)
-                {
-                    *bal = (*bal - ship_qty).max(Decimal::ZERO);
-                }
+        if let (Some(line), Some(locations)) = (so_line, warehouses) {
+            let lots = locations.entry(resolved_sloc.clone()).or_default();
+            let available = lots.get(&line_lot).copied().unwrap_or_default();
+            if ship_qty > available {
+                let part = &line.part_id;
+                let number = line.line_no;
+                let available = available.normalize();
+                let unit = line.unit;
+                let message = match &line_lot {
+                    Some(lot) if available.is_zero() => format!(
+                        "No {part} from lot {lot} is available in {resolved_sloc} at {line_plant}. Choose another lot or warehouse for line {number}."
+                    ),
+                    Some(lot) => format!(
+                        "Lot {lot} has {available} {unit} of {part} available in {resolved_sloc} at {line_plant}. Choose another lot or reduce the quantity on line {number}."
+                    ),
+                    None if lots.keys().any(Option::is_some) => {
+                        let mut message = format!(
+                            "Choose a lot for {part} on line {number} from {resolved_sloc} at {line_plant}."
+                        );
+                        if available > Decimal::ZERO {
+                            message.push_str(&format!(" Only {available} {unit} can ship without a lot."));
+                        }
+                        message
+                    }
+                    None => format!(
+                        "Line {number} has {available} {unit} of {part} available in {resolved_sloc} at {line_plant}. Choose another warehouse or reduce the quantity."
+                    ),
+                };
+                return Err(SalesOrdersError::Validation(message));
             }
+            *lots.entry(line_lot.clone()).or_default() -= ship_qty;
         }
 
         let input = ShipmentLineInput {
