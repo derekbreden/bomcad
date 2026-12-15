@@ -499,6 +499,7 @@ fn enterprise_mfg_template() -> Vec<CoaTemplateAccount> {
         acct(accounts::PAYROLL_EXPENSE, "Payroll Expense", Expense, Some(accounts::COGS), Some("payroll"), None, false),
         // Operating & FX Expenses (6xxx)
         acct("6000", "Operating & Financial Expenses", Expense, None, Some("expense"), None, false),
+        acct("6150", "Shop Supplies & MRO", Expense, Some("6000"), Some("expense"), None, false),
         acct(accounts::FX_REALIZED_GAIN_LOSS, "FX Realized Gain / (Loss)", Expense, Some("6000"), Some("fx_realized"), Some("ASC 830 / IAS 21"), false),
         acct(accounts::FX_UNREALIZED_GAIN_LOSS, "FX Unrealized Gain / (Loss)", Expense, Some("6000"), Some("fx_unrealized"), Some("ASC 830 / IAS 21"), false),
         acct("6300", "Facilities & SG&A", Expense, Some("6000"), Some("expense"), None, false),

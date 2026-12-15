@@ -414,8 +414,8 @@ fn seeded_po_actor(actor: &Actor) -> Actor {
         );
     if is_generic_name {
         let mut cloned = actor.clone();
-        cloned.id = "Purchasing Operations".to_string();
-        cloned.display_name = "Purchasing Operations".to_string();
+        cloned.id = "Elena Kowalski".to_string();
+        cloned.display_name = "Elena Kowalski".to_string();
         cloned
     } else if matches!(
         id_norm.as_str(),
@@ -1444,7 +1444,15 @@ pub(crate) fn seed_enterprise_mfg_workspace(
         LedgerService::post_movement(db.as_ref(), actor, &policy, mv)?;
     }
 
-    let po_actor = seeded_po_actor(actor);
+    let po_requester = seeded_po_actor(actor);
+    let mut po_approver = po_requester.clone();
+    if po_approver.display_name == "Elena Kowalski" {
+        po_approver.id = "David Lindstrom".to_string();
+        po_approver.display_name = "David Lindstrom".to_string();
+    } else {
+        po_approver.id = "David Lindstrom (Procurement Manager)".to_string();
+        po_approver.display_name = "David Lindstrom (Procurement Manager)".to_string();
+    }
     let mut po_dom = PurchaseOrder::draft(
         "PO-MH-5001",
         company.clone(),
@@ -1467,11 +1475,11 @@ pub(crate) fn seed_enterprise_mfg_workspace(
             wbs_id: None,
             expected_delivery: Some(po_due),
         }],
-        &po_actor,
+        &po_requester,
         db.as_ref(),
         SAMPLE_SEEDER_WRITER,
     )?;
-    po_dom.approve(&po_actor, db.as_ref(), SAMPLE_SEEDER_WRITER)?;
+    po_dom.approve(&po_approver, db.as_ref(), SAMPLE_SEEDER_WRITER)?;
 
     SalesOrder::create(
         "SO-MH-8001",
@@ -1792,15 +1800,15 @@ mod tests {
             .iter()
             .find(|e| e.event_type == "po.approved")
             .expect("po.approved event");
-        assert_eq!(drafted.actor_id, "Purchasing Operations");
+        assert_eq!(drafted.actor_id, "Elena Kowalski");
         assert_eq!(
             drafted.payload.get("created_by").and_then(Value::as_str),
-            Some("Purchasing Operations")
+            Some("Elena Kowalski")
         );
-        assert_eq!(approved.actor_id, "Purchasing Operations");
+        assert_eq!(approved.actor_id, "David Lindstrom");
         assert_eq!(
             approved.payload.get("approved_by").and_then(Value::as_str),
-            Some("Purchasing Operations")
+            Some("David Lindstrom")
         );
     }
 

@@ -163,6 +163,10 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         vec![("CONFIRMED", BadgeStyle::Pass)]
     } else if !has_holds && !missing_ship_to && !missing_bill_to && !has_other_blocker {
         vec![("DRAFT — PENDING CONFIRMATION", BadgeStyle::Warn)]
+    } else if !has_holds && !missing_ship_to && !missing_bill_to && has_schedule_technical_blocker {
+        vec![("DRAFT — SCHEDULE / TECH REVIEW", BadgeStyle::Warn)]
+    } else if !has_holds && !missing_ship_to && !missing_bill_to {
+        vec![("DRAFT — PENDING REVIEW", BadgeStyle::Warn)]
     } else {
         vec![(
             "DRAFT — PENDING HOLDS / ADDRESS",
@@ -186,7 +190,7 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
         if missing_ship_to || missing_bill_to {
             badges.push(("ADDRESS REQUIRED", BadgeStyle::Warn));
         }
-        if has_schedule_technical_blocker {
+        if has_schedule_technical_blocker && (has_holds || missing_ship_to || missing_bill_to) {
             badges.push(("SCHEDULE / TECH REVIEW", BadgeStyle::Warn));
         }
         if has_tax_cert_blocker {
@@ -274,6 +278,8 @@ pub fn render_sales_order_ack_pdf(data: &SalesOrderAckDoc) -> PdfResult<Vec<u8>>
             }
         } else if !has_holds && !missing_ship_to && !missing_bill_to && !has_other_blocker {
             "DRAFT — PENDING CONFIRMATION"
+        } else if !has_holds && !missing_ship_to && !missing_bill_to {
+            "DRAFT — PENDING REVIEW"
         } else {
             "DRAFT — PENDING HOLDS / ADDRESS"
         };
@@ -1002,6 +1008,14 @@ mod tests {
         let tech_text = extract_pdf_text(&tech_bytes);
         assert!(
             tech_text.contains("DRAFT \u{2014} PENDING SCHEDULE / TECHNICAL REVIEW"),
+            "{tech_text}"
+        );
+        assert!(
+            tech_text.contains("DRAFT \u{2014} SCHEDULE / TECH REVIEW"),
+            "{tech_text}"
+        );
+        assert!(
+            !tech_text.contains("PENDING HOLDS / ADDRESS"),
             "{tech_text}"
         );
         assert!(

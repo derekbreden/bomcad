@@ -780,12 +780,18 @@ impl PdfDocument {
                 TEAL_ACCENT,
             );
         }
+        let mut doc_type_size = 17.5_f64;
+        while doc_type_size > 12.5
+            && measure_text_width(doc_type, Font::HelveticaBold, doc_type_size) > left_max_w
+        {
+            doc_type_size -= 0.5;
+        }
         self.draw_text(
             MARGIN_X,
             header_top - 28.0,
-            &truncate_to_width(doc_type, Font::HelveticaBold, 17.5, left_max_w),
+            &truncate_to_width(doc_type, Font::HelveticaBold, doc_type_size, left_max_w),
             Font::HelveticaBold,
-            17.5,
+            doc_type_size,
             SLATE_DARK,
         );
         self.draw_text(

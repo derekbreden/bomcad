@@ -464,7 +464,7 @@ fn hydrate_wo_pick_components(
     Ok(components)
 }
 
-const PICK_LIST_BANNER_TITLE: &str = "WAREHOUSE PICK LIST & KITTING SHEET";
+const PICK_LIST_BANNER_TITLE: &str = "WAREHOUSE PICK LIST";
 
 fn build_pick_list_document_meta(
     legal_name: &str,
@@ -1511,7 +1511,7 @@ mod tests {
             assert!(!text.contains("(CO27)"), "unexpected (CO27) in {text}");
             assert!(!text.contains("CO27"), "unexpected CO27 in {text}");
         }
-        assert_eq!(PICK_LIST_BANNER_TITLE, "WAREHOUSE PICK LIST & KITTING SHEET");
+        assert_eq!(PICK_LIST_BANNER_TITLE, "WAREHOUSE PICK LIST");
         assert!(meta.title.contains("Pick List WO-4001"));
         assert!(meta.footer_left.contains("Pick List WO-4001"));
         assert!(meta.subject.contains("Warehouse Pick List & Kitting Sheet"));
