@@ -1,7 +1,7 @@
 {$BOMCAD_DOMAIN:localhost} {
-	# Public domains (for example erp.yourcompany.com) receive automatic Let's Encrypt HTTPS.
-	# localhost and IP addresses receive automatic local internal HTTPS.
-	# For private LAN DNS names without public DNS (for example bomcad.corp.lan), uncomment:
+	# A public address, such as bomcad.yourcompany.com, gets its HTTPS certificate from Let's Encrypt.
+	# localhost and IP addresses get one from Caddy itself.
+	# For an address only your office network knows, such as bomcad.office.lan, remove the # below:
 	# tls internal
 
 	encode zstd gzip

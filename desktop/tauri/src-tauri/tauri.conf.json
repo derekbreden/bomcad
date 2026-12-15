@@ -55,9 +55,10 @@
       "resources/step/*"
     ],
     "category": "Productivity",
-    "publisher": "Bomcad",
-    "shortDescription": "Bomcad unified Engineering, Operations, and Books desktop platform",
-    "longDescription": "Cross-platform desktop workbench for Bomcad unifying 3D CAD engineering, multi-plant manufacturing operations, and dual-basis Books over a local loopback Rust engine.",
+    "publisher": "Derek Bredensteiner",
+    "copyright": "© 2026 Derek Bredensteiner",
+    "shortDescription": "A company's parts, stock, orders and books in one place",
+    "longDescription": "Bomcad keeps a company's parts, stock, orders and double-entry books in one place, on your own computer.",
     "windows": {
       "digestAlgorithm": "sha256",
       "nsis": {
