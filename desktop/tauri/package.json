@@ -1,7 +1,7 @@
 {
   "name": "@bomcad/desktop-tauri",
   "private": true,
-  "version": "2.3.1",
+  "version": "2.3.2",
   "type": "module",
   "description": "Cross-platform Tauri v2 desktop shell (Windows, Linux, macOS) hosting the unified Bomcad v2 web application over a local loopback Rust server.",
   "license": "MIT",
