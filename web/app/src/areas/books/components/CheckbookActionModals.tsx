@@ -13,6 +13,7 @@ import {
 } from "../../../lib/format";
 import { getProfileConfig } from "../../../lib/profiles";
 import { useAppState } from "../../../state/AppStateContext";
+import type { RegisterEntryWithPayee } from "./checkbookRecords";
 import type { JournalEntryView } from "../../../types/domain";
 import { AccountSearchSelect, pickDefaultAccount } from "./SearchSelect";
 import "./checkbookDeposit.css";
@@ -671,7 +672,7 @@ export interface CheckbookRecordDepositModalProps {
   defaultBankAccount: string;
   bankAccounts: CheckbookAccountOption[];
   allAccounts: CheckbookAccountOption[];
-  onPreviewPosted?: (accountCode: string, entry: JournalEntryView) => void;
+  onPreviewPosted?: (accountCode: string, entry: RegisterEntryWithPayee) => void;
 }
 
 export function CheckbookRecordDepositModal({
@@ -744,9 +745,8 @@ export function CheckbookRecordDepositModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    const desc =
-      memo.trim() ||
-      (fromName.trim() ? `Deposit — ${fromName.trim()}` : "Bank Deposit");
+    const payer = fromName.trim();
+    const desc = memo.trim() || payer || "Bank Deposit";
 
     if (depositKind === "customer_retainer") {
       if (totalDepositAmount <= 0) {
@@ -778,7 +778,7 @@ export function CheckbookRecordDepositModal({
 
       setSubmitting(true);
       try {
-        const cleanCustomer = fromName.trim() || "Customer";
+        const cleanCustomer = payer || "Customer";
         const slug =
           cleanCustomer
             .toUpperCase()
@@ -834,6 +834,7 @@ export function CheckbookRecordDepositModal({
       return;
     }
 
+    const source = payer ? { custom: { payee: payer } } : undefined;
     const cleanedSplits = splitLines
       .filter((l) => {
         if (!l.accountCode.trim() || !l.amount.trim()) return false;
@@ -842,15 +843,17 @@ export function CheckbookRecordDepositModal({
       })
       .map((l) => {
         const amt = parseDecimal(l.amount);
-        const dims: Record<string, string> = {};
-        if (l.enterprise.trim()) dims.enterprise = l.enterprise.trim();
-        if (l.fieldTract.trim()) dims.field_tract = l.fieldTract.trim();
+        const dims = {
+          ...source,
+          ...(l.enterprise.trim() && { enterprise: l.enterprise.trim() }),
+          ...(l.fieldTract.trim() && { field_tract: l.fieldTract.trim() }),
+        };
         return {
           account: l.accountCode.trim(),
           ...(amt > 0 ? { credit: amt.toFixed(2) } : { debit: Math.abs(amt).toFixed(2) }),
           signedAmount: amt,
           memo: l.memo.trim() || desc,
-          ...(Object.keys(dims).length > 0 ? { dimensions: dims } : {}),
+          ...(Object.keys(dims).length ? { dimensions: dims } : {}),
         };
       });
 
@@ -876,6 +879,7 @@ export function CheckbookRecordDepositModal({
           id: `JE-DEP-${Date.now()}`,
           date,
           description: desc,
+          payee_name: payer || undefined,
           reference: reference.trim() || "DEPOSIT",
           is_reversed: false,
           total_debit: grossCredits.toFixed(2),
@@ -921,7 +925,7 @@ export function CheckbookRecordDepositModal({
         reference: reference.trim() || (depositKind === "undeposited" ? "UNDEP-1120" : "DEPOSIT"),
         memo: desc,
         lines: [
-          { account: effectiveBankAccount, debit: netTotal.toFixed(2), memo: desc },
+          { account: effectiveBankAccount, debit: netTotal.toFixed(2), memo: desc, dimensions: source },
           ...journalSplits,
         ],
       });

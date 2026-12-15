@@ -615,7 +615,7 @@ export function BankingReconView() {
       return { entries, total, opening, closing };
     }
 
-    const baseList = sample?.register ?? previewRegisterByAcct[registerAccountCode] ?? [];
+    const baseList: RegisterEntryWithPayee[] = sample?.register ?? previewRegisterByAcct[registerAccountCode] ?? [];
     const needle = regSearch.trim().toLowerCase();
     const filtered = baseList.filter((e) => {
       if (!regIncludeReversed && (e.is_reversed || Boolean(e.reverses_entry_id))) return false;
@@ -625,6 +625,7 @@ export function BankingReconView() {
         const hay = [
           e.id,
           e.reference,
+          e.payee_name,
           getHumanEntryDescription(e),
           ...e.lines.map((l) => `${l.account} ${l.account_name} ${l.memo}`),
         ]

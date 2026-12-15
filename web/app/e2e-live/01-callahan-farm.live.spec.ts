@@ -151,6 +151,35 @@ test.describe("Callahan Creek Grain & Cattle LLC", () => {
     }
   });
 
+  test("Find a deposit by payer after saving a separate memo and farm details", async ({ page }) => {
+    await server.createTenant({
+      slug: "orchard-sales", company_code: "FRUT", legal_name: "Orchard Sales", business_profile: "ag_farm",
+    });
+    await server.authenticatePage(page, "#orchard-sales/books/banking");
+    await page.getByTestId("checkbook-record-deposit-btn").click();
+    await page.getByLabel("Received From").fill("Orchard stand");
+    await page.getByLabel("Description / Memo").fill("Sweet cider");
+    await page.locator("#cb-dep-amt-0").fill("285");
+    await page.locator("#cb-dep-ent-0").fill("Apples");
+    await page.locator("#cb-dep-field-0").fill("East");
+    const posted = page.waitForResponse(r => r.url().endsWith("/books.journal.post"));
+    await page.getByTestId("checkbook-record-deposit-submit").click();
+    const response = await posted;
+    expect(response.ok()).toBeTruthy();
+    const custom = { payee: "Orchard stand" };
+    expect(response.request().postDataJSON().lines).toMatchObject([
+      { debit: "285.00", dimensions: { custom } },
+      { credit: "285.00", dimensions: { custom, enterprise: "Apples", field_tract: "East" } },
+    ]);
+    await page.reload();
+    await page.getByPlaceholder("Search register…").fill("Orchard stand");
+    const row = page.getByTestId("checkbook-register-table").locator("tr.register-entry");
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("Orchard stand");
+    await expect(row).toContainText("Sweet cider");
+    await expect(row).toContainText("285.00");
+  });
+
   test("Import farm books, pay a bill by check, post payroll and export Schedule F", async ({ page }) => {
     const auditor = attachLiveAuditor(page);
     await page.clock.setFixedTime(new Date("2026-12-15T12:00:00Z"));
