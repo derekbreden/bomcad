@@ -4466,7 +4466,7 @@ export function PlanningApsView() {
           {isLiveServerConnected && liveMd07Cockpit ? (
             <>
               <div className="table-wrap">
-                <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col style={{ width: 82 }} />
                     <col style={{ width: 54 }} />
@@ -4838,7 +4838,7 @@ export function PlanningApsView() {
                     <span className="cell-muted num">{liveExceptions.length}</span>
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                    <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
                       <colgroup>
                         <col style={{ width: 146 }} />
                         <col style={{ width: 196 }} />

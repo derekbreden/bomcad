@@ -2642,7 +2642,7 @@ export function BankingReconView() {
           )}
 
           <div className="table-wrap" data-testid="checkbook-register-table">
-            <table className="data-table" style={{ width: "100%", minWidth: 940, tableLayout: "fixed" }}>
+            <table className="data-table stack-on-phone checkbook-register" style={{ width: "100%", tableLayout: "fixed" }}>
               <colgroup>
                 <col style={{ width: showQuickEntry ? 146 : registerIncludeYear ? 104 : 76 }} />
                 <col style={{ width: 86 }} />

@@ -1482,9 +1482,20 @@ textarea {
   margin-top: 2px;
 }
 
+/* The register's columns line up with its entry row; below this width it stacks on a phone. */
+.checkbook-register {
+  min-width: 940px;
+}
+
 @media (max-width: 640px) {
   /* A list of records reads top to bottom on a phone: one record per block, its cells as lines. */
-  .data-table.stack-on-phone thead {
+  .data-table.stack-on-phone {
+    min-width: 0;
+    table-layout: auto;
+  }
+
+  .data-table.stack-on-phone thead,
+  .data-table.stack-on-phone colgroup {
     display: none;
   }
 
@@ -1520,6 +1531,12 @@ textarea {
 
   .attention-item {
     grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  /* A page's summary line wraps under its title rather than running off the screen. */
+  .inline-metric {
+    flex-wrap: wrap;
+    white-space: normal;
   }
 
   .attention-item .status-signal {
