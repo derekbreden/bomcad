@@ -403,7 +403,7 @@ function BacklogGroup({
         <div style={{ padding: "12px 14px", fontSize: "var(--fs-sm)", color: "var(--ink-muted)" }}>No issues assigned here yet.</div>
       ) : (
         <div className="table-wrap">
-          <table className="data-table data-table--compact" style={{ width: "100%", tableLayout: "fixed" }}>
+          <table className="data-table data-table--compact stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
             <colgroup>
               {canWrite && <col style={{ width: 24 }} />}
               <col style={{ width: 66 }} />
@@ -423,7 +423,7 @@ function BacklogGroup({
                 <th>Type</th>
                 <th>Priority</th>
                 <th>Status</th>
-                <th style={{ textAlign: "center" }}>Assignee</th>
+                <th className="c">Assignee</th>
                 <th className="r">Pts</th>
                 {canWrite && <th className="r">Move</th>}
               </tr>
@@ -441,17 +441,21 @@ function BacklogGroup({
                   onClick={() => onSelectIssue(issue.key)}
                 >
                   {canWrite && (
-                    <td style={{ paddingRight: 0, color: "var(--ink-faint)", verticalAlign: "middle", cursor: "grab" }} onClick={(e) => e.stopPropagation()}>
+                    <td
+                      className="hide-on-phone"
+                      style={{ paddingRight: 0, color: "var(--ink-faint)", verticalAlign: "middle", cursor: "grab" }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <GripVertical size={13} />
                     </td>
                   )}
                   <td className="mono nowrap" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-xs)", verticalAlign: "middle" }}>{issue.key}</td>
-                  <td className="cell-focal" title={issue.title} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "middle" }}>{issue.title}</td>
-                  <td className="cell-muted nowrap" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
-                  <td className="nowrap" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
-                  <td className="nowrap" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
-                  <td style={{ textAlign: "center", verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
-                  <td className="r num nowrap cell-muted" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
+                  <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}</td>
+                  <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
+                  <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
+                  <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
+                  <td className="c" data-label="Assignee" style={{ verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
+                  <td className="r num nowrap cell-muted" data-label="Points" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
                   {canWrite && (
                     <td className="r nowrap" style={{ verticalAlign: "middle" }} onClick={(e) => e.stopPropagation()}>
                       <button
@@ -1061,7 +1065,7 @@ export function IssuesView() {
           </div>
 
           <div className="table-wrap">
-            <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+            <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
               <colgroup>
                 <col style={{ width: 66 }} />
                 <col />
@@ -1080,7 +1084,7 @@ export function IssuesView() {
                   <th>Type</th>
                   {sortHeader("Priority", "priority")}
                   {sortHeader("Status", "status")}
-                  <th style={{ textAlign: "center" }}>Assignee</th>
+                  <th className="c">Assignee</th>
                   <th>Sprint</th>
                   {sortHeader("Due", "due")}
                   {sortHeader("Pts", "points", true)}
@@ -1096,14 +1100,14 @@ export function IssuesView() {
                     return (
                       <tr key={issue.key} onClick={() => setSelectedIssueKey(issue.key)}>
                         <td className="mono nowrap" style={{ color: "var(--ink-muted)", fontSize: "var(--fs-xs)", verticalAlign: "middle" }}>{issue.key}</td>
-                        <td className="cell-focal" title={issue.title} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", verticalAlign: "middle" }}>{issue.title}</td>
-                        <td className="cell-muted nowrap" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
-                        <td className="nowrap" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
-                        <td className="nowrap" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
-                        <td style={{ textAlign: "center", verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
-                        <td className="cell-muted nowrap" title={fullSprintName} style={{ overflow: "hidden", textOverflow: "ellipsis", verticalAlign: "middle" }}>{formatShortSprintName(fullSprintName)}</td>
-                        <td className="date-cell nowrap" style={{ color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 400, verticalAlign: "middle" }}>{issue.due_date ? formatShortIssueDate(issue.due_date) : "—"}</td>
-                        <td className="r num nowrap cell-muted" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
+                        <td className="cell-focal cell-clip" title={issue.title} style={{ verticalAlign: "middle" }}>{issue.title}</td>
+                        <td className="cell-muted nowrap" data-label="Type" style={{ verticalAlign: "middle" }}>{ISSUE_TYPE_SHORT_LABELS[issue.issue_type]}</td>
+                        <td className="nowrap" data-label="Priority" style={{ verticalAlign: "middle" }}><PriorityLabel priority={issue.priority} /></td>
+                        <td className="nowrap" data-label="Status" style={{ verticalAlign: "middle" }}><StatusLabel statusKey={issue.status} category={issue.status_category} statusNames={statusNames} /></td>
+                        <td className="c" data-label="Assignee" style={{ verticalAlign: "middle" }}><AssigneeAvatar userId={issue.assignee_id} memberNames={memberNames} /></td>
+                        <td className="cell-muted cell-clip" data-label="Sprint" title={fullSprintName} style={{ verticalAlign: "middle" }}>{formatShortSprintName(fullSprintName)}</td>
+                        <td className="date-cell nowrap" data-label="Due" style={{ color: overdue ? "var(--err-ink)" : "var(--ink-secondary)", fontWeight: overdue ? 600 : 400, verticalAlign: "middle" }}>{issue.due_date ? formatShortIssueDate(issue.due_date) : "—"}</td>
+                        <td className="r num nowrap cell-muted" data-label="Points" style={{ verticalAlign: "middle" }}>{issue.story_points ?? "—"}</td>
                       </tr>
                     );
                   })

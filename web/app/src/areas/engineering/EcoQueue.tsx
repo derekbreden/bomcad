@@ -375,7 +375,7 @@ export function EcoQueue({
             </span>
           )}
         </td>
-        <td>
+        <td data-label="Part">
           <div className="nowrap">
             <RecordLink kind="part" id={eco.part_id} /> <span className="mono">· Rev {eco.from_rev} → {eco.to_rev}</span>
           </div>
@@ -385,7 +385,7 @@ export function EcoQueue({
             </div>
           )}
         </td>
-        <td>
+        <td className="lead-on-phone">
           <div style={{ fontWeight: 600 }}>{eco.title}</div>
           <div className="eco-queue-sub">
             {formatProcessKind(eco.process_kind)}
@@ -412,8 +412,8 @@ export function EcoQueue({
             </div>
           )}
         </td>
-        <td>{renderRequestedBy(eco)}</td>
-        <td>
+        <td data-label="From">{renderRequestedBy(eco)}</td>
+        <td data-label="Assignee">
           <div className="eco-queue-from">{eco.assignee || "Unassigned"}</div>
           <div className="eco-queue-badges">
             {sla.hasSla && status !== "draft" && (
@@ -438,7 +438,7 @@ export function EcoQueue({
             )}
           </div>
         </td>
-        <td className="nowrap">
+        <td className="nowrap" data-label="Status">
           <span className={`status-signal ${ecoStatusSignalClass(eco.status)}`}>
             <span className="dot" />
             <span>{formatEcoStatus(eco.status)}</span>
@@ -579,7 +579,7 @@ export function EcoQueue({
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table eco-queue-table">
+            <table className="data-table stack-on-phone eco-queue-table">
               <thead>
                 <tr>
                   <th>ECO</th>

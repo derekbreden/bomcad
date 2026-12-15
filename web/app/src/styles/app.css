@@ -1594,6 +1594,14 @@ textarea {
     white-space: normal;
   }
 
+  .data-table.stack-on-phone .cell-clip {
+    white-space: normal;
+  }
+
+  .data-table.stack-on-phone td.hide-on-phone {
+    display: none;
+  }
+
   /* A value carries the name of its column beside it. */
   .data-table.stack-on-phone td[data-label] {
     position: relative;
@@ -2284,6 +2292,17 @@ textarea {
 .data-table th.r,
 .data-table td.r {
   text-align: right;
+}
+
+.data-table th.c,
+.data-table td.c {
+  text-align: center;
+}
+
+.cell-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .data-table tbody tr {
