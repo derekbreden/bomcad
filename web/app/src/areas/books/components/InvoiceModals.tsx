@@ -6,7 +6,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { DrawerModal } from "../../../components/DrawerModal";
-import { bomcadApi } from "../../../api/client";
+import { bomcadApi, formatApiError } from "../../../api/client";
+import type { ItemRecord } from "../../../types/domain";
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../../lib/format";
 import {
   LOCAL_JURISDICTION_PRESETS,
@@ -24,24 +25,26 @@ function OpenInvoiceSelect({
   value,
   onChange,
   customerId,
+  date = todayIsoDate(),
   testId,
 }: {
   id: string;
   value: string;
-  onChange: (invoiceId: string) => void;
+  onChange: (invoiceId: string, invoice?: InvoiceModalInvoiceSummary) => void;
+  date?: string;
   /** When set, only this customer's invoices are offered. */
   customerId?: string;
   testId?: string;
 }) {
   const { activeTenant, liveAuthenticated } = useAppState();
   const invoicesQuery = useQuery({
-    queryKey: ["books-invoices", activeTenant],
+    queryKey: ["books-invoices", activeTenant, date],
     queryFn: () =>
-      bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", { as_of: todayIsoDate() }),
+      bomcadApi.booksOp<unknown>(activeTenant, "books.invoices.list", { as_of: date }),
     enabled: liveAuthenticated,
     retry: false,
   });
-  const options = useMemo<SearchSelectOption[]>(() => {
+  const options = useMemo(() => {
     const raw: unknown = invoicesQuery.data;
     const list = Array.isArray(raw)
       ? raw
@@ -56,6 +59,16 @@ function OpenInvoiceSelect({
         const due = typeof inv.due_date === "string" && inv.due_date ? inv.due_date : null;
         return {
           value: invoiceNumber,
+          invoice: {
+            id: invoiceNumber,
+            customerId: String(inv.customer_id ?? ""),
+            customer: String(inv.customer_name ?? ""),
+            total: String(inv.grand_total ?? "0"),
+            balanceDue: String(inv.open_amount ?? inv.balance_due ?? "0"),
+            taxAmount: String(inv.tax_amount ?? "0"),
+            issueDate: String(inv.date ?? ""),
+            shipmentId: typeof inv.shipment_id === "string" ? inv.shipment_id : undefined,
+          },
           label: String(inv.customer_name ?? "Customer"),
           detail: [`Invoice ${invoiceNumber}`, due ? `due ${formatShortDate(due, true)}` : null]
             .filter(Boolean)
@@ -68,7 +81,7 @@ function OpenInvoiceSelect({
     <SearchSelect
       id={id}
       value={value}
-      onChange={onChange}
+      onChange={key => onChange(key, options.find(o => o.value === key)?.invoice)}
       options={options}
       placeholder="Search by customer, invoice number or amount…"
       emptyText="No open invoices"
@@ -78,6 +91,8 @@ function OpenInvoiceSelect({
 }
 
 export interface InvoiceModalInvoiceSummary {
+  taxAmount?: string;
+  shipmentId?: string;
   issueDate?: string;
   id: string;
   customerId?: string;
@@ -1354,336 +1369,302 @@ export function CustomerDepositModal({ open, onClose }: CustomerDepositModalProp
 export interface CreditMemoRmaModalProps {
   open: boolean;
   onClose: () => void;
+  onPosted?: (date: string, id: string) => void;
   defaultInvoice?: InvoiceModalInvoiceSummary | null;
 }
 
-export function CreditMemoRmaModal({
-  open,
-  onClose,
-  defaultInvoice,
-}: CreditMemoRmaModalProps) {
-  const { activeTenant, isLiveServerConnected, pushToast, reportApiError } = useAppState();
+type CreditAction = "account" | "apply" | "checking" | "processor" | "exchange";
+
+interface ReturnShelf {
+  part_id: string;
+  plant: string;
+  storage_location: string;
+  bucket: string | { kind: string };
+  unit_cost: string;
+}
+
+function shelfLabel(shelf: ReturnShelf) {
+  return [shelf.plant, shelf.storage_location].join(" · ");
+}
+
+function creditFor(invoice?: InvoiceModalInvoiceSummary | null) {
+  const balance = parseDecimal(invoice?.balanceDue);
+  const total = parseDecimal(invoice?.total);
+  return {
+    amount: balance > 0 ? balance.toFixed(2) : "",
+    tax: balance === total && balance > 0 ? parseDecimal(invoice?.taxAmount).toFixed(2) : "0.00",
+  };
+}
+
+export function CreditMemoRmaModal(props: CreditMemoRmaModalProps) {
+  return props.open ? <CreditForm {...props} /> : null;
+}
+
+function CreditForm({ defaultInvoice, onClose, onPosted }: CreditMemoRmaModalProps) {
+  const { activeTenant, activeTenantObj, liveAuthenticated, isLiveServerConnected, pushToast } = useAppState();
   const queryClient = useQueryClient();
-
-  const [creditId, setCreditId] = useState(() => `CM-${todayIsoDate().replace(/-/g, "")}-01`);
-  const [date, setDate] = useState(todayIsoDate);
-  const [customerId, setCustomerId] = useState("");
-  const [customerName, setCustomerName] = useState("");
-  const [applyToInvoiceId, setApplyToInvoiceId] = useState("");
-  const [isWarrantyExchange, setIsWarrantyExchange] = useState(false);
-  const [amount, setAmount] = useState("150.00");
-  const [taxAmount, setTaxAmount] = useState("0.00");
+  const [creditId, setCreditId] = useState(() => {
+    const number = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).toUpperCase().padStart(8, "0");
+    return `CM-${number}`;
+  });
+  const [date, setDate] = useState(() => [todayIsoDate(), defaultInvoice?.issueDate ?? ""].sort()[1]);
+  const [invoice, setInvoice] = useState(defaultInvoice);
+  const [action, setAction] = useState<CreditAction>(parseDecimal(invoice?.balanceDue) > 0 ? "apply" : "account");
+  const [customerId, setCustomerId] = useState(invoice?.customerId ?? "");
+  const [customerName, setCustomerName] = useState(invoice?.customer ?? "");
+  const [amount, setAmount] = useState(creditFor(invoice).amount);
+  const [tax, setTax] = useState(creditFor(invoice).tax);
   const [description, setDescription] = useState("");
-  const [refundFromAccount, setRefundFromAccount] = useState("");
-
-  // Optional RMA restock (1340 Quarantine or 1320 FG)
-  const [includeRmaRestock, setIncludeRmaRestock] = useState(false);
-  const [rmaPartId, setRmaPartId] = useState("");
-  const [rmaQty, setRmaQty] = useState("1");
-  const [rmaDestination, setRmaDestination] = useState<"quarantine" | "fg">("quarantine");
-  const [rmaSerialNo, setRmaSerialNo] = useState("");
+  const [returned, setReturned] = useState(false);
+  const [part, setPart] = useState("");
+  const [qty, setQty] = useState("1");
+  const [cost, setCost] = useState<string>();
+  const [location, setLocation] = useState("");
+  const [destination, setDestination] = useState("quarantine");
+  const [serial, setSerial] = useState("");
+  const [replacement, setReplacement] = useState("");
+  const [replacementSerial, setReplacementSerial] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const exchange = action === "exchange";
+  const refund = action === "checking" || action === "processor";
+  const applying = action === "apply";
+  const restock = exchange || returned;
+  const target = applying ? invoice : null;
+  const total = exchange ? 0 : parseDecimal(amount);
+  const included = exchange ? 0 : parseDecimal(tax);
+  const stock = useQuery({
+    queryKey: ["ledger-stock", activeTenant],
+    queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeTenantObj?.companies?.[0] }),
+    enabled: liveAuthenticated && restock,
+    retry: false,
+  });
+  const catalog = useQuery({
+    queryKey: ["master", activeTenant, "items"],
+    queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
+    enabled: liveAuthenticated && restock,
+    retry: false,
+  });
+  const items = catalog.data?.items ?? [];
+  const positions = Array.isArray(stock.data?.positions) ? stock.data.positions as ReturnShelf[] : [];
+  const shelves = positions.filter(p => p.part_id === part.trim()
+    && (typeof p.bucket === "string" ? p.bucket : p.bucket.kind).toLowerCase() === "unrestricted");
+  const locations = [...new Set(shelves.map(shelfLabel))];
+  const shelf = locations.length === 1 ? shelves[0] : shelves.find(p => shelfLabel(p) === location);
+  const stockCost = new Set(shelves.filter(p => shelf && shelfLabel(p) === shelfLabel(shelf))
+    .map(p => parseDecimal(p.unit_cost)).filter(n => n > 0));
+  const item = items.find(i => i.id === part.trim());
+  const knownCost = stockCost.size === 1 ? [...stockCost][0] : parseDecimal(item?.data.standard_unit_cost_6dp);
+  const shipment = target?.shipmentId;
+  const unitCost = cost ?? (!shipment && knownCost > 0 ? String(knownCost) : "");
+  const remaining = parseDecimal(target?.balanceDue) - total;
+  const needShelf = locations.length > 1 && !shelf;
+  const valid = creditId.trim() && customerName.trim() && date && (exchange || (total > 0 && included >= 0 && included <= total))
+    && (!applying || (target && remaining >= 0))
+    && (!restock || (part.trim() && parseDecimal(qty) > 0 && !needShelf && (parseDecimal(unitCost) > 0 || (!unitCost && shipment))))
+    && (!exchange || replacement.trim());
+  const button = exchange ? "Record exchange" : refund ? "Record refund" : applying ? "Apply credit" : "Issue credit";
+  const useInvoice = (_id: string, summary?: InvoiceModalInvoiceSummary) => {
+    setInvoice(summary);
+    if (!summary) return;
+    setCustomerId(summary.customerId ?? "");
+    setCustomerName(summary.customer);
+    setAmount(creditFor(summary).amount);
+    setTax(creditFor(summary).tax);
+    setCost(undefined);
+  };
 
-  useEffect(() => {
-    if (!open) return;
-    setCreditId(`CM-${todayIsoDate().replace(/-/g, "")}-${Math.floor(10 + Math.random() * 89)}`);
-    if (defaultInvoice) {
-      setCustomerId(defaultInvoice.customerId || "");
-      setCustomerName(defaultInvoice.customer);
-      setApplyToInvoiceId(defaultInvoice.id);
-    }
-  }, [open, defaultInvoice]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const effectiveAmount = isWarrantyExchange ? "0.00" : parseDecimal(amount).toFixed(2);
-    const payload: Record<string, unknown> = {
-      credit_id: creditId.trim(),
-      date,
-      customer_id: customerId.trim() || contactIdForName("customers", customerName),
-      customer_name: customerName.trim(),
-      amount: effectiveAmount,
-      tax_amount: isWarrantyExchange ? "0.00" : parseDecimal(taxAmount).toFixed(2),
-      description:
-        description.trim() ||
-        (isWarrantyExchange ? "$0 Warranty Exchange RMA" : "Customer Credit Memo"),
-      is_warranty_exchange: isWarrantyExchange,
-      ...(applyToInvoiceId.trim() ? { apply_to_invoice_id: applyToInvoiceId.trim() } : {}),
-      ...(!isWarrantyExchange && refundFromAccount.trim()
-        ? { refund_from_account: refundFromAccount.trim() }
-        : {}),
-      ...(includeRmaRestock || isWarrantyExchange
-        ? {
-            rma_restock: {
-              part_id: rmaPartId.trim() || "FG-UNIT",
-              quantity: Math.max(1, parseDecimal(rmaQty)).toString(),
-              destination: rmaDestination,
-              ...(rmaSerialNo.trim() ? { serial_no: rmaSerialNo.trim() } : {}),
-            },
-          }
-        : {}),
-    };
-
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (submitting || !valid) return;
     if (!isLiveServerConnected) {
-      pushToast({ tone: "info", title: "Connect to your company to issue credit memos" });
+      setError("Connect to your company to record a return or credit.");
       return;
     }
-
     setSubmitting(true);
+    setError("");
+    const id = creditId.trim();
+    const destinationCode = exchange ? "quarantine" : destination;
     try {
-      await bomcadApi.booksOp(activeTenant, "books.invoices.credit", payload);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
-        queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-      ]);
-      pushToast({
-        tone: "ok",
-        title: isWarrantyExchange
-          ? `Recorded warranty exchange ${creditId}`
-          : `Issued credit memo ${creditId} for ${formatMoney(effectiveAmount)}`,
-        detail:
-          includeRmaRestock || isWarrantyExchange
-            ? `The returned unit went to ${rmaDestination === "quarantine" ? "quarantine" : "finished goods"}.`
-            : "It comes off what the customer owes.",
+      await bomcadApi.booksOp(activeTenant, "books.invoices.credit", {
+        credit_id: id,
+        date,
+        customer_id: customerId || contactIdForName("customers", customerName),
+        customer_name: customerName.trim(),
+        amount: (total - included).toFixed(2),
+        tax_amount: included.toFixed(2),
+        description: description.trim(),
+        ...(target && { apply_to_invoice_id: target.id }),
+        ...(refund && { refund_from_account: action === "checking" ? "1100" : "1150" }),
+        ...(restock && {
+          rma_restock: {
+            part_id: part.trim(),
+            quantity: qty,
+            destination: destinationCode,
+            ...(serial.trim() && { serial_no: serial.trim() }),
+            ...(unitCost && { unit_cost: unitCost }),
+          },
+          ...(shelf && { return_location: { plant: shelf.plant, storage_location: shelf.storage_location } }),
+        }),
+        ...(exchange && {
+          is_warranty_exchange: true,
+          replacement_part_id: replacement.trim(),
+          replacement_quantity: qty,
+          ...(replacementSerial.trim() && { replacement_serial_no: replacementSerial.trim() }),
+        }),
       });
+      await Promise.all([
+        "books-invoices", "statements", "overview",
+        ...(restock ? ["ledger-stock", "ledger-movements", "ledger-reconcile", "ops-multi-plant-stock"] : []),
+      ].map(key => queryClient.invalidateQueries({ queryKey: [key, activeTenant] })));
+      const title = exchange ? `Exchanged ${part} for ${replacement}`
+        : target ? `Applied ${formatMoney(total)} to ${target.id}`
+        : refund ? `Recorded a ${formatMoney(total)} refund`
+        : `${customerName} has ${formatMoney(total)} in credit`;
+      pushToast({ tone: "ok", title, detail: restock
+        ? `${qty} × ${part} ${destinationCode === "fg" ? "returned to stock" : "held for inspection"}.`
+        : id });
+      onPosted?.(date, id);
       onClose();
     } catch (err) {
-      reportApiError(`Post credit memo ${creditId}`, err);
+      setError(formatApiError(err).message);
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <DrawerModal
-      open={open}
-      onClose={onClose}
-      title="Credit memo"
-      width="md"
-      testId="credit-memo-rma-drawer"
-      footer={
-        <>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form="credit-memo-form"
-            className="btn btn-primary"
-            disabled={submitting}
-          >
-            <RotateCcw size={13} />
-            <span>
-              {submitting
-                ? "Posting…"
-                : isWarrantyExchange
-                  ? "Post $0 Warranty RMA"
-                  : `Issue Credit (${formatMoney(amount)})`}
-            </span>
-          </button>
-        </>
-      }
-    >
-      <form
-        id="credit-memo-form"
-        onSubmit={(e) => void handleSubmit(e)}
-        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      >
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "8px 10px",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border-hairline)",
-            background: isWarrantyExchange ? "var(--accent-subtle)" : "var(--bg-card)",
-            cursor: "pointer",
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={isWarrantyExchange}
-            onChange={(e) => {
-              setIsWarrantyExchange(e.target.checked);
-              if (e.target.checked) {
-                setAmount("0.00");
-                setTaxAmount("0.00");
-                setIncludeRmaRestock(true);
-                setRmaDestination("quarantine");
-              }
-            }}
-          />
-          <span>
-            <strong>Warranty exchange</strong> — the customer gets a replacement at no charge, and the returned unit
-            goes to quarantine
-          </span>
-        </label>
-
-        <ContactPickerField
-          kind="customers"
-          label="Saved Customer (Optional)"
-          selectedId={customerId}
-          selectedName={customerName}
-          testId="credit-customer-picker"
-          onSelect={(cust) => {
-            setCustomerId(cust.id);
-            setCustomerName(cust.name);
-          }}
-        />
-
+    <DrawerModal open onClose={() => { if (!submitting) onClose(); }}
+      title={exchange ? "Warranty exchange" : "Credit memo or return"} width="md" testId="credit-memo-rma-drawer"
+      footer={<>
+        <button type="button" className="btn" disabled={submitting} onClick={onClose}>Cancel</button>
+        <button type="submit" form="credit-memo-form" className="btn btn-primary" disabled={submitting || !valid}>
+          <RotateCcw size={13} />
+          {submitting ? "Recording…" : button + (total > 0 ? " · " + formatMoney(total) : "")}
+        </button>
+      </>}>
+      <form id="credit-memo-form" onSubmit={e => void submit(e)} onChange={() => setError("")}
+        style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="cm-id">Credit Memo #</label>
-            <input
-              id="cm-id"
-              className="input mono"
-              value={creditId}
-              onChange={(e) => setCreditId(e.target.value)}
-              required
-            />
+            <label htmlFor="cm-id">{exchange ? "Exchange number" : "Credit memo number"}</label>
+            <input id="cm-id" className="input mono" value={creditId} onChange={e => setCreditId(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="cm-date">Date</label>
-            <input
-              id="cm-date"
-              type="date"
-              className="input mono"
-              value={date}
-              onChange={(e) => setDate(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cm-cust-name">Customer Name</label>
-            <input
-              id="cm-cust-name"
-              className="input"
-              value={customerName}
-              onChange={(e) => setCustomerName(e.target.value)}
-              required
-            />
+            <input id="cm-date" type="date" className="input mono" min={target?.issueDate}
+              value={date} onChange={e => setDate(e.target.value)} required />
           </div>
         </div>
-
-        <div className="form-grid">
-          <div className="field">
-            <label htmlFor="cm-amt">Credit Amount ($)</label>
-            <input
-              id="cm-amt"
-              className="input mono num"
-              value={isWarrantyExchange ? "0.00" : amount}
-              disabled={isWarrantyExchange}
-              onChange={(e) => setAmount(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cm-tax">Tax Credit ($)</label>
-            <input
-              id="cm-tax"
-              className="input mono num"
-              value={isWarrantyExchange ? "0.00" : taxAmount}
-              disabled={isWarrantyExchange}
-              onChange={(e) => setTaxAmount(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cm-apply-inv">Apply to invoice (optional)</label>
-            <OpenInvoiceSelect
-              id="cm-apply-inv"
-              value={applyToInvoiceId}
-              onChange={setApplyToInvoiceId}
-              customerId={customerId || undefined}
-              testId="credit-apply-invoice"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="cm-refund-acct">Direct Refund GL (Optional)</label>
-            <select
-              id="cm-refund-acct"
-              className="select mono"
-              disabled={isWarrantyExchange}
-              value={refundFromAccount}
-              onChange={(e) => setRefundFromAccount(e.target.value)}
-            >
-              <option value="">Credit AR (1200) Only</option>
-              <option value="1100">1100 — Refund from Checking</option>
-              <option value="1150">1150 — Refund via Processor</option>
-            </select>
-          </div>
-        </div>
-
         <div className="field">
-          <label htmlFor="cm-desc">Reason / Description</label>
-          <input
-            id="cm-desc"
-            className="input"
-            placeholder="e.g. Defective PCB sensor swap under 12-month warranty"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
+          <label htmlFor="cm-action">How should this be recorded?</label>
+          <select id="cm-action" className="select" value={action}
+            onChange={e => setAction(e.target.value as CreditAction)}>
+            <option value="account">Leave a credit on the customer’s account</option>
+            <option value="apply">Reduce an unpaid invoice</option>
+            <option value="checking">Record a refund from checking</option>
+            <option value="processor">Record a refund through the payment processor</option>
+            <option value="exchange">Exchange under warranty at no charge</option>
+          </select>
         </div>
-
-        {!isWarrantyExchange && (
-          <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={includeRmaRestock}
-              onChange={(e) => setIncludeRmaRestock(e.target.checked)}
-            />
-            <span>Include Inventory RMA Restock (1340 Quarantine / 1320 FG)</span>
-          </label>
-        )}
-
-        {(includeRmaRestock || isWarrantyExchange) && (
+        {applying ? <>
+          <div className="field">
+            <label htmlFor="cm-apply-inv">Invoice</label>
+            <OpenInvoiceSelect id="cm-apply-inv" value={invoice?.id ?? ""} date={date}
+              onChange={useInvoice} testId="credit-apply-invoice" />
+          </div>
+          {target && <div>{target.customer} · {formatMoney(target.balanceDue)} due on {target.id}</div>}
+        </> : <div className="form-grid">
+          <ContactPickerField kind="customers" label="Saved customer" selectedId={customerId}
+            selectedName={customerName} testId="credit-customer-picker"
+            onSelect={cust => { setCustomerId(cust.id); setCustomerName(cust.name); setInvoice(null); }} />
+          <div className="field">
+            <label htmlFor="cm-cust-name">Customer name</label>
+            <input id="cm-cust-name" className="input" value={customerName} required
+              onChange={e => { setCustomerName(e.target.value); setCustomerId(""); setInvoice(null); }} />
+          </div>
+        </div>}
+        {!exchange && <div className="form-grid">
+          <div className="field">
+            <label htmlFor="cm-amt">{refund ? "Refund amount" : "Credit amount"}</label>
+            <input id="cm-amt" className="input mono num" type="number" min="0.01" step="0.01" required
+              value={amount} onChange={e => setAmount(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="cm-tax">Tax included</label>
+            <input id="cm-tax" className="input mono num" type="number" min="0" step="0.01" max={total}
+              value={tax} onChange={e => setTax(e.target.value)} />
+          </div>
+        </div>}
+        {target && <div role="status">{remaining < 0 ? "The credit exceeds the invoice balance." :
+          "Balance after credit · " + formatMoney(remaining)}</div>}
+        {included > total && <div role="alert">Tax can’t exceed the total amount.</div>}
+        <div className="field">
+          <label htmlFor="cm-desc">Reason or receipt number</label>
+          <input id="cm-desc" className="input" value={description} onChange={e => setDescription(e.target.value)} />
+        </div>
+        {!exchange && <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <input type="checkbox" checked={returned} onChange={e => setReturned(e.target.checked)} />
+          Return an item to inventory
+        </label>}
+        {restock && <>
+          <datalist id="return-items">
+            {items.map(item => <option key={item.id} value={item.id}>{item.data.name}</option>)}
+          </datalist>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="cm-rma-part">Returned Part #</label>
-              <input
-                id="cm-rma-part"
-                className="input mono"
-                placeholder="e.g. DRIFT-PROBE-V2"
-                value={rmaPartId}
-                onChange={(e) => setRmaPartId(e.target.value)}
-              />
+              <label htmlFor="cm-rma-part">Returned item</label>
+              <input id="cm-rma-part" list="return-items" className="input" required value={part}
+                onChange={e => { setPart(e.target.value); setLocation(""); setCost(undefined); }} />
+              {item && <small>{item.data.name}</small>}
             </div>
             <div className="field">
-              <label htmlFor="cm-rma-qty">Return Qty</label>
-              <input
-                id="cm-rma-qty"
-                className="input mono num"
-                value={rmaQty}
-                onChange={(e) => setRmaQty(e.target.value)}
-              />
+              <label htmlFor="cm-rma-qty">Quantity</label>
+              <input id="cm-rma-qty" className="input mono num" type="number" min="0.000001" step="any" required
+                value={qty} onChange={e => setQty(e.target.value)} />
+            </div>
+            {locations.length > 1 && <div className="field">
+              <label htmlFor="cm-location">Stock location</label>
+              <select id="cm-location" className="select" value={location} required
+                onChange={e => { setLocation(e.target.value); setCost(undefined); }}>
+                <option value="">Choose location</option>
+                {locations.map(loc => <option key={loc}>{loc}</option>)}
+              </select>
+            </div>}
+            <div className="field">
+              <label htmlFor="cm-rma-cost">Cost per item</label>
+              <input id="cm-rma-cost" className="input mono num" type="number" min="0.000001" step="0.000001"
+                required={!shipment} value={unitCost} onChange={e => setCost(e.target.value)} />
+              <small>{shipment && !unitCost ? "From shipment " + shipment
+                : cost == null && knownCost > 0 ? stockCost.size === 1 ? "Stock cost · " + shelfLabel(shelf!) : "Catalog cost"
+                  : "What the item cost you"}</small>
             </div>
             <div className="field">
-              <label htmlFor="cm-rma-dest">Restock Bucket</label>
-              <select
-                id="cm-rma-dest"
-                className="select"
-                value={rmaDestination}
-                onChange={(e) =>
-                  setRmaDestination(e.target.value === "fg" ? "fg" : "quarantine")
-                }
-              >
-                <option value="quarantine">1340 — Quarantine / QA Hold</option>
-                <option value="fg">1320 — Unrestricted Finished Goods</option>
+              <label htmlFor="cm-rma-dest">Where does it go?</label>
+              <select id="cm-rma-dest" className="select" disabled={exchange} value={exchange ? "quarantine" : destination}
+                onChange={e => setDestination(e.target.value)}>
+                <option value="quarantine">Hold for inspection</option>
+                <option value="fg">Back on the shelf</option>
               </select>
             </div>
             <div className="field">
-              <label htmlFor="cm-rma-serial">Serial # (Optional)</label>
-              <input
-                id="cm-rma-serial"
-                className="input mono"
-                placeholder="e.g. SN-2026-0041"
-                value={rmaSerialNo}
-                onChange={(e) => setRmaSerialNo(e.target.value)}
-              />
+              <label htmlFor="cm-rma-serial">Returned serial number (optional)</label>
+              <input id="cm-rma-serial" className="input mono" value={serial} onChange={e => setSerial(e.target.value)} />
             </div>
+            {exchange && <>
+              <div className="field">
+                <label htmlFor="cm-replacement">Replacement item</label>
+                <input id="cm-replacement" list="return-items" className="input" required
+                  value={replacement} onChange={e => setReplacement(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="cm-repl-serial">Replacement serial number (optional)</label>
+                <input id="cm-repl-serial" className="input mono" value={replacementSerial} onChange={e => setReplacementSerial(e.target.value)} />
+              </div>
+            </>}
           </div>
-        )}
+        </>}
+        {error && <div role="alert" style={{ color: "var(--err)" }}>{error}</div>}
       </form>
     </DrawerModal>
   );

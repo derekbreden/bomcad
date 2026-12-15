@@ -225,6 +225,31 @@ pub struct AgingReport {
     pub items: Vec<OpenItem>,
 }
 
+/// How an invoice or credit balance changed, in the currency of the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceivableAction {
+    Payment,
+    Credit,
+    AppliedTo,
+    Refund,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivableActivity {
+    pub kind: ReceivableAction,
+    pub date: NaiveDate,
+    pub reference: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+}
+
+#[derive(Default)]
+pub struct Receivables {
+    pub items: Vec<OpenItem>,
+    pub activity: BTreeMap<String, Vec<ReceivableActivity>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubledgerInvoicePayload {
     pub invoice_id: String,
@@ -2345,6 +2370,21 @@ impl FinanceEngine {
         self.compute_open_items(store, company, SubledgerKind::Ar, as_of)
     }
 
+    /// Include settled documents and the same unreversed entries that determine their balances.
+    pub fn receivables(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        as_of: NaiveDate,
+    ) -> ErpResult<Receivables> {
+        let mut result = Receivables::default();
+        result.items = self.project_items(store, company, SubledgerKind::Ar, as_of, Some(&mut result.activity))?;
+        for history in result.activity.values_mut() {
+            history.sort_by_key(|entry| entry.date);
+        }
+        Ok(result)
+    }
+
     /// Generates an AP Aging Report (Current, 1-30, 31-60, 61-90, 90+ days) as of `as_of`.
     pub fn ap_aging_report(
         &self,
@@ -3040,6 +3080,17 @@ impl FinanceEngine {
         kind: SubledgerKind,
         as_of: NaiveDate,
     ) -> ErpResult<Vec<OpenItem>> {
+        self.project_items(store, company, kind, as_of, None)
+    }
+
+    fn project_items(
+        &self,
+        store: &dyn EventStore,
+        company: &CompanyCode,
+        kind: SubledgerKind,
+        as_of: NaiveDate,
+        mut activity: Option<&mut BTreeMap<String, Vec<ReceivableActivity>>>,
+    ) -> ErpResult<Vec<OpenItem>> {
         let (agg_type, inv_event, settle_event, cn_apply_event) = match kind {
             SubledgerKind::Ap => (
                 "ap",
@@ -3111,6 +3162,20 @@ impl FinanceEngine {
             if credit_notes.contains_key(&app.credit_note_id)
                 && invoices.contains_key(&app.target_invoice_id)
             {
+                if let Some(history) = activity.as_deref_mut() {
+                    history.entry(app.target_invoice_id.clone()).or_default().push(ReceivableActivity {
+                        kind: ReceivableAction::Credit,
+                        date: app.apply_date,
+                        reference: app.credit_note_id.clone(),
+                        amount: app.amount,
+                    });
+                    history.entry(app.credit_note_id.clone()).or_default().push(ReceivableActivity {
+                        kind: ReceivableAction::AppliedTo,
+                        date: app.apply_date,
+                        reference: app.target_invoice_id.clone(),
+                        amount: app.amount,
+                    });
+                }
                 let target_fn = app.target_functional_amount.unwrap_or(app.functional_amount);
                 let cn_fn = app
                     .credit_note_functional_amount
@@ -3148,6 +3213,14 @@ impl FinanceEngine {
             let mut open_fn = inv.functional_grand_total;
             if let Some(list) = settlements.get(&inv_id) {
                 for s in list {
+                    if let Some(history) = activity.as_deref_mut() {
+                        history.entry(inv_id.clone()).or_default().push(ReceivableActivity {
+                            kind: ReceivableAction::Payment,
+                            date: s.settlement_date,
+                            reference: s.settlement_id.clone(),
+                            amount: s.amount,
+                        });
+                    }
                     open_amt = open_amt.checked_sub(s.amount).ok_or_else(|| {
                         ErpError::Validation("subledger open amount numeric overflow".into())
                     })?;
@@ -3168,7 +3241,7 @@ impl FinanceEngine {
                     )
                 })?;
             }
-            if !open_amt.is_zero() || !open_fn.is_zero() {
+            if activity.is_some() || !open_amt.is_zero() || !open_fn.is_zero() {
                 let days_past_due = if inv.purchase.as_ref().is_some_and(|p| p.due_date.is_none()) {
                     0
                 } else {
@@ -3208,6 +3281,14 @@ impl FinanceEngine {
                 .unwrap_or((Decimal::ZERO, Decimal::ZERO));
             if let Some(refunds) = cn_refunds.get(&cn_id) {
                 for r in refunds {
+                    if let Some(history) = activity.as_deref_mut() {
+                        history.entry(cn_id.clone()).or_default().push(ReceivableActivity {
+                            kind: ReceivableAction::Refund,
+                            date: r.settlement_date,
+                            reference: r.settlement_id.clone(),
+                            amount: r.amount,
+                        });
+                    }
                     used_amt = used_amt.checked_add(r.amount).ok_or_else(|| {
                         ErpError::Validation("subledger credit-note refund amount overflow".into())
                     })?;
@@ -3229,7 +3310,7 @@ impl FinanceEngine {
                         "subledger credit-note remaining functional amount overflow".into(),
                     )
                 })?;
-            if !remaining_amt.is_zero() || !remaining_fn.is_zero() {
+            if activity.is_some() || !remaining_amt.is_zero() || !remaining_fn.is_zero() {
                 open.push(OpenItem {
                     subledger: kind,
                     invoice_id: cn.invoice_id,

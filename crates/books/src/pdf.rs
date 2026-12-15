@@ -11,6 +11,7 @@ use bomcad_docs_pdf::{
     format_amount, format_unit_price, render_quote_pdf,
 };
 use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore};
+use bomcad_finance::ReceivableAction;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
@@ -391,14 +392,19 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     let page_size = PageSize::Letter;
 
+    let exchange = inv.status == "warranty_exchange";
+    let credit = inv.grand_total < Decimal::ZERO;
+    let kind = if exchange { "Warranty exchange" } else if credit { "Credit memo" } else { "Invoice" };
+    let money = |amount: Decimal| format!("{} {ccy}", format_amount(amount.abs(), ccy));
+    let balance_label = if credit { "Credit available" } else { "Balance Due" };
     let mut meta = DocumentMeta::from_branding(
-        format!("Invoice {} — {}", inv.invoice_id, legal_name),
-        format!("{} · Invoice {} · {}", legal_name, inv.invoice_id, inv.date),
+        format!("{kind} {} — {}", inv.invoice_id, legal_name),
+        format!("{legal_name} · {kind} {} · {}", inv.invoice_id, inv.date),
         &branding,
     );
     meta.author = legal_name.clone();
     meta.header_eyebrow = Some(legal_name.clone());
-    meta.subject = format!("Invoice {} for {}", inv.invoice_id, inv.customer_name);
+    meta.subject = format!("{kind} {} for {}", inv.invoice_id, inv.customer_name);
 
     let mut doc = PdfDocument::new(page_size, meta);
 
@@ -410,12 +416,16 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     });
 
     let badge_style = match inv.status.as_str() {
-        "paid" => BadgeStyle::Pass,
+        "paid" | "settled" | "credited" | "applied" | "refunded" => BadgeStyle::Pass,
         "overdue" => BadgeStyle::Fail,
         "partial" => BadgeStyle::Warn,
         _ => BadgeStyle::Teal,
     };
-    let status_label = inv.status.to_ascii_uppercase();
+    let status_label = match inv.status.as_str() {
+        "credit_open" => "AVAILABLE".into(),
+        "warranty_exchange" => "NO CHARGE".into(),
+        other => other.to_ascii_uppercase(),
+    };
 
     let terms_label = derive_payment_terms(inv.date, inv.due_date);
     let customer_po = inv
@@ -425,7 +435,11 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let subtitle = format!("{legal_name} · {terms_label} · {ccy}");
+    let subtitle = if exchange || credit {
+        format!("{legal_name} · {ccy}")
+    } else {
+        format!("{legal_name} · {terms_label} · {ccy}")
+    };
 
     let mut badges: Vec<(&str, BadgeStyle)> = vec![(status_label.as_str(), badge_style)];
     let po_badge = customer_po.as_deref().map(|po| format!("PO# {po}"));
@@ -435,7 +449,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     // Barcode is opt-in (`branding.show_barcode` defaults to `false`).
     doc.draw_header_banner(
-        "INVOICE",
+        &kind.to_ascii_uppercase(),
         &inv.invoice_id,
         &subtitle,
         &badges,
@@ -443,18 +457,22 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
     )
     .map_err(|e| ErpError::Storage(format!("PDF header error: {e}")))?;
 
-    let mut kv = vec![
-        ("Invoice Date", inv.date.to_string()),
-        ("Due Date", inv.due_date.to_string()),
-        ("Payment Terms", terms_label.clone()),
-    ];
+    let mut kv = if credit || exchange {
+        vec![("Issued", inv.date.to_string())]
+    } else {
+        vec![
+            ("Invoice Date", inv.date.to_string()),
+            ("Due Date", inv.due_date.to_string()),
+            ("Payment Terms", terms_label.clone()),
+        ]
+    };
     if let Some(ref po) = customer_po {
         kv.push(("Your PO", po.clone()));
     }
-    kv.extend([
-        ("Currency", ccy.to_string()),
-        ("Balance Due", format!("{} {}", format_amount(inv.open_amount, ccy), ccy)),
-    ]);
+    kv.push(("Currency", ccy.to_string()));
+    if !exchange {
+        kv.push((balance_label, money(inv.open_amount)));
+    }
     if let Some(ref ship) = linked_shipment {
         kv.push(("Shipment", ship.shipment_id.clone()));
     }
@@ -466,7 +484,8 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         .0
         .display_lines();
     bill_to_lines.push(format!("Customer ID: {}", inv.customer_id));
-    doc.draw_two_column_cards("FROM", &from_lines, "BILL TO", &bill_to_lines);
+    let recipient = if credit || exchange { "CUSTOMER" } else { "BILL TO" };
+    doc.draw_two_column_cards("FROM", &from_lines, recipient, &bill_to_lines);
 
     if let Some(ref ship) = linked_shipment {
         let mut trace = vec![
@@ -499,7 +518,7 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
             Align::Left,
         ),
         TableColumn::new("Qty", 50.0, Align::Right),
-        TableColumn::new("Unit Price", 80.0, Align::Right),
+        TableColumn::new(if credit { "Unit credit" } else { "Unit Price" }, 80.0, Align::Right),
         TableColumn::new("Amount", 90.0, Align::Right),
     ]);
     let rows: Vec<TableRow> = inv
@@ -544,14 +563,36 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
         .collect();
     doc.draw_table(&columns, &rows);
 
-    let paid = (inv.grand_total - inv.open_amount).max(Decimal::ZERO);
-    doc.draw_totals_box(&[
-        ("Subtotal", format!("{} {}", format_amount(inv.subtotal, ccy), ccy), false),
-        ("Sales Tax", format!("{} {}", format_amount(inv.tax_amount, ccy), ccy), false),
-        ("Invoice Total", format!("{} {}", format_amount(inv.grand_total, ccy), ccy), true),
-        ("Payments Applied", format!("{} {}", format_amount(paid, ccy), ccy), false),
-        ("Balance Due", format!("{} {}", format_amount(inv.open_amount, ccy), ccy), true),
-    ]);
+    if !inv.activity.is_empty() {
+        let activity: Vec<_> = inv.activity.iter().map(|entry| {
+            let action = match entry.kind {
+                ReceivableAction::Payment => "Payment received",
+                ReceivableAction::Credit => "Credit memo",
+                ReceivableAction::AppliedTo => "Applied to invoice",
+                ReceivableAction::Refund => "Refund",
+            };
+            format!("{}   ·   {action} {}   ·   {}", entry.date, entry.reference, money(entry.amount))
+        }).collect();
+        doc.draw_card("Account activity", &activity);
+    }
+
+    if exchange {
+        doc.draw_totals_box(&[("Customer charge", money(Decimal::ZERO), true)]);
+    } else {
+        let mut totals = vec![
+            ("Subtotal", money(inv.subtotal), false),
+            ("Sales Tax", money(inv.tax_amount), false),
+            (if credit { "Credit issued" } else { "Invoice Total" }, money(inv.grand_total), true),
+        ];
+        if !credit {
+            totals.push(("Payments received", money(inv.amount_paid), false));
+            if !inv.amount_credited.is_zero() {
+                totals.push(("Credits applied", money(inv.amount_credited), false));
+            }
+        }
+        totals.push((balance_label, money(inv.open_amount), true));
+        doc.draw_totals_box(&totals);
+    }
 
     // Remit-to instructions while anything is owed, with the live payment link when there is one.
     if inv.open_amount > Decimal::ZERO {
@@ -686,6 +727,160 @@ mod tests {
             pos = data_start + end_rel + 9;
         }
         combined
+    }
+
+    fn credit_workspace(tmp: &TempDir) -> BooksWorkspace {
+        let company = serde_json::from_value(serde_json::json!({
+            "company_code": "US01", "legal_name": "Cedar Street Cycles",
+            "currency": "USD", "fiscal_year_start_month": 1, "country_iso2": "US"
+        })).unwrap();
+        BooksWorkspace::create_blank(tmp.path().join("shop"), company).unwrap()
+    }
+
+    fn memo(id: &str, amount: &str) -> crate::RecordCustomerCreditV3Request {
+        serde_json::from_value(serde_json::json!({
+            "credit_id": id, "date": "2026-06-04", "customer_id": "LEE", "customer_name": "Lee Bell",
+            "amount": amount, "description": "Returned rear light, receipt 747",
+            "sign_off": {"confirmed": true}
+        })).unwrap()
+    }
+
+    #[test]
+    fn a_return_posts_the_credit_and_item_once_even_after_a_failed_attempt() {
+        use crate::record_customer_credit;
+        use bomcad_ledger::StockLedger;
+        let tmp = TempDir::new().unwrap();
+        let ws = credit_workspace(&tmp);
+        let mut request = memo("CM-747", "25");
+        let count = ws.store().latest_seq().unwrap();
+        request.rma_restock = Some(serde_json::from_value(serde_json::json!({
+            "part_id": "RL25", "quantity": "1", "destination": "fg"
+        })).unwrap());
+        let err = record_customer_credit(&ws, request.clone()).unwrap_err();
+        assert!(err.to_string().contains("cost of one RL25"));
+        assert_eq!(ws.store().latest_seq().unwrap(), count);
+
+        request.rma_restock.as_mut().unwrap().unit_cost = Some(dec("12"));
+        let mut exchange = request.clone();
+        exchange.is_warranty_exchange = true;
+        exchange.amount = Decimal::ZERO;
+        exchange.replacement_part_id = Some("OUT-OF-STOCK".into());
+        assert!(record_customer_credit(&ws, exchange).is_err());
+        assert_eq!(ws.store().latest_seq().unwrap(), count);
+
+        record_customer_credit(&ws, request.clone()).unwrap();
+        let posted = ws.store().latest_seq().unwrap();
+        request.amount = dec("25.00");
+        record_customer_credit(&ws, request.clone()).unwrap();
+        request.amount = dec("26");
+        assert!(record_customer_credit(&ws, request).unwrap_err().to_string().contains("already exists"));
+        assert_eq!(ws.store().latest_seq().unwrap(), posted);
+        let stock = StockLedger::project(ws.store(), ws.company()).unwrap();
+        let shelf = stock.positions().find(|p| p.key.part_id.as_str() == "RL25").unwrap();
+        assert_eq!((shelf.on_hand, shelf.total_value()), (dec("1"), dec("12")));
+        let credit = invoice_at(&ws, "CM-747", nd(2026, 6, 4)).unwrap().unwrap();
+        assert_eq!(credit.status, "credit_open");
+        assert_eq!(credit.open_amount, dec("-25"));
+        let text = extract_pdf_text(&render_invoice(&ws, credit).unwrap());
+        for value in ["CREDIT MEMO", "Credit available", "25.00", "RL25", "receipt 747"] {
+            assert!(text.contains(value), "{value}");
+        }
+        for value in ["CREDIT_OPEN", "-25.00", "Balance Due", "Remit payment", "Due Date"] {
+            assert!(!text.contains(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_refund_does_not_leave_credit_available_or_show_as_money_received() {
+        let tmp = TempDir::new().unwrap();
+        let ws = credit_workspace(&tmp);
+        let mut request = memo("CM-REF", "25");
+        request.refund_from_account = Some("1100".into());
+        crate::record_customer_credit(&ws, request.clone()).unwrap();
+        let count = ws.store().latest_seq().unwrap();
+        crate::record_customer_credit(&ws, request).unwrap();
+        assert_eq!(ws.store().latest_seq().unwrap(), count);
+        let credit = invoice_at(&ws, "CM-REF", nd(2026, 6, 4)).unwrap().unwrap();
+        assert_eq!(credit.status, "refunded");
+        assert_eq!(credit.amount_paid, Decimal::ZERO);
+        assert_eq!(credit.open_amount, Decimal::ZERO);
+        assert_eq!(credit.activity[0].kind, ReceivableAction::Refund);
+        let text = extract_pdf_text(&render_invoice(&ws, credit).unwrap());
+        assert!(text.contains("REFUNDED"));
+        assert!(!text.contains("Payments received"));
+    }
+
+    #[test]
+    fn invoice_and_print_distinguish_payment_credit_and_mixed_settlement_by_date() {
+        use crate::{RecordCustomerPaymentRequest, record_customer_credit, record_customer_payment};
+        let tmp = TempDir::new().unwrap();
+        let ws = credit_workspace(&tmp);
+        for id in ["INV-MOW", "INV-TRIM"] {
+            let request: CreateInvoiceRequest = serde_json::from_value(serde_json::json!({
+                "invoice_id": id, "date": "2026-06-01", "due_date": "2026-06-30",
+                "customer_id": "LEE", "customer_name": "Lee Bell",
+                "lines": [{"part_id":"", "description":"Visit 2026-06-01", "quantity":"1",
+                           "unit_price":"85", "is_service":true}],
+                "sign_off": {"confirmed": true}
+            })).unwrap();
+            create_customer_invoice(&ws, request).unwrap();
+        }
+        let mut request = memo("CM-MOW", "85");
+        request.apply_to_invoice_id = Some("INV-MOW".into());
+        request.description = "Duplicate visit".into();
+        let mut too_much = request.clone();
+        too_much.amount = dec("86");
+        let before = ws.store().latest_seq().unwrap();
+        assert!(record_customer_credit(&ws, too_much).is_err());
+        assert_eq!(ws.store().latest_seq().unwrap(), before);
+        record_customer_credit(&ws, request.clone()).unwrap();
+        record_customer_credit(&ws, request.clone()).unwrap();
+        let issued = invoice_at(&ws, "INV-MOW", nd(2026, 6, 3)).unwrap().unwrap();
+        assert!(issued.activity.is_empty());
+        assert_eq!(issued.open_amount, dec("85"));
+        let credited = invoice_at(&ws, "INV-MOW", nd(2026, 6, 4)).unwrap().unwrap();
+        assert_eq!(credited.status, "credited");
+        assert_eq!((credited.amount_paid, credited.amount_credited, credited.open_amount),
+                   (dec("0"), dec("85"), dec("0")));
+        let text = extract_pdf_text(&render_invoice(&ws, credited).unwrap());
+        for value in ["CREDITED", "Credits applied", "CM-MOW", "Payments received"] {
+            assert!(text.contains(value), "{value}");
+        }
+        assert!(!text.contains("PAID"));
+        let credit = invoice_at(&ws, "CM-MOW", nd(2026, 6, 4)).unwrap().unwrap();
+        assert_eq!(credit.status, "applied");
+        let text = extract_pdf_text(&render_invoice(&ws, credit).unwrap());
+        assert!(text.contains("Applied to invoice INV-MOW"));
+
+        let payment: RecordCustomerPaymentRequest = serde_json::from_value(serde_json::json!({
+            "invoice_id": "INV-TRIM", "payment_id": "PAY-20", "date": "2026-06-03",
+            "amount":"20", "deposit_account":"1100", "sign_off":{"confirmed":true}
+        })).unwrap();
+        record_customer_payment(&ws, payment).unwrap();
+        request.credit_id = "CM-TRIM".into();
+        request.apply_to_invoice_id = Some("INV-TRIM".into());
+        request.amount = dec("25");
+        record_customer_credit(&ws, request.clone()).unwrap();
+        request.date = nd(2026, 6, 5);
+        request.amount = dec("40");
+        request.credit_id = "CM-FINAL".into();
+        record_customer_credit(&ws, request).unwrap();
+        let partial = invoice_at(&ws, "INV-TRIM", nd(2026, 6, 4)).unwrap().unwrap();
+        assert_eq!(partial.status, "partial");
+        assert_eq!((partial.amount_paid, partial.amount_credited, partial.open_amount),
+                   (dec("20"), dec("25"), dec("40")));
+        assert_eq!(partial.activity[0].reference, "PAY-20");
+        assert_eq!(partial.activity[1].reference, "CM-TRIM");
+        let text = extract_pdf_text(&render_invoice(&ws, partial).unwrap());
+        assert!(text.contains("40.00") && text.contains("25.00") && text.contains("20.00"));
+        assert!(!text.contains("CM-FINAL"));
+        let settled = invoice_at(&ws, "INV-TRIM", nd(2026, 6, 5)).unwrap().unwrap();
+        assert_eq!(settled.status, "settled");
+        assert_eq!((settled.amount_paid, settled.amount_credited, settled.open_amount),
+                   (dec("20"), dec("65"), dec("0")));
+        let text = extract_pdf_text(&render_invoice(&ws, settled).unwrap());
+        assert!(text.contains("SETTLED") && text.contains("65.00") && text.contains("20.00"));
+        assert!(!text.contains("Remit payment"));
     }
 
     #[test]

@@ -877,7 +877,15 @@ fn sync_account_to_master_store(ws: &BooksWorkspace, acct: &BooksAccount) -> Erp
     let Some(db) = ws.tenant_db() else {
         return Ok(());
     };
-    let input = UpsertAccountInput {
+    let input = account_input(ws, acct);
+    db.with_writer_tx(|tx| {
+        MasterStore::upsert_account(tx, &input)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn account_input(ws: &BooksWorkspace, acct: &BooksAccount) -> UpsertAccountInput {
+    UpsertAccountInput {
         code: acct.code.clone(),
         company: ws.company().clone(),
         name: acct.name.clone(),
@@ -887,11 +895,7 @@ fn sync_account_to_master_store(ws: &BooksWorkspace, acct: &BooksAccount) -> Erp
         tax_line_hint: acct.tax_line_hint.clone(),
         is_control: acct.is_system,
         is_active: acct.active,
-    };
-    db.with_writer_tx(|tx| {
-        MasterStore::upsert_account(tx, &input)?;
-        Ok(())
-    })
+    }
 }
 
 /// Builds a canonical `FinanceEngine` populated with the vault's persisted Chart of Accounts
@@ -946,7 +950,16 @@ pub fn create_account(
     ws: &BooksWorkspace,
     req: impl Into<CreateAccountV2Request>,
 ) -> ErpResult<BooksAccount> {
-    let req = req.into();
+    let (created, event) = prepare_account(ws, req.into())?;
+    ws.store().append(&[event])?;
+    sync_account_to_master_store(ws, &created)?;
+    Ok(created)
+}
+
+pub(crate) fn prepare_account(
+    ws: &BooksWorkspace,
+    req: CreateAccountV2Request,
+) -> ErpResult<(BooksAccount, EventEnvelope)> {
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.accounts.create")?;
@@ -1019,7 +1032,6 @@ pub fn create_account(
         "books.account_created",
         serde_json::to_value(&payload)?,
     );
-    ws.store().append(&[ev])?;
     let created = BooksAccount {
         code,
         name: name_str.to_string(),
@@ -1031,8 +1043,7 @@ pub fn create_account(
         tax_line_hint: req.tax_line_hint,
         balance: Decimal::ZERO,
     };
-    sync_account_to_master_store(ws, &created)?;
-    Ok(created)
+    Ok((created, ev))
 }
 
 /// Renames an existing account while preserving all historical journal entries.

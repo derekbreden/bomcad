@@ -13,7 +13,7 @@ use bomcad_erp_core::{
 };
 use bomcad_finance::{
     AgingBucket, ArCreditRefundRequest, ArReceiptRequest, SubledgerDistributionLine, SubledgerKind,
-    SubledgerSettlementPosting,
+    ReceivableAction, ReceivableActivity, SubledgerSettlementPosting,
 };
 use bomcad_ledger::{
     InventoryClass, LayerDelta, LedgerPolicy, LedgerService, MovementRequest, MovementType,
@@ -468,6 +468,10 @@ pub struct BooksInvoice {
     pub marketplace_facilitator: bool,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub amount_paid: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str")]
+    pub amount_credited: Decimal,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<ReceivableActivity>,
     #[serde(default, with = "rust_decimal::serde::str")]
     pub deposit_credit_applied: Decimal,
 }
@@ -951,10 +955,13 @@ impl From<RecordCustomerCreditRequest> for RecordCustomerCreditV2Request {
     }
 }
 
-/// Extended v3 customer credit / RMA request supporting `$0.00` warranty exchange RMAs
-/// (`is_warranty_exchange: true` with `amount == 0`): quarantines returned units in `1340`,
-/// optionally scraps defective stock or ships a `$0.00` FIFO replacement unit from `1320` FG
-/// directly to `5620 Warranty & RMA Expense`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReturnLocation {
+    pub plant: PlantId,
+    pub storage_location: StorageLocation,
+}
+
+/// A customer credit, with optional returned stock or a no-charge exchange.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordCustomerCreditV3Request {
     pub credit_id: String,
@@ -973,6 +980,8 @@ pub struct RecordCustomerCreditV3Request {
     pub revenue_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rma_restock: Option<RmaRestockInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_location: Option<ReturnLocation>,
     #[serde(
         default,
         alias = "direct_refund_account",
@@ -1013,6 +1022,7 @@ impl From<RecordCustomerCreditV2Request> for RecordCustomerCreditV3Request {
             apply_to_invoice_id: r.apply_to_invoice_id,
             revenue_account: r.revenue_account,
             rma_restock: r.rma_restock,
+            return_location: None,
             refund_from_account: r.refund_from_account,
             is_warranty_exchange: false,
             scrap_returned_unit: false,
@@ -3014,6 +3024,8 @@ pub fn create_customer_invoice_v4(
         ship_to_country,
         marketplace_facilitator: req.marketplace_facilitator,
         amount_paid: deposit_credit,
+        amount_credited: Decimal::ZERO,
+        activity: Vec::new(),
         deposit_credit_applied: deposit_credit,
     })
 }
@@ -3278,701 +3290,8 @@ pub fn record_customer_payment(
     Ok(settled)
 }
 
-/// Records a customer credit memo debiting the originating line's `revenue_account` (never
-/// hardcoded `4000`), optionally applying to an open invoice OR issuing a direct cash refund
-/// (`Dr 1200 / Cr cash_account`), optionally restocking returned RMA units into `1320` FG or
-/// `1340` Quarantine, and supporting `$0.00` warranty exchange RMAs (`is_warranty_exchange: true`
-/// with `grand == 0`, quarantining defective units in `1340` and/or shipping replacements from
-/// `1320` FG to `5620 Warranty & RMA Expense`).
-pub fn record_customer_credit(
-    ws: &BooksWorkspace,
-    req: impl Into<RecordCustomerCreditV3Request>,
-) -> ErpResult<BooksInvoice> {
-    record_customer_credit_v3(ws, req.into())
-}
-
-/// Concrete v3 entry point for JSON/FFI dispatchers.
-pub fn record_customer_credit_v3(
-    ws: &BooksWorkspace,
-    req: RecordCustomerCreditV3Request,
-) -> ErpResult<BooksInvoice> {
-    let actor = req
-        .sign_off
-        .require_confirmed(ws.company(), "books.invoices.credit")?;
-    let credit_id = req.credit_id.trim();
-    let ccy = ws.currency();
-    let sub = round_ccy(req.amount, ccy);
-    let tax = round_ccy(req.tax_amount.unwrap_or(Decimal::ZERO), ccy);
-    let grand = sub + tax;
-    let is_zero_dollar_rma = grand == Decimal::ZERO
-        && (req.is_warranty_exchange || req.rma_restock.is_some() || req.replacement_part_id.is_some());
-    if credit_id.is_empty() || (grand <= Decimal::ZERO && !is_zero_dollar_rma) {
-        return Err(ErpError::Validation(
-            "credit_id and positive amount are required (or is_warranty_exchange / rma_restock for $0.00 warranty RMA)".into(),
-        ));
-    }
-    if is_zero_dollar_rma && req.rma_restock.is_none() && req.replacement_part_id.is_none() {
-        return Err(ErpError::Validation(
-            "$0.00 warranty RMA exchange requires rma_restock and/or replacement_part_id".into(),
-        ));
-    }
-
-    let mut catalog = load_accounts_catalog(ws)?;
-    let target_inv_record = if let Some(ref target_id) = req.apply_to_invoice_id {
-        list_customer_invoices(ws, NaiveDate::MAX)?
-            .invoices
-            .into_iter()
-            .find(|i| i.invoice_id == target_id.trim())
-    } else {
-        None
-    };
-
-    // Resolve originating revenue account(s) — NEVER silently hardcode 4000!
-    let resolved_rev_acct = match req
-        .revenue_account
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(c) => require_active_account(&catalog, c)?.code,
-        None => target_inv_record
-            .as_ref()
-            .map(|inv| inv.revenue_account.clone())
-            .unwrap_or_else(|| AccountCode::from(accounts::PRODUCT_REVENUE)),
-    };
-
-    // Ensure 5620 Warranty & RMA Expense exists when handling a warranty exchange.
-    let warranty_acct = if req.is_warranty_exchange || req.scrap_returned_unit || req.replacement_part_id.is_some() {
-        let code = match req
-            .warranty_expense_account
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(c) => require_active_account(&catalog, c)?.code,
-            None => resolve_account_by_role(
-                ws,
-                AccountRole::WarrantyRma,
-                small_biz_accounts::WARRANTY_RMA_EXPENSE,
-            )?,
-        };
-        if !catalog.contains_key(&code) {
-            create_account(
-                ws,
-                CreateAccountV2Request {
-                    code: code.as_str().to_string(),
-                    name: "Warranty & RMA Expense".to_string(),
-                    account_type: AccountType::Expense,
-                    role: AccountRole::WarrantyRma,
-                    parent_code: None,
-                    tax_line_hint: Some("Schedule C / Form 1120 Warranty & RMA Expense".to_string()),
-                    sign_off: req.sign_off.clone(),
-                },
-            )?;
-            catalog = load_accounts_catalog(ws)?;
-        }
-        Some(code)
-    } else {
-        None
-    };
-
-    let desc = if req.description.trim().is_empty() {
-        if is_zero_dollar_rma {
-            format!("Warranty RMA exchange {credit_id}")
-        } else {
-            format!("Customer credit {credit_id}")
-        }
-    } else {
-        req.description.trim().to_string()
-    };
-
-    let engine = build_finance_engine(ws)?;
-    let mut primary_je_id = String::new();
-    let mut settled_via_refund_or_apply = is_zero_dollar_rma;
-
-    if grand > Decimal::ZERO {
-        let credit_inv = TaxInvoice {
-            invoice_id: credit_id.to_string(),
-            company: ws.company().clone(),
-            series: "CRN".to_string(),
-            folio: credit_id.to_string(),
-            kind: InvoiceKind::CreditNote,
-            issue_datetime: date_to_utc(req.date),
-            due_date: req.date,
-            currency: ccy,
-            fx_rate_to_functional: Decimal::ONE,
-            seller: company_party_info(ws),
-            buyer: PartyTaxInfo {
-                legal_name: req.customer_name.trim().to_string(),
-                tax_id: req.customer_id.trim().to_string(),
-                country_iso2: "US".to_string(),
-                postal_code: String::new(),
-                state: String::new(),
-                city: String::new(),
-                street: String::new(),
-                tax_regime: None,
-                email: None,
-                electronic_address: None,
-                electronic_scheme: None,
-                exemption_certificate: None,
-            },
-            payment_terms: "Credit".to_string(),
-            payment_method: "AR".to_string(),
-            payment_form: "credit".to_string(),
-            buyer_reference: None,
-            export_code: None,
-            lines: vec![TaxInvoiceLine {
-                line_no: 1,
-                part_id: PartId::new(""),
-                description: desc.clone(),
-                quantity: Decimal::ONE,
-                unit: Unit::Ea,
-                unit_price: sub,
-                line_total: sub,
-                commodity_code: None,
-                tax_category: "TAXABLE".to_string(),
-                tax_rate: Decimal::ZERO,
-                tax_amount: tax,
-                withholding_rate: Decimal::ZERO,
-                withholding_amount: Decimal::ZERO,
-            }],
-            subtotal: sub,
-            tax_total: tax,
-            withholding_total: Decimal::ZERO,
-            grand_total: grand,
-            reference_po: None,
-            reference_so: None,
-            wbs_id: None,
-            partner_company: None,
-        };
-
-        let multi_rev_dist: Option<Vec<SubledgerDistributionLine>> = if req.revenue_account.is_none()
-            && let Some(ref orig_inv) = target_inv_record
-            && !orig_inv.line_details.is_empty()
-        {
-            let mut by_acct: BTreeMap<AccountCode, Decimal> = BTreeMap::new();
-            for l in &orig_inv.line_details {
-                let lt = round_ccy(l.quantity * l.unit_price, ccy);
-                if lt > Decimal::ZERO {
-                    let code = match l.revenue_account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(c) => AccountCode::from(c),
-                        None if l.is_service => AccountCode::from(small_biz_accounts::SERVICE_REVENUE),
-                        None => orig_inv.revenue_account.clone(),
-                    };
-                    *by_acct.entry(code).or_insert(Decimal::ZERO) += lt;
-                }
-            }
-            if by_acct.len() > 1 {
-                let total_rev: Decimal = by_acct.values().copied().sum();
-                if total_rev > Decimal::ZERO {
-                    let entries: Vec<(AccountCode, Decimal)> = by_acct.into_iter().collect();
-                    let mut used = Decimal::ZERO;
-                    let last = entries.len() - 1;
-                    let mut dist = Vec::with_capacity(entries.len());
-                    for (idx, (acct, orig_amt)) in entries.into_iter().enumerate() {
-                        let share = if idx == last {
-                            sub - used
-                        } else {
-                            round_ccy(sub * orig_amt / total_rev, ccy)
-                        };
-                        used += share;
-                        if share > Decimal::ZERO {
-                            dist.push(SubledgerDistributionLine {
-                                account: acct,
-                                is_debit: false, // flipped automatically to debit by CreditNote kind
-                                amount: share,
-                                memo: desc.clone(),
-                                dimensions: None,
-                                part_id: None,
-                                lot_id: None,
-                            });
-                        }
-                    }
-                    if !dist.is_empty() { Some(dist) } else { None }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let posted = if let Some(dist) = multi_rev_dist {
-            engine.post_ar_invoice_with_lines(ws.store(), &actor, &credit_inv, ccy, dist)?
-        } else {
-            engine.post_ar_invoice(
-                ws.store(),
-                &actor,
-                &credit_inv,
-                ccy,
-                Some(resolved_rev_acct.clone()),
-            )?
-        };
-        primary_je_id = posted.journal.entry.id;
-
-        if let Some(ref target_inv) = req.apply_to_invoice_id {
-            engine.apply_credit_note(
-                ws.store(),
-                &actor,
-                SubledgerKind::Ar,
-                ws.company(),
-                credit_id,
-                target_inv.trim(),
-                grand,
-                req.date,
-            )?;
-            settled_via_refund_or_apply = true;
-        } else if let Some(ref refund_acct_str) = req
-            .refund_from_account
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let refund_acct = require_active_account(&catalog, refund_acct_str)?.code;
-            engine.post_ar_credit_refund(
-                ws.store(),
-                &actor,
-                &ArCreditRefundRequest {
-                    refund_id: format!("REF-{credit_id}"),
-                    company: ws.company().clone(),
-                    credit_note_id: credit_id.to_string(),
-                    refund_date: req.date,
-                    amount: grand,
-                    currency: ccy,
-                    cash_account: Some(refund_acct),
-                    reference: format!("Cash refund for {credit_id}"),
-                },
-            )?;
-            settled_via_refund_or_apply = true;
-        }
-    }
-
-    // Optional RMA inventory restock (`1320` FG or `1340` Quarantine) with exact FIFO COGS / Warranty offset.
-    if let Some(ref rma) = req.rma_restock {
-        let part_str = rma.part_id.trim();
-        if part_str.is_empty() || rma.quantity <= Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "rma_restock requires non-empty part_id and positive quantity".into(),
-            ));
-        }
-        let part_id = PartId::new(part_str);
-        let dest_lower = rma.destination.trim().to_ascii_lowercase();
-        let bucket = match dest_lower.as_str() {
-            "quarantine" | "1340" | "qa" | "qa_hold" | "scrap" => StockBucket::Quarantine,
-            "fg" | "1320" | "unrestricted" if !req.is_warranty_exchange => StockBucket::Unrestricted,
-            "" if req.is_warranty_exchange => StockBucket::Quarantine,
-            _ if req.is_warranty_exchange && dest_lower == "fg" => StockBucket::Unrestricted,
-            _ => StockBucket::Unrestricted,
-        };
-        let inv_acct = bucket.inventory_account(InventoryClass::FinishedGoods);
-
-        // Determine exact FIFO COGS unit cost from explicit override, shipment, or historical 601 event.
-        let ship_id_opt = rma
-            .shipment_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| target_inv_record.as_ref().and_then(|inv| inv.shipment_id.clone()));
-
-        let unit_cost = if let Some(uc) = rma.unit_cost {
-            UnitCost::new(uc, ccy).amount()
-        } else if let Some(ref sid) = ship_id_opt
-            && let Some(ship) = list_shipments(ws)?
-                .into_iter()
-                .find(|s| s.shipment_id == *sid)
-            && ship.units_shipped > Decimal::ZERO
-        {
-            UnitCost::from_total_and_qty(ship.total_cogs, ship.units_shipped, ccy)?.amount()
-        } else {
-            // Fall back to latest SalesDelivery (601) stock event for this part.
-            let stock_events = ws.store().query(&EventFilter {
-                company: Some(ws.company().clone()),
-                aggregate_type: Some("stock".to_string()),
-                ..Default::default()
-            })?;
-            let found_uc = stock_events
-                .into_iter()
-                .rev()
-                .filter_map(|ev| serde_json::from_value::<StockEventPayload>(ev.payload).ok())
-                .find(|p| {
-                    p.movement_type == MovementType::SalesDelivery
-                        && p.part_id == part_id
-                        && p.base_qty > Decimal::ZERO
-                })
-                .and_then(|p| UnitCost::from_total_and_qty(p.total_value, p.base_qty, ccy).ok())
-                .map(|u| u.amount());
-            found_uc.ok_or_else(|| {
-                ErpError::Validation(format!(
-                    "rma_restock for '{}' requires unit_cost or a prior shipment to determine exact FIFO COGS",
-                    part_str
-                ))
-            })?
-        };
-
-        let restock_val = round_ccy(rma.quantity * unit_cost, ccy);
-        if restock_val > Decimal::ZERO {
-            let rma_je_id = format!("RMA-{credit_id}");
-            if find_existing_journal(ws, &rma_je_id)?.is_none() {
-                let dest_key = StockKey::new(
-                    ws.company().clone(),
-                    PlantId::new(DEFAULT_PLANT),
-                    StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-                    part_id.clone(),
-                    bucket.clone(),
-                    rma.lot_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(LotId::new),
-                    rma.serial_no
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(SerialNo::new),
-                );
-                let occurred = date_to_utc(req.date);
-                let stock_ev_id = bomcad_erp_core::EventId::now();
-                let layer_id = format!("RMA:{credit_id}:{stock_ev_id}");
-                let layer_delta = LayerDelta {
-                    stock_key: dest_key.clone(),
-                    layer_id: layer_id.clone(),
-                    received_at: occurred,
-                    source_event_id: stock_ev_id,
-                    unit_cost,
-                    qty_delta: rma.quantity,
-                    value_delta: restock_val,
-                    currency: ccy,
-                    base_unit: Unit::Ea,
-                    inventory_class: InventoryClass::FinishedGoods,
-                    valuation_method: ValuationMethod::Fifo,
-                };
-                let stock_payload = StockEventPayload {
-                    movement_type: MovementType::CycleCountAdjustment,
-                    sap_code: "651".to_string(),
-                    part_id: part_id.clone(),
-                    posting_date: req.date,
-                    reference: format!("RMA:{credit_id}"),
-                    base_unit: Unit::Ea,
-                    base_qty: rma.quantity,
-                    tx_qty: Qty::new(rma.quantity, Unit::Ea),
-                    currency: ccy,
-                    valuation_method: ValuationMethod::Fifo,
-                    inventory_class: InventoryClass::FinishedGoods,
-                    total_value: restock_val,
-                    variance_account: None,
-                    variance_amount: None,
-                    source_key: None,
-                    dest_key: Some(dest_key.clone()),
-                    lot_id: dest_key.lot_id.clone(),
-                    serial_no: dest_key.serial_no.clone(),
-                    order_id: None,
-                    wbs_id: None,
-                    partner_company: None,
-                    wip_delta: Decimal::ZERO,
-                    layer_deltas: vec![layer_delta],
-                    reservation_deltas: Vec::new(),
-                    reason: Some(format!("Customer RMA restock for {credit_id}")),
-                    journal_event_id: None,
-                    paired_event_id: None,
-                };
-                let mut stock_ev = EventEnvelope::new(
-                    ws.company().clone(),
-                    Some(PlantId::new(DEFAULT_PLANT)),
-                    &actor.id,
-                    BOOKS_WRITER_ID,
-                    "stock",
-                    format!("RMA-{credit_id}"),
-                    "stock.rma_restocked",
-                    serde_json::Value::Null,
-                )
-                .with_occurred_at(occurred);
-                stock_ev.id = stock_ev_id;
-
-                let credit_acct = if req.is_warranty_exchange {
-                    warranty_acct
-                        .clone()
-                        .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE))
-                } else {
-                    AccountCode::from(accounts::COGS)
-                };
-                let rma_je = JournalEntry {
-                    id: rma_je_id.clone(),
-                    company: ws.company().clone(),
-                    posting_date: req.date,
-                    document_date: req.date,
-                    period: FiscalPeriod::from_date(req.date),
-                    reference: format!("RMA:{credit_id}"),
-                    source_event_id: Some(stock_ev_id),
-                    reverses_entry_id: None,
-                    lines: vec![
-                        JournalLine::debit(
-                            inv_acct.clone(),
-                            restock_val,
-                            ccy,
-                            format!("RMA 651 restock ({}) for {credit_id}", part_id.as_str()),
-                        )
-                        .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
-                        JournalLine::credit(
-                            credit_acct,
-                            restock_val,
-                            ccy,
-                            format!("RMA 651 FIFO offset for {credit_id}"),
-                        )
-                        .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
-                    ],
-                    posted_by: actor.id.clone(),
-                };
-                let (_posted_rma, rma_je_ev) = engine.prepare_journal(ws.store(), &actor, rma_je)?;
-                let mut stock_payload = stock_payload;
-                stock_payload.journal_event_id = Some(rma_je_ev.id);
-                stock_ev.payload = serde_json::to_value(&stock_payload)?;
-                let mut rma_events = vec![stock_ev, rma_je_ev];
-
-                if req.scrap_returned_unit || dest_lower == "scrap" {
-                    let scrap_ev_id = bomcad_erp_core::EventId::now();
-                    let scrap_layer = LayerDelta {
-                        stock_key: dest_key.clone(),
-                        layer_id,
-                        received_at: occurred,
-                        source_event_id: scrap_ev_id,
-                        unit_cost,
-                        qty_delta: -rma.quantity,
-                        value_delta: -restock_val,
-                        currency: ccy,
-                        base_unit: Unit::Ea,
-                        inventory_class: InventoryClass::FinishedGoods,
-                        valuation_method: ValuationMethod::Fifo,
-                    };
-                    let mut scrap_payload = StockEventPayload {
-                        movement_type: MovementType::Scrap,
-                        sap_code: "551".to_string(),
-                        part_id: part_id.clone(),
-                        posting_date: req.date,
-                        reference: format!("RMA-SCRAP:{credit_id}"),
-                        base_unit: Unit::Ea,
-                        base_qty: rma.quantity,
-                        tx_qty: Qty::new(rma.quantity, Unit::Ea),
-                        currency: ccy,
-                        valuation_method: ValuationMethod::Fifo,
-                        inventory_class: InventoryClass::FinishedGoods,
-                        total_value: restock_val,
-                        variance_account: None,
-                        variance_amount: None,
-                        source_key: Some(dest_key.clone()),
-                        dest_key: None,
-                        lot_id: dest_key.lot_id.clone(),
-                        serial_no: dest_key.serial_no.clone(),
-                        order_id: None,
-                        wbs_id: None,
-                        partner_company: None,
-                        wip_delta: Decimal::ZERO,
-                        layer_deltas: vec![scrap_layer],
-                        reservation_deltas: Vec::new(),
-                        reason: Some(format!("Warranty RMA defective unit write-off ({credit_id})")),
-                        journal_event_id: None,
-                        paired_event_id: None,
-                    };
-                    let mut scrap_ev = EventEnvelope::new(
-                        ws.company().clone(),
-                        Some(PlantId::new(DEFAULT_PLANT)),
-                        &actor.id,
-                        BOOKS_WRITER_ID,
-                        "stock",
-                        format!("RMA-SCRAP-{credit_id}"),
-                        "stock.rma_scrapped",
-                        serde_json::Value::Null,
-                    )
-                    .with_occurred_at(occurred);
-                    scrap_ev.id = scrap_ev_id;
-
-                    let w_acct = warranty_acct
-                        .clone()
-                        .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE));
-                    let scrap_je = JournalEntry {
-                        id: format!("RMA-SCRAP-{credit_id}"),
-                        company: ws.company().clone(),
-                        posting_date: req.date,
-                        document_date: req.date,
-                        period: FiscalPeriod::from_date(req.date),
-                        reference: format!("RMA-SCRAP:{credit_id}"),
-                        source_event_id: Some(scrap_ev_id),
-                        reverses_entry_id: None,
-                        lines: vec![
-                            JournalLine::debit(
-                                w_acct,
-                                restock_val,
-                                ccy,
-                                format!("Warranty RMA scrap write-off ({}) for {credit_id}", part_id.as_str()),
-                            )
-                            .with_part(Some(part_id.clone()), dest_key.lot_id.clone()),
-                            JournalLine::credit(
-                                inv_acct,
-                                restock_val,
-                                ccy,
-                                format!("Relieve quarantined RMA unit for {credit_id}"),
-                            )
-                            .with_part(Some(part_id), dest_key.lot_id),
-                        ],
-                        posted_by: actor.id.clone(),
-                    };
-                    let (_posted_scrap, scrap_je_ev) =
-                        engine.prepare_journal(ws.store(), &actor, scrap_je)?;
-                    scrap_payload.journal_event_id = Some(scrap_je_ev.id);
-                    scrap_ev.payload = serde_json::to_value(&scrap_payload)?;
-                    rma_events.push(scrap_ev);
-                    rma_events.push(scrap_je_ev);
-                }
-
-                ws.store().append(&rma_events)?;
-            }
-            if primary_je_id.is_empty() {
-                primary_je_id = rma_je_id;
-            }
-        }
-    }
-
-    // Optional $0 warranty replacement shipment from 1320 FG -> 5620 Warranty & RMA Expense.
-    if let Some(ref repl_part_raw) = req
-        .replacement_part_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let repl_qty = req.replacement_quantity.unwrap_or(Decimal::ONE);
-        if repl_qty <= Decimal::ZERO {
-            return Err(ErpError::Validation(
-                "replacement_quantity must be positive".into(),
-            ));
-        }
-        let repl_je_id = format!("RMA-REPL-{credit_id}");
-        if find_existing_journal(ws, &repl_je_id)?.is_none() {
-            let repl_part = PartId::new(*repl_part_raw);
-            let policy = LedgerPolicy::new(ccy)
-                .with_writer(BOOKS_WRITER_ID)
-                .with_part(PartValuationConfig::new(
-                    repl_part.clone(),
-                    Unit::Ea,
-                    ValuationMethod::Fifo,
-                    InventoryClass::FinishedGoods,
-                    ccy,
-                ));
-            let mut deliv = MovementRequest::sales_delivery(
-                ws.company().clone(),
-                PlantId::new(DEFAULT_PLANT),
-                StorageLocation::new(DEFAULT_STORAGE_LOCATION),
-                repl_part.clone(),
-                Qty::new(repl_qty, Unit::Ea),
-                req.date,
-                format!("RMA-REPL:{credit_id}"),
-            );
-            deliv.lot_id = req
-                .replacement_lot_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(LotId::new);
-            deliv.serial_no = req
-                .replacement_serial_no
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(SerialNo::new);
-            let res = LedgerService::post_movement(ws.store(), &actor, &policy, deliv)?;
-            let repl_cost = round_ccy(res.total_value.amount, ccy);
-            if repl_cost > Decimal::ZERO {
-                let w_acct = warranty_acct
-                    .clone()
-                    .unwrap_or_else(|| AccountCode::from(small_biz_accounts::WARRANTY_RMA_EXPENSE));
-                let reclass = JournalEntry {
-                    id: repl_je_id.clone(),
-                    company: ws.company().clone(),
-                    posting_date: req.date,
-                    document_date: req.date,
-                    period: FiscalPeriod::from_date(req.date),
-                    reference: format!("RMA-REPL:{credit_id}"),
-                    source_event_id: None,
-                    reverses_entry_id: None,
-                    lines: vec![
-                        JournalLine::debit(
-                            w_acct,
-                            repl_cost,
-                            ccy,
-                            format!(
-                                "Warranty replacement shipment ({}) for {credit_id}",
-                                repl_part.as_str()
-                            ),
-                        )
-                        .with_part(Some(repl_part.clone()), None),
-                        JournalLine::credit(
-                            accounts::COGS,
-                            repl_cost,
-                            ccy,
-                            format!("Reclassify warranty replacement COGS for {credit_id}"),
-                        )
-                        .with_part(Some(repl_part), None),
-                    ],
-                    posted_by: actor.id.clone(),
-                };
-                engine.post_journal(ws.store(), &actor, reclass)?;
-            }
-        }
-        if primary_je_id.is_empty() {
-            primary_je_id = repl_je_id;
-        }
-    }
-
-    Ok(BooksInvoice {
-        invoice_id: credit_id.to_string(),
-        date: req.date,
-        due_date: req.date,
-        customer_id: req.customer_id.trim().to_string(),
-        customer_name: req.customer_name.trim().to_string(),
-        shipment_id: None,
-        estimate_id: None,
-        revenue_account: resolved_rev_acct,
-        lines: vec![],
-        subtotal: -sub,
-        tax_amount: -tax,
-        tax_note: if is_zero_dollar_rma {
-            "Warranty RMA exchange ($0.00)".to_string()
-        } else {
-            "Customer credit memo".to_string()
-        },
-        grand_total: -grand,
-        open_amount: if settled_via_refund_or_apply {
-            Decimal::ZERO
-        } else {
-            -grand
-        },
-        status: if is_zero_dollar_rma {
-            "warranty_exchange".to_string()
-        } else if req.apply_to_invoice_id.is_some() {
-            "applied".to_string()
-        } else if req.refund_from_account.is_some() {
-            "refunded".to_string()
-        } else {
-            "credit_open".to_string()
-        },
-        days_past_due: 0,
-        aging_bucket: AgingBucket::Current,
-        journal_entry_id: primary_je_id,
-        payment_link_url: None,
-        customer_po: None,
-        line_details: Vec::new(),
-        gross_revenue: -sub,
-        total_deductions: Decimal::ZERO,
-        ship_to_street: None,
-        ship_to_city: None,
-        ship_to_state: None,
-        ship_to_postal_code: None,
-        ship_to_country: None,
-        marketplace_facilitator: false,
-        amount_paid: Decimal::ZERO,
-        deposit_credit_applied: Decimal::ZERO,
-    })
-}
+mod credits;
+pub use credits::{record_customer_credit, record_customer_credit_v3};
 
 /// Dedicated `$0.00` warranty RMA exchange entry point (`books.rma.warranty_exchange`).
 pub fn record_warranty_rma_exchange(
@@ -3997,6 +3316,7 @@ pub fn record_warranty_rma_exchange(
             apply_to_invoice_id: req.original_invoice_id,
             revenue_account: None,
             rma_restock: req.rma_restock,
+            return_location: None,
             refund_from_account: None,
             is_warranty_exchange: true,
             scrap_returned_unit: req.scrap_returned_unit,
@@ -4772,14 +4092,34 @@ pub fn record_processor_payout(
     Ok(result)
 }
 
+fn activity_sum(activity: &[ReceivableActivity], kind: ReceivableAction) -> Decimal {
+    activity.iter().filter(|e| e.kind == kind).map(|e| e.amount).sum()
+}
+
+fn document_status(item: &bomcad_finance::OpenItem, activity: &[ReceivableActivity]) -> &'static str {
+    if item.original_amount < Decimal::ZERO {
+        if !item.open_amount.is_zero() { "credit_open" }
+        else if activity.iter().any(|e| e.kind == ReceivableAction::Refund) { "refunded" }
+        else { "applied" }
+    } else if item.open_amount.is_zero() {
+        match activity_sum(activity, ReceivableAction::Credit) {
+            n if n.is_zero() => "paid",
+            n if n == item.original_amount => "credited",
+            _ => "settled",
+        }
+    } else if item.days_past_due > 0 { "overdue" }
+    else if item.open_amount < item.original_amount { "partial" }
+    else { "open" }
+}
+
 /// Lists all customer invoices with live open/overdue aging verified against GL `1200`.
 pub fn list_customer_invoices(
     ws: &BooksWorkspace,
     as_of: NaiveDate,
 ) -> ErpResult<CustomerInvoicesReport> {
     let engine = build_finance_engine(ws)?;
-    let open_items = engine.open_ar_items(ws.store(), ws.company(), as_of)?;
-    let open_map: BTreeMap<String, _> = open_items
+    let mut ledger = engine.receivables(ws.store(), ws.company(), as_of)?;
+    let open_map: BTreeMap<String, _> = ledger.items
         .into_iter()
         .map(|i| (i.invoice_id.clone(), i))
         .collect();
@@ -4799,7 +4139,6 @@ pub fn list_customer_invoices(
     let meta_events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_invoice".to_string()),
-        event_type: Some("books.invoice_recorded".to_string()),
         ..Default::default()
     })?;
 
@@ -4809,24 +4148,32 @@ pub fn list_customer_invoices(
     let mut total_overdue = Decimal::ZERO;
 
     for ev in meta_events {
+        if ev.event_type == "books.credit_recorded" {
+            let mut memo = serde_json::from_value::<credits::IssuedCredit>(ev.payload)?.invoice;
+            if memo.date > as_of { continue; }
+            if memo.status != "warranty_exchange" {
+                let Some(item) = open_map.get(&memo.invoice_id) else { continue; };
+                memo.open_amount = item.open_amount;
+                memo.activity = ledger.activity.remove(&memo.invoice_id).unwrap_or_default();
+                memo.status = document_status(item, &memo.activity).into();
+            }
+            total_open += memo.open_amount;
+            seen.insert(memo.invoice_id.clone());
+            invoices.push(memo);
+            continue;
+        }
+        if ev.event_type != "books.invoice_recorded" { continue; }
         let m: InvoiceMetaPayload = serde_json::from_value(ev.payload)?;
         if m.date > as_of {
             continue;
         }
         seen.insert(m.invoice_id.clone());
-        let (open_amt, days_past, bucket, status) = match open_map.get(&m.invoice_id) {
-            Some(it) => {
-                let st = if it.days_past_due > 0 {
-                    "overdue"
-                } else if it.open_amount < m.grand_total {
-                    "partial"
-                } else {
-                    "open"
-                };
-                (it.open_amount, it.days_past_due, it.bucket, st.to_string())
-            }
-            None => (Decimal::ZERO, 0, AgingBucket::Current, "paid".to_string()),
-        };
+        let Some(item) = open_map.get(&m.invoice_id) else { continue; };
+        let activity = ledger.activity.remove(&m.invoice_id).unwrap_or_default();
+        let open_amt = item.open_amount;
+        let days_past = if open_amt.is_zero() { 0 } else { item.days_past_due };
+        let bucket = if open_amt.is_zero() { AgingBucket::Current } else { item.bucket };
+        let status = document_status(item, &activity).to_owned();
         total_open += open_amt;
         if days_past > 0 && open_amt > Decimal::ZERO {
             total_overdue += open_amt;
@@ -4875,7 +4222,9 @@ pub fn list_customer_invoices(
             ship_to_postal_code: m.ship_to_postal_code,
             ship_to_country: m.ship_to_country,
             marketplace_facilitator: m.marketplace_facilitator,
-            amount_paid: round_ccy((m.grand_total - open_amt).max(Decimal::ZERO), ws.currency()),
+            amount_paid: activity_sum(&activity, ReceivableAction::Payment),
+            amount_credited: activity_sum(&activity, ReceivableAction::Credit),
+            activity,
             deposit_credit_applied: m.deposit_credit_applied,
         });
     }
@@ -4888,7 +4237,9 @@ pub fn list_customer_invoices(
         if it.days_past_due > 0 && it.open_amount > Decimal::ZERO {
             total_overdue += it.open_amount;
         }
+        let activity = ledger.activity.remove(&id).unwrap_or_default();
         invoices.push(BooksInvoice {
+            status: document_status(&it, &activity).into(),
             invoice_id: it.invoice_id.clone(),
             date: it.issue_date,
             due_date: it.due_date,
@@ -4903,13 +4254,6 @@ pub fn list_customer_invoices(
             tax_note: String::new(),
             grand_total: it.original_amount,
             open_amount: it.open_amount,
-            status: if it.open_amount < Decimal::ZERO {
-                "credit_open".to_string()
-            } else if it.days_past_due > 0 {
-                "overdue".to_string()
-            } else {
-                "open".to_string()
-            },
             days_past_due: it.days_past_due,
             aging_bucket: it.bucket,
             journal_entry_id: it.journal_entry_id,
@@ -4924,10 +4268,9 @@ pub fn list_customer_invoices(
             ship_to_postal_code: None,
             ship_to_country: None,
             marketplace_facilitator: false,
-            amount_paid: round_ccy(
-                (it.original_amount - it.open_amount).max(Decimal::ZERO),
-                ws.currency(),
-            ),
+            amount_paid: activity_sum(&activity, ReceivableAction::Payment),
+            amount_credited: activity_sum(&activity, ReceivableAction::Credit),
+            activity,
             deposit_credit_applied: Decimal::ZERO,
         });
     }
