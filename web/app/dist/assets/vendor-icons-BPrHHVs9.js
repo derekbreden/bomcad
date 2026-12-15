@@ -1,4 +1,4 @@
-import{r as y}from"./vendor-tanstack-GES8K-Rp.js";/**
+import{r as y}from"./vendor-tanstack-CDtbg992.js";/**
  * @license lucide-react v0.511.0 - ISC
  *
  * This source code is licensed under the ISC license.
