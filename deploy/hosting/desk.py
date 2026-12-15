@@ -20,7 +20,7 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 from billing import billing, stripe
-from workspace import STUDIOS
+from workspace import STARTS, start_name, start_query
 
 ADDRESS = "derekbreden+bomcad@gmail.com"
 MAIL = "https://mail.google.com/mail/u/0/#search/"
@@ -41,6 +41,8 @@ def connect(root):
           replied INTEGER, release TEXT, reached INTEGER, confirmed INTEGER, follow_up INTEGER);
         CREATE TABLE IF NOT EXISTS outreach(
           request INTEGER PRIMARY KEY, invited INTEGER, asked INTEGER);
+        CREATE TABLE IF NOT EXISTS tickets(
+          request INTEGER PRIMARY KEY, issue_key TEXT UNIQUE NOT NULL, checkpoint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS mail(
           message_id TEXT PRIMARY KEY, request INTEGER NOT NULL);
     """)
@@ -56,8 +58,12 @@ def add_company(db, domain, owner):
 
 
 def studio_id(screen):
-    key = (screen or "").split(" / ", 1)[0].lower()
-    return key if key in STUDIOS else None
+    studio, _, page = (screen or "").partition(" / ")
+    for label in (page, studio):
+        for key, task in STARTS.items():
+            if label.casefold() in (start_name(key).casefold(), task["label"].casefold()):
+                return key
+    return None
 
 
 def receive(db, headers):
@@ -89,13 +95,13 @@ def receive(db, headers):
                                 WHERE m.message_id=? AND r.sender=?""", (ref, sender)).fetchone()
         if request:
             number = request[0]
-            db.execute("UPDATE request SET follow_up=? WHERE id=?", (opened, number))
+            db.execute("UPDATE request SET follow_up=?,confirmed=NULL WHERE id=?", (opened, number))
             break
     else:
         screen, version = reported.groups() if reported else (None, None)
         if subject.startswith("Hosted Bomcad · "):
             studio = studio_id(subject.removeprefix("Hosted Bomcad · "))
-            screen = STUDIOS.get(studio)
+            screen = start_name(studio) if studio else None
         number = db.execute("""INSERT INTO request(sender,subject,message_id,opened,screen,reported)
                                VALUES(?,?,?,?,?,?)""",
                             (sender, subject, mid, opened, screen, version)).lastrowid
@@ -141,15 +147,15 @@ def invite(db, number, domain, studio=None, operator=subprocess.check_output):
     if company["first_day"]:
         raise ValueError("This team has signed in. For account recovery, verify the address on the host.")
     key = studio or studio_id(row["screen"])
-    if key not in STUDIOS:
+    if key not in STARTS:
         raise ValueError("Choose the first studio with --studio")
     command = remote(domain, "invite", company["owner"], "--studio", key)
     link = operator(command, text=True).strip()
-    expected = f"https://{domain}/?studio={key}#access="
+    expected = f"https://{domain}/{start_query(key)}#access="
     if not link.startswith(expected) or not re.fullmatch(r"[A-Za-z0-9_-]+", link[len(expected):]):
         raise ValueError("No matching invitation returned. Check the company address and the host tools.")
     with db:
-        db.execute("UPDATE request SET domain=?,screen=? WHERE id=?", (domain, STUDIOS[key], number))
+        db.execute("UPDATE request SET domain=?,screen=? WHERE id=?", (domain, start_name(key), number))
         db.execute("""INSERT INTO outreach(request,invited) VALUES(?,?)
                       ON CONFLICT(request) DO UPDATE SET invited=excluded.invited""", (number, int(time.time())))
     return link
@@ -248,11 +254,12 @@ def sample_link(screen):
     key = studio_id(screen)
     if not key:
         return ""
-    return f'<a href="https://bomcad.com/try/?studio={key}" rel="noreferrer" target="_blank">Try {STUDIOS[key]} ↗</a>'
+    return f'<a href="https://bomcad.com/try/{escape(start_query(key))}" rel="noreferrer" target="_blank">Try {start_name(key)} ↗</a>'
 
 
 def render(db, root, sample=False):
-    requests = db.execute("""SELECT r.*,o.invited,o.asked,c.first_day FROM request r
+    requests = db.execute("""SELECT r.*,o.invited,o.asked,c.first_day,t.issue_key FROM request r
+                            LEFT JOIN tickets t ON t.request=r.id
                             LEFT JOIN outreach o ON o.request=r.id LEFT JOIN company c ON c.domain=r.domain
                             ORDER BY follow_up IS NULL,confirmed IS NOT NULL,replied IS NOT NULL,opened""").fetchall()
     companies = db.execute("""SELECT c.*,(SELECT r.id FROM request r JOIN outreach o ON r.id=o.request
@@ -273,6 +280,7 @@ def render(db, root, sample=False):
         state = next_step(row, now)
         if state != "Confirmed":
             open_count += 1
+        number = escape(row["issue_key"]) + " · " if row["issue_key"] else ""
         timing = [when(row["opened"])]
         if row["replied"]:
             timing.append("First reply in " + interval(row["opened"], row["replied"]))
@@ -305,7 +313,7 @@ def render(db, root, sample=False):
         title = escape(row["subject"]) + target
         hue = "green" if state == "Confirmed" else "quiet" if state in ("Waiting for customer", "Invitation created") else ""
         cards.append(f"""<article id="request-{row['id']}"><div>
-            <small>#{row['id']} &nbsp; {escape(row['sender'])}</small>
+            <small>{number}#{row['id']} &nbsp; {escape(row['sender'])}</small>
             <h3>{title}</h3><p>{' &nbsp; · &nbsp; '.join(timing)}</p><nav>{''.join(links)}</nav></div>
             <b class="{hue}">{state}</b></article>""")
     servers = []
@@ -335,6 +343,9 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    board = commands.add_parser("tickets", help="Link the inbox to our local support company")
+    board.add_argument("--open", action="store_true", help="Open in Chrome and keep the board in sync")
+    board.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[2] / "target/release/bomcad")
     commands.add_parser("show")
     commands.add_parser("mail")
     commands.add_parser("receive").add_argument("messages", type=Path, nargs="+")
@@ -345,7 +356,7 @@ def main():
     trial = commands.add_parser("invite", help="Create a private owner link for a conversation")
     trial.add_argument("number", type=int)
     trial.add_argument("domain")
-    trial.add_argument("--studio", choices=STUDIOS)
+    trial.add_argument("--studio", choices=STARTS)
     for action in ("reply", "ship", "ask", "confirm"):
         cmd = commands.add_parser(action)
         cmd.add_argument("number", type=int)
@@ -358,6 +369,9 @@ def main():
         cmd.add_argument("--live", action="store_true")
     args = parser.parse_args()
     db = connect(ROOT)
+    if args.action == "tickets":
+        import tickets
+        return tickets.run(db, ROOT, args, render)
     if args.action == "add":
         add_company(db, args.domain, args.owner)
     elif args.action == "receive":

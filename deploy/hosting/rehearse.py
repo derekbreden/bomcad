@@ -7,87 +7,16 @@ import json
 import os
 from pathlib import Path
 import secrets
-import socket
 import sqlite3
-import subprocess
 import tempfile
-import time
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 import workspace
+from local_server import serve
 
 OWNER = "owner@example.org"
 REP = "sales@example.org"
 PASSWORD = secrets.token_urlsafe(24)
 COMPANY = "/tenants/midwest"
-
-
-class Client:
-    def __init__(self, port):
-        self.base = f"http://127.0.0.1:{port}/api"
-        self.cookie = ""
-
-    def request(self, route, body=None, *, reject=False):
-        binary = isinstance(body, bytes)
-        headers = {"Content-Type": "application/gzip" if binary else "application/json"}
-        if self.cookie:
-            headers["Cookie"] = self.cookie
-        if body is not None and not binary:
-            body = json.dumps(body).encode()
-        try:
-            with urlopen(Request(self.base + route, body, headers), timeout=45) as response:
-                if reject:
-                    raise AssertionError(f"{route} should have been refused")
-                cookie = response.headers.get("Set-Cookie")
-                if cookie:
-                    self.cookie = cookie.split(";")[0]
-                return response.read() if route.endswith("/backup") else json.load(response)["data"]
-        except HTTPError as exc:
-            if reject and exc.code in (400, 401, 403, 409, 422):
-                return
-            detail = exc.read().decode()[:320]
-            raise AssertionError(f"{route}: {exc.code} {detail}") from None
-
-    def login(self, email):
-        self.request("/auth/login", dict(email=email, password=PASSWORD))
-        return self.request("/auth/me")
-
-
-@contextlib.contextmanager
-def serve(binary, data, *, local=False):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]} if local else workspace.server_env()
-    if os.name == "nt":
-        for key in ("SystemRoot", "TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "APPDATA"):
-            if key in os.environ:
-                env[key] = os.environ[key]
-    if local:
-        env["BOMCAD_LOOPBACK_TOKEN"] = secrets.token_hex(32)
-    child = subprocess.Popen([binary, "serve", "--workspace", data, "--port", str(port)],
-                             env=env, cwd=data.parent, stderr=subprocess.DEVNULL)
-    try:
-        user = Client(port)
-        for _ in range(200):
-            if child.poll() is not None:
-                raise RuntimeError("Test server stopped")
-            try:
-                status = user.request("/status")
-                if status.get("hosted", False) != (not local):
-                    raise RuntimeError("The test server started in the wrong hosting mode")
-                break
-            except OSError:
-                time.sleep(.1)
-        else:
-            raise RuntimeError("Test server did not become ready")
-        if local:
-            user.request("/auth/loopback-exchange", {"token": env["BOMCAD_LOOPBACK_TOKEN"]})
-        yield user, Client(port)
-    finally:
-        child.terminate()
-        child.wait(timeout=10)
 
 
 def registration(email, code=None):
@@ -123,15 +52,15 @@ def seed_company(site, package):
     current = site / "current"
     with serve(current / "app/bomcad", current / "data") as (owner, rep):
         owner.request("/auth/register", registration(OWNER), reject=True)
-        link = workspace.invitation(current, OWNER, "orders")
-        assert "/?studio=orders#access=" in link
+        link = workspace.invitation(current, OWNER, "sales")
+        assert "/?studio=sales#access=" in link
         token = link.split("#access=")[1]
         owner.request("/auth/register", registration(OWNER, token))
         owner.request("/tenants/seed-sample", dict(slug="midwest", sample="enterprise_mfg"))
         add_blocked_order(owner)
         added = owner.request(COMPANY + "/members", dict(email=REP, display_name="Shari", role="sales"))
         rep.request("/auth/register", registration(REP, added["invitation"]))
-        assert "midwest" in rep.login(REP)["tenants"]
+        assert "midwest" in rep.login(REP, PASSWORD)["tenants"]
         initial = backlog(rep)
         rep.request(COMPANY + "/backup", reject=True)
         print("Two accounts, a sales role and a restricted export verified.", flush=True)
@@ -185,8 +114,8 @@ def exercise(root, package, previous):
         owner.request("/status")
         assert json.loads(workspace.hosted(restored)) == earlier
         rep.request("/auth/register", registration("unknown@example.org"), reject=True)
-        assert "midwest" in owner.login(OWNER)["tenants"]
-        assert "midwest" in rep.login(REP)["tenants"]
+        assert "midwest" in owner.login(OWNER, PASSWORD)["tenants"]
+        assert "midwest" in rep.login(REP, PASSWORD)["tenants"]
         rep.request(COMPANY + "/backup", reject=True)
         owner.request("/tenants", {"slug": "second"}, reject=True)
         token = workspace.hosted(restored, "--invite", REP).split("#access=")[1]

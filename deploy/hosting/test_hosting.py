@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import billing
 import desk
+import local_server
 import package
 import rehearse
 import workspace
@@ -113,7 +114,7 @@ class Hosting(unittest.TestCase):
     @patch.dict(os.environ, BOMCAD_DOMAIN=DOMAIN, BOMCAD_HOSTED_OWNER=OWNER)
     def test_trial_starts_in_requested_studio_without_storing_access(self):
         item = desk.receive(self.db, note(sender=OWNER, subject="Hosted Bomcad · Quotes"))
-        self.assertIn("https://bomcad.com/try/?studio=quotes", desk.render(self.db, self.root).read_text())
+        self.assertIn("https://bomcad.com/try/?studio=sales&amp;start=quotes", desk.render(self.db, self.root).read_text())
 
         def operator(cmd, text):
             self.assertEqual(cmd[-2], DOMAIN)
@@ -125,7 +126,7 @@ class Hosting(unittest.TestCase):
         with patch.object(workspace, "hosted", return_value=generic):
             self.assertEqual(workspace.invitation(self.root, OWNER), generic)
             link = desk.invite(self.db, item, DOMAIN, operator=operator)
-            self.assertEqual(link, f"https://{DOMAIN}/?studio=quotes#access=join_example")
+            self.assertEqual(link, f"https://{DOMAIN}/?studio=sales&start=quotes#access=join_example")
         html = desk.render(self.db, self.root).read_text()
         self.assertIn("Invitation created", html)
         self.assertNotIn("join_example", html)
@@ -152,26 +153,33 @@ class Hosting(unittest.TestCase):
         operator = Mock()
         wrong = desk.receive(self.db, note(subject="Hosted Bomcad · Quotes"))
         item = desk.receive(self.db, note("trial", sender=OWNER, subject="Hosted Bomcad · <script>bad</script>"))
-        for number, host, studio in [(wrong, DOMAIN, "quotes"), (item, "other.example.org", "orders"),
+        for number, host, studio in [(wrong, DOMAIN, "quotes"), (item, "other.example.org", "sales"),
                                      (item, DOMAIN, None), (item, DOMAIN, "no such studio")]:
             with self.assertRaises(ValueError):
                 desk.invite(self.db, number, host, studio, operator)
         operator.assert_not_called()
         with self.assertRaises(ValueError):
             workspace.invitation(self.root, "unverified@example.org", "quotes")
-        operator.return_value = "https://other.example.org/?studio=orders#access=join_example"
+        operator.return_value = "https://other.example.org/?studio=sales#access=join_example"
         with self.assertRaises(ValueError):
-            desk.invite(self.db, item, DOMAIN, "orders", operator)
+            desk.invite(self.db, item, DOMAIN, "sales", operator)
         html = desk.render(self.db, self.root).read_text()
         self.assertNotIn("Invitation created", html)
         self.assertNotIn("<script>", html)
 
+    def test_invitations_keep_the_task_identified_by_the_visitor(self):
+        for key in workspace.STARTS:
+            self.assertEqual(key, desk.studio_id(workspace.start_name(key)))
+        self.assertEqual("inventory", desk.studio_id("BOM / Inventory"))
+        self.assertEqual("quotes", desk.studio_id("Sales / Quotes"))
+        self.assertEqual("?studio=tickets&start=capex", workspace.start_query("capex"))
+
     def test_feedback_tracks_the_relevant_release_until_customer_confirms(self):
-        item = desk.receive(self.db, note(subject="Bomcad · Orders / Sales orders · 2.1.1"))
+        item = desk.receive(self.db, note(subject="Bomcad · Sales / Sales orders · 2.1.1"))
         desk.advance(self.db, item, "reply")
         desk.advance(self.db, item, "ship", "2.2.0", DOMAIN, release)
         html = desk.render(self.db, self.root).read_text()
-        self.assertIn("https://bomcad.com/try/?studio=orders", html)
+        self.assertIn("https://bomcad.com/try/?studio=sales", html)
         self.assertIn("/releases/tag/v2.2.0", html)
         self.assertIn("Check delivery", html)
         with self.assertRaises(ValueError):
@@ -244,8 +252,8 @@ class Hosting(unittest.TestCase):
         with (
             patch.object(workspace, "run", return_value="bomcad 1.0.0"),
             patch.object(workspace, "activate") as activate,
-            patch.object(rehearse.subprocess, "Popen") as launch,
-            patch.object(rehearse.Client, "request", return_value={"hosted": False}) as request,
+            patch.object(local_server.subprocess, "Popen") as launch,
+            patch.object(local_server.Client, "request", return_value={"hosted": False}) as request,
         ):
             launch.return_value.poll.return_value = None
             with self.assertRaisesRegex(RuntimeError, "wrong hosting mode"):
@@ -256,8 +264,8 @@ class Hosting(unittest.TestCase):
 
     def test_owner_export_requires_a_local_destination(self):
         with (
-            patch.object(rehearse.subprocess, "Popen") as launch,
-            patch.object(rehearse.Client, "request", return_value={"hosted": True}) as request,
+            patch.object(local_server.subprocess, "Popen") as launch,
+            patch.object(local_server.Client, "request", return_value={"hosted": True}) as request,
         ):
             launch.return_value.poll.return_value = None
             with self.assertRaisesRegex(RuntimeError, "wrong hosting mode"):

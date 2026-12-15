@@ -24,7 +24,7 @@ if ! id -u bomcad >/dev/null 2>&1; then
 fi
 install -d -m 700 -o bomcad -g bomcad /var/lib/bomcad
 install -d -m 755 /opt/bomcad
-install -m 644 workspace.py package.py /opt/bomcad/
+install -m 644 workspace.py package.py ../../web/app/src/lib/starts.json /opt/bomcad/
 install -m 700 bomcad-host /usr/local/sbin/
 install -m 644 bomcad.service bomcad-backup.{service,timer} /etc/systemd/system/
 {

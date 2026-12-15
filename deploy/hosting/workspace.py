@@ -15,7 +15,25 @@ import time
 import urllib.request
 from pathlib import Path
 
-STUDIOS = {key.lower(): key for key in ("BOM", "CAD", "Books", "Work", "Inventory", "Orders", "Quotes")}
+
+def starting_points():
+    path = Path(__file__).with_name("starts.json")
+    if not path.exists():
+        path = Path(__file__).resolve().parents[2] / "web/app/src/lib/starts.json"
+    return {entry["id"]: entry for entry in json.loads(path.read_text())}
+
+
+STARTS = starting_points()
+
+
+def start_name(key):
+    task = STARTS[key]
+    return task["studio"] if key == task["studio"].lower() else task["label"]
+
+
+def start_query(key):
+    studio = STARTS[key]["studio"].lower()
+    return "?studio=" + studio + ("&start=" + key if key != studio else "")
 
 
 def server_env():
@@ -41,7 +59,7 @@ def hosted(directory, *args):
 
 def invitation(directory, email, studio=None):
     if studio:
-        if studio not in STUDIOS:
+        if studio not in STARTS:
             raise ValueError("Choose a Bomcad studio")
         if email.casefold() != os.environ["BOMCAD_HOSTED_OWNER"].casefold():
             raise ValueError("Use the registered owner for the first workspace")
@@ -51,7 +69,7 @@ def invitation(directory, email, studio=None):
     home = "https://" + os.environ["BOMCAD_DOMAIN"] + "/"
     if not link.startswith(home + "#access="):
         raise ValueError("Check the company address before inviting its owner")
-    return home + "?studio=" + studio + link[len(home):]
+    return home + start_query(studio) + link[len(home):]
 
 
 def inventory(data):
@@ -191,7 +209,7 @@ def main():
     commands.add_parser("status")
     invite = commands.add_parser("invite")
     invite.add_argument("email")
-    invite.add_argument("--studio", choices=STUDIOS)
+    invite.add_argument("--studio", choices=STARTS)
     args = parser.parse_args()
     root = Path.cwd()
     current = (root / "current").resolve()

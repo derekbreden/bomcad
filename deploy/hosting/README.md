@@ -24,6 +24,19 @@ the agreed job there. A person writing from the app can choose to include the st
 screen and version. After replying in the thread, run `python3 desk.py reply 1` with
 the request number. None of the register commands send mail.
 
+## Run our support board
+
+On the operator Mac run `python3 desk.py tickets --binary /path/to/bomcad --open` with
+the server executable. A dedicated company in the register folder opens in Chrome.
+Keep that command running while recording correspondence. Refresh the board to see new
+events. Control-C stops it. Omit `--open` to catch up once.
+
+One ticket follows each conversation. The subject becomes the title. The request
+number links it to the register where the original email can be opened. Keep private
+details in mail. Investigate on the board, link blockers and add internal notes.
+The register records replies, releases and delivery checks. Use `confirm` only after
+a person confirms the outcome. Further replies reopen the ticket.
+
 ## Prepare a server
 
 Use a dedicated Debian 13 host, a company hostname pointed at it and an independent S3
