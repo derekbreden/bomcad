@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, GitBranch, Layers, Pencil, Plus, ShoppingCart, Sparkles, Trash2 } from "lucide-react";
@@ -200,7 +201,8 @@ export function MaterialsBomView() {
   const [showSapCodes] = useShowSapCodes();
   const openRecord = useOpenRecord();
 
-  const canEditBom = !isLiveServerConnected || caps.can_edit_engineering_master;
+  const hasRecords = isLiveServerConnected || inBrowserSample;
+  const canEditBom = !inBrowserSample && (!isLiveServerConnected || caps.can_edit_engineering_master);
   const canCreatePo =
     !isLiveServerConnected || caps.can_create_draft_po || caps.can_manage_procurement;
   const canIssuePoDirectly =
@@ -342,8 +344,13 @@ export function MaterialsBomView() {
     return map;
   }, [liveBoms, itemById, datuv]);
 
-  const preferredBom = useMemo(
-    () => (ctxSelectedPartId ? bomByParent.get(ctxSelectedPartId) : undefined) ?? (liveBoms[0] ? bomByParent.get(liveBoms[0].parent_item_id) : undefined) ?? liveBoms[0] ?? null,
+  const preferredBom = useMemo(() => {
+    const chosen = ctxSelectedPartId && bomByParent.get(ctxSelectedPartId);
+    if (chosen) return chosen;
+    const components = new Set(liveBoms.flatMap(b => b.lines.map(line => line.component_item_id)));
+    const top = liveBoms.find(b => !components.has(b.parent_item_id)) ?? liveBoms[0];
+    return top ? bomByParent.get(top.parent_item_id) ?? top : null;
+  },
     [bomByParent, ctxSelectedPartId, liveBoms],
   );
 
@@ -365,7 +372,7 @@ export function MaterialsBomView() {
   );
   const activeBom = activeBomEntry?.data ?? null;
   const buildKey = ["bom-build-quantity", activeTenant, activeCompany, activeBom?.id] as const;
-  const { data: buildQty = 15 } = useQuery<number>({
+  const { data: buildQty = 1 } = useQuery<number>({
     queryKey: buildKey,
     queryFn: skipToken,
     gcTime: Infinity,
@@ -397,7 +404,7 @@ export function MaterialsBomView() {
     lines: BomExplosionLine[];
     inactiveDatuvCount: number;
   }>(() => {
-    if (!isLiveServerConnected) {
+    if (!hasRecords) {
       const qtyPer = [1, 1, 1, 2];
       return {
         inactiveDatuvCount: 0,
@@ -572,7 +579,7 @@ export function MaterialsBomView() {
     bomPlantId,
     buildQty,
     datuv,
-    isLiveServerConnected,
+    hasRecords,
     itemById,
     stockByPart,
   ]);
@@ -901,7 +908,7 @@ export function MaterialsBomView() {
   }, [whereUsedOpen, whereUsedPartId, selectedId, ctxSelectedPartId, lines, activeBom, liveItems]);
 
   const whereUsedParents = useMemo<ItemWhereUsedParentEntry[]>(() => {
-    if (isLiveServerConnected) {
+    if (hasRecords) {
       return whereUsedQuery.data?.parents ?? [];
     }
     if (!whereUsedPartId.trim()) return [];
@@ -925,7 +932,7 @@ export function MaterialsBomView() {
         open_sales_order_ids: ["SO-2026-104"],
       },
     ];
-  }, [isLiveServerConnected, whereUsedQuery.data, whereUsedPartId]);
+  }, [hasRecords, whereUsedQuery.data, whereUsedPartId]);
 
   const whereUsedStats = useMemo(() => {
     const totalParents = whereUsedParents.length;
@@ -1033,7 +1040,7 @@ export function MaterialsBomView() {
     });
   };
 
-  const assemblyName = !isLiveServerConnected
+  const assemblyName = !hasRecords
     ? "ASM-PUMP-400 · Rev C"
     : activeBom
       ? `${activeBom.parent_item_id} · Rev ${activeBom.revision || "A"}`
@@ -1072,7 +1079,7 @@ export function MaterialsBomView() {
       {(!isLiveServerConnected || liveBoms.length > 0) && (
       <div className="bom-build-line">
         <div className="bom-assembly">
-          {isLiveServerConnected && liveBoms.length > 0 ? (
+          {hasRecords && liveBoms.length > 0 ? (
             <select
               className="select mono"
               value={selectedBomId}
@@ -1181,7 +1188,7 @@ export function MaterialsBomView() {
               )}
             </div>
           </div>
-          {(showPoAction || showProposeAction || makeShortageLines.length > 0) && (
+          {!inBrowserSample && (showPoAction || showProposeAction || makeShortageLines.length > 0) && (
             <div className="view-actions">
               {makeShortageLines.length > 0 && (
                 <button type="button" className="btn" title={makeShortageLines.map((l) => l.id).join(", ")} onClick={() => navigate("ops.planning")}>
@@ -1387,7 +1394,7 @@ export function MaterialsBomView() {
                           }}
                           overflow={[
                             ...(line.makeOrBuy ? [{ label: "Open in Parts & 3D", onClick: () => openRecord("part", line.id) }] : []),
-                            { label: "Start ECO", disabled: !canEditBom, onClick: () => startEco(line.id) },
+                            ...(canEditBom ? [{ label: "Start ECO", onClick: () => startEco(line.id) }] : []),
                             { label: "Inspect details", dividerBefore: true, onClick: () => handleInspectBomLine(line) },
                           ]}
                         />
@@ -1719,7 +1726,7 @@ export function MaterialsBomView() {
                   {it.name}
                 </option>
               ))}
-              {!isLiveServerConnected &&
+              {!hasRecords &&
                 DEMO_ENGINEERING_PARTS.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}

@@ -104,6 +104,8 @@ describe("BOM availability at the plant that builds it", () => {
     });
 
     const spool = await screen.findByTestId("bom-stock-P100|SPOOL");
+    expect(screen.getByLabelText("Build quantity")).toHaveValue(1);
+    fireEvent.change(screen.getByLabelText("Build quantity"), { target: { value: "15" } });
     expect(await within(spool).findByText("18")).toBeInTheDocument();
     expect(within(spool).getByText("12 committed")).toBeInTheDocument();
     expect(within(spool).getByText("15 safety stock")).toBeInTheDocument();

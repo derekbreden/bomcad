@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -771,7 +772,7 @@ export function PartsStageView() {
     reportApiError,
   } = useAppState();
   const caps = useCapabilities();
-  const canEditEng = caps.can_edit_engineering_master;
+  const canEditEng = !inBrowserSample && caps.can_edit_engineering_master;
 
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
@@ -928,7 +929,7 @@ export function PartsStageView() {
   // Engineering vault files scoped to authenticated tenant session.
   const engineeringFiles = useMemo<TenantFileMeta[]>(
     () =>
-      isLiveServerConnected && liveAuthenticated
+      inBrowserSample || (isLiveServerConnected && liveAuthenticated)
         ? (filesQuery.data?.files ?? []).filter(isEngineeringVaultFile)
         : [],
     [filesQuery.data, isLiveServerConnected, liveAuthenticated],
@@ -945,7 +946,7 @@ export function PartsStageView() {
 
   // Hydrate parts cleanly from live Master Data with alloy extraction & live measured OBB
   const activeParts = useMemo<StagePart[]>(() => {
-    if (!isLiveServerConnected) {
+    if (!isLiveServerConnected && !inBrowserSample) {
       return (isOfflineBkq ? BKQ_ENGINEERING_PARTS : DEMO_ENGINEERING_PARTS).map(fromDemoPart);
     }
     const items = itemsQuery.data?.items ?? [];
@@ -1067,7 +1068,7 @@ export function PartsStageView() {
 
   // Scoped 3D viewport state
   const [viewportMode, setViewportMode] = useState<"schematic" | "webgl">(() =>
-    isLiveServerConnected ? "webgl" : "schematic",
+    isLiveServerConnected || inBrowserSample ? "webgl" : "schematic",
   );
   const [viewerPickMode, setViewerPickMode] = useState<"select" | "pick">("select");
   const [frameSignal, setFrameSignal] = useState(0);
@@ -1198,7 +1199,7 @@ export function PartsStageView() {
     setOrderAllowedMsg(null);
     setValidatorTouched(false);
     setSelectedClassIdx(0);
-    setViewportMode(isLiveServerConnected ? "webgl" : "schematic");
+    setViewportMode(isLiveServerConnected || inBrowserSample ? "webgl" : "schematic");
   }, [activeTenant, isLiveServerConnected]);
 
   // Scope `remoteModelFileId` to `(activeTenant, selectedPart.id)`.
@@ -1208,7 +1209,7 @@ export function PartsStageView() {
   );
 
   useEffect(() => {
-    if (!liveAuthenticated || localModelBytes) return;
+    if ((!liveAuthenticated && !inBrowserSample) || localModelBytes) return;
     if (manualOverrideFile && manualOverrideFile.scopeKey === partScopeKey) {
       if (remoteModelFileId !== manualOverrideFile.fileId) {
         setRemoteModelFileId(manualOverrideFile.fileId);
@@ -2662,7 +2663,7 @@ export function PartsStageView() {
           </div>
 
           <div className="studio-bar-right">
-            {(!isLiveServerConnected || canEditEng) && (
+            {!inBrowserSample && (!isLiveServerConnected || canEditEng) && (
               <label
                 className="btn studio-action"
                 style={{ cursor: uploadingCad ? "wait" : "pointer" }}
@@ -2701,6 +2702,7 @@ export function PartsStageView() {
                 <span className="studio-action-label">New Part</span>
               </button>
             )}
+            {!inBrowserSample && (
             <RowActionMenu
               menuLabel="More studio actions"
               overflow={[
@@ -2744,6 +2746,7 @@ export function PartsStageView() {
                 },
               ]}
             />
+            )}
           </div>
         </div>
 
@@ -2772,6 +2775,7 @@ export function PartsStageView() {
                 <span className="tab-count">{selectedPartActiveBomLines.length}</span>
               )}
             </button>
+            {!inBrowserSample && (<>
             <button
               type="button"
               role="tab"
@@ -2798,6 +2802,7 @@ export function PartsStageView() {
                 <span className="tab-count">{selectedPartFitRuns.length}</span>
               )}
             </button>
+            </>)}
           </div>
         </div>
       </header>
@@ -3105,7 +3110,7 @@ export function PartsStageView() {
                     key={`${partScopeKey}:${remoteModelFileId ?? localModelName ?? "empty"}`}
                     src={
                       !localModelBytes && remoteModelFileId
-                        ? bomcadApi.getCadModelUrl(activeTenant, remoteModelFileId)
+                        ? inBrowserSample ? "../viewer/pump-mount.mesh" : bomcadApi.getCadModelUrl(activeTenant, remoteModelFileId)
                         : undefined
                     }
                     bytes={localModelBytes}
@@ -3340,8 +3345,7 @@ export function PartsStageView() {
                       </h2>
                       <div className="drawer-kicker" style={{ marginTop: 2, marginBottom: 0 }}>
                         <span className="mono">{selectedPart?.id || "—"}</span>
-                        <span>·</span>
-                        <span className="mono">{formatRevDisplay(selectedPart?.revision)}</span>
+                        {selectedPart?.revision && <span className="mono">· {formatRevDisplay(selectedPart.revision)}</span>}
                       </div>
                     </div>
                     <button
@@ -3362,7 +3366,7 @@ export function PartsStageView() {
 
                   <div className="drawer-body">
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <button
+                      {!inBrowserSample && (<button
                         type="button"
                         className="btn"
                         style={{ width: "100%" }}
@@ -3373,7 +3377,7 @@ export function PartsStageView() {
                         {checkingOutLinked
                           ? "Checking out…"
                           : `Check out ${formatRevDisplay(selectedPart?.revision)}`}
-                      </button>
+                      </button>)}
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <button
                           type="button"
@@ -3382,13 +3386,13 @@ export function PartsStageView() {
                         >
                           Open BOM →
                         </button>
-                        <button
+                        {!inBrowserSample && (<button
                           type="button"
                           className="btn-link"
                           onClick={() => handleHandoff("eng.eco")}
                         >
                           Start ECO
-                        </button>
+                        </button>)}
                       </div>
                     </div>
 

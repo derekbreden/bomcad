@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../../lib/browserSample";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { bomcadApi } from "../../api/client";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
@@ -18,7 +19,7 @@ export function useTransferRequest() {
   const company = activeTenantObj?.companies?.[0] ?? "US01";
   const caps = useCapabilities();
   const client = useQueryClient();
-  const canRequest = caps.can_edit_planning_params || caps.can_post_stock || caps.can_manage_procurement;
+  const canRequest = !inBrowserSample && (caps.can_edit_planning_params || caps.can_post_stock || caps.can_manage_procurement);
   const request = useMutation({
     mutationFn: (item: TransferRequest) =>
       bomcadApi.expediteTransfer(activeTenant, {

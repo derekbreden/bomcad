@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -761,35 +762,29 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   );
 
   const caps = useCapabilities();
-  const canPostStock = !isLiveServerConnected || caps.can_post_stock;
-  const canApprovePo =
-    !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
-  const canCreateDraftPo =
-    !isLiveServerConnected ||
+  const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
+  const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
+  const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_create_draft_po ||
     caps.can_approve_po ||
-    caps.can_manage_procurement;
-  const canCreateReq =
-    !isLiveServerConnected ||
+    caps.can_manage_procurement);
+  const canCreateReq = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_create_requisition ||
     caps.can_edit_planning_params ||
-    caps.can_manage_procurement;
-  const canCreateNonStockPr =
-    !isLiveServerConnected ||
+    caps.can_manage_procurement);
+  const canCreateNonStockPr = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_create_requisition ||
     caps.can_edit_planning_params ||
     caps.can_edit_engineering_master ||
     caps.can_manage_procurement ||
-    caps.is_admin;
-  const canDecideOtv =
-    !isLiveServerConnected ||
+    caps.is_admin);
+  const canDecideOtv = !inBrowserSample && (!isLiveServerConnected ||
     caps.can_manage_procurement ||
     caps.can_manage_finance_master ||
-    caps.is_admin;
+    caps.is_admin);
   const { canRequest, requesting, requestTransfer } = useTransferRequest();
-  const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
-  const canEditMaterial =
-    !isLiveServerConnected || caps.can_edit_engineering_master || caps.can_edit_planning_params;
+  const canReleaseProd = !inBrowserSample && (!isLiveServerConnected || caps.can_release_production);
+  const canEditMaterial = !inBrowserSample && (!isLiveServerConnected || caps.can_edit_engineering_master || caps.can_edit_planning_params);
 
   const shouldDefaultHana = isOfflineBkq || (isLiveServerConnected && hanaMeta.active);
 
@@ -1229,8 +1224,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     return map;
   }, [itemsQuery.data]);
 
+  const hasRecords = isLiveServerConnected || inBrowserSample;
   const itemsList = useMemo<ItemRecord[]>(() => {
-    if (isLiveServerConnected) {
+    if (hasRecords) {
       return (itemsQuery.data?.items ?? []).filter((i) => !i.archived).map((i) => i.data);
     }
     return DEMO_ENGINEERING_PARTS.map((p) => ({
@@ -1249,14 +1245,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         },
       },
     }));
-  }, [itemsQuery.data, isLiveServerConnected, activeCompany]);
+  }, [itemsQuery.data, hasRecords, activeCompany]);
 
   const vendorsList = useMemo<VendorRecord[]>(() => {
-    if (isLiveServerConnected) {
+    if (hasRecords) {
       return (vendorsQuery.data?.items ?? []).filter((v) => !v.archived).map((v) => v.data);
     }
     return DEMO_VENDORS;
-  }, [vendorsQuery.data, isLiveServerConnected]);
+  }, [vendorsQuery.data, hasRecords]);
 
   const vendorNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1267,7 +1263,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [vendorsList]);
 
   const plantsList = useMemo<PlantRecord[]>(() => {
-    const raw = isLiveServerConnected
+    const raw = hasRecords
       ? (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data)
       : [
           {
@@ -1285,7 +1281,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         sensitivity: "base",
       }),
     );
-  }, [plantsQuery.data, isLiveServerConnected, activeCompany]);
+  }, [plantsQuery.data, hasRecords, activeCompany]);
 
   const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
 
@@ -1350,7 +1346,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [companiesQuery.data, activeCompany]);
 
   const openWorkOrders = useMemo<WorkOrderRecord[]>(() => {
-    if (!isLiveServerConnected) {
+    if (!hasRecords) {
       return [
         {
           id: "WO-8821",
@@ -1369,7 +1365,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       .filter((w) => !w.archived)
       .map((w) => w.data)
       .filter((w) => isOpenWorkOrderStatus(w.status));
-  }, [workOrdersQuery.data, isLiveServerConnected, activeCompany, defaultPlantId]);
+  }, [workOrdersQuery.data, hasRecords, activeCompany, defaultPlantId]);
 
   const derivedNewPoCurrency = useMemo(() => {
     const vendor = vendorsList.find((v) => v.id === newPoVendorId);
@@ -1377,30 +1373,30 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   }, [vendorsList, newPoVendorId, companyCurrency]);
 
   const purchaseOrders = useMemo<PurchaseOrderRecord[]>(() => {
-    if (isLiveServerConnected) {
+    if (hasRecords) {
       return (posQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data);
     }
     return previewPos;
-  }, [posQuery.data, isLiveServerConnected, previewPos]);
+  }, [posQuery.data, hasRecords, previewPos]);
 
   const requisitions = useMemo<ExtendedRequisitionRecord[]>(() => {
-    if (isLiveServerConnected) {
+    if (hasRecords) {
       return (reqsQuery.data?.items ?? []).filter((r) => !r.archived).map((r) => r.data);
     }
     return previewReqs;
-  }, [reqsQuery.data, isLiveServerConnected, previewReqs]);
+  }, [reqsQuery.data, hasRecords, previewReqs]);
 
   const stockPositions = useMemo<StockPositionRow[]>(() => {
     const live = extractLiveStock(stockQuery.data);
     if (live) return live;
-    return isLiveServerConnected ? [] : mapDemoStock(DEMO_STOCK_POSITIONS);
-  }, [stockQuery.data, isLiveServerConnected]);
+    return hasRecords ? [] : mapDemoStock(DEMO_STOCK_POSITIONS);
+  }, [stockQuery.data, hasRecords]);
 
   const remnants = useMemo<BarRemnantRow[]>(() => {
     const live = extractLiveRemnants(remnantsQuery.data);
     if (live) return live;
-    return isLiveServerConnected ? [] : previewRemnants;
-  }, [remnantsQuery.data, isLiveServerConnected, previewRemnants]);
+    return hasRecords ? [] : previewRemnants;
+  }, [remnantsQuery.data, hasRecords, previewRemnants]);
 
   const availableShelfPlants = useMemo(() => {
     const set = new Set<string>();
@@ -3751,7 +3747,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       </div>
 
-      <div
+      {!inBrowserSample && (<div
         className="subtabs"
         role="tablist"
         aria-label={section === "purchasing" ? "Purchasing sections" : "Inventory sections"}
@@ -3798,7 +3794,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </button>
             );
           })}
-      </div>
+      </div>)}
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
@@ -4119,7 +4115,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             )}
                             {topTransferRec && (
                               <div className="cell-muted" data-testid={`shelf-rescue-badge-${row.partId}`}>
-                                {topTransferRec.suggested_transfer_qty} spare at {topTransferRec.from_plant_id}
+                                Move {topTransferRec.suggested_transfer_qty} from {topTransferRec.from_plant_id}
                               </div>
                             )}
                           </td>
@@ -4141,7 +4137,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           </div>
           )}
 
-          {isLiveServerConnected && (filteredMultiPlantParts.length > 0 || multiPlantActiveTransfers.length > 0) && (
+          {hasRecords && (filteredMultiPlantParts.length > 0 || multiPlantActiveTransfers.length > 0) && (
               <div className="card" data-testid="shelf-multi-plant-card">
                 <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                   <h2 className="card-title">

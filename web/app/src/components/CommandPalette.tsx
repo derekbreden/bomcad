@@ -1,3 +1,4 @@
+import { DEST_SAP_TCODE, studioFor } from "../lib/studios";
 import { useServerStatus } from "../api/useServerStatus";
 /**
  * Command Palette (⌘K)
@@ -22,23 +23,6 @@ import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
 interface CommandPaletteProps {
   onOpenBackupRestore?: () => void;
 }
-
-const DEST_SAP_TCODE: Partial<Record<DestinationId, string>> = {
-  "eng.parts": "CV03N",
-  "eng.materials": "CS03",
-  "eng.eco": "CC01",
-  "ops.review": "VKM3",
-  "ops.planning": "MD04",
-  "ops.inventory": "MMBE",
-  "ops.purchasing": "ME21N",
-  "ops.mes": "CO01",
-  "ops.quality": "QA32",
-  "ops.sales": "VA01",
-  "ops.master": "MM03",
-  "books.money-in": "FBL5N",
-  "books.money-out": "FBL1N",
-  "books.reports": "FB50",
-};
 
 interface CommandEntry {
   id: string;
@@ -92,7 +76,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     group: "SALES",
     label: "3D Variant Configurator",
     detail: "Configure custom product variants with constraint checks and 3D preview",
-    destination: "ops.sales",
+    destination: "ops.quotes",
     sessionHints: { "bomcad.sales.tab": "configurator" },
     extraKeywords: "cu50 variant configurator cpq 3d options",
   },
@@ -122,7 +106,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     group: "SALES",
     label: "Sales Price Lists & Margin Floors",
     detail: "Manage tiered volume price lists, discounts, and margin checks",
-    destination: "ops.sales",
+    destination: "ops.quotes",
     sessionHints: { "bomcad.sales.tab": "price-lists" },
     extraKeywords: "vk11 price list volume tier discount margin lookup",
   },
@@ -264,7 +248,7 @@ const SAP_TCODE_SHORTCUTS: TcodeShortcutDef[] = [
     group: "SALES",
     label: "Sales Quotations & Proposals",
     detail: "Create customer quotes and convert them into sales orders",
-    destination: "ops.sales",
+    destination: "ops.quotes",
     sessionHints: { "bomcad.sales.tab": "quotes" },
     extraKeywords: "va21 quote quotation proposal sales estimate",
   },
@@ -550,12 +534,12 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
       const destCode = DEST_SAP_TCODE[d.id];
       return {
         id: `dest-${d.id}`,
-        group: d.area.toUpperCase(),
+        group: (studioFor(d.id)?.title ?? "Company").toUpperCase(),
         label: displayLabel,
         detail: d.description,
         tcode: showSapCodes ? destCode : undefined,
         tcodeAliases: destCode ? [destCode.toLowerCase()] : undefined,
-        keywords: `${d.area} ${d.label} ${displayLabel} ${d.route} ${d.description} ${destCode ?? ""}`.toLowerCase(),
+        keywords: `${studioFor(d.id)?.title ?? "Company"} ${d.area} ${d.label} ${displayLabel} ${d.route} ${d.description} ${destCode ?? ""}`.toLowerCase(),
         showWhenEmpty: isVisible,
         run: () => navigateClean(d.id),
       };
@@ -1187,10 +1171,10 @@ export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}
             {
               id: "act-toggle-workspaces",
               group: "ACTIONS",
-              label: showAllWorkspaces ? "Hide Extra Modules" : "Show All Modules",
+              label: showAllWorkspaces ? "Use business defaults" : "Show all business tools",
               detail: showAllWorkspaces
-                ? `Return to modules tailored for ${profileConfig.shortLabel}`
-                : "Reveal CAD, CNC, material planning, shop floor, and quality modules",
+                ? `Return to tools tailored for ${profileConfig.shortLabel}`
+                : "Include extra tax, inventory and accounting tools",
               keywords: "more modules show all workspaces hide extra advanced manufacturing cad cnc",
               showWhenEmpty: true,
               run: () => {

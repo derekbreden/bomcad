@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../lib/browserSample";
 /**
  * Bomcad Typed HTTP Client (`/api/*`)
  *
@@ -494,6 +495,7 @@ export async function apiRequest<T>(
     rawBody?: BodyInit;
   } = {},
 ): Promise<T> {
+  if (inBrowserSample) throw new BomcadApiError(400, "SAMPLE", "Open your own company to use this tool.");
   const base = getApiBaseUrl();
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const originFallback =

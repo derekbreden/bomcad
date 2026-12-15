@@ -112,6 +112,7 @@ export default defineConfig({
   base: basePath,
   plugins: [react(), serveBomcadViewerPlugin()],
   server: {
+    fs: { allow: [".", "../../docs/brand", "../../crates/samples/src/service_board.json"] },
     host: "127.0.0.1",
     port: 5173,
     strictPort: false,

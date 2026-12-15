@@ -1,12 +1,4 @@
-/**
- * Business-Profile Workspace Configuration Matrix
- *
- * Tailors navigation visibility, default routes, plain-English labels, CPA export profile,
- * and HANA tab gating across all 6 Bomcad business profiles while strictly preserving the
- * 3-Area Level-1 tab switcher (`Engineering`, `Operations`, `Books`) and allowing power users
- * to opt into "Show all workspaces".
- */
-
+import { DESTINATIONS } from "../types/domain";
 import type { BomcadArea, BusinessProfile, DestinationId } from "../types/domain";
 
 export const SHOW_ALL_WORKSPACES_STORAGE_KEY = "bomcad.ui.showAllWorkspaces";
@@ -117,43 +109,8 @@ export interface ProfileConfigOptions {
   showAllWorkspaces?: boolean;
 }
 
-const ALL_ENG_DESTINATIONS: DestinationId[] = [
-  "eng.parts",
-  "eng.cnc",
-  "eng.materials",
-  "eng.fit",
-  "eng.eco",
-];
-
-const ALL_OPS_DESTINATIONS: DestinationId[] = [
-  "ops.overview",
-  "ops.review",
-  "ops.planning",
-  "ops.inventory",
-  "ops.purchasing",
-  "ops.mes",
-  "ops.quality",
-  "ops.sales",
-  "ops.escalations",
-  "ops.issues",
-  "ops.master",
-  "ops.integrations",
-];
-
-const ALL_BOOKS_DESTINATIONS: DestinationId[] = [
-  "books.overview",
-  "books.money-in",
-  "books.money-out",
-  "books.banking",
-  "books.reports",
-  "books.assets-tax",
-];
-
-const ALL_DESTINATIONS: DestinationId[] = [
-  ...ALL_ENG_DESTINATIONS,
-  ...ALL_OPS_DESTINATIONS,
-  ...ALL_BOOKS_DESTINATIONS,
-];
+const ALL_DESTINATIONS = DESTINATIONS.map(d => d.id);
+const destinationsIn = (area: BomcadArea) => DESTINATIONS.filter(d => d.area === area).map(d => d.id);
 
 /**
  * Normalizes canonical profile keys and friendly aliases (`general`, `hardware_gizmo`,
@@ -272,9 +229,12 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
   local_service: {
     label: "Local Service",
     shortLabel: "Local Service",
-    defaultArea: "books",
-    defaultRoute: "books.overview",
+    defaultArea: "work",
+    defaultRoute: "work.jobs",
     recommendedRoutes: [
+      "work.jobs",
+      "work.issues",
+      "work.projects",
       "books.overview",
       "books.money-in",
       "books.money-out",
@@ -331,8 +291,11 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.inventory",
       "ops.purchasing",
       "ops.sales",
+      "ops.quotes",
       "ops.escalations",
-      "ops.issues",
+      "work.jobs",
+      "work.issues",
+      "work.projects",
       "ops.master",
       "ops.integrations",
     ],
@@ -387,8 +350,11 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.mes",
       "ops.quality",
       "ops.sales",
+      "ops.quotes",
       "ops.escalations",
-      "ops.issues",
+      "work.jobs",
+      "work.issues",
+      "work.projects",
       "ops.master",
       "ops.integrations",
       "books.overview",
@@ -449,8 +415,11 @@ const PROFILE_SPECS: Record<BusinessProfile, StaticProfileSpec> = {
       "ops.mes",
       "ops.quality",
       "ops.sales",
+      "ops.quotes",
       "ops.escalations",
-      "ops.issues",
+      "work.jobs",
+      "work.issues",
+      "work.projects",
       "ops.master",
       "ops.integrations",
       "books.overview",
@@ -555,13 +524,15 @@ export function getProfileConfig(
     return { primary, secondary };
   };
 
-  const eng = splitArea(ALL_ENG_DESTINATIONS);
-  const ops = splitArea(ALL_OPS_DESTINATIONS);
-  const books = splitArea(ALL_BOOKS_DESTINATIONS);
+  const eng = splitArea(destinationsIn("engineering"));
+  const ops = splitArea(destinationsIn("operations"));
+  const work = splitArea(destinationsIn("work"));
+  const books = splitArea(destinationsIn("books"));
 
   const hiddenByDefaultRoutes: DestinationId[] = [
     ...eng.secondary,
     ...ops.secondary,
+    ...work.secondary,
     ...books.secondary,
   ];
 
@@ -590,11 +561,13 @@ export function getProfileConfig(
     primaryDestinationsByArea: {
       engineering: eng.primary,
       operations: ops.primary,
+      work: work.primary,
       books: books.primary,
     },
     secondaryDestinationsByArea: {
       engineering: eng.secondary,
       operations: ops.secondary,
+      work: work.secondary,
       books: books.secondary,
     },
     isCalmBooksFirst,

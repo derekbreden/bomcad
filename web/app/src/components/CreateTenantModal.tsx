@@ -5,6 +5,7 @@ import { bomcadApi, formatApiError } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
+import { studioFor } from "../lib/studios";
 import { getProfileConfig } from "../lib/profiles";
 import type { BusinessProfile, TenantSummary } from "../types/domain";
 
@@ -25,7 +26,7 @@ const MONTHS = [
 
 export function CreateTenantModal() {
   const queryClient = useQueryClient();
-  const { createTenantOpen, setCreateTenantOpen, setTenants, setActiveTenant, navigate, isLiveServerConnected, pushToast } =
+  const { destination, createTenantOpen, setCreateTenantOpen, setTenants, setActiveTenant, navigate, isLiveServerConnected, pushToast } =
     useAppState();
 
   const [name, setName] = useState("");
@@ -73,7 +74,7 @@ export function CreateTenantModal() {
         setTenants((prev) => [...prev.filter((t) => t.slug !== created.slug), entry]);
       }
       setActiveTenant(created.slug);
-      navigate(getProfileConfig(profile, { isLive: true }).postCreateDestination);
+      navigate(studioFor(destination) ? destination : getProfileConfig(profile, { isLive: true }).postCreateDestination);
       void queryClient.invalidateQueries();
       pushToast({ tone: "ok", title: `${cleanName} is ready` });
       close();

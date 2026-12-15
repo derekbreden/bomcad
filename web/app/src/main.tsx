@@ -1,3 +1,4 @@
+import { inBrowserSample } from "./lib/browserSample";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,7 +18,7 @@ const queryClient = new QueryClient({
 
 if (
   typeof window !== "undefined" &&
-  "serviceWorker" in navigator &&
+  !inBrowserSample && "serviceWorker" in navigator &&
   window.location.protocol.startsWith("http")
 ) {
   window.addEventListener("load", () => {
@@ -27,10 +28,18 @@ if (
   });
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <App />
-    </QueryClientProvider>
-  </React.StrictMode>,
-);
+async function start() {
+  if (inBrowserSample) {
+    const { loadBrowserRecords } = await import("./data/browserRecords");
+    loadBrowserRecords(queryClient);
+  }
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <App />
+      </QueryClientProvider>
+    </React.StrictMode>,
+  );
+}
+
+void start();

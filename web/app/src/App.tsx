@@ -33,6 +33,9 @@ import { ShopFloorMesView } from "./areas/operations/ShopFloorMesView";
 import { QualityCertsView } from "./areas/operations/QualityCertsView";
 import { SalesCpqView } from "./areas/operations/SalesCpqView";
 import { EscalationsView } from "./areas/operations/EscalationsView";
+import { inBrowserSample } from "./lib/browserSample";
+import { JobsView } from "./areas/issues/JobsView";
+import { ProjectsView } from "./areas/issues/ProjectsView";
 import { IssuesView } from "./areas/issues/IssuesView";
 import { MasterDataView } from "./areas/operations/MasterDataView";
 import { IntegrationsImportView } from "./areas/operations/IntegrationsImportView";
@@ -153,6 +156,7 @@ function WorkspaceShell() {
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
+      if (inBrowserSample) return;
       const exchange = await attemptLoopbackExchange();
       if (cancelled) return;
       if (exchange.pendingDeepLink) {
@@ -265,11 +269,17 @@ function WorkspaceShell() {
         return <ShopFloorMesView />;
       case "ops.quality":
         return <QualityCertsView />;
+      case "ops.quotes":
+        return <SalesCpqView workspace="quotes" />;
       case "ops.sales":
-        return <SalesCpqView />;
+        return <SalesCpqView workspace="orders" />;
       case "ops.escalations":
         return <EscalationsView />;
-      case "ops.issues":
+      case "work.jobs":
+        return <JobsView />;
+      case "work.projects":
+        return <ProjectsView />;
+      case "work.issues":
         return <IssuesView />;
       case "ops.master":
         return <MasterDataView />;
@@ -323,7 +333,7 @@ function WorkspaceShell() {
             isColdStartGate={isColdStartGate}
             onOpenBackupRestore={() => setBackupRestoreOpen(true)}
           />
-          <main className={`main-pane${isFullBleedStudio ? " main-pane--studio" : ""}`} tabIndex={-1}>
+          <main key={activeTenant} className={`main-pane${isFullBleedStudio ? " main-pane--studio" : ""}`} tabIndex={-1}>
             {showAuthGate ? (
               <WelcomeSetupView mode="auth" />
             ) : showOnboardingGate ? (
@@ -334,7 +344,7 @@ function WorkspaceShell() {
           </main>
         </div>
       </div>
-      {!isColdStartGate && (
+      {!isColdStartGate && !inBrowserSample && (
         <BottomDock offlineSync={offlineSync} onOpenBackupRestore={() => setBackupRestoreOpen(true)} />
       )}
       {showDrawerScrim && (
@@ -355,7 +365,7 @@ function WorkspaceShell() {
           onClose={() => setBackupRestoreOpen(false)}
         />
       )}
-      <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />
+      {!inBrowserSample && <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />}
       <CreateTenantModal />
       <AuthModal />
       <AgentConnectModal />

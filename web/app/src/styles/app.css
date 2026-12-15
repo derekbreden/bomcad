@@ -105,7 +105,7 @@ textarea {
 }
 
 /* ============================================================================
- * Left Sidebar — Borderless Company Switcher + Progressive Module Accordions
+ * Company and studios
  * ============================================================================ */
 
 .sidebar {
@@ -122,8 +122,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 4px;
-  height: var(--topbar-h);
-  padding: 0 8px 0 12px;
+  min-height: var(--topbar-h);
+  padding: 5px 6px;
   flex-shrink: 0;
 }
 
@@ -134,8 +134,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 6px;
+  min-height: 32px;
+  padding: 3px 22px 3px 6px;
   border-radius: 6px;
   transition: background 110ms ease;
 }
@@ -158,22 +158,20 @@ textarea {
   flex-shrink: 0;
 }
 
-.company-switcher-native {
-  flex: 1;
-  min-width: 0;
-  appearance: none;
-  -webkit-appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--ink-primary);
+.company-title {
   font-size: 13px;
+  line-height: 1.3;
   font-weight: 600;
-  padding: 2px 18px 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.company-switcher-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  outline: none;
+  opacity: 0;
 }
 
 .company-chevron {
@@ -302,115 +300,64 @@ textarea {
   padding: 14px 9px 5px;
 }
 
-.nav-accordion-group {
-  display: flex;
-  flex-direction: column;
-}
 
-.nav-accordion-btn {
+.studio-option {
   display: flex;
   align-items: center;
-  gap: 9px;
-  height: 30px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: none;
+  gap: 10px;
+  width: 100%;
+  padding: 6px;
   background: transparent;
-  color: var(--ink-secondary);
+  border: none;
+  border-radius: 8px;
+  text-align: left;
+  cursor: pointer;
   font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.studio-option span { flex: 1; }
+.studio-option small {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
   font-weight: 450;
-  cursor: pointer;
-  width: 100%;
-  text-align: left;
-  transition: background 110ms ease, color 110ms ease;
 }
-
-.nav-accordion-btn:hover {
-  background: var(--bg-hover);
-  color: var(--ink-primary);
+.studio-current {
+  margin: 0 0 10px;
+  padding: 7px 9px 7px 5px;
+  font-size: 16px;
+  background: var(--bg-ground);
+  box-shadow: inset 0 0 0 1px var(--line-default);
 }
-
-.nav-accordion-btn .nav-ico {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 15px;
-  height: 15px;
-  color: var(--ink-muted);
-  flex-shrink: 0;
-}
-
-.nav-accordion-btn .nav-ico svg {
-  width: 15px;
-  height: 15px;
-  stroke-width: 1.7;
-}
-
-.nav-accordion-btn .acc-chev {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  color: var(--ink-faint);
-}
-
-.nav-accordion-btn .acc-chev svg {
-  width: 13px;
-  height: 13px;
-}
-
-.nav-accordion-children {
-  display: flex;
-  flex-direction: column;
-  padding-left: 24px;
-  gap: 1px;
-  margin-bottom: 4px;
-}
-
-.nav-subitem {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 27px;
-  padding: 0 8px;
+.studio-current svg:last-child { color: var(--ink-muted); }
+.studio-option:hover, .studio-option[aria-current] { background: var(--bg-hover); }
+.sidebar .nav-item { flex-shrink: 0; min-height: 32px; }
+.studio-browse { margin-top: 12px; color: var(--ink-muted); }
+.company-tools { margin-top: auto; }
+.company-tools .nav-item { height: auto; padding-block: 6px; }
+.company-tools .nav-item-text { white-space: normal; line-height: 1.35; }
+.sample-label { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.sample-label small {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  padding: 3px 7px;
   border-radius: 5px;
-  border: none;
-  background: transparent;
-  color: var(--ink-muted);
-  font-size: 12.5px;
-  cursor: pointer;
-  text-align: left;
-  width: 100%;
+  font-weight: 500;
 }
-
-.nav-subitem:hover {
-  background: var(--bg-hover);
-  color: var(--ink-primary);
+.start-own { text-decoration: none; }
+@media (max-width: 400px) {
+  [data-sample] .topbar { gap: 3px; padding: 0 6px; }
+  [data-sample] .topbar-right, [data-sample] .topbar-left { gap: 3px; }
+  .sample-label { gap: 4px; font-size: 12px; }
+  .start-own.btn { font-size: 12px; padding: 0 7px; }
 }
-
-.sidebar-expand-wrap {
-  margin-top: auto;
-  padding-top: 10px;
-}
-
-.sidebar-calm-expand-link {
-  width: 100%;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: none;
-  background: transparent;
-  padding: 6px 9px;
-  text-align: left;
-  font-size: 12px;
-  color: var(--ink-muted);
-  cursor: pointer;
-  border-radius: 6px;
-  transition: color 110ms ease, background 110ms ease;
-}
-
-.sidebar-calm-expand-link:hover {
-  color: var(--ink-primary);
-  background: var(--bg-hover);
+.sample-company { margin-left: 10px; font-size: 13px; line-height: 1.35; }
+.company-switcher-select-wrap:focus-within { outline: 2px solid var(--accent-ink); }
+@media (max-width: 780px) {
+  .sidebar .nav-item { min-height: 42px; }
 }
 
 /* ============================================================================
@@ -4502,26 +4449,42 @@ textarea {
 .welcome-choices {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--gap-md);
+  gap: 6px 14px;
 }
-
-.welcome-choice {
+.welcome-choices .studio-option {
+  padding: 8px 12px;
+  font-size: 15px;
+  gap: 14px;
+}
+.welcome-choices .studio-option small, .welcome-own-start small {
+  display: block;
+  font-size: 13px;
+  margin-top: 3px;
+}
+.welcome-own-start {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 18px;
-  text-align: left;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  border: 1px solid var(--accent-border);
   border-radius: var(--radius-lg);
-  border: 1px solid var(--line-default);
-  background: var(--bg-elevated);
+  text-align: left;
+  font-size: 15px;
   cursor: pointer;
-  transition: border-color 110ms ease, background 110ms ease;
 }
-
-.welcome-choice:hover {
-  border-color: var(--accent-border);
-  background: var(--bg-hover);
+.welcome-own-start span { flex: 1; }
+.hosted-try { text-decoration: none; }
+.welcome-own-start:hover { border-color: var(--accent-ink); }
+.welcome-studio-header {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  font-size: 14px;
 }
 
 .welcome-choice-title {

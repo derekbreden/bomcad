@@ -37,15 +37,18 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     await clearOfflineQueue();
   });
 
-  it("renders Stripe progressive module accordions, closed-by-default contextual inspector, zero AI crutches, and 2x2 theme/density matrix", () => {
+  it("offers seven studios, a contextual inspector and independent theme and density controls", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    // Progressive module accordions replace chunky 3-tab domain wall
-    expect(screen.getByTestId("sidebar-module-engineering")).toBeInTheDocument();
-    expect(screen.getByTestId("sidebar-module-operations")).toBeInTheDocument();
+    const studioSwitch = screen.getByTestId("studio-switcher");
+    fireEvent.click(studioSwitch);
+    for (const name of ["bom", "cad", "books", "work", "inventory", "orders", "quotes"]) {
+      expect(screen.getByTestId(`studio-${name}`)).toBeVisible();
+    }
+    fireEvent.keyDown(studioSwitch, { key: "Escape" });
+    expect(studioSwitch).toHaveAttribute("aria-expanded", "false");
 
-    // Contextual Mercury slide-over inspector is closed by default (zero wasted idle column!)
     expect(screen.queryByTestId("properties-inspector")).not.toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
     expect(document.body.textContent).not.toMatch(/Copy Pick/i);
@@ -102,7 +105,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
 
     fireEvent.change(screen.getByLabelText("Company scope selector"), { target: { value: "apex-precision" } });
-    fireEvent.click(screen.getByTestId("sidebar-module-operations"));
+    fireEvent.click(screen.getByTestId("studio-switcher"));
+    fireEvent.click(screen.getByTestId("studio-work"));
     fireEvent.click(screen.getByRole("button", { name: /Quality & Certs/i }));
     expect(screen.getByTestId("coc-evidence-missing-badge")).toHaveTextContent("Pending");
     expect(screen.queryByTestId("wo-cert-packet-btn-WO-8824")).not.toBeInTheDocument();
@@ -380,7 +384,6 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     });
 
     // Approving in a batch the server refuses shows the server's reason, not its status code.
-    fireEvent.click(screen.getByTestId("sidebar-module-operations"));
     fireEvent.click(screen.getByRole("button", { name: /^Approvals/i }));
     await waitFor(() => {
       expect(screen.getByText("PROP-LIVE-42")).toBeInTheDocument();
@@ -397,7 +400,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByText("PROP-LIVE-42").closest("tr")).toHaveTextContent("Verified");
 
     // Integrations & Import fetches live /integrations/status
-    const opsNav = screen.getByRole("navigation", { name: /Operations destinations/i });
+    const opsNav = screen.getByRole("navigation", { name: /Company destinations/i });
     fireEvent.click(within(opsNav).getByRole("button", { name: /Integrations & Import/i }));
     await waitFor(() => {
       expect(screen.getByText("Stripe Live Adapter")).toBeInTheDocument();
@@ -502,8 +505,8 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("inspector-zz-extensions")).toHaveTextContent("ACTUATORS");
 
     // Switch to Engineering -> Parts & 3D -> an order for the part blocked in plant 2010 is refused
-    fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
-    fireEvent.click(screen.getByRole("button", { name: /Parts & 3D/i }));
+    fireEvent.click(screen.getByTestId("studio-switcher"));
+    fireEvent.click(screen.getByTestId("studio-cad"));
     fireEvent.click(screen.getByTestId("validate-plant-2010-order-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("mmsta-fail-closed-banner")).toHaveTextContent("blocked for purchasing and production in plant 2010");
@@ -603,14 +606,11 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("sidebar-hana-mandt")).not.toBeInTheDocument();
     expect(screen.queryByTestId("hana-finance-tab")).not.toBeInTheDocument();
 
-    // A farm's sidebar keeps Engineering and Operations folded away until asked for.
-    expect(screen.queryByTestId("sidebar-module-engineering")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("sidebar-module-operations")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("sidebar-show-eng-ops-link"));
-    expect(screen.getByTestId("sidebar-module-engineering")).toBeInTheDocument();
-    expect(screen.getByTestId("sidebar-module-operations")).toBeInTheDocument();
-
+    expect(screen.queryByTestId("studio-cad")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("studio-switcher"));
+    expect(screen.getByTestId("studio-cad")).toBeInTheDocument();
+    expect(screen.getByTestId("studio-inventory")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("studio-switcher"));
     const booksNav = screen.getByRole("navigation", { name: /Books destinations/i });
     expect(within(booksNav).getByText("Equipment, Loans & Tax")).toBeInTheDocument();
   });
@@ -1149,13 +1149,14 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByTestId("sidebar-ops.purchasing")).toBeInTheDocument();
+      expect(screen.getByTestId("studio-inventory")).toBeInTheDocument();
       expect(screen.getByTestId("sidebar-ops.escalations")).toBeInTheDocument();
       expect(screen.getByTestId("sidebar-count-ops.escalations")).toHaveTextContent("2");
       // In review, sent back, and the draft a sales order raised; not the engineer's own draft.
-      expect(screen.getByTestId("sidebar-module-count-engineering")).toHaveTextContent("3");
+      expect(screen.getByTestId("studio-count-bom")).toHaveTextContent("3");
     });
 
+    fireEvent.click(screen.getByTestId("studio-inventory"));
     fireEvent.click(screen.getByTestId("sidebar-ops.purchasing"));
     expect(screen.getByTestId("sidebar-ops.purchasing")).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Purchasing");
@@ -1164,7 +1165,7 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.getByTestId("sidebar-ops.escalations")).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Escalations");
 
-    fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
+    fireEvent.click(screen.getByTestId("studio-bom"));
     expect(screen.getByTestId("sidebar-count-eng.eco")).toHaveTextContent("3");
   });
 });

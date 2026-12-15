@@ -1,16 +1,18 @@
+import { findStudio, sampleCompanies, studios, type SampleProfile, type StudioId } from "../lib/studios";
+import { StudioIcon } from "./StudioIcon";
 import { useServerStatus } from "../api/useServerStatus";
 import { forgetInvitation, invitation } from "../lib/invitation";
 import { supportAddress } from "./WriteToDerek";
 import React, { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, Sparkles, Sprout, Truck } from "lucide-react";
+import { ArrowLeft, ArrowRight, Box, Building2, Cpu, Factory, KeyRound, Sprout, Truck } from "lucide-react";
 import { bomcadApi, formatApiError, getStoredBearerToken, setStoredBearerToken } from "../api/client";
 import { BUSINESS_TYPES } from "../lib/businessTypes";
 import { slugifyTenant } from "../lib/format";
 import { getProfileConfig } from "../lib/profiles";
 import { hasExplicitInitialRoute, useAppState } from "../state/AppStateContext";
 import { YourNameField } from "./YourNameField";
-import type { BusinessProfile, TenantSummary } from "../types/domain";
+import type { BusinessProfile, DestinationId, TenantSummary } from "../types/domain";
 
 export interface WelcomeSetupViewProps {
   mode: "auth" | "onboarding";
@@ -19,34 +21,29 @@ export interface WelcomeSetupViewProps {
 type AuthForm = "register" | "login";
 type StartPath = "choose" | "own" | "sample";
 
-const SAMPLES: Array<{ profile: BusinessProfile; name: string; detail: string; icon: React.ReactNode }> = [
+const SAMPLES: Array<{ profile: SampleProfile; detail: string; icon: React.ReactNode }> = [
   {
     profile: "hardware_d2c",
-    name: "SunPulse Telemetry",
     detail: "A hardware product: its 3D assembly, bill of materials, build orders and product costs.",
     icon: <Box size={16} style={{ color: "var(--accent-ink)" }} />,
   },
   {
     profile: "ag_farm",
-    name: "Cedar Ridge Orchard",
     detail: "A farm: checkbook, grain sales, equipment and loans, fuel credits and Schedule F.",
     icon: <Sprout size={16} style={{ color: "var(--status-green)" }} />,
   },
   {
     profile: "cnc_job_shop",
-    name: "Redstone Precision",
     detail: "A CNC job shop: quotes, toolpaths, bar remnants and inspection certificates.",
     icon: <Cpu size={16} style={{ color: "var(--accent-ink)" }} />,
   },
   {
     profile: "local_service",
-    name: "Sparkline Exterior",
     detail: "A field service company: routes, Friday batch invoicing and visits from a phone.",
     icon: <Truck size={16} style={{ color: "var(--status-orange)" }} />,
   },
   {
     profile: "enterprise_mfg",
-    name: "Midwest Hydraulic Controls",
     detail: "A manufacturer with two plants: sales orders, planning, purchasing and consolidated books.",
     icon: <Factory size={16} style={{ color: "var(--status-blue-ink)" }} />,
   },
@@ -77,7 +74,9 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   const [path, setPath] = useState<StartPath>("choose");
   const [companyName, setCompanyName] = useState("");
-  const [profile, setProfile] = useState<BusinessProfile>("hardware_d2c");
+  const [firstStudio, setFirstStudio] = useState(() => findStudio(new URLSearchParams(window.location.search).get("studio")));
+  const [profile, setProfile] = useState<BusinessProfile>(firstStudio?.sample ?? "smb_general");
+  const [openingStudio, setOpeningStudio] = useState<StudioId>();
   const [creating, setCreating] = useState(false);
   const [openingSample, setOpeningSample] = useState<BusinessProfile | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
@@ -159,10 +158,10 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     }
   };
 
-  const openCompany = (companies: TenantSummary[], slug: string, companyProfile: BusinessProfile, hana: boolean) => {
+  const openCompany = (companies: TenantSummary[], slug: string, companyProfile: BusinessProfile, hana: boolean, start?: DestinationId) => {
     setTenants(companies);
     setActiveTenant(slug);
-    navigate(getProfileConfig(companyProfile, { isLive: true, hasHanaSandbox: hana }).defaultRoute);
+    navigate(start ?? getProfileConfig(companyProfile, { isLive: true, hasHanaSandbox: hana }).defaultRoute);
     void queryClient.invalidateQueries();
   };
 
@@ -192,7 +191,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         country_iso2: "US",
       });
       const entry = { ...created.health, slug: created.slug, legal_name: name, business_profile: profile } as TenantSummary;
-      openCompany(await listWith(entry), created.slug, profile, false);
+      openCompany(await listWith(entry), created.slug, profile, false, firstStudio?.pages[0]);
       pushToast({ tone: "ok", title: `${name} is ready` });
     } catch (err) {
       setStartError(formatApiError(err).message || `Bomcad couldn't create ${name}.`);
@@ -201,25 +200,28 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     }
   };
 
-  const handleOpenSample = async (sample: (typeof SAMPLES)[number]) => {
-    setOpeningSample(sample.profile);
+  const handleOpenSample = async (profile: SampleProfile, studio?: typeof studios[number]) => {
+    const { name } = sampleCompanies[profile];
+    setOpeningStudio(studio?.id);
+    setOpeningSample(profile);
     setStartError(null);
     try {
-      const res = await bomcadApi.seedSampleTenant({ sample: sample.profile, reuse_existing: true });
+      const res = await bomcadApi.seedSampleTenant({ sample: profile, reuse_existing: true });
       const entry = {
         ...res.health,
         slug: res.slug,
-        legal_name: res.legal_name ?? res.health?.legal_name ?? sample.name,
-        business_profile: res.business_profile ?? res.health?.business_profile ?? sample.profile,
+        legal_name: res.legal_name ?? res.health?.legal_name ?? name,
+        business_profile: res.business_profile ?? res.health?.business_profile ?? profile,
       } as TenantSummary;
       const list = await listWith(entry);
       const opened = list.find((t) => t.slug === res.slug) ?? entry;
-      openCompany(list, res.slug, sample.profile, Boolean(opened.has_hana_sandbox));
-      pushToast({ tone: "ok", title: `Opened ${opened.legal_name || sample.name}` });
+      openCompany(list, res.slug, profile, Boolean(opened.has_hana_sandbox), studio?.pages[0]);
+      pushToast({ tone: "ok", title: `Opened ${opened.legal_name || name}` });
     } catch (err) {
-      setStartError(formatApiError(err).message || `Bomcad couldn't open ${sample.name}.`);
+      setStartError(formatApiError(err).message || `Bomcad couldn't open ${name}.`);
     } finally {
       setOpeningSample(null);
+      setOpeningStudio(undefined);
     }
   };
 
@@ -332,6 +334,7 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     );
   }
 
+  const hostedSample = firstStudio ?? studios.find(entry => entry.sample === profile) ?? studios[2];
   const where = teamServer ? "Each company is kept on this server." : "Each company is kept in its own file on this computer.";
 
   return (
@@ -356,17 +359,26 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
         {path === "choose" && (
           <>
             {authUser && !authUser.display_name && <YourNameField />}
+            <button type="button" className="welcome-own-start" disabled={openingSample !== null}
+              data-testid="onboarding-choice-own" onClick={() => setPath("own")}>
+              <Building2 size={22} />
+              <span><strong>Your company</strong><small>Start with your own records</small></span>
+              <ArrowRight size={18} />
+            </button>
+            <div className="welcome-studio-header">
+              <strong>Try a studio with sample data</strong>
+              <button type="button" className="btn-link" data-testid="onboarding-choice-sample"
+                disabled={openingSample !== null} onClick={() => setPath("sample")}>Browse companies</button>
+            </div>
             <div className="welcome-choices">
-              <button type="button" className="welcome-choice" data-testid="onboarding-choice-own" onClick={() => setPath("own")}>
-                <Building2 size={20} style={{ color: "var(--accent-ink)" }} />
-                <span className="welcome-choice-title">Your company</span>
-                <span className="welcome-choice-detail">Start empty and add your own parts, customers and books.</span>
-              </button>
-              <button type="button" className="welcome-choice" data-testid="onboarding-choice-sample" onClick={() => setPath("sample")}>
-                <Sparkles size={20} style={{ color: "var(--accent-ink)" }} />
-                <span className="welcome-choice-title">A sample company</span>
-                <span className="welcome-choice-detail">Open a company that's already filled in, and change anything.</span>
-              </button>
+              {studios.map(studio => (
+                <button className="studio-option" type="button" key={studio.id}
+                  data-testid={`open-studio-${studio.id}`} disabled={openingSample !== null}
+                  onClick={() => void handleOpenSample(studio.sample, studio)}>
+                  <StudioIcon id={studio.id} size={44} />
+                  <span>{studio.title}<small>{openingStudio === studio.id ? "Opening…" : studio.task}</small></span>
+                </button>
+              ))}
             </div>
             <p className="welcome-note">{where}</p>
           </>
@@ -374,6 +386,15 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
         {path === "own" && (
           <form onSubmit={handleCreateCompany} className="welcome-form welcome-own">
+            {hosted && (
+              <a className="welcome-own-start hosted-try" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+                href={`https://bomcad.com/try/?studio=${hostedSample.id}`}>
+                <StudioIcon id={hostedSample.id} />
+                <span><strong>Try {hostedSample.title} with sample data</strong>
+                  <small>Opens separately from your company</small></span>
+                <ArrowRight size={16} />
+              </a>
+            )}
             <div className="field">
               <label htmlFor="onboarding-company-name">Company name</label>
               <input
@@ -385,6 +406,16 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 required
                 autoFocus
               />
+            </div>
+            <div className="field">
+              <label htmlFor="first-studio">Open in</label>
+              <select id="first-studio" className="select" value={firstStudio?.id ?? ""}
+                onChange={e => setFirstStudio(findStudio(e.target.value))}>
+                <option value="">Choose for my business</option>
+                {studios.map(studio => (
+                  <option key={studio.id} value={studio.id}>{studio.title} · {studio.task}</option>
+                ))}
+              </select>
             </div>
             <fieldset className="field welcome-types">
               <legend>What it does</legend>
@@ -423,11 +454,11 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                 className="sample-card"
                 data-testid={`seed-sample-${sample.profile}`}
                 disabled={openingSample !== null}
-                onClick={() => void handleOpenSample(sample)}
+                onClick={() => void handleOpenSample(sample.profile)}
               >
                 <span className="welcome-sample-icon">{sample.icon}</span>
                 <span className="welcome-sample-text">
-                  <span className="welcome-choice-title">{sample.name}</span>
+                  <span className="welcome-choice-title">{sampleCompanies[sample.profile].name}</span>
                   <span className="welcome-choice-detail">
                     {openingSample === sample.profile ? "Opening…" : sample.detail}
                   </span>

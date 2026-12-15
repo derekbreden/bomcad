@@ -83,8 +83,8 @@ describe("Business Profile Matrix, T8 HANA Activation Guard & 50-State + DC Tax 
 
     const svc = getProfileConfig("local_service", { isLive: true, hasHanaSandbox: false });
     expect(svc.profile).toBe("local_service");
-    expect(svc.defaultArea).toBe("books");
-    expect(svc.defaultRoute).toBe("books.overview");
+    expect(svc.defaultArea).toBe("work");
+    expect(svc.defaultRoute).toBe("work.jobs");
     expect(svc.books.moneyInTabs[0]).toBe("batch");
     expect(svc.books.moneyInTabs).toContain("crm");
     expect(svc.showFuelTaxCredit).toBe(true);

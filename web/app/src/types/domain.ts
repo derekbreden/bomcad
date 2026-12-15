@@ -1,8 +1,8 @@
 /**
- * Core unified product types across Engineering, Operations, and Books.
+ * Shared workspace records.
  */
 
-export type BomcadArea = "engineering" | "operations" | "books";
+export type BomcadArea = "engineering" | "operations" | "work" | "books";
 export type ThemeMode = "light" | "dark";
 export type DensityMode = "comfortable" | "dense";
 export type UnitDisplayMode = "dual" | "in" | "mm";
@@ -185,8 +185,11 @@ export type DestinationId =
   | "ops.mes"
   | "ops.quality"
   | "ops.sales"
+  | "ops.quotes"
   | "ops.escalations"
-  | "ops.issues"
+  | "work.jobs"
+  | "work.issues"
+  | "work.projects"
   | "ops.master"
   | "ops.integrations"
   // Books
@@ -254,7 +257,6 @@ export const DESTINATIONS: DestinationDef[] = [
     description: "3D revision comparison and engineering change impact across work in progress and stock",
     shortcut: "⌥⌘5",
   },
-  // Operations (12)
   {
     id: "ops.overview",
     area: "operations",
@@ -314,10 +316,18 @@ export const DESTINATIONS: DestinationDef[] = [
   {
     id: "ops.sales",
     area: "operations",
-    label: "Sales & Orders",
-    shortLabel: "Sales & Orders",
-    route: "/operations/sales",
-    description: "Quantity-break quoting, branded PDF quotes, sales orders, and delivery availability",
+    label: "Sales orders",
+    shortLabel: "Sales orders",
+    route: "/operations/orders",
+    description: "Customer orders, stock, requested dates and shipments",
+  },
+  {
+    id: "ops.quotes",
+    area: "operations",
+    label: "Quotes",
+    shortLabel: "Quotes",
+    route: "/operations/quotes",
+    description: "Prepare a customer quote, check pricing and convert an accepted quote into an order",
   },
   {
     id: "ops.escalations",
@@ -328,12 +338,28 @@ export const DESTINATIONS: DestinationDef[] = [
     description: "Holds and questions routed between finance, engineering, operations, quality, and sales",
   },
   {
-    id: "ops.issues",
-    area: "operations",
+    id: "work.jobs",
+    area: "work",
+    label: "Jobs",
+    shortLabel: "Jobs",
+    route: "/work/jobs",
+    description: "Schedule visits, resolve problems and review work ready to bill",
+  },
+  {
+    id: "work.issues",
+    area: "work",
     label: "Issues",
     shortLabel: "Issues",
-    route: "/operations/issues",
-    description: "Projects, boards, sprint planning, backlog, and workspace issue tracking",
+    route: "/work/issues",
+    description: "Track tasks and tickets on boards, plan a sprint or review the backlog",
+  },
+  {
+    id: "work.projects",
+    area: "work",
+    label: "Projects",
+    shortLabel: "Projects",
+    route: "/work/projects",
+    description: "See the work, ownership and outstanding issues in a project",
   },
   {
     id: "ops.master",

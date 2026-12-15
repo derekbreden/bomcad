@@ -125,7 +125,7 @@ describe("first run", () => {
     renderWelcome("onboarding");
 
     fireEvent.click(screen.getByTestId("onboarding-choice-sample"));
-    expect(screen.getAllByRole("button", { name: /Cedar Ridge Orchard|SunPulse|Redstone|Sparkline|Midwest/ })).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: /Cedar Ridge Orchard|Sunpulse|Redstone|Sparkline|Midwest/ })).toHaveLength(5);
     fireEvent.click(screen.getByTestId("onboarding-back"));
     expect(screen.getByTestId("onboarding-choice-own")).toBeInTheDocument();
 
@@ -134,5 +134,28 @@ describe("first run", () => {
     await waitFor(() => {
       expect(requests.find((r) => r.path === "/api/tenants/seed-sample")?.body).toMatchObject({ sample: "ag_farm" });
     });
+  });
+
+  it("opens the checkbook from the Books introduction in one click", async () => {
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "local_single_owner" }, requests);
+    renderWelcome("onboarding");
+    expect(screen.getAllByTestId(/^open-studio-/)).toHaveLength(7);
+    fireEvent.click(screen.getByTestId("open-studio-books"));
+    await waitFor(() => expect(window.location.hash).toBe("#books/banking"));
+    expect(requests.find(r => r.path.endsWith("seed-sample"))?.body).toMatchObject({ sample: "ag_farm" });
+  });
+
+  it("keeps the hosted invitation separate from a public trial of the same studio", async () => {
+    window.history.replaceState({}, "", "/?studio=quotes");
+    const requests: CapturedRequest[] = [];
+    serve({ auth_mode: "multi_user", hosted: true }, requests);
+    renderWelcome("onboarding");
+    const link = await screen.findByRole("link", { name: /Try Quotes/ });
+    expect(link).toHaveAttribute("href", "https://bomcad.com/try/?studio=quotes");
+    expect(link).toHaveAttribute("referrerpolicy", "no-referrer");
+    expect(screen.getByLabelText("Open in")).toHaveValue("quotes");
+    expect(requests.some(r => r.path.endsWith("seed-sample"))).toBe(false);
+    window.history.replaceState({}, "", "/");
   });
 });

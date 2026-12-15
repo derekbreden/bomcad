@@ -11,9 +11,10 @@ export interface ResolvedNavigation {
 
 const VALID_DESTINATIONS = new Set<string>(DESTINATIONS.map((d) => d.id));
 
-const DEFAULT_BY_AREA: Record<BomcadArea, DestinationId> = {
+export const DEFAULT_BY_AREA: Record<BomcadArea, DestinationId> = {
   engineering: "eng.parts",
   operations: "ops.overview",
+  work: "work.jobs",
   books: "books.overview",
 };
 
@@ -69,13 +70,18 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "copilots": "ops.review",
   "operations/copilots": "ops.review",
   "ops.planning": "ops.planning",
-  "ops.issues": "ops.issues",
-  "operations/issues": "ops.issues",
-  "engineering/issues": "ops.issues",
-  "issues": "ops.issues",
-  "boards": "ops.issues",
-  "sprints": "ops.issues",
-  "backlog": "ops.issues",
+  "work": "work.jobs",
+  "jobs": "work.jobs",
+  "work/jobs": "work.jobs",
+  "work/issues": "work.issues",
+  "work/projects": "work.projects",
+  "projects": "work.projects",
+  "operations/issues": "work.issues",
+  "engineering/issues": "work.issues",
+  "issues": "work.issues",
+  "boards": "work.issues",
+  "sprints": "work.issues",
+  "backlog": "work.issues",
   "operations/planning": "ops.planning",
   "operations/mrp": "ops.planning",
   "planning": "ops.planning",
@@ -124,6 +130,9 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "certs": "ops.quality",
   "ops.sales": "ops.sales",
   "operations/sales": "ops.sales",
+  "operations/sales/orders": "ops.sales",
+  "operations/sales/quotes": "ops.quotes",
+  "operations/sales/customers": "ops.sales",
   "operations/orders": "ops.sales",
   "operations/sales-orders": "ops.sales",
   "sales": "ops.sales",
@@ -131,8 +140,10 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
   "sales-orders": "ops.sales",
   "sap-atp": "ops.sales",
   "operations/sap-atp": "ops.sales",
-  "cpq": "ops.sales",
-  "configurator": "ops.sales",
+  "quotes": "ops.quotes",
+  "operations/quotes": "ops.quotes",
+  "cpq": "ops.quotes",
+  "configurator": "ops.quotes",
   "ops.escalations": "ops.escalations",
   "operations/escalations": "ops.escalations",
   "escalations": "ops.escalations",
@@ -206,6 +217,7 @@ const ROUTE_ALIAS_MAP: Record<string, DestinationId> = {
 };
 
 const ROUTE_NAV_HINTS: Record<string, Record<string, string>> = {
+  "configurator": { "bomcad.sales.tab": "configurator" },
   "ops.purchasing": {},
   "operations/purchasing": {},
   "operations/purchase-orders": {},
@@ -251,6 +263,16 @@ const ECO_FOCUS_ALIASES = new Set([
 ]);
 
 function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string, string> | undefined {
+  const route = ROUTE_ALIAS_MAP[aliasKey] ?? aliasKey;
+  if (recordId && route === "work.issues") return { "bomcad.issues.focusIssueKey": recordId };
+  if (recordId && route === "work.jobs") return { "bomcad.work.focusVisitId": recordId };
+  if (recordId && route === "work.projects") return { "bomcad.work.focusProjectKey": recordId };
+  if (aliasKey === "configurator" || aliasKey === "cpq") return { "bomcad.sales.tab": "configurator" };
+  if (aliasKey === "operations/sales/customers") {
+    return { "bomcad.sales.tab": "customers", ...(recordId && { "bomcad.sales.focusCustomerId": recordId }) };
+  }
+  if (recordId && route === "ops.quotes") return { "bomcad.sales.focusQuoteId": recordId };
+  if (recordId && route === "ops.sales") return { "bomcad.sales.focusOrderId": recordId.split("/")[0] };
   const base = ROUTE_NAV_HINTS[aliasKey];
   if (!base) return undefined;
   const destination = ROUTE_ALIAS_MAP[aliasKey];
@@ -259,9 +281,6 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   }
   if (recordId && destination === "ops.escalations") {
     return { "bomcad.escalations.focusId": recordId };
-  }
-  if (recordId && (aliasKey === "issues" || aliasKey === "operations/issues" || aliasKey === "engineering/issues")) {
-    return { "bomcad.issues.focusIssueKey": recordId };
   }
   if (recordId && ECO_FOCUS_ALIASES.has(aliasKey)) {
     return { "bomcad.eco.focusEcoId": recordId };
@@ -275,14 +294,15 @@ function hintsForRouteAlias(aliasKey: string, recordId?: string): Record<string,
   return Object.keys(base).length > 0 ? { ...base } : undefined;
 }
 
-const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "books"]);
-const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "books", "ecm", "quality"]);
+const KNOWN_TOP_AREAS = new Set(["engineering", "operations", "work", "books"]);
+const KNOWN_TENANT_FOLLOWERS = new Set(["engineering", "operations", "work", "books", "ecm", "quality"]);
 
 export function normalizeArea(raw?: string | null): BomcadArea | undefined {
   if (!raw) return undefined;
   const cleaned = raw.trim().toLowerCase();
   if (cleaned === "engineering" || cleaned === "eng") return "engineering";
   if (cleaned === "operations" || cleaned === "ops" || cleaned === "erp") return "operations";
+  if (cleaned === "work") return "work";
   if (cleaned === "books" || cleaned === "finance") return "books";
   return undefined;
 }
@@ -321,6 +341,13 @@ export function resolveRouteTarget(
   }
 
   const lower = cleaned.toLowerCase();
+  const tab = queryParams.get("tab");
+  const sales = ROUTE_ALIAS_MAP[lower] ?? lower;
+  if (tab && (sales === "ops.quotes" || sales === "ops.sales") &&
+      ["atp", "configurator", "customers", "price-lists", "new"].includes(tab)) {
+    return { destination: sales, area: "operations", tenant: queryTenant, recordId: queryRecordId,
+      rawPath: cleaned, navHints: { "bomcad.sales.tab": tab } };
+  }
   if (VALID_DESTINATIONS.has(lower)) {
     const dest = lower as DestinationId;
     const meta = DESTINATIONS.find((d) => d.id === dest);
@@ -336,7 +363,7 @@ export function resolveRouteTarget(
   }
 
   // Exact alias match (e.g. `mrp`, `books/money-out`, `approvals`, `eto-ecm`, `copilots`, `ledger`)
-  const direct = ROUTE_ALIAS_MAP[lower];
+  const direct = Object.hasOwn(ROUTE_ALIAS_MAP, lower) ? ROUTE_ALIAS_MAP[lower] : undefined;
   if (direct) {
     if (lower === "overview" && areaHint === "books") {
       return {
@@ -522,7 +549,5 @@ export function parseBomcadDeepLink(rawUrl: string): ResolvedNavigation | null {
 
 /** The address a page is reached at, as the app writes it while a person moves around. */
 export function addressOf(destination: DestinationId): string {
-  const [area, page] = destination.split(".");
-  const areaName = area === "eng" ? "engineering" : area === "ops" ? "operations" : area;
-  return `#${areaName}/${page}`;
+  return "#" + DESTINATIONS.find(d => d.id === destination)!.route.slice(1);
 }

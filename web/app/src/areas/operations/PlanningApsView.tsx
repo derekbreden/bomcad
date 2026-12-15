@@ -1,3 +1,4 @@
+import { inBrowserSample } from "../../lib/browserSample";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -1394,15 +1395,14 @@ export function PlanningApsView() {
 
   const [showSapCodes] = useShowSapCodes();
   const caps = useCapabilities();
-  const canPlan = !isLiveServerConnected || caps.can_edit_planning_params;
-  const canReleaseProd = !isLiveServerConnected || caps.can_release_production || caps.is_admin;
-  const canBuild = !isLiveServerConnected || (!caps.is_agent && canReleaseProd && (caps.is_admin || caps.can_write_draft));
-  const canApprovePo = !isLiveServerConnected || caps.can_approve_po;
-  const canCreatePo = !isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement;
-  const canCreateDraftPo =
-    !isLiveServerConnected || caps.can_create_draft_po || caps.can_approve_po || caps.can_manage_procurement;
-  const canCreateReq =
-    !isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params;
+  const hasRecords = isLiveServerConnected || inBrowserSample;
+  const canPlan = !inBrowserSample && (!isLiveServerConnected || caps.can_edit_planning_params);
+  const canReleaseProd = !inBrowserSample && (!isLiveServerConnected || caps.can_release_production || caps.is_admin);
+  const canBuild = !inBrowserSample && (!isLiveServerConnected || (!caps.is_agent && canReleaseProd && (caps.is_admin || caps.can_write_draft)));
+  const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po);
+  const canCreatePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
+  const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected || caps.can_create_draft_po || caps.can_approve_po || caps.can_manage_procurement);
+  const canCreateReq = !inBrowserSample && (!isLiveServerConnected || caps.can_create_requisition || caps.can_edit_planning_params);
   const { canRequest, requesting, requestTransfer } = useTransferRequest();
   const [omduStatusByRef, setOmduStatusByRef] = useState<Record<string, string>>({});
 
@@ -1725,9 +1725,9 @@ export function PlanningApsView() {
   const md04Extracted = useMemo(() => extractLiveMd04Rows(md04Query.data), [md04Query.data]);
 
   const allMd04Rows = useMemo<PlanningMd04Row[]>(() => {
-    if (isLiveServerConnected) return md04Extracted?.rows ?? [];
+    if (hasRecords) return md04Extracted?.rows ?? [];
     return mapDemoMd04(DEMO_MD04_ROWS);
-  }, [md04Extracted, isLiveServerConnected]);
+  }, [md04Extracted, hasRecords]);
 
   const md04Rows = useMemo<PlanningMd04Row[]>(() => {
     if (focus) {
@@ -1935,7 +1935,7 @@ export function PlanningApsView() {
   }, [allMd04Rows]);
 
   const liveMd07Cockpit = useMemo(() => {
-    if (!isLiveServerConnected) return null;
+    if (!hasRecords) return null;
     const base = extractLiveMd07Cockpit(md07Query.data);
     if (!base) return null;
     const adjustedRows = base.rows.map((row) => {
@@ -1961,7 +1961,7 @@ export function PlanningApsView() {
       };
     });
     return { rows: adjustedRows };
-  }, [md07Query.data, isLiveServerConnected, transferPartPlants, transferPloIdsByPartPlant]);
+  }, [md07Query.data, hasRecords, transferPartPlants, transferPloIdsByPartPlant]);
 
   const plannedOrderById = useMemo(() => {
     const map = new Map<string, PlannedOrderSummary>(md04Extracted?.plannedOrderById);
@@ -2991,7 +2991,9 @@ export function PlanningApsView() {
   };
 
   const filteredSortedMd07Rows = useMemo<Md07CockpitRow[]>(() => {
-    const base = (liveMd07Cockpit?.rows ?? []).filter(
+    const base = (liveMd07Cockpit?.rows ?? [])
+      .filter(r => (!plantFilter || r.plantId === plantFilter) && (!controllerFilter || r.mrpController === controllerFilter))
+      .filter(
       (r) =>
         r.actionPriority !== "healthy" ||
         Object.keys(r.exceptionGroupCounts).length > 0,
@@ -3034,18 +3036,18 @@ export function PlanningApsView() {
           return (a.plannedOrdersCount - b.plannedOrdersCount) * factor;
       }
     });
-  }, [liveMd07Cockpit, partNameById, partFilter, md07Sort]);
+  }, [liveMd07Cockpit, partNameById, partFilter, md07Sort, plantFilter, controllerFilter]);
 
   const selectedMd07Row = filteredSortedMd07Rows.find((r) => r.id === selectedId) ?? null;
   const visibleParts = new Set(filteredSortedMd07Rows.map((r) => `${r.plantId}::${r.partId}::${r.segment}`));
-  const matchingExceptions = controllerFilter || partFilter.trim()
+  const matchingExceptions = plantFilter || controllerFilter || partFilter.trim()
     ? liveExceptions.filter((e) => visibleParts.has(`${e.plant}::${e.partId}::${e.segment}`))
     : liveExceptions;
   const shownExceptions = selectedMd07Row
     ? matchingExceptions.filter((e) => e.plant === selectedMd07Row.plantId && e.partId === selectedMd07Row.partId &&
         e.segment === selectedMd07Row.segment)
     : matchingExceptions;
-  const md07BadgeCount = isLiveServerConnected ? matchingExceptions.length : offlineMd07Rows.length;
+  const md07BadgeCount = hasRecords ? matchingExceptions.length : offlineMd07Rows.length;
   const ordersById = useMemo(() => {
     const orders = new Map<string, PlanningMd04Row>();
     for (const row of allMd04Rows) {
@@ -3393,7 +3395,7 @@ export function PlanningApsView() {
         <div className="page-header-left">
           <h1 className="page-title">Planning</h1>
         </div>
-        {subtab !== "hana-mrp" && (
+        {!inBrowserSample && subtab !== "hana-mrp" && (
           <div className="page-actions" style={{ flexWrap: "wrap" }}>
             <OpenEscalationsChip
               departments={PLANNING_ESCALATION_DEPARTMENTS}
@@ -3487,6 +3489,7 @@ export function PlanningApsView() {
           <Activity size={13} />
           <span>Supply &amp; Demand</span>
         </button>
+        {!inBrowserSample && (<>
         <button
           type="button"
           role="tab"
@@ -3511,6 +3514,7 @@ export function PlanningApsView() {
           <Play size={13} />
           <span>What-if</span>
         </button>
+        </>)}
         {profileConfig.showHanaTabs && (
           <button
             type="button"
@@ -3526,7 +3530,7 @@ export function PlanningApsView() {
         )}
       </div>
 
-      {isLiveServerConnected && subtab !== "hana-mrp" && (
+      {hasRecords && subtab !== "hana-mrp" && (
         <div className="filter-bar" style={{ justifyContent: "flex-start", gap: 8 }}>
           {subtab === "orders" && orderFocus ? (
             <>
@@ -3587,7 +3591,7 @@ export function PlanningApsView() {
               </label>
             </>
           )}
-          <label
+          {!inBrowserSample && (<label
             className="btn"
             style={{
               position: "relative",
@@ -3618,7 +3622,7 @@ export function PlanningApsView() {
                 cursor: "pointer",
               }}
             />
-          </label>
+          </label>)}
           {!focus && !(subtab === "orders" && orderFocus) && (plantFilter || controllerFilter || partFilter) && (
             <button
               type="button"
@@ -4255,7 +4259,7 @@ export function PlanningApsView() {
 
       {subtab === "md07" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--gap-lg)" }}>
-          {isLiveServerConnected && liveMd07Cockpit ? (
+          {hasRecords && liveMd07Cockpit ? (
             <>
               <div className="table-wrap">
                 <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>

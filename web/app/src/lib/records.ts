@@ -8,6 +8,7 @@ export type RecordKind =
   | "eco"
   | "ncr"
   | "capa"
+  | "service_visit"
   | "issue"
   | "work_order"
   | "sales_order"
@@ -24,6 +25,7 @@ export const RECORD_KIND_LABELS: Record<RecordKind, string> = {
   eco: "ECO",
   ncr: "NCR",
   capa: "CAPA",
+  service_visit: "Job",
   issue: "Issue",
   work_order: "Work order",
   sales_order: "Sales order",
@@ -64,8 +66,10 @@ export function recordRoute(kind: RecordKind, rawId: string): RecordRoute | null
         destination: "ops.quality",
         hints: { "bomcad.quality.tab": "capas", "bomcad.quality.focusCapaId": id },
       };
+    case "service_visit":
+      return { destination: "work.jobs", hints: { "bomcad.work.focusVisitId": id } };
     case "issue":
-      return { destination: "ops.issues", hints: { "bomcad.issues.focusIssueKey": id } };
+      return { destination: "work.issues", hints: { "bomcad.issues.focusIssueKey": id } };
     case "work_order":
       return {
         destination: "ops.mes",
@@ -78,7 +82,7 @@ export function recordRoute(kind: RecordKind, rawId: string): RecordRoute | null
       };
     case "quote":
       return {
-        destination: "ops.sales",
+        destination: "ops.quotes",
         hints: { "bomcad.sales.tab": "quotes", "bomcad.sales.focusQuoteId": id },
       };
     case "customer":

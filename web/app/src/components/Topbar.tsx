@@ -1,3 +1,5 @@
+import { inBrowserSample } from "../lib/browserSample";
+import { studioFor } from "../lib/studios";
 import { useEffect, useRef, useState } from "react";
 import { HardDrive, Info, Moon, PanelLeft, PanelRight, Rows3, Search, Sun, Terminal, User, UserCheck } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
@@ -117,6 +119,9 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
               <PanelLeft size={15} />
             </button>
 
+            {inBrowserSample ? (
+              <span className="sample-label">{studioFor(destination)?.title} <small>Sample</small></span>
+            ) : (
             <button
               type="button"
               className="global-search"
@@ -127,6 +132,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
               <span className="global-search-placeholder">Search</span>
               <span className="kbd-hint">⌘K</span>
             </button>
+            )}
           </>
         ) : (
           <div className="brand-mark">
@@ -169,7 +175,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         {/* Quiet Ghost Theme Toggle */}
         <button
           type="button"
-          className="icon-btn topbar-desktop-only"
+          className={inBrowserSample ? "icon-btn" : "icon-btn topbar-desktop-only"}
           data-testid="theme-toggle-btn"
           aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
@@ -183,7 +189,10 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
         )}
         <WriteToDerek destination={isColdStartGate ? undefined : destination} />
         {teamOpen && <TeamMembersModal open onClose={() => setTeamOpen(false)} />}
-        {!isColdStartGate && (
+        {inBrowserSample && (
+          <a className="btn btn-primary start-own" href={`../?studio=${studioFor(destination)?.id}#get`}>Get Bomcad</a>
+        )}
+        {!isColdStartGate && !inBrowserSample && (
           <div className="topbar-menu-wrap" ref={userMenuRef}>
             <button
               type="button"

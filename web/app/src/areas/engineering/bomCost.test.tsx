@@ -10,7 +10,7 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
-function openValve(options: {
+async function openValve(options: {
   coilCost?: string;
   noCastingRecord?: boolean;
   noSpoolRecord?: boolean;
@@ -49,10 +49,12 @@ function openValve(options: {
   renderLive("valves", "enterprise_mfg", <><MaterialsBomView /><PropertiesInspector /></>, {
     capabilities: { can_create_draft_po: true },
   });
+  await screen.findByTestId("bom-coverage");
+  fireEvent.change(screen.getByLabelText("Build quantity"), { target: { value: "15" } });
 }
 
 it("keeps a missing replacement pending in the lines, assembly and inspector without assigning a source", async () => {
-  openValve({});
+  await openValve({});
   const row = (await screen.findByTestId("bom-stock-P100|COIL")).closest("tr")!;
   const pending = within(row).getByText("Pending");
   expect(pending.closest("td")).toHaveAttribute("colspan", "2");
@@ -71,7 +73,7 @@ it("keeps a missing replacement pending in the lines, assembly and inspector wit
 });
 
 it("preserves an explicit zero price and never charges again for a casting inside a priced spool", async () => {
-  openValve({ coilCost: "0.000000" });
+  await openValve({ coilCost: "0.000000" });
   const row = (await screen.findByTestId("bom-stock-P100|COIL")).closest("tr")!;
   expect(within(row).getAllByText("$0.00")).toHaveLength(2);
   expect(screen.getByText("$92.00 each")).toBeInTheDocument();
@@ -79,27 +81,27 @@ it("preserves an explicit zero price and never charges again for a casting insid
 });
 
 it("does not treat one casting as the price of a missing spool record", async () => {
-  openValve({ coilCost: "36.50", noSpoolRecord: true });
+  await openValve({ coilCost: "36.50", noSpoolRecord: true });
   expect(await screen.findByText("Cost pending for 15 units")).toBeInTheDocument();
   expect(screen.getByText("1 unpriced component")).toBeInTheDocument();
   expect(screen.getByText("$720.00")).toBeInTheDocument();
 });
 
 it("excludes an unpriced child already covered by a parent cost", async () => {
-  openValve({ coilCost: "36.50", noCastingRecord: true });
+  await openValve({ coilCost: "36.50", noCastingRecord: true });
   expect(await screen.findByText("$165.00 each")).toBeInTheDocument();
   expect(screen.getByText("$2,475.00")).toBeInTheDocument();
   expect(within(screen.getByTestId("bom-stock-P100|CAST").closest("tr")!).getByText("Pending")).toBeInTheDocument();
 });
 
 it("counts only the extra casting when a part is also required outside a priced assembly", async () => {
-  openValve({ coilCost: "36.50", castingAlsoRequired: true });
+  await openValve({ coilCost: "36.50", castingAlsoRequired: true });
   expect(await screen.findByText("$213.00 each")).toBeInTheDocument();
   expect(screen.getByText("$3,195.00")).toBeInTheDocument();
 });
 
 it("uses the order's minimum lot to price a purchase without inflating the assembly cost", async () => {
-  openValve({ coilCost: "36.50", minimumLot: "50" });
+  await openValve({ coilCost: "36.50", minimumLot: "50" });
   expect(await screen.findByText("$165.00 each")).toBeInTheDocument();
   expect(screen.getByText(/\$1,825.00 to buy/)).toBeInTheDocument();
   fireEvent.click(screen.getByTestId("create-shortage-po-btn"));
@@ -107,7 +109,7 @@ it("uses the order's minimum lot to price a purchase without inflating the assem
 });
 
 it.each(["", "invalid"])("keeps an unavailable purchase cost (%j) out of the order", async (coilCost) => {
-  openValve({ coilCost });
+  await openValve({ coilCost });
   expect(await screen.findByText(/Purchase cost pending/)).toBeInTheDocument();
   fireEvent.click(screen.getByTestId("create-shortage-po-btn"));
   const vendor = await screen.findByRole("option", { name: /Coil Works/ });

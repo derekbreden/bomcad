@@ -1,7 +1,7 @@
 {
   "name": "Bomcad",
   "short_name": "Bomcad",
-  "description": "Unified Engineering, Operations, and Books workspace with offline field sync.",
+  "description": "Design a product, schedule jobs, track stock and orders, price a quote or keep your books.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

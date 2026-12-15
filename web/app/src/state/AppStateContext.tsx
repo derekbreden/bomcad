@@ -22,6 +22,8 @@ import {
   type ThemeMode,
   type UnitDisplayMode,
 } from "../types/domain";
+import { browserStart, inBrowserSample, sampleCompany, samplePages } from "../lib/browserSample";
+import { findStudio, studioFor } from "../lib/studios";
 import { DEMO_TENANTS } from "../data/demoWorkspace";
 import { BKQ_COVERAGE_SUMMARY, isHanaSandboxTenant } from "../data/hanaSandboxData";
 import {
@@ -31,7 +33,7 @@ import {
   writeShowAllWorkspacesPreference,
 } from "../lib/profiles";
 import { emitNavHints } from "../lib/navHints";
-import { addressOf, parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
+import { addressOf, DEFAULT_BY_AREA, parseBomcadDeepLink, resolveRouteTarget } from "../lib/routing";
 
 export interface ActiveHanaMeta extends HanaTenantMeta {
   /** Human-readable SAP source SID / label shown in badges (mirrors `sid`). */
@@ -222,12 +224,6 @@ interface AppStateContextValue {
 
 const AppStateContext = createContext<AppStateContextValue | null>(null);
 
-const DEFAULT_DEST_BY_AREA: Record<BomcadArea, DestinationId> = {
-  engineering: "eng.parts",
-  operations: "ops.overview",
-  books: "books.overview",
-};
-
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
     const val = localStorage.getItem(key) as T | null;
@@ -276,6 +272,7 @@ function readInitialDensity(): DensityMode {
 function readInitialTenant(): string {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
+    if (inBrowserSample) return sampleCompany(browserStart(params).sample).slug;
     const q = params.get("tenant")?.trim();
     if (q) return q;
     const hashResolved = resolveRouteTarget(window.location.hash);
@@ -313,6 +310,7 @@ export function hasExplicitInitialRoute(): boolean {
   if (typeof window === "undefined") return false;
   const params = new URLSearchParams(openingAddress?.search ?? window.location.search);
   const hasHash = (openingAddress?.hash ?? window.location.hash).length > 1;
+  if (findStudio(params.get("studio"))) return true;
   const hasRouteParam = Boolean(params.get("route")?.trim());
   const hasAreaParam = Boolean(params.get("area")?.trim());
   const hasDataRoute = Boolean(document.documentElement.dataset.route?.trim());
@@ -362,6 +360,12 @@ function readInitialNavigation(): {
     if (!resolved.destination && areaHint) {
       resolved = resolveRouteTarget("", areaHint);
     }
+    const studio = findStudio(params.get("studio"));
+    if (inBrowserSample && (!resolved.destination || !samplePages.includes(resolved.destination))) {
+      resolved = { destination: browserStart(params).pages[0] };
+    } else if (!resolved.destination && studio) {
+      resolved = { destination: studio.pages[0] };
+    }
     if (resolved.destination) {
       const proposalFromQuery = params.get("proposal")?.trim() || null;
       const focusedProposalId =
@@ -401,7 +405,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const destinationRef = useRef<DestinationId>(destination);
   destinationRef.current = destination;
   const [lastDestByArea, setLastDestByArea] =
-    useState<Record<BomcadArea, DestinationId>>(DEFAULT_DEST_BY_AREA);
+    useState<Record<BomcadArea, DestinationId>>(DEFAULT_BY_AREA);
 
   const [theme, setThemeState] = useState<ThemeMode>(readInitialTheme);
   const [density, setDensityState] = useState<DensityMode>(readInitialDensity);
@@ -426,7 +430,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     () => initialNavRef.current!.focusedProposalId,
   );
 
-  const [tenants, setTenants] = useState<TenantSummary[]>(DEMO_TENANTS);
+  const [tenants, setTenants] = useState<TenantSummary[]>(() => inBrowserSample ? [sampleCompany(browserStart(new URLSearchParams(window.location.search)).sample)] : DEMO_TENANTS);
   const [activeTenant, setActiveTenantState] = useState<string>(readInitialTenant);
   const activeTenantRef = useRef(activeTenant);
   activeTenantRef.current = activeTenant;
@@ -651,6 +655,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       }
       setActiveTenantState(slug);
       try {
+        if (inBrowserSample) return;
         if (slug) localStorage.setItem("bomcad.tenant", slug);
         else localStorage.removeItem("bomcad.tenant");
       } catch {
@@ -691,6 +696,20 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (toast: Omit<ToastItem, "id">) => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+      const durationMs = toast.tone === "error" ? 7500 : 4500;
+      window.setTimeout(() => dismissToast(id), durationMs);
+    },
+    [dismissToast],
+  );
+
   const navigate = useCallback(
     (target: DestinationId | (string & {}), opts?: { preserveInspector?: boolean }) => {
       const directMeta = DESTINATIONS.find((d) => d.id === target);
@@ -699,7 +718,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         nextDest = directMeta.id;
       } else {
         const resolved = resolveRouteTarget(target);
-        if (resolved.tenant) {
+        if (!inBrowserSample && resolved.tenant) {
           setActiveTenant(resolved.tenant);
         }
         if (resolved.navHints) {
@@ -707,6 +726,21 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         }
         if (!resolved.destination) return;
         nextDest = resolved.destination;
+      }
+
+      if (inBrowserSample) {
+        if (!samplePages.includes(nextDest)) {
+          pushToast({ tone: "info", title: "Available in the full app", detail: "Download Bomcad or start a hosted company to use this tool." });
+          return;
+        }
+        const studio = studioFor(nextDest);
+        if (studio) {
+          const sample = sampleCompany(studio.sample);
+          if (activeTenantRef.current !== sample.slug) {
+            setTenants([sample]);
+            setActiveTenant(sample.slug);
+          }
+        }
       }
 
       const prevDest = destinationRef.current;
@@ -737,12 +771,12 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setLastDestByArea((prev) => ({ ...prev, [meta.area]: nextDest }));
       }
     },
-    [setActiveTenant],
+    [setActiveTenant, pushToast],
   );
 
   const setArea = useCallback(
     (nextArea: BomcadArea) => {
-      const target = lastDestByArea[nextArea] ?? DEFAULT_DEST_BY_AREA[nextArea];
+      const target = lastDestByArea[nextArea] ?? DEFAULT_BY_AREA[nextArea];
       navigate(target);
     },
     [lastDestByArea, navigate],
@@ -757,20 +791,6 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     setInspected(null);
     setInspectorOpen(false);
   }, []);
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const pushToast = useCallback(
-    (toast: Omit<ToastItem, "id">) => {
-      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
-      const durationMs = toast.tone === "error" ? 7500 : 4500;
-      window.setTimeout(() => dismissToast(id), durationMs);
-    },
-    [dismissToast],
-  );
 
   const reportApiError = useCallback(
     (actionLabel: string, err: unknown) => {
@@ -934,7 +954,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   const writtenDestinationRef = useRef<DestinationId | null>(null);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (activeTenant) params.set("tenant", activeTenant);
+    if (inBrowserSample) {
+      params.set("studio", studioFor(destination)?.id ?? "bom");
+      params.delete("tenant");
+    } else if (activeTenant) params.set("tenant", activeTenant);
     else params.delete("tenant");
     const query = params.toString();
     const url = `${window.location.pathname}${query ? `?${query}` : ""}${addressOf(destination)}`;
@@ -942,7 +965,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       writtenDestinationRef.current = destination;
       return;
     }
-    const personMoved = isLiveServerConnected && writtenDestinationRef.current !== null && writtenDestinationRef.current !== destination;
+    const personMoved = (isLiveServerConnected || inBrowserSample) && writtenDestinationRef.current !== null && writtenDestinationRef.current !== destination;
     if (personMoved) window.history.pushState(null, "", url);
     else window.history.replaceState(null, "", url);
     writtenDestinationRef.current = destination;
@@ -971,7 +994,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (!window.location.hash || window.location.hash.length <= 1) return;
       const areaHint = document.documentElement.dataset.area;
       const resolved = resolveRouteTarget(window.location.hash, areaHint);
-      if (resolved.tenant) {
+      if (!inBrowserSample && resolved.tenant) {
         setActiveTenant(resolved.tenant);
       }
       if (resolved.navHints) {
@@ -996,7 +1019,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         `${window.location.pathname}${window.location.search}`,
         areaHint,
       );
-      if (resolved.tenant) {
+      if (!inBrowserSample && resolved.tenant) {
         setActiveTenant(resolved.tenant);
       }
       if (resolved.navHints) {
