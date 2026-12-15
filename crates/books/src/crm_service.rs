@@ -1428,6 +1428,11 @@ fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<S
                     map.insert(v.visit_id.clone(), v);
                 }
             }
+            "books.route_visit_moved" => {
+                if let Some(visit) = map.get_mut(&ev.aggregate_id) {
+                    visit.visit_date = serde_json::from_value(ev.payload)?;
+                }
+            }
             "books.route_visit_completed" => {
                 if let Some(visit) = map.get_mut(&ev.aggregate_id) {
                     visit.status = VisitStatus::Completed;

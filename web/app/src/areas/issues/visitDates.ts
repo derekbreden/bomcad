@@ -1,0 +1,22 @@
+export type VisitSeries = { cadence: "weekly" | "biweekly" | "monthly"; count: number };
+
+export function dayAfter(start: string, days: number) {
+  const date = new Date(start + "T00:00:00Z");
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+export function visitDates(start: string, repeat?: VisitSeries) {
+  if (!repeat) return [start];
+  if (!Number.isInteger(repeat.count) || repeat.count < 2 || repeat.count > 52) {
+    throw new Error("Choose between 2 and 52 visits.");
+  }
+  return Array.from({ length: repeat.count }, (_, index) => {
+    if (repeat.cadence !== "monthly") return dayAfter(start, index * (repeat.cadence === "weekly" ? 7 : 14));
+    const date = new Date(start + "T00:00:00Z");
+    const day = date.getUTCDate();
+    date.setUTCMonth(date.getUTCMonth() + index + 1, 0);
+    date.setUTCDate(Math.min(day, date.getUTCDate()));
+    return date.toISOString().slice(0, 10);
+  });
+}

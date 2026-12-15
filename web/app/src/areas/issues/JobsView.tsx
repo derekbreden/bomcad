@@ -1,9 +1,10 @@
+import { VisitCalendar } from "./VisitCalendar";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Plus, Search } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { ServiceInvoice } from "../books/components/ServiceDrafts";
 import { useOpenRecord } from "../../components/RecordLink";
-import { formatMoney } from "../../lib/format";
+import { formatMoney, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { jobStatus, sampleWork, workBoard, useWork, visitWhen, type Job } from "./work";
 import { ProjectField, ScheduleVisit } from "./ScheduleVisit";
@@ -17,13 +18,14 @@ export function JobsView() {
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState<typeof filters[number]>("Upcoming");
   const [schedule, setSchedule] = useState<Job | "new" | null>(null);
+  const [calendar, setCalendar] = useState(false);
   const [search, setSearch] = useState("");
   useEffect(() => {
     setSelected(""); setFilter("Upcoming"); setSearch(""); setSchedule(null);
   }, [tenant]);
   useNavHintListener(() => {
     const hint = consumeNavHint("bomcad.work.focusVisitId");
-    if (hint) { setSelected(hint); setSearch(""); setFilter("All jobs"); }
+    if (hint) { setCalendar(false); setSelected(hint); setSearch(""); setFilter("All jobs"); }
   });
   const all = jobs.data ?? [];
   const shown = all.filter((job) => {
@@ -38,7 +40,10 @@ export function JobsView() {
     <div className="work-view">
       <div className="view-header">
         <h1 className="view-title">Jobs</h1>
-        {canSchedule && all.length > 0 && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
+        {all.length > 0 && <div className="view-actions">
+          <button className="btn" onClick={() => setCalendar(value => !value)}><CalendarDays size={14} />{calendar ? "List" : "Calendar"}</button>
+          {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
+        </div>}
       </div>
       {jobs.isError ? <p role="alert">Couldn’t load jobs. <button className="btn-link" onClick={() => void jobs.refetch()}>Try again</button></p>
         : jobs.isLoading ? <p className="cell-muted">Loading jobs…</p>
@@ -49,6 +54,9 @@ export function JobsView() {
             <p>Set a day, agree on a price and choose who will do the work.</p>
             {canSchedule && <button className="btn btn-primary" onClick={() => setSchedule("new")}><Plus size={14} />New job</button>}
           </div>
+        ) : calendar ? (
+          <VisitCalendar work={work} first={active?.visit.visit_date ?? todayIsoDate()}
+            openJob={job => { setSelected(job.visit.visit_id); setFilter("All jobs"); setSearch(""); setCalendar(false); }} />
         ) : (
           <div className={`work-split${selected && active ? " has-selection" : ""}`}>
             <div className="work-queue">
@@ -58,7 +66,9 @@ export function JobsView() {
               </div>
               <label className="work-search"><Search size={15} /><input value={search} type="search" placeholder="Search jobs" aria-label="Search jobs"
                 onChange={(e) => { setSearch(e.target.value); setSelected(""); }} /></label>
-              {!shown.length && <div className="work-note">{search ? "No matching jobs." : filter === "Upcoming" ? "No upcoming visits." : "No jobs waiting for an invoice."}</div>}
+              {!shown.length && <div className="work-note">{search ? "No matching jobs." : filter === "Upcoming" ? "No upcoming visits." :
+                <>All caught up. {all.some(job => job.visit.status === "scheduled") &&
+                  <button type="button" className="btn-link" onClick={() => changeFilter("Upcoming")}>View upcoming visits</button>}</>}</div>}
               {shown.map((job) => {
                 const { visit } = job;
                 const state = jobStatus(job);
@@ -82,7 +92,7 @@ export function JobsView() {
           </div>
         )}
       {schedule && <ScheduleVisit work={work} previous={schedule === "new" ? undefined : schedule} onClose={() => setSchedule(null)}
-        onSaved={(id) => { setSchedule(null); setSelected(id); setSearch(""); setFilter("Upcoming"); }} />}
+        onSaved={(id) => { setCalendar(false); setSchedule(null); setSelected(id); setSearch(""); setFilter("Upcoming"); }} />}
     </div>
   );
 }

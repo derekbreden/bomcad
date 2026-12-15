@@ -1,9 +1,10 @@
+import { visitDates, type VisitSeries } from "./visitDates";
 import { createPortal } from "react-dom";
 import { useId, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
-import { todayIsoDate } from "../../lib/format";
+import { formatShortDate, todayIsoDate } from "../../lib/format";
 import type { LiveServiceCustomer } from "../books/components/ServiceCrmPanel";
 import { CreateProjectModal } from "./IssueModals";
 import { sampleWork, type Job, type Visit, type useWork } from "./work";
@@ -44,6 +45,7 @@ export type ScheduleInput = {
   customer?: string;
   location?: string;
   visit_date: string;
+  repeat?: VisitSeries;
   start_time?: string;
   project_key?: string;
   crew_id?: string;
@@ -54,6 +56,12 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
   work: Work; previous?: Job; onClose: () => void; onSaved: (id: string) => void;
 }) {
   const { tenant, refresh } = work;
+  const [first, setFirst] = useState(todayIsoDate);
+  const [cadence, setCadence] = useState<VisitSeries["cadence"] | "">("");
+  const [count, setCount] = useState("4");
+  const repeat = cadence ? { cadence, count: Number(count) } : undefined;
+  const ready = !repeat || (Number.isInteger(repeat.count) && repeat.count >= 2 && repeat.count <= 52);
+  const last = ready && first && repeat && first.length === 10 ? visitDates(first, repeat).at(-1) : undefined;
   const [customerId, setCustomerId] = useState("");
   const [project, setProject] = useState(previous?.visit.appointment?.project_key ?? "");
   const [busy, setBusy] = useState(false);
@@ -79,7 +87,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
         ...(customer ? { customer_id: customerId, property_id: text("property") } :
           { customer: text("customer"), location: text("location") }),
       }),
-      visit_date: text("date"), start_time: time ? time + ":00" : undefined,
+      visit_date: first, repeat, start_time: time ? time + ":00" : undefined,
       project_key: project || undefined, crew_id: text("crew") || undefined, notes: text("notes") || undefined,
     };
     setBusy(true); setError("");
@@ -97,7 +105,7 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
       subtitle={previous && `${previous.name} · ${previous.customer}`} variant="drawer" width="md" testId="schedule-visit"
       footer={<>
         <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" form={formId} disabled={busy || customers.isLoading}>{busy ? "Scheduling…" : "Schedule visit"}</button>
+        <button className="btn btn-primary" form={formId} disabled={busy || customers.isLoading || !ready || !first}>{busy ? "Scheduling…" : repeat && ready ? `Schedule ${count} visits` : "Schedule visit"}</button>
       </>}>
       <form id={formId} className="work-form" onSubmit={(e) => void submit(e)}>
         {!previous && <>
@@ -116,9 +124,21 @@ export function ScheduleVisit({ work, previous, onClose, onSaved }: {
           <label className="field">Agreed price per visit<input type="number" min="0.01" step="0.01" className="input num" inputMode="decimal" name="price" required /></label>
         </>}
         <div className="form-grid">
-          <label className="field">Visit date<input className="input" name="date" type="date" defaultValue={todayIsoDate()} required /></label>
+          <label className="field">Visit date<input className="input" name="date" type="date" value={first} onChange={event => setFirst(event.target.value)} required /></label>
           <label className="field">Start time (optional)<input className="input" name="time" type="time" defaultValue={previous?.visit.appointment?.start_time?.slice(0,5)} /></label>
         </div>
+        <div className="form-grid">
+          <label className="field">Repeat<select className="select" value={cadence}
+            onChange={event => setCadence(event.target.value as typeof cadence)}>
+            <option value="">Just once</option>
+            <option value="weekly">Weekly</option>
+            <option value="biweekly">Every two weeks</option>
+            <option value="monthly">Monthly</option>
+          </select></label>
+          {cadence && <label className="field">Total visits<input type="number" min={2} max={52} step={1}
+            className="input" value={count} onChange={event => setCount(event.target.value)} required /></label>}
+        </div>
+        {last && <span className="cell-muted">Last visit · {formatShortDate(last, true)}</span>}
         <label className="field">Assigned to<input className="input" name="crew" list={formId+"-crews"} placeholder="Person or crew"
           defaultValue={previous?.visit.crew_id} /></label>
         <datalist id={formId+"-crews"}>{[...crews].map((crew) => <option value={crew} key={crew} />)}</datalist>

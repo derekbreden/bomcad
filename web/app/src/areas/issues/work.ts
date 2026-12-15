@@ -47,12 +47,16 @@ export interface Job {
   issues: { key: string; title: string; open: boolean; note?: string; description: string }[];
 }
 
-export function visitWhen(visit: Visit) {
+export function visitTime(visit: Visit) {
   const time = visit.appointment?.start_time;
-  const date = formatShortDate(visit.visit_date, !visit.visit_date.startsWith(String(new Date().getFullYear())));
-  if (!time) return date;
+  if (!time) return "";
   const [hour, minute] = time.split(":").map(Number);
-  return `${date} · ${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
+export function visitWhen(visit: Visit) {
+  const date = formatShortDate(visit.visit_date, !visit.visit_date.startsWith(String(new Date().getFullYear())));
+  return [date, visitTime(visit)].filter(Boolean).join(" · ");
 }
 
 export function jobStatus({ visit, issues }: Job) {

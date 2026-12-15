@@ -14,8 +14,45 @@ pub struct Appointment {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct VisitSeries {
+    cadence: RouteCadence,
+    count: u8,
+}
+
+fn dates(first: NaiveDate, repeat: Option<VisitSeries>) -> ErpResult<Vec<NaiveDate>> {
+    let Some(series) = repeat else {
+        return Ok(vec![first]);
+    };
+    if !(2..=52).contains(&series.count) || series.cadence == RouteCadence::Once {
+        return Err(ErpError::Validation(
+            "Choose between 2 and 52 visits.".into(),
+        ));
+    }
+    (0..series.count)
+        .map(|index| {
+            match series.cadence {
+                RouteCadence::Weekly => {
+                    first.checked_add_days(chrono::Days::new(7 * u64::from(index)))
+                }
+                RouteCadence::Biweekly => {
+                    first.checked_add_days(chrono::Days::new(14 * u64::from(index)))
+                }
+                RouteCadence::Monthly => {
+                    first.checked_add_months(chrono::Months::new(u32::from(index)))
+                }
+                RouteCadence::Once => None,
+            }
+            .ok_or_else(|| {
+                ErpError::Validation("Choose a shorter series or an earlier start.".into())
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ScheduleVisit {
     pub visit_date: NaiveDate,
+    pub repeat: Option<VisitSeries>,
     pub start_time: Option<NaiveTime>,
     pub project_key: Option<String>,
     pub crew_id: Option<String>,
@@ -83,6 +120,7 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "schedule visit")?;
+    let visit_dates = dates(req.visit_date, req.repeat)?;
     let project_key = clean(req.project_key);
     if let Some(key) = &project_key {
         let db = ws.tenant_db().ok_or_else(|| {
@@ -113,16 +151,6 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
                 .into_iter()
                 .find(|r| r.route_id == route_id && r.active)
                 .ok_or_else(|| ErpError::Validation("Choose an active job or route.".into()))?;
-            if visits.iter().any(|v| {
-                v.route_id == route_id
-                    && v.visit_date == req.visit_date
-                    && v.status == VisitStatus::Scheduled
-                    && v.appointment.as_ref().and_then(|a| a.start_time) == req.start_time
-            }) {
-                return Err(ErpError::Validation(
-                    "This visit is already on the schedule.".into(),
-                ));
-            }
             route
         }
         JobSource::Job {
@@ -203,16 +231,25 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         billed_invoice_id: None,
         batch_id: None,
     };
-    events.push(EventEnvelope::new(
-        ws.company().clone(),
-        None,
-        &actor.id,
-        BOOKS_WRITER_ID,
-        "books_route_visit",
-        &visit.visit_id,
-        "books.route_visit_scheduled",
-        serde_json::to_value(&visit)?,
-    ));
+    for (index, day) in visit_dates.into_iter().enumerate() {
+        let mut item = visit.clone();
+        item.visit_date = day;
+        item.visit_id = number
+            .checked_add(index as u64)
+            .ok_or_else(|| ErpError::Validation("No job numbers available.".into()))?
+            .to_string();
+        check_slot(&visits, &item)?;
+        events.push(EventEnvelope::new(
+            ws.company().clone(),
+            None,
+            &actor.id,
+            BOOKS_WRITER_ID,
+            "books_route_visit",
+            &item.visit_id,
+            "books.route_visit_scheduled",
+            serde_json::to_value(&item)?,
+        ));
+    }
     let expected: Vec<_> = events
         .iter()
         .map(|e| (e.aggregate_type.as_str(), e.aggregate_id.as_str(), 0))
@@ -222,6 +259,87 @@ pub fn schedule_visit(ws: &BooksWorkspace, req: ScheduleVisit) -> ErpResult<Rout
         sync_service_customer_to_master(ws, &customer);
     }
     Ok(visit)
+}
+
+fn check_slot(others: &[RouteVisit], visit: &RouteVisit) -> ErpResult<()> {
+    let time = visit.appointment.as_ref().and_then(|a| a.start_time);
+    for other in others {
+        if other.status != VisitStatus::Scheduled
+            || other.visit_date != visit.visit_date
+            || other.appointment.as_ref().and_then(|a| a.start_time) != time
+        {
+            continue;
+        }
+        let same_crew = visit
+            .crew_id
+            .as_ref()
+            .zip(other.crew_id.as_ref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if other.route_id == visit.route_id || (time.is_some() && same_crew) {
+            return Err(ErpError::Validation(format!(
+                "Job {} already occupies that slot on {}. Choose another time or crew.",
+                other.visit_id, other.visit_date
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MoveVisits {
+    pub visit_ids: Vec<String>,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    #[serde(default)]
+    pub sign_off: ActionSignOff,
+}
+
+pub fn move_visits(ws: &BooksWorkspace, req: MoveVisits) -> ErpResult<Vec<RouteVisit>> {
+    let actor = req
+        .sign_off
+        .require_confirmed(ws.company(), "move visits")?;
+    let (mut visits, versions) = visit_snapshot(ws)?;
+    let ids = req.visit_ids.into_iter().collect::<BTreeSet<_>>();
+    if ids.is_empty() || req.from == req.to {
+        return Err(ErpError::Validation(
+            "Select visits and a different date.".into(),
+        ));
+    }
+    let mut moved = Vec::new();
+    let mut events = Vec::new();
+    for id in &ids {
+        let pos = visits
+            .iter()
+            .position(|v| {
+                &v.visit_id == id && v.visit_date == req.from && v.status == VisitStatus::Scheduled
+            })
+            .ok_or_else(|| {
+                ErpError::Validation(format!(
+                    "Job {id} is no longer on that day's schedule. Refresh the calendar."
+                ))
+            })?;
+        let mut visit = visits.swap_remove(pos);
+        visit.visit_date = req.to;
+        check_slot(&visits, &visit)?;
+        check_slot(&moved, &visit)?;
+        events.push(EventEnvelope::new(
+            ws.company().clone(),
+            None,
+            &actor.id,
+            BOOKS_WRITER_ID,
+            "books_route_visit",
+            id,
+            "books.route_visit_moved",
+            serde_json::to_value(req.to)?,
+        ));
+        moved.push(visit);
+    }
+    let expected: Vec<_> = ids
+        .iter()
+        .map(|id| ("books_route_visit", id.as_str(), versions[id]))
+        .collect();
+    ws.store().append_expected_all(&expected, &events)?;
+    Ok(moved)
 }
 
 pub fn complete_visit(ws: &BooksWorkspace, req: CompleteVisit) -> ErpResult<RouteVisit> {
@@ -362,6 +480,11 @@ pub fn list_jobs(ws: &BooksWorkspace) -> ErpResult<Vec<Job>> {
         (
             !scheduled,
             if scheduled { days } else { -days },
+            visit
+                .appointment
+                .as_ref()
+                .and_then(|a| a.start_time)
+                .is_none(),
             visit.appointment.as_ref().and_then(|a| a.start_time),
         )
     });
@@ -385,4 +508,42 @@ pub(super) fn visit_charges<'a>(
             taxable: item.taxable,
         })
         .chain(visit.add_on_lines.iter().cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monthly_series_keeps_the_original_day_after_a_short_month() {
+        let days = dates(
+            NaiveDate::from_ymd_opt(2028, 1, 31).unwrap(),
+            Some(VisitSeries {
+                cadence: RouteCadence::Monthly,
+                count: 3,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            days.iter().map(|day| day.day()).collect::<Vec<_>>(),
+            [31, 29, 31]
+        );
+    }
+
+    #[test]
+    fn repeated_visits_have_a_finite_end() {
+        let first = NaiveDate::from_ymd_opt(2028, 12, 31).unwrap();
+        let every_other_week = |count| {
+            dates(
+                first,
+                Some(VisitSeries {
+                    cadence: RouteCadence::Biweekly,
+                    count,
+                }),
+            )
+        };
+        assert_eq!((every_other_week(4).unwrap()[3] - first).num_days(), 42);
+        assert!(every_other_week(0).is_err());
+        assert!(every_other_week(53).is_err());
+    }
 }

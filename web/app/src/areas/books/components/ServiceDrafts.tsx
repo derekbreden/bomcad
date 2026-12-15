@@ -1,5 +1,6 @@
+import { createPortal } from "react-dom";
 import { useState } from "react";
-import { ArrowRight, Check } from "lucide-react";
+import { ArrowRight, Check, Printer } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
@@ -18,7 +19,7 @@ function dueDate(issued: string, days: number) {
 }
 
 export function ServiceInvoice({ job, onClose }: { job: Job; onClose: () => void }) {
-  const { activeTenant, pushToast } = useAppState();
+  const { activeTenant, activeTenantObj, pushToast } = useAppState();
   const caps = useCapabilities();
   const canPost = !inBrowserSample && !caps.is_agent && (caps.can_post_invoice || caps.can_post_journal);
   const [date, setDate] = useState(() => [todayIsoDate(), job.visit.visit_date].sort()[1]);
@@ -53,11 +54,39 @@ export function ServiceInvoice({ job, onClose }: { job: Job; onClose: () => void
     <DrawerModal open onClose={() => !posting && onClose()} title="Draft invoice" subtitle={`Books · Job ${visit.visit_id}`} width="md"
       testId="job-invoice" footer={<>
         <button className="btn btn-ghost" disabled={posting} onClick={onClose}>Close</button>
-        {inBrowserSample ? <a className="btn btn-primary" href="../?studio=work#get">Get Bomcad <ArrowRight size={14} /></a> :
-          canPost && <button className="btn btn-primary" onClick={() => void post()} disabled={posting || !due || date < visit.visit_date}>
+        <button className="btn" type="button" onClick={() => window.print()} disabled={posting || !due || date < visit.visit_date}>
+          <Printer size={15} />Print draft
+        </button>
+        {canPost && <button className="btn btn-primary" onClick={() => void post()} disabled={posting || !due || date < visit.visit_date}>
             <Check size={15} />{posting ? "Posting…" : `Post invoice · ${amount(job.total)}`}
           </button>}
       </>}>
+      {due && date >= visit.visit_date && createPortal(
+        <article className="service-print">
+          <header>
+            <div><b>{activeTenantObj?.legal_name}</b><h1>{inBrowserSample ? "Sample invoice" : "Draft invoice"}</h1></div>
+            <strong>Draft · Not for payment</strong>
+          </header>
+          <section>
+            <div>
+              <small>Prepared for</small><h2>{job.customer}</h2>
+              {job.location && job.location !== job.customer && <p>{job.location}</p>}
+              <p>Job {visit.visit_id} · Visit on {formatShortDate(visit.visit_date, true)}</p>
+            </div>
+            <div><small>Invoice date</small><p>{formatShortDate(date, true)}</p><small>Due date</small><p>{formatShortDate(due, true)}</p></div>
+          </section>
+          <table>
+            <thead><tr><th>Service</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead>
+            <tbody>{job.lines.map((line, index) => (
+              <tr key={index}><td>{line.description}</td><td>{parseDecimal(line.quantity)}</td><td>{amount(line.unit_price)}</td><td>{amount(line.amount)}</td></tr>
+            ))}</tbody>
+          </table>
+          <footer>
+            <p><span>Subtotal</span>{amount(job.subtotal)}</p>
+            <p><span>Sales tax</span>{amount(job.tax_amount)}</p>
+            <p><span>Total · {job.currency}</span>{amount(job.total)}</p>
+          </footer>
+        </article>, document.body)}
       <article className="work-detail">
         <div><h2>{job.customer}</h2>{job.location && <p>{job.location}</p>}</div>
         <div className="work-row">

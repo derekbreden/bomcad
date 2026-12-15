@@ -469,6 +469,7 @@ fn seed_jobs(
             ws,
             ScheduleVisit {
                 source,
+                repeat: None,
                 visit_date: day,
                 start_time: time,
                 crew_id: crew,

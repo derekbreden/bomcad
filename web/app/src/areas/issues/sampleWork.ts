@@ -1,3 +1,4 @@
+import { visitDates } from "./visitDates";
 import type { CreateIssueRequest, IssueComment, IssueDetail, IssueProject, IssueWorkflow, issuesApi } from "../../api/issuesClient";
 import { todayIsoDate } from "../../lib/format";
 import { sampleCompanies } from "../../lib/studios";
@@ -97,6 +98,22 @@ export function browserWork() {
   };
 
   const customers = new Map<string, LiveServiceCustomer>();
+  const checkSlot = (job: Job, date: string) => {
+    const { crew_id, appointment, route_id } = job.visit;
+    const match = jobs.find(({ visit }) => visit.status === "scheduled" && visit.visit_date === date &&
+      visit.appointment?.start_time === appointment?.start_time &&
+      (visit.route_id === route_id || (appointment?.start_time && crew_id && crew_id.toLowerCase() === visit.crew_id?.toLowerCase())));
+    if (match) throw new Error(`Job ${match.visit.visit_id} already occupies that slot on ${date}. Choose another time or crew.`);
+  };
+  const move = (ids: string[], from: string, to: string) => {
+    const selected = jobs.filter(job => ids.includes(job.visit.visit_id));
+    if (from === to || !ids.length || selected.length !== ids.length ||
+        selected.some(({ visit }) => visit.status !== "scheduled" || visit.visit_date !== from)) {
+      throw new Error("Choose scheduled visits and a different date.");
+    }
+    selected.forEach(job => checkSlot(job, to));
+    selected.forEach(job => { job.visit.visit_date = to; });
+  };
   const schedule = (input: ScheduleInput) => {
     const previous = jobs.find((job) => job.visit.route_id === input.route_id);
     const id = String(jobs.length + 101);
@@ -109,7 +126,6 @@ export function browserWork() {
     const name = previous?.name ?? input.name!;
     const price = previous?.subtotal ?? Number(input.price).toFixed(2);
     if (!name || !customer.name || !Number.isFinite(Number(price)) || Number(price) <= 0) throw new Error("Enter the job, customer and agreed price.");
-    customers.set(customerId, customer);
     const job: Job = {
       visit: {
         visit_id: id, route_id: input.route_id ?? "JOB-" + id, customer_id: customerId, property_id: propertyId,
@@ -120,7 +136,12 @@ export function browserWork() {
       lines: [{ description: name, quantity: "1", unit_price: price, amount: price }], issues: [],
       subtotal: price, tax_amount: "0", total: price,
     };
-    jobs.push(job);
+    const dates = visitDates(input.visit_date, input.repeat);
+    dates.forEach(date => checkSlot(job, date));
+    customers.set(customerId, customer);
+    for (const visit_date of dates) {
+      jobs.push({ ...job, visit: { ...job.visit, visit_date, visit_id: String(jobs.length + 101) } });
+    }
     return structuredClone(job.visit);
   };
   const linked = (id: string) => details.filter((d) => d.links.some(({ target }) =>
@@ -147,14 +168,17 @@ export function browserWork() {
   }
 
   return {
-    issues, schedule,
+    issues, schedule, move,
     customers: () => structuredClone([...customers.values()]),
     jobs: () => structuredClone(jobs.map((job) => ({
       ...job, issues: linked(job.visit.visit_id).map(({ issue, comments }) => ({
         key: issue.key, title: issue.title, description: issue.description, open: issue.status_category !== "done",
         note: comments.filter((c) => !c.internal_only).at(-1)?.body,
       })),
-    })).sort((a,b) => a.visit.visit_date.localeCompare(b.visit.visit_date))),
+    })).sort(({ visit: a }, { visit: b }) =>
+      Number(a.status !== "scheduled") - Number(b.status !== "scheduled") ||
+      (a.status === "scheduled" ? 1 : -1) * a.visit_date.localeCompare(b.visit_date) ||
+      (a.appointment?.start_time ?? "24:00").localeCompare(b.appointment?.start_time ?? "24:00"))),
     complete: (id: string) => {
       if (linked(id).some(({ issue }) => issue.status_category !== "done")) throw new Error("Resolve the open issues before completing this visit.");
       jobs.find((j) => j.visit.visit_id === id)!.visit.status = "completed";
