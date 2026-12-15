@@ -5377,6 +5377,24 @@ button.customer-record-row:hover {
   margin-top: 8px;
 }
 
+.check-bills > label,
+.check-bills > [role="status"] {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 4px;
+  border-block-end: 1px solid var(--line-default);
+}
+.check-bills > label { cursor: pointer; }
+.check-bills > label:has(:disabled) { color: var(--ink-muted); cursor: default; }
+.check-bills > label:has(:checked) { background: var(--bg-subtle); }
+.check-bills .cell-muted { display: block; }
+.check-bills .money { margin-inline-start: auto; white-space: nowrap; }
+.check-bills > [role="status"] { font-weight: 600; border: 0; }
+.check-alignment summary { cursor: pointer; color: var(--ink-secondary); }
+.check-alignment .form-grid { margin-block: 12px; }
+
 .books-check-line {
   display: inline-flex;
   align-items: center;

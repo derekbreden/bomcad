@@ -271,6 +271,14 @@ function billVendorKey(b: RichBillRow): string {
   return (b.vendorId?.trim() || b.vendor.trim()).toLowerCase();
 }
 
+function billSelectionKey(b: RichBillRow): string {
+  return JSON.stringify([billVendorKey(b), b.id, b.openAmount]);
+}
+
+function billReference(b: RichBillRow): string {
+  return b.poRef && b.poRef !== "—" ? b.poRef : b.id;
+}
+
 function formatEntityTypeLabel(raw: string | undefined): string {
   if (!raw) return "Corporation";
   const key = raw.trim().toLowerCase();
@@ -354,17 +362,15 @@ export function MoneyOutView() {
   const [batchPrintingChecks, setBatchPrintingChecks] = useState(false);
   const parsedOffsetX = Number.isFinite(Number(checkOffsetX)) ? Number(checkOffsetX) : 0;
   const parsedOffsetY = Number.isFinite(Number(checkOffsetY)) ? Number(checkOffsetY) : 0;
-  const [checkPayee, setCheckPayee] = useState(() =>
-    isLiveServerConnected ? "" : "Midwest Anodize & Plating LLC",
-  );
+  const [checkPayee, setCheckPayee] = useState("");
   const [checkNumber, setCheckNumber] = useState("1048");
   const [checkDate, setCheckDate] = useState(todayIsoDate);
   const [checkExpenseAccount, setCheckExpenseAccount] = useState("");
-  const [checkAmount, setCheckAmount] = useState(() => (isLiveServerConnected ? "" : "3850.00"));
-  const [checkMemo, setCheckMemo] = useState(() =>
-    isLiveServerConnected ? "" : "PO-4415 Type III Hard Anodize",
-  );
-  const [selectedBillIdsForCheck, setSelectedBillIdsForCheck] = useState<string[]>([]);
+  const [checkAmount, setCheckAmount] = useState("");
+  const [checkMemo, setCheckMemo] = useState("");
+  const [payingBills, setPayingBills] = useState(false);
+  const [billsToPay, setBillsToPay] = useState<string[]>([]);
+  const [billMemo, setBillMemo] = useState<string | null>(null);
   const [writingCheck, setWritingCheck] = useState(false);
 
   // Landed Cost State (C1 pinned LandedCostCharge)
@@ -451,13 +457,6 @@ export function MoneyOutView() {
     enabled: liveAuthenticated,
     retry: false,
   });
-
-  useEffect(() => {
-    if (!isLiveServerConnected) return;
-    setCheckPayee((prev) => (prev === "Midwest Anodize & Plating LLC" ? "" : prev));
-    setCheckAmount((prev) => (prev === "3850.00" ? "" : prev));
-    setCheckMemo((prev) => (prev === "PO-4415 Type III Hard Anodize" ? "" : prev));
-  }, [isLiveServerConnected]);
 
   useEffect(() => {
     const nextNum = nextCheckNumQuery.data?.next_check_number;
@@ -630,21 +629,32 @@ export function MoneyOutView() {
     }
   }, [bankAccountOptions, checkBankAccount]);
 
-  // Binary receipt upload using ArrayBuffer -> base64 for single or batch files.
-  const selectedBillsForCheck = useMemo(
-    () => openBills.filter((b) => selectedBillIdsForCheck.includes(b.id)),
-    [openBills, selectedBillIdsForCheck],
-  );
-  const selectedCheckVendorKey = selectedBillsForCheck.length > 0 ? billVendorKey(selectedBillsForCheck[0]) : null;
-  const selectedCheckVendorName = selectedBillsForCheck[0]?.vendor ?? null;
+  const selectedBillsForCheck = payingBills
+    ? openBills.filter((b) => billsToPay.includes(billSelectionKey(b)))
+    : [];
+  const billsChanged = payingBills && selectedBillsForCheck.length !== billsToPay.length;
+  const vendorBill = selectedBillsForCheck[0];
+  const payeeName = payingBills ? vendorBill?.vendor ?? "" : checkPayee.trim();
+  const totalAmt = payingBills
+    ? selectedBillsForCheck.reduce((sum, bill) => sum + parseDecimal(bill.openAmount), 0)
+    : parseDecimal(checkAmount);
+  const memo = payingBills ? billMemo ?? selectedBillsForCheck.map(billReference).join(", ") : checkMemo;
 
-  const selectedBillsSum = useMemo(
-    () => selectedBillsForCheck.reduce((s, b) => s + parseDecimal(b.openAmount), 0),
-    [selectedBillsForCheck],
-  );
-
-  const effectiveCheckAmount =
-    selectedBillsForCheck.length > 0 ? selectedBillsSum.toFixed(2) : parseDecimal(checkAmount).toFixed(2);
+  const clearBills = () => {
+    setBillsToPay([]);
+    setBillMemo(null);
+  };
+  const clearExpense = () => {
+    setCheckPayee("");
+    setCheckAmount("");
+    setCheckMemo("");
+    setCheckExpenseAccount("");
+  };
+  useEffect(() => {
+    clearBills();
+    clearExpense();
+    setPayingBills(false);
+  }, [activeTenant]);
 
   /** Prints a written check from its record; a check is written before it is printed. */
   const printWrittenCheck = async (checkId: string, checkNumber: string, stock: "preprinted" | "blank" = checkStock) => {
@@ -718,19 +728,21 @@ export function MoneyOutView() {
     }
   };
 
-  /** C6: Unified `books.checks.write` (GL + AP bill settlement) + real PDF download */
   const handleWriteAndPrintCheck = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (writingCheck || billsChanged || (payingBills && !vendorBill)) return;
     if (new Set(selectedBillsForCheck.map(billVendorKey)).size > 1) {
       pushToast({ tone: "warn", title: "One vendor per check", detail: "Select open bills for a single vendor per check." });
       return;
     }
-    if (!selectedBillsForCheck.length && !checkCategories.some((a) => a.code === checkExpenseAccount)) {
+    if (!payingBills && !checkCategories.some((a) => a.code === checkExpenseAccount)) {
       pushToast({ tone: "warn", title: "Choose a category for this check" });
       return;
     }
-    const payeeName = checkPayee.trim() || selectedBillsForCheck[0]?.vendor || "Payee";
-    const totalAmt = parseDecimal(effectiveCheckAmount);
+    if (!payeeName.trim()) {
+      pushToast({ tone: "warn", title: "Enter the name to print on the check" });
+      return;
+    }
     if (totalAmt <= 0) {
       pushToast({ tone: "warn", title: "Check amount must be positive" });
       return;
@@ -744,10 +756,10 @@ export function MoneyOutView() {
           check_number: checkNumber.trim() || undefined,
           bank_account_code: checkBankAccount,
           date: checkDate,
-          payee_vendor_id: selectedBillsForCheck[0]?.vendorId,
+          payee_vendor_id: vendorBill?.vendorId,
           payee_name: payeeName,
-          memo: checkMemo.trim(),
-          ...(selectedBillsForCheck.length > 0
+          memo: memo.trim(),
+          ...(payingBills
             ? {
                 apply_to_bill_ids: selectedBillsForCheck.map((b) => b.id),
                 apply_to_bills: selectedBillsForCheck.map((b) => ({
@@ -761,7 +773,7 @@ export function MoneyOutView() {
                   {
                     account_code: checkExpenseAccount,
                     amount: totalAmt.toFixed(2),
-                    memo: checkMemo.trim() || `Check #${checkNumber} to ${payeeName}`,
+                    memo: memo.trim() || `Check #${checkNumber} to ${payeeName}`,
                   },
                 ],
               }),
@@ -784,20 +796,25 @@ export function MoneyOutView() {
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);
 
-        setCheckExpenseAccount("");
-        if (writtenCheckId) await printWrittenCheck(writtenCheckId, writtenCheckNum);
-
-        setSelectedBillIdsForCheck([]);
+        if (payingBills) clearBills();
+        else clearExpense();
+        try {
+          if (writtenCheckId) await printWrittenCheck(writtenCheckId, writtenCheckNum);
+        } catch {
+          pushToast({
+            tone: "warn",
+            title: `Check ${writtenCheckNum} saved. The PDF didn’t download.`,
+            detail: "Choose Print PDF under Checks written to print the saved check.",
+          });
+          return;
+        }
         pushToast({
           tone: "ok",
-          title: `Wrote check ${writtenCheckNum} for ${formatMoney(totalAmt)}`,
-          detail:
-            selectedBillsForCheck.length > 0
-              ? `It pays ${countOf(selectedBillsForCheck.length, "bill")}. The check is ready to print.`
-              : "The check is ready to print.",
+          title: `Wrote check ${writtenCheckNum} to ${payeeName} for ${formatMoney(totalAmt)}`,
+          detail: payingBills ? `Paid ${countOf(selectedBillsForCheck.length, "bill")}.` : undefined,
         });
       } catch (err) {
-        reportApiError(`Write & print check #${checkNumber}`, err);
+        reportApiError(`Write check #${checkNumber}`, err);
       } finally {
         setWritingCheck(false);
       }
@@ -1180,6 +1197,12 @@ export function MoneyOutView() {
               <h2 className="card-title">Write a check</h2>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="segmented" role="group" aria-label="Check for" style={{ alignSelf: "flex-start" }}>
+                <button type="button" className={!payingBills ? "active" : ""} aria-pressed={!payingBills}
+                  onClick={() => setPayingBills(false)}>New expense</button>
+                <button type="button" className={payingBills ? "active" : ""} aria-pressed={payingBills}
+                  onClick={() => setPayingBills(true)}>Pay bills ({openBills.length})</button>
+              </div>
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="chk-bank">Pay from</label>
@@ -1190,21 +1213,6 @@ export function MoneyOutView() {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-stock">Check Stock</label>
-                  <select id="chk-stock" className="select" value={checkStock} onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")} data-testid="money-out-check-stock-select">
-                    <option value="preprinted">Pre-printed checks</option>
-                    <option value="blank">Blank check stock</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="chk-offset-x">Offset X (mm)</label>
-                  <input id="chk-offset-x" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetX} onChange={(e) => { setCheckOffsetX(e.target.value); try { localStorage.setItem("bomcad.checkOffsetX", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-x-input" />
-                </div>
-                <div className="field">
-                  <label htmlFor="chk-offset-y">Offset Y (mm)</label>
-                  <input id="chk-offset-y" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetY} onChange={(e) => { setCheckOffsetY(e.target.value); try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-y-input" />
-                </div>
-                <div className="field">
                   <label htmlFor="chk-num">Check number</label>
                   <input id="chk-num" className="input mono" value={checkNumber} onChange={(e) => setCheckNumber(e.target.value)} />
                 </div>
@@ -1213,14 +1221,62 @@ export function MoneyOutView() {
                   <input id="chk-date" type="date" className="input mono" value={checkDate} onChange={(e) => setCheckDate(e.target.value)} />
                 </div>
                 <div className="field">
-                  <label htmlFor="chk-payee">Pay to the order of</label>
-                  <input id="chk-payee" className="input" placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} value={checkPayee} onChange={(e) => setCheckPayee(e.target.value)} required />
+                  <label htmlFor="chk-stock">Check Stock</label>
+                  <select id="chk-stock" className="select" value={checkStock} onChange={(e) => setCheckStock(e.target.value === "preprinted" ? "preprinted" : "blank")} data-testid="money-out-check-stock-select">
+                    <option value="preprinted">Pre-printed checks</option>
+                    <option value="blank">Blank check stock</option>
+                  </select>
                 </div>
-                <div className="field">
-                  <label htmlFor="chk-amt">Amount</label>
-                  <input id="chk-amt" className="input mono num" value={selectedBillsForCheck.length > 0 ? effectiveCheckAmount : checkAmount} readOnly={selectedBillsForCheck.length > 0} onChange={(e) => setCheckAmount(e.target.value)} required />
+              </div>
+              {payingBills ? (
+                <div className="check-bills">
+                  {billsChanged && (
+                    <div role="alert">
+                      The open bills changed. <button type="button" className="btn" onClick={clearBills}>Choose bills again</button>
+                    </div>
+                  )}
+                  {!openBills.length && <span className="cell-muted">No bills to pay.</span>}
+                  {openBills.map((b) => {
+                    const key = billSelectionKey(b);
+                    const checked = billsToPay.includes(key);
+                    const otherVendor = vendorBill && billVendorKey(b) !== billVendorKey(vendorBill);
+                    return (
+                      <label key={key}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={otherVendor || billsChanged}
+                          data-testid={`check-bill-checkbox-${b.id}`}
+                          onChange={() => {
+                            setBillMemo(null);
+                            setBillsToPay((prev) => checked ? prev.filter((k) => k !== key) : [...prev, key]);
+                          }}
+                        />
+                        <span>
+                          <strong>{b.vendor}</strong>
+                          <span className="cell-muted">{billReference(b)}{b.dueDate && ` · due ${formatShortDate(b.dueDate)}`}</span>
+                        </span>
+                        <span className="money">{formatMoney(b.openAmount)}</span>
+                      </label>
+                    );
+                  })}
+                  {vendorBill && !billsChanged && (
+                    <div role="status">
+                      <span>Pay {payeeName}</span>
+                      <strong className="money">{formatMoney(totalAmt)}</strong>
+                    </div>
+                  )}
                 </div>
-                {selectedBillsForCheck.length === 0 && (
+              ) : (
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="chk-payee">Pay to the order of</label>
+                    <input id="chk-payee" className="input" placeholder={profileCfg.copy.moneyOutDefaultPayeePlaceholder} value={checkPayee} onChange={(e) => setCheckPayee(e.target.value)} required />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="chk-amt">Amount</label>
+                    <input id="chk-amt" className="input mono num" inputMode="decimal" value={checkAmount} onChange={(e) => setCheckAmount(e.target.value)} required />
+                  </div>
                   <div className="field">
                     <label htmlFor="chk-exp-gl">Category account</label>
                     <AccountSearchSelect
@@ -1231,80 +1287,28 @@ export function MoneyOutView() {
                       required
                     />
                   </div>
-                )}
-                <div className="field">
-                  <label htmlFor="chk-memo">Memo</label>
-                  <input id="chk-memo" className="input" placeholder="Invoice reference or payment memo" value={checkMemo} onChange={(e) => setCheckMemo(e.target.value)} />
-                </div>
-              </div>
-
-              {openBills.length > 0 && (
-                <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-sm)", padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--text-secondary)" }}>
-                    Pay these bills with this check
-                    {selectedCheckVendorName && (
-                      <span style={{ fontWeight: 500, color: "var(--text-muted)" }}>
-                        {" "}· Locked to {selectedCheckVendorName} (one vendor per check)
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    {openBills.slice(0, 10).map((b) => {
-                      const checked = selectedBillIdsForCheck.includes(b.id);
-                      const sameVendor = !selectedCheckVendorKey || billVendorKey(b) === selectedCheckVendorKey;
-                      const disabled = !checked && !sameVendor;
-                      return (
-                        <label
-                          key={b.id}
-                          title={disabled ? `One vendor per check — unselect ${selectedCheckVendorName} bills first` : undefined}
-                          style={{
-                            display: "inline-flex", alignItems: "center", gap: 6, padding: "5px 8px",
-                            borderRadius: "var(--radius-sm)", border: "1px solid var(--border-hairline)",
-                            background: checked ? "var(--accent-subtle)" : "var(--bg-card)",
-                            cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.45 : 1,
-                            fontSize: "var(--text-xs)",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={disabled}
-                            data-testid={`check-bill-checkbox-${b.id}`}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                if (!sameVendor) {
-                                  pushToast({ tone: "warn", title: "One vendor per check", detail: `This check is locked to ${selectedCheckVendorName}.` });
-                                  return;
-                                }
-                                setCheckExpenseAccount("");
-                                setSelectedBillIdsForCheck((prev) => [...prev, b.id]);
-                                if (selectedBillsForCheck.length === 0 || !checkPayee.trim()) setCheckPayee(b.vendor);
-                              } else {
-                                setSelectedBillIdsForCheck((prev) => prev.filter((id) => id !== b.id));
-                              }
-                            }}
-                          />
-                          <span style={{ fontWeight: 600 }}>{b.vendor}</span>
-                          {b.poRef && b.poRef !== "—" && <span className="mono">{b.poRef}</span>}
-                          {b.dueDate && <span>due {formatShortDate(b.dueDate)}</span>}
-                          <span className="money">{formatMoney(b.openAmount)}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
                 </div>
               )}
-
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={writingCheck || !caps.can_post_journal}
-                  data-testid="write-print-check-btn"
-                >
-                  <Printer size={13} />
-                  <span>{writingCheck ? "Writing check…" : "Write and print check"}</span>
-                </button>
+              {(!payingBills || (vendorBill && !billsChanged)) && (
+                <div className="field">
+                  <label htmlFor="chk-memo">Memo</label>
+                  <input id="chk-memo" className="input" placeholder="Invoice reference or payment memo"
+                    value={memo}
+                    onChange={(e) => payingBills ? setBillMemo(e.target.value) : setCheckMemo(e.target.value)} />
+                </div>
+              )}
+              <details className="check-alignment">
+                <summary>Print alignment</summary>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="chk-offset-x">Offset X (mm)</label>
+                    <input id="chk-offset-x" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetX} onChange={(e) => { setCheckOffsetX(e.target.value); try { localStorage.setItem("bomcad.checkOffsetX", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-x-input" />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="chk-offset-y">Offset Y (mm)</label>
+                    <input id="chk-offset-y" type="number" step="0.5" min="-25" max="25" className="input mono num" value={checkOffsetY} onChange={(e) => { setCheckOffsetY(e.target.value); try { localStorage.setItem("bomcad.checkOffsetY", e.target.value); } catch { /* ignore */ } }} data-testid="money-out-offset-y-input" />
+                  </div>
+                </div>
                 <button
                   type="button"
                   className="btn"
@@ -1314,6 +1318,17 @@ export function MoneyOutView() {
                 >
                   <Printer size={12} />
                   <span>{printingAlignmentTest ? "Preparing…" : "Print alignment test"}</span>
+                </button>
+              </details>
+              <div>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={writingCheck || !caps.can_post_journal || billsChanged || (payingBills && !vendorBill)}
+                  data-testid="write-print-check-btn"
+                >
+                  <Printer size={13} />
+                  <span>{writingCheck ? "Writing check…" : "Write and print check"}</span>
                 </button>
               </div>
             </div>

@@ -527,7 +527,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     });
   });
 
-  it("MoneyOutView sends exact C1 LandedCostCharge to /procure/landed-cost and C6 payee_name + apply_to_bill_ids on Check Writer", async () => {
+  it("keeps a typed expense separate from a check paying multiple bills and records the landed cost", async () => {
     const requests: CapturedRequest[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
@@ -661,14 +661,27 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       expect(ch.cost_type).not.toBe("tariff_duty");
     }
 
-    // 2. Check Writer C6 Contract (`payee_name` + `apply_to_bill_ids`)
     fireEvent.click(screen.getByTestId("tab-checks"));
-    fireEvent.change(screen.getByLabelText("Pay to the order of"), { target: { value: "Frontier Ag Co-op" } });
+    const memo = () => document.getElementById("chk-memo")!;
+    fireEvent.change(screen.getByLabelText("Pay to the order of"), { target: { value: "Lakeshore Fuel" } });
+    fireEvent.change(memo(), { target: { value: "Diesel for combine" } });
     fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "250.00" } });
     expect(screen.getByLabelText("Category account")).toHaveValue("");
     fireEvent.click(screen.getByTestId("write-print-check-btn"));
     expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(false);
+    expect(screen.queryByTestId("check-bill-checkbox-BILL-701")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Pay bills \(/ }));
+    expect(screen.getByTestId("write-print-check-btn")).toBeDisabled();
+    expect(screen.queryByLabelText("Pay to the order of")).toBeNull();
     fireEvent.click(await screen.findByTestId("check-bill-checkbox-BILL-701"));
+    expect(memo()).toHaveValue("BILL-701");
+    fireEvent.change(memo(), { target: { value: "Parts" } });
+    fireEvent.click(screen.getByRole("button", { name: "New expense" }));
+    expect(screen.getByLabelText("Pay to the order of")).toHaveValue("Lakeshore Fuel");
+    expect(screen.getByLabelText("Amount")).toHaveValue("250.00");
+    expect(memo()).toHaveValue("Diesel for combine");
+    fireEvent.click(screen.getByRole("button", { name: /Pay bills \(/ }));
+    expect(memo()).toHaveValue("Parts");
     fireEvent.click(screen.getByTestId("check-bill-checkbox-BILL-702"));
     fireEvent.click(screen.getByTestId("write-print-check-btn"));
 
@@ -680,6 +693,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       check_number: "1099",
       bank_account_code: "1100",
       payee_name: "Frontier Ag Co-op",
+      memo: "BILL-701, BILL-702",
       apply_to_bill_ids: ["BILL-701", "BILL-702"],
       apply_to_bills: [
         { bill_id: "BILL-701", amount: "1250.00" },

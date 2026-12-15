@@ -338,7 +338,7 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
         .unwrap_or_else(|| format!("CHK-{}-{}", bank_acct.code.as_str(), check_number));
 
     let ccy = ws.currency();
-    let payee_vendor_id = req
+    let mut payee_vendor_id = req
         .payee_vendor_id
         .as_deref()
         .map(str::trim)
@@ -414,18 +414,24 @@ pub fn write_check_v2(ws: &BooksWorkspace, req: WriteCheckV2Request) -> ErpResul
             })?;
             let ap_stream_ver = ap_events.len() as u64;
 
-            let bill_ref = bills_meta
-                .get(&internal_id)
-                .map(|b| {
-                    if !b.printed_reference.trim().is_empty() {
-                        b.printed_reference.clone()
-                    } else {
-                        b.bill_id.clone()
-                    }
-                })
-                .unwrap_or_else(|| app.bill_id.clone());
+            let bill = bills_meta.get(&internal_id).ok_or_else(|| {
+                ErpError::Validation("Refresh the open bills before writing this check.".into())
+            })?;
+            let vendor = payee_vendor_id.get_or_insert_with(|| bill.vendor_id.clone());
+            if !vendor.eq_ignore_ascii_case(&bill.vendor_id) {
+                return Err(ErpError::Validation(format!(
+                    "Write a separate check for {}.", bill.vendor_name
+                )));
+            }
+            let bill_ref = if bill.printed_reference.trim().is_empty() {
+                &bill.bill_id
+            } else {
+                &bill.printed_reference
+            };
             let line_memo = format!("Pay AP Bill {bill_ref} (Check #{check_number})");
-            let dims = DimensionTags::new().with_custom("applied_bill_id", &internal_id);
+            let dims = DimensionTags::new()
+                .with_custom("applied_bill_id", &internal_id)
+                .with_custom("invoice_number", bill_ref);
             je_lines.push(
                 JournalLine::debit(
                     open_item.control_account.clone(),
@@ -667,7 +673,7 @@ pub(crate) fn record_linked_bill_payment_check(
     explicit_check_number: Option<&str>,
     payee_vendor_id: Option<String>,
     payee_name: String,
-    memo: String,
+    invoice_number: String,
     internal_bill_id: String,
     amount: Decimal,
     journal_entry_id: String,
@@ -687,11 +693,16 @@ pub(crate) fn record_linked_bill_payment_check(
         None => next_check_number(ws, bank_account_code.as_str())?,
     };
     let check_id = format!("CHK-{}-{}", bank_account_code.as_str(), check_number);
+    let memo = format!("Bill payment {invoice_number}");
     let lines = vec![CheckSplitLine {
         account_code: accounts::ACCOUNTS_PAYABLE.to_string(),
         amount,
         memo: memo.clone(),
-        dimensions: Some(DimensionTags::new().with_custom("applied_bill_id", &internal_bill_id)),
+        dimensions: Some(
+            DimensionTags::new()
+                .with_custom("applied_bill_id", &internal_bill_id)
+                .with_custom("invoice_number", invoice_number),
+        ),
     }];
     let payload = CheckWrittenPayload {
         check_id: check_id.clone(),
@@ -847,8 +858,7 @@ fn voucher_doc_from_record(
                 .as_ref()
                 .and_then(|d| {
                     d.custom
-                        .get("applied_bill_id")
-                        .or_else(|| d.custom.get("invoice_number"))
+                        .get("invoice_number")
                         .or_else(|| d.custom.get("reference"))
                         .cloned()
                 })
@@ -1702,44 +1712,48 @@ mod tests {
         )
         .unwrap();
 
-        // Pay BOTH open AP bills in ONE unified voucher check!
-        let chk = write_check_v2(
-            &ws,
-            WriteCheckV2Request {
-                check_id: Some("CHK-COOP-BOTH".into()),
-                check_number: None,
-                bank_account_code: "1100".into(),
-                date: d(2026, 5, 1),
-                payee_vendor_id: Some("V-COOP".into()),
-                payee_name: "Central Valley Co-op".into(),
-                payee_address_lines: vec!["York, NE 68467".into()],
-                bank_name: Some("Cornerstone Bank".into()),
-                micr: None,
-                memo: "April co-op bills".into(),
-                lines: vec![],
-                apply_to_bills: vec![
-                    CheckBillApplication {
-                        bill_id: "COOP-101".into(),
-                        vendor_id: Some("V-COOP".into()),
-                        amount: Some(dec("1200.00")),
-                    },
-                    CheckBillApplication {
-                        bill_id: "COOP-102".into(),
-                        vendor_id: Some("V-COOP".into()),
-                        amount: Some(dec("800.00")),
-                    },
-                ],
-                apply_to_bill_ids: vec![],
-                sign_off: owner(),
-            },
-        )
-        .unwrap();
+        let payment = WriteCheckV2Request {
+            check_id: Some("CHK-COOP-BOTH".into()),
+            check_number: None,
+            bank_account_code: "1100".into(),
+            date: d(2026, 5, 1),
+            payee_vendor_id: Some("V-COOP".into()),
+            payee_name: "Central Valley Co-op".into(),
+            payee_address_lines: vec!["York, NE 68467".into()],
+            bank_name: Some("Cornerstone Bank".into()),
+            micr: None,
+            memo: "April co-op bills".into(),
+            lines: vec![],
+            apply_to_bills: vec![
+                CheckBillApplication {
+                    bill_id: "COOP-101".into(),
+                    vendor_id: Some("V-COOP".into()),
+                    amount: Some(dec("1200.00")),
+                },
+                CheckBillApplication {
+                    bill_id: "COOP-102".into(),
+                    vendor_id: Some("V-COOP".into()),
+                    amount: Some(dec("800.00")),
+                },
+            ],
+            apply_to_bill_ids: vec![],
+            sign_off: owner(),
+        };
+        let wrong_vendor = WriteCheckV2Request {
+            payee_vendor_id: Some("V-FUEL".into()),
+            ..payment.clone()
+        };
+        let error = write_check_v2(&ws, wrong_vendor).unwrap_err();
+        assert!(error.to_string().contains("separate check"));
+        let chk = write_check_v2(&ws, payment).unwrap();
         assert_eq!(chk.total_amount, dec("2000.00"));
         assert_eq!(
             chk.applied_bill_ids,
             vec!["V-COOP::COOP-101", "V-COOP::COOP-102"]
         );
-        assert!(chk.voucher_doc.is_some());
+        let doc = build_voucher_check_doc(&ws, &chk.check_id).unwrap();
+        assert_eq!(doc.stub_lines[0].reference, "COOP-101");
+        assert_eq!(doc.stub_lines[1].reference, "COOP-102");
 
         // Both AP bills MUST now be paid (open_amount == 0) and GL AP == 0!
         let bills = crate::purchasing::list_vendor_bills(&ws, d(2026, 12, 31)).unwrap();
@@ -1953,6 +1967,8 @@ mod tests {
             },
         )
         .unwrap();
+        let voucher = build_voucher_check_doc(&ws, &ap_chk.check_id).unwrap();
+        assert_eq!(voucher.stub_lines[0].reference, "INV-501");
         assert_eq!(list_vendor_bills(&ws, d(2026, 6, 30)).unwrap().total_open_bills, Decimal::ZERO);
 
         let voided = void_check(

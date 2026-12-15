@@ -2303,7 +2303,7 @@ pub fn pay_vendor_bill_v2(
             req.check_number.as_deref(),
             payee_vendor_id,
             payee_name,
-            format!("Bill payment {} ({})", bill_label, pay_id),
+            bill_label,
             internal_id,
             posted.settled_amount,
             posted.journal.entry.id.clone(),
