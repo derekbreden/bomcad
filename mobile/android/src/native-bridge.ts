@@ -439,7 +439,7 @@ export function createAndroidNativeBridge(injectedDeps?: AndroidBridgeDependenci
 
     async getPlatformInfo(): Promise<BomcadPlatformInfo> {
       const deps = await resolveDeps();
-      let appVersion = deps.appVersion ?? "2.2.4";
+      let appVersion = deps.appVersion ?? "2.2.5";
       if (!deps.appVersion && deps.app?.getInfo) {
         try {
           const info = await deps.app.getInfo();
