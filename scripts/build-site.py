@@ -29,7 +29,7 @@ CAD_PAGES = [
     ("links", "crates/link/LINKS.md", "Links", "How deep links open specific parts, drawings, fits, and views in the desktop app."),
     ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The coordinate text copied when you click a face or edge in the 3D viewer."),
     ("projects", "crates/project/PROJECT.md", "Project folders", "How bomcad.toml, parts catalogs, print profiles, fit checks, and assembly guides are laid out on disk."),
-    ("formats", "crates/io/FORMATS.md", "3D file formats", "Supported geometry formats (STEP, 3MF, glTF, STL, OBJ, and .mesh) and validation rules."),
+    ("formats", "docs/guides/3d-file-formats.md", "3D file formats & STEP export", "Supported STEP, 3MF, glTF, STL, OBJ, and 2D PDF drawing rules plus SolidWorks export tips."),
     ("fit", "crates/fit/FIT.md", "Fit checks", "How mating clearances, interference, and assembly travel are measured between parts."),
     ("print", "crates/print/PRINT.md", "3D print estimates", "How sliced G-code and 3MF files are read for slicer print time and filament usage."),
     ("viewer", "web/viewer/README.md", "Web 3D viewer", "Embed the <bomcad-viewer> component on your own site."),
@@ -49,7 +49,7 @@ STATIC_TOOL_PAGES = [
 ERP_PAGES = [
     ("team-server", "deploy/README.md", "Team server & Docker deployment", "Self-host Bomcad for a team with Docker Compose and Caddy automatic HTTPS or standalone server archives (prebuilt packages start with release 2.1.0)."),
     ("erp-architecture", "docs/architecture/SAP-TO-BOMCAD.md", "Workspace architecture", "How company databases, event logs, multi-plant inventory, and regional tax rules are structured."),
-    ("sap-crosswalk", "docs/architecture/SAP-TCODE-CROSSWALK.md", "SAP crosswalk", "Mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens."),
+    ("sap-crosswalk", "docs/guides/sap-crosswalk.md", "SAP crosswalk", "Plain-English mapping between SAP S/4HANA transaction codes, SAP Business One menus, and Bomcad screens."),
     ("erp-contracts", "docs/architecture/ERP-CONTRACTS.md", "Accounting & storage layout", "Double-entry ledger accounts, append-only journal storage, approval queues, and portable .tar.gz backups."),
     ("server-api", "contracts/README.md", "Local HTTP & OData API", "REST and OData endpoints, session auth, hosting flags, and OpenAPI schema."),
 ]
@@ -396,16 +396,24 @@ def resolver(source):
     return resolve
 
 
+BUYER_GUIDES = {"team-server", "formats", "sap-crosswalk"}
+
+
 def reference_page(slug_name, source, label, summary):
     markdown = Markdown(resolver(source))
     body = markdown.blocks((ROOT / source).read_text().replace("\r\n", "\n").split("\n"))
     contents = "".join(f'<li><a href="#{ident}">{inner}</a></li>' for ident, inner in markdown.toc)
     toc = f'<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol>{contents}</ol></nav>\n' if len(markdown.toc) > 2 else ""
+    source_footer = (
+        ""
+        if slug_name in BUYER_GUIDES
+        else f'<p class="source">This page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a>, rendered.</p>\n'
+    )
     main = (
         '<main id="content" class="reference">\n'
         f'<p class="crumbs"><a href="../">Reference</a></p>\n'
         f"{toc}<article>\n{body}\n"
-        f'<p class="source">This page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a>, rendered.</p>\n'
+        f"{source_footer}"
         "</article>\n</main>"
     )
     title = f"{markdown.title or label} · bomcad reference"
