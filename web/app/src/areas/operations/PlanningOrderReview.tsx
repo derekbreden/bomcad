@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { RecordLink } from "../../components/RecordLink";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatShortDate } from "../../lib/format";
 import { stockQty } from "./planningStock";
@@ -10,6 +11,8 @@ export interface OrderReview {
   source?: string;
   qty: number;
   due: string;
+  earliest?: string;
+  purchaseOrder?: string;
   start?: string;
   reason?: string;
   demand?: string;
@@ -28,10 +31,11 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
     }
   };
   const fields = [
-    ["Quantity", stockQty(order.qty)],
+    [order.purchaseOrder ? "Line quantity" : "Quantity", stockQty(order.qty)],
     ["Plant", order.source ? `${order.source} to ${order.plant}` : order.plant],
     ["Start", order.start && formatShortDate(order.start, true)],
     ["Due", formatShortDate(order.due, true)],
+    ["Earliest arrival", order.earliest && order.earliest > order.due ? formatShortDate(order.earliest, true) : undefined],
   ];
   return (
     <DrawerModal
@@ -43,8 +47,10 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
       subtitle={order.part}
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
-          <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            {order.purchaseOrder ? "Keep order" : "Cancel"}
+          </button>
+          <button type="button" className={order.purchaseOrder ? "btn btn-danger" : "btn btn-primary"} onClick={() => void submit()} disabled={busy}>
             {busy ? "Submitting…" : order.action}
           </button>
         </>
@@ -59,6 +65,9 @@ export function PlanningOrderReview({ order, onClose }: { order: OrderReview; on
         ))}
       </dl>
       {order.reason && <div style={{ marginTop: 16 }}>{order.reason}</div>}
+      {order.purchaseOrder && (
+        <RecordLink kind="purchase_order" id={order.purchaseOrder} onOpen={onClose}>Review purchase order</RecordLink>
+      )}
       {order.demand && <div className="cell-muted" style={{ marginTop: 4 }}>{order.demand}</div>}
     </DrawerModal>
   );
