@@ -1536,7 +1536,7 @@ struct VerifiedPdfStats {
     byte_len: usize,
     object_count: usize,
     decompressed_page_streams: usize,
-    vector_rect_ops: usize,
+    barcode_bars: usize,
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1547,11 +1547,41 @@ fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
-/// Strictly validates a generated PDF 1.7 document:
-/// - `%PDF-1.7` header and `%%EOF` trailer
-/// - Exact `startxref` -> `xref` table integrity (every `n` offset points to `<obj> 0 obj`)
-/// - Decompresses every `/FlateDecode` content stream and counts vector QR/Code128 `re f` rectangles
-fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> VerifiedPdfStats {
+/// Compare the printed bar widths and intervening spaces with the order ID,
+/// including the check symbol. Decorative rectangles do not encode an order.
+fn verify_order_barcode(content: &str, order: &str) -> usize {
+    let widths = bomcad_docs_pdf::encode_code128b(order).unwrap();
+    let bars: Vec<(f64, f64, f64)> = content
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.strip_suffix(" re f")?.split_whitespace();
+            let x = fields.next()?.parse().ok()?;
+            let y = fields.next()?.parse().ok()?;
+            let width = fields.next()?.parse().ok()?;
+            let height: f64 = fields.next()?.parse().ok()?;
+            (height > 0.0 && fields.next().is_none()).then_some((x, y, width))
+        })
+        .collect();
+    let count = widths.len().div_ceil(2);
+    let modules: f64 = widths.iter().map(|&w| f64::from(w)).sum();
+    let printed = bars.windows(count).any(|row| {
+        let (start, baseline, _) = row[0];
+        let (end, _, last) = row[count - 1];
+        let scale = (end + last - start) / modules;
+        let mut offset = 0.0;
+        scale > 0.0 && row.iter().zip(widths.chunks(2)).all(|(&(x, y, w), run)| {
+            let expected_x = start + offset * scale;
+            offset += run.iter().map(|&width| f64::from(width)).sum::<f64>();
+            // Coordinates in the content stream are rounded to one thousandth of a point.
+            y == baseline && (x - expected_x).abs() < 0.003
+                && (w - scale * f64::from(run[0])).abs() < 0.002
+        })
+    });
+    assert!(printed, "missing or incorrect Code128B barcode for {order}");
+    count
+}
+
+fn verify_pdf_17_integrity(pdf: &[u8], order: &str, required_substrings: &[&str]) -> VerifiedPdfStats {
     assert!(pdf.len() > 1500, "PDF suspiciously small: {} bytes", pdf.len());
     assert!(
         pdf.starts_with(b"%PDF-1.7\n"),
@@ -1610,9 +1640,8 @@ fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> Verified
         offsets.push((obj_num, off));
     }
 
-    // Decompress all /FlateDecode streams to verify valid zlib streams + vector QR/Code128 drawing.
+    // Decompress all /FlateDecode streams to verify valid zlib streams + Code128B drawing.
     let mut decompressed_streams = 0usize;
-    let mut vector_rect_ops = 0usize;
     let mut all_text = String::new();
 
     for (idx, &(_obj_num, off)) in offsets.iter().enumerate() {
@@ -1642,7 +1671,6 @@ fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> Verified
                     .expect("FlateDecode stream must decompress cleanly");
                 decompressed_streams += 1;
                 let s = String::from_utf8_lossy(&decoded);
-                vector_rect_ops += s.matches(" re f").count();
                 all_text.push_str(&s);
                 all_text.push('\n');
             }
@@ -1653,11 +1681,8 @@ fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> Verified
         decompressed_streams >= 1,
         "PDF must contain at least one decompressed FlateDecode page stream"
     );
-    // QR code (21x21+ merged dark runs) + Code128B bars (50+ bars) always yield > 80 `re f` ops on Page 1.
-    assert!(
-        vector_rect_ops >= 80,
-        "expected vector QR + Code128B rectangles (>= 80 `re f` ops), found {vector_rect_ops}"
-    );
+    let barcode_bars = verify_order_barcode(&all_text, order);
+    assert!(all_text.contains(order), "missing printed order ID {order}");
     assert!(
         all_text.contains("BT ") && all_text.contains(" Tj ET"),
         "decompressed streams must contain PDF typography operators"
@@ -1673,7 +1698,7 @@ fn verify_pdf_17_integrity(pdf: &[u8], required_substrings: &[&str]) -> Verified
         byte_len: pdf.len(),
         object_count: total_entries - 1,
         decompressed_page_streams: decompressed_streams,
-        vector_rect_ops,
+        barcode_bars,
     }
 }
 
@@ -3062,7 +3087,7 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
     assert_eq!(replayed_insp.verdict, InspectionVerdict::Pass);
 
     // ------------------------------------------------------------------------
-    // (f) Generate Real Printable Batch 25 Purchase Order PDF & QR Traveler PDF
+    // (f) Generate Real Printable Batch 25 Purchase Order PDF & traveler PDF
     // ------------------------------------------------------------------------
     let tmp_pdf_dir = tempdir().expect("create isolated PDF output TempDir");
 
@@ -3224,10 +3249,11 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
 
     let po_pdf_stats = verify_pdf_17_integrity(
         &po_pdf_bytes,
-        &["PURCHASE ORDER", "PO-HSM-B25-001", "WBS-HSM-BATCH25", "Page 1 of"],
+        "PO-HSM-B25-001",
+        &["PURCHASE ORDER", "WBS-HSM-BATCH25", "Page 1 of"],
     );
 
-    // Create real released `bomcad-ops::WorkOrder` for Batch 25 & render QR Shop-Floor Traveler PDF.
+    // Create real released `bomcad-ops::WorkOrder` for Batch 25 & render shop-floor Traveler PDF.
     let mut ops = OpsEngine::new("hsm-batch25-ops");
     for wc in [
         wc_printers.clone(),
@@ -3341,17 +3367,16 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
 
     let traveler_pdf_bytes =
         render_shop_floor_traveler_pdf(&released_wo, &routing_hsm, &traveler_ctx)
-            .expect("render Batch 25 QR Shop-Floor Traveler PDF");
+            .expect("render Batch 25 shop-floor Traveler PDF");
     let traveler_pdf_path = tmp_pdf_dir.path().join("batch25-shop-traveler.pdf");
     fs::write(&traveler_pdf_path, &traveler_pdf_bytes).expect("write Traveler PDF to TempDir");
 
     let traveler_pdf_stats = verify_pdf_17_integrity(
         &traveler_pdf_bytes,
+        "WO-HSM-BATCH25",
         &[
             "SHOP-FLOOR TRAVELER",
-            "WO-HSM-BATCH25",
             &cost_root,
-            "https://mes.bomcad.local/mes?wo=WO-HSM-BATCH25",
             "WC-3DP-H2C",
             "Page 1 of",
         ],
@@ -3385,8 +3410,8 @@ fn homesodamachine_batch_25_full_erp_build_plan_read_only() {
         planning_date, first_start_date, final_ctp_date, calendar_span_days, active_span_days, bottleneck_wc_id, bottleneck_days, bottleneck_total_min
     );
     println!("Quality (fitted.json): {} checks across {} unique materials -> {:?}", qm_outcome.record.digital_checks.len(), unique_fitted_mats.len(), qm_outcome.record.verdict);
-    println!("PO PDF verified:       {} bytes, {} objs, {} streams, {} vector QR/Code128 rects (vendor={}, {} lines)", po_pdf_stats.byte_len, po_pdf_stats.object_count, po_pdf_stats.decompressed_page_streams, po_pdf_stats.vector_rect_ops, primary_vendor_id, batch25_po.lines.len());
-    println!("Traveler PDF verified: {} bytes, {} objs, {} streams, {} vector QR/Code128 rects", traveler_pdf_stats.byte_len, traveler_pdf_stats.object_count, traveler_pdf_stats.decompressed_page_streams, traveler_pdf_stats.vector_rect_ops);
+    println!("PO PDF verified:       {} bytes, {} objs, {} streams, {} Code128B bars (vendor={}, {} lines)", po_pdf_stats.byte_len, po_pdf_stats.object_count, po_pdf_stats.decompressed_page_streams, po_pdf_stats.barcode_bars, primary_vendor_id, batch25_po.lines.len());
+    println!("Traveler PDF verified: {} bytes, {} objs, {} streams, {} Code128B bars", traveler_pdf_stats.byte_len, traveler_pdf_stats.object_count, traveler_pdf_stats.decompressed_page_streams, traveler_pdf_stats.barcode_bars);
     println!("Read-only check:       PASSED (0 writes in BOMCAD_HSM_ROOT)");
 }
 
@@ -3583,7 +3608,7 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
     let final_ctp = aps.order_ctps.values().map(|c| c.ctp_date).max().unwrap();
     assert!((final_ctp - today).num_days() >= 154);
 
-    // Generate PO PDF + Traveler PDF and verify %PDF-1.7, xref, and vector QR/Code128.
+    // Generate PO PDF + Traveler PDF and verify %PDF-1.7, xref, and Code128B.
     let store = InMemoryEventStore::new();
     let mut po = PurchaseOrder::draft(
         "PO-SYN-B25",
@@ -3643,7 +3668,7 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
         },
     )
     .unwrap();
-    verify_pdf_17_integrity(&po_pdf, &["PURCHASE ORDER", "PO-SYN-B25", "FIL-PETGF"]);
+    verify_pdf_17_integrity(&po_pdf, "PO-SYN-B25", &["PURCHASE ORDER", "FIL-PETGF"]);
 
     let mut ops = OpsEngine::new("syn-ops");
     ops.register_work_center(wc_print).unwrap();
@@ -3693,17 +3718,14 @@ fn batch25_synthetic_finite_capacity_and_pdf_pipeline() {
     .unwrap();
     verify_pdf_17_integrity(
         &trav_pdf,
-        &[
-            "SHOP-FLOOR TRAVELER",
-            "WO-SYN-B25",
-            "https://mes.example.local/mes?wo=WO-SYN-B25",
-        ],
+        "WO-SYN-B25",
+        &["SHOP-FLOOR TRAVELER", "Synthetic Batch 25 Unit"],
     );
 }
 
 #[test]
 fn rt5_p2_p1_03_bom_authority_unit_mismatch_guard_unconfirmed_exclusion_and_delivered_tax() {
-    // 1. UTF-8 safety in `precision_date` (RT5-P2-P0-01): em-dash at byte 8..11 must return None, never panic.
+    // 1. UTF-8 safety in `precision_date`: em-dash at byte 8..11 must return None, never panic.
     let hostile_date = serde_json::Value::String("2026-10-—".into());
     assert_eq!(precision_date(Some(&hostile_date)), None);
     let ok_date = serde_json::Value::String("2026-10-15T09:00:00Z".into());
@@ -4075,7 +4097,7 @@ fn rt5_p1_batch25_negative_field_parity_and_primary_kit_member_by_max_gross_per_
         Some("SYN-0179")
     );
 
-    // 3. RT5-P2-P1-02: Negative `planning.materialAllowance` (-0.5, -1.0, -2.0) and negative
+    // Negative `planning.materialAllowance` (-0.5, -1.0, -2.0) and negative
     //    `planning.perUnit` MUST be filtered/rejected in `derive_bom_resource_plan` matching
     //    `homesodamachine.rs`, never under-ordering or silently dropping filament demand!
     let neg_materials: MaterialsDoc = serde_json::from_str(
