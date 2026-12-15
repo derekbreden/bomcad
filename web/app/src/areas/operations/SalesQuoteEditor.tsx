@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, FileUp, LockKeyhole, Plus, Trash2 } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
+import { NewCustomer, NewQuoteItem } from "./SalesQuoteRecords";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { QuoteLineRecord, SalesPriceLookupResponse } from "../../types/domain";
 import { normalizeOrderUnit } from "./SalesOrderModal";
@@ -13,6 +14,7 @@ interface EditorProps {
   company: string;
   source: QuoteStart;
   live: boolean;
+  canAddItems: boolean;
   customers: SalesCustomer[];
   items: SalesItem[];
   onCancel: () => void;
@@ -31,9 +33,16 @@ function amount(value: string | null): number {
   return Number(value);
 }
 
-export function SalesQuoteEditor({ tenant, company, source, live, customers, items, onCancel, onConfigure, onSaved }: EditorProps) {
+export function SalesQuoteEditor({ tenant, company, source, live, canAddItems, customers: savedCustomers, items: savedItems, onCancel, onConfigure, onSaved }: EditorProps) {
   const queryClient = useQueryClient();
   const samplePrices = live ? undefined : queryClient.getQueryData<SalesPriceLookupResponse[]>(["sales-sample-prices", tenant]);
+  const [newItemFor, setNewItemFor] = useState<number | null>(null);
+  const [createdItems, setCreatedItems] = useState<SalesItem[]>([]);
+  const items = [...createdItems.filter((item) => !savedItems.some((s) => s.id === item.id)), ...savedItems];
+  const [addCustomer, setAddCustomer] = useState(false);
+  const [created, setCreated] = useState<SalesCustomer>();
+  const customers = created && !savedCustomers.some((c) => c.id === created.id)
+    ? [created, ...savedCustomers] : savedCustomers;
   const drawings = items.filter((item) => item.cad_file || item.cad_part_id);
   const sampleValve = items.find((i) => i.id === "MHC-VALVE-ASSY");
   const [customerId, setCustomerId] = useState(live ? "" : customers[0]?.id ?? "");
@@ -181,18 +190,39 @@ export function SalesQuoteEditor({ tenant, company, source, live, customers, ite
     </div>
   );
   return (
+    <>
+    {newItemFor !== null && <NewQuoteItem tenant={tenant} company={company}
+      name={entries[newItemFor].description} price={priced[newItemFor].chosen} unit={entries[newItemFor].unit}
+      onClose={() => setNewItemFor(null)} onCreated={(item) => {
+        const line = entries[newItemFor];
+        setCreatedItems((current) => [...current, item]);
+        update(newItemFor, {
+          ...makeEntry(item, line.quantity), description: line.description || item.name, price: line.price || null,
+        });
+        setNewItemFor(null);
+      }} />}
+    {addCustomer && <NewCustomer tenant={tenant} company={company} customers={customers}
+      onClose={() => setAddCustomer(false)} onCreated={(value) => {
+        setCreated(value);
+        setCustomerId(value.id);
+        setAddCustomer(false);
+      }} />}
     <form className="sq-editor" data-testid="standard-quote-builder" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <fieldset disabled={saving} className="sq-fields">
         {isInquiry && <details className="sq-inquiry" open={!entries.some((l) => l.part)}>
           <summary>Customer message · private</summary><p>{paste}</p>
         </details>}
         <div className="sq-account">
-          <label className="sq-field">Customer
-            <select className="input" required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
+          <div className="sq-field">
+            <div className="sq-line-heading" style={{ margin: 0 }}>
+              <label htmlFor="std-quote-customer">Customer</label>
+              {live && <button type="button" className="btn-link" onClick={() => setAddCustomer(true)}>+ New customer</button>}
+            </div>
+            <select id="std-quote-customer" className="input" required value={customerId} onChange={(e) => setCustomerId(e.target.value)} data-testid="std-quote-customer-select">
               <option value="">Choose customer</option>
               {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
-          </label>
+          </div>
           <label className="sq-field">Valid until
             <input className="input" type="date" value={validUntil} min={today} required onChange={(e) => setValidUntil(e.target.value)} />
           </label>
@@ -242,9 +272,12 @@ export function SalesQuoteEditor({ tenant, company, source, live, customers, ite
               onClick={() => setEntries(entries.filter((_, j) => i !== j))}><Trash2 size={14} /></button>
             <input aria-label={`Description ${i + 1}`} placeholder="Description shown on the quote" className="input sq-description" value={entry.description}
               onChange={(e) => update(i, { description: e.target.value })} />
+            {!item && live && canAddItems && <div className="sq-source">
+              <button type="button" className="btn-link" onClick={() => setNewItemFor(i)}>+ New catalog item</button>
+            </div>}
             {item && <div className="sq-source">
               {lookup.isError ? <span>Price check unavailable. Confirm the price or <button type="button" className="btn-link" onClick={() => void lookup.refetch()}>try again</button>.</span>
-                : entry.price !== null && suggested ? <button type="button" className="btn-link" onClick={() => update(i, { price: null })}>Use {formatMoney(suggested)} per unit</button>
+                : entry.price !== null && suggested && Number(entry.price) !== Number(suggested) ? <button type="button" className="btn-link" onClick={() => update(i, { price: null })}>Use {formatMoney(suggested)} per unit</button>
                   : lookup.data?.price_list_id ? <span>{lookup.data.price_list_id} · {formatMoney(lookup.data.list_price)} list</span> : suggested ? <span>Catalog price</span> : null}
               {fromDrawing && <span>Drawing · {item.cad_part_id || item.sku}</span>}
             </div>}
@@ -277,5 +310,6 @@ export function SalesQuoteEditor({ tenant, company, source, live, customers, ite
         <button type="button" className="btn-link" disabled={saving} onClick={onCancel}>Cancel</button>
       </aside>
     </form>
+    </>
   );
 }

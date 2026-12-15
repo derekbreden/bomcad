@@ -126,3 +126,60 @@ it("uses the priced inquiry to create a saved document, then records delivery an
   fireEvent.click(screen.getByRole("button", {name:"Quotes (1)"}));
   expect(screen.getByTestId("quote-count-accepted")).toHaveTextContent("1");
 });
+
+it("opens a first account and catalog item without losing the offer or sharing cost", async () => {
+  const catalog = { customers: [] as unknown[], items: [] as unknown[] };
+  const quotes: unknown[] = [];
+  vi.spyOn(bomcadApi, "downloadSalesQuotePdf").mockResolvedValue({ blob: new Blob(), filename: "Q1.pdf", sha256: null });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const data = JSON.parse(String(init?.body ?? "{}"));
+    const ok = (value: unknown) => jsonResp({ ok: true, data: value });
+    for (const kind of ["customers", "items"] as const) {
+      if (!path.endsWith("/master/" + kind)) continue;
+      if (init?.method !== "POST") return ok({ items: catalog[kind] });
+      const record = { id: data.id, data, version: 1, archived: false };
+      catalog[kind].push(record);
+      return ok(record);
+    }
+    if (path.endsWith("/sales/price-lookup")) return ok({ net_unit_price: "635.00", unit_cost: "245.75" });
+    if (path.endsWith("/sales/quotes")) {
+      if (init?.method !== "POST") return ok({ quotes });
+      quotes.push({ ...data, id: "Q1", status: "draft" });
+      return ok({ quote: quotes[0] });
+    }
+    return ok({ items: [], positions: [], members: [], escalations: [], estimates: [] });
+  });
+  renderLive("harbor", "enterprise_mfg", <SalesCpqView workspace="quotes" />, {
+    capabilities: { can_write_sales: true, can_edit_engineering_master: true },
+  });
+  const enter = (field: Element, value: string) => fireEvent.change(field, { target: { value } });
+  const button = (name: string) => screen.getByRole("button", { name });
+  fireEvent.click(await screen.findByTestId("new-quote-btn"));
+  enter(screen.getByLabelText("Description 1"), "Hydraulic control valve");
+  enter(screen.getByTestId("quote-qty-0"), "30");
+  enter(screen.getByTestId("quote-price-0"), "590.00");
+  fireEvent.click(button("+ New customer"));
+  enter(screen.getByLabelText("Customer name"), "Northstar");
+  enter(screen.getByLabelText("Customer code"), "N-1");
+  fireEvent.click(button("Save customer"));
+  await waitFor(() => expect(screen.getByTestId("std-quote-customer-select")).toHaveValue("N-1"));
+  fireEvent.click(button("+ New catalog item"));
+  expect(screen.getByLabelText("Item name")).toHaveValue("Hydraulic control valve");
+  expect(screen.getByLabelText("List price per ea")).toHaveValue("590.00");
+  enter(screen.getByLabelText("Part number"), "HC-180");
+  enter(screen.getByLabelText("Item type"), "purchased");
+  enter(screen.getByLabelText("List price per ea"), "635.00");
+  expect(button("Save item")).toBeDisabled();
+  enter(screen.getByLabelText("Internal cost per ea"), "245.75");
+  fireEvent.click(button("Save item"));
+  expect(await screen.findByText("$7,372.50")).toBeVisible();
+  expect(await screen.findByText("58.3%")).toBeVisible();
+  expect(screen.getByTestId("quote-price-0")).toHaveValue("590.00");
+  expect(catalog.items).toMatchObject([{ data: { sku: "HC-180", standard_unit_cost_6dp: "245.75", default_sell_price: "635.00" } }]);
+  await waitFor(() => expect(screen.getByTestId("save-standard-quote-btn")).toBeEnabled());
+  fireEvent.click(screen.getByTestId("save-standard-quote-btn"));
+  expect(await screen.findByTestId("quote-review-Q1")).toHaveTextContent("$17,700.00");
+  expect(quotes[0]).toMatchObject({ customer_id: "N-1", lines: [{ item_id: "HC-180", qty: "30", unit_price: "590.00" }] });
+  expect(JSON.stringify(quotes[0])).not.toMatch(/245\.75|635\.00|margin|cost/);
+});

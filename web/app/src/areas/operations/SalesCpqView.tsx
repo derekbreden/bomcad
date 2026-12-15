@@ -84,6 +84,7 @@ import { exportRowsToCsv } from "../books/components/booksExportUtils";
 import { useSalesCheck } from "./useSalesCheck";
 import { SalesQuotes } from "./SalesQuotes";
 import type { QuoteStart, UnifiedQuoteRow } from "./SalesQuoteModel";
+import { NewQuoteItem } from "./SalesQuoteRecords";
 import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { SalesQuoteReview } from "./SalesQuoteReview";
 import { inBrowserSample } from "../../lib/browserSample";
@@ -1707,7 +1708,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     !caps.is_agent &&
     (caps.can_write_sales || caps.can_manage_finance_master || caps.is_admin);
   const canPostDeposit = !caps.is_agent && (caps.can_post_journal || caps.is_admin);
-  const canManageCustomFamilies =
+  const canEditCatalog =
     !caps.is_agent && (caps.can_edit_engineering_master || caps.is_admin);
   const queryClient = useQueryClient();
 
@@ -1922,6 +1923,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [awardQuoteTarget, setAwardQuoteTarget] = useState<UnifiedQuoteRow | null>(null);
   const [awardPlant, setAwardPlant] = useState("");
   const [awardPartId, setAwardPartId] = useState("");
+  const [addAwardPart, setAddAwardPart] = useState(false);
   const missingAwardItems = awardQuoteTarget?.source === "sales_quote"
     ? awardQuoteTarget.lines.filter((line) => !line.item_id && !line.configured_sku)
     : [];
@@ -4584,6 +4586,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const focusedQuote = unifiedQuotes.find((quote) => quote.id === focusedQuoteId);
   const beginOrder = (q: UnifiedQuoteRow) => {
     if (!isLiveServerConnected || getQuoteAwardBlockReason(q, todayIsoDate())) return;
+    setAddAwardPart(false);
     setAwardQuoteTarget(q);
     setAwardPartId("");
     const plant = q.lines.find((l) => l.is_configured_mto)?.configured_routing_json?.plant;
@@ -8104,6 +8107,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
           {editingQuote && canStartQuote ? (
             <SalesQuoteEditor
               source={editingQuote}
+              canAddItems={canEditCatalog}
               tenant={activeTenant}
               company={activeCompany}
               live={isLiveServerConnected}
@@ -8548,7 +8552,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     );
                   })}
                 </div>
-                {canManageCustomFamilies && (
+                {canEditCatalog && (
                   <button
                     type="button"
                     className="btn"
@@ -8574,11 +8578,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     }}
                   >
                     <span style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                      {canManageCustomFamilies
+                      {canEditCatalog
                         ? "No configurable product families are available yet. Define one to launch 3D quoting."
                         : "No configurable product families are available yet. Engineering manages configurable product families."}
                     </span>
-                    {canManageCustomFamilies ? (
+                    {canEditCatalog ? (
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -10824,9 +10828,15 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
         </form>
       </DrawerModal>
 
-      {/* Award Quote -> Sales Order + Optional Work Order Drawer */}
+      {addAwardPart && awardQuoteTarget && <NewQuoteItem tenant={activeTenant} company={activeCompany}
+        name={missingAwardItems[0]?.description ?? awardQuoteTarget.title}
+        unit={missingAwardItems[0]?.unit} price={missingAwardItems[0]?.unit_price}
+        onClose={() => setAddAwardPart(false)} onCreated={(item) => {
+          setAwardPartId(item.id);
+          setAddAwardPart(false);
+        }} />}
       <DrawerModal
-        open={Boolean(awardQuoteTarget)}
+        open={Boolean(awardQuoteTarget) && !addAwardPart}
         onClose={() => setAwardQuoteTarget(null)}
         title={`Order from ${awardQuoteTarget?.id ?? ""}`}
         subtitle={awardQuoteTarget?.title}
@@ -10876,8 +10886,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               {missingAwardItems.length > 1 && <small>For different parts, revise the quote before creating the order.</small>}
               <select id="award-part" className="select" value={awardPartId} required onChange={(e) => setAwardPartId(e.target.value)}>
                 <option value="">Choose a part…</option>
-                {liveItems.map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
+                {liveItems.filter((it) => !it.archived).map(({ id, data }) => <option key={id} value={id}>{id} · {data.name}</option>)}
+                {awardPartId && !liveItems.some((it) => it.id === awardPartId) && <option value={awardPartId}>{awardPartId}</option>}
               </select>
+              {canEditCatalog && missingAwardItems.length <= 1 && <button type="button" className="btn-link"
+                onClick={() => setAddAwardPart(true)}>+ New catalog item</button>}
             </div>
           )}
           {awardQuoteTarget && awardQuoteTarget.qtyOptions.length > 0 && (
