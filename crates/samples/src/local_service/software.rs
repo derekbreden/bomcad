@@ -55,7 +55,7 @@ pub(super) fn seed(
             let sprint = sprints.get(index).ok_or_else(|| {
                 ErpError::Validation("Unknown sprint on sample ticket".to_owned())
             })?;
-            req.sprint_id = Some(sprint.id.clone());
+            req.sprint_id = Some(Some(sprint.id.clone()));
             req.due_date = sprint.end_date;
         }
         let mut detail = IssueEngine::create_issue(db, actor, req)?;
