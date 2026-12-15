@@ -89,6 +89,7 @@ import { SalesQuoteEditor } from "./SalesQuoteEditor";
 import { SalesQuoteReview } from "./SalesQuoteReview";
 import { inBrowserSample } from "../../lib/browserSample";
 import "./SalesQuotes.css";
+import "./SalesOrders.css";
 import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 
 type SalesSubtab = "orders" | "customers" | "quotes" | "configurator" | "hana-sd";
@@ -5226,6 +5227,83 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
     });
   };
 
+  const orderOptions = (
+    entry: (typeof filteredOrderEntries)[number],
+    cls: ReturnType<typeof classifyOrderRow>,
+    blockerSubline: string,
+    rowBlockerTip: string,
+  ) => {
+    const ord = entry.data;
+    return [
+      {
+        label:
+          cls.blocked && !isReadOnlySalesUser
+            ? "Inspect / Resolve"
+            : "Inspect Order",
+        onClick: () => openOrderDrawer(ord),
+      },
+      {
+        label: "Acknowledgement PDF",
+        disabled: downloadingAckId === ord.id,
+        onClick: () => void handleDownloadOrderAckPdf(ord),
+      },
+      {
+        label: "Check availability",
+        onClick: () => checkOrderStock(ord),
+      },
+      ...(caps.can_write_sales && !cls.closed
+        ? [
+            {
+              label: "Edit Order",
+              onClick: () => {
+                setEditingOrderEntry({
+                  id: entry.id,
+                  version: entry.version,
+                  data: ord,
+                });
+                setSoPrefill(null);
+                setSoModalOpen(true);
+              },
+            },
+            {
+              label: "Reschedule",
+              onClick: () => openRescheduleDrawerFor(ord),
+            },
+          ]
+        : []),
+      ...(caps.can_post_stock && !cls.closed
+        ? [
+            {
+              label: cls.awaiting ? "Ship (awaiting stock)" : cls.blocked
+                ? `Ship (Blocked · ${cls.errorCount})`
+                : "Ship Order",
+              disabled: !cls.ready,
+              title: cls.awaiting ? blockerSubline : cls.blocked ? rowBlockerTip : cls.ready ? "Post outbound shipment" : "Checking stock",
+              onClick: () => openShipDrawerFor(ord),
+            },
+          ]
+        : []),
+      ...(caps.can_write_sales && !cls.closed
+        ? [
+            {
+              label: "Cancel Order",
+              tone: "danger" as const,
+              dividerBefore: true,
+              disabled: isOrderPartiallyShipped(ord),
+              title: isOrderPartiallyShipped(ord)
+                ? PARTIALLY_SHIPPED_CANCEL_TOOLTIP
+                : undefined,
+              onClick: () => {
+                if (isOrderPartiallyShipped(ord)) return;
+                setCancelTarget(ord);
+                setCancelReason("");
+              },
+            },
+          ]
+        : []),
+    ];
+  };
+
   // ==========================================================================
   // Render
   // ==========================================================================
@@ -5518,7 +5596,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
               </div>
             </div>
           ) : (
-            <div>
+            <div className="sales-orders-list">
               <div className="table-wrap sales-orders-desktop-table">
                 <table
                   className="data-table"
@@ -5526,13 +5604,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   style={{ width: "100%", tableLayout: "fixed" }}
                 >
                   <colgroup>
-                    <col style={{ width: 100 }} />
+                    <col style={{ width: 126 }} />
                     <col />
-                    <col style={{ width: 52 }} />
-                    <col style={{ width: 96 }} />
-                    <col style={{ width: 216 }} />
-                    <col style={{ width: 98 }} />
-                    <col style={{ width: 118 }} />
+                    <col style={{ width: 72 }} />
+                    <col style={{ width: 106 }} />
+                    <col style={{ width: "min(20%, 216px)" }} />
+                    <col style={{ width: 116 }} />
+                    <col style={{ width: 122 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -5639,35 +5717,16 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           data-testid={`so-row-${ord.id}`}
                           onClick={() => openOrderDrawer(ord)}
                         >
-                          <td
-                            className="mono nowrap"
-                            title={ord.id}
-                            style={{
-                              fontSize: "12.5px",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                            }}
-                          >
-                            {ord.id}
-                          </td>
-                          <td title={custName} style={{ overflow: "hidden" }}>
-                            <div className="cell-focal cell-clip">{custName}</div>
+                          <td className="mono" style={{ fontSize: "12.5px" }}>{ord.id}</td>
+                          <td>
+                            <div className="cell-focal">{custName}</div>
                             {ord.customer_po && (
-                              <div className="cell-muted cell-clip" style={{ fontSize: "11.5px" }}>
+                              <div className="cell-muted" style={{ fontSize: "11.5px" }}>
                                 PO <span className="mono">{ord.customer_po}</span>
                               </div>
                             )}
                           </td>
-                          <td
-                            className="mono cell-muted nowrap"
-                            style={{
-                              fontSize: "12px",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                            }}
-                          >
-                            {ord.plant_id}
-                          </td>
+                          <td className="mono cell-muted" style={{ fontSize: "12px" }}>{ord.plant_id}</td>
                           <td
                             className="date-cell cell-secondary nowrap"
                             title={
@@ -5902,74 +5961,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                           onClick: () => void handleDownloadOrderAckPdf(ord),
                                         }
                               }
-                              overflow={[
-                                {
-                                  label:
-                                    cls.blocked && !isReadOnlySalesUser
-                                      ? "Inspect / Resolve"
-                                      : "Inspect Order",
-                                  onClick: () => openOrderDrawer(ord),
-                                },
-                                {
-                                  label: "Acknowledgement PDF",
-                                  disabled: downloadingAckId === ord.id,
-                                  onClick: () => void handleDownloadOrderAckPdf(ord),
-                                },
-                                {
-                                  label: "Check availability",
-                                  onClick: () => checkOrderStock(ord),
-                                },
-                                ...(caps.can_write_sales && !cls.closed
-                                  ? [
-                                      {
-                                        label: "Edit Order",
-                                        onClick: () => {
-                                          setEditingOrderEntry({
-                                            id: entry.id,
-                                            version: entry.version,
-                                            data: ord,
-                                          });
-                                          setSoPrefill(null);
-                                          setSoModalOpen(true);
-                                        },
-                                      },
-                                      {
-                                        label: "Reschedule",
-                                        onClick: () => openRescheduleDrawerFor(ord),
-                                      },
-                                    ]
-                                  : []),
-                                ...(caps.can_post_stock && !cls.closed
-                                  ? [
-                                      {
-                                        label: cls.awaiting ? "Ship (awaiting stock)" : cls.blocked
-                                          ? `Ship (Blocked · ${cls.errorCount})`
-                                          : "Ship Order",
-                                        disabled: !cls.ready,
-                                        title: cls.awaiting ? blockerSubline : cls.blocked ? rowBlockerTip : cls.ready ? "Post outbound shipment" : "Checking stock",
-                                        onClick: () => openShipDrawerFor(ord),
-                                      },
-                                    ]
-                                  : []),
-                                ...(caps.can_write_sales && !cls.closed
-                                  ? [
-                                      {
-                                        label: "Cancel Order",
-                                        tone: "danger" as const,
-                                        dividerBefore: true,
-                                        disabled: isOrderPartiallyShipped(ord),
-                                        title: isOrderPartiallyShipped(ord)
-                                          ? PARTIALLY_SHIPPED_CANCEL_TOOLTIP
-                                          : undefined,
-                                        onClick: () => {
-                                          if (isOrderPartiallyShipped(ord)) return;
-                                          setCancelTarget(ord);
-                                          setCancelReason("");
-                                        },
-                                      },
-                                    ]
-                                  : []),
-                              ]}
+                              overflow={orderOptions(entry, cls, blockerSubline, rowBlockerTip)}
                               menuLabel={`Actions for ${ord.id}`}
                             />
                              )}
@@ -6006,23 +5998,8 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                     ? `Production due ${formatShortDate(cls.awaiting)}`
                     : cls.blocked ? shortTopBlocker
                       : cls.needsReview ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "") : "";
-                  const mobileAction = cls.blocked
-                    ? {
-                        label: isReadOnlySalesUser ? "View" : "Resolve",
-                        primary: !isReadOnlySalesUser,
-                        onClick: () => openOrderDrawer(ord),
-                      }
-                    : cls.ready && !cls.closed && caps.can_post_stock
-                      ? {
-                          label: "Ship",
-                          primary: true,
-                          onClick: () => openShipDrawerFor(ord),
-                        }
-                      : {
-                          label: "View",
-                          primary: false,
-                          onClick: () => openOrderDrawer(ord),
-                        };
+                  const canResolve = cls.blocked && !isReadOnlySalesUser;
+                  const canShip = !inBrowserSample && !cls.blocked && cls.ready && !cls.closed && caps.can_post_stock;
 
                   return (
                     <div
@@ -6107,18 +6084,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       )}
 
                       <div className="sales-order-mobile-card-meta">
-                        <span
-                          className="cell-focal"
-                          style={{
-                            fontSize: "13.5px",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            maxWidth: "100%",
-                          }}
-                        >
-                          {custName}
-                        </span>
+                        <span className="cell-focal" style={{ fontSize: "13.5px" }}>{custName}</span>
                         <span
                           className="cell-muted"
                           style={{
@@ -6165,23 +6131,26 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                         >
                           {formatMoney(total, ord.currency)}
                         </span>
-                        <button
-                          type="button"
-                          className={`btn${mobileAction.primary ? " btn-primary" : ""}`}
-                          data-testid={`so-mobile-action-${ord.id}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            mobileAction.onClick();
-                          }}
-                          style={{
-                            minHeight: 32,
-                            padding: "4px 12px",
-                            fontSize: "12.5px",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {mobileAction.label}
-                        </button>
+                        <div className="sales-order-controls">
+                          <button
+                            type="button"
+                            className={`btn${canResolve || canShip ? " btn-primary" : ""}`}
+                            data-testid={`so-mobile-action-${ord.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (canShip) openShipDrawerFor(ord);
+                              else openOrderDrawer(ord);
+                            }}
+                          >
+                            {inBrowserSample ? "View order" : canResolve ? "Resolve" : canShip ? "Ship" : "View"}
+                          </button>
+                          {!inBrowserSample && (
+                            <RowActionMenu
+                              menuLabel={`Actions for ${ord.id}`}
+                              overflow={orderOptions(entry, cls, blockerNote, topBlocker || cls.label)}
+                            />
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

@@ -1,0 +1,45 @@
+.sales-orders-list {
+  container: sales-orders / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sales-orders-list .sales-order-mobile-card-head {
+  flex-wrap: wrap;
+}
+
+.sales-orders-list .sales-order-mobile-card-head .status-signal {
+  white-space: normal;
+}
+
+.sales-orders-list .sales-order-mobile-card-meta > span {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sales-order-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sales-order-controls .btn,
+.sales-order-controls .row-more-btn {
+  min-height: 36px;
+  min-width: 36px;
+}
+
+@container sales-orders (width < 900px) {
+  .sales-orders-list .sales-orders-desktop-table {
+    display: none;
+  }
+
+  .sales-orders-list .sales-orders-mobile-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(338px, 100%), 1fr));
+  }
+
+  .sales-orders-list .sales-order-mobile-card-actions {
+    margin-top: auto;
+  }
+}

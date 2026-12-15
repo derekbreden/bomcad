@@ -216,6 +216,38 @@ function exportedLines(blob: Blob) {
   });
 }
 
+it("keeps both references and the same permitted actions in each order layout", async () => {
+  const order = {
+    id: "SO-2026-0001-BO3", customer_po: "PO-MIDWEST-2026-0013445-REV-A",
+    customer_id: "C1", plant_id: "US01-01", currency: "USD", status: "confirmed",
+    delivery_block: "Customer requested hold", order_date: "2026-12-13", requested_date: "2026-12-29",
+    lines: [{ line_no: 1, item_id: "VALVE", qty_ordered: "4", qty_shipped: "0", unit: "ea", unit_price: "540" }],
+  };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
+    if (path.endsWith("/master/customers")) return ok({ items: [{ id: "C1", data: { name: "Badger Fluid Power Distribution LLC" } }] });
+    if (path.endsWith("/readiness-summary")) return ok({
+      by_order: { [order.id]: { can_ship: false, error_count: 1, warning_count: 0, top_blocker_title: "Order on hold" } },
+      open_orders: 1, ready_to_ship: 0, needs_attention: 1, open_order_value: "2160",
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  renderLive("midwest", "enterprise_mfg", <SalesCpqView />, { capabilities: { can_write_sales: true, can_post_stock: false } });
+  for (const prefix of ["so-row-", "so-mobile-card-"]) {
+    const item = within(await screen.findByTestId(prefix + order.id));
+    expect(item.getByText(order.id)).toBeInTheDocument();
+    expect(item.getByText(new RegExp(order.customer_po))).toBeInTheDocument();
+    expect(item.getByText("$2,160.00")).toBeInTheDocument();
+    expect(item.getByRole("button", { name: "Resolve" })).toBeEnabled();
+    const more = item.getByRole("button", { name: "Actions for " + order.id });
+    fireEvent.click(more);
+    expect(item.getByRole("menuitem", { name: "Reschedule" })).toBeEnabled();
+    expect(item.queryByRole("menuitem", { name: /^Ship/ })).not.toBeInTheDocument();
+    fireEvent.click(more);
+  }
+});
+
 it("exports the order status and each delivery’s own holds on a split order", async () => {
   const part = { item_id: "VALVE", unit: "ea", unit_price: "590", qty_shipped: "0" };
   const order = {
