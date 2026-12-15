@@ -262,6 +262,12 @@ fn dual_trigger_pm_runtime_vs_calendar_cycle_and_spare_reservations() {
     let started = reg.start_order(&store, &tech, &pm_id, d(2026, 3, 3)).unwrap();
     assert_eq!(started.equipment.status, EquipmentStatus::ScheduledPm);
     assert_eq!(started.order.status, MaintenanceOrderStatus::InProgress);
+    let repeated = reg
+        .start_order(&store, &tech, &pm_id, d(2026, 3, 3))
+        .unwrap_err();
+    assert!(repeated
+        .to_string()
+        .contains(&format!("Maintenance order {pm_id} is already in progress.")));
 
     let completed = reg
         .complete_order(
@@ -294,6 +300,12 @@ fn dual_trigger_pm_runtime_vs_calendar_cycle_and_spare_reservations() {
         .unwrap();
 
     assert_eq!(completed.order.status, MaintenanceOrderStatus::Completed);
+    let closed = reg
+        .cancel_order(&store, &tech, &pm_id, d(2026, 3, 4), "Duplicate work")
+        .unwrap_err();
+    assert!(closed
+        .to_string()
+        .contains(&format!("Maintenance order {pm_id} is already completed.")));
     assert_eq!(completed.equipment.status, EquipmentStatus::Operational);
     // Parts: 34.50 + 2*18.25 = 71.00; Labor: 2.0 * 85.00 = 170.00; Total = 241.00
     assert_eq!(completed.order.total_parts_cost, dec("71.00"));

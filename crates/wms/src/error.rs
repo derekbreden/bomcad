@@ -104,7 +104,7 @@ pub enum WmsError {
         to: String,
     },
 
-    #[error("invalid handling unit '{lpn}' state: {reason}")]
+    #[error("Handling unit {lpn} {reason}.")]
     InvalidHandlingUnitState { lpn: String, reason: String },
 
     #[error(transparent)]

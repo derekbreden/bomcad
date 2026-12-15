@@ -56,6 +56,18 @@ pub enum MaintenanceOrderStatus {
     Cancelled,
 }
 
+impl fmt::Display for MaintenanceOrderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Scheduled => "scheduled",
+            Self::InProgress => "in progress",
+            Self::WaitingParts => "waiting for parts",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
 impl MaintenanceOrderStatus {
     /// True while the maintenance order is still active (scheduled, in progress, or waiting on spares).
     pub fn is_open(self) -> bool {
@@ -74,6 +86,16 @@ pub enum MaintenanceOrderKind {
     Preventive,
     Breakdown,
     Calibration,
+}
+
+impl fmt::Display for MaintenanceOrderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Preventive => "Preventive maintenance",
+            Self::Breakdown => "Breakdown",
+            Self::Calibration => "Calibration",
+        })
+    }
 }
 
 /// Spare part reservation attached to a [`MaintenanceOrder`].
@@ -288,6 +310,23 @@ pub struct MaintenanceOrder {
 }
 
 impl MaintenanceOrder {
+    pub(crate) fn require_open(&self) -> ErpResult<()> {
+        if self.status.is_open() {
+            return Ok(());
+        }
+        Err(ErpError::Validation(format!(
+            "Maintenance order {} is already {}.",
+            self.order_id, self.status
+        )))
+    }
+
+    pub(crate) fn outage_reason(&self) -> String {
+        match &self.failure_mode {
+            Some(mode) => format!("{} ({mode}) · {}", self.kind, self.description),
+            None => format!("{} · {}", self.kind, self.description),
+        }
+    }
+
     pub fn total_labor_hours(&self) -> Decimal {
         self.labor_entries
             .iter()

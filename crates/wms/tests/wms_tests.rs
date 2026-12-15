@@ -207,6 +207,11 @@ fn directed_putaway_q_stock_quarantine_hazmat_and_mixed_lot_isolation() {
         dec("0.2"),
         AbcClass::A,
     );
+    let mut in_transit = req_q_beta.clone();
+    in_transit.bucket = StockBucket::InTransit;
+    let error = suggest_putaway_bin(&bins, &q_occupied, &in_transit, &policy).unwrap_err();
+    assert!(error.to_string().contains("stock in transit"));
+
     let q_sug = suggest_putaway_bin(&bins, &q_occupied, &req_q_beta, &policy).unwrap();
     assert_eq!(q_sug.recommended_bin.bin_id, BinId::from("Q-02"));
     assert_eq!(q_sug.recommended_bin.zone, WarehouseZone::ProjectQZone);
@@ -1203,6 +1208,11 @@ fn full_end_to_end_jsonl_sqlite_replay_cycle_count_multi_carton_and_conservation
     assert_eq!(live_proj.waves["WAVE-2026-042"].status, WaveStatus::Shipped);
     assert_eq!(live_proj.handling_units["HU-0001"].status, HandlingUnitStatus::Shipped);
     assert_eq!(live_proj.handling_units["HU-0002"].status, HandlingUnitStatus::Shipped);
+    let mut shipped = live_proj.handling_units["HU-0002"].clone();
+    assert_eq!(
+        shipped.close().unwrap_err().to_string(),
+        "Handling unit HU-0002 has already shipped."
+    );
 
     // Combined multi-carton ShipmentManifest across the whole wave
     let wave_manifest = live_proj

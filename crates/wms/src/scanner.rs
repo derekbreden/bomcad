@@ -1079,26 +1079,16 @@ impl ScanSession {
         self.require_post_stock()?;
         if input.qty <= Decimal::ZERO {
             return Err(WmsError::Validation(format!(
-                "putaway qty must be positive, got {}",
+                "Enter a quantity above zero. You entered {}.",
                 input.qty
             )));
         }
         if input.weight_kg < Decimal::ZERO || input.volume_m3 < Decimal::ZERO {
             return Err(WmsError::Validation(
-                "putaway weight_kg and volume_m3 cannot be negative".into(),
+                "Weight and volume must both be at least zero.".into(),
             ));
         }
-        if matches!(
-            input.bucket,
-            StockBucket::InTransit
-                | StockBucket::AtSubcontractor { .. }
-                | StockBucket::VendorConsignmentKStock { .. }
-        ) {
-            return Err(WmsError::Validation(format!(
-                "cannot put away {:?} stock into physical bin",
-                input.bucket
-            )));
-        }
+        crate::putaway::check_bin_stock(&input.bucket)?;
 
         self.with_occ_retry(store, |proj, expected_version, ts| {
             let bin = proj
@@ -1548,12 +1538,7 @@ impl ScanSession {
                     hu.lpn, hu.company, hu.plant, self.company, self.plant
                 )));
             }
-            if hu.status != HandlingUnitStatus::Open {
-                return Err(WmsError::InvalidHandlingUnitState {
-                    lpn: hu.lpn.clone(),
-                    reason: format!("cannot pack into {:?} handling unit", hu.status),
-                });
-            }
+            hu.require_open()?;
 
             // Enforce carton weight limit strictly before persisting!
             let proposed_gross = hu.gross_weight_kg.checked_add(weight_kg).ok_or_else(|| {
@@ -1588,26 +1573,27 @@ impl ScanSession {
                 })
                 .collect();
 
-            let distinct_buckets: BTreeSet<&StockBucket> =
-                matching_entries.iter().map(|e| &e.bucket).collect();
-            if distinct_buckets.len() > 1 {
-                let labels: Vec<String> = distinct_buckets.iter().map(|b| b.to_string()).collect();
+            let scanned_part = || match &lot_id {
+                Some(lot) => format!("{part_id} in lot {lot}"),
+                None => part_id.to_string(),
+            };
+            let buckets: BTreeSet<_> = matching_entries.iter().map(|e| &e.bucket).collect();
+            if buckets.len() > 1 {
+                let labels: Vec<_> = buckets.iter().map(|b| b.description()).collect();
                 return Err(WmsError::Validation(format!(
-                    "cannot pack across multiple stock buckets [{}] for part '{}' lot {:?} in a single pack scan; specify an explicit bucket or wave_id",
-                    labels.join(", "),
-                    part_id,
-                    lot_id
+                    "Choose one stock type or pick list for {}. This scan includes {}.",
+                    scanned_part(),
+                    labels.join(", ")
                 )));
             }
 
-            let distinct_units: BTreeSet<Unit> = matching_entries.iter().map(|e| e.unit).collect();
-            if distinct_units.len() > 1 {
-                let labels: Vec<String> = distinct_units.iter().map(|u| u.to_string()).collect();
+            let units: BTreeSet<_> = matching_entries.iter().map(|e| e.unit).collect();
+            if units.len() > 1 {
+                let labels: Vec<_> = units.iter().map(Unit::to_string).collect();
                 return Err(WmsError::Validation(format!(
-                    "cannot pack across multiple distinct units [{}] for part '{}' lot {:?} in a single pack scan",
-                    labels.join(", "),
-                    part_id,
-                    lot_id
+                    "Pack {} in one unit at a time. This scan includes {}.",
+                    scanned_part(),
+                    labels.join(", ")
                 )));
             }
 
@@ -2997,40 +2983,22 @@ impl WmsProjection {
 }
 
 fn validate_zone_bucket_isolation(bin: &BinLocation, bucket: &StockBucket) -> WmsResult<()> {
-    match bucket {
-        StockBucket::InTransit
-        | StockBucket::AtSubcontractor { .. }
-        | StockBucket::VendorConsignmentKStock { .. } => Err(WmsError::Validation(format!(
-            "cannot store {:?} stock in a physical bin",
-            bucket
-        ))),
-        StockBucket::ProjectQStock(_) if bin.zone != WarehouseZone::ProjectQZone => {
-            Err(WmsError::Validation(format!(
-                "Project Q-stock must be stored in ProjectQZone, bin '{}' is {}",
-                bin.bin_id, bin.zone
-            )))
+    crate::putaway::check_bin_stock(bucket)?;
+    let required = WarehouseZone::required_for_bucket(bucket);
+    let destination = match required {
+        Some(zone) if zone == bin.zone => return Ok(()),
+        Some(WarehouseZone::ProjectQZone) => "a project stock bin",
+        Some(WarehouseZone::QuarantineZone) => "a quarantine bin",
+        _ if matches!(bin.zone, WarehouseZone::ProjectQZone | WarehouseZone::QuarantineZone) => {
+            "a bin outside the project and quarantine zones"
         }
-        StockBucket::Quarantine | StockBucket::Blocked | StockBucket::CustomerReturns
-            if bin.zone != WarehouseZone::QuarantineZone =>
-        {
-            Err(WmsError::Validation(format!(
-                "Quarantine/Blocked/CustomerReturns stock must be stored in QuarantineZone, bin '{}' is {}",
-                bin.bin_id, bin.zone
-            )))
-        }
-        StockBucket::Unrestricted | StockBucket::SalesOrderEStock { .. }
-            if matches!(
-                bin.zone,
-                WarehouseZone::ProjectQZone | WarehouseZone::QuarantineZone
-            ) =>
-        {
-            Err(WmsError::Validation(format!(
-                "{:?} stock cannot be placed into isolated zone {}",
-                bucket, bin.zone
-            )))
-        }
-        _ => Ok(()),
-    }
+        _ => return Ok(()),
+    };
+    Err(WmsError::Validation(format!(
+        "Bin {} cannot hold {}. Choose {destination}.",
+        bin.bin_id,
+        bucket.description()
+    )))
 }
 
 fn normalize_unit_qty(qty: Decimal, from: Unit, target: Unit) -> WmsResult<Decimal> {

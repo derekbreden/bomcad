@@ -160,6 +160,20 @@ impl<'de> Deserialize<'de> for StockBucket {
 }
 
 impl StockBucket {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Unrestricted => "unrestricted stock".into(),
+            Self::ProjectQStock(wbs) => format!("stock for project {wbs}"),
+            Self::Quarantine => "quarantined stock".into(),
+            Self::InTransit => "stock in transit".into(),
+            Self::Blocked => "blocked stock".into(),
+            Self::AtSubcontractor { vendor_id } => format!("stock at subcontractor {vendor_id}"),
+            Self::SalesOrderEStock { sales_order_id } => format!("stock for sales order {sales_order_id}"),
+            Self::VendorConsignmentKStock { vendor_id } => format!("stock on consignment from {vendor_id}"),
+            Self::CustomerReturns => "customer returns".into(),
+        }
+    }
+
     pub fn is_project_q(&self) -> bool {
         matches!(self, Self::ProjectQStock(_))
     }

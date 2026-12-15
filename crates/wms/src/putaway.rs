@@ -245,6 +245,18 @@ pub struct PutawaySuggestion {
     pub rejected: Vec<RejectedBin>,
 }
 
+pub(crate) fn check_bin_stock(bucket: &StockBucket) -> WmsResult<()> {
+    match bucket {
+        StockBucket::InTransit
+        | StockBucket::AtSubcontractor { .. }
+        | StockBucket::VendorConsignmentKStock { .. } => Err(WmsError::Validation(format!(
+            "You can’t put {} in a storage bin.",
+            bucket.description()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Deterministically chooses the optimal putaway bin matching zone/bucket rules,
 /// dedicated-part affinity, ABC velocity class, hazmat compliance, weight/volume capacity,
 /// and mixed-lot / mixed-part collision policies.
@@ -256,33 +268,23 @@ pub fn suggest_putaway_bin(
 ) -> WmsResult<PutawaySuggestion> {
     if request.qty <= Decimal::ZERO {
         return Err(WmsError::Validation(format!(
-            "putaway qty must be positive, got {}",
+            "Enter a quantity above zero. You entered {}.",
             request.qty
         )));
     }
     if request.weight_kg < Decimal::ZERO {
         return Err(WmsError::Validation(format!(
-            "putaway weight_kg cannot be negative, got {}",
+            "The weight must be at least zero. You entered {} kg.",
             request.weight_kg
         )));
     }
     if request.volume_m3 < Decimal::ZERO {
         return Err(WmsError::Validation(format!(
-            "putaway volume_m3 cannot be negative, got {}",
+            "The volume must be at least zero. You entered {} m³.",
             request.volume_m3
         )));
     }
-    if matches!(
-        request.bucket,
-        StockBucket::InTransit
-            | StockBucket::AtSubcontractor { .. }
-            | StockBucket::VendorConsignmentKStock { .. }
-    ) {
-        return Err(WmsError::Validation(format!(
-            "cannot put away {:?} directly into storage bins",
-            request.bucket
-        )));
-    }
+    check_bin_stock(&request.bucket)?;
 
     let mut slots_by_bin: BTreeMap<&BinId, Vec<&BinStockSlot>> = BTreeMap::new();
     for slot in occupancy {

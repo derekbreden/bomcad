@@ -1177,7 +1177,7 @@ impl MaintenanceRegistry {
                 MaintenanceOrderStatus::Scheduled | MaintenanceOrderStatus::WaitingParts
             ) {
                 return Err(ErpError::Validation(format!(
-                    "maintenance order '{order_id}' cannot transition to InProgress from {:?}",
+                    "Maintenance order {order_id} is already {}.",
                     order.status
                 )));
             }
@@ -1238,12 +1238,7 @@ impl MaintenanceRegistry {
                 &order.company,
                 Some(&order.plant),
             )?;
-            if !order.status.is_open() {
-                return Err(ErpError::Validation(format!(
-                    "cannot mark terminal maintenance order '{order_id}' ({:?}) as WaitingParts",
-                    order.status
-                )));
-            }
+            order.require_open()?;
 
             // Pre-validate cumulative spare reservation sums before persisting any event.
             let mut projected = order.clone();
@@ -1299,12 +1294,7 @@ impl MaintenanceRegistry {
                 &order.company,
                 Some(&order.plant),
             )?;
-            if !order.status.is_open() {
-                return Err(ErpError::Validation(format!(
-                    "cannot issue spares to terminal maintenance order '{order_id}' ({:?})",
-                    order.status
-                )));
-            }
+            order.require_open()?;
 
             let records = reg.resolve_spare_issues(order, issue_date, &lines)?;
             // Pre-validate cumulative issued_qty and cost sums before persisting any event.
@@ -1353,12 +1343,7 @@ impl MaintenanceRegistry {
                 &order.company,
                 Some(&order.plant),
             )?;
-            if !order.status.is_open() {
-                return Err(ErpError::Validation(format!(
-                    "cannot book labor on terminal maintenance order '{order_id}' ({:?})",
-                    order.status
-                )));
-            }
+            order.require_open()?;
             let entry = validate_labor_input(&input, order.currency)?;
             // Pre-validate cumulative labor hours and cost sums before persisting any event.
             let mut projected = order.clone();
@@ -1410,12 +1395,7 @@ impl MaintenanceRegistry {
                 &order.company,
                 Some(&order.plant),
             )?;
-            if !order.status.is_open() {
-                return Err(ErpError::Validation(format!(
-                    "maintenance order '{order_id}' is already {:?}",
-                    order.status
-                )));
-            }
+            order.require_open()?;
             let earliest_date = order.actual_start.unwrap_or(order.scheduled_start);
             if input.completion_date < earliest_date {
                 return Err(ErpError::Validation(format!(
@@ -1577,8 +1557,8 @@ impl MaintenanceRegistry {
         })?;
         if order.kind != MaintenanceOrderKind::Breakdown {
             return Err(ErpError::Validation(format!(
-                "maintenance order '{order_id}' is {:?}, not a Breakdown order",
-                order.kind
+                "Order {order_id} is for {}. Choose the order opened for this breakdown.",
+                order.kind.to_string().to_lowercase()
             )));
         }
         self.complete_order(
@@ -1628,12 +1608,7 @@ impl MaintenanceRegistry {
                 &order.company,
                 Some(&order.plant),
             )?;
-            if !order.status.is_open() {
-                return Err(ErpError::Validation(format!(
-                    "cannot cancel maintenance order '{order_id}' in state {:?}",
-                    order.status
-                )));
-            }
+            order.require_open()?;
 
             let company = order.company.clone();
             let eq_id = order.equipment_id.clone();
@@ -1764,10 +1739,6 @@ impl MaintenanceRegistry {
                     nominal_cap.saturating_sub(lost_day1)
                 }
             };
-            let reason = match &order.failure_mode {
-                Some(fm) => format!("Breakdown ({}): {}", fm, order.description),
-                None => format!("{:?}: {}", order.kind, order.description),
-            };
             outages.push(WorkCenterOutage {
                 order_id: order.order_id.clone(),
                 equipment_id: order.equipment_id.clone(),
@@ -1778,7 +1749,7 @@ impl MaintenanceRegistry {
                 downtime_minutes: order.estimated_downtime_minutes,
                 capacity_share: share,
                 reduced_capacity_minutes,
-                reason,
+                reason: order.outage_reason(),
             });
         }
         outages.sort_by(|a, b| {
@@ -1828,10 +1799,6 @@ impl MaintenanceRegistry {
                 }
             };
 
-            let reason = match &order.failure_mode {
-                Some(fm) => format!("Breakdown ({}): {}", fm, order.description),
-                None => format!("{:?}: {}", order.kind, order.description),
-            };
 
             outages.push(WorkCenterOutage {
                 order_id: order.order_id.clone(),
@@ -1843,7 +1810,7 @@ impl MaintenanceRegistry {
                 downtime_minutes: order.estimated_downtime_minutes,
                 capacity_share: share,
                 reduced_capacity_minutes,
-                reason,
+                reason: order.outage_reason(),
             });
         }
         outages
@@ -2272,12 +2239,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.order_started to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     o.status = MaintenanceOrderStatus::InProgress;
                     if o.actual_start.is_none() {
                         o.actual_start = Some(p.start_date);
@@ -2310,12 +2272,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.order_waiting_parts to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     apply_additional_spares_to_order(o, &p.additional_spares)?;
                     o.status = MaintenanceOrderStatus::WaitingParts;
                     Some(o.equipment_id.clone())
@@ -2335,12 +2292,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.spares_issued to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     apply_spare_issues_to_order(o, &p.lines)?;
                     o.recompute_costs()?;
                 }
@@ -2354,12 +2306,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.labor_booked to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     o.labor_entries.push(p.entry);
                     o.checked_total_labor_hours()?;
                     o.recompute_costs()?;
@@ -2374,12 +2321,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.order_completed to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     if o.actual_start.is_none() {
                         o.actual_start = Some(o.scheduled_start);
                     }
@@ -2474,12 +2416,7 @@ impl MaintenanceRegistry {
                             o.order_id, o.company, ev.company
                         )));
                     }
-                    if o.status.is_terminal() {
-                        return Err(ErpError::Validation(format!(
-                            "cannot apply pm.order_cancelled to terminal maintenance order '{}' ({:?})",
-                            o.order_id, o.status
-                        )));
-                    }
+                    o.require_open()?;
                     o.status = MaintenanceOrderStatus::Cancelled;
                     Some(o.equipment_id.clone())
                 } else {

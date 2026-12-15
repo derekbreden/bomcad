@@ -432,14 +432,21 @@ impl HandlingUnit {
             .fold(Decimal::ZERO, |acc, item| acc.saturating_add(item.qty))
     }
 
+    pub(crate) fn require_open(&self) -> WmsResult<()> {
+        let reason = match self.status {
+            HandlingUnitStatus::Open => return Ok(()),
+            HandlingUnitStatus::Closed => "is already closed",
+            HandlingUnitStatus::Shipped => "has already shipped",
+        };
+        Err(WmsError::InvalidHandlingUnitState {
+            lpn: self.lpn.clone(),
+            reason: reason.into(),
+        })
+    }
+
     /// Packs `item` into this handling unit, strictly enforcing `max_gross_weight_kg` and status.
     pub fn pack_item(&mut self, item: HandlingUnitItem) -> WmsResult<()> {
-        if self.status != HandlingUnitStatus::Open {
-            return Err(WmsError::InvalidHandlingUnitState {
-                lpn: self.lpn.clone(),
-                reason: format!("cannot pack into {:?} handling unit", self.status),
-            });
-        }
+        self.require_open()?;
         if item.qty <= Decimal::ZERO {
             return Err(WmsError::Validation(format!(
                 "packed qty must be positive, got {}",
@@ -507,16 +514,11 @@ impl HandlingUnit {
 
     /// Seals an open non-empty handling unit before handover to carrier.
     pub fn close(&mut self) -> WmsResult<()> {
-        if self.status != HandlingUnitStatus::Open {
-            return Err(WmsError::InvalidHandlingUnitState {
-                lpn: self.lpn.clone(),
-                reason: format!("cannot close {:?} handling unit", self.status),
-            });
-        }
+        self.require_open()?;
         if self.items.is_empty() {
             return Err(WmsError::InvalidHandlingUnitState {
                 lpn: self.lpn.clone(),
-                reason: "cannot close an empty handling unit".into(),
+                reason: "is empty. Pack an item before closing it".into(),
             });
         }
         self.status = HandlingUnitStatus::Closed;
@@ -533,13 +535,13 @@ impl HandlingUnit {
         if self.status == HandlingUnitStatus::Shipped {
             return Err(WmsError::InvalidHandlingUnitState {
                 lpn: self.lpn.clone(),
-                reason: "handling unit is already shipped".into(),
+                reason: "has already shipped".into(),
             });
         }
         if self.items.is_empty() {
             return Err(WmsError::InvalidHandlingUnitState {
                 lpn: self.lpn.clone(),
-                reason: "cannot ship an empty handling unit".into(),
+                reason: "is empty. Pack an item before shipping it".into(),
             });
         }
         let carrier = carrier.into();
@@ -853,7 +855,7 @@ pub fn build_shipment_manifest(
         if hu.items.is_empty() {
             return Err(WmsError::InvalidHandlingUnitState {
                 lpn: hu.lpn.clone(),
-                reason: "cannot include empty handling unit in shipment manifest".into(),
+                reason: "is empty. Remove it from the manifest or pack an item".into(),
             });
         }
         if let Some(t) = &hu.tracking_no
