@@ -6208,7 +6208,6 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
             </div>
           )}
 
-          {/* Non-Buried Slide-Over Sales Order & Blocker Drawer (Mercury / Stripe Pattern) */}
           {orderDrawerOpen && activeSelectedOrder && selectedSoEntry && (() => {
             const custName = resolveCustomerName(activeSelectedOrder.customer_id, activeSelectedOrder);
             const custObj = customerMap.get(activeSelectedOrder.customer_id);
@@ -6603,7 +6602,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   </div>
 
                   <div className="drawer-body">
-                    {/* Drawer action strip */}
+                    {diagnosticsQuery.isLoading ? (
+                      <div className="drawer-actions-row cell-muted" role="status">
+                        Checking stock, holds and shipping details…
+                      </div>
+                    ) : (
                     <div className="drawer-actions-row">
                       {inBrowserSample && !shipClosed && !shipBlocked && activeSelectedOrder.lines.length > 0 && (
                         <button type="button" className="btn btn-primary" data-testid="so-view-stock"
@@ -6783,6 +6786,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       />
                       </>}
                     </div>
+                    )}
 
                     {/* Staged Approval / ECO / MTO WO Feedback */}
                     {stagedApprovalBanner &&
@@ -6915,17 +6919,11 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                       </div>
                     )}
 
-                    {/* Real Diagnostics & Open Issues (.issue-row 2px left rule) */}
                     <div
                       data-testid="so-diagnostics-banners"
                       style={{ display: "flex", flexDirection: "column", gap: 10 }}
                     >
-                      {isLiveServerConnected && diagnosticsQuery.isLoading ? (
-                        <div className="cell-muted">
-                          Checking stock availability, credit holds, engineering gates, and shipping
-                          details…
-                        </div>
-                      ) : activeDiagnostics ? (
+                      {diagnosticsQuery.isLoading ? null : activeDiagnostics ? (
                         <>
                           {!shipClosed && !shipBlocked && activeDiagnostics.can_ship && (
                             <div

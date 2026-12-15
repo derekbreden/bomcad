@@ -25,9 +25,21 @@ test("rescheduling a two-line order follows the buyer's date and keeps a separat
     }});
     const audit = attachLiveAuditor(page);
     await server.authenticatePage(page, "#midwest/operations/orders");
+    let finishCheck!: () => void;
+    const checking = new Promise<void>(resolve => { finishCheck = resolve; });
+    await page.route(`**/sales/orders/${id}/diagnostics*`, async route => {
+      await checking;
+      await route.continue();
+    }, {times: 1});
     const order = page.getByTestId("so-row-" + id);
     await order.getByText(id, {exact:true}).click();
     const edit = page.getByTestId("so-action-edit");
+    try {
+      await expect(page.getByText("Checking stock, holds and shipping details…")).toBeVisible();
+      await expect(edit).toHaveCount(0);
+    } finally {
+      finishCheck();
+    }
     await edit.click();
     const date = page.getByTestId("so-modal-req-date-input");
     const first = page.getByTestId("so-line-req-date-0");
