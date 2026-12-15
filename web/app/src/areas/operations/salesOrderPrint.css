@@ -1,0 +1,24 @@
+.sales-print { display: none; }
+@media print {
+  html:has(.sales-print), body:has(> .sales-print) {
+    height: auto;
+    overflow: visible;
+    background: white;
+    color: black;
+    color-scheme: light;
+  }
+  body:has(> .sales-print) > :not(.sales-print) { display: none !important; }
+  .sales-print { display: block; font: 10pt/1.4 system-ui, sans-serif; }
+  .sales-print p { margin: 0; }
+  .sales-print h1 { font-size: 17pt; margin: 4pt 0 12pt; }
+  .sales-print table { width: 100%; border-collapse: collapse; }
+  .sales-print tr { break-inside: avoid; }
+  .sales-print :is(th, td) {
+    border-bottom: 0.5pt solid #aaa;
+    text-align: left;
+    padding: 6pt 4pt;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .sales-print tr > :last-child { text-align: right; font-variant-numeric: tabular-nums; }
+}
