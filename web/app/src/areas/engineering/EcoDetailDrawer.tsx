@@ -83,7 +83,7 @@ interface EcoShortComponentDto {
   required_qty?: string;
   available_unrestricted?: string;
   shortage_qty?: string;
-  lead_time_days?: number;
+  lead_time_days?: number | null;
 }
 
 interface EcoImpactedSalesOrderDto {
@@ -96,20 +96,20 @@ interface EcoImpactedSalesOrderDto {
   is_special_order?: boolean;
   impacted_qty?: string;
   order_total?: string;
-  material_cost_delta_extended?: string;
+  material_cost_delta_extended?: string | null;
   labor_cost_delta_extended?: string;
   setup_cost_delta?: string;
-  total_cost_delta?: string;
-  margin_delta?: string;
+  total_cost_delta?: string | null;
+  margin_delta?: string | null;
   requested_date?: string | null;
-  delivery_slip_days?: number;
+  delivery_slip_days?: number | null;
   revised_projected_ship_date?: string | null;
   customer_notified?: boolean;
   linked_work_order_ids?: string[];
   linked_reason?: string | null;
   linked_by_name?: string | null;
   slip_breakdown?: {
-    material_lead_time_delta_days?: number;
+    material_lead_time_delta_days?: number | null;
     routing_schedule_delta_days?: number;
     slip_rule?: string;
     short_components?: EcoShortComponentDto[];
@@ -117,19 +117,21 @@ interface EcoImpactedSalesOrderDto {
 }
 
 interface EcoSpecialOrderImpactDto {
-  material_cost_delta_per_unit?: string;
+  missing_cost_parts?: string[];
+  missing_lead_time_parts?: string[];
+  material_cost_delta_per_unit?: string | null;
   labor_cost_delta_per_unit?: string;
   setup_cost_delta_per_batch?: string;
   setup_minutes_delta?: string;
   run_minutes_delta_per_unit?: string;
-  material_lead_time_delta_days?: number;
+  material_lead_time_delta_days?: number | null;
   routing_schedule_delta_days?: number;
-  estimated_slip_days?: number;
+  estimated_slip_days?: number | null;
   total_impacted_sales_orders?: number;
   total_special_orders?: number;
-  total_cost_delta_across_orders?: string;
-  total_margin_delta_across_orders?: string;
-  max_delivery_slip_days?: number;
+  total_cost_delta_across_orders?: string | null;
+  total_margin_delta_across_orders?: string | null;
+  max_delivery_slip_days?: number | null;
   impacted_sales_orders?: EcoImpactedSalesOrderDto[];
 }
 
@@ -158,7 +160,7 @@ interface ParsedBomDiffLine {
   qty: number;
   qtyText: string;
   unit: string;
-  unitCost: number;
+  unitCost: number | null;
 }
 
 function parseRevisionBomLine(raw: Record<string, unknown>): ParsedBomDiffLine | null {
@@ -177,7 +179,7 @@ function parseRevisionBomLine(raw: Record<string, unknown>): ParsedBomDiffLine |
     qtyVal = parseDecimal(qtyText);
     unit = String(raw.unit ?? "ea");
   }
-  const unitCost = parseDecimal(String(raw.unit_cost ?? "0"));
+  const unitCost = raw.unit_cost == null ? null : parseDecimal(String(raw.unit_cost));
   return { componentPartId: partId, qty: qtyVal, qtyText, unit, unitCost };
 }
 
@@ -1428,9 +1430,9 @@ export function EcoDetailDrawer({
     return allIds.map((partId) => {
       const before = beforeMap.get(partId) ?? null;
       const after = afterMap.get(partId) ?? null;
-      const beforeExt = before ? before.qty * before.unitCost : 0;
-      const afterExt = after ? after.qty * after.unitCost : 0;
-      const deltaExt = afterExt - beforeExt;
+      const unitCost = after?.unitCost ?? before?.unitCost ?? null;
+      const deltaQty = (after?.qty ?? 0) - (before?.qty ?? 0);
+      const deltaExt = unitCost == null && deltaQty !== 0 ? null : deltaQty * (unitCost ?? 0);
       const kind: "added" | "removed" | "changed" | "unchanged" =
         !before && after
           ? "added"
@@ -1444,7 +1446,7 @@ export function EcoDetailDrawer({
         kind,
         before,
         after,
-        unitCost: after?.unitCost ?? before?.unitCost ?? 0,
+        unitCost,
         deltaExt,
       };
     });
@@ -3977,7 +3979,7 @@ export function EcoDetailDrawer({
               {bomDiffRows.length > 0 && (
                 <div data-testid="eco-bom-diff-section">
                   <div style={{ fontSize: "var(--text-xs)", fontWeight: 650, color: "var(--text-muted)", marginBottom: 6 }}>
-                    Rev {eco.from_rev} against Rev {eco.to_rev}
+                    {eco.status === "implemented" ? "BOM" : "Proposed BOM"} · Rev {eco.from_rev} to Rev {eco.to_rev}
                   </div>
                   <div className="table-wrap">
                     <table className="data-table">
@@ -4018,19 +4020,19 @@ export function EcoDetailDrawer({
                             <td className="align-right mono num">
                               {row.after ? `${row.after.qtyText} ${row.after.unit}` : "—"}
                             </td>
-                            <td className="align-right money">{formatMoney(row.unitCost)}</td>
+                            <td className="align-right money">{row.unitCost == null ? "Not priced" : formatMoney(row.unitCost)}</td>
                             <td
                               className="align-right money"
                               style={{
                                 color:
-                                  row.deltaExt > 0.001
+                                  row.deltaExt != null && row.deltaExt > 0.001
                                     ? "var(--status-orange)"
-                                    : row.deltaExt < -0.001
+                                    : row.deltaExt != null && row.deltaExt < -0.001
                                       ? "var(--status-green)"
                                       : undefined,
                               }}
                             >
-                              {row.deltaExt >= 0 ? `+${formatMoney(row.deltaExt)}` : formatMoney(row.deltaExt)}
+                              {row.deltaExt == null ? "Pending" : formatSignedMoney(row.deltaExt)}
                             </td>
                           </tr>
                         ))}
@@ -4106,20 +4108,10 @@ export function EcoDetailDrawer({
             const impactedOrders = Array.isArray(specialOrderImpact?.impacted_sales_orders)
               ? specialOrderImpact.impacted_sales_orders
               : [];
-            const matDeltaUnit = parseDecimal(specialOrderImpact?.material_cost_delta_per_unit ?? "0");
-            const laborDeltaUnit = parseDecimal(specialOrderImpact?.labor_cost_delta_per_unit ?? "0");
-            const setupDeltaBatch = parseDecimal(specialOrderImpact?.setup_cost_delta_per_batch ?? "0");
-            const matLtDays = Number(specialOrderImpact?.material_lead_time_delta_days ?? 0);
-            const routingDays = Number(specialOrderImpact?.routing_schedule_delta_days ?? 0);
-            const estSlipDays = Number(
-              specialOrderImpact?.max_delivery_slip_days ??
-                specialOrderImpact?.estimated_slip_days ??
-                0,
-            );
-            const totalCostDelta = parseDecimal(specialOrderImpact?.total_cost_delta_across_orders ?? "0");
-            const totalMarginDelta = parseDecimal(
-              specialOrderImpact?.total_margin_delta_across_orders ?? "0",
-            );
+            const missingCosts = specialOrderImpact?.missing_cost_parts ?? [];
+            const missingTimes = specialOrderImpact?.missing_lead_time_parts ?? [];
+            const estSlipDays = specialOrderImpact?.estimated_slip_days ?? specialOrderImpact?.max_delivery_slip_days;
+            const change = (value?: string | null) => value == null ? "Pending" : formatSignedMoney(value);
             return (
               <div className="card" data-testid="eco-special-order-impact-section">
                 <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -4211,30 +4203,43 @@ export function EcoDetailDrawer({
                     </form>
                   )}
 
-                  <div className="inline-metric num" data-testid="eco-special-order-summary">
-                    <span>
-                      Material <strong>{formatSignedMoney(matDeltaUnit)}</strong> each
-                    </span>
-                    <span className="metric-sep">·</span>
-                    <span>
-                      Labor {formatSignedMoney(laborDeltaUnit)} each, setup {formatSignedMoney(setupDeltaBatch)}
-                    </span>
-                    <span className="metric-sep">·</span>
-                    <span
-                      style={{ color: estSlipDays > 0 ? "var(--warn-ink)" : undefined }}
-                      title={`Materials +${matLtDays} days, work centers +${routingDays} days`}
-                    >
-                      {estSlipDays > 0 ? `Ships ${countOf(estSlipDays, "day")} later` : "Ships on time"}
-                    </span>
-                    <span className="metric-sep">·</span>
-                    <span>Orders cost {formatSignedMoney(totalCostDelta)}</span>
-                    <span className="metric-sep">·</span>
-                    <span style={{ color: totalMarginDelta < -0.001 ? "var(--err-ink)" : undefined }}>
-                      Margin {formatSignedMoney(totalMarginDelta)}
-                    </span>
-                  </div>
+                  {specialOrderImpact && (
+                    <div data-testid="eco-special-order-summary" style={{ display: "grid", gap: 6 }}>
+                      {missingCosts.length > 0 && (
+                        <div className="status-signal warn">
+                          Enter the standard cost for {missingCosts.join(", ")} to calculate cost and margin.
+                        </div>
+                      )}
+                      {missingTimes.length > 0 && (
+                        <div className="status-signal warn">
+                          Confirm the lead time for {missingTimes.join(", ")} to estimate delivery.
+                        </div>
+                      )}
+                      <div className="inline-metric num" style={{ flexWrap: "wrap", gap: "4px 18px" }}>
+                        {specialOrderImpact.material_cost_delta_per_unit != null && (
+                          <span>Material {change(specialOrderImpact.material_cost_delta_per_unit)} each</span>
+                        )}
+                        {eco.routing_changes?.length ? (
+                          <span>Labor {change(specialOrderImpact.labor_cost_delta_per_unit)} each, setup {change(specialOrderImpact.setup_cost_delta_per_batch)}</span>
+                        ) : null}
+                        {estSlipDays != null && (
+                          <span style={{ color: estSlipDays > 0 ? "var(--warn-ink)" : undefined }}>
+                            {estSlipDays > 0 ? `Estimated delay up to ${countOf(estSlipDays, "day")}` : "No added lead time"}
+                          </span>
+                        )}
+                        {impactedOrders.length > 0 && specialOrderImpact.total_cost_delta_across_orders != null && (
+                          <>
+                            <span>Order costs {change(specialOrderImpact.total_cost_delta_across_orders)}</span>
+                            <span>Margin {change(specialOrderImpact.total_margin_delta_across_orders)}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
-                  {impactedOrders.length === 0 ? (
+                  {!specialOrderImpact ? (
+                    <div>{specialOrderImpactQuery.isFetching ? "Checking open orders…" : "Couldn’t calculate order impact."}</div>
+                  ) : impactedOrders.length === 0 ? (
                     <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                       No open sales order uses {eco.part_id}.
                     </div>
@@ -4252,8 +4257,8 @@ export function EcoDetailDrawer({
                         </thead>
                         <tbody>
                           {impactedOrders.map((so) => {
-                            const marginVal = parseDecimal(so.margin_delta ?? "0");
-                            const slip = Number(so.delivery_slip_days ?? 0);
+                            const marginVal = so.margin_delta == null ? null : parseDecimal(so.margin_delta);
+                            const slip = so.delivery_slip_days;
                             const shortComps = Array.isArray(so.slip_breakdown?.short_components)
                               ? so.slip_breakdown.short_components
                               : [];
@@ -4274,35 +4279,36 @@ export function EcoDetailDrawer({
                                 </td>
                                 <td className="align-right mono num">{so.impacted_qty ?? "0"}</td>
                                 <td className="align-right money">
-                                  {formatSignedMoney(so.total_cost_delta ?? "0")}
+                                  {change(so.total_cost_delta)}
                                 </td>
                                 <td
                                   className="align-right money"
                                   style={{
                                     fontWeight: 650,
                                     color:
-                                      marginVal < -0.001
+                                      marginVal != null && marginVal < -0.001
                                         ? "var(--status-red)"
-                                        : marginVal > 0.001
+                                        : marginVal != null && marginVal > 0.001
                                           ? "var(--status-green)"
                                           : undefined,
                                   }}
                                 >
-                                  {formatSignedMoney(marginVal)}
+                                  {change(so.margin_delta)}
                                 </td>
                                 <td>
                                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                     <span className="mono" style={{ fontSize: "var(--text-xs)" }}>
-                                      {so.requested_date || "—"} →{" "}
-                                      <strong>{so.revised_projected_ship_date || so.requested_date || "—"}</strong>
+                                      {so.requested_date && <>Requested {so.requested_date} · </>}
+                                      <strong style={{ whiteSpace: "nowrap" }}>{so.revised_projected_ship_date || "Estimate pending"}</strong>
                                     </span>
-                                    {slip > 0 && <span className="mono" style={{ color: "var(--warn-ink)" }}>{countOf(slip, "day")} later</span>}
+                                    {slip != null && slip > 0 && <span className="mono" style={{ color: "var(--warn-ink)" }}>{countOf(slip, "day")} later</span>}
                                   </div>
                                   {shortComps.length > 0 && (
                                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
                                       {shortComps.map((sc) => (
                                         <span key={sc.part_id} className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--err-ink)" }}>
-                                          Short {sc.shortage_qty} {sc.part_id}, {countOf(sc.lead_time_days ?? 0, "day")} to get
+                                          Short {sc.shortage_qty} {sc.part_id}
+                                          {sc.lead_time_days != null && ` · lead time ${countOf(sc.lead_time_days, "day")}`}
                                         </span>
                                       ))}
                                     </div>

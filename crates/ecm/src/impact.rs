@@ -77,30 +77,36 @@ fn is_open_sales_order_status(status: SalesOrderStatus) -> bool {
     )
 }
 
-fn plant_mrp_lead_time_days(mrp: &PlantMrpSettings) -> u32 {
-    let base = mrp
-        .planned_delivery_days
-        .or(mrp.in_house_production_days)
-        .unwrap_or(0)
-        .max(mrp.lead_time_days);
-    if base > 0 {
-        base.saturating_add(mrp.gr_processing_days)
-    } else {
-        mrp.gr_processing_days
+fn plant_mrp_lead_time_days(mrp: &PlantMrpSettings) -> Option<u32> {
+    let planned = mrp.planned_delivery_days.or(mrp.in_house_production_days);
+    if planned.is_none() && mrp.lead_time_days == 0 {
+        return None;
     }
+    let base = planned.unwrap_or(0).max(mrp.lead_time_days);
+    Some(base.saturating_add(mrp.gr_processing_days))
 }
 
-fn item_lead_time_days(item: &ItemRecord, preferred_plant: Option<&str>) -> u32 {
-    if let Some(plant) = preferred_plant
-        && let Some(mrp) = item.plant_mrp.get(plant)
-    {
-        return plant_mrp_lead_time_days(mrp);
+fn item_lead_time_days(item: &ItemRecord, plant: Option<&str>) -> Option<u32> {
+    if let Some(plant) = plant {
+        return item.plant_mrp.get(plant).and_then(plant_mrp_lead_time_days);
     }
     item.plant_mrp
         .values()
-        .map(plant_mrp_lead_time_days)
+        .filter_map(plant_mrp_lead_time_days)
         .max()
-        .unwrap_or(0)
+}
+
+fn delivery_change(material: Option<u32>, routing: u32) -> (Option<u32>, &'static str) {
+    let Some(material) = material else {
+        return (None, "missing_material_lead_time");
+    };
+    let rule = match (material > 0, routing > 0) {
+        (true, true) => "sequential_material_then_routing",
+        (true, false) => "material_lead_time_only",
+        (false, true) => "routing_capacity_only",
+        (false, false) => "no_schedule_slip",
+    };
+    (Some(material.saturating_add(routing)), rule)
 }
 
 pub(crate) fn bom_revision_rank(b: &BomRecord) -> (bool, Option<NaiveDate>, &str, &str) {
@@ -474,163 +480,105 @@ pub fn compute_special_order_eco_impact(
     }
 
     let mut material_changes: Vec<Value> = Vec::new();
-    let mut material_delta_per_unit_exact = Decimal::ZERO;
+    let mut material_delta_per_unit_exact = Some(Decimal::ZERO);
     let mut extra_qty_per_unit_by_part: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut missing_cost_parts = BTreeSet::new();
+    let mut missing_lead_time_parts = BTreeSet::new();
+    let unit_cost = |id: &str| item_by_id.get(id).map(|item| item.standard_unit_cost_6dp);
+    let lead_time = |id: &str, plant| {
+        item_by_id
+            .get(id)
+            .and_then(|item| item_lead_time_days(item, plant))
+    };
 
     for ch in &eco.bom_changes {
         let comp_id = ch.part_id.as_str().trim();
-        let action_norm = match ch.action.trim().to_ascii_lowercase().as_str() {
-            "add" => "add",
-            "remove" => "remove",
-            "replace_part" | "replace" => "replace",
-            "change_qty" | "update_qty" => "change_qty",
-            _ => continue,
+        let current = current_bom_qty_by_comp.get(comp_id).copied();
+        let (action, new_id, old_qty, new_qty) =
+            match ch.action.trim().to_ascii_lowercase().as_str() {
+                "add" => (
+                    "add",
+                    comp_id,
+                    Decimal::ZERO,
+                    ch.qty_per.unwrap_or(Decimal::ONE),
+                ),
+                "remove" => (
+                    "remove",
+                    comp_id,
+                    ch.qty_per.or(current).unwrap_or(Decimal::ONE),
+                    Decimal::ZERO,
+                ),
+                "replace_part" | "replace" => {
+                    let repl = ch
+                        .replacement_part_id
+                        .as_ref()
+                        .map(|id| id.as_str().trim())
+                        .unwrap_or("");
+                    let old = current.or(ch.qty_per).unwrap_or(Decimal::ONE);
+                    ("replace", repl, old, ch.qty_per.unwrap_or(old))
+                }
+                "change_qty" | "update_qty" => {
+                    let old = current.unwrap_or(Decimal::ZERO);
+                    ("change_qty", comp_id, old, ch.qty_per.unwrap_or(old))
+                }
+                _ => continue,
+            };
+        let qty_delta = new_qty - old_qty;
+        let extra = if new_id == comp_id {
+            qty_delta
+        } else {
+            new_qty
         };
-        let comp_cost = item_by_id
-            .get(comp_id)
-            .map(|i| i.standard_unit_cost_6dp)
-            .unwrap_or(Decimal::ZERO);
-
-        match action_norm {
-            "add" => {
-                let qty_delta = ch.qty_per.unwrap_or(Decimal::ONE);
-                let cost_delta = (qty_delta * comp_cost).round_dp(6);
-                let lead_time = item_by_id
-                    .get(comp_id)
-                    .map(|i| item_lead_time_days(i, None))
-                    .unwrap_or(0);
-                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
-                material_delta_per_unit_exact += cost_delta;
-                if qty_delta > Decimal::ZERO {
-                    *extra_qty_per_unit_by_part
-                        .entry(comp_id.to_string())
-                        .or_insert(Decimal::ZERO) += qty_delta;
-                }
-                material_changes.push(json!({
-                    "action": "add",
-                    "parent_part_id": eco.part_id.as_str(),
-                    "component_part_id": comp_id,
-                    "old_qty": "0",
-                    "new_qty": qty_delta.normalize().to_string(),
-                    "qty_delta": qty_delta.normalize().to_string(),
-                    "unit_cost": fmt_money_2dp(comp_cost),
-                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
-                    "lead_time_days": lead_time,
-                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
-                    "note": ch.note,
-                }));
+        let mut extended = |id: &str, qty: Decimal| {
+            if qty.is_zero() {
+                return Some(Decimal::ZERO);
             }
-            "remove" => {
-                let old_qty = ch
-                    .qty_per
-                    .or_else(|| current_bom_qty_by_comp.get(comp_id).copied())
-                    .unwrap_or(Decimal::ONE);
-                let qty_delta = -old_qty;
-                let cost_delta = (qty_delta * comp_cost).round_dp(6);
-                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
-                material_delta_per_unit_exact += cost_delta;
-                material_changes.push(json!({
-                    "action": "remove",
-                    "parent_part_id": eco.part_id.as_str(),
-                    "component_part_id": comp_id,
-                    "old_qty": old_qty.normalize().to_string(),
-                    "new_qty": "0",
-                    "qty_delta": qty_delta.normalize().to_string(),
-                    "unit_cost": fmt_money_2dp(comp_cost),
-                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
-                    "lead_time_days": 0u32,
-                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
-                    "note": ch.note,
-                }));
+            if let Some(cost) = unit_cost(id) {
+                Some(qty * cost)
+            } else {
+                missing_cost_parts.insert(id.to_string());
+                None
             }
-            "replace" => {
-                let repl_id = ch
-                    .replacement_part_id
-                    .as_ref()
-                    .map(|p| p.as_str().trim())
-                    .unwrap_or("");
-                let old_qty = current_bom_qty_by_comp
-                    .get(comp_id)
-                    .copied()
-                    .or(ch.qty_per)
-                    .unwrap_or(Decimal::ONE);
-                let new_qty = ch.qty_per.unwrap_or(old_qty);
-                let qty_delta = new_qty - old_qty;
-                let new_cost = item_by_id
-                    .get(repl_id)
-                    .map(|i| i.standard_unit_cost_6dp)
-                    .unwrap_or(Decimal::ZERO);
-                let cost_delta = (new_qty * new_cost - old_qty * comp_cost).round_dp(6);
-                let lead_time = item_by_id
-                    .get(repl_id)
-                    .map(|i| item_lead_time_days(i, None))
-                    .unwrap_or(0);
-                let avail_stock = if repl_id.is_empty() {
-                    Decimal::ZERO
-                } else {
-                    stock_ledger.part_summary(&PartId::new(repl_id)).available
-                };
-                material_delta_per_unit_exact += cost_delta;
-                if !repl_id.is_empty() && new_qty > Decimal::ZERO {
-                    *extra_qty_per_unit_by_part
-                        .entry(repl_id.to_string())
-                        .or_insert(Decimal::ZERO) += new_qty;
-                }
-                material_changes.push(json!({
-                    "action": "replace",
-                    "parent_part_id": eco.part_id.as_str(),
-                    "component_part_id": comp_id,
-                    "replaced_by_part_id": (!repl_id.is_empty()).then_some(repl_id),
-                    "old_qty": old_qty.normalize().to_string(),
-                    "new_qty": new_qty.normalize().to_string(),
-                    "qty_delta": qty_delta.normalize().to_string(),
-                    "old_unit_cost": fmt_money_2dp(comp_cost),
-                    "unit_cost": fmt_money_2dp(new_cost),
-                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
-                    "lead_time_days": lead_time,
-                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
-                    "note": ch.note,
-                }));
-            }
-            "change_qty" => {
-                let old_qty = current_bom_qty_by_comp
-                    .get(comp_id)
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                let new_qty = ch.qty_per.unwrap_or(old_qty);
-                let qty_delta = new_qty - old_qty;
-                let cost_delta = (qty_delta * comp_cost).round_dp(6);
-                let lead_time = if qty_delta > Decimal::ZERO {
-                    item_by_id
-                        .get(comp_id)
-                        .map(|i| item_lead_time_days(i, None))
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let avail_stock = stock_ledger.part_summary(&PartId::new(comp_id)).available;
-                material_delta_per_unit_exact += cost_delta;
-                if qty_delta > Decimal::ZERO {
-                    *extra_qty_per_unit_by_part
-                        .entry(comp_id.to_string())
-                        .or_insert(Decimal::ZERO) += qty_delta;
-                }
-                material_changes.push(json!({
-                    "action": "change_qty",
-                    "parent_part_id": eco.part_id.as_str(),
-                    "component_part_id": comp_id,
-                    "old_qty": old_qty.normalize().to_string(),
-                    "new_qty": new_qty.normalize().to_string(),
-                    "qty_delta": qty_delta.normalize().to_string(),
-                    "unit_cost": fmt_money_2dp(comp_cost),
-                    "cost_delta_per_unit": fmt_money_2dp(cost_delta),
-                    "lead_time_days": lead_time,
-                    "available_unrestricted_stock": avail_stock.normalize().to_string(),
-                    "note": ch.note,
-                }));
-            }
-            _ => {}
+        };
+        let cost_delta = if new_id == comp_id {
+            extended(comp_id, qty_delta)
+        } else {
+            extended(new_id, new_qty)
+                .zip(extended(comp_id, old_qty))
+                .map(|(new, old)| new - old)
         }
+        .map(|d| d.round_dp(6));
+        material_delta_per_unit_exact = material_delta_per_unit_exact
+            .zip(cost_delta)
+            .map(|(a, b)| a + b);
+
+        let lead = if extra > Decimal::ZERO {
+            *extra_qty_per_unit_by_part
+                .entry(new_id.to_string())
+                .or_default() += extra;
+            lead_time(new_id, None)
+        } else {
+            Some(0)
+        };
+        let avail = stock_ledger.part_summary(&PartId::new(new_id)).available;
+        let mut line = json!({
+            "action": action,
+            "parent_part_id": eco.part_id.as_str(),
+            "component_part_id": comp_id,
+            "old_qty": old_qty.normalize().to_string(),
+            "new_qty": new_qty.normalize().to_string(),
+            "qty_delta": qty_delta.normalize().to_string(),
+            "unit_cost": unit_cost(new_id).map(fmt_money_2dp),
+            "cost_delta_per_unit": cost_delta.map(fmt_money_2dp),
+            "lead_time_days": lead,
+            "available_unrestricted_stock": avail.normalize().to_string(),
+            "note": ch.note,
+        });
+        if action == "replace" {
+            line["replaced_by_part_id"] = json!(new_id);
+            line["old_unit_cost"] = json!(unit_cost(comp_id).map(fmt_money_2dp));
+        }
+        material_changes.push(line);
     }
 
     let part_routings: Vec<&RoutingRecord> = all_routings
@@ -920,10 +868,9 @@ pub fn compute_special_order_eco_impact(
         .collect();
 
     let mut impacted_sales_orders: Vec<Value> = Vec::with_capacity(candidates.len());
-    let mut total_cost_delta_across_orders = Decimal::ZERO;
-    let mut total_margin_delta_across_orders = Decimal::ZERO;
+    let mut total_cost_delta_across_orders = Some(Decimal::ZERO);
     let mut max_delivery_slip_days: u32 = 0;
-    let mut max_material_lead_time_days: u32 = 0;
+    let mut max_material_lead_time_days = Some(0u32);
     let mut max_routing_schedule_days: u32 = 0;
     let mut total_special_orders: usize = 0;
 
@@ -936,13 +883,12 @@ pub fn compute_special_order_eco_impact(
             .map(|l| (l.qty_ordered * l.unit_price).round_dp(2))
             .sum();
 
-        let material_ext = (material_delta_per_unit_exact * impacted_qty).round_dp(2);
+        let material_ext = material_delta_per_unit_exact.map(|d| (d * impacted_qty).round_dp(2));
         let labor_ext = (labor_cost_delta_per_unit_exact * impacted_qty).round_dp(2);
         let setup_ext = setup_cost_delta_per_batch_exact.round_dp(2);
-        let total_cost_delta = (material_ext + labor_ext + setup_ext).round_dp(2);
-        let margin_delta = (-total_cost_delta).round_dp(2);
+        let total_cost_delta = material_ext.map(|m| (m + labor_ext + setup_ext).round_dp(2));
 
-        let mut so_material_lead_time_days: u32 = 0;
+        let mut so_material_lead_time_days = Some(0u32);
         let mut short_components: Vec<Value> = Vec::new();
         for (part_id, extra_per_unit) in &extra_qty_per_unit_by_part {
             let req_qty = (*extra_per_unit * impacted_qty).max(Decimal::ZERO);
@@ -958,11 +904,12 @@ pub fn compute_special_order_eco_impact(
             } else {
                 let shortage = (req_qty - avail).max(Decimal::ZERO);
                 remaining_unrestricted_by_part.insert(part_id.clone(), Decimal::ZERO);
-                let lt = item_by_id
-                    .get(part_id.as_str())
-                    .map(|i| item_lead_time_days(i, Some(so.plant_id.as_str())))
-                    .unwrap_or(0);
-                so_material_lead_time_days = so_material_lead_time_days.max(lt);
+                let lt = lead_time(part_id, Some(so.plant_id.as_str()));
+                if lt.is_none() {
+                    missing_lead_time_parts.insert(part_id.clone());
+                }
+                so_material_lead_time_days =
+                    so_material_lead_time_days.zip(lt).map(|(a, b)| a.max(b));
                 short_components.push(json!({
                     "part_id": part_id,
                     "required_qty": req_qty.normalize().to_string(),
@@ -986,22 +933,11 @@ pub fn compute_special_order_eco_impact(
         };
 
         let (delivery_slip_days, slip_rule) =
-            if so_material_lead_time_days > 0 && so_routing_schedule_days > 0 {
-                (
-                    so_material_lead_time_days.saturating_add(so_routing_schedule_days),
-                    "sequential_material_then_routing",
-                )
-            } else if so_material_lead_time_days > 0 {
-                (so_material_lead_time_days, "material_lead_time_only")
-            } else if so_routing_schedule_days > 0 {
-                (so_routing_schedule_days, "routing_capacity_only")
-            } else {
-                (0, "no_schedule_slip")
-            };
-
+            delivery_change(so_material_lead_time_days, so_routing_schedule_days);
         let revised_projected_ship_date = cand
             .requested_date
-            .map(|d| (d + Duration::days(i64::from(delivery_slip_days))).to_string());
+            .zip(delivery_slip_days)
+            .and_then(|(date, days)| date.checked_add_signed(Duration::days(i64::from(days))));
 
         let linked_wos = linked_wos_by_so.get(&so.id).cloned().unwrap_or_default();
         let link_source = if cand.explicit_link.is_some() {
@@ -1027,10 +963,15 @@ pub fn compute_special_order_eco_impact(
             .unwrap_or_else(|| so.customer_id.as_str().to_string());
         let customer_notified = cand.explicit_link.is_some_and(|l| l.customer_notified);
 
-        total_cost_delta_across_orders += total_cost_delta;
-        total_margin_delta_across_orders += margin_delta;
-        max_delivery_slip_days = max_delivery_slip_days.max(delivery_slip_days);
-        max_material_lead_time_days = max_material_lead_time_days.max(so_material_lead_time_days);
+        total_cost_delta_across_orders = total_cost_delta_across_orders
+            .zip(total_cost_delta)
+            .map(|(a, b)| a + b);
+        if let Some(days) = delivery_slip_days {
+            max_delivery_slip_days = max_delivery_slip_days.max(days);
+        }
+        max_material_lead_time_days = max_material_lead_time_days
+            .zip(so_material_lead_time_days)
+            .map(|(a, b)| a.max(b));
         max_routing_schedule_days = max_routing_schedule_days.max(so_routing_schedule_days);
 
         impacted_sales_orders.push(json!({
@@ -1043,11 +984,11 @@ pub fn compute_special_order_eco_impact(
             "is_special_order": is_special_order,
             "impacted_qty": impacted_qty.normalize().to_string(),
             "order_total": fmt_money_2dp(order_total),
-            "material_cost_delta_extended": fmt_money_2dp(material_ext),
+            "material_cost_delta_extended": material_ext.map(fmt_money_2dp),
             "labor_cost_delta_extended": fmt_money_2dp(labor_ext),
             "setup_cost_delta": fmt_money_2dp(setup_ext),
-            "total_cost_delta": fmt_money_2dp(total_cost_delta),
-            "margin_delta": fmt_money_2dp(margin_delta),
+            "total_cost_delta": total_cost_delta.map(fmt_money_2dp),
+            "margin_delta": total_cost_delta.map(|v| fmt_money_2dp(-v)),
             "requested_date": cand.requested_date.map(|d| d.to_string()),
             "delivery_slip_days": delivery_slip_days,
             "revised_projected_ship_date": revised_projected_ship_date,
@@ -1067,62 +1008,33 @@ pub fn compute_special_order_eco_impact(
         }));
     }
 
-    let (agg_material_lt_days, agg_routing_days, estimated_slip_days, agg_slip_rule) =
-        if !impacted_sales_orders.is_empty() {
-            let rule = if max_material_lead_time_days > 0 && max_routing_schedule_days > 0 {
-                "sequential_material_then_routing"
-            } else if max_material_lead_time_days > 0 {
-                "material_lead_time_only"
-            } else if max_routing_schedule_days > 0 {
-                "routing_capacity_only"
-            } else {
-                "no_schedule_slip"
-            };
-            (
-                max_material_lead_time_days,
-                max_routing_schedule_days,
-                max_delivery_slip_days,
-                rule,
-            )
-        } else {
-            let mut base_mat_lt: u32 = 0;
-            for (part_id, extra_per_unit) in &extra_qty_per_unit_by_part {
-                if *extra_per_unit <= Decimal::ZERO {
-                    continue;
+    if impacted_sales_orders.is_empty() {
+        for (part_id, extra) in &extra_qty_per_unit_by_part {
+            let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
+            if avail < *extra {
+                let lt = lead_time(part_id, None);
+                if lt.is_none() {
+                    missing_lead_time_parts.insert(part_id.clone());
                 }
-                let avail = stock_ledger.part_summary(&PartId::new(part_id)).available;
-                if avail < *extra_per_unit {
-                    let lt = item_by_id
-                        .get(part_id.as_str())
-                        .map(|i| item_lead_time_days(i, None))
-                        .unwrap_or(0);
-                    base_mat_lt = base_mat_lt.max(lt);
-                }
+                max_material_lead_time_days =
+                    max_material_lead_time_days.zip(lt).map(|(a, b)| a.max(b));
             }
-            let base_shop_min = setup_minutes_delta.max(Decimal::ZERO)
-                + run_minutes_delta_per_unit.max(Decimal::ZERO);
-            let base_routing_days = if base_shop_min > Decimal::ZERO {
-                (base_shop_min / Decimal::from(SHIFT_MINUTES_PER_DAY))
-                    .ceil()
-                    .to_u32()
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let (est, rule) = if base_mat_lt > 0 && base_routing_days > 0 {
-                (
-                    base_mat_lt.saturating_add(base_routing_days),
-                    "sequential_material_then_routing",
-                )
-            } else if base_mat_lt > 0 {
-                (base_mat_lt, "material_lead_time_only")
-            } else if base_routing_days > 0 {
-                (base_routing_days, "routing_capacity_only")
-            } else {
-                (0, "no_schedule_slip")
-            };
-            (base_mat_lt, base_routing_days, est, rule)
-        };
+        }
+        let shop_minutes =
+            setup_minutes_delta.max(Decimal::ZERO) + run_minutes_delta_per_unit.max(Decimal::ZERO);
+        max_routing_schedule_days = (shop_minutes / Decimal::from(SHIFT_MINUTES_PER_DAY))
+            .ceil()
+            .to_u32()
+            .unwrap_or(0);
+    }
+    let (projection, agg_slip_rule) =
+        delivery_change(max_material_lead_time_days, max_routing_schedule_days);
+    let max_delivery_slip_days = max_material_lead_time_days.map(|_| max_delivery_slip_days);
+    let estimated_slip_days = if impacted_sales_orders.is_empty() {
+        projection
+    } else {
+        max_delivery_slip_days
+    };
 
     Ok(json!({
         "company": company.as_str(),
@@ -1131,25 +1043,27 @@ pub fn compute_special_order_eco_impact(
         "from_rev": eco.from_rev.as_str(),
         "to_rev": eco.to_rev.as_str(),
         "affected_part_ids": affected_part_ids.into_iter().collect::<Vec<_>>(),
-        "material_cost_delta_per_unit": fmt_money_2dp(material_delta_per_unit_exact),
+        "missing_cost_parts": missing_cost_parts,
+        "missing_lead_time_parts": missing_lead_time_parts,
+        "material_cost_delta_per_unit": material_delta_per_unit_exact.map(fmt_money_2dp),
         "labor_cost_delta_per_unit": fmt_money_2dp(labor_cost_delta_per_unit_exact),
         "setup_cost_delta_per_batch": fmt_money_2dp(setup_cost_delta_per_batch_exact),
         "setup_minutes_delta": setup_minutes_delta.normalize().to_string(),
         "run_minutes_delta_per_unit": run_minutes_delta_per_unit.normalize().to_string(),
-        "material_lead_time_delta_days": agg_material_lt_days,
-        "routing_schedule_delta_days": agg_routing_days,
+        "material_lead_time_delta_days": max_material_lead_time_days,
+        "routing_schedule_delta_days": max_routing_schedule_days,
         "estimated_slip_days": estimated_slip_days,
         "slip_breakdown": {
-            "material_lead_time_delta_days": agg_material_lt_days,
-            "routing_schedule_delta_days": agg_routing_days,
+            "material_lead_time_delta_days": max_material_lead_time_days,
+            "routing_schedule_delta_days": max_routing_schedule_days,
             "estimated_slip_days": estimated_slip_days,
             "shift_minutes_per_day": SHIFT_MINUTES_PER_DAY,
             "slip_rule": agg_slip_rule,
         },
         "total_impacted_sales_orders": impacted_sales_orders.len(),
         "total_special_orders": total_special_orders,
-        "total_cost_delta_across_orders": fmt_money_2dp(total_cost_delta_across_orders),
-        "total_margin_delta_across_orders": fmt_money_2dp(total_margin_delta_across_orders),
+        "total_cost_delta_across_orders": total_cost_delta_across_orders.map(fmt_money_2dp),
+        "total_margin_delta_across_orders": total_cost_delta_across_orders.map(|v| fmt_money_2dp(-v)),
         "max_delivery_slip_days": max_delivery_slip_days,
         "material_changes": material_changes,
         "routing_changes": routing_changes,

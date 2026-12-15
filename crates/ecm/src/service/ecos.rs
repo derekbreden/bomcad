@@ -545,7 +545,19 @@ pub fn get_eco_detail(
     let effective_date = eco
         .effective_date
         .unwrap_or_else(|| Utc::now().date_naive());
-    let before_bom = build_revision_bom_lines(&current_bom_lines, effective_date, &cost_by_part);
+    let preview = |lines: &[BomLineRecord]| {
+        build_revision_bom_lines(lines, effective_date, &cost_by_part)
+            .into_iter()
+            .map(|line| {
+                let mut row = json!(line);
+                if !cost_by_part.contains_key(line.component_part_id.as_str()) {
+                    row["unit_cost"] = Value::Null;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_bom = preview(&current_bom_lines);
     let mut simulated_after_lines = current_bom_lines.clone();
     if !eco.bom_changes.is_empty() {
         apply_eco_bom_changes_to_lines(
@@ -555,7 +567,7 @@ pub fn get_eco_detail(
             eco.effective_date.is_some(),
         );
     }
-    let after_bom = build_revision_bom_lines(&simulated_after_lines, effective_date, &cost_by_part);
+    let after_bom = preview(&simulated_after_lines);
 
     let currency = company_currency(db, &company)?;
     let mut impacted_parts: BTreeSet<String> = BTreeSet::new();

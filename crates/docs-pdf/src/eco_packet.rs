@@ -92,6 +92,8 @@ pub struct EcoImpactSummary {
     /// NC programs cut from the geometry the change replaces.
     #[serde(default)]
     pub stale_nc_programs: Vec<String>,
+    #[serde(default)]
+    pub material_notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<EcoCostImpact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +183,7 @@ fn impact_lines(impact: &EcoImpactSummary) -> Vec<String> {
             impact.stale_nc_programs.join(", ")
         ));
     }
+    lines.extend(impact.material_notes.iter().cloned());
     if let Some(c) = &impact.cost {
         let unchanged = [
             c.material_per_unit,
@@ -192,7 +195,7 @@ fn impact_lines(impact: &EcoImpactSummary) -> Vec<String> {
         .iter()
         .all(|m| m.amount.is_zero());
         if unchanged {
-            lines.push("Cost: no change per unit, per batch or across open orders.".to_string());
+            lines.push("Estimated cost is unchanged.".to_string());
         } else {
             let mut line = format!(
                 "Cost per unit: material {}, labor {}; setup {} per batch.",
@@ -212,7 +215,7 @@ fn impact_lines(impact: &EcoImpactSummary) -> Vec<String> {
     }
     if let Some(sch) = &impact.schedule {
         if sch.max_slip_days == 0 {
-            lines.push("Schedule: no delivery slips.".to_string());
+            lines.push("The change adds no estimated production or supply time.".to_string());
         } else {
             let causes: Vec<String> = [
                 ("material lead time", sch.material_lead_time_days),
@@ -351,8 +354,8 @@ pub fn render_eco_release_packet_pdf_with_signers(
     let prio_badge = format!("PRIORITY: {prio_upper}");
 
     let subtitle = format!(
-        "{} · Part {} (Rev {} -> Rev {})",
-        data.title, data.part_id, data.from_rev, data.to_rev
+        "Part {} · Rev {} to Rev {}",
+        data.part_id, data.from_rev, data.to_rev
     );
 
     doc.draw_header_banner(
@@ -550,7 +553,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             TableColumn::new("Margin Change", 78.0, Align::Right),
         ];
         let date = |d: Option<NaiveDate>| d.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
-        let money = |m: Option<Money>| m.map(signed_money).unwrap_or_else(|| "-".into());
+        let money = |m: Option<Money>| m.map(signed_money).unwrap_or_else(|| "Pending".into());
         let rows: Vec<TableRow> = orders
             .iter()
             .map(|o| {
@@ -567,7 +570,11 @@ pub fn render_eco_release_packet_pdf_with_signers(
                     CellContent::Text(o.customer.clone().unwrap_or_else(|| "-".into())),
                     CellContent::Monospace(o.qty.map(format_qty).unwrap_or_else(|| "-".into())),
                     CellContent::Monospace(date(o.requested)),
-                    CellContent::Monospace(date(o.projected)),
+                    CellContent::Monospace(
+                        o.projected
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "Pending".into()),
+                    ),
                     CellContent::Monospace(money(o.cost_change)),
                     CellContent::Monospace(money(o.margin_change)),
                 ])
@@ -1269,6 +1276,7 @@ mod tests {
             open_work_orders: Vec::new(),
             open_purchase_orders: Vec::new(),
             stale_nc_programs: Vec::new(),
+            material_notes: Vec::new(),
             cost: Some(EcoCostImpact {
                 material_per_unit: usd("2.40"),
                 labor_per_unit: usd("0"),
@@ -1403,6 +1411,7 @@ mod tests {
             open_work_orders: vec!["WO-2026-410".to_string()],
             open_purchase_orders: Vec::new(),
             stale_nc_programs: Vec::new(),
+            material_notes: Vec::new(),
             cost: Some(EcoCostImpact {
                 material_per_unit: usd("4.80"),
                 labor_per_unit: usd("0"),

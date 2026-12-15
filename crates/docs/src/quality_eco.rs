@@ -644,6 +644,7 @@ pub fn render_eco_packet(
 
     let stale_nc = effective_eco.stale_nc_programs.clone();
     let mut packet_notes: Vec<String> = Vec::new();
+    let mut material_notes = Vec::new();
     let mut cost: Option<EcoCostImpact> = None;
     let mut schedule: Option<EcoScheduleImpact> = None;
     let mut impacted_orders: Vec<EcoImpactedOrder> = Vec::new();
@@ -658,33 +659,56 @@ pub fn render_eco_packet(
                 }
             }
         }
+        let parts = |key: &str| {
+            impact_val[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let unpriced = parts("missing_cost_parts");
+        if !unpriced.is_empty() {
+            material_notes.push(format!(
+                "Cost and margin are pending. Enter the standard cost for {unpriced}."
+            ));
+        }
+        let missing_time = parts("missing_lead_time_parts");
+        if !missing_time.is_empty() {
+            material_notes.push(format!(
+                "Delivery is pending. Confirm the lead time for {missing_time}."
+            ));
+        }
         let money = |v: &Value, key: &str| {
-            let amount = v
-                .get(key)
+            v.get(key)
                 .and_then(Value::as_str)
                 .and_then(|s| Decimal::from_str(s.trim()).ok())
-                .unwrap_or(Decimal::ZERO);
-            Money::new(amount, base_currency)
+                .map(|amount| Money::new(amount, base_currency))
         };
-        let days = |key: &str| impact_val.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let days = |key: &str| impact_val.get(key).and_then(Value::as_u64);
         let date = |v: &Value, key: &str| {
             v.get(key)
                 .and_then(Value::as_str)
                 .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
         };
 
-        cost = Some(EcoCostImpact {
-            material_per_unit: money(&impact_val, "material_cost_delta_per_unit"),
-            labor_per_unit: money(&impact_val, "labor_cost_delta_per_unit"),
-            setup_per_batch: money(&impact_val, "setup_cost_delta_per_batch"),
-            cost_across_orders: money(&impact_val, "total_cost_delta_across_orders"),
-            margin_across_orders: money(&impact_val, "total_margin_delta_across_orders"),
-        });
-        schedule = Some(EcoScheduleImpact {
-            max_slip_days: days("max_delivery_slip_days").max(days("estimated_slip_days")),
-            material_lead_time_days: days("material_lead_time_delta_days"),
-            routing_days: days("routing_schedule_delta_days"),
-        });
+        cost = (|| {
+            Some(EcoCostImpact {
+                material_per_unit: money(&impact_val, "material_cost_delta_per_unit")?,
+                labor_per_unit: money(&impact_val, "labor_cost_delta_per_unit")?,
+                setup_per_batch: money(&impact_val, "setup_cost_delta_per_batch")?,
+                cost_across_orders: money(&impact_val, "total_cost_delta_across_orders")?,
+                margin_across_orders: money(&impact_val, "total_margin_delta_across_orders")?,
+            })
+        })();
+        schedule = (|| {
+            Some(EcoScheduleImpact {
+                max_slip_days: days("estimated_slip_days")?,
+                material_lead_time_days: days("material_lead_time_delta_days")?,
+                routing_days: days("routing_schedule_delta_days")?,
+            })
+        })();
 
         for entry in impact_val
             .get("impacted_sales_orders")
@@ -707,6 +731,16 @@ pub fn render_eco_packet(
                     }
                 }
             }
+            if let Some(shortages) = entry["slip_breakdown"]["short_components"].as_array() {
+                for shortage in shortages {
+                    if let (Some(qty), Some(part)) = (
+                        shortage["shortage_qty"].as_str(),
+                        shortage["part_id"].as_str(),
+                    ) {
+                        material_notes.push(format!("{order_id} needs {qty} more of {part}."));
+                    }
+                }
+            }
             impacted_orders.push(EcoImpactedOrder {
                 order_id: order_id.to_string(),
                 special_order: entry
@@ -726,8 +760,8 @@ pub fn render_eco_packet(
                     .and_then(|s| Decimal::from_str(s.trim()).ok()),
                 requested: date(entry, "requested_date"),
                 projected: date(entry, "revised_projected_ship_date"),
-                cost_change: Some(money(entry, "total_cost_delta")),
-                margin_change: Some(money(entry, "margin_delta")),
+                cost_change: money(entry, "total_cost_delta"),
+                margin_change: money(entry, "margin_delta"),
             });
         }
     }
@@ -1059,6 +1093,7 @@ pub fn render_eco_packet(
             open_work_orders: open_wos,
             open_purchase_orders: open_pos,
             stale_nc_programs: stale_nc,
+            material_notes,
             cost,
             schedule,
             impacted_orders,

@@ -1035,3 +1035,84 @@ async fn end_to_end_ecm_workflows_eco_governance_and_compare_eco() {
     );
     assert!(cmp_eco["data"]["blast_radius"].is_object());
 }
+
+#[tokio::test]
+async fn added_component_needs_a_cost_and_a_supply_date_before_an_order_can_be_projected() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = boot_local_workspace(&ServerConfig::local(dir.path(), 3482)).unwrap();
+    let auth = format!("Bearer {}", boot.loopback_token);
+    let router = build_router(boot.app);
+    let post = |path: &str, body| json_req(Method::POST, path, Some(&auth), None, Some(body));
+    let detail = || {
+        json_req(
+            Method::GET,
+            "/api/tenants/valves/ecm/ecos/ECO-KIT/detail",
+            Some(&auth),
+            None,
+            None,
+        )
+    };
+    let (st, _, seeded) = send_json(
+        &router,
+        post(
+            "/api/tenants/seed-sample",
+            json!({"sample":"enterprise_mfg","slug":"valves"}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{seeded}");
+    let (st, _, created) = send_json(&router, post("/api/tenants/valves/ecm/ecos", json!({
+        "company": "MH01", "eco_id": "ECO-KIT", "part_id": "MHC-VALVE-ASSY",
+        "from_rev": "A", "to_rev": "B", "title": "Add pressure test kit",
+        "bom_changes": [{"action":"add","part_id":"MHC-PTEST-KIT","qty_per":"1","unit":"ea"}]
+    }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, _, response) = send_json(&router, detail()).await;
+    assert_eq!(st, StatusCode::OK, "{response}");
+    let data = &response["data"];
+    let kit = data["after_bom"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["component_part_id"] == "MHC-PTEST-KIT")
+        .unwrap();
+    assert_eq!(kit["unit_cost"], Value::Null);
+    let impact = &data["special_order_impact"];
+    assert_eq!(impact["missing_cost_parts"], json!(["MHC-PTEST-KIT"]));
+    assert_eq!(impact["missing_lead_time_parts"], json!(["MHC-PTEST-KIT"]));
+    assert_eq!(impact["material_changes"][0]["unit_cost"], Value::Null);
+    for key in [
+        "material_cost_delta_per_unit",
+        "total_cost_delta_across_orders",
+        "total_margin_delta_across_orders",
+        "max_delivery_slip_days",
+        "estimated_slip_days",
+    ] {
+        assert_eq!(impact.get(key), Some(&Value::Null), "{key}");
+    }
+    let order = &impact["impacted_sales_orders"][0];
+    assert_eq!(order["sales_order_id"], "SO-MH-8001");
+    assert_eq!(order["impacted_qty"], "30");
+    assert_eq!(order["total_cost_delta"], Value::Null);
+    assert_eq!(order["margin_delta"], Value::Null);
+    assert_eq!(order["revised_projected_ship_date"], Value::Null);
+    let shortage = &order["slip_breakdown"]["short_components"][0];
+    assert_eq!(shortage["shortage_qty"], "30");
+    assert_eq!(shortage["lead_time_days"], Value::Null);
+
+    let (st, _, item) = send_json(&router, post("/api/tenants/valves/master/items", json!({
+        "id":"MHC-PTEST-KIT","company":"MH01","sku":"MHC-PTEST-KIT","name":"Pressure test kit",
+        "kind":"purchased","base_unit":"ea","standard_unit_cost_6dp":"2.50","default_sell_price":"0",
+        "plant_mrp":{"P100":{"lead_time_days":4}}
+    }))).await;
+    assert!(st.is_success(), "{item}");
+    let (st, _, response) = send_json(&router, detail()).await;
+    assert_eq!(st, StatusCode::OK, "{response}");
+    let impact = &response["data"]["special_order_impact"];
+    assert_eq!(impact["missing_cost_parts"], json!([]));
+    assert_eq!(impact["missing_lead_time_parts"], json!([]));
+    assert_eq!(impact["total_cost_delta_across_orders"], "75.00");
+    assert_eq!(impact["total_margin_delta_across_orders"], "-75.00");
+    assert_eq!(impact["estimated_slip_days"], 4);
+    assert!(impact["impacted_sales_orders"][0]["revised_projected_ship_date"].is_string());
+}

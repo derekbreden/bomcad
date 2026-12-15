@@ -772,6 +772,7 @@ mod w1_1d_tests {
                 open_work_orders: vec!["WO-2026-410".into()],
                 open_purchase_orders: vec!["PO-2026-0412".into()],
                 stale_nc_programs: vec!["NC-VALVE-OP20-REVB.nc".into()],
+                material_notes: Vec::new(),
                 cost: Some(EcoCostImpact {
                     material_per_unit: Money::new(d("2.40"), Currency::USD),
                     labor_per_unit: Money::new(d("0"), Currency::USD),
