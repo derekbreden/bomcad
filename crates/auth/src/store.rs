@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod hosting;
+
 /// Default filename used by [`AuthStore::open_in_dir`].
 pub const AUTH_DB_FILENAME: &str = "auth.sqlite";
 
@@ -300,6 +302,7 @@ pub fn validate_tenant_slug(slug: &str) -> ErpResult<String> {
 
 /// SQLite-backed persistence layer for users, per-tenant memberships, sessions, and API tokens.
 pub struct AuthStore {
+    hosted_owner: Option<String>,
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
 }
@@ -328,6 +331,7 @@ impl AuthStore {
         init_schema(&conn)?;
         harden_sidecar_permissions(&canon_db)?;
         Ok(Self {
+            hosted_owner: None,
             conn: Mutex::new(conn),
             path: Some(canon_db),
         })
@@ -338,6 +342,7 @@ impl AuthStore {
         let conn = Connection::open_in_memory()?;
         init_schema(&conn)?;
         Ok(Self {
+            hosted_owner: None,
             conn: Mutex::new(conn),
             path: None,
         })

@@ -323,10 +323,23 @@ pub async fn list_tenants(session: Session) -> ApiResult<TenantsListReply> {
     Ok(ApiOk::ok(TenantsListReply { tenants }))
 }
 
+fn check_setup(session: &Session) -> Result<(), ApiError> {
+    if let Some(owner) = session.app.auth().store().hosted_owner()
+        && (session.user.email != owner || session.app.tenant_count() > 0)
+    {
+        return Err(ApiError::forbidden(
+            "HOSTED_COMPANY",
+            "Only the owner can set up the hosted company.",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create_tenant(
     session: Session,
     JsonBody(req): JsonBody<CreateTenantRequest>,
 ) -> ApiCreatedResult<JsonValue> {
+    check_setup(&session)?;
     let parsed = parse_create_tenant(&req)?;
     let (company, coa_accounts_seeded, health) = session.create_tenant(
         &parsed.slug,
@@ -496,6 +509,7 @@ pub async fn seed_sample(
     session: Session,
     JsonBody(req): JsonBody<SeedSampleRequest>,
 ) -> ApiOkOrCreatedResult<JsonValue> {
+    check_setup(&session)?;
     let (reused, payload) = session.seed_sample(&req).map_err(map_sample_err)?;
     Ok(if reused {
         ApiOkOrCreated::ok(payload)

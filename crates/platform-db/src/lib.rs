@@ -3,6 +3,7 @@
 
 pub mod migrations;
 pub mod projections;
+pub mod recovery;
 pub mod registry;
 pub mod sqlite_pool;
 

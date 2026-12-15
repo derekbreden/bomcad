@@ -234,7 +234,8 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
         .unwrap_or_else(|| data_root(&config.workspace));
     let cors = resolve_cors_with_env(config)?;
     let secure_cookies = config.secure_cookies || env_flag_true(ENV_SECURE_COOKIES);
-    let auth_store = AuthStore::open_in_dir(&root)?;
+    bomcad_platform_db::recovery::prepare_release(&root, env!("CARGO_PKG_VERSION"))?;
+    let mut auth_store = AuthStore::open_in_dir(&root)?;
 
     let env_multi_user = std::env::var(ENV_AUTH_MODE)
         .ok()
@@ -244,6 +245,18 @@ pub fn boot_local_workspace(config: &ServerConfig) -> ErpResult<BootedServer> {
         .clone()
         .or_else(|| env_multi_user.then_some(AuthMode::MultiUser));
 
+    if let Some(owner) = std::env::var_os("BOMCAD_HOSTED_OWNER") {
+        if !matches!(requested_mode, Some(AuthMode::MultiUser)) || !secure_cookies {
+            return Err(ErpError::Validation(
+                "Hosting requires team sign-in and secure cookies.".into(),
+            ));
+        }
+        auth_store.configure_hosting(&owner.to_string_lossy())?;
+    } else if auth_store.is_hosted_workspace()? {
+        return Err(ErpError::Validation(
+            "Set the hosted owner to start this workspace.".into(),
+        ));
+    }
     let (auth_service, loopback_token, external_loopback_token) = match requested_mode {
         Some(mode) => {
             let svc = AuthService::new(auth_store, mode)?;

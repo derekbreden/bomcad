@@ -171,6 +171,13 @@ enum Action {
     Mcp,
     /// Launch the Bomcad HTTP + SSE server and browser workbench for a workspace.
     Serve(erp::ServeArgs),
+    /// Check a hosted company or issue a one-time sign-in link for a verified email.
+    Hosted {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        invite: Option<String>,
+    },
     /// Run live ERP operations from the command line (reconcile-hsm, configure, compliance, graduate).
     Erp(erp::ErpArgs),
     /// Import QuickBooks (.IIF/CSV/QBO JSON) or SAP LTMC extracts into a tenant vault with automatic tie-out.
@@ -522,6 +529,9 @@ fn run() -> Result<i32> {
         Action::Mcp => {
             mcp::serve(args.cache_mb)?;
             return Ok(0);
+        }
+        Action::Hosted { workspace, invite } => {
+            return erp::hosted(&context.start.join(workspace), invite);
         }
         Action::Serve(serve_args) => {
             return erp::run_serve(serve_args, &context.start);

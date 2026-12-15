@@ -18,6 +18,7 @@ pub struct HealthStatus {
     pub storage_backend: &'static str,
     pub loopback_enabled: bool,
     pub needs_setup: bool,
+    pub hosted: bool,
 }
 
 /// Raw OpenAPI 3.1.0 JSON document wrapper returned directly without an envelope.
@@ -56,6 +57,7 @@ pub async fn health(ctx: PublicContext) -> ApiResult<HealthStatus> {
         storage_backend: "sqlite_wal",
         loopback_enabled,
         needs_setup: check_needs_setup(&ctx.app),
+        hosted: ctx.app.auth().store().hosted_owner().is_some(),
     }))
 }
 

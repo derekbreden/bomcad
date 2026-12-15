@@ -97,6 +97,8 @@ pub struct GrantMemberOutcome {
     pub member: TenantMemberView,
     pub created_user: bool,
     pub temporary_password_generated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<String>,
 }
 
 /// Parses one friendly or canonical role string.
@@ -302,6 +304,12 @@ impl AuthService {
         input: GrantMemberInput,
     ) -> Result<GrantMemberOutcome, MemberError> {
         let roles = parse_member_roles(input.role.as_deref(), &input.roles)?;
+        let hosted = self.store().hosted_owner().is_some();
+        if hosted && input.password.is_some() {
+            return Err(MemberError::Validation(
+                "Invite your teammate to choose their own password.".into(),
+            ));
+        }
         let mut created_user = false;
         let mut temporary_password_generated = false;
 
@@ -379,7 +387,13 @@ impl AuthService {
             allowed_plants: membership.allowed_plants,
             is_local_owner,
         });
+        let invitation = if hosted && created_user {
+            Some(self.store().issue_link(&member.email)?)
+        } else {
+            None
+        };
         Ok(GrantMemberOutcome {
+            invitation,
             member,
             created_user,
             temporary_password_generated,

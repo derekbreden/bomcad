@@ -16,6 +16,7 @@ use crate::state::App;
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterRequest {
+    pub access_code: Option<String>,
     pub email: String,
     pub display_name: String,
     pub password: String,
@@ -195,10 +196,17 @@ pub async fn register(
     ctx: PublicContext,
     JsonBody(req): JsonBody<RegisterRequest>,
 ) -> ApiCreatedResult<RegisterReply> {
-    let _user = ctx
-        .app
-        .auth()
-        .register_user(&req.email, &req.display_name, &req.password)?;
+    let service = ctx.app.auth();
+    if service.store().hosted_owner().is_some() {
+        let code = req.access_code.as_deref().ok_or_else(|| {
+            ApiError::forbidden("INVITATION_REQUIRED", "Use the link from your invitation.")
+        })?;
+        service
+            .store()
+            .accept_link(&req.email, &req.display_name, &req.password, code)?;
+    } else {
+        service.register_user(&req.email, &req.display_name, &req.password)?;
+    }
     let session = ctx
         .app
         .auth()
@@ -248,6 +256,9 @@ pub async fn logout(ctx: PublicContext, SessionCookie(raw): SessionCookie) -> Ap
 }
 
 pub async fn me(session: Session) -> ApiResult<MeReply> {
+    if session.auth_method == AuthMethod::SessionCookie && !session.is_agent {
+        session.app.auth().store().record_open()?;
+    }
     let memberships = session.memberships()?;
     let tenants = session
         .list_tenants()?

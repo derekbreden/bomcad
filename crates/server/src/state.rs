@@ -160,6 +160,17 @@ impl App {
         self.inner.serve_assets
     }
 
+    pub fn verify_companies(&self) -> ErpResult<usize> {
+        let all = self.inner.tenants.list_tenants()?;
+        for company in &all {
+            self.inner
+                .tenants
+                .open_tenant(&company.slug)?
+                .health_stats()?;
+        }
+        Ok(all.len())
+    }
+
     pub fn tenant_count(&self) -> usize {
         self.list_tenant_slugs().len()
     }

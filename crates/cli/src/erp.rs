@@ -84,6 +84,37 @@ pub enum ErpCommand {
     },
 }
 
+pub fn hosted(workspace: &Path, invite: Option<String>) -> Result<i32> {
+    anyhow::ensure!(
+        std::env::var_os("BOMCAD_HOSTED_OWNER").is_some(),
+        "Set the hosted owner first."
+    );
+    let server = bomcad_server::boot_local_workspace(&ServerConfig::local(workspace, 3480))?;
+    let store = server.app.auth().store();
+    if let Some(email) = invite {
+        let domain = std::env::var("BOMCAD_DOMAIN")?;
+        anyhow::ensure!(
+            !domain.is_empty()
+                && domain
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'),
+            "Set the hosted domain."
+        );
+        println!("https://{domain}/#access={}", store.issue_link(&email)?);
+    } else {
+        let (first_day, last_day) = store.activity()?;
+        let companies = server.app.verify_companies()?;
+        println!(
+            "{}",
+            json!({
+                "version": env!("CARGO_PKG_VERSION"), "companies": companies,
+                "first_day": first_day, "last_day": last_day
+            })
+        );
+    }
+    Ok(0)
+}
+
 /// Launches the live Axum HTTP + SSE server (`bomcad serve`).
 pub fn run_serve(args: ServeArgs, start: &Path) -> Result<i32> {
     let workspace = if args.workspace.is_absolute() {
