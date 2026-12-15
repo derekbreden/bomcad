@@ -28,3 +28,8 @@ change anything a person sees, reads, downloads or prints.
 - A reader's report shows how far short the product is. It is never the list of what to do.
 - Close a finding where the product allowed it, never with words on the screen.
 - A new area's screens are made of the words, headers, drawers and tables a person already knows.
+
+## Releases
+
+Releases are routine. Tag a new version whenever a change is worth putting in a person's hands.
+Nothing here has outside users, so a release needs no sign-off and keeps no upgrade path.

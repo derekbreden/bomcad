@@ -110,9 +110,10 @@ Three jobs, each in its own session.
 - **Holding the bar.** One session keeps every other pointed at this page. It reads each report
   against the bar, not against the last list, and sends back work a person would not notice.
   Readers get the product and nothing from the builders; builders get the readers' reports as
-  written. It brings the owner the calls only the owner can make, such as what ships, what it costs
-  and what the site promises, with the evidence. When all five checks pass, it raises the bar:
-  another person, a busier company, a new area, the installer itself.
+  written. It has a new version released whenever builders land something worth putting in
+  people's hands. It brings the owner the calls only the owner can make, such as spending money and
+  what the site promises, with the evidence. When all five checks pass, it raises the bar: another
+  person, a busier company, a new area, the installer itself.
 - **Reading.** One session runs the five checks with new readers every time and passes their
   reports on as written. It builds nothing.
 - **Building.** Builders take a report as evidence of how far short the product is, not as its
