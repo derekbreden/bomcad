@@ -294,14 +294,13 @@ pub struct TieOutChecks {
     pub acdoca_0l_balanced: bool,
     pub acdoca_2l_balanced: bool,
     pub mbew_mard_tieout: bool,
-    pub jpy_tcurx_verified: bool,
-    pub mandt_isolated: bool,
+    /// SAP clients (`MANDT`) other than the one imported, whose rows were left out.
     pub excluded_clients: Vec<String>,
-    pub decoy_rows_filtered: usize,
+    pub other_client_rows_left_out: usize,
     pub notes: Vec<String>,
 }
 
-/// Transparent table-by-table and column-by-column import coverage scorecard proving zero silent drops.
+/// What an import read, table by table and column by column, and where each column went.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageScorecard {
     pub tables_discovered: usize,
@@ -317,7 +316,6 @@ pub struct CoverageScorecard {
     pub columns_discovered: usize,
     pub columns_mapped_first_class: usize,
     pub columns_preserved_as_extensions: usize,
-    pub columns_silently_dropped: usize,
     pub column_coverage_pct: f64,
     #[serde(default)]
     pub first_class_column_coverage_pct: f64,

@@ -1682,9 +1682,10 @@ pub(crate) fn cnc_mrp_hana_tools() -> Vec<Tool> {
         // 14. hana_coverage
         Tool::new(
             "hana_coverage",
-            "Read the SAP HANA Sandbox import coverage scorecard (`HanaSandboxStore::latest_coverage`), GDPR/policy \
-             exclusions, 0L/2L/MBEW/TCURX/MANDT tie-out checks, and bounded inline previews (<= 100 rows) of \
-             preserved `Z*` custom tables from `TenantDb` (strictly read-only). \
+            "How much of an SAP system the sandbox copy holds: tables and columns read and where each went, \
+             what was left out for privacy or policy, whether its ledgers (`0L`, `2L`) balance and its stock \
+             values (`MBEW`) tie out, which other SAP clients were left out, and up to 100 rows of each custom \
+             `Z*` table. \
              Example: {\"tenant_dir\": \"/path/to/tenants/nhp-sandbox\", \"max_preview_rows\": 25}.",
             object(hana_cov_props, &[]),
         )

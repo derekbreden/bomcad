@@ -1208,8 +1208,8 @@ pub fn get_coverage(db: &TenantDb) -> HanaServiceResult<Value> {
             json!(run.scorecard.tie_out_checks.excluded_clients),
         );
         obj.insert(
-            "decoy_rows_filtered".into(),
-            json!(run.scorecard.tie_out_checks.decoy_rows_filtered),
+            "other_client_rows_left_out".into(),
+            json!(run.scorecard.tie_out_checks.other_client_rows_left_out),
         );
         obj.insert(
             "mbew_mard_tieout".into(),

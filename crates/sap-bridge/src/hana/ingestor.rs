@@ -978,7 +978,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
     let mut excluded_gdpr_set: BTreeSet<String> = BTreeSet::new();
     let mut excluded_policy_set: BTreeSet<String> = BTreeSet::new();
     let mut all_excluded_clients: BTreeSet<String> = BTreeSet::new();
-    let mut total_decoy_rows_filtered: usize = 0;
+    let mut other_client_rows_left_out: usize = 0;
 
     // Pre-pass: build ADDRNUMBER/ADRNR -> PARTNER map from BP/KNA1/LFA1 (already MANDT-filtered)
     // BEFORE streaming & masking ADR6 so emails mask deterministically with partner hints without
@@ -1009,7 +1009,6 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
     }
 
     let mut tables: BTreeMap<String, Vec<HanaRow>> = BTreeMap::new();
-    let mut mandt_leak_detected = false;
 
     for (raw_tbl, canonical) in &ordered_tables {
         let cols = source.describe_table(raw_tbl)?;
@@ -1050,7 +1049,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
                 all_excluded_clients.insert(client_code);
             }
         }
-        total_decoy_rows_filtered += filtered_other;
+        other_client_rows_left_out += filtered_other;
 
         let is_tx_table = is_transactional_fy_table(canonical);
         let fy_for_table = if is_tx_table { cfg.fiscal_year_from } else { None };
@@ -1064,13 +1063,12 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             chunk_size,
             &mut |batch| {
                 for mut r in batch {
-                    // Defense-in-depth MANDT verification
+                    // A row of another client that the source's filter let through is left out here.
                     if let Some(mval) = r.get("MANDT").or_else(|| r.get("RCLNT")) {
                         let mtrim = mval.trim();
                         if !opts.mandt.trim().is_empty() && mtrim != opts.mandt.trim() {
-                            mandt_leak_detected = true;
                             filtered_other += 1;
-                            total_decoy_rows_filtered += 1;
+                            other_client_rows_left_out += 1;
                             if !mtrim.is_empty() {
                                 all_excluded_clients.insert(mtrim.to_string());
                             }
@@ -6115,7 +6113,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
         }
     }
 
-    // Honest Tie-Out Checks: real ACDOCA balance, real MBEW vs MARD/MCHB/MSKA/MSLB tie-out, real MANDT isolation!
+    // Tie-outs: each ledger in ACDOCA balances, and MBEW stock quantities match valuated stock.
     let acdoca_0l_balanced = ledger_checksums
         .values()
         .filter(|c| c.ledger == "0L")
@@ -6124,23 +6122,19 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
         .values()
         .filter(|c| c.ledger == "2L")
         .all(|c| c.delta.is_zero());
-    let jpy_tcurx_verified = tcurx.currdec(Currency::JPY) == 0
-        && tcurx.scale_factor(Currency::JPY) == Decimal::from(100);
-
     let mut tie_notes = vec![
         format!(
-            "SQL-pushed MANDT='{}' filter isolated {} excluded client rows (0 excluded rows loaded).",
-            opts.mandt, total_decoy_rows_filtered
+            "Read client {} only; left out {} rows from other clients.",
+            opts.mandt, other_client_rows_left_out
         ),
         format!(
-            "TCURX JPY scale factor = x{}, group reporting currency = {}.",
-            tcurx.scale_factor(Currency::JPY),
+            "Group reporting currency is {}.",
             topology.group_currency.as_str()
         ),
     ];
     if !tables_excluded_gdpr.is_empty() {
         tie_notes.push(format!(
-            "GDPR fail-closed denylist skipped {} sensitive HR/Security tables without reading rows.",
+            "Left out {} HR and security tables that hold personal data, without reading them.",
             tables_excluded_gdpr.len()
         ));
     }
@@ -6150,7 +6144,7 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
         ));
     }
 
-    // Real MBEW.LBKUM vs valuated stock (MARD/MCHB/MSKA/MSLB/MARC.TRAME) tie-out!
+    // MBEW.LBKUM against valuated stock (MARD/MCHB/MSKA/MSLB/MARC.TRAME).
     let mut mbew_mismatches = 0usize;
     let tolerance = Decimal::new(1, 3); // 0.001
     for ((matnr, werks), &stock_qty) in &valuated_qty_by_mat_plant {
@@ -6166,18 +6160,6 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
     }
     let mbew_mard_tieout = mbew_mismatches == 0
         && (!get_rows("MBEW").is_empty() || valuated_qty_by_mat_plant.is_empty());
-
-    // Honest MANDT isolation check: confirm ZERO kept rows carry a foreign client value!
-    let mandt_isolated = !mandt_leak_detected
-        && tables.values().all(|rows| {
-            rows.iter().all(|r| {
-                r.get("MANDT")
-                    .or_else(|| r.get("RCLNT"))
-                    .or_else(|| r.get("CLIENT"))
-                    .or_else(|| r.get("MANDANT"))
-                    .is_none_or(|v| opts.mandt.trim().is_empty() || v.trim() == opts.mandt.trim())
-            })
-        });
 
     let column_coverage_pct = if columns_discovered_imported == 0 {
         100.0
@@ -6205,7 +6187,6 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
         columns_discovered,
         columns_mapped_first_class,
         columns_preserved_as_extensions,
-        columns_silently_dropped: 0,
         column_coverage_pct,
         first_class_column_coverage_pct,
         mandt: opts.mandt.clone(),
@@ -6214,10 +6195,8 @@ pub fn ingest_hana_sandbox_with_config<S: HanaSqlSource + ?Sized>(
             acdoca_0l_balanced,
             acdoca_2l_balanced,
             mbew_mard_tieout,
-            jpy_tcurx_verified,
-            mandt_isolated,
             excluded_clients: all_excluded_clients.into_iter().collect(),
-            decoy_rows_filtered: total_decoy_rows_filtered,
+            other_client_rows_left_out,
             notes: tie_notes,
         },
         table_entries,

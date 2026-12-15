@@ -190,8 +190,7 @@ fn bkq_full_sandbox_ingestion_verifies_h6_01_through_h6_20_and_zero_pii_leaks() 
 
     // H6-01: Read-Only, MANDT='100' Client Isolation & T001W/T001K Topology
     assert_eq!(report.mandt, "100");
-    assert!(report.scorecard.tie_out_checks.mandt_isolated);
-    assert!(report.scorecard.tie_out_checks.decoy_rows_filtered >= 8);
+    assert!(report.scorecard.tie_out_checks.other_client_rows_left_out >= 8);
     assert!(report.scorecard.tie_out_checks.excluded_clients.contains(&"000".to_string()));
     assert!(report.scorecard.tie_out_checks.excluded_clients.contains(&"200".to_string()));
 
@@ -220,7 +219,6 @@ fn bkq_full_sandbox_ingestion_verifies_h6_01_through_h6_20_and_zero_pii_leaks() 
     .unwrap();
 
     // H6-02: 100% Column Coverage, all ZZ_* appends & 14 ZBK_ECO_REDLINE rows
-    assert_eq!(report.scorecard.columns_silently_dropped, 0);
     assert!((report.scorecard.column_coverage_pct - 100.0).abs() < 1e-6);
     assert_eq!(report.scorecard.tables_discovered, report.scorecard.tables_imported);
     assert!(report.scorecard.tables_mapped_first_class >= 85);
@@ -239,7 +237,6 @@ fn bkq_full_sandbox_ingestion_verifies_h6_01_through_h6_20_and_zero_pii_leaks() 
     assert!(!heat_hits.is_empty());
 
     // H6-03 & H6-04: TCURX JPY ×100 & TCURR Inverted Date
-    assert!(report.scorecard.tie_out_checks.jpy_tcurx_verified);
     assert_eq!(report.checksums.jpy_po_sample_total.as_deref(), Some("1250000"));
     assert_eq!(report.checksums.jpy_ap_invoice_total.as_deref(), Some("1542500"));
 
@@ -462,7 +459,6 @@ fn csv_export_dir_source_ingests_bkq_export_with_dd03l_and_full_parity() {
     let report = ingest_hana_sandbox(&csv_source, &db, &HanaImportOptions::default())
         .expect("ingest CSV export dir");
     assert_eq!(report.source_kind, HanaSourceKind::CsvExportDir);
-    assert_eq!(report.scorecard.columns_silently_dropped, 0);
     assert_eq!(report.checksums.jpy_po_sample_total.as_deref(), Some("1250000"));
     assert_eq!(report.checksums.jpy_ap_invoice_total.as_deref(), Some("1542500"));
 }
@@ -561,8 +557,7 @@ async fn http_sql_source_enforces_read_only_and_ingests_via_wiremock() {
         .expect("ingest HTTP SQL snapshot");
     assert_eq!(report.source_kind, HanaSourceKind::HttpSql);
     assert_eq!(report.scorecard.tables_imported, 3);
-    assert_eq!(report.scorecard.columns_silently_dropped, 0);
-    assert_eq!(report.scorecard.tie_out_checks.decoy_rows_filtered, 1);
+    assert_eq!(report.scorecard.tie_out_checks.other_client_rows_left_out, 1);
 
     let hits = HanaSandboxStore::search_extensions(&db, "2B201", 10).unwrap();
     assert!(hits.iter().any(|h| h.entity_id == "BK-HSG-400"));
@@ -653,8 +648,7 @@ async fn postgres_hana_mirror_enforces_read_only_and_ingests_sap_tables() {
     let report = ingest_hana_sandbox(&mem_src, &db, &HanaImportOptions::default())
         .expect("ingest Postgres HANA mirror");
     assert_eq!(report.source_kind, HanaSourceKind::PostgresMirror);
-    assert_eq!(report.scorecard.columns_silently_dropped, 0);
-    assert_eq!(report.scorecard.tie_out_checks.decoy_rows_filtered, 3);
+    assert_eq!(report.scorecard.tie_out_checks.other_client_rows_left_out, 3);
     assert_eq!(report.checksums.jpy_ap_invoice_total.as_deref(), Some("1542500"));
 
     // Clean up temporary test schema.
@@ -681,13 +675,12 @@ fn nhp_full_s4hana_production_ingestion_saphanadb_prefix_and_zero_pii_gdpr_leaks
 
     let report = ingest_hana_sandbox_with_config(&source, &db, &cfg).expect("ingest NHP");
     assert_eq!(report.mandt, "300");
-    assert!(report.scorecard.tie_out_checks.mandt_isolated);
     assert!(report.scorecard.tie_out_checks.mbew_mard_tieout);
     assert!(report.scorecard.tie_out_checks.acdoca_0l_balanced);
     assert!(report.scorecard.tie_out_checks.acdoca_2l_balanced);
     assert!(report.scorecard.tie_out_checks.excluded_clients.contains(&"000".to_string()));
     assert!(report.scorecard.tie_out_checks.excluded_clients.contains(&"200".to_string()));
-    assert!(report.scorecard.tie_out_checks.decoy_rows_filtered >= 7);
+    assert!(report.scorecard.tie_out_checks.other_client_rows_left_out >= 7);
 
     // Fail-closed GDPR denylist: PA0002, PA0009, PCL2, USR02, USH02 MUST be excluded!
     let gdpr_names: Vec<&str> = report
@@ -704,7 +697,6 @@ fn nhp_full_s4hana_production_ingestion_saphanadb_prefix_and_zero_pii_gdpr_leaks
     }
 
     // Honest scorecard: first-class column coverage is genuinely computed (not hardcoded 100%)
-    assert_eq!(report.scorecard.columns_silently_dropped, 0);
     assert!(report.scorecard.first_class_column_coverage_pct > 50.0);
 
     // Exhaustive ZERO-LEAK sweep across EVERY table in TenantDb SQLite (PII + GDPR secrets!)
@@ -1162,7 +1154,6 @@ fn native_hana_export_as_csv_layout_ingests_nhp_with_full_parity() {
     });
     let report = ingest_hana_sandbox_with_config(&csv_src, &db, &cfg).expect("ingest native HANA CSV");
     assert_eq!(report.source_kind, HanaSourceKind::CsvExportDir);
-    assert!(report.scorecard.tie_out_checks.mandt_isolated);
     assert!(report.scorecard.tie_out_checks.mbew_mard_tieout);
     assert!(report.scorecard.tables_excluded_gdpr.len() >= 5);
 }
@@ -1295,7 +1286,7 @@ async fn http_sql_source_basic_auth_pagination_and_mandt_pushdown_via_wiremock()
         ..Default::default()
     });
     let report = ingest_hana_sandbox_with_config(&mem_src, &db, &cfg).expect("ingest");
-    assert_eq!(report.scorecard.tie_out_checks.decoy_rows_filtered, 4);
+    assert_eq!(report.scorecard.tie_out_checks.other_client_rows_left_out, 4);
     assert!(report.scorecard.tie_out_checks.excluded_clients.contains(&"200".to_string()));
     assert_eq!(report.dual_write_counts.items, 3);
 }

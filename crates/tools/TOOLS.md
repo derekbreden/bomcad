@@ -121,7 +121,7 @@ tools are for assistants only.
 
 | Tool | What it answers |
 | --- | --- |
-| `hana_coverage` | How much of an SAP system the sandbox copy holds, what was left out for privacy or policy, and how its ledgers (`0L`, `2L`), stock values (`MBEW`), currencies (`TCURX`) and clients (`MANDT`) tie out, with up to 100 rows of each custom `Z*` table. |
+| `hana_coverage` | How much of an SAP system the sandbox copy holds, what was left out for privacy or policy, whether its ledgers (`0L`, `2L`) balance and its stock values (`MBEW`) tie out, which other SAP clients (`MANDT`) were left out, and up to 100 rows of each custom `Z*` table. |
 | `hana_lineage` | For a record or an SAP table, the SAP column each value came from, custom `ZZ_*` fields included. |
 | `hana_search_extensions` | Every custom `ZZ_*` field and `Z*` table row carried over from SAP, searched by their text. |
 | `hana_compare_source` | The company's ledger, purchase orders, sales orders and stock compared with the SAP copy they came from. |

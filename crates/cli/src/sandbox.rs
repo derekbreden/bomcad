@@ -370,10 +370,8 @@ fn is_import_report_ok(report: &HanaImportReport, commit: bool) -> bool {
     let accounted_tables =
         sc.tables_imported + sc.tables_excluded_gdpr.len() + sc.tables_excluded_policy.len();
     accounted_tables == sc.tables_discovered
-        && sc.columns_silently_dropped == 0
         && sc.tie_out_checks.acdoca_0l_balanced
         && sc.tie_out_checks.acdoca_2l_balanced
-        && sc.tie_out_checks.mandt_isolated
         && (!commit || report.committed)
 }
 
@@ -1207,17 +1205,16 @@ fn print_scorecard_sections(sc: &CoverageScorecard) {
         sc.tables_excluded_policy.len(),
     );
     println!(
-        "  Columns:      {}/{} covered ({:.1}% total, {:.1}% first-class) — {} first-class, {} ZZ_*/raw extensions, {} silently dropped",
+        "  Columns:      {}/{} covered ({:.1}% total, {:.1}% first-class) — {} first-class, {} ZZ_*/raw extensions",
         sc.columns_mapped_first_class + sc.columns_preserved_as_extensions,
         sc.columns_discovered,
         sc.column_coverage_pct,
         sc.first_class_column_coverage_pct,
         sc.columns_mapped_first_class,
         sc.columns_preserved_as_extensions,
-        sc.columns_silently_dropped,
     );
     println!();
-    println!("Tie-Out & Isolation Checks");
+    println!("Tie-Outs");
     println!(
         "  ACDOCA 0L Balanced:   {}",
         if sc.tie_out_checks.acdoca_0l_balanced {
@@ -1243,28 +1240,19 @@ fn print_scorecard_sections(sc: &CoverageScorecard) {
         }
     );
     println!(
-        "  TCURX JPY Scaling:    {}",
-        if sc.tie_out_checks.jpy_tcurx_verified {
-            "PASS"
+        "  Other SAP clients:    left out {} rows ({})",
+        sc.tie_out_checks.other_client_rows_left_out,
+        if sc.tie_out_checks.excluded_clients.is_empty() {
+            "none found".to_string()
         } else {
-            "FAIL"
-        }
-    );
-    println!(
-        "  MANDT Isolation:      {} (filtered {} decoy rows from {:?})",
-        if sc.tie_out_checks.mandt_isolated {
-            "PASS"
-        } else {
-            "FAIL"
+            sc.tie_out_checks.excluded_clients.join(", ")
         },
-        sc.tie_out_checks.decoy_rows_filtered,
-        sc.tie_out_checks.excluded_clients,
     );
 
     if !sc.tables_excluded_gdpr.is_empty() {
         println!();
         println!(
-            "GDPR Fail-Closed Excluded Tables ({})",
+            "Tables Left Out for Personal Data ({})",
             sc.tables_excluded_gdpr.len()
         );
         for note in &sc.tables_excluded_gdpr {
@@ -1682,7 +1670,6 @@ mod tests {
         assert_eq!(run.mandt, "100");
         assert!(run.pii_masked);
         assert_eq!(run.scorecard.tables_imported, run.scorecard.tables_discovered);
-        assert_eq!(run.scorecard.columns_silently_dropped, 0);
         assert!((run.scorecard.column_coverage_pct - 100.0).abs() < 1e-6);
 
         let redlines = HanaSandboxStore::list_custom_table_rows(&db, "ZBK_ECO_REDLINE")

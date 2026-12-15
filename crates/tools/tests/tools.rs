@@ -2881,7 +2881,7 @@ M30\n\
     let cov = kit.ok("hana_coverage", json!({ "tenant_dir": hana_str }));
     assert_eq!(cov["has_hana_run"], true);
     assert_eq!(cov["coverage"]["mandt"], "300");
-    assert_eq!(cov["coverage"]["columns_silently_dropped"], 0);
+    assert!(cov["coverage"]["column_coverage_pct"].as_f64().is_some(), "{cov}");
 
     let lin = kit.ok(
         "hana_lineage",
