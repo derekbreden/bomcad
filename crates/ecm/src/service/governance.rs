@@ -1065,7 +1065,7 @@ pub(crate) fn evaluate_eco_fit_rule_gates(
 
         let part_run = candidate_runs.iter().copied().find(|r| {
             after_file_id.is_some_and(|fid| r.file_id == fid)
-                || (after_file_id.is_none() && r.part_id == eco.part_id.as_str())
+                || (after_file_id.is_none() && r.part_id.as_deref() == Some(eco.part_id.as_str()))
         });
         match part_run {
             Some(run)

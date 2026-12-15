@@ -403,6 +403,44 @@ test.describe("Toby at DriftSense Labs", () => {
     }
   });
 
+  test("keeps an uploaded assembly's clash out of unrelated part histories", async ({ page }, info) => {
+    const reviewer = attachLiveAuditor(page);
+    await server.authenticatePage(page, "#driftsense-labs/engineering/fit");
+    const fit = page.getByTestId("live-cad-fit-runner");
+    const model = fit.getByRole("combobox", { name: "Assembly" });
+    await model.selectOption(asmMeshFileId);
+    await page.getByTestId("run-clash-scan-btn").click();
+    const earlier = page.getByTestId("fit-run-history-card");
+    await expect(earlier).toContainText("DS-PROBE-V1");
+    await fit.locator('input[type="file"]').setInputFiles({
+      name: "Tunnel.mesh", mimeType: "application/octet-stream",
+      buffer: buildMeshPayload([
+        { name: "DS-PROBE-V1", min: [0, 0, 0], max: [12, 12, 12] },
+        { name: "Liner", min: [10, 2, 1], max: [18, 7, 9] },
+      ]),
+    });
+    await expect(model.locator("option:checked")).toHaveText("Tunnel.mesh");
+    const file = await model.inputValue();
+    await expect(page.getByTestId("clash-scan-results-card")).toHaveCount(0);
+    await page.getByTestId("run-clash-scan-btn").click();
+    await expect(page.getByTestId("clash-scan-verdict")).toContainText("1 clash");
+    await expect(earlier.getByRole("row").filter({hasText: "Tunnel.mesh"})).toContainText("File only");
+    await page.screenshot({path: info.outputPath("assembly.png")});
+    await page.getByTestId("header-new-fit-rule-btn").click();
+    await expect(page.getByTestId("fit-rule-part-input")).toHaveValue("");
+    await expect(page.getByTestId("fit-rule-gate-eco-checkbox")).not.toBeChecked();
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await expect(earlier.getByRole("row").filter({hasText: "Tunnel.mesh"})).toContainText("File only");
+    const path = "/tenants/driftsense-labs/cad/";
+    const history = await server.apiFetch<{runs: {file_id: string}[]}>(path + "fit-runs?part_id=DS-PROBE-V1");
+    expect(history.runs.map(r => r.file_id)).toEqual([asmMeshFileId]);
+    await expect(server.apiFetch(path + "clash-scan", {
+      method: "POST", body: { file_id: file, part_id: "DS-PROBE-V1" },
+    })).rejects.toThrow(/not linked/);
+    await reviewer.assertClean(page);
+  });
+
   test("costs a probe build, verifies fit, allocates freight and approves replenishment", async ({
     page,
   }) => {

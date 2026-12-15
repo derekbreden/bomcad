@@ -264,7 +264,6 @@ export function FitChecksView() {
     activeTenantObj,
     isLiveServerConnected,
     liveAuthenticated,
-    selectedPartId: ctxSelectedPartId,
     selectedCadFileId: ctxSelectedCadFileId,
     setSelectedCadFileId: setCtxSelectedCadFileId,
     unitDisplay,
@@ -287,7 +286,6 @@ export function FitChecksView() {
   const [partB, setPartB] = useState("");
   const [minClearanceMm, setMinClearanceMm] = useState("0.15");
   const [selectedFileId, setSelectedFileId] = useState("");
-  const [targetPartId, setTargetPartId] = useState(() => ctxSelectedPartId || "");
   const [runningFit, setRunningFit] = useState(false);
   const [runningClashScan, setRunningClashScan] = useState(false);
   const [runningFitRules, setRunningFitRules] = useState(false);
@@ -307,7 +305,7 @@ export function FitChecksView() {
   const [ruleSolidB, setRuleSolidB] = useState("");
   const [ruleMinMm, setRuleMinMm] = useState("0.15");
   const [ruleMaxMm, setRuleMaxMm] = useState("");
-  const [ruleGateEco, setRuleGateEco] = useState(true);
+  const [ruleGateEco, setRuleGateEco] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
   const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
 
@@ -355,7 +353,6 @@ export function FitChecksView() {
     return (m?.display_name || m?.email || id || "—").trim();
   };
 
-  const savedFitRules: CadFitRuleDto[] = fitRulesQuery.data?.rules ?? [];
   const fitRunHistory: CadFitRunDto[] = fitRunsQuery.data?.runs ?? [];
 
   const liveItems = useMemo<ItemRecord[]>(
@@ -382,21 +379,23 @@ export function FitChecksView() {
     return raw.trim().toLowerCase().replace(/^sha256:/, "");
   };
 
-  const findVerifiedVaultFileForItem = (it: ItemRecord): TenantFileMeta | null => {
+  const filePart = (file?: TenantFileMeta) =>
+    ["item", "part", "cad_model"].includes(file?.linked_entity_kind?.trim().toLowerCase() ?? "")
+      ? file?.linked_entity_id?.trim() ?? "" : "";
+
+  const modelForItem = (it: ItemRecord): TenantFileMeta | null => {
     const digest = normalizeDigest(it.cad_digest);
-    if (!digest) return null;
-    const partLower = it.id.trim().toLowerCase();
+    if (!digest) return liveCadFiles.find((file) => filePart(file) === it.id) ?? null;
     const cadFileRef = typeof it.cad_file === "string" ? it.cad_file.trim().toLowerCase() : "";
-    for (const f of vaultFiles) {
+    for (const f of liveCadFiles) {
       const fDigest = normalizeDigest(
         f.sha256 || (f as TenantFileMeta & { digest?: string }).digest,
       );
       if (!fDigest || fDigest !== digest) continue;
-      const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
+      const linked = filePart(f);
       if (
-        !linked ||
-        linked === partLower ||
-        (cadFileRef &&
+        linked === it.id ||
+        (!linked && cadFileRef &&
           (f.file_id.trim().toLowerCase() === cadFileRef ||
             f.filename.trim().toLowerCase() === cadFileRef))
       ) {
@@ -420,22 +419,20 @@ export function FitChecksView() {
 
   const solidNames = useMemo<string[]>(() => solidsQuery.data ?? [], [solidsQuery.data]);
 
-  // Reset live results when switching tenants
+  const selectedFile = liveCadFiles.find((f) => f.file_id === selectedFileId);
+  const linkedPart = filePart(selectedFile);
+  const savedFitRules = (fitRulesQuery.data?.rules ?? []).filter((rule) => linkedPart && rule.part_id === linkedPart);
+  const modelName = (run: CadFitRunDto) => liveCadFiles.find((f) => f.file_id === run.file_id)?.filename ?? run.file_id;
+
   useEffect(() => {
     setLiveResults([]);
     setClashScanResult(null);
     setRulesRunResult(null);
-    setSelectedFileId("");
+    setRunnerOpen(false);
+    setRuleDrawerOpen(false);
     setPartA("");
     setPartB("");
-    setTargetPartId(ctxSelectedPartId || "");
-  }, [activeTenant, ctxSelectedPartId]);
-
-  useEffect(() => {
-    if (!targetPartId && liveItems.length > 0) {
-      setTargetPartId(ctxSelectedPartId || liveItems[0].id);
-    }
-  }, [ctxSelectedPartId, liveItems, targetPartId]);
+  }, [activeTenant, selectedFileId]);
 
   // Auto-select uploaded CAD file (preferring context selectedCadFileId) to prevent empty-scene 422s
   useEffect(() => {
@@ -452,30 +449,10 @@ export function FitChecksView() {
     }
   }, [ctxSelectedCadFileId, liveAuthenticated, liveCadFiles, selectedFileId, setCtxSelectedCadFileId]);
 
-  // Auto-fill real solid names whenever a CAD model's solids load
   useEffect(() => {
-    if (!liveAuthenticated) return;
-    if (solidNames.length >= 2) {
-      setPartA((prev) => (solidNames.includes(prev) ? prev : solidNames[0]));
-      setPartB((prev) =>
-        solidNames.includes(prev) && prev !== solidNames[0] ? prev : solidNames[1],
-      );
-      return;
-    }
-    if (solidNames.length === 1) {
-      setPartA((prev) => (prev && solidNames.includes(prev) ? prev : solidNames[0]));
-      return;
-    }
-    if (!partA && liveItems.length > 0) {
-      setPartA(liveItems[0].id);
-    }
-    if (!partB && liveItems.length > 1) {
-      setPartB(liveItems[1].id);
-    }
-  }, [liveAuthenticated, liveItems, partA, partB, solidNames]);
-
-  const scanPartId =
-    (liveCadFiles.find((f) => f.file_id === selectedFileId)?.linked_entity_id ?? "").trim() || targetPartId.trim();
+    setPartA(solidNames[0] ?? "");
+    setPartB(solidNames[1] ?? "");
+  }, [solidNames]);
 
   const displayedPairs = useMemo<FitCheckPair[]>(() => {
     if (!isLiveServerConnected) return OFFLINE_FIT_PAIRS;
@@ -640,7 +617,6 @@ export function FitChecksView() {
       const res = await bomcadApi.runCadClashScan(activeTenant, {
         company: activeCompany,
         file_id: selectedFileId,
-        part_id: scanPartId || undefined,
         clearance_threshold_mm: thresholdSafe,
       });
       setClashScanResult(res);
@@ -673,12 +649,12 @@ export function FitChecksView() {
       const sB = prefill?.solidB ?? partB ?? solidNames[1] ?? "";
       setEditingRuleId(null);
       setRuleName(sA && sB ? `${sA} ↔ ${sB} Clearance` : "");
-      setRulePartId(targetPartId || liveItems[0]?.id || "");
+      setRulePartId(linkedPart);
       setRuleSolidA(sA);
       setRuleSolidB(sB);
       setRuleMinMm(minClearanceMm || "0.15");
       setRuleMaxMm("");
-      setRuleGateEco(true);
+      setRuleGateEco(false);
     }
     setRuleDrawerOpen(true);
   };
@@ -797,7 +773,7 @@ export function FitChecksView() {
       id: run.run_id,
       kind: "Fit check",
       area: "engineering",
-      title: `${run.part_id || run.file_id} · ${label}`,
+      title: `${run.part_id || modelName(run)} · ${label}`,
       status: { label, tone: v === "pass" ? "green" : v === "warn" || v === "tight" ? "orange" : "red" },
       deepLink: `bomcad://${activeTenant}/engineering/fit/runs/${run.run_id}`,
       sections: [
@@ -805,7 +781,7 @@ export function FitChecksView() {
           title: "Check",
           items: [
             { label: "Part", value: run.part_id || "—", mono: true },
-            { label: "Model", value: liveCadFiles.find((f) => f.file_id === run.file_id)?.filename ?? (run.file_id || "—"), mono: true },
+            { label: "Model", value: modelName(run), mono: true },
             { label: "By", value: memberName(run.actor_id) },
             { label: "When", value: run.created_at.slice(0, 16).replace("T", " "), mono: true },
           ],
@@ -817,6 +793,7 @@ export function FitChecksView() {
   // The most recent recorded result for a saved rule.
   const lastRuleResult = (ruleId: string) => {
     for (const run of fitRunHistory) {
+      if (run.file_id !== selectedFileId) continue;
       const arr =
         run.results && Array.isArray((run.results as Record<string, unknown>).results)
           ? ((run.results as Record<string, unknown>).results as Array<Record<string, unknown>>)
@@ -834,20 +811,18 @@ export function FitChecksView() {
     return undefined;
   };
 
-  // Each part's model is the vault file whose contents match the part's recorded model.
   const modelByPart = new Map<string, TenantFileMeta | null>();
-  for (const it of liveItems) modelByPart.set(it.id, findVerifiedVaultFileForItem(it));
+  for (const it of liveItems) modelByPart.set(it.id, modelForItem(it));
   const partsWithModel = liveItems.filter((it) => modelByPart.get(it.id)).length;
   const claimedFileIds = new Set(
     Array.from(modelByPart.values()).flatMap((f) => (f ? [f.file_id] : [])),
   );
   const unclaimedModels = liveCadFiles.filter((f) => {
     if (claimedFileIds.has(f.file_id)) return false;
-    const linked = (f.linked_entity_id ?? "").trim().toLowerCase();
-    return !linked || !liveItems.some((it) => it.id.trim().toLowerCase() === linked);
+    const linked = filePart(f);
+    return !linked || !liveItems.some((it) => it.id === linked);
   });
 
-  const selectedFile = liveCadFiles.find((f) => f.file_id === selectedFileId) ?? null;
   const scanPairs = clashScanResult ? [...clashScanResult.pairs].sort((a, b) => clashRank(a) - clashRank(b)) : [];
   const clearPairCount = scanPairs.filter((p) => clashRank(p) === 2).length;
   const shownScanPairs = showClearPairs ? scanPairs : scanPairs.filter((p) => clashRank(p) < 2);
@@ -862,7 +837,7 @@ export function FitChecksView() {
         type="file"
         accept=".mesh,.glb,.stl,.step,.stp,.3mf"
         hidden
-        disabled={uploadingModel}
+        disabled={uploadingModel || runningFit || runningClashScan || runningFitRules}
         onChange={(e) => {
           void handleUploadAssembly(e.target.files?.[0] ?? null);
           e.currentTarget.value = "";
@@ -880,7 +855,7 @@ export function FitChecksView() {
         ))}
       </select>
     ) : (
-      <input className="input mono" list="fit-part-options" value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} />
+      <input className="input mono" list="fit-solid-options" value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} />
     );
 
   return (
@@ -911,6 +886,7 @@ export function FitChecksView() {
                   <span>Assembly</span>
                   <select
                     className="select mono"
+                    disabled={runningFit || runningClashScan || runningFitRules || uploadingModel}
                     value={selectedFileId}
                     onChange={(e) => {
                       setSelectedFileId(e.target.value);
@@ -926,6 +902,7 @@ export function FitChecksView() {
                 </label>
                 <span className="fit-note">
                   {solidsQuery.isLoading ? "Reading its solids…" : countOf(solidNames.length, "solid")}
+                  {selectedFile && <span> · {linkedPart || "File only"}</span>}
                 </span>
                 <label className="fit-field">
                   <span>Smallest gap</span>
@@ -1273,6 +1250,7 @@ export function FitChecksView() {
               <thead>
                 <tr>
                   <th>When</th>
+                  <th>Assembly</th>
                   <th>Part</th>
                   <th>Result</th>
                   <th>By</th>
@@ -1284,7 +1262,8 @@ export function FitChecksView() {
                   return (
                     <tr key={run.run_id} onClick={() => inspectRun(run)}>
                       <td className="mono lead-on-phone nowrap">{run.created_at.slice(0, 16).replace("T", " ")}</td>
-                      <td data-label="Part">{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "—"}</td>
+                      <td data-label="Assembly">{modelName(run)}</td>
+                      <td data-label="Part">{run.part_id ? <RecordLink kind="part" id={run.part_id} /> : "File only"}</td>
                       <td data-label="Result">
                         <span className={`status-signal ${v === "pass" ? "ok" : v === "warn" || v === "tight" ? "warn" : "err"}`}>
                           <span className="dot" />
@@ -1378,15 +1357,10 @@ export function FitChecksView() {
       </details>
       )}
 
-      <datalist id="fit-part-options">
+      <datalist id="fit-solid-options">
         {solidNames.map((name) => (
           <option key={`solid-${name}`} value={name}>
             {name}
-          </option>
-        ))}
-        {liveItems.map((it) => (
-          <option key={`item-${it.id}`} value={it.id}>
-            {it.name}
           </option>
         ))}
       </datalist>
@@ -1408,7 +1382,7 @@ export function FitChecksView() {
               type="submit"
               form="fit-rule-form"
               className="btn btn-primary"
-              disabled={savingRule}
+              disabled={savingRule || !rulePartId}
               data-testid="fit-rule-save-submit-btn"
             >
               <ShieldCheck size={13} />
@@ -1435,14 +1409,19 @@ export function FitChecksView() {
           </label>
           <label className="form-field">
             <span>Part</span>
-            <input
-              className="input mono"
+            <select
+              className="select"
               required
-              list="fit-part-options"
+              disabled={Boolean(editingRuleId || linkedPart)}
               value={rulePartId}
               onChange={(e) => setRulePartId(e.target.value)}
               data-testid="fit-rule-part-input"
-            />
+            >
+              <option value="">Choose a part for this rule</option>
+              {rulePartId && !liveItems.some((item) => item.id === rulePartId) &&
+                <option value={rulePartId}>{rulePartId}</option>}
+              {liveItems.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.name}</option>)}
+            </select>
           </label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <label className="form-field">
@@ -1450,7 +1429,7 @@ export function FitChecksView() {
               <input
                 className="input mono"
                 required
-                list="fit-part-options"
+                list="fit-solid-options"
                 value={ruleSolidA}
                 onChange={(e) => setRuleSolidA(e.target.value)}
                 data-testid="fit-rule-solid-a-input"
@@ -1461,7 +1440,7 @@ export function FitChecksView() {
               <input
                 className="input mono"
                 required
-                list="fit-part-options"
+                list="fit-solid-options"
                 value={ruleSolidB}
                 onChange={(e) => setRuleSolidB(e.target.value)}
                 data-testid="fit-rule-solid-b-input"
@@ -1496,6 +1475,7 @@ export function FitChecksView() {
           <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--text-sm)", cursor: "pointer" }}>
             <input
               type="checkbox"
+              disabled={!rulePartId}
               checked={ruleGateEco}
               onChange={(e) => setRuleGateEco(e.target.checked)}
               data-testid="fit-rule-gate-eco-checkbox"

@@ -508,7 +508,7 @@ pub struct CadFitRunRow {
     pub run_id: String,
     pub company: CompanyCode,
     pub file_id: String,
-    pub part_id: String,
+    pub part_id: Option<String>,
     pub verdict: String,
     pub results_json: String,
     pub created_at: String,
@@ -5142,7 +5142,7 @@ pub(crate) fn insert_cad_fit_run_row(conn: &Connection, row: &CadFitRunRow) -> E
             row.run_id,
             row.company.as_str(),
             row.file_id,
-            row.part_id,
+            row.part_id.as_deref().unwrap_or_default(),
             row.verdict,
             row.results_json,
             row.created_at,
@@ -5159,7 +5159,7 @@ pub(crate) fn read_cad_fit_runs(
     file_id: Option<&str>,
 ) -> ErpResult<Vec<CadFitRunRow>> {
     let mut sql = String::from(
-        "SELECT run_id, company, file_id, part_id, verdict, results_json, created_at, actor_id \
+        "SELECT run_id, company, file_id, NULLIF(part_id, ''), verdict, results_json, created_at, actor_id \
          FROM cad_fit_runs WHERE company = ?",
     );
     let mut vals: Vec<rusqlite::types::Value> = vec![company.to_string().into()];

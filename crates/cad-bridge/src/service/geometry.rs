@@ -434,6 +434,34 @@ pub fn check_fit(
     })))
 }
 
+fn fit_part(
+    db: &TenantDb,
+    company: &super::CompanyCode,
+    file_id: Option<&str>,
+    has_other_source: bool,
+    requested: Option<&str>,
+) -> CadServiceResult<Option<String>> {
+    let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+    let Some(file_id) = file_id else {
+        return Ok(requested.map(str::to_owned));
+    };
+    if has_other_source {
+        return Err(CadServiceError::Validation(
+            "Choose one assembly source for this check.".into(),
+        ));
+    }
+    let file = load_tenant_file_row(db, company, file_id)?;
+    let kind = file.linked_entity_kind.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+    let part = file.linked_entity_id.as_deref().map(str::trim)
+        .filter(|id| !id.is_empty() && matches!(kind.as_str(), "item" | "part" | "cad_model"));
+    if requested.is_some() && requested != part {
+        return Err(CadServiceError::Validation(
+            "The selected file is not linked to the requested part.".into(),
+        ));
+    }
+    Ok(part.map(str::to_owned))
+}
+
 /// Runs an all-pairs interference and clearance scan across solids in a 3D scene and
 /// persists the run in `cad_fit_runs`.
 pub fn clash_scan(
@@ -451,10 +479,10 @@ pub fn clash_scan(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let file_linked_part = file_id_str
-        .as_deref()
-        .and_then(|fid| load_tenant_file_row(db, &company, fid).ok())
-        .and_then(|f| f.linked_entity_id);
+    let part_id = fit_part(
+        db, &company, file_id_str.as_deref(), req.scene.is_some() || req.cad_path.is_some(),
+        req.part_id.as_deref(),
+    )?;
 
     let (inline_scene, scene_path) = match req.scene {
         Some(SceneOrPath::Inline(s)) => (Some(s), req.cad_path),
@@ -597,16 +625,6 @@ pub fn clash_scan(
     };
     let passed = clash_count == 0 && tight_count == 0;
     let rounded_min = min_clearance_mm.map(|v| (v * 10000.0).round() / 10000.0);
-
-    let part_id = req
-        .part_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(file_linked_part)
-        .or_else(|| names.first().cloned())
-        .unwrap_or_else(|| "ASSEMBLY".to_string());
 
     let seq = db.next_sequence(&format!("FITRUN-{}", company.as_str()))?;
     let run_id = format!("FITRUN-{seq:06}");
@@ -778,16 +796,21 @@ pub fn run_fit_rules(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let part_filter = req
-        .part_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let mut rules = db.list_cad_fit_rules(&company, part_filter)?;
+    let resolved_part_id = fit_part(
+        db, &company, file_id_str.as_deref(), req.scene.is_some() || req.cad_path.is_some(),
+        req.part_id.as_deref(),
+    )?.ok_or_else(|| CadServiceError::Validation(
+        "Choose an assembly linked to the part whose fit rules you want to check.".into(),
+    ))?;
+    let mut rules = db.list_cad_fit_rules(&company, Some(&resolved_part_id))?;
     if !req.rule_ids.is_empty() {
         let wanted: BTreeSet<&str> = req.rule_ids.iter().map(String::as_str).collect();
         rules.retain(|r| wanted.contains(r.rule_id.as_str()));
+        if rules.len() != wanted.len() {
+            return Err(CadServiceError::Validation(
+                "Every rule must belong to the selected assembly's part.".into(),
+            ));
+        }
     }
     if rules.is_empty() {
         return Err(CadServiceError::Validation(
@@ -902,10 +925,6 @@ pub fn run_fit_rules(
 
     let passed = failed_count == 0;
     let verdict = if passed { "pass" } else { "fail" };
-    let resolved_part_id = part_filter
-        .map(ToOwned::to_owned)
-        .or_else(|| rules.first().map(|r| r.part_id.clone()))
-        .unwrap_or_else(|| "ASSEMBLY".to_string());
 
     let seq = db.next_sequence(&format!("FITRUN-{}", company.as_str()))?;
     let run_id = format!("FITRUN-{seq:06}");
@@ -920,7 +939,7 @@ pub fn run_fit_rules(
         run_id: run_id.clone(),
         company: company.clone(),
         file_id: file_id_str.unwrap_or_else(|| "inline".to_string()),
-        part_id: resolved_part_id.clone(),
+        part_id: Some(resolved_part_id.clone()),
         verdict: verdict.to_string(),
         results_json: serde_json::to_string(&run_payload)
             .map_err(|e| CadServiceError::Internal(format!("serializing fit rules run: {e}")))?,

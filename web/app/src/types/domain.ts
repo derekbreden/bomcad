@@ -3950,7 +3950,7 @@ export interface CadClashScanResponse {
   run_id: string;
   company: string;
   file_id: string;
-  part_id: string;
+  part_id: string | null;
   solid_count: number;
   pairs_checked: number;
   clash_count: number;
@@ -4030,7 +4030,7 @@ export interface CadFitRunDto {
   run_id: string;
   company: string;
   file_id: string;
-  part_id: string;
+  part_id: string | null;
   verdict: string;
   results: Record<string, unknown> | null;
   created_at: string;

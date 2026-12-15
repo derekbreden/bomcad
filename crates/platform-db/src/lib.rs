@@ -1340,7 +1340,7 @@ mod tests {
             run_id: "RUN-1".into(),
             company: co.clone(),
             file_id: "FILE-2".into(),
-            part_id: "P-100".into(),
+            part_id: Some("P-100".into()),
             verdict: "pass".into(),
             results_json: r#"[{"rule_id":"FIT-1","min_gap_mm":0.42,"pass":true}]"#.into(),
             created_at: now.clone(),
