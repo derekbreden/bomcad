@@ -184,7 +184,7 @@ function buildMeshPayload(specs: BoxSolidSpec[]): Buffer {
 
 test.use({ video: "off" });
 
-test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (hardware_d2c)", () => {
+test.describe("Toby at DriftSense Labs", () => {
   test.describe.configure({ timeout: 120_000 });
 
   let server: LiveBomcadServer;
@@ -201,7 +201,6 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     });
     expect(created.slug).toBe("driftsense-labs");
 
-    // Seed Plant, Vendor (JLCPCB), Customer (CA), Items, BOM, PO + GR via real live v2 HTTP API
     await server.apiFetch("/tenants/driftsense-labs/master/plants", {
       method: "POST",
       body: {
@@ -215,20 +214,18 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
       },
     });
 
-    await server.apiFetch("/tenants/driftsense-labs/master/vendors", {
-      method: "POST",
-      body: {
-        id: "V-JLCPCB",
-        company: "DRFT",
-        code: "JLCPCB",
-        name: "JLCPCB Hong Kong Limited",
-        currency: "USD",
-        payment_terms_days: 15,
-        track_1099: false,
-        form_1099_type: "none",
-        is_subcontractor: false,
-      },
-    });
+    for (const [id, code, name] of [
+      ["V-JLCPCB", "JLCPCB", "JLCPCB Hong Kong Limited"],
+      ["V-DHL", "DHL", "DHL Express"],
+    ]) {
+      await server.apiFetch("/tenants/driftsense-labs/master/vendors", {
+        method: "POST",
+        body: {
+          id, code, name, company: "DRFT", currency: "USD",
+          payment_terms_days: 15, track_1099: false, form_1099_type: "none", is_subcontractor: false,
+        },
+      });
+    }
 
     await server.apiFetch("/tenants/driftsense-labs/master/customers", {
       method: "POST",
@@ -337,7 +334,6 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
       },
     });
 
-    // Seed JLCPCB PO + Goods Receipt (100 PCBAs on hand) for BOM stock overlay & Landed Cost
     await server.apiFetch("/tenants/driftsense-labs/master/purchase-orders", {
       method: "POST",
       body: {
@@ -374,13 +370,12 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
           company: "DRFT",
           receipt_id: "GR-JLC-001",
           posting_date: "2026-05-14",
-          storage_location: "MAIN",
+          storage_location: "Assembly rack",
           lines: [{ po_line_no: 1, quantity_received: "100", lot_id: "LOT-JLC-2605" }],
         },
       },
     );
 
-    // Seed 2-solid `.mesh` assembly (2.0 mm clearance between asa_enclosure and esp32_pcba) for live Fit Check
     const asmMeshBytes = buildMeshPayload([
       { name: "asa_enclosure", min: [0, 0, 0], max: [60, 40, 10] },
       { name: "esp32_pcba", min: [5, 5, 12], max: [55, 35, 14] },
@@ -408,18 +403,17 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     }
   });
 
-  test("full live hardware_d2c workflow: STL upload + /cad/models, 1000-unit BOM, Fit Check, ASA 3D-Print, C1 Landed Cost, Encrypted Stripe Vault, Shortage + Batch Approve & Execute", async ({
+  test("costs a probe build, verifies fit, allocates freight and approves replenishment", async ({
     page,
   }) => {
     const auditor = attachLiveAuditor(page);
 
     await server.authenticatePage(page, "#driftsense-labs/engineering/parts");
 
-    await expect(page.getByTestId("topbar-tenant-pill")).toContainText("DriftSense Labs Inc.");
-    await expect(page.getByTestId("topbar-profile-pill")).toContainText("Hardware / D2C");
-    await expect(page.getByRole("heading", { name: /Parts & 3D Studio Stage/i })).toBeVisible();
+    await expect(page.getByLabel("Company scope selector")).toHaveValue("driftsense-labs");
+    await expect(page.getByRole("heading", { name: "DS-PROBE-V1" })).toBeVisible();
+    const switchStudio = page.getByTestId("studio-switcher");
 
-    // 1. Upload real `.stl` CAD model via PartsStageView and verify POST /files + GET /cad/models/{id} + `<bomcad-viewer>`
     const stlBytes = buildAsciiStl({
       name: "asa_enclosure",
       min: [0, 0, 0],
@@ -442,13 +436,10 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     const stlFileId = uploadJson.data.file_id;
     expect(stlFileId).toBeTruthy();
 
-    // Verify `<bomcad-viewer>` or WebGL viewport stage is mounted for the uploaded STL
-    await expect(page.locator("main.main-pane")).toContainText("driftsense_enclosure.stl");
-    const hasViewerEl = (await page.locator("bomcad-viewer").count()) > 0;
-    const hasWebglContainer = (await page.getByTestId("bomcad-viewer-3d").count()) > 0;
-    expect(hasViewerEl || hasWebglContainer).toBe(true);
+    await expect(page.getByTestId("studio-solids-tree")).toContainText("driftsense enclosure");
+    await expect(page.getByTestId("studio-bounds-pill")).toContainText("2.36 × 1.57 × 0.87");
+    await expect(page.getByTestId("webgl-3d-stage-card").locator("canvas").first()).toBeVisible();
 
-    // Verify real GET /cad/models/{file_id} streams binary `.mesh` conversion for the uploaded STL
     const modelRes = await fetch(
       `${server.apiBase}/tenants/driftsense-labs/cad/models/${stlFileId}`,
       { headers: { Cookie: server.cookieHeader } },
@@ -458,24 +449,25 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     const modelBytes = new Uint8Array(await modelRes.arrayBuffer());
     expect(modelBytes.byteLength).toBeGreaterThan(32);
 
-    // 2. Inspect live BOM at 1,000 units in MaterialsBomView
-    await page.locator("aside.sidebar").getByRole("button", { name: /Materials & BOM/i }).click();
-    await expect(page.getByRole("heading", { name: /Materials & Bill of Materials/i })).toBeVisible();
+    await switchStudio.click();
+    await page.getByTestId("studio-bom").click();
     await page.getByTestId("bom-qty-preset-1000").click();
-    await expect(page.locator("main.main-pane")).toContainText("Exploded BOM · Build 1000 Units");
-    await expect(page.locator("main.main-pane")).toContainText("DS-PCBA-ESP32");
-    await expect(page.locator("main.main-pane")).toContainText("DS-ENCL-ASA");
-    await expect(page.locator("main.main-pane")).toContainText("$18,000.00");
-    await expect(page.locator("main.main-pane")).toContainText("-900");
+    const main = page.getByRole("main");
+    await expect(page.getByLabel("Build quantity", { exact: true })).toHaveValue("1000");
+    await expect(main).toContainText("DS-PCBA-ESP32");
+    await expect(main).toContainText("DS-ENCL-ASA");
+    await expect(main).toContainText("$18,000.00");
+    await expect(page.getByRole("row").filter({ hasText: "DS-PCBA-ESP32" })).toContainText("Short 900");
 
-    // 3. Run live Fit Check (`POST /cad/fit`) in FitChecksView against our 2-solid `.mesh` assembly
-    await page.locator("aside.sidebar").getByRole("button", { name: /Fit & Checks/i }).click();
-    await expect(page.getByTestId("live-cad-fit-runner")).toBeVisible();
-
-    await page.getByLabel("Part A moving side").fill("asa_enclosure");
-    await page.getByLabel("Part B fixed side").fill("esp32_pcba");
-    await page.getByLabel("Minimum clearance mm").fill("1.0");
-    await page.getByLabel("Uploaded 3D model file").selectOption(asmMeshFileId);
+    await switchStudio.click();
+    await page.getByTestId("studio-cad").click();
+    await page.getByTestId("sidebar-eng.fit").click();
+    const fit = page.getByTestId("live-cad-fit-runner");
+    await fit.getByRole("combobox", { name: "Assembly" }).selectOption(asmMeshFileId);
+    await fit.getByLabel("Smallest gap in mm").fill("1.0");
+    await fit.getByRole("button", { name: "Check one pair" }).click();
+    await fit.getByLabel("First solid").selectOption("asa_enclosure");
+    await fit.getByLabel("Second solid").selectOption("esp32_pcba");
 
     const fitRespPromise = page.waitForResponse(
       (res) =>
@@ -486,14 +478,15 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     const fitResp = await fitRespPromise;
     expect(fitResp.status()).toBe(200);
     await expect(page.getByTestId("fit-result-FIT-LIVE-001")).toBeVisible();
-    await expect(page.getByTestId("fit-result-FIT-LIVE-001")).toContainText("PASS");
+    await expect(page.getByTestId("fit-result-FIT-LIVE-001")).toContainText("Clear");
+    await expect(page.getByTestId("fit-result-FIT-LIVE-001")).toContainText("2.00 mm");
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
 
-    // 4. Run live ASA 3D-Print estimate (`POST /cad/print`) in CncGcodeView Additive tab
-    await page.locator("aside.sidebar").getByRole("button", { name: /CNC & 3D Print/i }).click();
+    await page.getByTestId("sidebar-eng.cnc").click();
     await page.getByTestId("additive-fff-tab").click();
     await expect(page.getByTestId("additive-fff-panel")).toBeVisible();
-    await expect(page.getByLabel("3D print polymer material")).toHaveValue("ASA");
-    await page.getByLabel("Uploaded 3D print file").selectOption(stlFileId);
+    await expect(page.getByRole("combobox", { name: "Filament", exact: true })).toHaveValue("ASA");
+    await page.getByTestId("additive-fff-panel").getByRole("combobox", { name: "3D model" }).selectOption(stlFileId);
 
     const printRespPromise = page.waitForResponse(
       (res) =>
@@ -505,27 +498,41 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     expect(printResp.status()).toBe(200);
     await expect(page.getByTestId("additive-fff-result")).toBeVisible();
     await expect(page.getByTestId("additive-fff-result")).toContainText(
-      "Computed live via POST /cad/print",
+      "From the 3D model",
     );
-    await expect(page.getByTestId("additive-fff-result")).toContainText("ASA");
+    expect(printResp.request().postDataJSON()).toMatchObject({ file_id: stlFileId, material: "ASA" });
+    await expect(page.getByTestId("additive-fff-result")).toContainText("per part");
 
-    // Capture crisp visual proof screenshot #1: Engineering Additive 3D Print Estimate
     const engShot = await captureVisualProof(page, "03-toby-gizmo", "engineering");
     expect(fs.statSync(engShot).size).toBeGreaterThan(5_000);
 
-    // 5. Allocate DHL Freight + Section 301 Tariff Landed Cost (`POST /procure/landed-cost`, pinned C1)
-    const areaTabs = page.getByRole("tablist", { name: "Bomcad Areas" });
-    await areaTabs.getByRole("tab", { name: "Books" }).click();
-    await page.locator("aside.sidebar").getByRole("button", { name: /Money Out/i }).click();
-    await page.getByRole("button", { name: /POs & Landed Cost/i }).click();
+    await switchStudio.click();
+    await page.getByTestId("studio-books").click();
+    await page.getByTestId("sidebar-books.money-out").click();
 
-    await page.locator("#lc-po").fill("PO-JLC-2026-01");
-    await page.locator("#lc-gr").fill("GR-JLC-001");
+    const pdf = Buffer.from("%PDF-1.4\n\xff\x00\xfe", "latin1");
+    const [receipt] = await Promise.all([
+      page.waitForResponse(res => res.url().endsWith("/books/op/books.receipts.ingest") && res.request().method() === "POST"),
+      page.getByTestId("receipt-file-input").setInputFiles({
+        name: "supplier-invoice.pdf", mimeType: "application/pdf", buffer: pdf,
+      }),
+    ]);
+    expect(receipt.ok()).toBe(true);
+    expect(receipt.request().postDataJSON()).toMatchObject({ content_base64: pdf.toString("base64") });
+    await expect(main).toContainText("supplier-invoice.pdf");
+
+    await page.getByRole("button", { name: /POs & Landed Cost/i }).click();
+    await expect(page.locator("#lc-po")).toHaveValue("PO-JLC-2026-01");
+    await expect(page.getByTestId("landed-goods-receipt")).toHaveValue(/DS-PCBA-ESP32.*Assembly rack.*GR-JLC-001/);
+    await expect(page.locator("#lc-freight")).toHaveValue("");
+    await expect(page.locator("#lc-tariff")).toHaveValue("");
+    await expect(page.getByTestId("capitalize-landed-cost-btn")).toBeDisabled();
     await page.locator("#lc-freight").fill("412.00");
     await page.locator("#lc-tariff").fill("370.00");
     await page.locator("#lc-duty-type").selectOption("tariff");
     await page.locator("#lc-basis").selectOption("by_value");
-    await page.locator("#lc-vendor").fill("V-DHL");
+    await page.getByLabel("Carrier / broker (optional)").selectOption({ label: "DHL Express" });
+    await expect(page.getByTestId("capitalize-landed-cost-btn")).toHaveText("Add $782.00 to inventory");
 
     const landedRespPromise = page.waitForResponse(
       (res) =>
@@ -536,13 +543,13 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     const landedResp = await landedRespPromise;
     expect(landedResp.status()).toBe(201);
 
-    // Verify exact pinned C1 wire shape sent by frontend
     const landedReq = landedResp.request().postDataJSON() as {
       po_id: string;
       gr_id: string;
       charges: Array<{
         id: string;
         cost_type: string;
+        vendor_id: string;
         description: string;
         amount: { amount: string; currency: string };
         basis: string;
@@ -553,16 +560,35 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     expect(landedReq.charges).toHaveLength(2);
     expect(landedReq.charges[0].cost_type).toBe("freight");
     expect(landedReq.charges[0].amount).toEqual({ amount: "412.00", currency: "USD" });
+    expect(landedReq.charges[0].vendor_id).toBe("V-DHL");
     expect(landedReq.charges[0].basis).toBe("by_value");
     expect(landedReq.charges[1].cost_type).toBe("tariff");
     expect(landedReq.charges[1].amount).toEqual({ amount: "370.00", currency: "USD" });
 
-    // 6. Store encrypted Stripe credentials in IntegrationsImportView (verifying ZERO secret leakage!)
-    await areaTabs.getByRole("tab", { name: "Operations" }).click();
-    await page.locator("aside.sidebar").getByRole("button", { name: /Integrations/i }).click();
+    const receiptBalance = async () => {
+      const ledger = await server.apiFetch<{
+        positions: { storage_location: string; part_id: string; total_value: string; on_hand: string; lot_id: string }[];
+      }>("/tenants/driftsense-labs/ledger/stock?part_id=DS-PCBA-ESP32");
+      const stock = ledger.positions.find(row => row.lot_id === "LOT-JLC-2605");
+      expect(stock?.storage_location).toBe("Assembly rack");
+      expect(Number(stock?.on_hand)).toBe(100);
+      return Number(stock?.total_value);
+    };
+    expect(await receiptBalance()).toBe(1480 + 412 + 370);
+    await expect(page.getByText("Capitalized $782.00 landed cost onto PO-JLC-2026-01")).toBeVisible();
+
+    await page.locator("#lc-freight").fill("10.00");
+    const [additionalFreight] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith("/procure/landed-cost") && r.request().method() === "POST"),
+      page.getByTestId("capitalize-landed-cost-btn").click(),
+    ]);
+    expect(additionalFreight.status()).toBe(201);
+    expect(await receiptBalance()).toBe(1480 + 412 + 370 + 10);
+
+    await page.getByTestId("sidebar-ops.integrations").click();
     await expect(page.getByTestId("credential-vault-card")).toBeVisible();
 
-    const stripeApiSecret = "sk_live_driftsense_secret_never_leak";
+    const stripeApiSecret = "sk_test_driftsense_secret_never_leak";
     const stripeWebhookSecret = "whsec_driftsense_super_secret_987654";
 
     await page.getByTestId("vault-configure-stripe").click();
@@ -582,7 +608,6 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
 
     await expect(page.getByTestId("vault-row-stripe")).toContainText("Configured");
 
-    // Verify ZERO secret leakage via both live GET /integrations/credentials and visible DOM
     const credsApi = await server.apiFetch<Record<string, unknown>>(
       "/tenants/driftsense-labs/integrations/credentials",
     );
@@ -594,11 +619,38 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     expect(visibleTextAfterCreds).not.toContain(stripeApiSecret);
     expect(visibleTextAfterCreds).not.toContain(stripeWebhookSecret);
 
-    // 7. Run Shortage Analyzer + inspect proposal diff + Batch Approve & Execute in PendingReviewView
-    await page.locator("aside.sidebar").getByRole("button", { name: /Pending Review/i }).click();
-    await expect(page.getByTestId("deterministic-analyzers-toolbar")).toBeVisible();
+    const staged = await server.apiFetch<{ proposal: { id: string } }>(
+      "/tenants/driftsense-labs/proposals",
+      {
+        method: "POST",
+        body: {
+          company: "DRFT",
+          plant: "DRFT-01",
+          area: "operations",
+          kind: "purchase_order",
+          title: "Replenish 150 ESP32-C6 PCBAs from JLCPCB",
+          summary: "Shortage mitigation for 250-unit rush probe build",
+          payload: {
+            po_id: "PO-JLC-PROP-02",
+            vendor_id: "V-JLCPCB",
+            plant: "DRFT-01",
+            currency: "USD",
+            lines: [
+              {
+                part_id: "DS-PCBA-ESP32",
+                qty: "150",
+                unit_cost: "14.80",
+                unit: "ea",
+              },
+            ],
+          },
+        },
+      },
+    );
 
-    // Verify ZERO chatbot UI anywhere on Pending Review
+    await page.getByTestId("sidebar-ops.review").click();
+    await expect(page.getByRole("heading", { name: "Approvals" })).toBeVisible();
+
     const reviewBody = await page.evaluate(() => document.body.innerText ?? "");
     expect(reviewBody).not.toMatch(/Ask your agent|Chat with AI|AI Assistant/i);
 
@@ -611,61 +663,15 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     expect((await shortageRespPromise).status()).toBe(200);
     await expect(page.getByTestId("analyzer-result-banner")).toBeVisible();
 
-    // Ensure there is an executable verified PO proposal staged in the live ProposalBus
-    const existingProps = await server.apiFetch<{
-      proposals: Array<{ id: string; status: string }>;
-    }>("/tenants/driftsense-labs/proposals");
-    let targetPropId = existingProps.proposals.find(
-      (p) => p.status === "pending_approval" || p.status === "verified",
-    )?.id;
-
-    if (!targetPropId) {
-      const staged = await server.apiFetch<{ proposal: { id: string } }>(
-        "/tenants/driftsense-labs/proposals",
-        {
-          method: "POST",
-          body: {
-            company: "DRFT",
-            plant: "DRFT-01",
-            area: "operations",
-            kind: "purchase_order",
-            title: "Replenish 150 ESP32-C6 PCBAs from JLCPCB",
-            summary: "Shortage mitigation for 250-unit rush probe build",
-            payload: {
-              po_id: "PO-JLC-PROP-02",
-              vendor_id: "V-JLCPCB",
-              plant: "DRFT-01",
-              currency: "USD",
-              lines: [
-                {
-                  part_id: "DS-PCBA-ESP32",
-                  qty: "150",
-                  unit_cost: "14.80",
-                  unit: "ea",
-                },
-              ],
-            },
-          },
-        },
-      );
-      targetPropId = staged.proposal.id;
-      // Trigger live refresh of Pending Review via reload-free navigation or re-running analyzer
-      await page.locator("aside.sidebar").getByRole("button", { name: /Integrations/i }).click();
-      await page.locator("aside.sidebar").getByRole("button", { name: /Pending Review/i }).click();
-    }
-
-    expect(targetPropId).toBeTruthy();
-    const propId = targetPropId!;
+    const propId = staged.proposal.id;
     await expect(page.getByTestId(`proposal-status-${propId}`)).toBeVisible();
 
-    // Expand proposal diff preview and inspect deterministic verification checks + line items
     await page.getByRole("button", { name: `Toggle details for ${propId}` }).click();
-    await expect(page.getByTestId(`proposal-detail-${propId}`)).toBeVisible();
-    await expect(page.getByTestId(`proposal-detail-${propId}`)).toContainText(
-      /Pre-Flight Verification Checks/i,
-    );
+    const proposal = page.getByTestId(`proposal-detail-${propId}`);
+    await expect(proposal).toContainText("Checks passed");
+    await expect(proposal).toContainText("DS-PCBA-ESP32");
+    await expect(proposal).toContainText("150");
 
-    // Execute Batch Approve & Execute (POST /proposals/batch-approve -> POST /proposals/{id}/execute)
     const batchApprovePromise = page.waitForResponse(
       (res) =>
         res.url().includes("/api/tenants/driftsense-labs/proposals/batch-approve") &&
@@ -680,10 +686,8 @@ test.describe("Live Server E2E — Customer 3: Toby Lindholm / DriftSense Labs (
     expect((await batchApprovePromise).status()).toBe(200);
     expect((await executePromise).status()).toBe(200);
 
-    // Verify honest "Executed" lifecycle state on the proposal row
-    await expect(page.getByTestId(`proposal-status-${propId}`)).toHaveText("Executed");
+    await expect(page.getByTestId(`proposal-status-${propId}`)).toHaveText("Applied");
 
-    // Capture crisp visual proof screenshot #2: Executed Proposal Queue & Diff
     const proposalsShot = await captureVisualProof(page, "03-toby-gizmo", "proposals");
     expect(fs.statSync(proposalsShot).size).toBeGreaterThan(5_000);
 

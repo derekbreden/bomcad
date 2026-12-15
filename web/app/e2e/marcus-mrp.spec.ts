@@ -1,134 +1,83 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("Marcus MRP — Planning (MD04/MD07/CM25/What-If), Pending Review, Master Data (21) & ⌘K", () => {
-  test("verifies MD04, MD07, CM25 Gantt PM outage, Forked What-If, Batch Approve, Master Data 21, and honest ⌘K", async ({
-    page,
-  }) => {
-    await page.goto("/");
+test("Marcus traces shortages, checks capacity and converts a planned order", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTestId("studio-switcher").click();
+  await page.getByTestId("studio-inventory").click();
+  await page.getByTestId("sidebar-ops.planning").click();
+  await expect(page.getByRole("heading", { name: "Planning" })).toBeVisible();
+  const row = (id: string) => page.getByRole("row").filter({ hasText: id });
+  await expect(page.getByRole("tab", { name: "Exceptions 4" })).toHaveAttribute("aria-selected", "true");
+  await expect(row("SO-2026-112").filter({ hasText: "Sales order" })).toContainText("Short 14");
+  await expect(row("PO-4418")).toContainText("EXPEDITE 4d");
 
-    // Switch Level 1 to Operations
-    await page.getByRole("tab", { name: "Operations" }).click();
-    const opsNav = page.getByRole("navigation", { name: "Operations destinations" });
+  await page.getByRole("tab", { name: "Capacity" }).click();
+  await expect(page.getByText("WC-HAAS-VF4", { exact: true })).toBeVisible();
+  await expect(page.getByText(/WO-8821 · Op10 Rough/).first()).toBeVisible();
+  await page.getByText(/PM BREAKDOWN: Spindle Drawbar/).first().click();
+  await expect(page.getByTestId("inspector-record-id")).toHaveText("PM-BD-404");
+  await expect(page.getByTestId("properties-inspector")).toContainText("Machine Down");
+  await page.getByRole("button", { name: "Close Properties Inspector" }).click();
 
-    // 1. Operations -> Planning (MD04 / MD07 / APS)
-    await opsNav.getByRole("button", { name: /Planning \(MD04 \/ MD07 \/ APS\)/i }).click();
-    await expect(
-      page.getByRole("heading", { name: /Planning \(MD04 \/ MD07 \/ CM25 APS\)/i }),
-    ).toBeVisible();
+  await page.getByRole("tab", { name: "What-if" }).click();
+  await page.getByTestId("run-whatif-btn").click();
+  const main = page.getByRole("main");
+  await expect(main).toContainText(/Simulated Shortages\s*4/);
+  await expect(main).toContainText(/Jobs Pushed\s*3/);
+  await expect(main).toContainText(/Peak Haas Utilization\s*100%/);
 
-    // CM25 finite-capacity Gantt bars including persistent PM outage alert
-    await expect(page.getByText("WC-HAAS-VF4")).toBeVisible();
-    await expect(page.locator(".gantt-bar.job").first()).toBeVisible();
-    const pmOutageRow = page.getByText(/PM BREAKDOWN: Spindle Drawbar/i).first();
-    await expect(pmOutageRow).toBeVisible();
-    await pmOutageRow.click();
-    await expect(page.getByTestId("inspector-record-id")).toHaveText("PM-BD-404");
-    await expect(page.getByTestId("properties-inspector")).toContainText("Machine Down");
+  await page.getByRole("tab", { name: "Supply & Demand" }).click();
+  const planned = row("PLO-5012");
+  await expect(planned).toContainText("SO-2026-112");
+  await planned.getByRole("button", { name: "Build 25" }).click();
+  const confirm = page.getByRole("dialog", { name: "Create work order?" });
+  await expect(confirm).toContainText("14 for demand + 11 above target");
+  await confirm.getByRole("button", { name: "Create work order" }).click();
+  await expect(planned).toContainText("Converted");
+  await expect(planned.getByRole("checkbox")).toHaveCount(0);
+});
 
-    // MD04 Pegged Supply / Demand
-    await page.getByRole("button", { name: /MD04 Pegging/i }).click();
-    await expect(page.getByText("MD04 Stock / Requirements Pegging")).toBeVisible();
-    await expect(page.getByText("SO-2026-112").first()).toBeVisible();
-    await expect(page.getByText("PLO-5012")).toBeVisible();
-    await page.getByRole("button", { name: /Convert → WO/i }).click();
-    await expect(page.locator("tr", { hasText: "PLO-5012" })).toContainText("Converted");
+test("Marcus approves eligible requests, checks source records and finds Inventory by keyboard", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTestId("sidebar-ops.review").click();
+  const approve = page.getByTestId("batch-approve-btn");
+  await expect(approve).toContainText("Approve 3 selected");
+  await expect(page.getByRole("checkbox", { name: "Select PROP-2026-0187" })).toBeDisabled();
+  await approve.click();
+  await expect(approve).toHaveCount(0);
+  for (const number of [184, 185, 186]) {
+    await expect(page.getByTestId("proposal-status-PROP-2026-0" + number)).toHaveText("Approved, not applied");
+  }
+  await expect(page.getByTestId("proposal-status-PROP-2026-0187")).toHaveText("Blocked");
 
-    // MD07 Exceptions cockpit
-    await page.getByRole("button", { name: /MD07 Exceptions/i }).click();
-    await expect(page.getByText("MD07 MRP Controller Exception Cockpit")).toBeVisible();
-    await expect(page.getByText("SHORTAGE (-14)")).toBeVisible();
-    await expect(page.getByText("EX-904 CRITICAL")).toBeVisible();
-    await expect(page.getByText("EXPEDITE 4d")).toBeVisible();
+  await page.getByTestId("sidebar-ops.master").click();
+  const records = page.getByRole("combobox", { name: "Showing" });
+  expect(await records.locator("option").allTextContents()).toEqual(expect.arrayContaining([
+    "Companies", "Plants", "Warehouse Bins", "Customers", "Vendors", "Items / Parts",
+    "Service Items", "BOMs", "Routings", "Work Centers", "Sales Orders", "Quotes & Estimates",
+    "Work Orders", "Purchase Orders", "Purchase Requisitions", "Planned Orders",
+  ]));
+  await records.selectOption({ label: "Work Centers" });
+  await expect(page.getByRole("row").filter({ hasText: "WC-HAAS-VF4" })).toContainText("92% load");
+  await records.selectOption({ label: "Purchase Orders" });
+  await page.getByRole("row").filter({ hasText: "PO-4418" }).click();
+  await expect(page.getByTestId("inspector-record-id")).toHaveText("PO-4418");
+  await expect(page.getByTestId("properties-inspector")).toContainText("$8,420.00");
+  await page.getByRole("button", { name: "Close Properties Inspector" }).click();
 
-    // Forked What-If simulator
-    await page.getByRole("button", { name: /^What-If$/i }).click();
-    await page.getByRole("button", { name: /Run Forked What-If/i }).click();
-    await expect(page.getByText("Simulated Shortages")).toBeVisible();
-    await expect(page.getByText("Jobs Pushed")).toBeVisible();
-    await expect(page.getByText("Peak Haas Utilization")).toBeVisible();
-
-    // 2. Operations -> Pending Review -> 1-click Batch Approve
-    await opsNav.getByRole("button", { name: /Pending Review/i }).click();
-    const batchApproveBtn = page.getByTestId("batch-approve-btn");
-    await expect(batchApproveBtn).toContainText("Batch Approve (3)");
-    await expect(batchApproveBtn).toBeEnabled();
-
-    await batchApproveBtn.click();
-    await expect(batchApproveBtn).toBeDisabled();
-    await expect(batchApproveBtn).toContainText("Batch Approve (0)");
-
-    // Verified proposals transitioned cleanly to Approved; blocked CoC stays Blocked
-    await expect(page.locator("tr", { hasText: "PROP-2026-0184" })).toContainText("Approved");
-    await expect(page.locator("tr", { hasText: "PROP-2026-0185" })).toContainText("Approved");
-    await expect(page.locator("tr", { hasText: "PROP-2026-0186" })).toContainText("Approved");
-    await expect(page.locator("tr", { hasText: "PROP-2026-0187" })).toContainText("Blocked");
-
-    // 3. Operations -> Master Data (21) -> verify entity switching
-    await opsNav.getByRole("button", { name: /Master Data/i }).click();
-    await expect(
-      page.getByRole("heading", { name: /Master Data & Contacts/i }),
-    ).toBeVisible();
-
-    const entityButtons = [
-      "Companies",
-      "Plants",
-      "Warehouse Bins",
-      "Customers",
-      "Vendors",
-      "Items / Parts",
-      "Service Items",
-      "BOMs",
-      "Routings",
-      "Work Centers",
-      "Sales Orders",
-      "Quotes & Estimates",
-      "Work Orders",
-      "Purchase Orders",
-      "Purchase Requisitions",
-      "Planned Orders",
-      "Fixed Assets",
-      "Loans & LOC",
-      "Tax Profiles",
-      "Recurring Schedules",
-      "Bank Connections",
-    ];
-    expect(entityButtons).toHaveLength(21);
-    for (const label of entityButtons) {
-      await expect(
-        page.locator("main").getByRole("button", { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`) }),
-      ).toBeVisible();
-    }
-
-    // Switch between entities and verify table + inspector update cleanly
-    await page.locator("main").getByRole("button", { name: /^Work Centers\s*\(/ }).click();
-    await expect(page.getByText("WC-HAAS-VF4").first()).toBeVisible();
-
-    await page.locator("main").getByRole("button", { name: /^Purchase Orders\s*\(/ }).click();
-    await page.locator("tr", { hasText: "PO-4418" }).click();
-    await expect(page.getByTestId("inspector-record-id")).toHaveText("PO-4418");
-
-    // 4. Honest ⌘K Command Palette (verified SAP T-code shortcuts + clean miss for unknown codes)
-    await page.keyboard.press("Meta+k");
-    const cmdDialog = page.getByRole("dialog", { name: "Command Palette" });
-    await expect(cmdDialog).toBeVisible();
-
-    const cmdInput = cmdDialog.locator("input[type='text']");
-    await cmdInput.fill("VA01");
-    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("Sales Orders");
-
-    await cmdInput.fill("MD04");
-    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("MRP Supply & Demand");
-
-    await cmdInput.fill("ZZ999");
-    await expect(cmdDialog).toContainText("No matching views or records.");
-
-    await cmdInput.fill("Parts & Inventory");
-    await expect(cmdDialog.locator(".cmd-item").first()).toContainText("Parts & Inventory");
-    await cmdInput.press("Enter");
-
-    await expect(cmdDialog).toHaveCount(0);
-    await expect(
-      page.getByRole("heading", { name: /Parts & Stock on Shelf/i }),
-    ).toBeVisible();
-  });
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command Palette" });
+  const search = palette.getByRole("textbox");
+  await search.fill("VA01");
+  await expect(palette.getByRole("button").first()).toContainText("Sales orders");
+  await search.fill("MD04");
+  await expect(palette.getByRole("button").first()).toContainText("Planning & MRP");
+  await search.fill("ZZ999");
+  await expect(palette).toContainText("No matching views or records.");
+  await search.fill("Parts & Inventory");
+  await expect(palette.getByRole("button").first()).toContainText("Parts & Inventory");
+  await search.press("Enter");
+  await expect(palette).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Parts & Inventory" })).toBeVisible();
+  await expect(page.getByTestId("studio-switcher")).toContainText("Inventory");
 });

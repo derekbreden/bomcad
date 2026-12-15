@@ -1,10 +1,3 @@
-/**
- * Wave 3B Live-Server Playwright E2E — Customer 2: Elena Kowalski
- * **Prairie Valve & Fluid Systems Inc. (`prairie-valve` / `PVFS`, `enterprise_mfg`)**
- *
- * ZERO `page.route` API mocking — hits the real compiled `bomcad serve` binary & SQLite WAL vault!
- */
-
 import { expect, test } from "@playwright/test";
 import {
   attachLiveAuditor,
@@ -15,7 +8,7 @@ import {
 
 test.use({ video: "off" });
 
-test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS", () => {
+test.describe("Elena at Prairie Valve", () => {
   let server: LiveBomcadServer;
 
   test.beforeAll(async () => {
@@ -26,7 +19,7 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
     await server?.stop();
   });
 
-  test("seeds multi-plant Prairie Valve MRP, runs live MD07/Pegging/Batch Convert/CM25/What-If", async ({
+  test("traces a late shipment, converts planned orders and checks an outage across two plants", async ({
     page,
   }) => {
     const tenant = "prairie-valve";
@@ -38,9 +31,6 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
       currency: "USD",
     });
 
-    // Seed 2 plants (P100 Cedar Rapids / P200 Des Moines), vendors, customer, 2 work centers
-    // (primary + alternate), 6 items (PD / VB+HB / SOBSL=30 / SOBSL=40 / BSTRF=10 / by-product),
-    // BOM, Routing, late open PO, and open customer SO strictly via real `/api` routes!
     for (const [plant_id, name] of [
       ["P100", "Cedar Rapids CNC & Assembly"],
       ["P200", "Des Moines Foundry"],
@@ -350,12 +340,11 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
       allowHttpStatuses: [{ urlPattern: /\/hana\/coverage$/, status: 404 }],
     });
 
-    // Navigate directly to PlanningApsView for `prairie-valve`
-    await server.authenticatePage(page, `#tenants/${tenant}/operations/planning`);
-    await expect(page.getByRole("heading", { name: /Planning \(MD04 \/ MD07 \/ CM25 APS\)/i })).toBeVisible();
+    await server.authenticatePage(page, `#tenants/${tenant}/operations/inventory`);
+    await page.getByTestId("sidebar-ops.planning").click();
+    await expect(page.getByRole("heading", { name: "Planning" })).toBeVisible();
 
-    // Set deterministic planning date `2026-06-01` and run live `POST /mrp/run`
-    await page.locator("#mrp-planning-date").fill("2026-06-01");
+    await page.getByLabel("Planning date").fill("2026-06-01");
     const [mrpRunRes] = await Promise.all([
       page.waitForResponse(
         (res) => res.url().includes(`/tenants/${tenant}/mrp/run`) && res.request().method() === "POST",
@@ -364,38 +353,28 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
     ]);
     expect(mrpRunRes.status()).toBe(200);
 
-    // 1. Inspect MD07 Exceptions tab — verify real plants (P100/P200), priorities & exception counts
-    await page.getByRole("button", { name: /MD07 Exceptions/i }).click();
-    await expect(page.getByText("MD07 MRP Controller Exception Cockpit")).toBeVisible();
-    await expect(page.getByText("VLV-MANIFOLD").first()).toBeVisible();
-    await expect(page.getByText("FORG-4140").first()).toBeVisible();
-    await expect(page.locator("table td", { hasText: "P100" }).first()).toBeVisible();
-    await expect(page.locator("table td", { hasText: "P200" }).first()).toBeVisible();
+    const exceptions = page.getByRole("tab", { name: /^Exceptions/ });
+    await expect(exceptions).toHaveAttribute("aria-selected", "true");
+    const main = page.getByRole("main");
+    const exceptionRows = main.getByRole("row");
+    await expect(exceptionRows.filter({ hasText: "VLV-MANIFOLD" })).toContainText("P100");
+    await expect(exceptionRows.filter({ hasText: "P200" }).first()).toContainText("CAST-HOUSING");
+    await expect(main).not.toContainText("US-01");
+    await expect(main).toContainText(/Critical|Warning/i);
+    const late = exceptionRows.filter({ hasText: "FORG-4140" }).first();
+    await expect(late).toContainText(/late|pull in/i);
 
-    const md07Text = await page.locator("main.main-pane").innerText();
-    expect(md07Text, "MD07 must NOT fall back to hardcoded US-01 plant").not.toContain("US-01");
-    expect(md07Text, "MD07 must NOT render fake green OK status").not.toMatch(/\bOK\b/);
-    expect(md07Text).toMatch(/CRITICAL|WARNING/i);
-    expect(md07Text).toContain("PO-4500091200");
-
-    // 2. Switch to MD04, open Multi-Level Pegging drawer, verify upstream trace to SO-CAT-1001
-    await page.getByRole("button", { name: /MD04 Pegged Supply \/ Demand/i }).click();
-    await expect(page.getByText("MD04 Stock / Requirements Pegging")).toBeVisible();
-    await expect(page.getByText("VLV-MANIFOLD").first()).toBeVisible();
-
-    // Click the Peg button on the late PO row (`PO-4500091200-L1`) or first planned order
-    const poPegBtn = page.locator("tr", { hasText: "PO-4500091200" }).getByRole("button", { name: /^Peg$/ }).first();
-    await expect(poPegBtn).toBeVisible();
-    await poPegBtn.click();
-
+    const supply = page.getByRole("tab", { name: "Supply & Demand" });
+    await supply.click();
+    const schedule = page.getByTestId("supply-demand-table");
+    await expect(schedule).toContainText("VLV-MANIFOLD");
+    await schedule.getByRole("row").filter({ hasText: "PO-4500091200" }).getByRole("button", { name: "Trace" }).first().click();
     const pegDrawer = page.getByTestId("mrp-pegging-drawer");
-    await expect(pegDrawer).toBeVisible();
-    await expect(pegDrawer.getByText(/SO-CAT-1001/).first()).toBeVisible();
+    await expect(pegDrawer).toContainText("SO-CAT-1001");
     await pegDrawer.getByRole("button", { name: /Close/i }).first().click();
     await expect(pegDrawer).toBeHidden();
 
-    // 3. Batch Convert selected Planned Orders and verify ZERO duplicate PLOs after full page reload!
-    const ploCheckboxes = page.locator('input[type="checkbox"][aria-label^="Select "]');
+    const ploCheckboxes = schedule.getByRole("checkbox", { name: /^Select / });
     await expect(ploCheckboxes.first()).toBeVisible();
     const ploCountBefore = await ploCheckboxes.count();
     expect(ploCountBefore).toBeGreaterThanOrEqual(2);
@@ -423,32 +402,26 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
     expect(batchRes.status()).toBe(201);
     const batchJson = (await batchRes.json()) as {
       ok: boolean;
-      data: { converted_count: number; failed_count: number; converted: Array<{ converted_id: string }> };
+      data: { converted_count: number; failed_count: number; converted: Array<{ planned_order_id: string; converted_id: string }> };
     };
     expect(batchJson.ok).toBe(true);
     expect(batchJson.data.converted_count).toBe(pickCount);
     expect(batchJson.data.failed_count).toBe(0);
+    expect(batchJson.data.converted.map(doc => doc.planned_order_id).sort()).toEqual(convertedDocRefs.sort());
+    expect(new Set(batchJson.data.converted.map(doc => doc.converted_id)).size).toBe(pickCount);
 
-    // Full browser reload & re-set planning date to verify ZERO duplicate PLOs regenerate!
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("tablist", { name: "Bomcad Areas" })).toBeVisible();
-    await page.locator("#mrp-planning-date").fill("2026-06-01");
-    await page.getByRole("button", { name: /MD04 Pegged Supply \/ Demand/i }).click();
-    await expect(page.getByText("MD04 Stock / Requirements Pegging")).toBeVisible();
-    // Wait for live MD04 query to finish settling
-    await expect(page.getByText("SO-CAT-1001").first()).toBeVisible();
+    await page.getByLabel("Planning date").fill("2026-06-01");
+    await supply.click();
+    await expect(schedule).toContainText("SO-CAT-1001");
 
-    const ploCountAfterReload = await page
-      .locator('input[type="checkbox"][aria-label^="Select "]')
-      .count();
-    expect(
-      ploCountAfterReload,
-      `Converted planned orders must NOT regenerate duplicates on reload (before=${ploCountBefore}, converted=${pickCount}, after=${ploCountAfterReload})`,
-    ).toBeLessThanOrEqual(ploCountBefore - pickCount);
+    for (const ref of convertedDocRefs) {
+      await expect(schedule.getByRole("checkbox", { name: "Select " + ref, exact: true })).toHaveCount(0);
+    }
+    expect(await ploCheckboxes.count()).toBeLessThanOrEqual(ploCountBefore - pickCount);
 
-    // 4. Switch to CM25 Capacity Gantt, inspect live work centers, and log a persistent PM Breakdown
-    await page.getByRole("button", { name: /CM25 Capacity Gantt/i }).click();
-    await expect(page.getByText("CM25 Finite-Capacity Work Center Dispatch Board")).toBeVisible();
+    await page.getByRole("tab", { name: "Capacity" }).click();
+    await expect(page.getByRole("heading", { name: "Work center capacity schedule" })).toBeVisible();
     await expect(page.getByText("WC-CNC-5X").first()).toBeVisible();
     await expect(page.getByText("WC-CNC-5X-B").first()).toBeVisible();
 
@@ -467,23 +440,20 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
           res.url().includes(`/tenants/${tenant}/maintenance/breakdowns`) &&
           res.request().method() === "POST",
       ),
-      bdDrawer.getByRole("button", { name: /Log PM Breakdown/i }).click(),
+      bdDrawer.getByRole("button", { name: /Log Breakdown/i }).click(),
     ]);
     expect(bdRes.status()).toBe(201);
     await expect(bdDrawer).toBeHidden();
     await expect(page.getByText(/Main spindle bearing seizure/i)).toBeVisible();
 
-    // Capture crisp visual proof screenshot of Elena's live CM25 Planning board
     const shotPath = await captureVisualProof(page, "02-elena-mrp", "planning");
     expect(shotPath).toContain("02-elena-mrp-planning.png");
 
-    // 5. Switch to Forked What-If Simulator -> run real non-mutating fork with non-empty `deltas`!
-    await page.getByRole("button", { name: /Forked What-If Simulator/i }).click();
-    await expect(page.getByText("Forked In-Memory What-If Simulator")).toBeVisible();
+    await page.getByRole("tab", { name: "What-if" }).click();
+    await expect(page.getByRole("heading", { name: "What-if simulator" })).toBeVisible();
     await page.locator("#whatif-part").fill("VLV-MANIFOLD");
     await page.locator("#whatif-wc").fill("WC-CNC-5X");
 
-    // Ensure sliders produce non-empty deltas
     await page.locator("#whatif-demand").fill("25");
     await page.locator("#whatif-outage").fill("8");
     await page.locator("#whatif-leadtime").fill("5");
@@ -499,12 +469,11 @@ test.describe("Live E2E 02 — Elena Kowalski / Prairie Valve MRP II & CM25 APS"
     ]);
     expect(whatIfRes.status()).toBe(200);
     const sentPayload = whatIfReq.postDataJSON() as { deltas?: unknown[] };
-    expect(Array.isArray(sentPayload.deltas)).toBe(true);
-    expect((sentPayload.deltas ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(sentPayload.deltas).toHaveLength(3);
 
-    await expect(page.getByText(/Evaluated \d+ scenario delta\(s\)/i)).toBeVisible();
-    const whatIfDom = await page.locator("main.main-pane").innerText();
-    expect(whatIfDom, "What-If UI must NEVER render [object Object]").not.toContain("[object Object]");
+    await expect(main).toContainText("Simulated Shortages");
+    await expect(main).toContainText("3 deltas");
+    await expect(main).not.toContainText("[object Object]");
 
     await auditor.assertClean(page);
   });
