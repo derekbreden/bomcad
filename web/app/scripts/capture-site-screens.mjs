@@ -162,15 +162,38 @@ try {
   await shoot("sales-configurator", DESKTOP, "operations/sales", midwest, configure);
   await shoot("sales-configurator-mobile", PHONE, "operations/sales", midwest, configure);
 
+  const api = async (method, url, data) => {
+    const res = await firstPage.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
+    if (!res.ok()) throw new Error(`${method} ${url}: ${res.status()} ${await res.text()}`);
+    const body = await res.json();
+    return body.data ?? body;
+  };
+
+  if (!only.size || [...only].some((name) => name.startsWith("engineering-change"))) {
+    await api("POST", "/master/items", {
+      company: "MH01", id: "MHC-PORT-KIT", sku: "MHC-PORT-KIT", name: "Port protection kit",
+      kind: "purchased", base_unit: "ea", standard_unit_cost_6dp: "2.50", default_sell_price: "0",
+      plant_mrp: { P100: { lead_time_days: 4 } },
+    });
+    await api("POST", "/ecm/ecos", {
+      company: "MH01", eco_id: "ECO-MH-0042", part_id: "MHC-VALVE-ASSY", from_rev: "A", to_rev: "B",
+      title: "Protect the valve ports in transit", process_kind: "assembly",
+      reason: "Northstar needs each valve delivered with a port protection kit.",
+      bom_changes: [{ action: "add", part_id: "MHC-PORT-KIT", qty_per: "1", unit: "ea" }],
+    });
+    const impact = async (page) => {
+      await page.getByTestId("eco-row-ECO-MH-0042").click();
+      const section = page.getByTestId("eco-special-order-impact-section");
+      await section.getByText("SO-MH-8001").first().waitFor();
+      await section.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    };
+    await shoot("engineering-change", DESKTOP, "engineering/eco", midwest, { before: impact, settle: 300 });
+    await shoot("engineering-change-mobile", PHONE, "engineering/eco", midwest, { before: impact, settle: 300 });
+  }
+
   // The sample company starts with no issue projects; the board picture shows one in use,
   // made through the same requests the Issues screen sends.
   if (!only.size || [...only].some((name) => name.startsWith("issues-board"))) {
-    const api = async (method, url, data) => {
-      const res = await firstPage.request.fetch(`${base}/api/tenants/${midwest}${url}`, { method, data });
-      if (!res.ok()) throw new Error(`${method} ${url}: ${res.status()} ${await res.text()}`);
-      const body = await res.json();
-      return body.data ?? body;
-    };
     await api("POST", "/issues/projects", {
       key: "VALVE",
       name: "Proportional valve Rev B",
