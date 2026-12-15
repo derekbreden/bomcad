@@ -44,7 +44,7 @@ pub mod traveler;
 mod ttf;
 pub mod voucher_check;
 #[cfg(test)]
-mod wave2_tests;
+mod print_tests;
 
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
