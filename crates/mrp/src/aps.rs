@@ -635,7 +635,7 @@ pub fn schedule_finite_capacity(
                 date: job.requested_due,
                 load_pct: Decimal::ZERO,
                 message: format!(
-                    "No routing configured for make part '{}' (order '{}')",
+                    "'{}' has no routing, so order '{}' cannot be scheduled on work centers",
                     job.part_id, job.order_id
                 ),
             });
@@ -650,8 +650,12 @@ pub fn schedule_finite_capacity(
                     date: ctp_date,
                     load_pct: Decimal::ZERO,
                     message: format!(
-                        "Order '{}' ({}) finishes {} ({}d late vs requested due {}; missing routing)",
-                        job.order_id, job.part_id, ctp_date, delay_days, job.requested_due
+                        "Order '{}' ({}) finishes {}, {} after the requested {}, because the part has no routing",
+                        job.order_id,
+                        job.part_id,
+                        ctp_date,
+                        day_words(delay_days),
+                        job.requested_due
                     ),
                 });
             }
@@ -1063,7 +1067,7 @@ pub fn schedule_finite_capacity(
                 date: outage_date,
                 load_pct: Decimal::ZERO,
                 message: format!(
-                    "Order '{}' displaced by outage on '{}' starting {}",
+                    "Order '{}' moves because work center '{}' is down from {}",
                     job.order_id, outage_wc, outage_date
                 ),
             });
@@ -1077,8 +1081,12 @@ pub fn schedule_finite_capacity(
                 date: ctp_date,
                 load_pct: Decimal::from(100),
                 message: format!(
-                    "Order '{}' ({}) finite CTP {} slips {} days past requested due {}",
-                    job.order_id, job.part_id, ctp_date, delay_days, job.requested_due
+                    "Order '{}' ({}) can finish {} at the earliest, {} after the requested {}",
+                    job.order_id,
+                    job.part_id,
+                    ctp_date,
+                    day_words(delay_days),
+                    job.requested_due
                 ),
             });
         }
@@ -1178,7 +1186,7 @@ pub fn schedule_finite_capacity(
                     date: dt,
                     load_pct: unc_pct,
                     message: format!(
-                        "Work center '{}' overloaded on {} ({} min requested vs {} min cap, {}%)",
+                        "Work center '{}' is overloaded on {}: {} minutes of work for {} minutes available ({}%)",
                         wc_id, dt, unc, cap_u32, unc_pct
                     ),
                 });
@@ -1775,6 +1783,15 @@ fn next_working_or_override_day(
 
 fn round_pct(val: Decimal) -> Decimal {
     val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
+}
+
+
+fn day_words(days: i64) -> String {
+    if days == 1 {
+        "1 day".to_string()
+    } else {
+        format!("{days} days")
+    }
 }
 
 #[cfg(test)]

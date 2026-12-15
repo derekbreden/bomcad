@@ -1747,7 +1747,9 @@ fn plan_single_segment(
                 recommended_date: Some(cal.add_working_days(plan.planning_date, effective_lead_days)),
                 qty: init_def,
                 message: format!(
-                    "Initial stock ({initial_on_hand}) below safety stock ({seg_safety_stock})"
+                    "Stock on hand ({}) is below safety stock ({})",
+                    initial_on_hand.normalize(),
+                    seg_safety_stock.normalize()
                 ),
                 plant: Some(part.plant.clone()),
                 segment: key.segment.clone(),
@@ -1834,8 +1836,8 @@ fn plan_single_segment(
                     recommended_date: Some(plan.planning_date),
                     qty: r.qty,
                     message: format!(
-                        "Scheduled receipt '{}' is past due ({} < {})",
-                        r.id, r.due_date, plan.planning_date
+                        "Receipt '{}' was due {} and has not come in",
+                        r.id, r.due_date
                     ),
                     plant: Some(part.plant.clone()),
                     segment: key.segment.clone(),
@@ -1853,8 +1855,8 @@ fn plan_single_segment(
                     recommended_date: Some(plan.planning_date),
                     qty: d.qty,
                     message: format!(
-                        "Demand '{}' is past due ({} < {})",
-                        d.reference_id, d.date, plan.planning_date
+                        "Demand '{}' was needed {} and is still open",
+                        d.reference_id, d.date
                     ),
                     plant: Some(part.plant.clone()),
                     segment: key.segment.clone(),
@@ -1947,7 +1949,9 @@ fn plan_single_segment(
                 recommended_date: Some(cal.add_working_days(plan.planning_date, effective_lead_days)),
                 qty: initial_deficit,
                 message: format!(
-                    "Initial stock ({initial_on_hand}) below safety stock ({seg_safety_stock})"
+                    "Stock on hand ({}) is below safety stock ({})",
+                    initial_on_hand.normalize(),
+                    seg_safety_stock.normalize()
                 ),
                 plant: Some(part.plant.clone()),
                 segment: key.segment.clone(),
@@ -2160,7 +2164,7 @@ fn plan_single_segment(
                                 recommended_date: Some(dt),
                                 qty: r_qty,
                                 message: format!(
-                                    "Expedite '{}' from {} to {} to cover earlier deficit",
+                                    "Bring '{}' forward from {} to {} to cover a shortage",
                                     tr.receipt.id, orig_dt, dt
                                 ),
                                 plant: Some(part.plant.clone()),
@@ -2265,7 +2269,7 @@ fn plan_single_segment(
                                     recommended_date: Some(rec_date),
                                     qty: f_qty,
                                     message: format!(
-                                        "Expedite firmed planned order '{}' from {} to {} to cover earlier deficit",
+                                        "Bring firmed order '{}' forward from {} to {} to cover a shortage",
                                         tf.order.id, orig_dt, rec_date
                                     ),
                                     plant: Some(part.plant.clone()),
@@ -2308,8 +2312,8 @@ fn plan_single_segment(
                                             recommended_date: Some(rec_date),
                                             qty: covered,
                                             message: format!(
-                                                "Shortage on {} for '{}': expedited firmed order '{}' earliest receipt is {}",
-                                                dt, part.part_id, tf.order.id, rec_date
+                                                "'{}' is short on {}; firmed order '{}', brought forward, arrives {} at the earliest",
+                                                part.part_id, dt, tf.order.id, rec_date
                                             ),
                                             plant: Some(part.plant.clone()),
                                             segment: key.segment.clone(),
@@ -2341,8 +2345,8 @@ fn plan_single_segment(
                                         recommended_date: Some(orig_dt),
                                         qty: covered,
                                         message: format!(
-                                            "Shortage on {} for '{}': firmed planned order '{}' cannot be expedited earlier than {}",
-                                            dt, part.part_id, tf.order.id, orig_dt
+                                            "'{}' is short on {}; firmed order '{}' cannot arrive before {}",
+                                            part.part_id, dt, tf.order.id, orig_dt
                                         ),
                                         plant: Some(part.plant.clone()),
                                         segment: key.segment.clone(),
@@ -2393,7 +2397,8 @@ fn plan_single_segment(
                             recommended_date: Some(arrival_dt),
                             qty: initial_deficit,
                             message: format!(
-                                "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}; firmed order '{firmed_id}' arrives {arrival_dt}"
+                                "{}; firmed order '{firmed_id}' arrives {arrival_dt}",
+                                low_stock_words(initial_effective_projected, seg_safety_stock, dt)
                             ),
                             plant: Some(part.plant.clone()),
                             segment: key.segment.clone(),
@@ -2609,8 +2614,10 @@ fn plan_single_segment(
                                     date: dt,
                                     recommended_date: None,
                                     qty: initial_deficit,
-                                    message: format!(
-                                        "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}"
+                                    message: low_stock_words(
+                                        initial_effective_projected,
+                                        seg_safety_stock,
+                                        dt,
                                     ),
                                     plant: Some(part.plant.clone()),
                                     segment: key.segment.clone(),
@@ -2626,8 +2633,10 @@ fn plan_single_segment(
                                 date: dt,
                                 recommended_date: None,
                                 qty: initial_deficit,
-                                message: format!(
-                                    "Projected stock ({initial_effective_projected}) breaches safety stock ({seg_safety_stock}) on {dt}"
+                                message: low_stock_words(
+                                    initial_effective_projected,
+                                    seg_safety_stock,
+                                    dt,
                                 ),
                                 plant: Some(part.plant.clone()),
                                 segment: key.segment.clone(),
@@ -3308,7 +3317,7 @@ fn emit_planned_order_with_sourcing(
                 recommended_date: Some(actual_due),
                 qty: qty_slice,
                 message: format!(
-                    "Order proposal '{}' pushed past FXHOR planning time fence from {} to {}",
+                    "Planned order '{}' moved from {} to {}, outside the planning time fence",
                     plo_id, target_due, actual_due
                 ),
                 plant: Some(part.plant.clone()),
@@ -3325,7 +3334,7 @@ fn emit_planned_order_with_sourcing(
                 recommended_date: Some(plan.planning_date),
                 qty: qty_slice,
                 message: format!(
-                    "Planned order '{}' start {} precedes planning date {}",
+                    "Planned order '{}' should have started {}; the earliest start now is {}",
                     plo_id, start_date, plan.planning_date
                 ),
                 plant: Some(part.plant.clone()),
@@ -3340,8 +3349,8 @@ fn emit_planned_order_with_sourcing(
                 recommended_date: Some(earliest_arrival),
                 qty: deficit.min(qty_slice),
                 message: format!(
-                    "Shortage on {} for '{}': lead time ({}d) pushes earliest receipt to {}",
-                    actual_due, part.part_id, effective_lead_days, earliest_arrival
+                    "'{}' is needed {}; with a {}-day lead time it can arrive {} at the earliest",
+                    part.part_id, actual_due, effective_lead_days, earliest_arrival
                 ),
                 plant: Some(part.plant.clone()),
                 segment: key.segment.clone(),
@@ -3939,8 +3948,9 @@ fn analyze_defer_and_cancel(
                     recommended_date: None,
                     qty: target.receipt.qty,
                     message: format!(
-                        "Scheduled receipt '{}' ({}) is surplus across horizon; recommend Cancel",
-                        target.receipt.id, target.receipt.qty
+                        "Receipt '{}' ({}) is not needed within the planning horizon; cancel it",
+                        target.receipt.id,
+                        target.receipt.qty.normalize()
                     ),
                     plant: Some(part.plant.clone()),
                     segment: segment.clone(),
@@ -3967,7 +3977,7 @@ fn analyze_defer_and_cancel(
                         recommended_date: Some(need_date),
                         qty: target.receipt.qty,
                         message: format!(
-                            "Defer '{}' from {} to {} (supply not needed earlier)",
+                            "Push '{}' from {} to {}; it is not needed earlier",
                             target.receipt.id, target.receipt.due_date, need_date
                         ),
                         plant: Some(part.plant.clone()),
@@ -4322,6 +4332,24 @@ fn build_md04_list(
         segment: segment.clone(),
         mrp_controller: part.mrp_controller.clone(),
     })
+}
+
+
+/// Stock falling below its safety level on `date`, as a planner says it.
+fn low_stock_words(projected: Decimal, safety: Decimal, date: NaiveDate) -> String {
+    if projected < Decimal::ZERO {
+        format!(
+            "Short {} on {date}, with safety stock of {}",
+            (-projected).normalize(),
+            safety.normalize()
+        )
+    } else {
+        format!(
+            "Stock falls to {} on {date}, below safety stock of {}",
+            projected.normalize(),
+            safety.normalize()
+        )
+    }
 }
 
 #[cfg(test)]
