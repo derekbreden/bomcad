@@ -56,7 +56,7 @@
         <h2 id="order-title">Can we ship all thirty?</h2>
         <p>Open Northstar’s order in the Midwest Hydraulic Controls sample. Start with the valves on the shelf, then see what the shop will finish in time.</p>
         <p class="soft">From the order, check the other plant, split the delivery or ask Operations to expedite the rest.</p>
-        <p><a class="text-link" href="erp/">See each screen in Workflows →</a></p>
+        <p><a class="text-link" href="erp/#sales">Open the sales workflow →</a></p>
       </div>
       <article class="order" aria-label="Sales order SO-MH-8001">
         <header class="order-head">
@@ -97,13 +97,13 @@
       </div>
 
       <figure class="panel" role="tabpanel" id="panel-engineering" aria-labelledby="tab-engineering">
-        <div class="frame phone-shot">
+        <div class="frame phone-shot" style="--height:748;">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/eng-3d-studio-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="images/app/eng-3d-studio-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="images/app/eng-3d-studio-dark.webp">
             <img src="images/app/eng-3d-studio-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Parts &amp; 3D for Sunpulse Telemetry: the Ranch Water Monitor in 3D beside its part tree, with its BOM, Drawings &amp; Vault and Fit Checks tabs.">
+                 alt="The Ranch Water Monitor assembly measures 3.94 by 2.36 by 1.99 inches.">
           </picture>
         </div>
         <figcaption>
@@ -113,13 +113,13 @@
       </figure>
 
       <figure class="panel" role="tabpanel" id="panel-planning" aria-labelledby="tab-planning" hidden>
-        <div class="frame phone-shot">
+        <div class="frame phone-shot" style="--height:737;">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/ops-planning-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="images/app/ops-planning-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="images/app/ops-planning-dark.webp">
             <img src="images/app/ops-planning-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Planning for Midwest Hydraulic Controls: shortages in its two plants, with the orders to build, buy or transfer that would cover them.">
+                 alt="Midwest has four parts to review. The spool core is below safety stock in Milwaukee.">
           </picture>
         </div>
         <figcaption>
@@ -129,7 +129,7 @@
       </figure>
 
       <figure class="panel" role="tabpanel" id="panel-sales" aria-labelledby="tab-sales" hidden>
-        <div class="frame phone-shot">
+        <div class="frame phone-shot" style="--height:698;">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/sales-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="images/app/sales-mobile-light.webp">
@@ -145,13 +145,13 @@
       </figure>
 
       <figure class="panel" role="tabpanel" id="panel-books" aria-labelledby="tab-books" hidden>
-        <div class="frame phone-shot">
+        <div class="frame phone-shot" style="--height:515;">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="images/app/books-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="images/app/books-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="images/app/books-checkbook-dark.webp">
             <img src="images/app/books-checkbook-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="The checkbook register for Cedar Ridge Orchard: its balance, a row for the next entry, and a loan payment split between principal and interest.">
+                 alt="Cedar Ridge Orchard’s checkbook shows the loan payment split between principal and interest.">
           </picture>
         </div>
         <figcaption>
@@ -222,43 +222,8 @@
 </div>
 </footer>
 
+<script type="module" src="tabs.js"></script>
 <script type="module">
-const tabs = [...document.querySelectorAll('[role="tab"]')];
-
-function show(tab) {
-  for (const other of tabs) {
-    const selected = other === tab;
-    other.setAttribute("aria-selected", String(selected));
-    other.tabIndex = selected ? 0 : -1;
-    document.getElementById(other.getAttribute("aria-controls")).hidden = !selected;
-  }
-}
-
-function openLinkedTab() {
-  const linked = tabs.find(tab => `#${tab.id}` === location.hash);
-  if (linked) show(linked);
-}
-
-openLinkedTab();
-window.addEventListener("hashchange", openLinkedTab);
-
-function choose(tab) {
-  show(tab);
-  history.replaceState(null, "", `#${tab.id}`);
-}
-
-tabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => choose(tab));
-  tab.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-    event.preventDefault();
-    const next = tabs[(index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
-    next.focus();
-    choose(next);
-  });
-});
-
-// The live model loads only when asked for, and lets the page scroll again when put down.
 const stage = document.getElementById("model");
 const turn = document.getElementById("model-turn");
 const hint = document.getElementById("model-hint");

@@ -1,0 +1,44 @@
+for (const list of document.querySelectorAll('[role="tablist"]')) {
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+  const panel = tab => document.getElementById(tab.getAttribute("aria-controls"));
+
+  function show(tab) {
+    for (const other of tabs) {
+      const selected = other === tab;
+      other.setAttribute("aria-selected", String(selected));
+      other.tabIndex = selected ? 0 : -1;
+      panel(other).hidden = !selected;
+    }
+  }
+
+  function openLink() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (!target) return;
+    const linked = tabs.find(tab => tab === target || panel(tab).contains(target));
+    if (linked) show(linked);
+  }
+
+  function select(tab) {
+    show(tab);
+    const id = list.classList.contains("topics") ? panel(tab).id : tab.id;
+    history.replaceState(null, "", `#${id}`);
+  }
+
+  openLink();
+  window.addEventListener("hashchange", openLink);
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("keydown", event => {
+      const next = {
+        ArrowRight: (index + 1) % tabs.length,
+        ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        Home: 0,
+        End: tabs.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      select(tabs[next]);
+      tabs[next].focus();
+    });
+  });
+}

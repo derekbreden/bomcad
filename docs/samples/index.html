@@ -20,97 +20,104 @@
 </header>
 
 <main id="content">
-  <section class="page-head" aria-labelledby="samples-title">
+  <section class="page-head directory" aria-labelledby="samples-title">
     <div class="wrap">
       <h1 id="samples-title">Sample companies</h1>
-      <p class="lead">Five made-up companies come with Bomcad. Open one from the first screen, change anything in it, and start a company of your own whenever you're ready.</p>
+      <p class="lead">Open <strong>A sample company</strong> on the first screen. Your own records stay separate.</p>
+      <div class="tabs topics" role="tablist" aria-label="Sample company">
+        <button type="button" role="tab" id="choose-sunpulse" aria-controls="sunpulse" aria-selected="true">Product design</button>
+        <button type="button" role="tab" id="choose-cedar-ridge" aria-controls="cedar-ridge" aria-selected="false" tabindex="-1">Farm</button>
+        <button type="button" role="tab" id="choose-redstone" aria-controls="redstone" aria-selected="false" tabindex="-1">Machine shop</button>
+        <button type="button" role="tab" id="choose-sparkline" aria-controls="sparkline" aria-selected="false" tabindex="-1">Field service</button>
+        <button type="button" role="tab" id="choose-midwest" aria-controls="midwest" aria-selected="false" tabindex="-1">Two plants</button>
+      </div>
     </div>
   </section>
 
-  <div class="band">
+  <div class="band examples">
     <div class="wrap">
-      <section id="sunpulse" class="sample" aria-labelledby="sunpulse-title">
+      <section id="sunpulse" class="sample" role="tabpanel" aria-labelledby="choose-sunpulse">
         <div class="sample-copy">
-          <h2 id="sunpulse-title">A hardware product, from its 3D model to its unit cost</h2>
+          <h2 id="sunpulse-title">What does one monitor cost to build?</h2>
           <p class="company">Sunpulse Telemetry</p>
-          <p>A small company that designs and assembles the Ranch Water Monitor. Its assembly, part tree, multi-level BOM, drawings and unit costs are kept together.</p>
+          <p>Turn the Ranch Water Monitor in 3D. Pick a part and follow it through the bill of materials to see what it adds to the unit cost.</p>
         </div>
-        <div class="frame crop phone-shot" style="--x:300; --y:60; --w:1290; --h:900">
+        <div class="frame crop phone-shot" style="--height:748; --x:300; --y:60; --w:1290; --h:900">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="../images/app/eng-3d-studio-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="../images/app/eng-3d-studio-dark.webp">
             <img src="../images/app/eng-3d-studio-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Parts &amp; 3D for Sunpulse Telemetry: the Ranch Water Monitor in 3D, 3.94 by 2.36 by 1.99 inches, beside its part tree.">
+                 alt="The Ranch Water Monitor assembly measures 3.94 by 2.36 by 1.99 inches.">
           </picture>
         </div>
       </section>
 
-      <section id="cedar-ridge" class="sample" aria-labelledby="cedar-title">
+      <section id="cedar-ridge" class="sample" role="tabpanel" aria-labelledby="choose-cedar-ridge" hidden>
         <div class="sample-copy">
           <h2 id="cedar-title">A farm's books and Schedule F</h2>
           <p class="company">Cedar Ridge Orchard</p>
-          <p>An orchard and cider mill that uses Books only: grain settlements, co-op dividends and machinery loan payments split in its checkbook, credits for off-road fuel, and its Schedule F on a cash basis.</p>
+          <p>Split a machinery payment between principal and interest, print a check and see the year’s expenses on Schedule F.</p>
         </div>
-        <div class="frame crop phone-shot" style="--x:290; --y:55; --w:1300; --h:905">
+        <div class="frame crop phone-shot" style="--height:521; --x:290; --y:55; --w:1300; --h:905">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/books-reports-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="../images/app/books-reports-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="../images/app/books-reports-dark.webp">
             <img src="../images/app/books-reports-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Reports &amp; CPA for Cedar Ridge Orchard: the year's Profit &amp; Loss on a cash basis, with grain and crop sales, co-op distributions, fuel, seed and loan interest.">
+                 alt="Cedar Ridge Orchard’s cash-basis Schedule F shows $24,083 in gross income and $17,872.43 in net profit for 2026.">
           </picture>
         </div>
       </section>
 
-      <section id="redstone" class="sample" aria-labelledby="redstone-title">
+      <section id="redstone" class="sample" role="tabpanel" aria-labelledby="choose-redstone" hidden>
         <div class="sample-copy">
           <h2 id="redstone-title">A machine shop's inspections and gauges</h2>
           <p class="company">Redstone Precision</p>
           <p>A CNC job shop making hydraulic manifolds. Open the inspection plan to check the bore, height and flatness against the drawing and see when each gauge is due for calibration.</p>
         </div>
-        <div class="frame crop phone-shot" style="--x:290; --y:55; --w:1300; --h:580">
+        <div class="frame crop phone-shot" style="--top:182; --height:454; --x:290; --y:55; --w:1300; --h:580">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/example-redstone-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="../images/app/example-redstone-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="../images/app/example-redstone-dark.webp">
             <img src="../images/app/example-redstone-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Redstone’s manifold inspection plan and the calibration dates for three gauges.">
+                 alt="The manifold inspection plan and a calibrated dial bore gauge at Redstone Precision.">
           </picture>
         </div>
       </section>
 
-      <section id="sparkline" class="sample" aria-labelledby="sparkline-title">
+      <section id="sparkline" class="sample" role="tabpanel" aria-labelledby="choose-sparkline" hidden>
         <div class="sample-copy">
           <h2 id="sparkline-title">Service routes, billed every Friday</h2>
           <p class="company">Sparkline Exterior</p>
-          <p>A grounds and exterior crew on weekly and every-other-week routes. Each finished visit waits for one batch of invoices on Friday, straight into the books.</p>
+          <p>Review four completed visits from a phone, then bill the week’s work together. Open the invoices to see what each customer owes.</p>
         </div>
-        <div class="frame crop phone-shot" style="--x:290; --y:55; --w:1300; --h:540">
+        <div class="frame crop phone-shot" style="--top:149; --height:320; --x:290; --y:55; --w:1300; --h:540">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/example-sparkline-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="../images/app/example-sparkline-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="../images/app/example-sparkline-dark.webp">
             <img src="../images/app/example-sparkline-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Money In for Sparkline Exterior: four routes ready for the Friday batch of invoices, $720 in all, each with its customer, crew and last visit.">
+                 alt="Sparkline Exterior has four visits ready to bill for a total of $720.">
           </picture>
         </div>
       </section>
 
-      <section id="midwest" class="sample" aria-labelledby="midwest-title">
+      <section id="midwest" class="sample" role="tabpanel" aria-labelledby="choose-midwest" hidden>
         <div class="sample-copy">
-          <h2 id="midwest-title">Two plants, and an order waiting on both</h2>
+          <h2 id="midwest-title">Two plants and an order for 30 valves</h2>
           <p class="company">Midwest Hydraulic Controls</p>
-          <p>A valve maker with plants in Milwaukee and Stuttgart that uses every part of Bomcad: planning across plants, purchasing, a 3D valve configurator, price lists and quotes, engineering changes, and Northstar's order for thirty valves.</p>
+          <p>Northstar ordered 30 valves. Check the Milwaukee build, see what Stuttgart can spare and decide whether to split delivery.</p>
           <p><a class="text-link" href="../#order">Follow Northstar's order →</a></p>
         </div>
-        <div class="frame crop phone-shot" style="--x:290; --y:55; --w:1300; --h:545">
+        <div class="frame crop phone-shot" style="--height:737; --x:290; --y:55; --w:1300; --h:545">
           <picture>
             <source media="(max-width: 40rem) and (prefers-color-scheme: dark)" srcset="../images/app/ops-planning-mobile-dark.webp">
             <source media="(max-width: 40rem)" srcset="../images/app/ops-planning-mobile-light.webp">
             <source media="(prefers-color-scheme: dark)" srcset="../images/app/ops-planning-dark.webp">
             <img src="../images/app/ops-planning-light.webp" width="1600" height="1000" loading="lazy"
-                 alt="Planning for Midwest Hydraulic Controls: four parts to review across the two plants, among them the hydraulic control valve.">
+                 alt="Midwest has four parts to review. The spool core is below safety stock in Milwaukee.">
           </picture>
         </div>
       </section>
@@ -120,8 +127,8 @@
   <section class="band band--sunk" aria-labelledby="try-title">
     <div class="wrap">
       <div class="band-head">
-        <h2 id="try-title">Open them in Bomcad.</h2>
-        <p>The samples are on the first screen of every Bomcad, on a Mac, a Windows PC or a team server. Switch between them and your own company at any time.</p>
+        <h2 id="try-title">Try it in Bomcad.</h2>
+        <p>All five companies are included with the free download for Mac, Windows and team servers.</p>
       </div>
       <p class="actions">
         <a class="button" href="../#get">Download Bomcad</a>
@@ -137,5 +144,6 @@
 <nav aria-label="Footer"><a href="../erp/">Workflows</a><a href="../samples/">Samples</a><a href="../reference/">Reference</a><a href="../support/">Support</a><a href="../privacy/">Privacy</a><a href="../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../#get">Download</a></nav>
 </div>
 </footer>
+<script type="module" src="../tabs.js"></script>
 </body>
 </html>
