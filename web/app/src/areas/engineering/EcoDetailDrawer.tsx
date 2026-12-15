@@ -56,7 +56,6 @@ import type {
   EcoAuditEvent,
   EcoBomChangeDto,
   EcoRecordDto,
-  EcoRoutingChangeDto,
   EcoWorkflowDto,
   EcoWorkflowStageDto,
   ExportEcoToJiraResponse,
@@ -67,7 +66,10 @@ import type {
 } from "../../types/domain";
 import { LinkedIssues } from "../issues/LinkedIssues";
 import { DrawingViewerModal } from "./DrawingViewerModal";
+import { draftsToEcoRoutingChanges, EcoProcessField, type RoutingRedlineDraft } from "./ecoDraft";
 import {
+  ecoProcessKey,
+  ecoProcessSummary,
   ecoRequestSource,
   ecoStatusSignalClass,
   formatBomChangeBadge,
@@ -598,6 +600,7 @@ export function EcoDetailDrawer({
 
   const detail = detailQuery.data ?? null;
   const eco = detail?.eco ?? null;
+  const processSummary = eco && ecoProcessSummary(eco);
   const detailRecord = detail as (typeof detail & Record<string, unknown>) | null;
   const openWorkOrders = useMemo(
     () => (Array.isArray(detail?.open_work_orders) ? detail.open_work_orders : []),
@@ -731,7 +734,8 @@ export function EcoDetailDrawer({
   const [editBeforeFileId, setEditBeforeFileId] = useState("");
   const [editAfterFileId, setEditAfterFileId] = useState("");
   const [editBomChanges, setEditBomChanges] = useState<EcoBomChangeDto[]>([]);
-  const [editRoutingChanges, setEditRoutingChanges] = useState<EcoRoutingChangeDto[]>([]);
+  const [editRoutingChanges, setEditRoutingChanges] = useState<RoutingRedlineDraft[]>([]);
+  const editProcessInput = useRef<HTMLSelectElement>(null);
 
   // Push to Open Work Orders checklist
   const [selectedWoIds, setSelectedWoIds] = useState<string[]>([]);
@@ -874,6 +878,12 @@ export function EcoDetailDrawer({
 
   const handleSaveDraft = async () => {
     if (!eco) return;
+    const { changes: routingChanges, error } = draftsToEcoRoutingChanges(editRoutingChanges);
+    if (error) {
+      pushToast({ tone: "error", title: error });
+      return;
+    }
+    const process = editProcessInput.current;
     setBusyAction("patch");
     try {
       await bomcadApi.patchEco(activeTenant, eco.eco_id, {
@@ -891,7 +901,8 @@ export function EcoDetailDrawer({
         due_date: editDueDate.trim() || undefined,
         effective_date: editEffectiveDate.trim() || undefined,
         bom_changes: editBomChanges.filter((b) => b.part_id.trim().length > 0),
-        routing_changes: editRoutingChanges.filter((r) => Number(r.seq) > 0),
+        process_kind: process?.value && process.value !== ecoProcessKey(eco.process_kind) ? process.value : undefined,
+        routing_changes: routingChanges,
       });
       await refreshEco();
       setEditingDraft(false);
@@ -1803,7 +1814,8 @@ export function EcoDetailDrawer({
       "eco-drawer-3d-diff",
       activeTenant,
       eco?.eco_id,
-      eco?.process_kind ?? "subtractive_cnc",
+      eco?.process_kind,
+      eco?.affected_op_seq,
       selectedBeforeCad?.file_id,
       selectedAfterCad?.file_id,
     ],
@@ -1814,7 +1826,8 @@ export function EcoDetailDrawer({
         part_id: eco!.part_id,
         from_rev: eco!.from_rev || "A",
         to_rev: eco!.to_rev || "B",
-        process_kind: eco!.process_kind || "subtractive_cnc",
+        process_kind: eco!.process_kind,
+        affected_op_seq: eco!.affected_op_seq,
         before_file_id: selectedBeforeCad!.file_id,
         after_file_id: selectedAfterCad!.file_id,
       });
@@ -2040,6 +2053,7 @@ export function EcoDetailDrawer({
               {formatLaneLabel(eco.lane)}
               {workflowVersion ? `, version ${workflowVersion}` : ""}
             </span>
+            {processSummary && <span>{processSummary}</span>}
             {(eco.priority === "critical" || eco.priority === "high") && (
               <span className="eco-facts-alert">{formatEnumLabel(eco.priority)} priority</span>
             )}
@@ -2621,11 +2635,14 @@ export function EcoDetailDrawer({
                     <input className="input mono" value={editToRev} onChange={(e) => setEditToRev(e.target.value)} />
                   </label>
                 </div>
-                <label className="form-field">
-                  <span>Reason</span>
-                  <input className="input" value={editReason} onChange={(e) => setEditReason(e.target.value)} />
-                </label>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))", gap: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 230px), 1fr))", gap: 8 }}>
+                  <label className="form-field">
+                    <span>Reason</span>
+                    <input className="input" value={editReason} onChange={(e) => setEditReason(e.target.value)} />
+                  </label>
+                  <EcoProcessField inputRef={editProcessInput} initial={eco.process_kind} />
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))", gap: 8 }}>
                   <label className="form-field">
                     <span>Workflow</span>
                     <select className="select" value={editWorkflowId} onChange={(e) => setEditWorkflowId(e.target.value)}>
@@ -2870,18 +2887,7 @@ export function EcoDetailDrawer({
                       className="btn"
                       style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
                       onClick={() =>
-                        setEditRoutingChanges((prev) => [
-                          ...prev,
-                          {
-                            action: "update",
-                            seq: (prev.length + 1) * 10,
-                            op_name: "",
-                            work_center: "",
-                            setup_min: "15",
-                            run_min_per_unit: "5",
-                            instructions: "",
-                          },
-                        ])
+                        setEditRoutingChanges((prev) => [...prev, { action: "update", seq: "" }])
                       }
                     >
                       <Plus size={11} />
@@ -2904,6 +2910,7 @@ export function EcoDetailDrawer({
                       <div className="field-row" style={{ ["--field-row-cols" as string]: "92px 62px 1fr 110px 68px 68px auto", gap: 6, alignItems: "center" }}>
                         <select
                           className="select"
+                          aria-label={`Routing change ${idx + 1} action`}
                           value={rc.action}
                           onChange={(e) =>
                             setEditRoutingChanges((prev) =>
@@ -2921,10 +2928,13 @@ export function EcoDetailDrawer({
                           type="number"
                           className="input mono num"
                           placeholder="Seq"
+                          aria-label={`Routing change ${idx + 1} operation number`}
+                          min={1}
+                          required
                           value={rc.seq}
                           onChange={(e) =>
                             setEditRoutingChanges((prev) =>
-                              prev.map((row, i) => (i === idx ? { ...row, seq: Number(e.target.value) || 10 } : row)),
+                              prev.map((row, i) => (i === idx ? { ...row, seq: e.target.value } : row)),
                             )
                           }
                         />

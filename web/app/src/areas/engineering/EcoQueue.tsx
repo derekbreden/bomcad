@@ -10,6 +10,7 @@ import { ecoAwaitsEngineering, ecoAwaitsReview, isIncomingEcoRequest } from "../
 import type { EcoRecordDto, EcoWorkflowDto, TenantMemberDto } from "../../types/domain";
 import {
   ECO_LANE_LABELS,
+  ecoProcessSummary,
   ecoRequestSource,
   ecoStatusSignalClass,
   formatBomChangeBadge,
@@ -275,6 +276,7 @@ export function EcoQueue({
             { label: "Revision", value: `${eco.from_rev} → ${eco.to_rev}`, mono: true },
             { label: "Lane", value: formatLaneLabel(eco.lane) },
             { label: "Process", value: formatProcessKind(eco.process_kind) },
+            ...(eco.affected_op_seq ? [{ label: "Affected operation", value: String(eco.affected_op_seq) }] : []),
             ...(eco.sales_order_id ? [{ label: "Sales Order", value: eco.sales_order_id, mono: true }] : []),
             ...(eco.customer_id ? [{ label: "Customer", value: eco.customer_id, mono: true }] : []),
             ...(eco.source_ncr_id ? [{ label: "NCR", value: eco.source_ncr_id, mono: true }] : []),
@@ -350,6 +352,7 @@ export function EcoQueue({
   };
 
   const renderRow = (eco: EcoRecordDto) => {
+    const processSummary = ecoProcessSummary(eco);
     const status = String(eco.status ?? "draft").toLowerCase();
     const busy = busyEcoId === eco.eco_id;
     const sla = slaOf(eco);
@@ -382,9 +385,7 @@ export function EcoQueue({
           <div className="eco-queue-title">{eco.title}</div>
           <div className="eco-queue-sub">
             <span className="mono">{eco.eco_id}</span>
-            {" · "}
-            {formatProcessKind(eco.process_kind)}
-            {eco.affected_op_seq ? ` · Op ${eco.affected_op_seq}` : ""}
+            {processSummary ? ` · ${processSummary}` : ""}
             {showLaneFilter ? ` · ${formatLaneLabel(eco.lane)}` : ""}
           </div>
           {((eco.bom_changes?.length ?? 0) > 0 || (eco.routing_changes?.length ?? 0) > 0) && (

@@ -373,6 +373,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       process_kind: "subtractive_cnc",
     });
     expect(ecoReq.body as Record<string, unknown>).not.toHaveProperty("process");
+    expect(ecoReq.body).not.toHaveProperty("affected_op_seq");
   });
 
   it("PartsStageView renders live /hana/engineering/plm Nordhavn data (zero BKQ_* leaks) and keeps T9 validate-plant-2010-order-btn mounted even on empty PLM", async () => {
@@ -977,6 +978,7 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
       // Verify SLA & workflow metadata in Review Queue
       const row = await screen.findByTestId("eco-row-ECO-2026-42");
+      expect(row).not.toHaveTextContent("CNC Machining");
       expect(row.textContent).toContain("Manufacturing Sign-Off");
       expect(screen.getByTestId("eco-overdue-badge-ECO-2026-42")).toBeInTheDocument();
       expect(screen.getByTestId("eco-escalation-badge-ECO-2026-42")).toBeInTheDocument();

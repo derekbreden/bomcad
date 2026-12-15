@@ -33,16 +33,17 @@ import type {
   BomRecord,
   EcoBomChangeDto,
   EcoRecordDto,
-  EcoRoutingChangeDto,
   EcoWorkflowDto,
   ImplementEcoResponse,
   ItemRecord,
+  RoutingRecord,
   SalesOrderRecord,
   TenantFileMeta,
   TenantMemberDto,
   WorkOrderRecord,
 } from "../../types/domain";
 import { EcoDetailDrawer } from "./EcoDetailDrawer";
+import { draftsToEcoRoutingChanges, EcoProcessField, type RoutingRedlineDraft } from "./ecoDraft";
 import { EcoEtoProjectsTab } from "./EcoEtoProjectsTab";
 import { EcoQueue } from "./EcoQueue";
 import {
@@ -253,49 +254,6 @@ interface LiveQmelRow {
   description: string;
   status: string;
   createdDate: string;
-}
-
-interface RoutingRedlineDraft {
-  action: "add" | "update" | "remove";
-  seq: string;
-  op_name: string;
-  work_center: string;
-  setup_min: string;
-  run_min_per_unit: string;
-  instructions: string;
-}
-
-function emptyRoutingRedlineDraft(nextSeq = 10): RoutingRedlineDraft {
-  return {
-    action: "update",
-    seq: String(nextSeq),
-    op_name: "",
-    work_center: "",
-    setup_min: "15",
-    run_min_per_unit: "5",
-    instructions: "",
-  };
-}
-
-function draftsToEcoRoutingChanges(drafts: RoutingRedlineDraft[]): EcoRoutingChangeDto[] {
-  const out: EcoRoutingChangeDto[] = [];
-  for (const d of drafts) {
-    const seq = Math.max(1, Math.round(Number(d.seq) || 0));
-    if (!seq) continue;
-    if (d.action !== "remove" && !d.op_name.trim() && !d.work_center.trim() && !d.instructions.trim()) {
-      continue;
-    }
-    out.push({
-      action: d.action,
-      seq,
-      ...(d.op_name.trim() ? { op_name: d.op_name.trim() } : {}),
-      ...(d.work_center.trim() ? { work_center: d.work_center.trim() } : {}),
-      ...(d.setup_min.trim() ? { setup_min: d.setup_min.trim() } : {}),
-      ...(d.run_min_per_unit.trim() ? { run_min_per_unit: d.run_min_per_unit.trim() } : {}),
-      ...(d.instructions.trim() ? { instructions: d.instructions.trim() } : {}),
-    });
-  }
-  return out;
 }
 
 function humanizeEnumFallback(raw: string): string {
@@ -628,8 +586,8 @@ export function ChangesEcoView() {
   const [partId, setPartId] = useState(() => (isLiveServerConnected ? (ctxSelectedPartId || "") : "PRT-SHF-405"));
   const [fromRev, setFromRev] = useState(() => (isLiveServerConnected ? "A" : "D"));
   const [toRev, setToRev] = useState(() => (isLiveServerConnected ? "B" : "E"));
-  const [processKind, setProcessKind] = useState<"subtractive_cnc" | "additive_fff">("subtractive_cnc");
-  const [affectedOpSeq] = useState("20");
+  const processInput = useRef<HTMLSelectElement>(null);
+  const operationInput = useRef<HTMLSelectElement>(null);
   const [reprogramFee] = useState("250.00");
   const [markupPct] = useState("15");
   const [beforeFileId, setBeforeFileId] = useState("");
@@ -703,6 +661,7 @@ export function ChangesEcoView() {
     setSubtab(showHanaEcm && !isLiveServerConnected ? "hana-ecm" : "cnc-eco");
     setCompareResult(null);
     setImplementResult(null);
+    setCreateOpen(false);
     setDetailEcoId(null);
     setSelectedHanaIdx(0);
     setBeforeFileId("");
@@ -735,6 +694,25 @@ export function ChangesEcoView() {
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const routingsQuery = useQuery({
+    queryKey: ["master", activeTenant, "routings"],
+    queryFn: () => bomcadApi.listMaster<RoutingRecord>(activeTenant, "routings", { include_archived: false }),
+    enabled: liveAuthenticated && createOpen,
+    retry: false,
+  });
+  useQueryErrorToast("Routing operations", routingsQuery.error, liveAuthenticated && createOpen);
+
+  const partOperations = useMemo(() => {
+    const routes = (routingsQuery.data?.items ?? [])
+      .filter(({ archived, data }) => !archived && data.company === activeCompany &&
+        data.item_id === partId.trim() && data.revision === fromRev.trim())
+      .map(({ data }) => data.ops);
+    // An ECO stores one sequence for all plants. Only offer steps they agree on.
+    return (routes[0] ?? []).filter(({ op_seq, name }) =>
+      op_seq > 0 && routes.every((ops) => ops.some((op) => op.op_seq === op_seq && op.name === name)),
+    );
+  }, [routingsQuery.data, activeCompany, partId, fromRev]);
 
   const workOrdersQuery = useQuery({
     queryKey: ["master", activeTenant, "work-orders"],
@@ -926,14 +904,14 @@ export function ChangesEcoView() {
   }, [implementResult, liveWorkOrders]);
 
   useEffect(() => {
-    if (!liveAuthenticated || liveItems.length === 0) return;
+    if (createOpen || !liveAuthenticated || liveItems.length === 0) return;
     if (!partId || !liveItems.some((it) => it.id === partId)) {
       const preferred =
         (ctxSelectedPartId ? liveItems.find((it) => it.id === ctxSelectedPartId) : undefined) ??
         liveItems[0];
       if (preferred) setPartId(preferred.id);
     }
-  }, [ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
+  }, [createOpen, ctxSelectedPartId, liveAuthenticated, liveItems, partId]);
 
   // Sync default vault file selections to files matching the active part
   const prevSyncedPartRef = useRef<string>(partId);
@@ -1099,17 +1077,6 @@ export function ChangesEcoView() {
       });
       return;
     }
-    const activePartName =
-      target?.part_id || partId.trim() || (isLiveServerConnected ? liveItems[0]?.id || "PART-001" : "PRT-SHF-405");
-    const activeEco =
-      target?.eco_id || ecoId.trim() || (isLiveServerConnected ? defaultLiveEcoId() : "ECO-2026-09");
-    const targetFrom = target?.from_rev || fromRev.trim() || "A";
-    const targetTo = target?.to_rev || toRev.trim() || "B";
-    const targetProcess = target?.process_kind || processKind;
-    const targetBefore = target ? target.before_file_id ?? "" : beforeFileId;
-    const targetAfter = target ? target.after_file_id ?? "" : afterFileId;
-    const targetOp = target?.affected_op_seq ? String(target.affected_op_seq) : affectedOpSeq.trim();
-
     if (!isLiveServerConnected) {
       inspect({
         id: offlineBlastRadius.ecoId,
@@ -1156,6 +1123,9 @@ export function ChangesEcoView() {
       return;
     }
 
+    if (!target) return;
+    const { part_id: activePartName, eco_id: activeEco, from_rev: targetFrom, to_rev: targetTo } = target;
+    const targetProcess = target.process_kind;
     setRunning(true);
     const basePayload: Record<string, unknown> = {
       company: activeCompany,
@@ -1164,11 +1134,11 @@ export function ChangesEcoView() {
       from_rev: targetFrom,
       to_rev: targetTo,
       process_kind: targetProcess,
-      ...(targetOp ? { affected_op_seq: Number(targetOp) || 20 } : {}),
+      affected_op_seq: target.affected_op_seq,
       ...(reprogramFee.trim() ? { change_order_setup_reprogram_fee: reprogramFee.trim() } : {}),
       ...(markupPct.trim() ? { change_order_markup_pct: markupPct.trim() } : {}),
-      ...(targetBefore ? { before_file_id: targetBefore } : {}),
-      ...(targetAfter ? { after_file_id: targetAfter } : {}),
+      before_file_id: target.before_file_id,
+      after_file_id: target.after_file_id,
     };
 
     try {
@@ -1196,7 +1166,7 @@ export function ChangesEcoView() {
         partId: activePartName,
         fromRev: targetFrom,
         toRev: targetTo,
-        processKind: targetProcess,
+        processKind: targetProcess ?? "",
       });
       setCompareResult(parsed);
 
@@ -1228,7 +1198,7 @@ export function ChangesEcoView() {
         ],
       });
     } catch (err) {
-      if (err instanceof BomcadApiError && err.status === 422 && (!targetBefore || !targetAfter)) {
+      if (err instanceof BomcadApiError && err.status === 422 && (!target.before_file_id || !target.after_file_id)) {
         pushToast({ tone: "warn", title: "Attach the before and after 3D models to measure this change" });
       } else {
         reportApiError("Change impact", err);
@@ -1249,12 +1219,19 @@ export function ChangesEcoView() {
       pushToast({ tone: "warn", title: "Part ID is required to create an ECO" });
       return;
     }
+    const process = processInput.current;
+    if (!process?.reportValidity()) return;
+    const operation = partOperations.find((op) => String(op.op_seq) === operationInput.current?.value);
     const { changes: bomChanges, error: bomErr } = draftsToEcoBomChanges(newEcoBomChanges);
     if (bomErr) {
       pushToast({ tone: "error", title: bomErr });
       return;
     }
-    const routingChanges = draftsToEcoRoutingChanges(newEcoRoutingChanges);
+    const { changes: routingChanges, error: routingErr } = draftsToEcoRoutingChanges(newEcoRoutingChanges);
+    if (routingErr) {
+      pushToast({ tone: "error", title: routingErr });
+      return;
+    }
     setSavingEco(true);
     try {
       const created = await bomcadApi.createEco(activeTenant, {
@@ -1265,10 +1242,10 @@ export function ChangesEcoView() {
         to_rev: toRev.trim() || "B",
         title,
         reason: newEcoReason.trim() || undefined,
-        process_kind: processKind,
+        process_kind: process.value,
         before_file_id: beforeFileId || undefined,
         after_file_id: afterFileId || undefined,
-        affected_op_seq: Number(affectedOpSeq) || undefined,
+        affected_op_seq: operation?.op_seq,
         lane: newEcoLane || undefined,
         workflow_id: newEcoWorkflowId || undefined,
         priority: newEcoPriority || undefined,
@@ -1466,7 +1443,7 @@ export function ChangesEcoView() {
           type="button"
           className="btn"
           data-testid={`${testPrefix}-add-routing-change-btn`}
-          onClick={() => setDrafts((prev) => [...prev, emptyRoutingRedlineDraft((prev.length + 1) * 10)])}
+          onClick={() => setDrafts((prev) => [...prev, { action: "update", seq: "" }])}
         >
           <Plus size={12} />
           <span>Add Routing Change</span>
@@ -1496,11 +1473,13 @@ export function ChangesEcoView() {
                   <label>Action</label>
                   <select
                     className="select"
+                    autoFocus
+                    aria-label={`Routing change ${idx + 1} action`}
                     value={row.action}
                     onChange={(e) =>
                       setDrafts((prev) =>
                         prev.map((d, i) =>
-                          i === idx ? { ...d, action: e.target.value as RoutingRedlineDraft["action"] } : d,
+                          i === idx ? { ...d, action: e.target.value } : d,
                         ),
                       )
                     }
@@ -1511,10 +1490,13 @@ export function ChangesEcoView() {
                   </select>
                 </div>
                 <div className="field">
-                  <label>Op Seq</label>
+                  <label>Op No.</label>
                   <input
                     type="number"
                     className="input mono num"
+                    aria-label={`Routing change ${idx + 1} operation number`}
+                    min={1}
+                    required
                     value={row.seq}
                     onChange={(e) =>
                       setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, seq: e.target.value } : d)))
@@ -1526,7 +1508,7 @@ export function ChangesEcoView() {
                   <input
                     className="input"
                     placeholder="e.g. Finish Mill Boss"
-                    value={row.op_name}
+                    value={row.op_name ?? ""}
                     disabled={row.action === "remove"}
                     onChange={(e) =>
                       setDrafts((prev) => prev.map((d, i) => (i === idx ? { ...d, op_name: e.target.value } : d)))
@@ -1549,7 +1531,7 @@ export function ChangesEcoView() {
                     <input
                       className="input mono"
                       placeholder="WC-VF4"
-                      value={row.work_center}
+                      value={row.work_center ?? ""}
                       onChange={(e) =>
                         setDrafts((prev) =>
                           prev.map((d, i) => (i === idx ? { ...d, work_center: e.target.value } : d)),
@@ -1561,7 +1543,7 @@ export function ChangesEcoView() {
                     <label>Setup (m)</label>
                     <input
                       className="input mono num"
-                      value={row.setup_min}
+                      value={row.setup_min ?? ""}
                       onChange={(e) =>
                         setDrafts((prev) =>
                           prev.map((d, i) => (i === idx ? { ...d, setup_min: e.target.value } : d)),
@@ -1573,7 +1555,7 @@ export function ChangesEcoView() {
                     <label>Run (m/ea)</label>
                     <input
                       className="input mono num"
-                      value={row.run_min_per_unit}
+                      value={row.run_min_per_unit ?? ""}
                       onChange={(e) =>
                         setDrafts((prev) =>
                           prev.map((d, i) => (i === idx ? { ...d, run_min_per_unit: e.target.value } : d)),
@@ -1586,7 +1568,7 @@ export function ChangesEcoView() {
                     <input
                       className="input"
                       placeholder="Fixture / tooling note"
-                      value={row.instructions}
+                      value={row.instructions ?? ""}
                       onChange={(e) =>
                         setDrafts((prev) =>
                           prev.map((d, i) => (i === idx ? { ...d, instructions: e.target.value } : d)),
@@ -1661,6 +1643,7 @@ export function ChangesEcoView() {
                   <select
                     className="select"
                     aria-label={`BOM redline ${idx + 1} action`}
+                    autoFocus
                     value={row.action}
                     onChange={(e) =>
                       setDrafts((prev) =>
@@ -1681,7 +1664,7 @@ export function ChangesEcoView() {
                   <input
                     className="input mono"
                     list="eco-part-options"
-                    placeholder="e.g. PRT-BRG-6004"
+                    aria-label={row.action === "replace_part" ? "Old Part ID" : "Component Part ID"}
                     value={row.part_id}
                     onChange={(e) =>
                       setDrafts((prev) =>
@@ -1707,6 +1690,7 @@ export function ChangesEcoView() {
                     <input
                       className="input mono"
                       list="eco-part-options"
+                      aria-label="Replacement Part ID"
                       placeholder="New component part ID"
                       value={row.replacement_part_id}
                       onChange={(e) =>
@@ -2258,7 +2242,7 @@ export function ChangesEcoView() {
                           </td>
                           <td className="mono" data-label="Work in process">
                             {wo.qtyPastOp !== undefined
-                              ? `Op ${wo.affectedOpSeq ?? "—"}: ${wo.qtyPastOp} past, ${wo.qtyUnstarted ?? "0"} not started`
+                              ? `${wo.affectedOpSeq ? `Op ${wo.affectedOpSeq} · ` : ""}${wo.qtyPastOp} past, ${wo.qtyUnstarted ?? "0"} not started`
                               : "Whole order"}
                           </td>
                           <td className="align-right mono num" data-label="Scrap / rework">
@@ -2626,31 +2610,33 @@ export function ChangesEcoView() {
         }
       >
         <div className="form-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <label className="form-field">
-            <span>ECO ID</span>
-            <input
-              className="input mono"
-              value={ecoId}
-              onChange={(e) => setEcoId(e.target.value)}
-              placeholder="ECO-2026-10"
-            />
-          </label>
-          <label className="form-field">
-            <span>Part ID</span>
-            <input
-              className="input mono"
-              list="eco-part-options"
-              value={partId}
-              onChange={(e) => setPartId(e.target.value)}
-            />
-            <datalist id="eco-part-options">
-              {liveItems.map((it) => (
-                <option key={it.id} value={it.id}>
-                  {it.name}
-                </option>
-              ))}
-            </datalist>
-          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 190px), 1fr))", gap: 10 }}>
+            <label className="form-field">
+              <span>ECO ID</span>
+              <input
+                className="input mono"
+                value={ecoId}
+                onChange={(e) => setEcoId(e.target.value)}
+                placeholder="ECO-2026-10"
+              />
+            </label>
+            <label className="form-field">
+              <span>Part ID</span>
+              <input
+                className="input mono"
+                list="eco-part-options"
+                value={partId}
+                onChange={(e) => setPartId(e.target.value)}
+              />
+            </label>
+          </div>
+          <datalist id="eco-part-options">
+            {liveItems.map((it) => (
+              <option key={it.id} value={it.id}>
+                {it.name}
+              </option>
+            ))}
+          </datalist>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <label className="form-field">
               <span>From Revision</span>
@@ -2752,20 +2738,19 @@ export function ChangesEcoView() {
                 onChange={(e) => setNewEcoAssignee(e.target.value)}
               />
             </label>
+            <EcoProcessField key={partId} inputRef={processInput} required />
+          </div>
+          {partOperations.length > 0 && (
             <label className="form-field">
-              <span>Manufacturing Process</span>
-              <select
-                className="select"
-                value={processKind}
-                onChange={(e) =>
-                  setProcessKind(e.target.value as "subtractive_cnc" | "additive_fff")
-                }
-              >
-                <option value="subtractive_cnc">CNC Machining</option>
-                <option value="additive_fff">3D Printing</option>
+              <span>Affected Operation (optional)</span>
+              <select key={`${partId}:${fromRev}`} ref={operationInput} className="select" defaultValue="">
+                <option value="">No specific operation</option>
+                {partOperations.map((op) => (
+                  <option key={op.op_seq} value={op.op_seq}>Op {op.op_seq} · {op.name}</option>
+                ))}
               </select>
             </label>
-          </div>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <label className="form-field">
               <span>Before File (Rev {fromRev.trim() || "from"})</span>

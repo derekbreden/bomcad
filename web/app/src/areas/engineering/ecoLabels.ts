@@ -48,12 +48,32 @@ export function ecoStatusBadgeClass(raw?: string): string {
   return "badge-amber";
 }
 
-export function formatProcessKind(raw?: string): string {
+export const ECO_PROCESS_LABELS = {
+  assembly: "Assembly",
+  subtractive_cnc: "CNC Machining",
+  additive_fff: "3D Printing",
+};
+
+export function ecoProcessKey(raw?: string): keyof typeof ECO_PROCESS_LABELS | undefined {
   const key = (raw ?? "").trim().toLowerCase();
-  if (key === "subtractive_cnc" || key === "subtractive") return "CNC Machining";
-  if (key === "additive_fff" || key === "additive_print" || key === "additive") return "3D Printing";
-  if (!key) return "CNC Machining";
+  if (key === "assembly" || key === "assy") return "assembly";
+  if (["subtractive_cnc", "subtractive", "cnc", "machining"].includes(key)) return "subtractive_cnc";
+  if (["additive_fff", "additive_print", "additive", "fff", "3d_print", "print"].includes(key)) return "additive_fff";
+}
+
+export function formatProcessKind(raw?: string): string {
+  const process = ecoProcessKey(raw);
+  if (process) return ECO_PROCESS_LABELS[process];
+  const key = (raw ?? "").trim().toLowerCase();
+  if (!key) return "Not specified";
   return key.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function ecoProcessSummary(eco: EcoRecordDto): string {
+  return [
+    eco.process_kind?.trim() && formatProcessKind(eco.process_kind),
+    eco.affected_op_seq ? `Op ${eco.affected_op_seq}` : "",
+  ].filter(Boolean).join(" · ");
 }
 
 export function formatBomChangeBadge(ch: EcoBomChangeDto): { label: string; badgeClass: string } {
