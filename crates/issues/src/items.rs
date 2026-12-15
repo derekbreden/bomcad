@@ -10,7 +10,7 @@ use crate::engine::{
     validate_non_empty, validate_optional_points,
 };
 use crate::model::{
-    CreateIssueRequest, IssueDetail, IssueFilter, IssuePage, IssueType, SprintState,
+    CreateIssueRequest, Issue, IssueDetail, IssueFilter, IssuePage, IssueType, SprintState,
     StatusCategory, TransitionIssueRequest, UpdateIssueRequest,
 };
 use crate::query::compile_filter;
@@ -142,12 +142,23 @@ impl IssueEngine {
             let initial = initial_status(&project.workflow)?;
             let parent_key = clean_optional(req.parent_key.as_deref())
                 .map(|s| s.to_ascii_uppercase());
-            validate_parent_assignment(tx, actor, None, req.issue_type, parent_key.as_deref())?;
-
-            let sprint_id = clean_optional(req.sprint_id.as_deref());
-            if let Some(ref sid) = sprint_id {
-                validate_sprint_assignment(tx, &project.key, sid)?;
-            }
+            let parent = validate_parent_assignment(tx, actor, None, req.issue_type, parent_key.as_deref())?;
+            let sprint_id = if let Some(selection) = req.sprint_id {
+                let selected = clean_optional(selection.as_deref());
+                if let Some(id) = &selected {
+                    validate_sprint_assignment(tx, &project.key, id)?;
+                }
+                selected
+            } else if req.issue_type == IssueType::Subtask {
+                parent.filter(|p| p.project_key == project.key)
+                    .and_then(|p| p.sprint_id)
+                    .map(|id| load_sprint(tx, &project.key, &id))
+                    .transpose()?
+                    .filter(|s| s.state != SprintState::Completed)
+                    .map(|s| s.id)
+            } else {
+                None
+            };
 
             let number = project.next_issue_number;
             let issue_key = format!("{}-{number}", project.key);
@@ -713,14 +724,14 @@ fn validate_parent_assignment(
     self_key: Option<&str>,
     issue_type: IssueType,
     parent_key: Option<&str>,
-) -> ErpResult<()> {
+) -> ErpResult<Option<Issue>> {
     let Some(parent_key) = parent_key else {
         if issue_type == IssueType::Subtask {
             return Err(ErpError::Validation(
                 "subtask issues require a parent_key".into(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     };
 
     if self_key == Some(parent_key) {
@@ -743,7 +754,7 @@ fn validate_parent_assignment(
     }
 
     if let Some(me) = self_key {
-        let mut cursor = parent.parent_key;
+        let mut cursor = parent.parent_key.clone();
         let mut hops = 0usize;
         while let Some(ancestor_key) = cursor {
             if ancestor_key == me {
@@ -762,5 +773,5 @@ fn validate_parent_assignment(
             cursor = ancestor.parent_key;
         }
     }
-    Ok(())
+    Ok(Some(parent))
 }

@@ -7,6 +7,7 @@ import { ToastStack } from "../../components/ToastStack";
 import type { AuthMeResponse } from "../../api/client";
 import type {
   BoardView,
+  CreateIssueRequest,
   IssueDetail,
   IssueProject,
   IssueRecord,
@@ -440,6 +441,38 @@ describe("Ticket board", () => {
     expect(requests.filter((r) => r.method === "POST").map((r) => r.body)).toEqual([
       { expected_version: 4, action: "Decline purchase", resolution: null, comment: "Repair the existing lift." },
     ]);
+  });
+
+  it("includes a drawer subtask in both its parent’s board and a search for that sprint", async () => {
+    const { issues } = browserWork();
+    const requests = mockIssuesFetch(async ({ method, path, search, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp((await issues.listProjects(TENANT)).filter((p) => p.key === "APP"));
+      if (path.endsWith("/board")) return jsonResp(await issues.getBoard(TENANT, "APP"));
+      if (path.endsWith("/sprints")) return jsonResp(await issues.listSprints(TENANT, "APP"));
+      if (path.endsWith("/issues/APP-4")) return jsonResp(await issues.getIssue(TENANT, "APP-4"));
+      if (path.endsWith("/issues")) {
+        if (method === "POST") return jsonResp(await issues.createIssue(TENANT, body as CreateIssueRequest), 201);
+        const params = new URLSearchParams(search);
+        return jsonResp(await issues.listIssues(TENANT, { project_key: "APP", query: params.get("query") ?? "" }));
+      }
+      return jsonResp({});
+    });
+    renderLiveIssues();
+    fireEvent.click(await screen.findByTestId("issue-card-APP-4"));
+    const drawer = within(await screen.findByTestId("issue-detail-drawer"));
+    fireEvent.click(await drawer.findByRole("button", { name: "Add subtask" }));
+    fireEvent.change(drawer.getByPlaceholderText("Subtask title..."), { target: { value: "Retry on Android" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Add" }));
+    await drawer.findByText("Retry on Android");
+    fireEvent.click(drawer.getByRole("button", { name: "Close" }));
+    expect(await screen.findByTestId("issue-card-APP-11")).toHaveTextContent("Retry on Android");
+    fireEvent.click(screen.getByTestId("issues-tab-list"));
+    fireEvent.click(screen.getByTestId("issues-query-help-btn"));
+    const query = 'sprint = "Friday release"';
+    fireEvent.click(screen.getByRole("button", { name: query }));
+    expect(await screen.findByText("8 matching tickets")).toBeInTheDocument();
+    expect(screen.getByText("Retry on Android")).toBeInTheDocument();
+    expect(requests.some((r) => new URLSearchParams(r.search).get("query") === query)).toBe(true);
   });
 
   it("opens the blocker instead of moving a waiting card and offers a clean address when copying fails", async () => {

@@ -29,7 +29,7 @@ pub struct CompiledIssueQuery {
 /// - `priority = high`, `priority >= high`, `priority <= medium`, `priority != lowest`
 /// - `assignee = alice`, `assignee = unassigned` (or `empty`), `assignee != unassigned`
 /// - `reporter = bob`
-/// - `sprint = <id>`, `sprint = backlog` (or `empty`), `sprint != backlog`
+/// - `sprint = "Friday release"`, `sprint = <id>`, `sprint = backlog` (or `empty`), `sprint != backlog`
 /// - `label = eco-blocker`, `label != eco-blocker`
 /// - `component = hydraulics`, `component != hydraulics`
 /// - `parent = ENG-1`, `parent != ENG-1`
@@ -417,7 +417,13 @@ fn compile_clause(
                     "i.sprint_id IS NOT NULL".into()
                 });
             } else {
-                push_text_cmp("i.sprint_id", sql_op, raw_value.to_string(), clauses, params);
+                let test = if sql_op == "=" { "EXISTS" } else { "NOT EXISTS" };
+                clauses.push(format!(
+                    "{test} (SELECT 1 FROM issues_sprints s
+                     WHERE s.id = i.sprint_id AND s.project_key = i.project_key
+                       AND (s.id = ? OR s.name = ? COLLATE NOCASE))"
+                ));
+                params.extend([SqlValue::Text(raw_value.into()), SqlValue::Text(raw_value.into())]);
             }
         }
         "parent" => {

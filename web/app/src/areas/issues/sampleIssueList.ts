@@ -1,4 +1,4 @@
-import type { IssueDetail, IssueFilterParams, IssueRecord } from "../../api/issuesClient";
+import type { IssueDetail, IssueFilterParams, IssueRecord, IssueSprint } from "../../api/issuesClient";
 import { PRIORITY_OPTIONS } from "./issueLabels";
 
 function searchText({ issue }: IssueDetail) {
@@ -26,12 +26,12 @@ function matches(detail: IssueDetail, f: IssueFilterParams, today: string) {
 
 const rank = (priority: string) => PRIORITY_OPTIONS.findIndex((option) => option === priority);
 
-function condition(raw: string) {
-  const clause = raw.match(/^(\w+)\s*(=|!=|>=|<=|~)\s*(?:"([^"]+)"|'([^']+)'|(\S+))$/);
+function condition(raw: string, sprints: IssueSprint[]) {
+  const clause = raw.match(/^(\w+)\s*(=|!=|>=|<=|~)\s*(?:"((?:[^"\\]|\\.)+)"|'((?:[^'\\]|\\.)+)'|(\S+))$/);
   if (!clause) throw new Error("Check the query syntax or choose a filter.");
   const field = clause[1].toLowerCase();
   const op = clause[2];
-  const value = clause[3] ?? clause[4] ?? clause[5];
+  const value = clause[5] ?? (clause[3] ?? clause[4]).replace(/\\(.)/g, "$1");
   const match = value.toLowerCase();
   const checks: Record<string, (d: IssueDetail) => boolean> = {
     project: ({ issue }) => issue.project_key === value.toUpperCase(),
@@ -41,7 +41,10 @@ function condition(raw: string) {
     category: ({ issue }) => issue.status_category === match,
     priority: ({ issue }) => op === ">=" ? rank(issue.priority) <= rank(match) : op === "<=" ? rank(issue.priority) >= rank(match) : issue.priority === match,
     assignee: ({ issue }) => (issue.assignee_id?.toLowerCase() ?? "empty") === (match === "unassigned" ? "empty" : match),
-    sprint: ({ issue }) => (issue.sprint_id ?? "empty") === (match === "backlog" ? "empty" : value),
+    sprint: ({ issue }) => match === "backlog" || match === "empty"
+      ? !issue.sprint_id
+      : sprints.some((s) => s.project_key === issue.project_key && s.id === issue.sprint_id &&
+          (s.id === value || s.name.toLowerCase() === match)),
     label: ({ issue }) => issue.labels.includes(value),
     component: ({ issue }) => issue.components.includes(value),
     reporter: ({ issue }) => issue.reporter_id === value,
@@ -76,10 +79,23 @@ function sorter(term: string) {
   return (a: IssueRecord, b: IssueRecord) => direction * compare(a, b);
 }
 
-export function listSampleIssues(details: IssueDetail[], today: string, filter: IssueFilterParams = {}) {
+function parseQuery(query: string, sprints: IssueSprint[]) {
+  const checks: Array<(ticket: IssueDetail) => boolean> = [];
+  let start = 0;
+  for (const token of query.matchAll(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(\s+AND\s+)|(\bORDER\s+BY\s+)/gi)) {
+    if (!token[1] && !token[2]) continue;
+    const term = query.slice(start, token.index).trim();
+    if (term) checks.push(condition(term, sprints));
+    start = token.index + token[0].length;
+    if (token[2]) return { checks, order: query.slice(start) };
+  }
+  if (query) checks.push(condition(query.slice(start).trim(), sprints));
+  return { checks, order: "" };
+}
+
+export function listSampleIssues(details: IssueDetail[], sprints: IssueSprint[], today: string, filter: IssueFilterParams = {}) {
   const { query = "", offset = 0, limit = 100 } = filter;
-  const [conditions, order] = query.trim().split(/\s*\bORDER\s+BY\s+/i);
-  const checks = conditions ? conditions.split(/\s+AND\s+/i).map(condition) : [];
+  const { checks, order } = parseQuery(query.trim(), sprints);
   const items = details.filter((detail) => matches(detail, filter, today) && checks.every((test) => test(detail))).map((d) => d.issue);
   if (order) {
     const sorters = order.split(",").map(sorter);

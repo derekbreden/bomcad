@@ -290,3 +290,79 @@ fn actions_are_unambiguous_in_every_preset_and_request() {
             .is_err()
     );
 }
+
+#[test]
+fn subtask_scheduling_and_name_queries_follow_the_project_board() {
+    let db = TenantDb::open_in_memory().unwrap();
+    let user = actor("Pat", Role::Engineer);
+    Tickets::create_project(
+        &db,
+        &user,
+        request(json!({
+            "key":"APP","name":"Crew mobile app","company":"US01",
+            "workflow_preset":"software","board_kind":"scrum"
+        })),
+    )
+    .unwrap();
+    let sprint = |name: &str| {
+        Tickets::create_sprint(&db, &user, "APP", request(json!({"name":name}))).unwrap()
+    };
+    let friday = sprint("Friday release");
+    let later = sprint("Repair and review");
+    Tickets::start_sprint(&db, &user, "APP", &friday.id).unwrap();
+    let create = |body| {
+        Tickets::create_issue(&db, &user, request(body))
+            .unwrap()
+            .issue
+    };
+    let parent =
+        create(json!({"project_key":"APP","title":"Verify retries","sprint_id":friday.id}));
+    let child = |title: &str| json!({"project_key":"APP","issue_type":"subtask","parent_key":parent.key,"title":title});
+    for platform in ["Android", "iOS"] {
+        assert_eq!(create(child(platform)).sprint_id.as_ref(), Some(&friday.id));
+    }
+    let mut deferred = child("Tablet");
+    deferred["sprint_id"] = Value::Null;
+    assert!(create(deferred.clone()).sprint_id.is_none());
+    deferred["sprint_id"] = json!(later.id);
+    assert_eq!(create(deferred).sprint_id.as_ref(), Some(&later.id));
+    let count = |query: &str| {
+        Tickets::list_issues(
+            &db,
+            &user,
+            &IssueFilter {
+                project_key: Some("APP".into()),
+                query: Some(query.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .total
+    };
+    assert_eq!(count(r#"sprint = "Friday release""#), 3);
+    assert_eq!(count(r#"sprint = "FRIDAY RELEASE" AND type = subtask"#), 2);
+    assert_eq!(count(&format!("sprint = {}", friday.id)), 3);
+    assert_eq!(count(r#"sprint != "Friday release""#), 2);
+    assert_eq!(count(r#"sprint = "Repair and review""#), 1);
+    assert_eq!(count("sprint = backlog"), 1);
+    let board = Tickets::board_view(&db, &user, "APP", None).unwrap();
+    assert_eq!(
+        board
+            .columns
+            .iter()
+            .map(|col| col.issues.len())
+            .sum::<usize>(),
+        3
+    );
+    Tickets::transition_issue(
+        &db,
+        &user,
+        &parent.key,
+        request(json!({
+            "expected_version":parent.version,"action":"Resolve","resolution":"fixed"
+        })),
+    )
+    .unwrap();
+    Tickets::complete_sprint(&db, &user, "APP", &friday.id, Default::default()).unwrap();
+    assert!(create(child("Late finding")).sprint_id.is_none());
+}

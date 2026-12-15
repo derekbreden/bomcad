@@ -719,8 +719,13 @@ pub struct CreateIssueRequest {
     pub assignee_id: Option<String>,
     #[serde(default)]
     pub parent_key: Option<String>,
-    #[serde(default)]
-    pub sprint_id: Option<String>,
+    /// A subtask inherits its parent's open sprint when omitted. An explicit null selects the backlog.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub sprint_id: Option<Option<String>>,
     #[serde(default)]
     pub story_points: Option<u32>,
     #[serde(default)]

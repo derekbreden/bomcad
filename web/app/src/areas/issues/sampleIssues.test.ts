@@ -31,6 +31,36 @@ describe("Tickets trial", () => {
     expect(await issues.getMetrics(tenant, "APP")).toMatchObject({ total_issues: 10, open_issues: 8, done_issues: 2 });
   });
 
+  it("schedules both verification subtasks in Friday release and finds them by the sprint shown on the board", async () => {
+    const { issues } = sampleIssues("2026-12-15");
+    const board = () => issues.getBoard(tenant, "APP");
+    const { active_sprint, planned_sprints } = await board();
+    const child = (title: string, sprint_id?: string | null) => issues.createIssue(tenant, {
+      project_key: "APP", issue_type: "subtask", parent_key: "APP-4", title, sprint_id,
+    });
+    await child("iOS retries");
+    await child("Android retries");
+    const friday = await board();
+    expect(friday.backlog_count).toBe(2);
+    expect(friday.columns.flatMap((column) => column.issues)).toHaveLength(9);
+    const search = (query: string) => issues.listIssues(tenant, { project_key: "APP", query });
+    expect((await search('sprint = "Friday release"')).total).toBe(9);
+    expect((await search('sprint = "FRIDAY RELEASE" AND type = subtask ORDER BY key')).items.map((i) => i.key)).toEqual(["APP-11", "APP-12"]);
+    expect((await search("sprint = " + active_sprint!.id)).total).toBe(9);
+    expect((await search('sprint != "Friday release"')).total).toBe(3);
+    expect((await child("Backlog", null)).issue.sprint_id).toBeNull();
+    expect((await child("Tablet", planned_sprints[0].id)).issue.sprint_id).toBe(planned_sprints[0].id);
+    const other = await issues.createSprint(tenant, "APP", { name: 'Repair and review "mobile"' });
+    await child("Refactor", other.id);
+    expect((await search("sprint = " + JSON.stringify(other.name))).total).toBe(1);
+    const done = await issues.getIssue(tenant, "APP-6");
+    await issues.completeSprint(tenant, "APP", active_sprint!.id);
+    const later = await issues.createIssue(tenant, {
+      project_key: "APP", issue_type: "subtask", parent_key: done.issue.key, title: "Later finding",
+    });
+    expect(later.issue.sprint_id).toBeNull();
+  });
+
   it("moves a teammate’s work and calculates what ships and what rolls over", async () => {
     const { issues } = sampleIssues("2026-12-19");
     const project = await issues.getBoard(tenant, "APP");

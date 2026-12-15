@@ -448,7 +448,7 @@ function BacklogGroup({
           {goal && <span title={goal} style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", overflowWrap: "anywhere", minWidth: 0, flex: "1 1 200px" }}>{goal}</span>}
           {dateRange && <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-secondary)", whiteSpace: "nowrap", flexShrink: 0 }}>{dateRange}</span>}
           <span className="num" style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
-            {countOf(issues.length, "issue")}{totalPts > 0 ? ` · ${totalPts} pts` : ""}
+            {countOf(issues.length, "ticket")}{totalPts > 0 ? ` · ${totalPts} pts` : ""}
           </span>
         </div>
         <div style={S.row}>
@@ -824,6 +824,7 @@ function TicketBoard() {
   const board = boardQuery.data;
   const sprints = sprintsQuery.data ?? [];
   const activeSprint = board?.active_sprint ?? sprints.find((s) => s.state === "active") ?? null;
+  const queryExamples = activeSprint ? [`sprint = ${JSON.stringify(activeSprint.name)}`, ...QUERY_EXAMPLES] : QUERY_EXAMPLES;
   const plannedSprints = useMemo(() => sprints.filter((s) => s.state === "planned"), [sprints]);
   const movableSprints = useMemo(() => [...(activeSprint ? [activeSprint] : []), ...plannedSprints], [activeSprint, plannedSprints]);
 
@@ -1117,7 +1118,7 @@ function TicketBoard() {
               <div style={S.helpBox}>
                 <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>Query syntax examples (click to apply)</div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {QUERY_EXAMPLES.map((example) => (
+                  {queryExamples.map((example) => (
                     <button key={example} type="button" className="filter-chip mono" style={{ height: 24, fontSize: 11 }} onClick={() => { setSearchInput(example); setQueryHelpOpen(false); }}>{example}</button>
                   ))}
                 </div>
@@ -1208,8 +1209,8 @@ function TicketBoard() {
           <div className="table-footer">
             <span>
               {hasActiveListFilters
-                ? `${sortedListIssues.length} matching ${sortedListIssues.length === 1 ? "issue" : "issues"}`
-                : `Showing ${sortedListIssues.length} of ${countOf(issuesQuery.data?.total ?? sortedListIssues.length, "issue")}`}
+                ? `${sortedListIssues.length} matching ${sortedListIssues.length === 1 ? "ticket" : "tickets"}`
+                : `Showing ${sortedListIssues.length} of ${countOf(issuesQuery.data?.total ?? sortedListIssues.length, "ticket")}`}
             </span>
           </div></>}
 

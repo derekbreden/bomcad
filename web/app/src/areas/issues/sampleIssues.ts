@@ -154,6 +154,10 @@ export function sampleIssues(today: string) {
       },
       links: [], activity: [], comments: [], attachments: [], children: [], allowed_transitions: [],
     };
+    if (input.issue_type === "subtask" && input.parent_key && input.sprint_id === undefined) {
+      const parent = find(input.parent_key).issue;
+      detail.issue.sprint_id = projectSprints(project.key).find((s) => s.id === parent.sprint_id && s.state !== "completed")?.id ?? null;
+    }
     validate(detail.issue);
     activity(detail, "created");
     setStatus(detail, status ?? project.workflow.statuses.find((s) => s.is_initial)!.key);
@@ -269,7 +273,7 @@ export function sampleIssues(today: string) {
         sprint_velocity: structuredClone(velocity.get(key) ?? []),
       };
     },
-    listIssues: async (_, filter) => listSampleIssues(details, today, filter),
+    listIssues: async (_, filter) => listSampleIssues(details, sprints, today, filter),
     getIssue: async (_, key) => read(find(key)),
     createIssue: async (_, input) => read(addIssue(input)),
     updateIssue: async (_, key, { expected_version, add_logged_minutes = 0, ...patch }) => {
