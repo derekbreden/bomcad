@@ -62,9 +62,9 @@ nobody chose for them.
   reader but not the history, has room to choose.
 - **Adding is easier than leaving out.** With no limit, every capability gets a section and every
   section stays. Choosing means deciding what a person does not see yet.
-- **Grading your own work.** A reviewer told what was fixed checks the fixes. A reviewer who shares
-  the builders' model shares their taste. A reader is blind only when they get the product and the
-  person, and nothing about the work.
+- **Grading your own work.** A reviewer told what was fixed checks the fixes. Start each reader
+  in a fresh session. Give them only the materials for their read. Readers can use the same model
+  family as builders. Keep the builders' context and other readers' reports out of the session.
 - **The tour.** A reader shown screens someone else picked judges the picking. Agent-speak and dead
   ends live on the screens nobody thought to capture.
 - **Correctness feels like progress.** Ledger, permission and planning defects are real and easy to
@@ -89,9 +89,9 @@ version or a name only the builders would use. It passes empty.
 
 **The craft read.** Hand a reader rendered screens of the site and the app, wide and phone, light and
 dark, empty and full, beside Stripe, Mercury and Things 3. Tell them nothing about what changed or
-what to look for, and choose a reader from a different model family than the builders. Ask where the
-eye lands first, what they would remove, what looks stacked from a kit rather than placed, and which
-screen they would not ship. It passes when they would remove nothing and ship every screen.
+what to look for. Ask where the eye lands first, what they would remove, what looks stacked from
+a kit rather than placed, and which screen they would not ship. It passes when they would remove
+nothing and ship every screen.
 
 **The counts.** Horizontal overflow, clipped text, raw identifiers and codes, `NaN`, `-$0.00`,
 broken images, console errors and failed requests, at every width and theme. Counts find symptoms

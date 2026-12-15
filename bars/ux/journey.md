@@ -10,8 +10,9 @@ The reader drives a browser themselves and goes where that person would go. Scre
 someone else are a tour, and a tour judges the choosing. Every finding comes with a screenshot of
 where it happened.
 
-Use at least one reader for each person, each in a session of its own. Readers share nothing with
-the builders: not a session, not a history, not a model family.
+Use at least one reader for each person. Give each a fresh session, browser profile and company.
+Readers can use the builders' model family. Keep each reader's history separate from the builders
+and from every other reader.
 
 ## The journey
 
