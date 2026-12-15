@@ -3728,6 +3728,7 @@ textarea {
   flex-direction: column;
 }
 
+bomcad-viewer.local-preview::part(info),
 .viewport-stage bomcad-viewer::part(toolbar),
 .viewport-stage bomcad-viewer::part(info) {
   display: none !important;

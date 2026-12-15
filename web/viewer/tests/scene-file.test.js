@@ -190,6 +190,17 @@ test("a plain GLB is carried from metres, +Y up into millimetres, +Z up", () => 
   assert.deepEqual([...scene.solids[0].positions].map((v) => Math.round(v * 1e4) / 1e4), [0, 0, 0, 10, 0, 0, 0, 0, 5]);
 });
 
+test("the bracket GLB uses unscaled CAD millimetres, with the source intact for reopening", () => {
+  const bytes = fs.readFileSync(new URL("../../../examples/bracket/bracket.glb", import.meta.url));
+  const width = inputUnit => {
+    const solids = decodeSceneFile(bytes, { inputUnit }).solids;
+    const xs = solids.flatMap(solid => Array.from(solid.positions.filter((_, i) => i % 3 === 0)));
+    return Math.round(Math.max(...xs) - Math.min(...xs));
+  };
+  assert.equal(width("mm"), 120);
+  assert.equal(width(), 120000);
+});
+
 test("refuses a GLB that requires an extension", () => {
   const bytes = bomcadGlb({});
   const text = new TextDecoder().decode(bytes.subarray(20, 20 + new DataView(bytes.buffer).getUint32(12, true)));
@@ -237,6 +248,8 @@ test("binary STL decodes, names its solid by stem, and welds shared corners", ()
   const bytes = new Uint8Array(fs.readFileSync(new URL("../../../examples/pump-mount/cad/bracket.stl", import.meta.url)));
   const decoded = decodeSceneFile(bytes, { name: "cad/bracket.stl" });
   assert.equal(decoded.format, "stl");
+  const inches = decodeSceneFile(bytes, { name: "bracket.stl", inputUnit: "in" });
+  assert.deepEqual(inches.solids[0].positions, decoded.solids[0].positions.map(value => value * 25.4));
   assert.equal(decoded.solids.length, 1);
   assert.equal(decoded.solids[0].name, "bracket");
   assert.equal(triangleCount(decoded.solids), (bytes.length - 84) / 50);

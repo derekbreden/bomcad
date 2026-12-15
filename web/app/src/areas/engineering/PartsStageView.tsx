@@ -1,3 +1,5 @@
+import { boundsDimensionsMm, formatStudioDims } from "./dimensions";
+import { ModelPreview, previewFormats } from "./ModelPreview";
 import { inBrowserSample } from "../../lib/browserSample";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -370,14 +372,6 @@ function findCadFileForPart(
   return null;
 }
 
-function formatStudioDims(dimsMm: [number, number, number] | null, unit: "in" | "mm"): string {
-  if (!dimsMm) return "—";
-  if (unit === "mm") {
-    return `${dimsMm[0].toFixed(1)} × ${dimsMm[1].toFixed(1)} × ${dimsMm[2].toFixed(1)}`;
-  }
-  return `${(dimsMm[0] / 25.4).toFixed(2)} × ${(dimsMm[1] / 25.4).toFixed(2)} × ${(dimsMm[2] / 25.4).toFixed(2)}`;
-}
-
 function formatStudioMass(
   volumeCm3: number | null,
   densityGcm3: number | null,
@@ -468,16 +462,6 @@ function formatPickKindLabel(kind?: string): string {
     default:
       return kind ? formatEnumLabel(kind) : "Surface pick";
   }
-}
-
-function boundsDimensionsMm(bounds?: BomcadViewerBounds): [number, number, number] | null {
-  if (!bounds) return null;
-  const dx = Math.abs(bounds.max[0] - bounds.min[0]);
-  const dy = Math.abs(bounds.max[1] - bounds.min[1]);
-  const dz = Math.abs(bounds.max[2] - bounds.min[2]);
-  if (![dx, dy, dz].every(Number.isFinite)) return null;
-  if (dx === 0 && dy === 0 && dz === 0) return null;
-  return [dx, dy, dz];
 }
 
 function projectPoint(p: Point3D, yawDeg: number, pitchDeg: number, scale: number, cx: number, cy: number) {
@@ -1072,6 +1056,8 @@ export function PartsStageView() {
   );
   const [viewerPickMode, setViewerPickMode] = useState<"select" | "pick">("select");
   const [frameSignal, setFrameSignal] = useState(0);
+  const [preview, setPreview] = useState<File | null>(null);
+  const openFile = useRef<HTMLInputElement>(null);
   const [localModelBytes, setLocalModelBytes] = useState<Uint8Array | null>(null);
   const [localModelName, setLocalModelName] = useState<string>("");
   const [remoteModelFileId, setRemoteModelFileId] = useState<string | null>(null);
@@ -1676,6 +1662,10 @@ export function PartsStageView() {
 
   const handleUploadCadFile = async (file: File | null) => {
     if (!file) return;
+    if (inBrowserSample) {
+      setPreview(file);
+      return;
+    }
     if (isLiveServerConnected && !canEditEng) return;
     setViewerError(null);
     const filename = file.name;
@@ -2663,6 +2653,17 @@ export function PartsStageView() {
           </div>
 
           <div className="studio-bar-right">
+            {inBrowserSample && <>
+              <button type="button" className="btn btn-primary" onClick={() => openFile.current?.click()}>
+                Open model
+              </button>
+              <input type="file" ref={openFile} accept={previewFormats} aria-label="Open a model on this device" hidden
+                onChange={event => {
+                  setPreview(event.target.files?.[0] ?? null);
+                  event.currentTarget.value = "";
+                }} />
+              {preview && <ModelPreview file={preview} theme={theme} onClose={() => setPreview(null)} />}
+            </>}
             {!inBrowserSample && (!isLiveServerConnected || canEditEng) && (
               <label
                 className="btn studio-action"

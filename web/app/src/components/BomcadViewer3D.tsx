@@ -80,7 +80,7 @@ export interface BomcadViewerElement extends HTMLElement {
   readonly pick?: BomcadViewerPickDetail | null;
   loadBytes?: (
     bytes: Uint8Array | ArrayBuffer,
-    options?: { file?: string; name?: string },
+    options?: { file?: string; name?: string; inputUnit?: "mm" | "m" | "in" },
   ) => Promise<void> | void;
   select?: (name: string | null) => void;
   xray?: (names: string[]) => void;
@@ -103,6 +103,7 @@ export interface BomcadViewer3DProps {
   bytes?: Uint8Array | ArrayBuffer | null;
   /** Original filename used for local format detection and pick `file:` label. */
   fileName?: string;
+  inputUnit?: "mm" | "m" | "in";
   /** Interaction mode (`"select"` or `"pick"`). Default `"select"`. */
   mode?: "select" | "pick";
   /** Color theme forwarded to `<bomcad-viewer theme="...">`. */
@@ -324,6 +325,7 @@ export function BomcadViewer3D({
   fileId,
   bytes,
   fileName,
+  inputUnit,
   mode = "select",
   theme = "auto",
   selectedSolid,
@@ -518,7 +520,7 @@ export function BomcadViewer3D({
       if (cancelled || typeof el.loadBytes !== "function") return;
       const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
       const safeName = resolveLoadBytesName(fileName, u8);
-      await el.loadBytes(u8, { name: safeName, file: safeName });
+      await el.loadBytes(u8, { name: safeName, file: safeName, inputUnit });
     };
 
     void load().catch((err: unknown) => {
@@ -530,7 +532,7 @@ export function BomcadViewer3D({
     return () => {
       cancelled = true;
     };
-  }, [bytes, fileName, scriptReady, useLocalBytes, webglReady]);
+  }, [bytes, fileName, inputUnit, scriptReady, useLocalBytes, webglReady]);
 
   // Authenticated binary fetch for `/api/...` CAD model endpoints so Bearer & Tauri sessions work cleanly.
   useEffect(() => {
