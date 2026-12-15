@@ -69,9 +69,13 @@ describe("first run", () => {
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse" } });
     fireEvent.click(screen.getByRole("button", { name: "Create account" }));
     await waitFor(() => {
-      expect(requests.some((r) => r.path === "/api/auth/register" && r.method === "POST")).toBe(true);
-      expect(requests.some((r) => r.path === "/api/auth/login" && r.method === "POST")).toBe(true);
+      const registration = requests.findIndex((r) => r.path === "/api/auth/register" && r.method === "POST");
+      expect(registration).toBeGreaterThanOrEqual(0);
+      const session = requests.slice(registration + 1).map((r) => r.path);
+      expect(session).toContain("/api/auth/me");
+      expect(session).toContain("/api/tenants");
     });
+    expect(requests.some((r) => r.path === "/api/auth/login")).toBe(false);
     expect(requests.find((r) => r.path === "/api/auth/register")?.body).toMatchObject({
       email: "ana@prairiefab.test",
       display_name: "Ana Ortiz",
