@@ -95,6 +95,10 @@ jobs:
           npm ci
           npm run build
 
+      - name: Match the geometry libraries to the Mac target
+        if: runner.os == 'macOS'
+        run: echo "CMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/scripts/ci/mac-target.cmake" >> "$GITHUB_ENV"
+
       - name: Build bomcad release binary
         run: cargo build --release --locked -p bomcad --bin bomcad --target ${{ matrix.target }}
 
@@ -358,6 +362,10 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: Match the geometry libraries to the Mac target
+        if: runner.os == 'macOS'
+        run: echo "CMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/scripts/ci/mac-target.cmake" >> "$GITHUB_ENV"
 
       - name: Build bomcad release binary
         run: cargo build --release --locked -p bomcad --bin bomcad --target ${{ matrix.target }}
