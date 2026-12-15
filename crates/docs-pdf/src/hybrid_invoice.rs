@@ -134,22 +134,17 @@ pub fn render_hybrid_facturx_pdf(
         )
     });
 
-    let profile_badge = format!("PDF/A-3b · {}", options.conformance_level);
-    let xml_badge = format!("XML: {fname}");
+    let profile_badge = format!("E-INVOICE · {}", options.conformance_level);
     let wbs_badge = invoice.wbs_id.as_ref().map(|w| format!("WBS: {w}"));
-    let mut badges: Vec<(&str, BadgeStyle)> = vec![
-        (profile_badge.as_str(), BadgeStyle::Teal),
-        (xml_badge.as_str(), BadgeStyle::Pass),
-    ];
+    let mut badges: Vec<(&str, BadgeStyle)> = vec![(profile_badge.as_str(), BadgeStyle::Teal)];
     if let Some(ref wb) = wbs_badge {
         badges.push((wb.as_str(), BadgeStyle::Neutral));
     }
 
     let subtitle = format!(
-        "Series {} · Folio {} · Company {} · Issued {}",
+        "Series {} · Folio {} · Issued {}",
         invoice.series,
         invoice.folio,
-        invoice.company,
         invoice.issue_datetime.format("%Y-%m-%d")
     );
 

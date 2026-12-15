@@ -82,7 +82,7 @@ pub struct EcoChecklistEntry {
     pub completed_at: Option<String>,
 }
 
-/// Manufacturing & supply-chain blast-radius / impact analysis summary for an ECO.
+/// What an ECO touches in manufacturing and the supply chain.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcoImpactSummary {
     #[serde(default)]
@@ -145,7 +145,7 @@ pub struct EcoPacketSigners {
 }
 
 /// Renders a formal ECO / ECN Release Package PDF covering revision cutover, redline BOM &
-/// routing deltas, blast-radius impact analysis, CCB stage approvals, and checklist verification.
+/// routing deltas, manufacturing and supply-chain impact, CCB stage approvals, and checklist verification.
 pub fn render_eco_release_packet_pdf(data: &EcoReleasePacketDoc) -> PdfResult<Vec<u8>> {
     render_eco_release_packet_pdf_with_signers(data, None)
 }
@@ -392,7 +392,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
         draw_eco_table(&mut doc, &rt_cols, &rt_rows);
     }
 
-    // 3. Impact / Blast-Radius Analysis.
+    // 3. Manufacturing and supply-chain impact.
     let wo_txt = if data.impact.open_work_orders.is_empty() {
         "None".to_string()
     } else {
@@ -434,7 +434,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
     ];
     draw_eco_callout_box(
         &mut doc,
-        "Manufacturing & Supply-Chain Blast-Radius Impact",
+        "Manufacturing & Supply-Chain Impact",
         &impact_lines,
     );
 
