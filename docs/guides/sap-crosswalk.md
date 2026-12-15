@@ -1,12 +1,12 @@
-# SAP S/4HANA & Business One to Bomcad Crosswalk
+# SAP crosswalk
 
-Bomcad uses plain English screen names by default so every department can read the workspace without memorizing transaction codes. Teams migrating from SAP S/4HANA or SAP Business One can turn on **Show SAP transaction codes** anytime from the **top-right user menu** to show familiar codes beside navigation items, quick search (`⌘K`), BOMs, ECOs, pricing, and quality screens.
+Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad. Bomcad names its screens in plain English, and it can show the SAP codes beside them.
 
-## Turning on SAP transaction codes
+## Show the codes in Bomcad
 
-1. Click your initials in the **top-right user menu**.
-2. Turn on **Show SAP transaction codes**.
-3. Press **`⌘K`** (or `Ctrl+K` on Windows) and type any transaction code such as `MD04`, `MM02`, `VA01`, `CS03`, `CC01`, `QA32`, or `FB50` to jump straight to that screen.
+1. Click your initials at the top right.
+2. Turn on **Show SAP transaction codes**. The codes appear beside the screen names, in search, and on the BOM, change, pricing and quality screens.
+3. Press **`⌘K`** (**`Ctrl+K`** on Windows) and type a code, such as `MD04` or `VA01`, to go straight to its screen.
 
 ## Organization, master data & access
 
@@ -15,8 +15,8 @@ Bomcad uses plain English screen names by default so every department can read t
 | Company setup & currencies | `T001` / `OX02` | Company Details (`OADM`) | Top-left workspace switcher & **Books → Overview** |
 | Plants, warehouses & locations | `T001W` / `OX10` | Warehouses (`OWHS`) | **Operations → Master Data** & plant selector |
 | Material master create / edit / display | `MM01` / `MM02` / `MM03` | Item Master Data (`OITM`) | **Operations → Master Data** (`MM02`) & **Engineering → Parts & 3D** |
-| Users, roles & permissions | `SU01` / `PFCG` | Users & Authorizations | **Account & access** in top-right user menu (10 built-in roles) |
-| Audit log & change history | `CDHDR` / `CDPOS` | History Log (`ADOC`) | Activity audit trail inside **Operations → Overview** and **Books → Reports & CPA** |
+| Users, roles & permissions | `SU01` / `PFCG` | Users & Authorizations | **Account & access**, in the menu under your initials (10 roles) |
+| Audit log & change history | `CDHDR` / `CDPOS` | History Log (`ADOC`) | The history on each record: an order's audit trail, a customer's credit history in **Customer 360**, and **Parts & Inventory → Stock Movements** |
 
 ## Engineering, 3D CAD, BOMs & ECOs
 
@@ -61,5 +61,5 @@ Bomcad uses plain English screen names by default so every department can read t
 | Customer invoices & receivables | `VF01` / `FBL5N` | A/R Invoice (`OINV`) | **Books → Money In** |
 | Vendor bills, 3-way match & payables | `MIRO` / `FBL1N` | A/P Invoice (`OPCH`) | **Books → Money Out** |
 | General ledger, P&L, Balance Sheet & CPA export | `FB50` / `FBL3N` / `F.01` | Financial Reports | **Books → Reports & CPA** |
-| Fixed assets, depreciation & equipment loans | `AS01` / `AFAB` | Fixed Assets | **Books → Assets & Tax** |
+| Fixed assets, depreciation & equipment loans | `AS01` / `AFAB` | Fixed Assets | **Books → Assets, Loans & Tax** |
 | Moving data in | `LTMC` / Migration Cockpit | Data Transfer Workbench | **Operations → Integrations & Import** (SAP migration templates, parts, BOMs, and stock) |

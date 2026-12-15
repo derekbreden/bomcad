@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A project folder · bomcad reference</title>
+<title>A project folder · Bomcad</title>
 <meta name="description" content="How a CAD project folder holds bomcad.toml, the parts catalog, prints, fit checks and assembly guides.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,37 +19,48 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#costs-labor-and-stock">Costs, labor and stock</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></nav>
-<article>
 <h1 id="a-project-folder">A project folder</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></li><li><a href="#bomcadtoml"><code>bomcad.toml</code></a></li><li><a href="#the-catalog-partsjson">The catalog (<code>parts.json</code>)</a></li><li><a href="#costs-labor-and-stock">Costs, labor and stock</a></li><li><a href="#names">Names</a></li><li><a href="#prints-printsjson">Prints (<code>prints.json</code>)</a></li><li><a href="#fits">Fits</a></li><li><a href="#checks">Checks</a></li><li><a href="#changes">Changes</a></li><li><a href="#guides">Guides</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
 <p>A project is a folder, usually a git checkout. bomcad reads the files already in it. Nothing
 has to be added for the app to open it; a <code>bomcad.toml</code> at the folder's root says more.</p>
 <p>Every path in every file below is relative to the project root, with <code>/</code> separators, unless a
 key says otherwise. Lengths are millimetres.</p>
 <p>A file that is present but cannot be read (bad TOML, bad JSON, a key of the wrong type, an
-unknown key in <code>bomcad.toml</code>) is a problem that names the file, the line and the key. Nothing
-is skipped silently and no default stands in for a file that failed: a <code>bomcad.toml</code> that is
-not TOML is not read at all, so nothing it governs is read either (no discovery, no catalog);
-a section of it with a problem (<code>[parts]</code>, <code>[files]</code>, …) is not read, and neither is what that
-section governs. Everything else is read, and every problem is reported.</p>
+unknown key in <code>bomcad.toml</code>) is a problem that names the file, the line and the key. A
+<code>bomcad.toml</code> that is not TOML is not read at all, so nothing it governs is read either (no
+discovery, no catalog). A section of it with a problem (<code>[parts]</code>, <code>[files]</code>, …) is not read, and
+neither is what that section governs. Everything else is read, and every problem is reported.</p>
 <h2 id="with-no-bomcadtoml"><a class="anchor" href="#with-no-bomcadtoml">With no <code>bomcad.toml</code></a></h2>
 <p>bomcad walks the folder, leaving out hidden entries and the folders tools write (<code>target</code>,
 <code>node_modules</code>, <code>build</code>, <code>dist</code>, <code>.venv</code>, <code>venv</code>, <code>__pycache__</code> and <code>DerivedData</code>). What git
 ignores is walked too: exported models and sliced files are usually kept out of git, and they
 are what bomcad shows. <code>[files] include</code> and <code>exclude</code> narrow the walk. Discovery reads names,
 sizes and times only; the one model it opens is a glTF whose units the project does not state,
-and only its JSON (see <code>[files] units</code>). A folder of 100,000 files is read in well under a second.</p>
+and only its JSON (see <code>[files] units</code>).</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Found</th><th scope="col">Becomes</th></tr></thead>
 <tbody>
-<tr><td>A model file (<code>.step</code> <code>.stp</code> <code>.3mf</code> <code>.glb</code> <code>.gltf</code> <code>.stl</code> <code>.obj</code> <code>.mesh</code>)</td><td>A part of kind <code>file</code>. Its id is the path without the extension (<code>cad/bracket</code>); its name is the file's stem. How many solids it holds is read when its details are asked for.</td></tr>
-<tr><td>Several model files with one stem in one folder (<code>bracket.step</code>, <code>bracket.stl</code>)</td><td>One part. The model shown is the first of <code>.mesh</code>, <code>.step</code>/<code>.stp</code>, <code>.3mf</code>, <code>.glb</code>/<code>.gltf</code>, <code>.obj</code>, <code>.stl</code>; the others are listed with it.</td></tr>
-<tr><td><code>X.step.mesh</code> beside <code>X.step</code> (or <code>X.glb.mesh</code> beside <code>X.glb</code>, and so on)</td><td>The triangles of <code>X.step</code>, as its producer wrote them. Read instead of converting <code>X.step</code>, here and wherever a catalog names <code>X.step</code>. Without <code>X.step</code> beside it, it is a model of its own whose part's id leaves out both extensions.</td></tr>
-<tr><td>A sliced file (<code>.gcode.3mf</code>, <code>.gcode</code>)</td><td>The print of the part with the same stem, in the same folder or any folder below the part's (the nearest part's folder wins); with no such part, a print by itself, whose id is its path. The newest wins when several match. A sliced file a catalog or <code>prints.json</code> names is not matched again.</td></tr>
-<tr><td>A PDF</td><td>A guide.</td></tr>
-<tr><td><code>changes/&lt;id&gt;/entry.md</code></td><td>A change (see Changes).</td></tr>
-<tr><td><code>bomcad.rules.toml</code></td><td>The project's rules (see Checks).</td></tr>
+<tr><td>A model file (<code>.step</code> <code>.stp</code> <code>.3mf</code> <code>.glb</code> <code>.gltf</code> <code>.stl</code> <code>.obj</code> <code>.mesh</code>)</td><td data-label="Becomes">A part of kind <code>file</code>. Its id is the path without the extension (<code>cad/bracket</code>); its name is the file's stem. How many solids it holds is read when its details are asked for.</td></tr>
+<tr><td>Several model files with one stem in one folder (<code>bracket.step</code>, <code>bracket.stl</code>)</td><td data-label="Becomes">One part. The model shown is the first of <code>.mesh</code>, <code>.step</code>/<code>.stp</code>, <code>.3mf</code>, <code>.glb</code>/<code>.gltf</code>, <code>.obj</code>, <code>.stl</code>; the others are listed with it.</td></tr>
+<tr><td><code>X.step.mesh</code> beside <code>X.step</code> (or <code>X.glb.mesh</code> beside <code>X.glb</code>, and so on)</td><td data-label="Becomes">The triangles of <code>X.step</code>, as its producer wrote them. Read instead of converting <code>X.step</code>, here and wherever a catalog names <code>X.step</code>. Without <code>X.step</code> beside it, it is a model of its own whose part's id leaves out both extensions.</td></tr>
+<tr><td>A sliced file (<code>.gcode.3mf</code>, <code>.gcode</code>)</td><td data-label="Becomes">The print of the part with the same stem, in the same folder or any folder below the part's (the nearest part's folder wins); with no such part, a print by itself, whose id is its path. The newest wins when several match. A sliced file a catalog or <code>prints.json</code> names is not matched again.</td></tr>
+<tr><td>A PDF</td><td data-label="Becomes">A guide.</td></tr>
+<tr><td><code>changes/&lt;id&gt;/entry.md</code></td><td data-label="Becomes">A change (see Changes).</td></tr>
+<tr><td><code>bomcad.rules.toml</code></td><td data-label="Becomes">The project's rules (see Checks).</td></tr>
 </tbody>
 </table></div>
 <p>Parts are grouped by the folder they sit in, each group named by its folder's path and the
@@ -106,8 +117,8 @@ wherever that file is read (parts, links, thumbnails, the stage, measuring); <co
 <code>up</code> apply to every other file. A file named by <code>[parts] file</code>, <code>[prints] file</code>, <code>[rules] file</code>
 or <code>[stock] file</code> that does not exist is a problem.</p>
 <p>glTF's standard unit is the metre, and many CAD tools write millimetres into a glTF without
-saying so. bomcad does not guess: a glTF whose units the project does not state and whose
-contents, read as metres, are more than 10 m long is a problem naming the file. Say what it
+saying so. A glTF whose units the project does not state and whose contents, read as metres, are
+more than 10 m long is a problem naming the file. Say what it
 holds with <code>units = "mm"</code> under <code>[files]</code>, or on the file's <code>[scenes]</code> entry:</p>
 <pre><code class="language-toml">[scenes]
 bracket = { path = "cad/bracket.glb", units = "mm" }</code></pre>
@@ -144,29 +155,29 @@ path as its id.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Type</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>schema</code></td><td><code>1</code></td><td>Required.</td></tr>
-<tr><td><code>roots</code></td><td>ids</td><td>The parts a person builds or ships; listed first. Default: every part no other part's <code>bom</code> names.</td></tr>
-<tr><td><code>parts[].id</code></td><td>text</td><td>Required, unique, permanent. Letters, digits, <code>-</code>, <code>_</code>, <code>.</code>; no <code>/</code>.</td></tr>
-<tr><td><code>parts[].name</code></td><td>text</td><td>Required. What a parts list prints.</td></tr>
-<tr><td><code>parts[].description</code></td><td>text</td><td>A longer line.</td></tr>
-<tr><td><code>parts[].kind</code></td><td><code>assembly</code> <code>made</code> <code>bought</code> <code>tool</code></td><td>Required. <code>assembly</code>: put together from its <code>bom</code>. <code>made</code>: made from stock here or to order. <code>bought</code>: bought as is. <code>tool</code>: used to make or test, not part of the product. Any other kind is kept as <code>other</code>, and reported.</td></tr>
-<tr><td><code>parts[].aliases</code></td><td>texts</td><td>Other names a search, a link, a request or a command may use.</td></tr>
-<tr><td><code>parts[].models[]</code></td><td></td><td>The files that draw it. The first is the one shown.</td></tr>
-<tr><td><code>models[].file</code></td><td>path</td><td>A model file.</td></tr>
-<tr><td><code>models[].solids</code></td><td>globs</td><td>Which solids of that file are this part. Default: all.</td></tr>
-<tr><td><code>models[].groups[]</code></td><td><code>{ "name", "solids" }</code></td><td>Named sets of solids, offered as one switch in the 3D view.</td></tr>
-<tr><td><code>parts[].prints[]</code></td><td><code>{ "file", "plate" }</code></td><td>Its sliced files; <code>plate</code> counts from 1 and defaults to 1. Wins over <code>[prints]</code> and discovery. A <code>file</code> with no folder in it is the sliced file of that name discovery found (the newest when several are); none found is a problem.</td></tr>
-<tr><td><code>parts[].documents[]</code></td><td><code>{ "title", "file" }</code></td><td>Guides and drawings about it.</td></tr>
-<tr><td><code>parts[].bom[]</code></td><td></td><td>What one of it is made of.</td></tr>
-<tr><td><code>bom[].part</code></td><td>id</td><td>Required; must exist.</td></tr>
-<tr><td><code>bom[].quantity</code></td><td>number</td><td>Required, above 0.</td></tr>
-<tr><td><code>bom[].unit</code></td><td>text</td><td>Default: its part's <code>unit</code>. A line stating another unit than the one its part states is a problem; no unit is converted to another.</td></tr>
-<tr><td><code>bom[].solids</code></td><td>globs</td><td>Which solids of this part's model are that child.</td></tr>
-<tr><td><code>bom[].note</code></td><td>text</td><td></td></tr>
-<tr><td><code>parts[].maker_number</code></td><td>text</td><td>The maker's or seller's number for it.</td></tr>
-<tr><td><code>parts[].unit</code></td><td>text</td><td>What it is counted in (<code>ea</code>, <code>g</code>, <code>m</code>, …). Default: the one unit the <code>bom</code> lines naming it state, else <code>ea</code>.</td></tr>
-<tr><td><code>parts[].buy[]</code></td><td></td><td>Where it is bought, preferred seller first; one object is read as a list of one. See Costs, labor and stock.</td></tr>
-<tr><td><code>parts[].labor_minutes</code></td><td>number</td><td>Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
+<tr><td><code>schema</code></td><td data-label="Type"><code>1</code></td><td data-label="Meaning">Required.</td></tr>
+<tr><td><code>roots</code></td><td data-label="Type">ids</td><td data-label="Meaning">The parts a person builds or ships; listed first. Default: every part no other part's <code>bom</code> names.</td></tr>
+<tr><td><code>parts[].id</code></td><td data-label="Type">text</td><td data-label="Meaning">Required, unique, permanent. Letters, digits, <code>-</code>, <code>_</code>, <code>.</code>; no <code>/</code>.</td></tr>
+<tr><td><code>parts[].name</code></td><td data-label="Type">text</td><td data-label="Meaning">Required. What a parts list prints.</td></tr>
+<tr><td><code>parts[].description</code></td><td data-label="Type">text</td><td data-label="Meaning">A longer line.</td></tr>
+<tr><td><code>parts[].kind</code></td><td data-label="Type"><code>assembly</code> <code>made</code> <code>bought</code> <code>tool</code></td><td data-label="Meaning">Required. <code>assembly</code>: put together from its <code>bom</code>. <code>made</code>: made from stock here or to order. <code>bought</code>: bought as is. <code>tool</code>: used to make or test, not part of the product. Any other kind is kept as <code>other</code>, and reported.</td></tr>
+<tr><td><code>parts[].aliases</code></td><td data-label="Type">texts</td><td data-label="Meaning">Other names a search, a link, a request or a command may use.</td></tr>
+<tr><td><code>parts[].models[]</code></td><td data-label="Type"></td><td data-label="Meaning">The files that draw it. The first is the one shown.</td></tr>
+<tr><td><code>models[].file</code></td><td data-label="Type">path</td><td data-label="Meaning">A model file.</td></tr>
+<tr><td><code>models[].solids</code></td><td data-label="Type">globs</td><td data-label="Meaning">Which solids of that file are this part. Default: all.</td></tr>
+<tr><td><code>models[].groups[]</code></td><td data-label="Type"><code>{ "name", "solids" }</code></td><td data-label="Meaning">Named sets of solids, offered as one switch in the 3D view.</td></tr>
+<tr><td><code>parts[].prints[]</code></td><td data-label="Type"><code>{ "file", "plate" }</code></td><td data-label="Meaning">Its sliced files; <code>plate</code> counts from 1 and defaults to 1. Wins over <code>[prints]</code> and discovery. A <code>file</code> with no folder in it is the sliced file of that name discovery found (the newest when several are); none found is a problem.</td></tr>
+<tr><td><code>parts[].documents[]</code></td><td data-label="Type"><code>{ "title", "file" }</code></td><td data-label="Meaning">Guides and drawings about it.</td></tr>
+<tr><td><code>parts[].bom[]</code></td><td data-label="Type"></td><td data-label="Meaning">What one of it is made of.</td></tr>
+<tr><td><code>bom[].part</code></td><td data-label="Type">id</td><td data-label="Meaning">Required; must exist.</td></tr>
+<tr><td><code>bom[].quantity</code></td><td data-label="Type">number</td><td data-label="Meaning">Required, above 0.</td></tr>
+<tr><td><code>bom[].unit</code></td><td data-label="Type">text</td><td data-label="Meaning">Default: its part's <code>unit</code>. A line stating another unit than the one its part states is a problem; no unit is converted to another.</td></tr>
+<tr><td><code>bom[].solids</code></td><td data-label="Type">globs</td><td data-label="Meaning">Which solids of this part's model are that child.</td></tr>
+<tr><td><code>bom[].note</code></td><td data-label="Type">text</td><td data-label="Meaning"></td></tr>
+<tr><td><code>parts[].maker_number</code></td><td data-label="Type">text</td><td data-label="Meaning">The maker's or seller's number for it.</td></tr>
+<tr><td><code>parts[].unit</code></td><td data-label="Type">text</td><td data-label="Meaning">What it is counted in (<code>ea</code>, <code>g</code>, <code>m</code>, …). Default: the one unit the <code>bom</code> lines naming it state, else <code>ea</code>.</td></tr>
+<tr><td><code>parts[].buy[]</code></td><td data-label="Type"></td><td data-label="Meaning">Where it is bought, preferred seller first; one object is read as a list of one. See Costs, labor and stock.</td></tr>
+<tr><td><code>parts[].labor_minutes</code></td><td data-label="Type">number</td><td data-label="Meaning">Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
 </tbody>
 </table></div>
 <p>The usual layout, one assembly file plus one exported file per part, is written as the sample
@@ -185,22 +196,22 @@ name (nor description) is left out and reported; a part whose <code>kind</code> 
 the four is kept, of kind <code>other</code>, and reported. A <code>bom</code> entry naming no part, a part that contains itself, and a
 root that is not a part are each reported with their line. A path that leaves the project is
 reported and left out.</p>
-<p>A reader also accepts these spellings, and a writer never writes them:</p>
+<p>These spellings are read too, as the names on the right:</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Accepted</th><th scope="col">Read as</th></tr></thead>
 <tbody>
-<tr><td>top-level <code>materials</code></td><td><code>parts</code></td></tr>
-<tr><td><code>shortName</code>, <code>short_name</code></td><td><code>name</code>; then <code>description</code> stays the longer line. With neither, <code>description</code> is the name.</td></tr>
-<tr><td>kind <code>manufactured</code></td><td><code>made</code></td></tr>
-<tr><td>kind <code>purchased</code></td><td><code>bought</code></td></tr>
-<tr><td>kinds <code>tooling</code>, <code>equipment</code></td><td><code>tool</code></td></tr>
-<tr><td><code>bom</code> as <code>{ "items": [...] }</code></td><td>the list</td></tr>
-<tr><td><code>bom[].material</code></td><td><code>bom[].part</code></td></tr>
-<tr><td><code>bodies</code></td><td><code>solids</code></td></tr>
-<tr><td><code>documents[].path</code></td><td><code>documents[].file</code></td></tr>
-<tr><td><code>models[].componentGroups[]</code> with <code>bodyPrefixes</code></td><td><code>groups[]</code>, each prefix <code>p</code> as the glob <code>p*</code></td></tr>
-<tr><td><code>manufacturer_number</code></td><td><code>maker_number</code></td></tr>
-<tr><td>top-level <code>cost_root</code>: a part id</td><td>the product Materials plans when none is chosen, ahead of <code>roots</code></td></tr>
+<tr><td>top-level <code>materials</code></td><td data-label="Read as"><code>parts</code></td></tr>
+<tr><td><code>shortName</code>, <code>short_name</code></td><td data-label="Read as"><code>name</code>; then <code>description</code> stays the longer line. With neither, <code>description</code> is the name.</td></tr>
+<tr><td>kind <code>manufactured</code></td><td data-label="Read as"><code>made</code></td></tr>
+<tr><td>kind <code>purchased</code></td><td data-label="Read as"><code>bought</code></td></tr>
+<tr><td>kinds <code>tooling</code>, <code>equipment</code></td><td data-label="Read as"><code>tool</code></td></tr>
+<tr><td><code>bom</code> as <code>{ "items": [...] }</code></td><td data-label="Read as">the list</td></tr>
+<tr><td><code>bom[].material</code></td><td data-label="Read as"><code>bom[].part</code></td></tr>
+<tr><td><code>bodies</code></td><td data-label="Read as"><code>solids</code></td></tr>
+<tr><td><code>documents[].path</code></td><td data-label="Read as"><code>documents[].file</code></td></tr>
+<tr><td><code>models[].componentGroups[]</code> with <code>bodyPrefixes</code></td><td data-label="Read as"><code>groups[]</code>, each prefix <code>p</code> as the glob <code>p*</code></td></tr>
+<tr><td><code>manufacturer_number</code></td><td data-label="Read as"><code>maker_number</code></td></tr>
+<tr><td>top-level <code>cost_root</code>: a part id</td><td data-label="Read as">the product Materials plans when none is chosen, ahead of <code>roots</code></td></tr>
 </tbody>
 </table></div>
 <h2 id="costs-labor-and-stock"><a class="anchor" href="#costs-labor-and-stock">Costs, labor and stock</a></h2>
@@ -235,20 +246,20 @@ labor_rate = 40     # what an hour of work costs. Not stated: labor is time only
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>parts[].unit</code></td><td>What the part is counted in. Default <code>ea</code> (see the catalog). Quantities, packs and stock of the part are in this unit.</td></tr>
-<tr><td><code>parts[].buy</code></td><td>A list, preferred seller first; one object is read as a list of one.</td></tr>
-<tr><td><code>buy[].from</code>, <code>buy[].number</code>, <code>buy[].url</code></td><td>The seller, the seller's number for it, its page.</td></tr>
-<tr><td><code>buy[].price</code></td><td>What one pack costs, in the project's currency. 0 or more.</td></tr>
-<tr><td><code>buy[].pack</code></td><td>How many of the part's <code>unit</code> one pack holds. Default 1; above 0.</td></tr>
-<tr><td><code>buy[].lead_days</code></td><td>Days from order to shelf.</td></tr>
-<tr><td><code>buy[].checked</code></td><td>The date the price was last seen.</td></tr>
-<tr><td><code>buy[].note</code></td><td>A note.</td></tr>
-<tr><td><code>parts[].labor_minutes</code></td><td>Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
+<tr><td><code>parts[].unit</code></td><td data-label="Meaning">What the part is counted in. Default <code>ea</code> (see the catalog). Quantities, packs and stock of the part are in this unit.</td></tr>
+<tr><td><code>parts[].buy</code></td><td data-label="Meaning">A list, preferred seller first; one object is read as a list of one.</td></tr>
+<tr><td><code>buy[].from</code>, <code>buy[].number</code>, <code>buy[].url</code></td><td data-label="Meaning">The seller, the seller's number for it, its page.</td></tr>
+<tr><td><code>buy[].price</code></td><td data-label="Meaning">What one pack costs, in the project's currency. 0 or more.</td></tr>
+<tr><td><code>buy[].pack</code></td><td data-label="Meaning">How many of the part's <code>unit</code> one pack holds. Default 1; above 0.</td></tr>
+<tr><td><code>buy[].lead_days</code></td><td data-label="Meaning">Days from order to shelf.</td></tr>
+<tr><td><code>buy[].checked</code></td><td data-label="Meaning">The date the price was last seen.</td></tr>
+<tr><td><code>buy[].note</code></td><td data-label="Meaning">A note.</td></tr>
+<tr><td><code>parts[].labor_minutes</code></td><td data-label="Meaning">Hands-on minutes to make or put together one, not counting what its <code>bom</code> lists.</td></tr>
 </tbody>
 </table></div>
 <p>A part's unit cost is the <code>price</code> divided by the <code>pack</code> of its first <code>buy</code> entry that has a
-price. A part with none has an unknown cost, never 0: the plan's cost is the sum over the parts that
-have one, <code>unpriced</code> counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
+price. A part with none has no known cost: the plan's cost is the sum over the parts that have
+one, <code>unpriced</code> counts those that do not, and with no price at all the cost is unknown. Raw material is an ordinary part
 with a unit, such as filament counted in <code>g</code>, named by a <code>bom</code> line of the part made from it.
 Labor is each part's <code>labor_minutes</code> times how many of it the build takes, the product's own
 included; with a <code>labor_rate</code>, it is also money. A <code>buy</code> entry or <code>labor_minutes</code> that is
@@ -265,15 +276,15 @@ not a number in range is reported with its line and left out.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>schema</code></td><td>Required: <code>1</code>.</td></tr>
-<tr><td><code>stock[].part</code></td><td>Required; a part id of the catalog, once.</td></tr>
-<tr><td><code>stock[].on_hand</code></td><td>How many are here, in the part's unit. Absent: unknown, which is not 0.</td></tr>
-<tr><td><code>stock[].on_order</code></td><td>Ordered and not yet here. Default 0.</td></tr>
-<tr><td><code>stock[].reserved</code></td><td>Here and promised elsewhere. Default 0.</td></tr>
-<tr><td><code>stock[].counted</code></td><td>The date it was last counted.</td></tr>
-<tr><td><code>stock[].estimated</code></td><td><code>true</code> when the count is a guess. Default <code>false</code>.</td></tr>
-<tr><td><code>stock[].location</code></td><td>Where it is kept.</td></tr>
-<tr><td><code>stock[].note</code></td><td>A note.</td></tr>
+<tr><td><code>schema</code></td><td data-label="Meaning">Required: <code>1</code>.</td></tr>
+<tr><td><code>stock[].part</code></td><td data-label="Meaning">Required; a part id of the catalog, once.</td></tr>
+<tr><td><code>stock[].on_hand</code></td><td data-label="Meaning">How many are here, in the part's unit. Absent: unknown, which is not 0.</td></tr>
+<tr><td><code>stock[].on_order</code></td><td data-label="Meaning">Ordered and not yet here. Default 0.</td></tr>
+<tr><td><code>stock[].reserved</code></td><td data-label="Meaning">Here and promised elsewhere. Default 0.</td></tr>
+<tr><td><code>stock[].counted</code></td><td data-label="Meaning">The date it was last counted.</td></tr>
+<tr><td><code>stock[].estimated</code></td><td data-label="Meaning"><code>true</code> when the count is a guess. Default <code>false</code>.</td></tr>
+<tr><td><code>stock[].location</code></td><td data-label="Meaning">Where it is kept.</td></tr>
+<tr><td><code>stock[].note</code></td><td data-label="Meaning">A note.</td></tr>
 </tbody>
 </table></div>
 <p>The stock file is <code>[stock] file</code>, else <code>stock.json</code> at the root. A stock file that is not this
@@ -315,7 +326,7 @@ excludes reservations and orders still in transit. Balances may come from report
 from purchase lots in <code>purchases.export.json</code> and <code>purchases.md</code>, and from recorded receipts,
 counts and completions. An allowance under <code>planning</code> gives the <code>root</code> and <code>perUnit</code> needed
 for a build. This stock gives no order lines and no buildable count. bomcad reads these files
-and never changes them.</p>
+and leaves them as they are.</p>
 <h3 id="parts-lists-imported-into-a-bom"><a class="anchor" href="#parts-lists-imported-into-a-bom">Parts lists imported into a <code>bom</code></a></h3>
 <p>A <code>bom</code> object can also contain <code>imports</code> with a <code>source</code> JSON path relative to the parts
 base and mappings under <code>parts</code> and <code>hardware</code>. Each key matches a <code>name</code> in the corresponding
@@ -371,11 +382,11 @@ the scene leaves the side as a solid glob, since a solid may share its name.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Check</th><th scope="col">Id</th><th scope="col">From</th></tr></thead>
 <tbody>
-<tr><td>Each <code>[[rule]]</code></td><td><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td><code>bomcad.rules.toml</code>: <a href="../commands/#the-rules-file">the rules file</a></td></tr>
-<tr><td>Each <code>[[fit]]</code></td><td><code>fit:</code> and its id</td><td>above</td></tr>
-<tr><td>Catalog integrity</td><td><code>catalog</code></td><td>every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
-<tr><td>Print matches the current model</td><td><code>print:</code> and the part's id</td><td>the sliced file against the part's model, below</td></tr>
-<tr><td>Solids the catalog does not account for</td><td><code>solids:</code> and the part's id</td><td>an assembly's model against its <code>bom</code> and its model's <code>groups</code>, when the <code>bom</code> names <code>solids</code></td></tr>
+<tr><td>Each <code>[[rule]]</code></td><td data-label="Id"><code>rule:</code> and its name, lower-case words joined by <code>-</code></td><td data-label="From"><code>bomcad.rules.toml</code>: <a href="../commands/#the-rules-file">the rules file</a></td></tr>
+<tr><td>Each <code>[[fit]]</code></td><td data-label="Id"><code>fit:</code> and its id</td><td data-label="From">above</td></tr>
+<tr><td>Catalog integrity</td><td data-label="Id"><code>catalog</code></td><td data-label="From">every <code>bom[].part</code> exists, no part contains itself, every file a part names exists (a model whose <code>X.mesh</code> is beside it counts)</td></tr>
+<tr><td>Print matches the current model</td><td data-label="Id"><code>print:</code> and the part's id</td><td data-label="From">the sliced file against the part's model, below</td></tr>
+<tr><td>Solids the catalog does not account for</td><td data-label="Id"><code>solids:</code> and the part's id</td><td data-label="From">an assembly's model against its <code>bom</code> and its model's <code>groups</code>, when the <code>bom</code> names <code>solids</code></td></tr>
 </tbody>
 </table></div>
 <p>The rules measure the rules file's <code>scene</code> (a <code>[scenes]</code> name, or a path from the rules file's
@@ -394,7 +405,7 @@ toolpaths' height: lower than the model's thinnest side fails. A taller plate pr
 since other objects may stand on it, so the times decide.</li>
 <li>The two files' times, only when they lie more than 10 minutes apart: a slice older than the
 model fails, a newer one passes.</li></ol>
-<p>When none of these decides, the check is <code>unmeasured</code> and says why; it never fails on a guess.
+<p>When none of these decides, the check is <code>unmeasured</code> and says why.
 A print check says what it found in a plain sentence ("Sliced 11 days before the model last
 changed"); its evidence keeps the measures compared, and a failing one carries the next step as
 <code>next</code>: the model file to slice again, and the sliced file to save over.
@@ -404,8 +415,8 @@ model or a sliced file: they are measured in the background after the project op
 and after its files change, one at a time at low priority. Each result is kept by a digest of
 everything it depends on (the check as written, and every file it reads), so a check whose
 inputs have not changed is not measured again, even after the app restarts. Until a check has
-been measured it is <code>measuring</code>. A check that could not be measured is reported as that, with
-the reason in words, and is never counted as a pass.</p>
+been measured it is <code>measuring</code>. A check that could not be measured is <code>unmeasured</code>, with the
+reason in words, and is counted apart from the checks that pass.</p>
 <h2 id="changes"><a class="anchor" href="#changes">Changes</a></h2>
 <pre><code>changes/2026-12-09-1530-handholds/
   entry.md               front matter, then prose
@@ -433,12 +444,12 @@ each model file when it last opened the project, and reports the files that diff
 <code>X.pdf</code> may give <code>{ "title", "summary", "parts": [ids] }</code>; other keys are kept, and an id that is
 not a part is reported. A guide's parts are those its facts name and those whose <code>documents</code>
 name it. A document that is not a PDF is listed in its part's details only.</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/project/PROJECT.md"><code>crates/project/PROJECT.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

@@ -1,7 +1,7 @@
 {
-  "name": "bomcad",
-  "short_name": "bomcad",
-  "description": "Inspect your open Mac CAD projects from your phone or tablet.",
+  "name": "Bomcad",
+  "short_name": "Bomcad",
+  "description": "Look at the CAD projects open in Bomcad on your Mac.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Coming from QuickBooks or PcMars · bomcad reference</title>
+<title>Coming from QuickBooks or PcMars · Bomcad</title>
 <meta name="description" content="Where your checks, bills, invoices, reports and Schedule F are in Bomcad, and how to bring your prior books in.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,32 +19,44 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#where-your-work-is">Where your work is</a></li><li><a href="#bringing-your-prior-books-in">Bringing your prior books in</a></li><li><a href="#starting-fresh-instead">Starting fresh instead</a></li><li><a href="#at-tax-time">At tax time</a></li></ol></nav>
-<article>
 <h1 id="coming-from-quickbooks-or-pcmars">Coming from QuickBooks or PcMars</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#where-your-work-is">Where your work is</a></li><li><a href="#bringing-your-prior-books-in">Bringing your prior books in</a></li><li><a href="#starting-fresh-instead">Starting fresh instead</a></li><li><a href="#at-tax-time">At tax time</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
 <p>Bomcad's Books keeps a checkbook register, bills, invoices, and the reports your accountant asks for, on the double-entry accounts you already keep. This page shows where each job you do in QuickBooks or PcMars is in Bomcad, and how to bring your prior books in.</p>
 <h2 id="where-your-work-is"><a class="anchor" href="#where-your-work-is">Where your work is</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Your work</th><th scope="col">In QuickBooks or PcMars</th><th scope="col">In Bomcad</th></tr></thead>
 <tbody>
-<tr><td>Write and print checks</td><td>Write Checks, Print Checks</td><td><strong>Books → Checkbook &amp; Bank</strong>: <strong>Write check</strong>, then the <strong>Checks</strong> tab to print</td></tr>
-<tr><td>Deposits and transfers</td><td>Make Deposits, Transfer Funds</td><td><strong>Checkbook &amp; Bank</strong>: <strong>Deposit</strong>, <strong>Transfer</strong></td></tr>
-<tr><td>Bank downloads</td><td>Bank Feeds, Web Connect</td><td><strong>Checkbook &amp; Bank → Bank feed</strong>, from a <code>.qbo</code>, <code>.qfx</code>, <code>.ofx</code>, or <code>.csv</code> file</td></tr>
-<tr><td>Reconcile the bank statement</td><td>Reconcile</td><td><strong>Checkbook &amp; Bank → Reconcile</strong></td></tr>
-<tr><td>Bills, receipts, and paying vendors</td><td>Enter Bills, Pay Bills</td><td><strong>Books → Money Out → Bills &amp; Receipts</strong></td></tr>
-<tr><td>1099s</td><td>Vendors set to track 1099s</td><td><strong>Money Out → 1099-NEC / 1099-MISC</strong></td></tr>
-<tr><td>Invoices and customer payments</td><td>Create Invoices, Receive Payments</td><td><strong>Books → Money In → Invoices &amp; Credit Memos</strong></td></tr>
-<tr><td>Grain and livestock sales</td><td>Sales receipts; PcMars income accounts</td><td><strong>Money In → Farm Registers</strong>, on a farm</td></tr>
-<tr><td>Chart of accounts</td><td>Chart of Accounts; PcMars accounts and tax lines</td><td><strong>Books → Reports &amp; CPA → Accounts</strong></td></tr>
-<tr><td>Profit and loss, balance sheet</td><td>Reports</td><td><strong>Reports &amp; CPA → Profit &amp; Loss</strong>, <strong>Balance Sheet</strong>, cash or accrual</td></tr>
-<tr><td>Schedule F</td><td>Tax-line mapping; PcMars tax reports</td><td><strong>Reports &amp; CPA → Schedule F</strong>, on a farm</td></tr>
-<tr><td>Crop and livestock enterprises</td><td>Classes; PcMars enterprise codes</td><td><strong>Reports &amp; CPA → By Enterprise</strong></td></tr>
-<tr><td>Equipment, depreciation, and loans</td><td>Fixed Asset Item List, Loan Manager</td><td><strong>Books → Equipment, Loans &amp; Tax</strong></td></tr>
-<tr><td>Year-end for your accountant</td><td>Accountant's Copy</td><td><strong>Reports &amp; CPA → Send to CPA</strong></td></tr>
+<tr><td>Write and print checks</td><td data-label="In QuickBooks or PcMars">Write Checks, Print Checks</td><td data-label="In Bomcad"><strong>Books → Checkbook &amp; Bank</strong>: <strong>Write check</strong>, then the <strong>Checks</strong> tab to print</td></tr>
+<tr><td>Deposits and transfers</td><td data-label="In QuickBooks or PcMars">Make Deposits, Transfer Funds</td><td data-label="In Bomcad"><strong>Checkbook &amp; Bank</strong>: <strong>Deposit</strong>, <strong>Transfer</strong></td></tr>
+<tr><td>Bank downloads</td><td data-label="In QuickBooks or PcMars">Bank Feeds, Web Connect</td><td data-label="In Bomcad"><strong>Checkbook &amp; Bank → Bank feed</strong>, from a <code>.qbo</code>, <code>.qfx</code>, <code>.ofx</code>, or <code>.csv</code> file</td></tr>
+<tr><td>Reconcile the bank statement</td><td data-label="In QuickBooks or PcMars">Reconcile</td><td data-label="In Bomcad"><strong>Checkbook &amp; Bank → Reconcile</strong></td></tr>
+<tr><td>Bills, receipts, and paying vendors</td><td data-label="In QuickBooks or PcMars">Enter Bills, Pay Bills</td><td data-label="In Bomcad"><strong>Books → Money Out → Bills &amp; receipts</strong></td></tr>
+<tr><td>1099s</td><td data-label="In QuickBooks or PcMars">Vendors set to track 1099s</td><td data-label="In Bomcad"><strong>Money Out → 1099s</strong></td></tr>
+<tr><td>Invoices and customer payments</td><td data-label="In QuickBooks or PcMars">Create Invoices, Receive Payments</td><td data-label="In Bomcad"><strong>Books → Money In → Invoices &amp; Credit Memos</strong></td></tr>
+<tr><td>Grain and livestock sales</td><td data-label="In QuickBooks or PcMars">Sales receipts; PcMars income accounts</td><td data-label="In Bomcad"><strong>Money In → Farm Registers</strong>, on a farm</td></tr>
+<tr><td>Chart of accounts</td><td data-label="In QuickBooks or PcMars">Chart of Accounts; PcMars accounts and tax lines</td><td data-label="In Bomcad"><strong>Books → Reports &amp; CPA → Accounts</strong></td></tr>
+<tr><td>Profit and loss, balance sheet</td><td data-label="In QuickBooks or PcMars">Reports</td><td data-label="In Bomcad"><strong>Reports &amp; CPA → Profit &amp; Loss</strong>, <strong>Balance Sheet</strong>, cash or accrual</td></tr>
+<tr><td>Schedule F</td><td data-label="In QuickBooks or PcMars">Tax-line mapping; PcMars tax reports</td><td data-label="In Bomcad"><strong>Reports &amp; CPA → Schedule F</strong>, on a farm</td></tr>
+<tr><td>Crop and livestock enterprises</td><td data-label="In QuickBooks or PcMars">Classes; PcMars enterprise codes</td><td data-label="In Bomcad"><strong>Reports &amp; CPA → By Enterprise</strong></td></tr>
+<tr><td>Equipment, depreciation, and loans</td><td data-label="In QuickBooks or PcMars">Fixed Asset Item List, Loan Manager</td><td data-label="In Bomcad"><strong>Books → Equipment, Loans &amp; Tax</strong></td></tr>
+<tr><td>Year-end for your accountant</td><td data-label="In QuickBooks or PcMars">Accountant's Copy</td><td data-label="In Bomcad"><strong>Reports &amp; CPA → Send to CPA</strong></td></tr>
 </tbody>
 </table></div>
-<p>A receipt photo or PDF goes in from <strong>Upload shoebox receipt</strong> on <strong>Books → Overview</strong>, or from <strong>Money Out → Bills &amp; Receipts</strong>.</p>
+<p>A receipt photo or PDF goes in from <strong>Upload receipts</strong> on <strong>Books → Overview</strong>, or from <strong>Money Out → Bills &amp; receipts</strong>.</p>
 <h2 id="bringing-your-prior-books-in"><a class="anchor" href="#bringing-your-prior-books-in">Bringing your prior books in</a></h2>
 <ol><li>Open <strong>Books → Overview</strong>, click <strong>Setup &amp; import</strong>, and choose <strong>Import PcMars or QuickBooks</strong> (on a farm) or <strong>Import QuickBooks</strong>.</li>
 <li>Choose the <strong>QuickBooks</strong> or <strong>PcMars CSV</strong> tab and select your files.</li>
@@ -61,14 +73,15 @@
 <p>To start without your old files, choose <strong>Opening balances</strong> from <strong>Setup &amp; import</strong> and enter what your bank, credit card, operating line, and loans held on the day you start.</p>
 <h2 id="at-tax-time"><a class="anchor" href="#at-tax-time">At tax time</a></h2>
 <ul><li><strong>Reports &amp; CPA → Schedule F</strong> shows each Schedule F line, cash or accrual, and <strong>By Enterprise</strong> splits the year by crop and herd.</li>
-<li><strong>Money Out → 1099-NEC / 1099-MISC</strong> lists the vendors and amounts to report.</li>
+<li><strong>Money Out → 1099s</strong> lists the vendors and amounts to report.</li>
 <li><strong>Equipment, Loans &amp; Tax</strong> keeps depreciation (MACRS, Section 179, and sales on Form 4797), equipment loans, and the Form 4136 credit for off-road fuel.</li>
 <li><strong>Send to CPA</strong> downloads one <code>.zip</code> of the year's reports for your accountant.</li></ul>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

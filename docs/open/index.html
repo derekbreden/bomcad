@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Open in bomcad</title>
+<title>Open in Bomcad</title>
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -12,17 +12,17 @@
 <body>
 <main class="centred">
   <div class="column">
-    <p><a href="../"><img src="../brand/icon-128.png" width="56" height="56" alt="bomcad"></a></p>
-    <h2 id="title">Open in bomcad</h2>
+    <p><a href="../"><img src="../brand/icon-128.png" width="56" height="56" alt="Bomcad"></a></p>
+    <h1 id="title">Open in Bomcad</h1>
     <p id="says" class="soft"></p>
     <ul id="facts" class="facts" hidden></ul>
     <p id="actions" hidden>
-      <a id="open" class="button" href="#">Open in bomcad</a>
+      <a id="open" class="button" href="#">Open in Bomcad</a>
       <button id="copy" class="button quiet" type="button">Copy link</button>
     </p>
-    <p id="nothing" class="soft" hidden>Nothing happened? These links open in the bomcad Mac app that you build from the source code; the <a href="https://github.com/derekbreden/bomcad#native-mac-app-bomcadapp">README says how</a>.</p>
+    <p id="nothing" class="soft" hidden>Nothing happened? These links open in the Bomcad Mac app that you build from the source code; <a href="https://github.com/derekbreden/bomcad#native-mac-app-bomcadapp">the README says how</a>.</p>
     <hr>
-    <p class="soft">A bomcad link names one view of one project on your own Mac. Everything after the # stays in your browser: this page never sends it anywhere.</p>
+    <p class="soft">A Bomcad link names one view of one project on your own Mac. Everything after the # stays in your browser: this page never sends it anywhere.</p>
   </div>
 </main>
 <script>
@@ -41,7 +41,7 @@
   const body = location.hash.slice(1);
   const says = document.getElementById("says");
   if (!body) {
-    says.textContent = "This page opens links that agents hand to people. A link looks like bomcad.com/open#3d/bracket and opens that view in the bomcad app.";
+    says.textContent = "This page opens the links an AI assistant hands you. A link such as bomcad.com/open#3d/bracket opens that view in Bomcad on your Mac.";
     return;
   }
 
@@ -66,7 +66,7 @@
     }
   }
   if (!readable) {
-    says.textContent = "This is not a bomcad link the page can read. Ask whoever sent it for a new one.";
+    says.textContent = "This isn't a Bomcad link this page can read. Ask whoever sent it for a new one.";
     return;
   }
 

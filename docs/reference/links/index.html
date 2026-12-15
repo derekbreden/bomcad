@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Links, version 1 · bomcad reference</title>
+<title>Links, version 1 · Bomcad</title>
 <meta name="description" content="How a link names one view of a CAD project, such as a part, a fit or a print, so you and an AI assistant open the same thing.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,31 +19,46 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#two-carriers-one-body">Two carriers, one body</a></li><li><a href="#body">Body</a></li><li><a href="#views">Views</a></li><li><a href="#options">Options</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#canonical-form">Canonical form</a></li><li><a href="#as-a-view-object">As a view object</a></li><li><a href="#same-view-same-tab">Same view, same tab</a></li><li><a href="#what-the-web-page-does">What the web page does</a></li></ol></nav>
-<article>
 <h1 id="links-version-1">Links, version 1</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#two-carriers-one-body">Two carriers, one body</a></li><li><a href="#body">Body</a></li><li><a href="#views">Views</a></li><li><a href="#options">Options</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#canonical-form">Canonical form</a></li><li><a href="#as-a-view-object">As a view object</a></li><li><a href="#same-view-same-tab">Same view, same tab</a></li><li><a href="#what-the-web-page-does">What the web page does</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
+<pre><code>https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&amp;highlight=motor</code></pre>
+<p>This link opens the part <code>bracket</code> in 3D:</p>
+<ul><li><code>3d/bracket</code> names the view and the part.</li>
+<li><code>cam=1,-1,0.6</code> puts the camera to the right, in front and a little above.</li>
+<li><code>highlight=motor</code> draws the motor in the selection colour.</li></ul>
 <p>A link names one view of one project. A person clicks it and the app opens a tab on that view;
 clicking it again later shows the same view of the files as they are then. An agent hands links
 to a person. A person copies a link out of the app (<strong>Copy Link</strong>) to hand a view back.</p>
 <p>A link never opens anything by itself, and nothing in it reaches a server: everything after
 <code>#</code> stays on the Mac.</p>
-<pre><code>https://bomcad.com/open#3d/bracket?cam=1,-1,0.6&amp;highlight=motor
-https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&amp;layer=240
-https://bomcad.com/open#fit/spool-in-bore
-bomcad:3d/cad/assembly.glb?only=carriage,rail*&amp;section=0,15,0:1,0,0</code></pre>
-<p>The cases in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/links.json"><code>fixtures/links.json</code></a> are the contract: every writer
-produces each case's <code>link</code> (and <code>direct</code>) from its <code>view</code> byte for byte, and every reader reads
-each back to the same <code>view</code>. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/accepted.json"><code>fixtures/accepted.json</code></a> lists other
-spellings a reader accepts, with the view each reads to and the canonical link a writer then
-writes. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/fixtures/refused.json"><code>fixtures/refused.json</code></a> lists links a reader must refuse, with
-the reason it must give.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Link</th><th scope="col">Opens</th></tr></thead>
+<tbody>
+<tr><td><code>https://bomcad.com/open#print/BVM-0005?in=/Volumes/work/bench-valve&amp;layer=240</code></td><td data-label="Opens">The print of part <code>BVM-0005</code> at layer 240, in the project folder <code>/Volumes/work/bench-valve</code>.</td></tr>
+<tr><td><code>https://bomcad.com/open#fit/spool-in-bore</code></td><td data-label="Opens">The fit <code>spool-in-bore</code>: where the two parts meet, their clearances and sections, seated and apart.</td></tr>
+<tr><td><code>bomcad:3d/cad/assembly.glb?only=carriage,rail*&amp;section=0,15,0:1,0,0</code></td><td data-label="Opens">The model file <code>cad/assembly.glb</code>, straight in the app. The carriage and every solid whose name starts with <code>rail</code> are drawn solid and the rest faint. The plane through (0, 15, 0) cuts it and removes the +X side.</td></tr>
+</tbody>
+</table></div>
 <h2 id="two-carriers-one-body"><a class="anchor" href="#two-carriers-one-body">Two carriers, one body</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Carrier</th><th scope="col">Form</th><th scope="col">When</th></tr></thead>
 <tbody>
-<tr><td>web</td><td><code>https://bomcad.com/open#BODY</code></td><td>The form to hand to a person. Opens the app directly where the system routes it, and otherwise a page whose one button opens the app.</td></tr>
-<tr><td>direct</td><td><code>bomcad:BODY</code></td><td>Straight to the app. What the web page's button uses.</td></tr>
+<tr><td>web</td><td data-label="Form"><code>https://bomcad.com/open#BODY</code></td><td data-label="When">The form to hand to a person. Opens the app directly where the system routes it, and otherwise a page whose one button opens the app.</td></tr>
+<tr><td>direct</td><td data-label="Form"><code>bomcad:BODY</code></td><td data-label="When">Straight to the app. What the web page's button uses.</td></tr>
 </tbody>
 </table></div>
 <p>A reader also accepts <code>http://bomcad.com/open#BODY</code>, <code>https://www.bomcad.com/open#BODY</code> and
@@ -62,15 +77,15 @@ second <code>#</code>.</p>
 <div class="table"><table>
 <thead><tr><th scope="col"><code>VIEW</code></th><th scope="col"><code>NAME</code></th><th scope="col">Shows</th></tr></thead>
 <tbody>
-<tr><td><code>3d</code></td><td>a part or a model file</td><td>The model, live.</td></tr>
-<tr><td><code>print</code></td><td>a part, a sliced file, or a model file</td><td>The sliced toolpaths, layer by layer, with the Print button. A model that is not sliced shows that it is not.</td></tr>
-<tr><td><code>fit</code></td><td>a part, model file, fit's id, or <code>A+B</code> (two solids)</td><td>The two parts where they meet: clearances, sections, seated and apart.</td></tr>
-<tr><td><code>check</code></td><td>a check's id, or none</td><td>One check with its evidence, or every check.</td></tr>
-<tr><td><code>change</code></td><td>a change's id, or none</td><td>Before and after, or the list of changes.</td></tr>
-<tr><td><code>guide</code></td><td>a document's path, or none</td><td>A guide or drawing, or the shelf of them.</td></tr>
-<tr><td><code>cost</code></td><td>none</td><td>What a unit costs and what the next units need.</td></tr>
-<tr><td><code>build</code></td><td>a part, or none</td><td>What stock covers for building that part.</td></tr>
-<tr><td><code>parts</code></td><td>a part or file, or none</td><td>The catalog record for one item, or the whole catalog.</td></tr>
+<tr><td><code>3d</code></td><td data-label="NAME">a part or a model file</td><td data-label="Shows">The model, live.</td></tr>
+<tr><td><code>print</code></td><td data-label="NAME">a part, a sliced file, or a model file</td><td data-label="Shows">The sliced toolpaths, layer by layer, with the Print button. A model that is not sliced shows that it is not.</td></tr>
+<tr><td><code>fit</code></td><td data-label="NAME">a part, model file, fit's id, or <code>A+B</code> (two solids)</td><td data-label="Shows">The two parts where they meet: clearances, sections, seated and apart.</td></tr>
+<tr><td><code>check</code></td><td data-label="NAME">a check's id, or none</td><td data-label="Shows">One check with its evidence, or every check.</td></tr>
+<tr><td><code>change</code></td><td data-label="NAME">a change's id, or none</td><td data-label="Shows">Before and after, or the list of changes.</td></tr>
+<tr><td><code>guide</code></td><td data-label="NAME">a document's path, or none</td><td data-label="Shows">A guide or drawing, or the shelf of them.</td></tr>
+<tr><td><code>cost</code></td><td data-label="NAME">none</td><td data-label="Shows">What a unit costs and what the next units need.</td></tr>
+<tr><td><code>build</code></td><td data-label="NAME">a part, or none</td><td data-label="Shows">What stock covers for building that part.</td></tr>
+<tr><td><code>parts</code></td><td data-label="NAME">a part or file, or none</td><td data-label="Shows">The catalog record for one item, or the whole catalog.</td></tr>
 </tbody>
 </table></div>
 <p><code>3d</code>, <code>print</code> and <code>fit</code> need a <code>NAME</code>. Omit it for <code>cost</code>. A fit between two solids
@@ -108,8 +123,8 @@ never options.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>in</code></td><td>an absolute folder path, starting <code>/</code></td><td>The project folder the link was made in.</td></tr>
-<tr><td><code>project</code></td><td>a project id</td><td>The project's <code>id</code>; used when <code>in</code> is absent or is not on this Mac.</td></tr>
+<tr><td><code>in</code></td><td data-label="Value">an absolute folder path, starting <code>/</code></td><td data-label="Meaning">The project folder the link was made in.</td></tr>
+<tr><td><code>project</code></td><td data-label="Value">a project id</td><td data-label="Meaning">The project's <code>id</code>; used when <code>in</code> is absent or is not on this Mac.</td></tr>
 </tbody>
 </table></div>
 <p>The app opens <code>in</code> when it is inside a folder the person has already opened. Otherwise it asks
@@ -122,23 +137,23 @@ here: <code>view</code> already names the view.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>camera</code></td><td><code>front</code> <code>back</code> <code>left</code> <code>right</code> <code>top</code> <code>bottom</code> <code>iso</code></td><td>A named camera.</td></tr>
-<tr><td><code>cam</code></td><td><code>x,y,z</code></td><td>Direction from the target to the camera.</td></tr>
-<tr><td><code>up</code></td><td><code>x,y,z</code></td><td>The camera's up.</td></tr>
-<tr><td><code>target</code></td><td><code>x,y,z</code></td><td>The point looked at, mm.</td></tr>
-<tr><td><code>distance</code></td><td>mm</td><td>Camera distance from the target.</td></tr>
-<tr><td><code>span</code></td><td>mm</td><td>Orthographic half-height; makes the camera orthographic.</td></tr>
-<tr><td><code>only</code></td><td>globs</td><td>These solids drawn solid, the rest faint.</td></tr>
-<tr><td><code>hide</code></td><td>globs</td><td>Not drawn.</td></tr>
-<tr><td><code>xray</code></td><td>globs</td><td>Faint faces and edges.</td></tr>
-<tr><td><code>ghost</code></td><td>globs</td><td>Edges alone, faint.</td></tr>
-<tr><td><code>highlight</code></td><td>globs</td><td>Drawn in the selection colour.</td></tr>
-<tr><td><code>select</code></td><td>globs</td><td>The selection colour through everything.</td></tr>
-<tr><td><code>section</code></td><td><code>x,y,z:nx,ny,nz</code></td><td>Cut by the plane through the point, removing the side the normal points to.</td></tr>
-<tr><td><code>clip</code></td><td><code>a:lo,hi</code></td><td>Keep geometry with coordinate <code>a</code> (x, y or z) between <code>lo</code> and <code>hi</code>.</td></tr>
-<tr><td><code>edges</code></td><td><code>1</code> or <code>0</code></td><td>Feature edges on or off. Default <code>1</code>.</td></tr>
-<tr><td><code>rulers</code></td><td><code>1</code> or <code>0</code></td><td>Rulers along the model's box, in mm. Default <code>0</code>.</td></tr>
-<tr><td><code>pick</code></td><td>pick text</td><td>Geometry to light and frame, in the <a href="../picks/">pick grammar</a>; one line per <code>pick</code>. Repeatable. Without a camera, the view frames what is picked grown to at least a third of the size of the solid it lies on, or the solids a pick names alone.</td></tr>
+<tr><td><code>camera</code></td><td data-label="Value"><code>front</code> <code>back</code> <code>left</code> <code>right</code> <code>top</code> <code>bottom</code> <code>iso</code></td><td data-label="Meaning">A named camera.</td></tr>
+<tr><td><code>cam</code></td><td data-label="Value"><code>x,y,z</code></td><td data-label="Meaning">Direction from the target to the camera.</td></tr>
+<tr><td><code>up</code></td><td data-label="Value"><code>x,y,z</code></td><td data-label="Meaning">The camera's up.</td></tr>
+<tr><td><code>target</code></td><td data-label="Value"><code>x,y,z</code></td><td data-label="Meaning">The point looked at, mm.</td></tr>
+<tr><td><code>distance</code></td><td data-label="Value">mm</td><td data-label="Meaning">Camera distance from the target.</td></tr>
+<tr><td><code>span</code></td><td data-label="Value">mm</td><td data-label="Meaning">Orthographic half-height; makes the camera orthographic.</td></tr>
+<tr><td><code>only</code></td><td data-label="Value">globs</td><td data-label="Meaning">These solids drawn solid, the rest faint.</td></tr>
+<tr><td><code>hide</code></td><td data-label="Value">globs</td><td data-label="Meaning">Not drawn.</td></tr>
+<tr><td><code>xray</code></td><td data-label="Value">globs</td><td data-label="Meaning">Faint faces and edges.</td></tr>
+<tr><td><code>ghost</code></td><td data-label="Value">globs</td><td data-label="Meaning">Edges alone, faint.</td></tr>
+<tr><td><code>highlight</code></td><td data-label="Value">globs</td><td data-label="Meaning">Drawn in the selection colour.</td></tr>
+<tr><td><code>select</code></td><td data-label="Value">globs</td><td data-label="Meaning">The selection colour through everything.</td></tr>
+<tr><td><code>section</code></td><td data-label="Value"><code>x,y,z:nx,ny,nz</code></td><td data-label="Meaning">Cut by the plane through the point, removing the side the normal points to.</td></tr>
+<tr><td><code>clip</code></td><td data-label="Value"><code>a:lo,hi</code></td><td data-label="Meaning">Keep geometry with coordinate <code>a</code> (x, y or z) between <code>lo</code> and <code>hi</code>.</td></tr>
+<tr><td><code>edges</code></td><td data-label="Value"><code>1</code> or <code>0</code></td><td data-label="Meaning">Feature edges on or off. Default <code>1</code>.</td></tr>
+<tr><td><code>rulers</code></td><td data-label="Value"><code>1</code> or <code>0</code></td><td data-label="Meaning">Rulers along the model's box, in mm. Default <code>0</code>.</td></tr>
+<tr><td><code>pick</code></td><td data-label="Value">pick text</td><td data-label="Meaning">Geometry to light and frame, in the <a href="../picks/">pick grammar</a>; one line per <code>pick</code>. Repeatable. Without a camera, the view frames what is picked grown to at least a third of the size of the solid it lies on, or the solids a pick names alone.</td></tr>
 </tbody>
 </table></div>
 <p>Globs are comma-separated <code>*</code> and <code>?</code> patterns over whole solid names, as everywhere else.</p>
@@ -149,9 +164,9 @@ with the file as it is now from the same camera.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>compare</code></td><td><code>wipe</code> <code>difference</code> <code>flip</code></td><td>The file as it is now against <code>was</code>. <strong>Wipe</strong>: the earlier version left of a divider, the current right. <strong>Difference</strong>: the current version, blue where it stands outside the earlier one and orange where inside, with the earlier surface that stood outside it faint orange; a surface that was only re-meshed is not tinted. <strong>Flip</strong>: one version at a time, swapped in place while the person holds Flip.</td></tr>
-<tr><td><code>was</code></td><td><code>previous</code>, or 8 to 64 lowercase hex digits of a version's digest</td><td>The earlier version. Without <code>compare</code>, the view shows it by itself. With <code>compare</code> it defaults to <code>previous</code>, the version the file had before it last changed, and a writer leaves <code>was=previous</code> out.</td></tr>
-<tr><td><code>wipe</code></td><td>a share from 0 to 1</td><td>Where the wipe's divider stands across the frame, from the left. Default <code>0.5</code>. At <code>0</code> the picture is the current version alone; at <code>1</code>, the earlier one.</td></tr>
+<tr><td><code>compare</code></td><td data-label="Value"><code>wipe</code> <code>difference</code> <code>flip</code></td><td data-label="Meaning">The file as it is now against <code>was</code>. <strong>Wipe</strong>: the earlier version left of a divider, the current right. <strong>Difference</strong>: the current version, blue where it stands outside the earlier one and orange where inside, with the earlier surface that stood outside it faint orange; a surface that was only re-meshed is not tinted. <strong>Flip</strong>: one version at a time, swapped in place while the person holds Flip.</td></tr>
+<tr><td><code>was</code></td><td data-label="Value"><code>previous</code>, or 8 to 64 lowercase hex digits of a version's digest</td><td data-label="Meaning">The earlier version. Without <code>compare</code>, the view shows it by itself. With <code>compare</code> it defaults to <code>previous</code>, the version the file had before it last changed, and a writer leaves <code>was=previous</code> out.</td></tr>
+<tr><td><code>wipe</code></td><td data-label="Value">a share from 0 to 1</td><td data-label="Meaning">Where the wipe's divider stands across the frame, from the left. Default <code>0.5</code>. At <code>0</code> the picture is the current version alone; at <code>1</code>, the earlier one.</td></tr>
 </tbody>
 </table></div>
 <p>The app writes the version a <code>compare</code> shows as its digest's first 12 digits, so a copied link
@@ -161,12 +176,12 @@ opens the file as it is now and says the earlier version is no longer kept.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>component</code></td><td>a part ID</td><td>Print a component in the named assembly without leaving that assembly.</td></tr>
-<tr><td><code>solid</code></td><td>a solid name</td><td>Prefer the component matching the 3D selection when no component is specified.</td></tr>
-<tr><td><code>plate</code></td><td>a number from 1</td><td>Which plate of a sliced file. Defaults to the component’s catalog plate.</td></tr>
-<tr><td><code>layer</code></td><td>a number from 1</td><td>The layer shown.</td></tr>
-<tr><td><code>time</code></td><td>seconds</td><td>The moment shown; wins over <code>layer</code>.</td></tr>
-<tr><td><code>color</code></td><td><code>type</code> <code>height</code> <code>speed</code> <code>filament</code></td><td>What the toolpath colours mean. Default <code>type</code>.</td></tr>
+<tr><td><code>component</code></td><td data-label="Value">a part ID</td><td data-label="Meaning">Print a component in the named assembly without leaving that assembly.</td></tr>
+<tr><td><code>solid</code></td><td data-label="Value">a solid name</td><td data-label="Meaning">Prefer the component matching the 3D selection when no component is specified.</td></tr>
+<tr><td><code>plate</code></td><td data-label="Value">a number from 1</td><td data-label="Meaning">Which plate of a sliced file. Defaults to the component’s catalog plate.</td></tr>
+<tr><td><code>layer</code></td><td data-label="Value">a number from 1</td><td data-label="Meaning">The layer shown.</td></tr>
+<tr><td><code>time</code></td><td data-label="Value">seconds</td><td data-label="Meaning">The moment shown; wins over <code>layer</code>.</td></tr>
+<tr><td><code>color</code></td><td data-label="Value"><code>type</code> <code>height</code> <code>speed</code> <code>filament</code></td><td data-label="Meaning">What the toolpath colours mean. Default <code>type</code>.</td></tr>
 </tbody>
 </table></div>
 <h3 id="fit"><a class="anchor" href="#fit">Fit</a></h3>
@@ -178,18 +193,18 @@ default scene when one is set.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>moving</code></td><td>a solid name</td><td>Select this solid in the named model and choose a second one.</td></tr>
-<tr><td><code>fixed</code></td><td>a different solid name</td><td>Measure <code>moving</code> against this solid in the same model.</td></tr>
-<tr><td><code>pose</code></td><td><code>seated</code> or <code>apart</code></td><td>Parts as assembled, or drawn apart along the fit's pull. Default <code>seated</code>.</td></tr>
-<tr><td><code>map</code></td><td><code>1</code> or <code>0</code></td><td>Clearance colours on the meeting surfaces. Default <code>1</code>.</td></tr>
+<tr><td><code>moving</code></td><td data-label="Value">a solid name</td><td data-label="Meaning">Select this solid in the named model and choose a second one.</td></tr>
+<tr><td><code>fixed</code></td><td data-label="Value">a different solid name</td><td data-label="Meaning">Measure <code>moving</code> against this solid in the same model.</td></tr>
+<tr><td><code>pose</code></td><td data-label="Value"><code>seated</code> or <code>apart</code></td><td data-label="Meaning">Parts as assembled, or drawn apart along the fit's pull. Default <code>seated</code>.</td></tr>
+<tr><td><code>map</code></td><td data-label="Value"><code>1</code> or <code>0</code></td><td data-label="Meaning">Clearance colours on the meeting surfaces. Default <code>1</code>.</td></tr>
 </tbody>
 </table></div>
 <h3 id="other-views"><a class="anchor" href="#other-views">Other views</a></h3>
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">View</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>page</code></td><td><code>guide</code></td><td>a number from 1</td><td>The page shown. Default 1.</td></tr>
-<tr><td><code>quantity</code></td><td><code>build</code></td><td>a number from 1</td><td>How many to build. Default 1.</td></tr>
+<tr><td><code>page</code></td><td data-label="View"><code>guide</code></td><td data-label="Value">a number from 1</td><td data-label="Meaning">The page shown. Default 1.</td></tr>
+<tr><td><code>quantity</code></td><td data-label="View"><code>build</code></td><td data-label="Value">a number from 1</td><td data-label="Meaning">How many to build. Default 1.</td></tr>
 </tbody>
 </table></div>
 <h2 id="numbers"><a class="anchor" href="#numbers">Numbers</a></h2>
@@ -217,12 +232,12 @@ existing tab forward and applies the link's options. Any other link opens a new 
 <p><code>https://bomcad.com/open</code> is a static page. It reads the text after <code>#</code> in the browser, never
 sends it anywhere, tries <code>bomcad:BODY</code> once, and shows what the link names with a button that
 tries again.</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/link/LINKS.md"><code>crates/link/LINKS.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

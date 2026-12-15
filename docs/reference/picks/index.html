@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pick grammar, version 1 · bomcad reference</title>
+<title>Pick grammar, version 1 · Bomcad</title>
 <meta name="description" content="The text the 3D viewer copies when you click a face or an edge.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,28 +19,44 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#frame-and-units">Frame and units</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#lines">Lines</a></li><li><a href="#several-picks">Several picks</a></li><li><a href="#lines-a-reader-does-not-know">Lines a reader does not know</a></li><li><a href="#examples">Examples</a></li><li><a href="#links">Links</a></li><li><a href="#reading">Reading</a></li></ol></nav>
-<article>
 <h1 id="pick-grammar-version-1">Pick grammar, version 1</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#frame-and-units">Frame and units</a></li><li><a href="#numbers">Numbers</a></li><li><a href="#lines">Lines</a></li><li><a href="#several-picks">Several picks</a></li><li><a href="#lines-a-reader-does-not-know">Lines a reader does not know</a></li><li><a href="#examples">Examples</a></li><li><a href="#links">Links</a></li><li><a href="#reading">Reading</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
+<pre><code>file: pump-mount.mesh
+solid: bracket
+face: plane · n x=0.000 y=0.000 z=1.000 · thru x=30.000 y=30.000 z=9.000</code></pre>
+<p>These three lines are what a 3D view copies when a person clicks the flat face of the sample
+pump mount's bracket that its screws sit on:</p>
+<ul><li><code>file:</code> is the model the click was made on.</li>
+<li><code>solid:</code> is the part clicked.</li>
+<li><code>face:</code> is the face itself: flat (<code>plane</code>), facing straight up (<code>n</code>, its normal, is +Z), and
+passing through the point clicked, 30 mm, 30 mm and 9 mm from the model's origin.</li></ul>
 <p>A pick is a line of text that locates geometry: a straight edge, an arc, a circle, a plane, a
 cylinder, a curved face, a point, a face at a point, or a box. A 3D view writes picks when a
 person clicks geometry and copies; an agent reads them, composes its own, and turns them into
 links that light the same spot in the view.</p>
 <p>A pick locates geometry. It does not say what the geometry means: whether a face is a seal, a
 datum or a mistake is a question for whoever reads the pick.</p>
-<p>The cases in <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/fixtures/picks.json"><code>fixtures/picks.json</code></a> are the contract. Every writer must
-produce each case's <code>text</code> from its <code>request</code> byte for byte, and every reader must read each
-<code>text</code> back. <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/fixtures/refused.json"><code>fixtures/refused.json</code></a> lists texts a reader must refuse,
-with the line it must name.</p>
 <h2 id="frame-and-units"><a class="anchor" href="#frame-and-units">Frame and units</a></h2>
 <p>Every coordinate and length is in millimetres, in the world frame: +Z up, right-handed. A point
 is written <code>P</code> = <code>x=N y=N z=N</code>.</p>
 <h2 id="numbers"><a class="anchor" href="#numbers">Numbers</a></h2>
 <p>A writer prints every coordinate and length with exactly three decimals, rounding half away
 from zero on the number's exact binary value (<code>0.0625</code> → <code>0.063</code>, <code>-0.0625</code> → <code>-0.063</code>,
-<code>1.0005</code> → <code>1.000</code> because its binary value lies below the half). <code>-0.000</code> is written <code>0.000</code>.
-This is what JavaScript's <code>Number.prototype.toFixed(3)</code> does.</p>
+<code>1.0005</code> → <code>1.000</code> because its binary value lies below the half). <code>-0.000</code> is written <code>0.000</code>.</p>
 <p>Angles in a <code>view:</code> line are degrees, rounded the same way, then written without trailing zeros
 or a bare point: <code>-70</code>, <code>12.5</code>, <code>0</code>.</p>
 <p>A writer refuses a number that is not finite or whose size exceeds 1e9 mm.</p>
@@ -59,12 +75,12 @@ cannot label a geometric pick. The kind is read from the body, not the label.</p
 <div class="table"><table>
 <thead><tr><th scope="col">kind</th><th scope="col">body</th><th scope="col">request fields</th></tr></thead>
 <tbody>
-<tr><td>straight</td><td><code>P → P · len N · straight · dir P</code></td><td><code>a</code>, <code>b</code></td></tr>
-<tr><td>arc</td><td><code>P → P · len N · arc r=N · center P · axis P</code></td><td><code>a</code>, <code>b</code>, <code>center</code>, <code>axis</code>, <code>r</code>, <code>length</code></td></tr>
-<tr><td>circle</td><td><code>circle ⌀N · center P · circumference N · axis P</code></td><td><code>center</code>, <code>d</code>, <code>axis</code>, <code>circumference</code></td></tr>
-<tr><td>plane</td><td><code>plane · n P · thru P</code></td><td><code>n</code>, <code>thru</code></td></tr>
-<tr><td>cylinder</td><td><code>cylinder · r=N · axis P · dir P</code></td><td><code>r</code>, <code>axis</code> (a point on the axis), <code>dir</code></td></tr>
-<tr><td>curved</td><td><code>curved · near P</code></td><td><code>near</code></td></tr>
+<tr><td>straight</td><td data-label="body"><code>P → P · len N · straight · dir P</code></td><td data-label="request fields"><code>a</code>, <code>b</code></td></tr>
+<tr><td>arc</td><td data-label="body"><code>P → P · len N · arc r=N · center P · axis P</code></td><td data-label="request fields"><code>a</code>, <code>b</code>, <code>center</code>, <code>axis</code>, <code>r</code>, <code>length</code></td></tr>
+<tr><td>circle</td><td data-label="body"><code>circle ⌀N · center P · circumference N · axis P</code></td><td data-label="request fields"><code>center</code>, <code>d</code>, <code>axis</code>, <code>circumference</code></td></tr>
+<tr><td>plane</td><td data-label="body"><code>plane · n P · thru P</code></td><td data-label="request fields"><code>n</code>, <code>thru</code></td></tr>
+<tr><td>cylinder</td><td data-label="body"><code>cylinder · r=N · axis P · dir P</code></td><td data-label="request fields"><code>r</code>, <code>axis</code> (a point on the axis), <code>dir</code></td></tr>
+<tr><td>curved</td><td data-label="body"><code>curved · near P</code></td><td data-label="request fields"><code>near</code></td></tr>
 </tbody>
 </table></div>
 <p>A straight edge's <code>len</code> and <code>dir</code> are derived: the writer computes them from its endpoints
@@ -79,9 +95,9 @@ line writes back byte for byte.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">line</th><th scope="col">meaning</th><th scope="col">request</th></tr></thead>
 <tbody>
-<tr><td><code>click: P</code></td><td>a point</td><td><code>{"kind":"click","point":[x,y,z]}</code></td></tr>
-<tr><td><code>face: P</code></td><td>the face that point lies on</td><td><code>{"kind":"face","point":[x,y,z]}</code></td></tr>
-<tr><td><code>box: P to P</code></td><td>the surface inside the axis-aligned box with these opposite corners, in either order</td><td><code>{"kind":"box","lo":[…],"hi":[…]}</code></td></tr>
+<tr><td><code>click: P</code></td><td data-label="meaning">a point</td><td data-label="request"><code>{"kind":"click","point":[x,y,z]}</code></td></tr>
+<tr><td><code>face: P</code></td><td data-label="meaning">the face that point lies on</td><td data-label="request"><code>{"kind":"face","point":[x,y,z]}</code></td></tr>
+<tr><td><code>box: P to P</code></td><td data-label="meaning">the surface inside the axis-aligned box with these opposite corners, in either order</td><td data-label="request"><code>{"kind":"box","lo":[…],"hi":[…]}</code></td></tr>
 </tbody>
 </table></div>
 <p><code>face:</code> with a bare point is a face pick; <code>face:</code> with a body such as <code>plane · …</code> is that
@@ -96,10 +112,10 @@ are empty. A reader also accepts curly quotes <code>“…”</code>, which chat
 <div class="table"><table>
 <thead><tr><th scope="col">line</th><th scope="col">meaning</th><th scope="col">request</th></tr></thead>
 <tbody>
-<tr><td><code>file: PATH</code></td><td>the file the picks were taken off, as the viewer names it</td><td><code>"file"</code> beside <code>"picks"</code></td></tr>
-<tr><td><code>solid: NAME</code></td><td>a solid the picks lie on</td><td><code>{"kind":"solid","name":…}</code></td></tr>
-<tr><td><code>view: az=N el=N</code></td><td>the side to look from: azimuth from +X toward +Y, elevation up from level, in degrees</td><td><code>{"kind":"view","az":…,"el":…}</code></td></tr>
-<tr><td><code>sources: R; R; …</code></td><td>what made the face of the pick on the line before</td><td><code>{"kind":"sources","records":[…]}</code></td></tr>
+<tr><td><code>file: PATH</code></td><td data-label="meaning">the file the picks were taken off, as the viewer names it</td><td data-label="request"><code>"file"</code> beside <code>"picks"</code></td></tr>
+<tr><td><code>solid: NAME</code></td><td data-label="meaning">a solid the picks lie on</td><td data-label="request"><code>{"kind":"solid","name":…}</code></td></tr>
+<tr><td><code>view: az=N el=N</code></td><td data-label="meaning">the side to look from: azimuth from +X toward +Y, elevation up from level, in degrees</td><td data-label="request"><code>{"kind":"view","az":…,"el":…}</code></td></tr>
+<tr><td><code>sources: R; R; …</code></td><td data-label="meaning">what made the face of the pick on the line before</td><td data-label="request"><code>{"kind":"sources","records":[…]}</code></td></tr>
 </tbody>
 </table></div>
 <ul><li><code>file:</code> comes first or not at all, and at most once.</li>
@@ -175,12 +191,12 @@ of a curved surface and the face is that smooth region. A viewer's Face mode sel
 <li>a box: every face with triangles inside the box.</li></ul>
 <p>A boundary mesh edge is one between two stated faces, or, without stated faces, between
 triangles folded more than 30°, or one held by other than two triangles.</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/pick/GRAMMAR.md"><code>crates/pick/GRAMMAR.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

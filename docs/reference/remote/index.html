@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Remote access · bomcad reference</title>
-<meta name="description" content="How bomcad remote access pairs phones and tablets, encrypts every frame end to end, serves the viewer from your Mac, and revokes devices.">
+<title>Remote access · Bomcad</title>
+<meta name="description" content="From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
 <link rel="stylesheet" href="../../site.css">
@@ -19,62 +19,49 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#pairing">Pairing and one-time secrets</a></li><li><a href="#encryption">End-to-end encryption</a></li><li><a href="#relay">The blind relay</a></li><li><a href="#served-from-your-mac">Served from your Mac</a></li><li><a href="#devices-and-revocation">Devices and revocation</a></li></ol></nav>
-<article>
 <h1 id="remote-access">Remote access</h1>
-<p>Remote access lets you inspect the CAD projects open in <strong>bomcad for Mac</strong> from a phone or tablet — in the workshop, beside a 3D printer, or away from your desk — without accounts, cloud uploads, or open firewall ports.</p>
-<p>Remote access is part of the bomcad Mac app that you build from the source code (the <a href="https://github.com/derekbreden/bomcad#native-mac-app-bomcadapp">README says how</a>), and it is off until you turn it on in <strong>Settings › Remote</strong>.</p>
-
-<h2 id="pairing"><a class="anchor" href="#pairing">Pairing and one-time secrets</a></h2>
-<p>When you pair a phone or tablet, bomcad generates a short-lived QR code and pairing link that points to <a href="../../remote/"><code>bomcad.com/remote/</code></a>:</p>
-<pre><code>https://bomcad.com/remote/#h=&lt;host_id&gt;&amp;pk=&lt;host_pk&gt;&amp;p=&lt;one_time_secret&gt;[&amp;r=&lt;relay_url&gt;]</code></pre>
-<div class="table"><table>
-<thead><tr><th scope="col">Field</th><th scope="col">What it holds</th></tr></thead>
-<tbody>
-<tr><td><code>h</code></td><td>A random 128-bit room identifier used to match your phone and Mac at the relay.</td></tr>
-<tr><td><code>pk</code></td><td>Your Mac’s 65-byte uncompressed P-256 public key, pinned by the browser to verify your Mac’s identity.</td></tr>
-<tr><td><code>p</code></td><td>A single-use pairing secret (<code>bcr_p_…</code>) that expires automatically and cannot be reused once redeemed.</td></tr>
-<tr><td><code>r</code></td><td>Optional WebSocket address for a self-hosted relay. Omitted when using <code>wss://relay.bomcad.com</code>.</td></tr>
-</tbody>
-</table></div>
-<p>Every parameter sits after <code>#</code> in the URL fragment, so the browser never sends it to <code>bomcad.com</code>. On load, the page reads the fragment in memory and removes it from the address bar immediately via <code>history.replaceState</code>.</p>
-<p>After scanning the QR code, choose <strong>Add to Home Screen</strong> to install <code>bomcad.com/remote/</code> as a standalone full-screen web app. Its Service Worker caches only the tiny bootstrap shell — never your project files, renders, or tokens.</p>
-
-<h2 id="encryption"><a class="anchor" href="#encryption">End-to-end encryption</a></h2>
-<p>Before any token, app bundle, or project data crosses the network, the browser and your Mac complete a P-256 ECDH handshake over the WebSocket channel:</p>
-<ul>
-<li><strong>Ephemeral + pinned identity agreement</strong>: Both sides generate fresh ephemeral P-256 key pairs and compute two shared secrets — one between the ephemeral keys (forward secrecy) and one against your Mac’s pinned identity key <code>pk</code> (authenticating your Mac).</li>
-<li><strong>Session key derivation</strong>: Both sides hash the protocol domain, room ID, public keys, and random nonces into a salt, then derive separate <code>c2s</code> and <code>s2c</code> 256-bit AES-GCM keys with HKDF-SHA256.</li>
-<li><strong>Host proof</strong>: Your Mac encrypts a fixed proof (<code>bomcad-host-ok</code>) with the <code>s2c</code> key at sequence <code>0</code>. If verification fails, the browser aborts before sending the pairing secret or device token.</li>
-<li><strong>Ordered encrypted frames</strong>: Every subsequent message is wrapped in <code>[seq: u64 BE][AES-256-GCM ciphertext + tag]</code> with the sequence number bound as both nonce and associated data. Replayed, reordered, or altered frames terminate the session immediately.</li>
-</ul>
-
-<h2 id="relay"><a class="anchor" href="#relay">The blind relay</a></h2>
-<p>Because Macs sit behind home routers and firewalls, your Mac opens an outbound WebSocket to <code>relay.bomcad.com</code> when remote access is enabled, and your phone connects to the same room ID.</p>
-<ul>
-<li>The relay runs as a minimal Cloudflare Worker + Durable Object (<code>relay/cloudflare/</code>) with zero persistent storage.</li>
-<li>It never receives your Mac’s private key, your pairing secret, or your device tokens, and it cannot decrypt any frame it forwards.</li>
-<li>If your Mac is asleep or bomcad is closed, the relay closes incoming phone connections with code <code>4004</code> (<code>laptop_offline</code>) and the phone retries automatically.</li>
-<li>You can deploy <code>relay/cloudflare/</code> to your own Cloudflare account and enter your own relay URL if you prefer not to use <code>relay.bomcad.com</code>.</li>
-</ul>
-
-<h2 id="served-from-your-mac"><a class="anchor" href="#served-from-your-mac">Served from your Mac</a></h2>
-<p>The static page at <code>bomcad.com/remote/</code> contains no CAD viewer, no app interface, and no project logic. Once the encrypted tunnel is authenticated, your Mac serves the remote interface directly over the tunnel: <code>/app/boot.json</code>, stylesheets, scripts, 3D scenes, rendered pictures, thumbnails, and PDF guides.</p>
-<p>Your phone always runs the exact interface that matches the version of bomcad installed on your Mac, and only open projects on your Mac can be inspected (read-only).</p>
-
-<h2 id="devices-and-revocation"><a class="anchor" href="#devices-and-revocation">Devices and revocation</a></h2>
-<p>When a one-time pairing secret is redeemed inside the encrypted tunnel, your Mac issues a dedicated per-device token (<code>bcr_d_…</code>) for that browser and discards the pairing secret.</p>
-<ul>
-<li><strong>Hashes only on your Mac</strong>: bomcad stores only cryptographic hashes (plus a short visible prefix) of pairing secrets and device tokens — never the raw tokens.</li>
-<li><strong>Manage devices anytime</strong>: In <strong>Settings › Remote</strong>, you can see every paired device, rename it, or revoke one device or all devices at once.</li>
-<li><strong>Immediate disconnect</strong>: Revoking a device drops its live connection immediately (<code>session.revoked</code> / close code <code>4001</code>), wipes its saved token from browser storage, and requires a fresh QR code to pair again.</li>
-</ul>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#pair-a-phone-or-tablet">Pair a phone or tablet</a></li><li><a href="#what-stays-private">What stays private</a></li><li><a href="#the-relay">The relay</a></li><li><a href="#devices">Devices</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
+<p>Look at the CAD projects open in Bomcad on your Mac from a phone or tablet: in the workshop, beside the printer, or away from your desk. There is no account to create, nothing is uploaded, and no port on your router has to be opened.</p>
+<p>Remote access is part of the Mac app you build from the source code (<a href="https://github.com/derekbreden/bomcad#native-mac-app-bomcadapp">the README says how</a>). It stays off until you turn it on.</p>
+<h2 id="pair-a-phone-or-tablet"><a class="anchor" href="#pair-a-phone-or-tablet">Pair a phone or tablet</a></h2>
+<ol><li>In Bomcad on your Mac, open <strong>Settings › Remote</strong> and turn on remote access.</li>
+<li>Scan the QR code with the phone's camera. It opens <a href="https://bomcad.com/remote/">bomcad.com/remote</a> and connects to your Mac.</li>
+<li>To open it full screen next time, like an app, choose <strong>Add to Home Screen</strong>.</li></ol>
+<p>A pairing link works once, and only for ten minutes. If it has expired or been used, make a new one in <strong>Settings › Remote</strong>. On a device without a camera, copy the link instead and paste it under <strong>Paste a pairing link instead</strong>.</p>
+<h2 id="what-stays-private"><a class="anchor" href="#what-stays-private">What stays private</a></h2>
+<ul><li>The pairing link's secret comes after the <code>#</code> in its address. Browsers never send that part to a website, so bomcad.com never sees it, and the page clears it from the address bar as soon as it has read it.</li>
+<li>Before anything else is sent, the phone checks that it is talking to your Mac, with the key the pairing link carries. If the check fails, it stops there.</li>
+<li>From then on, everything between the phone and your Mac is encrypted end to end (P-256 key agreement, AES-256-GCM). A message that was changed, replayed or reordered on the way closes the connection.</li>
+<li>The page at bomcad.com/remote holds no app and no project files. Once it is connected, your Mac sends the screens, so the phone always matches the Bomcad on your Mac. From the phone, projects can be looked at, not changed.</li>
+<li>The phone keeps only what it needs to reconnect. It never keeps your project files or pictures of them.</li></ul>
+<h2 id="the-relay"><a class="anchor" href="#the-relay">The relay</a></h2>
+<p>Your Mac and your phone are usually on different networks, so both connect out to a relay at <code>relay.bomcad.com</code> that passes the encrypted messages between them. The relay cannot read them and keeps nothing. It never sees your Mac's keys, a pairing secret or a device's token.</p>
+<p>If your Mac is asleep or Bomcad is closed, the phone says your Mac is offline and keeps trying until it is back.</p>
+<p>To use a relay of your own instead, deploy <a href="https://github.com/derekbreden/bomcad/tree/main/relay/cloudflare">the relay's source</a> to your own Cloudflare account and enter its address in <strong>Settings › Remote</strong>.</p>
+<h2 id="devices"><a class="anchor" href="#devices">Devices</a></h2>
+<p>Each paired phone or tablet gets a token of its own, and your Mac keeps only a fingerprint of it, never the token itself.</p>
+<ul><li><strong>Settings › Remote</strong> lists every paired device, and you can rename any of them.</li>
+<li>Revoke one device, or all of them, from the same place. A revoked device is disconnected at once, forgets its token, and needs a new QR code to pair again.</li></ul>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

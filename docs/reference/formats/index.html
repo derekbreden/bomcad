@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3D File Formats &amp; SolidWorks STEP Export Guide · bomcad reference</title>
+<title>3D files and SolidWorks export · Bomcad</title>
 <meta name="description" content="Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,46 +19,58 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#supported-files">Supported files</a></li><li><a href="#exporting-from-solidworks-and-other-parametric-cad">Exporting from SolidWorks (and other parametric CAD)</a></li><li><a href="#revision-control--eco-gated-releases">Revision control &amp; ECO-gated releases</a></li><li><a href="#troubleshooting-cad-imports">Troubleshooting CAD imports</a></li></ol></nav>
+<h1 id="3d-files-and-solidworks-export">3D files and SolidWorks export</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#the-files-bomcad-opens">The files Bomcad opens</a></li><li><a href="#exporting-from-solidworks">Exporting from SolidWorks</a></li><li><a href="#releasing-a-drawing">Releasing a drawing</a></li><li><a href="#when-a-model-doesnt-look-right">When a model doesn't look right</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
 <article>
-<h1 id="3d-file-formats--solidworks-step-export-guide">3D File Formats &amp; SolidWorks STEP Export Guide</h1>
-<p>Bomcad inspects 3D assemblies, parts, and 2D engineering drawing PDFs directly in your browser or desktop app without requiring a local CAD seat.</p>
-<h2 id="supported-files"><a class="anchor" href="#supported-files">Supported files</a></h2>
+<p>Bomcad opens 3D models and PDF drawings in the desktop app and in the browser, without a CAD program on the computer. This page says which files it opens, and how to export them from SolidWorks.</p>
+<h2 id="the-files-bomcad-opens"><a class="anchor" href="#the-files-bomcad-opens">The files Bomcad opens</a></h2>
 <div class="table"><table>
-<thead><tr><th scope="col">Format</th><th scope="col">Extensions</th><th scope="col">Recommended use</th></tr></thead>
+<thead><tr><th scope="col">File</th><th scope="col">Extensions</th><th scope="col">What it's for</th></tr></thead>
 <tbody>
-<tr><td><strong>STEP (solid B-rep)</strong></td><td><code>.step</code>, <code>.stp</code></td><td>Primary exchange format from SolidWorks, Fusion, Inventor, Creo, NX, and Onshape. Preserves exact part names, assembly hierarchy, and dimensions. Opens in the Mac app and on a team server.</td></tr>
-<tr><td><strong>2D engineering drawings</strong></td><td><code>.pdf</code></td><td>Controlled drawings stored in <strong>Engineering → Parts &amp; 3D → Drawings &amp; Vault</strong>, with revision lifecycle and ECO approval gating.</td></tr>
-<tr><td><strong>3MF</strong></td><td><code>.3mf</code></td><td>Multi-part assemblies and slicer packages (Bomcad also reads print time and filament usage from sliced 3MF files).</td></tr>
-<tr><td><strong>glTF / GLB</strong></td><td><code>.glb</code>, <code>.gltf</code></td><td>Lightweight visual assemblies and textured models for fast browser inspection.</td></tr>
-<tr><td><strong>STL &amp; OBJ</strong></td><td><code>.stl</code>, <code>.obj</code></td><td>Single-body meshes for 3D printing, quick geometry checks, and legacy scans.</td></tr>
-<tr><td><strong>G-code</strong></td><td><code>.gcode</code></td><td>Sliced print toolpaths for time, mass, and cost estimation in <strong>Engineering → CNC &amp; 3D Print</strong>.</td></tr>
+<tr><td><strong>STEP</strong></td><td data-label="Extensions"><code>.step</code>, <code>.stp</code></td><td data-label="What it&#x27;s for">The way to bring an assembly in from SolidWorks, Fusion, Inventor, Creo, NX or Onshape. Keeps each part's name, the assembly's structure and real dimensions. Opens in the Mac app and on a team server.</td></tr>
+<tr><td><strong>PDF drawings</strong></td><td data-label="Extensions"><code>.pdf</code></td><td data-label="What it&#x27;s for">A part's controlled drawings, kept in <strong>Engineering → Parts &amp; 3D → Drawings &amp; Vault</strong> with their revisions.</td></tr>
+<tr><td><strong>3MF</strong></td><td data-label="Extensions"><code>.3mf</code></td><td data-label="What it&#x27;s for">Assemblies of several parts, and sliced print files: Bomcad reads a slice's print time and filament.</td></tr>
+<tr><td><strong>glTF</strong></td><td data-label="Extensions"><code>.glb</code>, <code>.gltf</code></td><td data-label="What it&#x27;s for">Light models that load quickly, with their colors.</td></tr>
+<tr><td><strong>STL and OBJ</strong></td><td data-label="Extensions"><code>.stl</code>, <code>.obj</code></td><td data-label="What it&#x27;s for">Single meshes for 3D printing, quick checks and scans.</td></tr>
+<tr><td><strong>G-code</strong></td><td data-label="Extensions"><code>.gcode</code></td><td data-label="What it&#x27;s for">Sliced toolpaths, for the time, filament and cost of a print in <strong>Engineering → CNC &amp; 3D Print</strong>.</td></tr>
 </tbody>
 </table></div>
-<h2 id="exporting-from-solidworks-and-other-parametric-cad"><a class="anchor" href="#exporting-from-solidworks-and-other-parametric-cad">Exporting from SolidWorks (and other parametric CAD)</a></h2>
-<p>Bomcad opens neutral <strong>STEP</strong> files and <strong>2D PDF</strong> drawings rather than proprietary native <code>.SLDPRT</code>, <code>.SLDASM</code>, or <code>.SLDDRW</code> binary files. This keeps your vault portable across vendors, machinists, and long-term archives without vendor lock-in.</p>
-<p>To export cleanly from SolidWorks:</p>
-<ol><li>Open your part or top-level assembly in SolidWorks and choose <strong>File → Save As</strong>.</li>
-<li>Set <strong>Save as type</strong> to <strong>STEP AP214 (<code>.step</code>)</strong> (recommended for color and assembly structure) or <strong>STEP AP242</strong>.</li>
-<li>Click <strong>Options…</strong> and verify:
-<ul><li><strong>Output as:</strong> Solid/Surface geometry (avoid wireframe-only export).</li>
-<li><strong>Export face/edge properties</strong> enabled if you want part colors preserved.</li>
-<li><strong>Split periodic faces</strong> left at default unless a specific cylinder fails to mesh.</li></ul></li>
-<li>For your controlled 2D print, choose <strong>File → Save As → Adobe Portable Document Format (<code>.pdf</code>)</strong> from the <code>.SLDDRW</code> sheet and attach the PDF in <strong>Parts &amp; 3D → Drawings &amp; Vault</strong> (or directly inside an Engineering Change Order).</li></ol>
-<h2 id="revision-control--eco-gated-releases"><a class="anchor" href="#revision-control--eco-gated-releases">Revision control &amp; ECO-gated releases</a></h2>
-<p>Controlled files in <strong>Drawings &amp; Vault</strong> track revision status (<code>In Work</code>, <code>In Review</code>, <code>Released</code>, <code>Obsolete</code>). Moving a controlled 2D drawing PDF to <strong>Released</strong> requires an approved Engineering Change Order (ECO) so unreviewed drawings never reach the shop floor.</p>
-<h2 id="troubleshooting-cad-imports"><a class="anchor" href="#troubleshooting-cad-imports">Troubleshooting CAD imports</a></h2>
-<ul><li><strong>On Windows:</strong> the Windows app opens 3MF, glTF, STL, and OBJ files. Export one of those from your CAD program, or open the STEP file in the Mac app or on a team server.</li>
-<li><strong>Model opens empty or missing faces:</strong> Re-export as <strong>solid STEP AP214 or AP242</strong>. Surface-only or wireframe STEP exports without closed solid bodies may not triangulate cleanly.</li>
-<li><strong>Dimensions look 25.4× off:</strong> STL and OBJ files do not store physical units; switch the viewer unit toggle (<code>in</code> / <code>mm</code>) or export <strong>STEP</strong> or <strong>3MF</strong>, which carry explicit physical units.</li>
-<li><strong>Assembly loads as one merged body:</strong> Export as a multi-body STEP assembly (<code>AP214</code> / <code>AP242</code>) or <code>.3mf</code> rather than a flattened <code>.stl</code> so Bomcad can display each sub-part in the component tree and run clearance checks between mating parts.</li>
-<li><strong>Very large assemblies slow to load:</strong> Suppress cosmetic threads, embossed text, and tiny purchased fastener internals before exporting STEP for shop-floor and quoting previews.</li></ul>
+<h2 id="exporting-from-solidworks"><a class="anchor" href="#exporting-from-solidworks">Exporting from SolidWorks</a></h2>
+<p>Bomcad opens STEP models and PDF drawings, not SolidWorks' own <code>.SLDPRT</code>, <code>.SLDASM</code> and <code>.SLDDRW</code> files, so export those first.</p>
+<ol><li>Open the part, or the top-level assembly, and choose <strong>File → Save As</strong>.</li>
+<li>Set <strong>Save as type</strong> to <strong>STEP AP214 (<code>.step</code>)</strong>, which keeps colors and the assembly's structure, or to <strong>STEP AP242</strong>.</li>
+<li>Click <strong>Options…</strong> and check that:
+<ul><li><strong>Output as</strong> is <strong>Solid/Surface geometry</strong>, not wireframe.</li>
+<li><strong>Export face/edge properties</strong> is on, to keep the parts' colors.</li>
+<li><strong>Split periodic faces</strong> is left as it is, unless one cylinder fails to show.</li></ul></li>
+<li>For the drawing, open the <code>.SLDDRW</code> sheet and choose <strong>File → Save As → Adobe Portable Document Format (<code>.pdf</code>)</strong>. Attach the PDF in <strong>Parts &amp; 3D → Drawings &amp; Vault</strong>, or to the engineering change it belongs to.</li></ol>
+<h2 id="releasing-a-drawing"><a class="anchor" href="#releasing-a-drawing">Releasing a drawing</a></h2>
+<p>Each drawing in <strong>Drawings &amp; Vault</strong> is <strong>In Work</strong>, <strong>In Review</strong>, <strong>Released</strong> or <strong>Obsolete</strong>. A drawing becomes <strong>Released</strong> only when the engineering change that carries it is approved, so the shop floor sees only reviewed drawings.</p>
+<h2 id="when-a-model-doesnt-look-right"><a class="anchor" href="#when-a-model-doesnt-look-right">When a model doesn't look right</a></h2>
+<ul><li><strong>On Windows:</strong> the Windows app opens 3MF, glTF, STL and OBJ files. Export one of those from your CAD program, or open the STEP file in the Mac app or on a team server.</li>
+<li><strong>Faces are missing, or the model is empty:</strong> export it again as solid STEP AP214 or AP242. A STEP export with only surfaces or wireframes, and no closed solids, may not show every face.</li>
+<li><strong>It's 25.4 times too big or too small:</strong> STL and OBJ files don't say whether they are in inches or millimetres. Switch the viewer between <strong>in</strong> and <strong>mm</strong>, or export STEP or 3MF, which carry their units.</li>
+<li><strong>The assembly comes in as one body:</strong> export a STEP assembly or a 3MF rather than one STL, so each part shows in the part tree and the clearance between parts can be checked.</li>
+<li><strong>A large assembly is slow to open:</strong> leave out cosmetic threads, embossed text and the insides of bought fasteners before you export.</li></ul>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

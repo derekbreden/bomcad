@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bomcad Platform Contracts · bomcad reference</title>
+<title>HTTP and OData API · Bomcad</title>
 <meta name="description" content="The endpoints a program calls, how it signs in, and the OpenAPI file.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,39 +19,71 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#contract-files">Contract Files</a></li><li><a href="#server-invariants">Server Invariants</a></li><li><a href="#regenerating-the-contract--typescript-types">Regenerating the Contract &amp; TypeScript Types</a></li><li><a href="#validating-contracts">Validating Contracts</a></li></ol></nav>
+<h1 id="http-and-odata-api">HTTP and OData API</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#signing-in">Signing in</a></li><li><a href="#companies">Companies</a></li><li><a href="#amounts-and-quantities">Amounts and quantities</a></li><li><a href="#changing-a-record">Changing a record</a></li><li><a href="#replies">Replies</a></li><li><a href="#live-changes-odata-and-webhooks">Live changes, OData and webhooks</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
 <article>
-<h1 id="bomcad-platform-contracts">Bomcad Platform Contracts</h1>
-<p>This directory holds the generated OpenAPI specification and domain event catalog shared across the Bomcad HTTP server (<code>crates/server</code>), CLI/MCP tools, and clients (<code>web/app/</code>, <code>Bomcad.app</code>, Tauri desktop, iOS/Android mobile, and Paired Remote PWA).</p>
-<h2 id="contract-files"><a class="anchor" href="#contract-files">Contract Files</a></h2>
-<div class="table"><table>
-<thead><tr><th scope="col">File</th><th scope="col">Purpose</th></tr></thead>
-<tbody>
-<tr><td><a href="https://github.com/derekbreden/bomcad/blob/main/contracts/openapi.yaml"><code>openapi.yaml</code></a></td><td>Generated OpenAPI 3.1.0 specification covering every <code>/api/*</code> endpoint, typed request/response envelope, query parameters, <code>expected_version</code> optimistic concurrency, and route access rules.</td></tr>
-<tr><td><a href="https://github.com/derekbreden/bomcad/blob/main/contracts/events_v2.json"><code>events_v2.json</code></a></td><td>Canonical <code>EventEnvelope</code> schema, GL account code table, and <code>aggregate_type</code> / <code>event_type</code> catalog across all domains.</td></tr>
-</tbody>
-</table></div>
-<h2 id="server-invariants"><a class="anchor" href="#server-invariants">Server Invariants</a></h2>
-<ol><li><strong>Single Typed Route Table:</strong> Every HTTP endpoint is registered once in <code>crates/server/src/routes.rs</code> under <code>/api/*</code>, with <code>/api/status</code>, <code>/api/openapi.json</code>, <code>/api/auth/*</code>, <code>/api/tenants*</code>, <code>/api/tenants/{tenant}/events</code> (SSE), <code>/api/tenants/{tenant}/odata/*</code> (OData v4), and signed <code>/api/webhooks/{provider}</code> routes.</li>
-<li><strong>Code Is the Contract:</strong> <code>contracts/openapi.yaml</code> is generated directly from the Rust handler signatures and route table in <code>crates/server</code>. The <code>contracts_openapi_yaml_matches_route_table</code> test enforces zero drift between the running server and the committed YAML.</li>
-<li><strong>Database-per-Tenant SQLite WAL:</strong> Every <code>/api/tenants/{tenant}/*</code> route resolves to <code>&lt;workspace&gt;/.bomcad/tenants/{tenant}/workspace.sqlite</code> (pooled concurrent readers, serialized writer, and atomic in-transaction CQRS tables). Authentication state lives in <code>&lt;workspace&gt;/.bomcad/auth.sqlite</code>.</li>
-<li><strong>Fail-Closed Auth &amp; Strict CORS:</strong> Every non-public route verifies a <code>bomcad_session</code> <code>HttpOnly</code> cookie or <code>Authorization: Bearer &lt;token&gt;</code> (<code>bct_...</code>, <code>bcl_...</code>, or draft-only <code>bca_...</code>) through the single access layer in <code>crates/server/src/caller.rs</code> and <code>crates/server/src/gate.rs</code>.</li>
-<li><strong>Exact Decimal Wire Precision:</strong> Monetary amounts, FX rates, tax rates, and inventory quantities serialize as decimal strings (<code>^-?\d+(\.\d+)?$</code>), matching <code>rust_decimal::serde::str</code>.</li></ol>
-<h2 id="regenerating-the-contract--typescript-types"><a class="anchor" href="#regenerating-the-contract--typescript-types">Regenerating the Contract &amp; TypeScript Types</a></h2>
-<p>Regenerate <code>contracts/openapi.yaml</code> from the Rust route table:</p>
-<pre><code class="language-bash">BOMCAD_WRITE_OPENAPI=1 cargo test -p bomcad-server --test server_tests contracts_openapi_yaml_matches_route_table</code></pre>
-<p>Regenerate <code>web/app/src/api/generated/schema.d.ts</code> from <code>contracts/openapi.yaml</code>:</p>
-<pre><code class="language-bash">cd web/app &amp;&amp; npm run codegen:openapi</code></pre>
-<h2 id="validating-contracts"><a class="anchor" href="#validating-contracts">Validating Contracts</a></h2>
-<pre><code class="language-bash">cargo test -p bomcad-server --test server_tests contracts_openapi_yaml_matches_route_table
-python3 -c 'import json; json.load(open("contracts/events_v2.json")); print("events_v2.json OK")'</code></pre>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/contracts/README.md"><code>contracts/README.md</code></a> on GitHub.</p>
+<p>Every Bomcad server answers HTTP under <code>/api/</code>. That covers the desktop app on your own computer
+and a <a href="../team-server/">team server</a> your company runs. Every route, with what it takes and
+what it returns, is in one OpenAPI 3.1 file:</p>
+<ul><li><code>GET /api/openapi.json</code> on any running server.</li>
+<li><a href="https://github.com/derekbreden/bomcad/blob/main/contracts/openapi.yaml"><code>openapi.yaml</code></a>: the same contract, kept with the source.</li></ul>
+<h2 id="signing-in"><a class="anchor" href="#signing-in">Signing in</a></h2>
+<ul><li><strong>People</strong> sign in with <code>POST /api/auth/login</code> (email and password). The reply sets an
+<code>HttpOnly</code> session cookie that later requests carry.</li>
+<li><strong>Programs</strong> send <code>Authorization: Bearer &lt;token&gt;</code>. An administrator issues tokens for one
+company with <code>POST /api/tenants/{tenant}/tokens</code>, and can limit a token to certain roles,
+companies and plants.
+<ul><li>An agent token (it starts <code>bca_</code>) can read and propose changes. A person approves each one.</li></ul></li>
+<li><strong>The desktop app</strong> signs its own window in. A program on the same computer uses a token like
+anywhere else.</li></ul>
+<p>Without credentials, the server answers only <code>/api/status</code>, <code>/api/openapi.json</code>, the sign-in routes
+and signed webhooks. A web page served from another origin can call the server only when that
+exact origin is listed in the server's <code>BOMCAD_CORS_ORIGINS</code> (comma-separated, no wildcards).</p>
+<h2 id="companies"><a class="anchor" href="#companies">Companies</a></h2>
+<p>Each company's records are under <code>/api/tenants/{tenant}/…</code>. <code>GET /api/tenants</code> lists the companies
+you can open, and <code>GET /api/auth/me</code> says who you are and what you may do in each.</p>
+<h2 id="amounts-and-quantities"><a class="anchor" href="#amounts-and-quantities">Amounts and quantities</a></h2>
+<p>Money, exchange rates, tax rates and quantities travel as decimal strings such as <code>"1234.50"</code>,
+never as floating-point numbers. What you send is what is recorded, to the last digit.</p>
+<h2 id="changing-a-record"><a class="anchor" href="#changing-a-record">Changing a record</a></h2>
+<p>A change to an existing record sends the version it read as <code>expected_version</code>. If someone changed
+the record since, nothing is written and the reply is <code>409</code> with the code <code>CONCURRENCY_CONFLICT</code>.</p>
+<h2 id="replies"><a class="anchor" href="#replies">Replies</a></h2>
+<p>Every JSON reply has the same envelope:</p>
+<pre><code class="language-json">{ "ok": true, "data": { "…": "…" }, "meta": { "request_id": "…", "server_time": "…" } }</code></pre>
+<pre><code class="language-json">{ "ok": false, "error": { "code": "VALIDATION_ERROR", "message": "display_name must not be empty", "request_id": "…", "retryable": false } }</code></pre>
+<ul><li><code>401</code>: no one is signed in.</li>
+<li><code>403</code>: the signed-in caller may not do this.</li>
+<li><code>404</code>: nothing by that name.</li>
+<li><code>409</code>: the record changed first.</li>
+<li><code>422</code>: the request asks for something the rules refuse; <code>message</code> says which rule.</li></ul>
+<h2 id="live-changes-odata-and-webhooks"><a class="anchor" href="#live-changes-odata-and-webhooks">Live changes, OData and webhooks</a></h2>
+<ul><li><code>GET /api/tenants/{tenant}/events</code> streams Server-Sent Events as a company's records change.
+<a href="https://github.com/derekbreden/bomcad/blob/main/contracts/events_v2.json">The event catalog</a> lists every kind of event and the fields it carries.</li>
+<li><code>/api/tenants/{tenant}/odata/…</code> serves a company's records as OData v4 entity sets, for reporting
+tools that query OData.</li>
+<li>Payment and bank providers post to <code>/api/webhooks/{provider}</code> or to a company's own
+<code>/api/tenants/{tenant}/webhooks/{provider}</code>. A request without the provider's valid signature is
+refused.</li></ul>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How two parts meet · bomcad reference</title>
+<title>How two parts meet · Bomcad</title>
 <meta name="description" content="How clearance, interference and travel between mating parts are measured.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,19 +19,33 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#the-two-sides">The two sides</a></li><li><a href="#the-band-and-the-meeting-region">The band and the meeting region</a></li><li><a href="#least-clearance">Least clearance</a></li><li><a href="#interference-volume">Interference volume</a></li><li><a href="#the-pull">The pull</a></li><li><a href="#travel">Travel</a></li><li><a href="#sections">Sections</a></li><li><a href="#histogram">Histogram</a></li><li><a href="#verdict">Verdict</a></li><li><a href="#poses">Poses</a></li></ol></nav>
-<article>
 <h1 id="how-two-parts-meet">How two parts meet</h1>
-<p><code>bomcad_fit::measure(prepared, a, b, around, meant, options)</code> measures one fit from the triangles
-of a prepared scene, every time. <code>a</code> is the part that moves; <code>b</code> is what it sits in or against;
-each is one or more solids (file indices). <code>around</code> are other solids <code>a</code> must not run into when it
-travels. <code>meant</code> is the project's <code>[[fit]]</code>: <code>kind</code>, <code>gap</code>, <code>pull</code>, <code>travel</code>
-(<a href="../projects/"><code>PROJECT.md</code></a>, "Fits"). Lengths are millimetres in the scene's world
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#the-two-sides">The two sides</a></li><li><a href="#the-band-and-the-meeting-region">The band and the meeting region</a></li><li><a href="#least-clearance">Least clearance</a></li><li><a href="#interference-volume">Interference volume</a></li><li><a href="#the-pull">The pull</a></li><li><a href="#travel">Travel</a></li><li><a href="#sections">Sections</a></li><li><a href="#histogram">Histogram</a></li><li><a href="#verdict">Verdict</a></li><li><a href="#poses">Poses</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
+<p>Bomcad measures a fit from the triangles of the model, every time it is asked. A fit has two
+sides:</p>
+<ul><li><code>a</code>: the part that moves.</li>
+<li><code>b</code>: what it sits in or against.</li></ul>
+<p>Each side is one or more solids. <code>around</code> names other solids <code>a</code> must not run into as it travels.
+What the fit should be comes from the project's <code>[[fit]]</code>: <code>kind</code>, <code>gap</code>, <code>pull</code> and <code>travel</code>
+(<a href="../projects/">Project folders</a>, "Fits"). Lengths are millimetres in the model's world
 frame, +Z up.</p>
 <h2 id="the-two-sides"><a class="anchor" href="#the-two-sides">The two sides</a></h2>
 <p>Each side is its solids' own triangles (wound outward), and, when every solid is closed, their
-union as one Manifold solid. Near the other side (the overlap of the two sides' boxes, grown by
+union as one closed solid. Near the other side (the overlap of the two sides' boxes, grown by
 twice the band and 5 mm) the side's outer surface is kept as a mesh with merged vertices and
 outward pseudo-normals, so the distance from a point to it is signed: negative inside. A side
 that is not closed has no volume and its distances are never negative.</p>
@@ -42,21 +56,10 @@ comes within the band of the other side's surface, split across its longest edge
 is longer than 1 mm. When that would make more than the budget (200,000 triangles over both
 sides), the edge grows until it does not. Each vertex is measured against the other side's
 surface; triangles with no vertex within the band are dropped.</p>
-<p><code>FitReport.meeting_a</code> (on <code>a</code>, measured against <code>b</code>) and <code>meeting_b</code> (on <code>b</code>, measured against
-<code>a</code>) are <code>Patch</code>es, laid out for upload as they are:</p>
-<div class="table"><table>
-<thead><tr><th scope="col">Field</th><th scope="col">Per</th><th scope="col">Type</th><th scope="col">What</th></tr></thead>
-<tbody>
-<tr><td><code>positions</code></td><td>vertex</td><td><code>[f32; 3]</code></td><td>World millimetres.</td></tr>
-<tr><td><code>clearance</code></td><td>vertex</td><td><code>f32</code></td><td>Signed distance to the other side, mm; negative inside it.</td></tr>
-<tr><td><code>indices</code></td><td>triangle</td><td>3 × <code>u32</code></td><td>Into <code>positions</code>, wound as the solid's own triangle (outward).</td></tr>
-<tr><td><code>source</code></td><td>triangle</td><td><code>[u32; 2]</code></td><td>The solid's file index, and its own triangle number.</td></tr>
-</tbody>
-</table></div>
-<p>Vertices are shared between the pieces of one source triangle, and along a source edge that both
-neighbours split alike; elsewhere two source triangles may meet at a T-junction. The patch lies
-on the solid's own surface: draw it over the solid with a depth offset. <code>triangles</code>, <code>vertices</code>,
-<code>area_mm2</code> and <code>histogram</code> are the patch's summary; only these are serialised.</p>
+<p>The meeting region of <code>a</code> (measured against <code>b</code>) and of <code>b</code> (measured against <code>a</code>) is each a
+patch. A patch holds every vertex with its signed clearance to the other side, and every triangle
+with the solid and the triangle it came from. The app colours each part's surface by clearance
+from its patch. An answer gives each patch's <code>triangles</code>, <code>vertices</code>, <code>area_mm2</code> and <code>histogram</code>.</p>
 <h2 id="least-clearance"><a class="anchor" href="#least-clearance">Least clearance</a></h2>
 <p>When the parts do not cut into each other: the least distance between the two surfaces, found
 triangle against triangle (exact for the triangles), with the closest point on each. The search
@@ -69,12 +72,13 @@ of a 10.1 mm pin in a 10 mm bore, all round. It is also reported along the pull 
 <code>depth_along_pull_mm</code>: how far <code>a</code> must move along the pull before no measured point of either
 patch lies inside the other side (the farthest exit), which for a pressed pin is its whole
 engagement. When the volume says they cut in but no measured point lies inside (edges crossing
-between vertices), the least is minus the depth along the pull. <code>Least.from</code> says which.</p>
+between vertices), the least is minus the depth along the pull. The least clearance's <code>from</code>
+says which.</p>
 <p>When a side is not closed and no point of the other is found inside it, the least is the
 unsigned surface distance, and the verdict is <code>unmeasured</code>: a part wholly inside another has a
 positive surface distance too.</p>
 <h2 id="interference-volume"><a class="anchor" href="#interference-volume">Interference volume</a></h2>
-<p>The volume of the Manifold intersection of the two sides. Touching and coincident faces leave a
+<p>The volume the two sides share, cut as solids. Touching and coincident faces leave a
 residue of either sign; a volume no larger than the touching area (patch area within 0.0001 mm)
 times 0.0001 mm, or than 1e-6 mm³, is zero. <code>None</code>, with <code>volume_error</code>, when a side is not
 closed.</p>
@@ -110,24 +114,24 @@ contains the pull and the direction across the gap there (the closest points' di
 its part along the pull; when that is nothing, the way most of the region's normals face across
 the pull). A second, at right angles and also containing the pull, is added unless the region is
 the same all the way round: its normals, in eight sectors around the pull, hold like areas
-(each at least half the mean) and like least clearances (within 0.02 mm or 10%). Each <code>Section</code>
+(each at least half the mean) and like least clearances (within 0.02 mm or 10%). Each section
 gives <code>normal</code> and <code>offset_mm</code> (<code>normal · p = offset_mm</code>), the point, and <code>along</code> (the pull) and
 <code>across</code> as the drawn section's up and right.</p>
 <h2 id="histogram"><a class="anchor" href="#histogram">Histogram</a></h2>
 <p>Per patch: area in mm² per bin of the mean clearance of each triangle, at most 40 bins of a
-round width from the lowest clearance to the band. <code>Histogram::mode</code> and <code>lowest</code> give the bin
-with the most area and the lowest bin with any, which <code>FitReport::summary</code> puts in a sentence.</p>
+round width from the lowest clearance to the band. The fit's summary sentence names the bin with
+the most area and the lowest bin with any.</p>
 <h2 id="verdict"><a class="anchor" href="#verdict">Verdict</a></h2>
 <p>Against the range meant (the stated <code>gap</code>, or the kind's: fixed 0.05 to 0.30, sliding 0.15 to
 0.50, press -0.20 to -0.01, clear 0.5 and up):</p>
 <div class="table"><table>
 <thead><tr><th scope="col">State</th><th scope="col">When</th></tr></thead>
 <tbody>
-<tr><td><code>cuts</code></td><td>The parts cut into each other and the range has no negative values; or <code>a</code> cannot travel the distance meant.</td></tr>
-<tr><td><code>tight</code></td><td>The least clearance is below the range.</td></tr>
-<tr><td><code>loose</code></td><td>The least clearance is above the range.</td></tr>
-<tr><td><code>fits</code></td><td>The least clearance lies in the range, and the travel meant is free.</td></tr>
-<tr><td><code>unmeasured</code></td><td>No meeting region within the band (the parts do not meet); or a side is not closed and nothing shows they cut in.</td></tr>
+<tr><td><code>cuts</code></td><td data-label="When">The parts cut into each other and the range has no negative values; or <code>a</code> cannot travel the distance meant.</td></tr>
+<tr><td><code>tight</code></td><td data-label="When">The least clearance is below the range.</td></tr>
+<tr><td><code>loose</code></td><td data-label="When">The least clearance is above the range.</td></tr>
+<tr><td><code>fits</code></td><td data-label="When">The least clearance lies in the range, and the travel meant is free.</td></tr>
+<tr><td><code>unmeasured</code></td><td data-label="When">No meeting region within the band (the parts do not meet); or a side is not closed and nothing shows they cut in.</td></tr>
 </tbody>
 </table></div>
 <p>A press fit whose interference depth lies in its range fits. <code>reasons</code> says why, one sentence
@@ -137,12 +141,12 @@ each.</p>
 (a tenth of <code>a</code>'s length along the pull, at least 2 mm). When nothing frees <code>a</code>, <code>apart</code> follows
 the candidate with the least clear distance and <code>apart_frees</code> is false. Both carry a translation
 and a column-major 4×4 matrix.</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/fit/FIT.md"><code>crates/fit/FIT.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

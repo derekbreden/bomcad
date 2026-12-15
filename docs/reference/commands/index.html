@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad commands · bomcad reference</title>
+<title>bomcad commands · Bomcad</title>
 <meta name="description" content="The bomcad command line, with example output.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,10 +19,22 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#the-rules-file">The rules file</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#project">project</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#agent-tools-as-commands">Agent tools as commands</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></nav>
-<article>
 <h1 id="bomcad-commands">bomcad commands</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#choosing-a-scene">Choosing a scene</a></li><li><a href="#selectors">Selectors</a></li><li><a href="#the-resident-daemon">The resident daemon</a></li><li><a href="#info">info</a></li><li><a href="#where">where</a></li><li><a href="#around">around</a></li><li><a href="#features">features</a></li><li><a href="#gap">gap</a></li><li><a href="#overlap">overlap</a></li><li><a href="#move">move</a></li><li><a href="#section">section</a></li><li><a href="#ray">ray</a></li><li><a href="#render">render</a></li><li><a href="#convert">convert</a></li><li><a href="#request">request</a></li><li><a href="#the-rules-file">The rules file</a></li><li><a href="#check">check</a></li><li><a href="#check-json">check (JSON)</a></li><li><a href="#project">project</a></li><li><a href="#parts">parts</a></li><li><a href="#link">link</a></li><li><a href="#checks">checks</a></li><li><a href="#links">links</a></li><li><a href="#agent-tools-as-commands">Agent tools as commands</a></li><li><a href="#pick">pick</a></li><li><a href="#mcp">mcp</a></li><li><a href="#status">status</a></li><li><a href="#endpoint">endpoint</a></li><li><a href="#stop">stop</a></li><li><a href="#stop-none-running">stop (none running)</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
 <p>Start with <code>bomcad reference</code>: it prints what an agent reads when it connects over MCP, and the
 topics <code>bomcad reference TOPIC</code> prints in full (<code>project</code>, <code>rules</code>, <code>links</code>, <code>picks</code>).</p>
 <p>Every command prints a short answer for a person or an agent: one line per fact, each number
@@ -32,12 +44,12 @@ error is one line on stderr, starting <code>error:</code>, with what to do next;
 Lengths are millimetres and volumes cubic millimetres, in the world frame (+Z up). Every scene
 reply names the file's SHA-256 <code>digest</code>. Every command that shows a thing prints the link to it
 instead with <code>--link</code> (<a href="#links">links</a>); <code>--direct</code> writes <code>bomcad:</code> links.</p>
-<p>Every agent tool is a command of the same name with the same answer
+<p>Each CAD tool an AI assistant gets is also a command of the same name, with the same answer
 (<a href="#agent-tools-as-commands">agent tools as commands</a>): <code>project</code>, <code>parts</code>, <code>link</code>,
 <code>checks</code> and <code>pick read</code> are commands of their own.</p>
-<p>The examples run from the repository root on <code>examples/bracket/bracket.mesh</code>, through the
-resident daemon. Most show the <code>--json</code> reply, with long arrays cut to their first two entries
-(<code>… N more</code>); everything else is the real output.</p>
+<p>The examples measure the bracket sample, <code>examples/bracket/bracket.mesh</code> in
+<a href="https://github.com/derekbreden/bomcad">Bomcad's source</a>, from the source folder. Most show the
+<code>--json</code> reply, with long arrays cut to their first two entries (<code>… N more</code>).</p>
 <h2 id="choosing-a-scene"><a class="anchor" href="#choosing-a-scene">Choosing a scene</a></h2>
 <p><code>--scene &lt;alias|path&gt;</code> (<code>-s</code>), else the environment variable <code>BOMCAD_SCENE</code>, else <code>scene</code> in
 the nearest <code>bomcad.toml</code> above the working directory:</p>
@@ -602,17 +614,17 @@ max = 0.0                              # mm³ it may cut into, at any position</
 <div class="table"><table>
 <thead><tr><th scope="col">Key</th><th scope="col">Rule</th><th scope="col">Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>scene</code></td><td></td><td>The model the rules measure. Default: the project's <code>scene</code>.</td></tr>
-<tr><td><code>name</code></td><td>every</td><td>Required, unique. The rule's check is <code>rule:</code> and its name in lower-case words joined by <code>-</code>.</td></tr>
-<tr><td><code>gap</code></td><td>gap</td><td>Two selectors. With a glob on a side, every pair named must hold the limits.</td></tr>
-<tr><td><code>min</code>, <code>max</code></td><td>gap</td><td>Solid clearance in mm: at least <code>min</code>, at most <code>max</code>; one of them is required. Clearance is 0 when the solids touch or cut in.</td></tr>
-<tr><td><code>overlap</code></td><td>overlap</td><td>Two selectors; every pair of different solids they name is checked once, measured when their boxes touch.</td></tr>
-<tr><td><code>max</code></td><td>overlap, move</td><td>Required. The most mm³ any one pair may share.</td></tr>
-<tr><td><code>allow</code></td><td>overlap</td><td>Pairs of selectors left out, either way round.</td></tr>
-<tr><td><code>move</code></td><td>move</td><td>One solid.</td></tr>
-<tr><td><code>by</code></td><td>move</td><td>Required. The translation <code>[x, y, z]</code> in mm.</td></tr>
-<tr><td><code>against</code></td><td>move</td><td>A selector: what the moved solid must not cut into. Default <code>"*"</code>, every other solid.</td></tr>
-<tr><td><code>steps</code></td><td>move</td><td>Positions tested along <code>by</code>, evenly spaced, 1 to 1000. Default 1, the end position only.</td></tr>
+<tr><td><code>scene</code></td><td data-label="Rule"></td><td data-label="Meaning">The model the rules measure. Default: the project's <code>scene</code>.</td></tr>
+<tr><td><code>name</code></td><td data-label="Rule">every</td><td data-label="Meaning">Required, unique. The rule's check is <code>rule:</code> and its name in lower-case words joined by <code>-</code>.</td></tr>
+<tr><td><code>gap</code></td><td data-label="Rule">gap</td><td data-label="Meaning">Two selectors. With a glob on a side, every pair named must hold the limits.</td></tr>
+<tr><td><code>min</code>, <code>max</code></td><td data-label="Rule">gap</td><td data-label="Meaning">Solid clearance in mm: at least <code>min</code>, at most <code>max</code>; one of them is required. Clearance is 0 when the solids touch or cut in.</td></tr>
+<tr><td><code>overlap</code></td><td data-label="Rule">overlap</td><td data-label="Meaning">Two selectors; every pair of different solids they name is checked once, measured when their boxes touch.</td></tr>
+<tr><td><code>max</code></td><td data-label="Rule">overlap, move</td><td data-label="Meaning">Required. The most mm³ any one pair may share.</td></tr>
+<tr><td><code>allow</code></td><td data-label="Rule">overlap</td><td data-label="Meaning">Pairs of selectors left out, either way round.</td></tr>
+<tr><td><code>move</code></td><td data-label="Rule">move</td><td data-label="Meaning">One solid.</td></tr>
+<tr><td><code>by</code></td><td data-label="Rule">move</td><td data-label="Meaning">Required. The translation <code>[x, y, z]</code> in mm.</td></tr>
+<tr><td><code>against</code></td><td data-label="Rule">move</td><td data-label="Meaning">A selector: what the moved solid must not cut into. Default <code>"*"</code>, every other solid.</td></tr>
+<tr><td><code>steps</code></td><td data-label="Rule">move</td><td data-label="Meaning">Positions tested along <code>by</code>, evenly spaced, 1 to 1000. Default 1, the end position only.</td></tr>
 </tbody>
 </table></div>
 <p>A selector is a solid's name ignoring case (an exact name beats a partial one, and it must name
@@ -843,14 +855,14 @@ the folder of the nearest <code>bomcad.toml</code>, else the working folder; <co
 <div class="table"><table>
 <thead><tr><th scope="col">Command</th><th scope="col">Words</th><th scope="col">Example</th></tr></thead>
 <tbody>
-<tr><td><code>part</code></td><td>name</td><td><code>bomcad part PM-0003</code></td></tr>
-<tr><td><code>bom</code></td><td>assembly</td><td><code>bomcad bom</code> (the products), <code>bomcad bom PM-0001 quantity=10</code>, <code>tree=1</code> keeps the nesting, <code>plan=1</code> the build plan</td></tr>
-<tr><td><code>picture</code></td><td>view, name</td><td><code>bomcad picture 3d PM-0001 camera=front xray=cover --out front.png</code></td></tr>
-<tr><td><code>measure</code></td><td>question, then its solids</td><td><code>bomcad measure gap pump cover</code>, <code>bomcad measure overlap '*' '*'</code>, <code>bomcad measure move pump by=30,0,0</code></td></tr>
-<tr><td><code>compare</code></td><td>name</td><td><code>bomcad compare PM-0001</code>; <code>picture=1 --out diff.png</code> draws it</td></tr>
-<tr><td><code>fit</code></td><td>fit</td><td><code>bomcad fit pump-on-bracket</code>, <code>bomcad fit a=pump b=cover</code></td></tr>
-<tr><td><code>print</code></td><td>name</td><td><code>bomcad print PM-0003 plate=1</code></td></tr>
-<tr><td><code>reference</code></td><td>topic</td><td><code>bomcad reference links</code>, <code>bomcad reference requests</code>; no topic prints where to start</td></tr>
+<tr><td><code>part</code></td><td data-label="Words">name</td><td data-label="Example"><code>bomcad part PM-0003</code></td></tr>
+<tr><td><code>bom</code></td><td data-label="Words">assembly</td><td data-label="Example"><code>bomcad bom</code> (the products), <code>bomcad bom PM-0001 quantity=10</code>, <code>tree=1</code> keeps the nesting, <code>plan=1</code> the build plan</td></tr>
+<tr><td><code>picture</code></td><td data-label="Words">view, name</td><td data-label="Example"><code>bomcad picture 3d PM-0001 camera=front xray=cover --out front.png</code></td></tr>
+<tr><td><code>measure</code></td><td data-label="Words">question, then its solids</td><td data-label="Example"><code>bomcad measure gap pump cover</code>, <code>bomcad measure overlap '*' '*'</code>, <code>bomcad measure move pump by=30,0,0</code></td></tr>
+<tr><td><code>compare</code></td><td data-label="Words">name</td><td data-label="Example"><code>bomcad compare PM-0001</code>; <code>picture=1 --out diff.png</code> draws it</td></tr>
+<tr><td><code>fit</code></td><td data-label="Words">fit</td><td data-label="Example"><code>bomcad fit pump-on-bracket</code>, <code>bomcad fit a=pump b=cover</code></td></tr>
+<tr><td><code>print</code></td><td data-label="Words">name</td><td data-label="Example"><code>bomcad print PM-0003 plate=1</code></td></tr>
+<tr><td><code>reference</code></td><td data-label="Words">topic</td><td data-label="Example"><code>bomcad reference links</code>, <code>bomcad reference requests</code>; no topic prints where to start</td></tr>
 </tbody>
 </table></div>
 <pre><code class="language-sh">bomcad --root examples/pump-mount bom quantity=2</code></pre>
@@ -909,7 +921,7 @@ link: https://bomcad.com/open#print/PM-0003?in=/path/to/bomcad/examples/pump-mou
 least clearance: 0.2 mm, at 50.2 18.1 22.869 on pump, 50 18.1 22.869 on bracket
 link: https://bomcad.com/open#fit/pump-on-bracket?in=/path/to/bomcad/examples/pump-mount&amp;project=pump-mount</code></pre>
 <h2 id="pick"><a class="anchor" href="#pick">pick</a></h2>
-<p>Pick text: <code>compose</code> writes typed picks as text, <code>link</code> writes the link that lights the picks (a <code>3d</code> view of the text's <code>file:</code>, else the default scene, with each line as a <code>pick</code>: the link <code>bomcad link 3d FILE pick=…</code> writes), <code>read</code> is the <code>pick</code> tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's <code>file:</code> else the default scene (<code>--printed FILE.stl</code> reads against a printed STL too, as the pick crate's own reading). <code>demo</code> prints one pick of every kind. <code>--json</code> prints the reading whole.</p>
+<p>Pick text: <code>compose</code> writes typed picks as text, <code>link</code> writes the link that lights the picks (a <code>3d</code> view of the text's <code>file:</code>, else the default scene, with each line as a <code>pick</code>: the link <code>bomcad link 3d FILE pick=…</code> writes), <code>read</code> is the <code>pick</code> tool: the solid and face each pick lies on, how far, and what the mesh measures there (a plane's normal, flatness, area and box; an edge's length; a circle's diameter), against the text's <code>file:</code> else the default scene (<code>--printed FILE.stl</code> reads them against a printed STL as well). <code>demo</code> prints one pick of every kind. <code>--json</code> prints the reading whole.</p>
 <pre><code class="language-sh">bomcad --root examples/pump-mount pick read "$(pbpaste)"</code></pre>
 <p>The argument is the pick text as pasted, in quotes (it has several lines, or a line of the
 grammar), else a file holding it; with none, the text comes from standard input.</p>
@@ -1019,12 +1031,12 @@ describes each tool. Each is also a command (<a href="#agent-tools-as-commands">
     "socket": "/tmp/bomcad-501/engine-1e835cf25ac9b7ea.sock"
   }
 }</code></pre>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/cli/COMMANDS.md"><code>crates/cli/COMMANDS.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

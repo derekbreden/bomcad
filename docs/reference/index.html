@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reference · Bomcad</title>
-<meta name="description" content="Guides for a Bomcad team server and for moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.">
+<meta name="description" content="Guides for a Bomcad team server and for moving in from QuickBooks, PcMars, SAP or SolidWorks, and manuals for CAD projects, the command line, the API and AI assistants.">
 <link rel="icon" href="../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../brand/favicon-180.png">
 <link rel="stylesheet" href="../site.css">
@@ -21,52 +21,49 @@
 <main id="content">
 <section class="page-head" aria-labelledby="ref-title">
 <div class="wrap">
-<p class="eyebrow">Documentation</p>
 <h1 id="ref-title">Reference</h1>
-<p class="lead">Guides for running a team server and moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.</p>
+<p class="lead">Guides for running a team server and moving in from QuickBooks, PcMars, SAP or SolidWorks, and manuals for CAD projects, the command line, the API and AI assistants.</p>
 </div>
 </section>
-<div class="ref-wrap">
-<div class="ref-body">
+<div class="index-wrap">
 <section aria-labelledby="setup">
 <h2 id="setup"><a class="anchor" href="#setup">Setting up and moving in</a></h2>
-<p class="soft" style="margin-top:0.5rem">A server for your team, and where the screens you know from other software are in Bomcad.</p>
+<p class="soft">A server for your team, and where the screens and files you know from other software are in Bomcad.</p>
 <ul class="index">
 <li><a href="team-server/">Team server</a><p>Run one Bomcad server for your team, over HTTPS, on a computer with Docker.</p></li>
 <li><a href="quickbooks-pcmars/">Coming from QuickBooks or PcMars</a><p>Where your checks, bills, invoices, reports and Schedule F are in Bomcad, and how to bring your prior books in.</p></li>
 <li><a href="sap-crosswalk/">SAP crosswalk</a><p>Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad.</p></li>
+<li><a href="formats/">3D files and SolidWorks export</a><p>Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks.</p></li>
 </ul>
 </section>
-<section aria-labelledby="cad" style="margin-top:3rem">
-<h2 id="cad"><a class="anchor" href="#cad">3D files &amp; geometry</a></h2>
-<p class="soft" style="margin-top:0.5rem">The CAD and print files Bomcad opens, project folders, clearance checks, and the viewer you can put on your own site.</p>
+<section aria-labelledby="cad">
+<h2 id="cad"><a class="anchor" href="#cad">CAD projects</a></h2>
+<p class="soft">How Bomcad reads a project folder, checks how parts fit and estimates prints, and how to see your projects from a phone.</p>
 <ul class="index">
-<li><a href="formats/">3D file formats &amp; SolidWorks export</a><p>Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks.</p></li>
 <li><a href="projects/">Project folders</a><p>How a CAD project folder holds bomcad.toml, the parts catalog, prints, fit checks and assembly guides.</p></li>
 <li><a href="fit/">Fit checks</a><p>How clearance, interference and travel between mating parts are measured.</p></li>
 <li><a href="print/">3D print estimates</a><p>How print time and filament are read from sliced G-code and 3MF files.</p></li>
+<li><a href="remote/">Remote access</a><p>From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end.</p></li>
+</ul>
+</section>
+<section aria-labelledby="tools">
+<h2 id="tools"><a class="anchor" href="#tools">Command line, API and AI assistants</a></h2>
+<p class="soft">For scripting Bomcad, connecting another program or an AI assistant, and putting the 3D viewer on your own site.</p>
+<ul class="index">
+<li><a href="commands/">Command line</a><p>The bomcad command line, with example output.</p></li>
+<li><a href="agent-tools/">AI assistant tools</a><p>What an AI assistant connected through bomcad mcp can read, and what it can only propose for a person to approve.</p></li>
+<li><a href="plugin/">Editor plugin</a><p>The 3D viewer and side panel for Claude Code, Codex and Antigravity.</p></li>
+<li><a href="server-api/">HTTP &amp; OData API</a><p>The endpoints a program calls, how it signs in, and the OpenAPI file.</p></li>
 <li><a href="viewer/">Web 3D viewer</a><p>Put the &lt;bomcad-viewer&gt; 3D component on your own web page.</p></li>
 <li><a href="links/">Links</a><p>How a link names one view of a CAD project, such as a part, a fit or a print, so you and an AI assistant open the same thing.</p></li>
 <li><a href="picks/">Geometry references</a><p>The text the 3D viewer copies when you click a face or an edge.</p></li>
 </ul>
 </section>
-<section aria-labelledby="tools" style="margin-top:3rem">
-<h2 id="tools"><a class="anchor" href="#tools">Command line, API, AI assistants &amp; remote access</a></h2>
-<p class="soft" style="margin-top:0.5rem">For scripting Bomcad, connecting another program or an AI assistant, and viewing projects from a phone.</p>
-<ul class="index">
-<li><a href="commands/">Command line</a><p>The bomcad command line, with example output.</p></li>
-<li><a href="server-api/">HTTP &amp; OData API</a><p>The endpoints a program calls, how it signs in, and the OpenAPI file.</p></li>
-<li><a href="agent-tools/">AI assistant tools</a><p>What an AI assistant connected through bomcad mcp can read, and what it can only propose for a person to approve.</p></li>
-<li><a href="plugin/">Editor plugin</a><p>The 3D viewer and side panel for Claude Code, Codex and Antigravity.</p></li>
-<li><a href="remote/">Remote access</a><p>From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end.</p></li>
-</ul>
-</section>
-</div>
 </div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../erp/">Workflows</a><a href="../samples/">Samples</a><a href="../reference/">Reference</a><a href="../support/">Support</a><a href="../privacy/">Privacy</a><a href="../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../#get">Download</a></nav>
 </div>
 </footer>

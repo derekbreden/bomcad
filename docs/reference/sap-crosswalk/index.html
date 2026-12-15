@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SAP S/4HANA &amp; Business One to Bomcad Crosswalk · bomcad reference</title>
+<title>SAP crosswalk · Bomcad</title>
 <meta name="description" content="Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,81 +19,94 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#turning-on-sap-transaction-codes">Turning on SAP transaction codes</a></li><li><a href="#organization-master-data--access">Organization, master data &amp; access</a></li><li><a href="#engineering-3d-cad-boms--ecos">Engineering, 3D CAD, BOMs &amp; ECOs</a></li><li><a href="#planning-purchasing-inventory--shop-floor">Planning, purchasing, inventory &amp; shop floor</a></li><li><a href="#sales-crm-pricing--3d-configurator">Sales, CRM, pricing &amp; 3D configurator</a></li><li><a href="#accounting-checkbook--tax-reporting">Accounting, checkbook &amp; tax reporting</a></li></ol></nav>
+<h1 id="sap-crosswalk">SAP crosswalk</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#show-the-codes-in-bomcad">Show the codes in Bomcad</a></li><li><a href="#organization-master-data--access">Organization, master data &amp; access</a></li><li><a href="#engineering-3d-cad-boms--ecos">Engineering, 3D CAD, BOMs &amp; ECOs</a></li><li><a href="#planning-purchasing-inventory--shop-floor">Planning, purchasing, inventory &amp; shop floor</a></li><li><a href="#sales-crm-pricing--3d-configurator">Sales, CRM, pricing &amp; 3D configurator</a></li><li><a href="#accounting-checkbook--tax-reporting">Accounting, checkbook &amp; tax reporting</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
 <article>
-<h1 id="sap-s4hana--business-one-to-bomcad-crosswalk">SAP S/4HANA &amp; Business One to Bomcad Crosswalk</h1>
-<p>Bomcad uses plain English screen names by default so every department can read the workspace without memorizing transaction codes. Teams migrating from SAP S/4HANA or SAP Business One can turn on <strong>Show SAP transaction codes</strong> anytime from the <strong>top-right user menu</strong> to show familiar codes beside navigation items, quick search (<code>⌘K</code>), BOMs, ECOs, pricing, and quality screens.</p>
-<h2 id="turning-on-sap-transaction-codes"><a class="anchor" href="#turning-on-sap-transaction-codes">Turning on SAP transaction codes</a></h2>
-<ol><li>Click your initials in the <strong>top-right user menu</strong>.</li>
-<li>Turn on <strong>Show SAP transaction codes</strong>.</li>
-<li>Press <strong><code>⌘K</code></strong> (or <code>Ctrl+K</code> on Windows) and type any transaction code such as <code>MD04</code>, <code>MM02</code>, <code>VA01</code>, <code>CS03</code>, <code>CC01</code>, <code>QA32</code>, or <code>FB50</code> to jump straight to that screen.</li></ol>
+<p>Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad. Bomcad names its screens in plain English, and it can show the SAP codes beside them.</p>
+<h2 id="show-the-codes-in-bomcad"><a class="anchor" href="#show-the-codes-in-bomcad">Show the codes in Bomcad</a></h2>
+<ol><li>Click your initials at the top right.</li>
+<li>Turn on <strong>Show SAP transaction codes</strong>. The codes appear beside the screen names, in search, and on the BOM, change, pricing and quality screens.</li>
+<li>Press <strong><code>⌘K</code></strong> (<strong><code>Ctrl+K</code></strong> on Windows) and type a code, such as <code>MD04</code> or <code>VA01</code>, to go straight to its screen.</li></ol>
 <h2 id="organization-master-data--access"><a class="anchor" href="#organization-master-data--access">Organization, master data &amp; access</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Business task</th><th scope="col">SAP S/4HANA</th><th scope="col">SAP Business One</th><th scope="col">Where it lives in Bomcad</th></tr></thead>
 <tbody>
-<tr><td>Company setup &amp; currencies</td><td><code>T001</code> / <code>OX02</code></td><td>Company Details (<code>OADM</code>)</td><td>Top-left workspace switcher &amp; <strong>Books → Overview</strong></td></tr>
-<tr><td>Plants, warehouses &amp; locations</td><td><code>T001W</code> / <code>OX10</code></td><td>Warehouses (<code>OWHS</code>)</td><td><strong>Operations → Master Data</strong> &amp; plant selector</td></tr>
-<tr><td>Material master create / edit / display</td><td><code>MM01</code> / <code>MM02</code> / <code>MM03</code></td><td>Item Master Data (<code>OITM</code>)</td><td><strong>Operations → Master Data</strong> (<code>MM02</code>) &amp; <strong>Engineering → Parts &amp; 3D</strong></td></tr>
-<tr><td>Users, roles &amp; permissions</td><td><code>SU01</code> / <code>PFCG</code></td><td>Users &amp; Authorizations</td><td><strong>Account &amp; access</strong> in top-right user menu (10 built-in roles)</td></tr>
-<tr><td>Audit log &amp; change history</td><td><code>CDHDR</code> / <code>CDPOS</code></td><td>History Log (<code>ADOC</code>)</td><td>Activity audit trail inside <strong>Operations → Overview</strong> and <strong>Books → Reports &amp; CPA</strong></td></tr>
+<tr><td>Company setup &amp; currencies</td><td data-label="SAP S/4HANA"><code>T001</code> / <code>OX02</code></td><td data-label="SAP Business One">Company Details (<code>OADM</code>)</td><td data-label="Where it lives in Bomcad">Top-left workspace switcher &amp; <strong>Books → Overview</strong></td></tr>
+<tr><td>Plants, warehouses &amp; locations</td><td data-label="SAP S/4HANA"><code>T001W</code> / <code>OX10</code></td><td data-label="SAP Business One">Warehouses (<code>OWHS</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Master Data</strong> &amp; plant selector</td></tr>
+<tr><td>Material master create / edit / display</td><td data-label="SAP S/4HANA"><code>MM01</code> / <code>MM02</code> / <code>MM03</code></td><td data-label="SAP Business One">Item Master Data (<code>OITM</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Master Data</strong> (<code>MM02</code>) &amp; <strong>Engineering → Parts &amp; 3D</strong></td></tr>
+<tr><td>Users, roles &amp; permissions</td><td data-label="SAP S/4HANA"><code>SU01</code> / <code>PFCG</code></td><td data-label="SAP Business One">Users &amp; Authorizations</td><td data-label="Where it lives in Bomcad"><strong>Account &amp; access</strong>, in the menu under your initials (10 roles)</td></tr>
+<tr><td>Audit log &amp; change history</td><td data-label="SAP S/4HANA"><code>CDHDR</code> / <code>CDPOS</code></td><td data-label="SAP Business One">History Log (<code>ADOC</code>)</td><td data-label="Where it lives in Bomcad">The history on each record: an order's audit trail, a customer's credit history in <strong>Customer 360</strong>, and <strong>Parts &amp; Inventory → Stock Movements</strong></td></tr>
 </tbody>
 </table></div>
 <h2 id="engineering-3d-cad-boms--ecos"><a class="anchor" href="#engineering-3d-cad-boms--ecos">Engineering, 3D CAD, BOMs &amp; ECOs</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Business task</th><th scope="col">SAP S/4HANA</th><th scope="col">SAP Business One</th><th scope="col">Where it lives in Bomcad</th></tr></thead>
 <tbody>
-<tr><td>CAD viewer, drawings &amp; document vault</td><td><code>CV01N</code> / <code>CV03N</code></td><td>Attachments</td><td><strong>Engineering → Parts &amp; 3D</strong> (3D model viewer &amp; <strong>Drawings &amp; Vault</strong>)</td></tr>
-<tr><td>Multi-level bill of materials</td><td><code>CS01</code> / <code>CS03</code> / <code>CS12</code></td><td>Bill of Materials (<code>OITT</code>)</td><td><strong>Engineering → Materials &amp; BOM</strong></td></tr>
-<tr><td>Where-used &amp; revision impact</td><td><code>CS15</code></td><td>Where-Used Report</td><td><strong>Engineering → Materials &amp; BOM</strong> &amp; <strong>Changes &amp; ECO</strong></td></tr>
-<tr><td>Engineering change orders &amp; CCB sign-off</td><td><code>CC01</code> / <code>CC02</code> / <code>CC03</code></td><td>Manual revision notes</td><td><strong>Engineering → Changes &amp; ECO</strong></td></tr>
-<tr><td>Clearance checks &amp; 3D print estimates</td><td>External CAD tool</td><td>External CAD tool</td><td><strong>Engineering → Fit &amp; Checks</strong> and <strong>CNC &amp; 3D Print</strong></td></tr>
+<tr><td>CAD viewer, drawings &amp; document vault</td><td data-label="SAP S/4HANA"><code>CV01N</code> / <code>CV03N</code></td><td data-label="SAP Business One">Attachments</td><td data-label="Where it lives in Bomcad"><strong>Engineering → Parts &amp; 3D</strong> (3D model viewer &amp; <strong>Drawings &amp; Vault</strong>)</td></tr>
+<tr><td>Multi-level bill of materials</td><td data-label="SAP S/4HANA"><code>CS01</code> / <code>CS03</code> / <code>CS12</code></td><td data-label="SAP Business One">Bill of Materials (<code>OITT</code>)</td><td data-label="Where it lives in Bomcad"><strong>Engineering → Materials &amp; BOM</strong></td></tr>
+<tr><td>Where-used &amp; revision impact</td><td data-label="SAP S/4HANA"><code>CS15</code></td><td data-label="SAP Business One">Where-Used Report</td><td data-label="Where it lives in Bomcad"><strong>Engineering → Materials &amp; BOM</strong> &amp; <strong>Changes &amp; ECO</strong></td></tr>
+<tr><td>Engineering change orders &amp; CCB sign-off</td><td data-label="SAP S/4HANA"><code>CC01</code> / <code>CC02</code> / <code>CC03</code></td><td data-label="SAP Business One">Manual revision notes</td><td data-label="Where it lives in Bomcad"><strong>Engineering → Changes &amp; ECO</strong></td></tr>
+<tr><td>Clearance checks &amp; 3D print estimates</td><td data-label="SAP S/4HANA">External CAD tool</td><td data-label="SAP Business One">External CAD tool</td><td data-label="Where it lives in Bomcad"><strong>Engineering → Fit &amp; Checks</strong> and <strong>CNC &amp; 3D Print</strong></td></tr>
 </tbody>
 </table></div>
 <h2 id="planning-purchasing-inventory--shop-floor"><a class="anchor" href="#planning-purchasing-inventory--shop-floor">Planning, purchasing, inventory &amp; shop floor</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Business task</th><th scope="col">SAP S/4HANA</th><th scope="col">SAP Business One</th><th scope="col">Where it lives in Bomcad</th></tr></thead>
 <tbody>
-<tr><td>Material requirements planning &amp; shortages</td><td><code>MD01N</code> / <code>MD04</code> / <code>MD07</code></td><td>MRP Wizard (<code>OMRP</code>)</td><td><strong>Operations → Planning &amp; MRP</strong></td></tr>
-<tr><td>Purchase requisitions &amp; Non-Stock PRs</td><td><code>ME51N</code> / <code>ME53N</code></td><td>Purchase Request (<code>OPRQ</code>)</td><td><strong>Operations → Purchasing</strong> (<code>Non-Stock PR</code>)</td></tr>
-<tr><td>Purchase orders &amp; PO expediting</td><td><code>ME21N</code> / <code>ME23N</code></td><td>Purchase Order (<code>OPOR</code>)</td><td><strong>Operations → Purchasing</strong></td></tr>
-<tr><td>Stock overview across plants &amp; quarantine</td><td><code>MMBE</code> / <code>MARD</code></td><td>Item Warehouse Info (<code>OITW</code>)</td><td><strong>Operations → Parts &amp; Inventory</strong></td></tr>
-<tr><td>Goods receipt, issue, transfer &amp; scrap</td><td><code>MIGO</code> (<code>101</code> / <code>261</code> / <code>301</code> / <code>322</code> / <code>551</code>)</td><td>GRPO / Goods Issue / Transfer</td><td><strong>Operations → Parts &amp; Inventory</strong> &amp; <strong>Work Orders &amp; Shop</strong></td></tr>
-<tr><td>Production orders &amp; shop floor travelers</td><td><code>CO01</code> / <code>COHV</code> / <code>CM25</code></td><td>Production Order (<code>OWOR</code>)</td><td><strong>Operations → Work Orders &amp; Shop</strong></td></tr>
-<tr><td>Quality inspection lots, NCRs, CAPAs &amp; certs</td><td><code>QA32</code> / <code>QM01</code> / <code>QC20</code></td><td>External QMS</td><td><strong>Operations → Quality &amp; Certs</strong></td></tr>
-<tr><td>Cross-department holds &amp; approvals</td><td><code>VKM3</code> / Workflow inbox</td><td>Alerts &amp; Approvals</td><td><strong>Operations → Escalations</strong> &amp; <strong>Approvals</strong></td></tr>
-<tr><td>Engineering &amp; shop sprint tasks</td><td>External tracker</td><td>External tracker</td><td><strong>Operations → Issues</strong></td></tr>
+<tr><td>Material requirements planning &amp; shortages</td><td data-label="SAP S/4HANA"><code>MD01N</code> / <code>MD04</code> / <code>MD07</code></td><td data-label="SAP Business One">MRP Wizard (<code>OMRP</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Planning &amp; MRP</strong></td></tr>
+<tr><td>Purchase requisitions &amp; Non-Stock PRs</td><td data-label="SAP S/4HANA"><code>ME51N</code> / <code>ME53N</code></td><td data-label="SAP Business One">Purchase Request (<code>OPRQ</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Purchasing</strong> (<code>Non-Stock PR</code>)</td></tr>
+<tr><td>Purchase orders &amp; PO expediting</td><td data-label="SAP S/4HANA"><code>ME21N</code> / <code>ME23N</code></td><td data-label="SAP Business One">Purchase Order (<code>OPOR</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Purchasing</strong></td></tr>
+<tr><td>Stock overview across plants &amp; quarantine</td><td data-label="SAP S/4HANA"><code>MMBE</code> / <code>MARD</code></td><td data-label="SAP Business One">Item Warehouse Info (<code>OITW</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Parts &amp; Inventory</strong></td></tr>
+<tr><td>Goods receipt, issue, transfer &amp; scrap</td><td data-label="SAP S/4HANA"><code>MIGO</code> (<code>101</code> / <code>261</code> / <code>301</code> / <code>322</code> / <code>551</code>)</td><td data-label="SAP Business One">GRPO / Goods Issue / Transfer</td><td data-label="Where it lives in Bomcad"><strong>Operations → Parts &amp; Inventory</strong> &amp; <strong>Work Orders &amp; Shop</strong></td></tr>
+<tr><td>Production orders &amp; shop floor travelers</td><td data-label="SAP S/4HANA"><code>CO01</code> / <code>COHV</code> / <code>CM25</code></td><td data-label="SAP Business One">Production Order (<code>OWOR</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Work Orders &amp; Shop</strong></td></tr>
+<tr><td>Quality inspection lots, NCRs, CAPAs &amp; certs</td><td data-label="SAP S/4HANA"><code>QA32</code> / <code>QM01</code> / <code>QC20</code></td><td data-label="SAP Business One">External QMS</td><td data-label="Where it lives in Bomcad"><strong>Operations → Quality &amp; Certs</strong></td></tr>
+<tr><td>Cross-department holds &amp; approvals</td><td data-label="SAP S/4HANA"><code>VKM3</code> / Workflow inbox</td><td data-label="SAP Business One">Alerts &amp; Approvals</td><td data-label="Where it lives in Bomcad"><strong>Operations → Escalations</strong> &amp; <strong>Approvals</strong></td></tr>
+<tr><td>Engineering &amp; shop sprint tasks</td><td data-label="SAP S/4HANA">External tracker</td><td data-label="SAP Business One">External tracker</td><td data-label="Where it lives in Bomcad"><strong>Operations → Issues</strong></td></tr>
 </tbody>
 </table></div>
 <h2 id="sales-crm-pricing--3d-configurator"><a class="anchor" href="#sales-crm-pricing--3d-configurator">Sales, CRM, pricing &amp; 3D configurator</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Business task</th><th scope="col">SAP S/4HANA</th><th scope="col">SAP Business One</th><th scope="col">Where it lives in Bomcad</th></tr></thead>
 <tbody>
-<tr><td>Customer accounts &amp; contacts</td><td><code>BP</code> / <code>XD03</code></td><td>Business Partner Master (<code>OCRD</code>)</td><td><strong>Operations → Sales &amp; Orders → Customer 360</strong></td></tr>
-<tr><td>Price lists, volume breaks &amp; margin floors</td><td><code>VK11</code> / <code>VK13</code></td><td>Price Lists (<code>OPLN</code>)</td><td><strong>Operations → Sales &amp; Orders → Price Lists</strong></td></tr>
-<tr><td>Variant configuration &amp; 3D CPQ</td><td><code>CU41</code> / <code>CU50</code> / <code>AVC</code></td><td>External CPQ add-on</td><td><strong>Operations → Sales &amp; Orders → Configurator</strong></td></tr>
-<tr><td>Quotes, sales orders &amp; blocked orders</td><td><code>VA21</code> / <code>VA01</code> / <code>VA05</code></td><td>Sales Quotation / Order (<code>OQUT</code> / <code>ORDR</code>)</td><td><strong>Operations → Sales &amp; Orders</strong></td></tr>
-<tr><td>Multi-plant availability check (ATP)</td><td><code>CO09</code></td><td>Available-to-Promise</td><td><strong>Check availability</strong> inside <strong>Operations → Sales &amp; Orders</strong></td></tr>
-<tr><td>Recurring service routes &amp; batch billing</td><td>External field tool</td><td>Recurring Transactions</td><td><strong>Books → Money In</strong></td></tr>
+<tr><td>Customer accounts &amp; contacts</td><td data-label="SAP S/4HANA"><code>BP</code> / <code>XD03</code></td><td data-label="SAP Business One">Business Partner Master (<code>OCRD</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Sales &amp; Orders → Customer 360</strong></td></tr>
+<tr><td>Price lists, volume breaks &amp; margin floors</td><td data-label="SAP S/4HANA"><code>VK11</code> / <code>VK13</code></td><td data-label="SAP Business One">Price Lists (<code>OPLN</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Sales &amp; Orders → Price Lists</strong></td></tr>
+<tr><td>Variant configuration &amp; 3D CPQ</td><td data-label="SAP S/4HANA"><code>CU41</code> / <code>CU50</code> / <code>AVC</code></td><td data-label="SAP Business One">External CPQ add-on</td><td data-label="Where it lives in Bomcad"><strong>Operations → Sales &amp; Orders → Configurator</strong></td></tr>
+<tr><td>Quotes, sales orders &amp; blocked orders</td><td data-label="SAP S/4HANA"><code>VA21</code> / <code>VA01</code> / <code>VA05</code></td><td data-label="SAP Business One">Sales Quotation / Order (<code>OQUT</code> / <code>ORDR</code>)</td><td data-label="Where it lives in Bomcad"><strong>Operations → Sales &amp; Orders</strong></td></tr>
+<tr><td>Multi-plant availability check (ATP)</td><td data-label="SAP S/4HANA"><code>CO09</code></td><td data-label="SAP Business One">Available-to-Promise</td><td data-label="Where it lives in Bomcad"><strong>Check availability</strong> inside <strong>Operations → Sales &amp; Orders</strong></td></tr>
+<tr><td>Recurring service routes &amp; batch billing</td><td data-label="SAP S/4HANA">External field tool</td><td data-label="SAP Business One">Recurring Transactions</td><td data-label="Where it lives in Bomcad"><strong>Books → Money In</strong></td></tr>
 </tbody>
 </table></div>
 <h2 id="accounting-checkbook--tax-reporting"><a class="anchor" href="#accounting-checkbook--tax-reporting">Accounting, checkbook &amp; tax reporting</a></h2>
 <div class="table"><table>
 <thead><tr><th scope="col">Business task</th><th scope="col">SAP S/4HANA</th><th scope="col">SAP Business One</th><th scope="col">Where it lives in Bomcad</th></tr></thead>
 <tbody>
-<tr><td>Daily checkbook, bank CSV &amp; reconciliation</td><td><code>FF67</code> / <code>FEBAN</code></td><td>Bank Statements &amp; Reconciliation</td><td><strong>Books → Checkbook &amp; Bank</strong></td></tr>
-<tr><td>Customer invoices &amp; receivables</td><td><code>VF01</code> / <code>FBL5N</code></td><td>A/R Invoice (<code>OINV</code>)</td><td><strong>Books → Money In</strong></td></tr>
-<tr><td>Vendor bills, 3-way match &amp; payables</td><td><code>MIRO</code> / <code>FBL1N</code></td><td>A/P Invoice (<code>OPCH</code>)</td><td><strong>Books → Money Out</strong></td></tr>
-<tr><td>General ledger, P&amp;L, Balance Sheet &amp; CPA export</td><td><code>FB50</code> / <code>FBL3N</code> / <code>F.01</code></td><td>Financial Reports</td><td><strong>Books → Reports &amp; CPA</strong></td></tr>
-<tr><td>Fixed assets, depreciation &amp; equipment loans</td><td><code>AS01</code> / <code>AFAB</code></td><td>Fixed Assets</td><td><strong>Books → Assets &amp; Tax</strong></td></tr>
-<tr><td>Moving data in</td><td><code>LTMC</code> / Migration Cockpit</td><td>Data Transfer Workbench</td><td><strong>Operations → Integrations &amp; Import</strong> (SAP migration templates, parts, BOMs, and stock)</td></tr>
+<tr><td>Daily checkbook, bank CSV &amp; reconciliation</td><td data-label="SAP S/4HANA"><code>FF67</code> / <code>FEBAN</code></td><td data-label="SAP Business One">Bank Statements &amp; Reconciliation</td><td data-label="Where it lives in Bomcad"><strong>Books → Checkbook &amp; Bank</strong></td></tr>
+<tr><td>Customer invoices &amp; receivables</td><td data-label="SAP S/4HANA"><code>VF01</code> / <code>FBL5N</code></td><td data-label="SAP Business One">A/R Invoice (<code>OINV</code>)</td><td data-label="Where it lives in Bomcad"><strong>Books → Money In</strong></td></tr>
+<tr><td>Vendor bills, 3-way match &amp; payables</td><td data-label="SAP S/4HANA"><code>MIRO</code> / <code>FBL1N</code></td><td data-label="SAP Business One">A/P Invoice (<code>OPCH</code>)</td><td data-label="Where it lives in Bomcad"><strong>Books → Money Out</strong></td></tr>
+<tr><td>General ledger, P&amp;L, Balance Sheet &amp; CPA export</td><td data-label="SAP S/4HANA"><code>FB50</code> / <code>FBL3N</code> / <code>F.01</code></td><td data-label="SAP Business One">Financial Reports</td><td data-label="Where it lives in Bomcad"><strong>Books → Reports &amp; CPA</strong></td></tr>
+<tr><td>Fixed assets, depreciation &amp; equipment loans</td><td data-label="SAP S/4HANA"><code>AS01</code> / <code>AFAB</code></td><td data-label="SAP Business One">Fixed Assets</td><td data-label="Where it lives in Bomcad"><strong>Books → Assets, Loans &amp; Tax</strong></td></tr>
+<tr><td>Moving data in</td><td data-label="SAP S/4HANA"><code>LTMC</code> / Migration Cockpit</td><td data-label="SAP Business One">Data Transfer Workbench</td><td data-label="Where it lives in Bomcad"><strong>Operations → Integrations &amp; Import</strong> (SAP migration templates, parts, BOMs, and stock)</td></tr>
 </tbody>
 </table></div>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

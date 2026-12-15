@@ -10,8 +10,8 @@ Bomcad's Books keeps a checkbook register, bills, invoices, and the reports your
 | Deposits and transfers | Make Deposits, Transfer Funds | **Checkbook & Bank**: **Deposit**, **Transfer** |
 | Bank downloads | Bank Feeds, Web Connect | **Checkbook & Bank → Bank feed**, from a `.qbo`, `.qfx`, `.ofx`, or `.csv` file |
 | Reconcile the bank statement | Reconcile | **Checkbook & Bank → Reconcile** |
-| Bills, receipts, and paying vendors | Enter Bills, Pay Bills | **Books → Money Out → Bills & Receipts** |
-| 1099s | Vendors set to track 1099s | **Money Out → 1099-NEC / 1099-MISC** |
+| Bills, receipts, and paying vendors | Enter Bills, Pay Bills | **Books → Money Out → Bills & receipts** |
+| 1099s | Vendors set to track 1099s | **Money Out → 1099s** |
 | Invoices and customer payments | Create Invoices, Receive Payments | **Books → Money In → Invoices & Credit Memos** |
 | Grain and livestock sales | Sales receipts; PcMars income accounts | **Money In → Farm Registers**, on a farm |
 | Chart of accounts | Chart of Accounts; PcMars accounts and tax lines | **Books → Reports & CPA → Accounts** |
@@ -21,7 +21,7 @@ Bomcad's Books keeps a checkbook register, bills, invoices, and the reports your
 | Equipment, depreciation, and loans | Fixed Asset Item List, Loan Manager | **Books → Equipment, Loans & Tax** |
 | Year-end for your accountant | Accountant's Copy | **Reports & CPA → Send to CPA** |
 
-A receipt photo or PDF goes in from **Upload shoebox receipt** on **Books → Overview**, or from **Money Out → Bills & Receipts**.
+A receipt photo or PDF goes in from **Upload receipts** on **Books → Overview**, or from **Money Out → Bills & receipts**.
 
 ## Bringing your prior books in
 
@@ -48,6 +48,6 @@ To start without your old files, choose **Opening balances** from **Setup & impo
 ## At tax time
 
 - **Reports & CPA → Schedule F** shows each Schedule F line, cash or accrual, and **By Enterprise** splits the year by crop and herd.
-- **Money Out → 1099-NEC / 1099-MISC** lists the vendors and amounts to report.
+- **Money Out → 1099s** lists the vendors and amounts to report.
 - **Equipment, Loans & Tax** keeps depreciation (MACRS, Section 179, and sales on Form 4797), equipment loans, and the Form 4136 credit for off-road fuel.
 - **Send to CPA** downloads one `.zip` of the year's reports for your accountant.

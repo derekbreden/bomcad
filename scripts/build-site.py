@@ -3,7 +3,7 @@
 and sync the web assets.
 
     python3 scripts/build-site.py                  # credits, pages and assets
-    python3 scripts/build-site.py --credits-only   # the contributors chart
+    python3 scripts/build-site.py --credits-only   # the contributors list
     python3 scripts/build-site.py --pages-only     # reference pages, header and footer
 
 Standard library only. The converter reads what the references use: ATX headings, paragraphs,
@@ -12,7 +12,6 @@ fenced code, tables, nested lists, rules, inline code, links, bold and italics.
 
 import argparse
 import html
-import math
 import posixpath
 import re
 import shutil
@@ -24,34 +23,31 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 BRAND = ROOT / "app/Brand"
 REPO = "https://github.com/derekbreden/bomcad"
+MAKER = "https://derekbreden.com"
 
 # slug, source, title in the index, one line on what it holds
 SETUP_PAGES = [
     ("team-server", "deploy/README.md", "Team server", "Run one Bomcad server for your team, over HTTPS, on a computer with Docker."),
     ("quickbooks-pcmars", "docs/guides/quickbooks-pcmars.md", "Coming from QuickBooks or PcMars", "Where your checks, bills, invoices, reports and Schedule F are in Bomcad, and how to bring your prior books in."),
     ("sap-crosswalk", "docs/guides/sap-crosswalk.md", "SAP crosswalk", "Where the SAP S/4HANA transactions and Business One screens you use are in Bomcad."),
+    ("formats", "docs/guides/3d-file-formats.md", "3D files and SolidWorks export", "Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks."),
 ]
 
 CAD_PAGES = [
-    ("formats", "docs/guides/3d-file-formats.md", "3D file formats & SolidWorks export", "Which STEP, 3MF, glTF, STL, OBJ and PDF files Bomcad opens, and how to export them from SolidWorks."),
     ("projects", "crates/project/PROJECT.md", "Project folders", "How a CAD project folder holds bomcad.toml, the parts catalog, prints, fit checks and assembly guides."),
     ("fit", "crates/fit/FIT.md", "Fit checks", "How clearance, interference and travel between mating parts are measured."),
     ("print", "crates/print/PRINT.md", "3D print estimates", "How print time and filament are read from sliced G-code and 3MF files."),
-    ("viewer", "web/viewer/README.md", "Web 3D viewer", "Put the <bomcad-viewer> 3D component on your own web page."),
-    ("links", "crates/link/LINKS.md", "Links", "How a link names one view of a CAD project, such as a part, a fit or a print, so you and an AI assistant open the same thing."),
-    ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The text the 3D viewer copies when you click a face or an edge."),
+    ("remote", "docs/guides/remote-access.md", "Remote access", "From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end."),
 ]
 
 TOOL_PAGES = [
     ("commands", "crates/cli/COMMANDS.md", "Command line", "The bomcad command line, with example output."),
-    ("server-api", "contracts/README.md", "HTTP & OData API", "The endpoints a program calls, how it signs in, and the OpenAPI file."),
     ("agent-tools", "crates/tools/TOOLS.md", "AI assistant tools", "What an AI assistant connected through bomcad mcp can read, and what it can only propose for a person to approve."),
     ("plugin", "plugin/README.md", "Editor plugin", "The 3D viewer and side panel for Claude Code, Codex and Antigravity."),
-]
-
-# Hand-written pages under docs/reference/, listed in the index after TOOL_PAGES.
-STATIC_TOOL_PAGES = [
-    ("remote", "Remote access", "From a phone or tablet, look at the CAD projects open in the Mac app you build from source, encrypted end to end."),
+    ("server-api", "contracts/README.md", "HTTP & OData API", "The endpoints a program calls, how it signs in, and the OpenAPI file."),
+    ("viewer", "web/viewer/README.md", "Web 3D viewer", "Put the <bomcad-viewer> 3D component on your own web page."),
+    ("links", "crates/link/LINKS.md", "Links", "How a link names one view of a CAD project, such as a part, a fit or a print, so you and an AI assistant open the same thing."),
+    ("picks", "crates/pick/GRAMMAR.md", "Geometry references", "The text the 3D viewer copies when you click a face or an edge."),
 ]
 
 PAGES = SETUP_PAGES + CAD_PAGES + TOOL_PAGES
@@ -65,7 +61,6 @@ HAND_WRITTEN_PAGES = [
     ("support/index.html", "../", "support"),
     ("privacy/index.html", "../", None),
     ("contributors/index.html", "../", None),
-    ("reference/remote/index.html", "../../", "reference"),
 ]
 
 # The web viewer as a site serves it: README's "Files to copy", three.js with its licence, and the
@@ -115,7 +110,7 @@ def header(prefix, current):
 def footer(prefix):
     return (
         '<footer class="site">\n<div class="bar">\n'
-        f'<p>Bomcad is free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
+        f'<p>Made by Derek Bredensteiner · <a class="maker" href="{MAKER}">derekbreden.com</a>. Free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
         '<nav aria-label="Footer">'
         + f'<a href="{prefix}erp/">Workflows</a>'
         + f'<a href="{prefix}samples/">Samples</a>'
@@ -171,11 +166,15 @@ def slug(text):
 
 
 class Markdown:
+    """The page's first level-one heading is kept apart as its title (title, title_html); the
+    level-two headings are kept as its contents (toc)."""
+
     def __init__(self, resolve):
         self.resolve = resolve
         self.used = {}
         self.toc = []
         self.title = None
+        self.title_html = None
 
     # inline
 
@@ -248,7 +247,9 @@ class Markdown:
                 continue
             heading = HEADING.match(line)
             if heading:
-                out.append(self.heading(len(heading.group(1)), heading.group(2)))
+                rendered = self.heading(len(heading.group(1)), heading.group(2))
+                if rendered:
+                    out.append(rendered)
                 i += 1
                 continue
             if re.match(r"^ {0,3}([-*_])( *\1){2,} *$", line):
@@ -277,7 +278,8 @@ class Markdown:
         ident = base if count == 0 else f"{base}-{count}"
         if level == 1 and self.title is None:
             self.title = plain
-            return f'<h1 id="{ident}">{inner}</h1>'
+            self.title_html = f'<h1 id="{ident}">{inner}</h1>'
+            return ""
         if level == 2:
             self.toc.append((ident, inner))
         return f'<h{level} id="{ident}"><a class="anchor" href="#{ident}">{inner}</a></h{level}>'
@@ -312,13 +314,18 @@ class Markdown:
             aligns.append("right" if cell.endswith(":") and not cell.startswith(":") else "center" if cell.startswith(":") and cell.endswith(":") else None)
         i += 2
 
+        # On a phone each row reads as a block, every cell after the first under its column's name.
+        labels = [html.unescape(re.sub(r"<[^>]+>", "", self.inline(cell))) for cell in head]
+
         def row(tag, cells):
             out_cells = []
             for n, cell in enumerate(cells):
                 align = aligns[n] if n < len(aligns) else None
                 style = f' style="text-align:{align}"' if align else ""
                 scope = ' scope="col"' if tag == "th" else ""
-                out_cells.append(f"<{tag}{scope}{style}>{self.inline(cell)}</{tag}>")
+                label = labels[n] if tag == "td" and 0 < n < len(labels) and labels[n] else ""
+                label = f' data-label="{html.escape(label)}"' if label else ""
+                out_cells.append(f"<{tag}{scope}{label}{style}>{self.inline(cell)}</{tag}>")
             return "<tr>" + "".join(out_cells) + "</tr>"
 
         body = []
@@ -408,77 +415,76 @@ def resolver(source):
     return resolve
 
 
-BUYER_GUIDES = {"team-server", "quickbooks-pcmars", "sap-crosswalk", "formats"}
+# The contents beside a page on a wide screen, folded under its title on a narrow one. The script
+# sits right after the contents so it folds them before the page is drawn; without it they stay open.
+CONTENTS_SCRIPT = """<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+"""
 
 
-def reference_page(slug_name, source, label, summary):
+def reference_page(source, label, summary):
     markdown = Markdown(resolver(source))
     body = markdown.blocks((ROOT / source).read_text().replace("\r\n", "\n").split("\n"))
-    contents = "".join(f'<li><a href="#{ident}">{inner}</a></li>' for ident, inner in markdown.toc)
-    toc = f'<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol>{contents}</ol></nav>\n' if len(markdown.toc) > 2 else ""
-    source_footer = (
-        ""
-        if slug_name in BUYER_GUIDES
-        else f'<p class="source">The source of this page is <a href="{REPO}/blob/main/{source}"><code>{source}</code></a> on GitHub.</p>\n'
-    )
+    title = markdown.title_html or f"<h1>{html.escape(label)}</h1>"
+    contents = ""
+    if len(markdown.toc) > 2:
+        items = "".join(f'<li><a href="#{ident}">{inner}</a></li>' for ident, inner in markdown.toc)
+        contents = f'<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol>{items}</ol></details></nav>\n{CONTENTS_SCRIPT}'
     main = (
-        '<main id="content" class="reference">\n'
-        f'<p class="crumbs"><a href="../">Reference</a></p>\n'
-        f"{toc}<article>\n{body}\n"
-        f"{source_footer}"
-        "</article>\n</main>"
+        '<main id="content" class="reference">\n<div class="doc">\n'
+        f'<header class="doc-head">\n<p class="crumbs"><a href="../">Reference</a></p>\n{title}\n</header>\n'
+        f"{contents}<article>\n{body}\n</article>\n"
+        "</div>\n</main>"
     )
-    title = f"{markdown.title or label} · bomcad reference"
-    return page(title, summary, "../../", "reference", main)
+    return page(f"{markdown.title or label} · Bomcad", summary, "../../", "reference", main)
 
 
 def reference_index():
-    def section(ident, title, about, items, first=False):
+    def section(ident, title, about, pages):
         rows = "\n".join(
             f'<li><a href="{slug_name}/">{html.escape(label)}</a><p>{html.escape(summary)}</p></li>'
-            for slug_name, label, summary in items
+            for slug_name, _, label, summary in pages
         )
-        space = "" if first else ' style="margin-top:3rem"'
         return (
-            f'<section aria-labelledby="{ident}"{space}>\n'
+            f'<section aria-labelledby="{ident}">\n'
             f'<h2 id="{ident}"><a class="anchor" href="#{ident}">{title}</a></h2>\n'
-            f'<p class="soft" style="margin-top:0.5rem">{about}</p>\n'
+            f'<p class="soft">{about}</p>\n'
             f'<ul class="index">\n{rows}\n</ul>\n'
             "</section>"
         )
 
-    def listed(pages):
-        return [(slug_name, label, summary) for slug_name, _, label, summary in pages]
-
-    remote = [item for item in STATIC_TOOL_PAGES if (DOCS / "reference" / item[0] / "index.html").is_file()]
     sections = "\n".join([
         section("setup", "Setting up and moving in",
-                "A server for your team, and where the screens you know from other software are in Bomcad.",
-                listed(SETUP_PAGES), first=True),
-        section("cad", "3D files &amp; geometry",
-                "The CAD and print files Bomcad opens, project folders, clearance checks, and the viewer you can put on your own site.",
-                listed(CAD_PAGES)),
-        section("tools", "Command line, API, AI assistants &amp; remote access",
-                "For scripting Bomcad, connecting another program or an AI assistant, and viewing projects from a phone.",
-                listed(TOOL_PAGES) + remote),
+                "A server for your team, and where the screens and files you know from other software are in Bomcad.",
+                SETUP_PAGES),
+        section("cad", "CAD projects",
+                "How Bomcad reads a project folder, checks how parts fit and estimates prints, and how to see your projects from a phone.",
+                CAD_PAGES),
+        section("tools", "Command line, API and AI assistants",
+                "For scripting Bomcad, connecting another program or an AI assistant, and putting the 3D viewer on your own site.",
+                TOOL_PAGES),
     ])
     main = f"""<main id="content">
 <section class="page-head" aria-labelledby="ref-title">
 <div class="wrap">
-<p class="eyebrow">Documentation</p>
 <h1 id="ref-title">Reference</h1>
-<p class="lead">Guides for running a team server and moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.</p>
+<p class="lead">Guides for running a team server and moving in from QuickBooks, PcMars, SAP or SolidWorks, and manuals for CAD projects, the command line, the API and AI assistants.</p>
 </div>
 </section>
-<div class="ref-wrap">
-<div class="ref-body">
+<div class="index-wrap">
 {sections}
-</div>
 </div>
 </main>"""
     return page(
         "Reference · Bomcad",
-        "Guides for a Bomcad team server and for moving in from QuickBooks, PcMars or SAP, and manuals for 3D files, the command line, the API and AI assistants.",
+        "Guides for a Bomcad team server and for moving in from QuickBooks, PcMars, SAP or SolidWorks, and manuals for CAD projects, the command line, the API and AI assistants.",
         "../",
         "reference",
         main,
@@ -487,7 +493,7 @@ def reference_index():
 
 def remove_unlisted_reference_pages(out):
     """A page leaves the site when it leaves the lists above."""
-    listed = {slug_name for slug_name, *_ in PAGES} | {slug_name for slug_name, *_ in STATIC_TOOL_PAGES}
+    listed = {slug_name for slug_name, *_ in PAGES}
     for folder in sorted(out.iterdir()):
         if folder.is_dir() and folder.name not in listed:
             shutil.rmtree(folder)
@@ -509,25 +515,29 @@ SOURCE = [
     "app/*.swift", "app/*.c", "app/*.h", "app/*.modulemap", "app/*.metal",
     "crates/*.rs", "crates/*.h", "crates/*.wgsl", "step/*.js", "step/*.cjs", "step/*.mjs",
 ]
-MODELS = {
-    "claude-fable-5-2": ("Claude Fable 5.2", "var(--fable)"),
-    "gpt-6.3-astra": ("GPT-6.3 Astra", "var(--astra)"),
-    "gemini-4-neon": ("Gemini 4 Neon", "var(--neon)"),
-}
 
 
-def sector(start, end):
-    def point(turn):
-        radians = math.tau * turn
-        return f"{100 * math.sin(radians):.5f},{-100 * math.cos(radians):.5f}"
+def model_name(model):
+    """A model as people write it: claude-opus-5-5 is Claude Opus 5.5, gpt-6.3-astra is GPT-6.3 Astra,
+    and a release date in the name is left out."""
+    words, version = [], []
+    for token in model.split("-"):
+        if re.fullmatch(r"\d{8}", token):
+            continue
+        if re.fullmatch(r"[\d.]+", token):
+            version.append(token)
+            continue
+        if version:
+            words.append(".".join(version))
+            version = []
+        words.append("GPT" if token.lower() == "gpt" else token[:1].upper() + token[1:])
+    if version:
+        words.append(".".join(version))
+    return " ".join(words).replace("GPT ", "GPT-", 1)
 
-    if end - start == 1:
-        return '<circle r="100"/>'
-    large = int(end - start > 0.5)
-    return f'<path d="M0,0 L{point(start)} A100,100 0 {large},1 {point(end)} Z"/>'
 
-
-def model_shares(records):
+def model_credits(records):
+    """One row per model that wrote source commits, most commits first, each linking to its latest."""
     counts = Counter()
     apps = defaultdict(set)
     latest = {}
@@ -535,37 +545,27 @@ def model_shares(records):
         sha, _, trailer = row.partition("|")
         fields = [field.strip() for field in trailer.split(",")]
         if "|" in trailer:
-            model = "Multiple credits"
+            model = "Several models"
         elif len(fields) < 2 or not fields[1]:
-            model = "Unspecified"
+            model = "No model named"
         else:
-            model = fields[1]
+            model = model_name(fields[1])
             if fields[0]:
                 apps[model].add(fields[0])
         counts[model] += 1
         latest.setdefault(model, sha)
 
-    total = sum(counts.values())
-    noun = "commit" if total == 1 else "commits"
-    parts = [f'<figcaption>Share of {total} source {noun} by model</figcaption>', '<ul role="list">']
-    offset = 0
-    for i, (model, count) in enumerate(counts.most_common()):
-        label, color = MODELS.get(model, (model, f"hsl({(i * 137) % 360} 56% 53%)"))
-        name = html.escape(label)
-        harness = html.escape(", ".join(sorted(apps[model])))
-        wedge = sector(offset / total, (offset + count) / total)
-        offset += count
-        percent = f"{100 * count / total:.1f}%"
+    rows = ['<ul class="credits">']
+    for model, count in counts.most_common():
         noun = "commit" if count == 1 else "commits"
-        parts.append(
-            f'  <li style="--slice:{color}">'
-            f'<a href="{REPO}/commit/{latest[model]}">'
-            f'<svg viewBox="-104 -104 208 208" aria-hidden="true">{wedge}</svg>'
-            f'<span>{name}<small>{harness}</small></span>'
-            f'<span class="credit-count">{count} {noun}</span><strong>{percent}</strong>'
-            '</a></li>'
+        app = f'<span class="model-app">{html.escape(", ".join(sorted(apps[model])))}</span>' if apps[model] else ""
+        rows.append(
+            f'  <li><a href="{REPO}/commit/{latest[model]}">'
+            f'<span class="model-name">{html.escape(model)}</span>{app}'
+            f'<span class="model-count">{count:,} {noun}</span></a></li>'
         )
-    return "\n      ".join([*parts, "</ul>"])
+    rows.append("</ul>")
+    return "\n      ".join(rows)
 
 
 def update_credits():
@@ -581,16 +581,16 @@ def update_credits():
     path = DOCS / "contributors" / "index.html"
     if not path.is_file():
         return
-    start, end = "<!-- model shares -->", "<!-- end model shares -->"
+    start, end = "<!-- credits -->", "<!-- end credits -->"
     before, region = path.read_text().split(start)
     _, after = region.split(end)
-    path.write_text(f"{before}{start}\n      {model_shares(history.splitlines())}\n      {end}{after}")
+    path.write_text(f"{before}{start}\n      {model_credits(history.splitlines())}\n      {end}{after}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     only = parser.add_mutually_exclusive_group()
-    only.add_argument("--credits-only", action="store_true", help="refresh only the contributors chart")
+    only.add_argument("--credits-only", action="store_true", help="refresh only the contributors list")
     only.add_argument("--pages-only", action="store_true", help="rebuild the reference pages and the shared header and footer, nothing else")
     options = parser.parse_args()
     if not options.pages_only:
@@ -604,7 +604,7 @@ def main():
     for slug_name, source, label, summary in PAGES:
         folder = out / slug_name
         folder.mkdir(exist_ok=True)
-        (folder / "index.html").write_text(reference_page(slug_name, source, label, summary))
+        (folder / "index.html").write_text(reference_page(source, label, summary))
     remove_unlisted_reference_pages(out)
     sync_site_chrome()
     print(f"wrote {len(PAGES) + 1} pages under {out.relative_to(ROOT)}/")

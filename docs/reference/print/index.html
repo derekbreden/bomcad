@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sliced prints · bomcad reference</title>
+<title>Sliced prints · Bomcad</title>
 <meta name="description" content="How print time and filament are read from sliced G-code and 3MF files.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,17 +19,24 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#recorded-previews">Recorded previews</a></li><li><a href="#containers">Containers</a></li><li><a href="#dialects">Dialects</a></li><li><a href="#time">Time</a></li><li><a href="#the-move-store">The move store</a></li><li><a href="#summary">Summary</a></li><li><a href="#test-file">Test file</a></li></ol></nav>
-<article>
 <h1 id="sliced-prints">Sliced prints</h1>
-<p><code>bomcad-print</code> reads a sliced file into a toolpath that plays back layer by layer: every move in
-time order in a compact store, the index of each layer's first move, and a summary of layers,
-time and filament.</p>
-<pre><code class="language-rust">let file = PrintFile::open(path)?;          // lists plates; reads no G-code
-let toolpath = file.read(1)?;               // one streaming pass over plate 1
-let drawn = toolpath.moves_until(seconds);  // moves[..drawn] have finished
-let layer = toolpath.layer_moves(240);      // moves of layer 240</code></pre>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#recorded-previews">Recorded previews</a></li><li><a href="#containers">Containers</a></li><li><a href="#dialects">Dialects</a></li><li><a href="#time">Time</a></li><li><a href="#playback">Playback</a></li><li><a href="#summary">Summary</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
+<p>Bomcad reads a sliced print file into a toolpath that plays back move by move and layer by
+layer, and a summary of its layers, time and filament.</p>
 <h2 id="recorded-previews"><a class="anchor" href="#recorded-previews">Recorded previews</a></h2>
 <p>If a print catalog names a missing sliced file, Bomcad can play a recording stored
 beside the catalog as <code>&lt;sha256&gt;.json.gz</code>. The <code>sha256</code> field is the digest of the
@@ -43,8 +50,8 @@ before printing. Bomcad never sends a recording to the printer.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">File</th><th scope="col">What is read</th></tr></thead>
 <tbody>
-<tr><td><code>.gcode.3mf</code> (Bambu Studio, OrcaSlicer)</td><td>A zip. Each <code>Metadata/plate_N.gcode</code> is a plate; <code>Metadata/plate_N.png</code> its picture; <code>Metadata/plate_N.gcode.md5</code> its checksum; <code>Metadata/slice_info.config</code> each plate's time (<code>prediction</code>), weight, objects and filaments; <code>3D/3dmodel.model</code>'s <code>Application</code>, <code>CreationDate</code> and <code>ModificationDate</code>; <code>Metadata/model_settings.config</code> each object's name and <code>source_file</code>; the zip directory's size and CRC-32 of every <code>3D/*.model</code> part.</td></tr>
-<tr><td><code>.gcode</code></td><td>One plate. The header's slicer name and its embedded PNG thumbnails (<code>; thumbnail begin WxH N</code> ... <code>; thumbnail end</code>; the largest is returned).</td></tr>
+<tr><td><code>.gcode.3mf</code> (Bambu Studio, OrcaSlicer)</td><td data-label="What is read">A zip. Each <code>Metadata/plate_N.gcode</code> is a plate; <code>Metadata/plate_N.png</code> its picture; <code>Metadata/plate_N.gcode.md5</code> its checksum; <code>Metadata/slice_info.config</code> each plate's time (<code>prediction</code>), weight, objects and filaments; <code>3D/3dmodel.model</code>'s <code>Application</code>, <code>CreationDate</code> and <code>ModificationDate</code>; <code>Metadata/model_settings.config</code> each object's name and <code>source_file</code>; the zip directory's size and CRC-32 of every <code>3D/*.model</code> part.</td></tr>
+<tr><td><code>.gcode</code></td><td data-label="What is read">One plate. The header's slicer name and its embedded PNG thumbnails (<code>; thumbnail begin WxH N</code> ... <code>; thumbnail end</code>; the largest is returned).</td></tr>
 </tbody>
 </table></div>
 <p>Listing plates reads only the zip directory and the small metadata parts. A plate's G-code is
@@ -57,14 +64,14 @@ read by the same rules.</p>
 <div class="table"><table>
 <thead><tr><th scope="col"></th><th scope="col">Bambu Studio</th><th scope="col">OrcaSlicer, PrusaSlicer</th><th scope="col">Cura</th></tr></thead>
 <tbody>
-<tr><td>Layer starts</td><td><code>; CHANGE_LAYER</code></td><td><code>;LAYER_CHANGE</code></td><td><code>;LAYER:&lt;n&gt;</code></td></tr>
-<tr><td>Layer top and thickness</td><td><code>; Z_HEIGHT:</code> <code>; LAYER_HEIGHT:</code></td><td><code>;Z:</code> <code>;HEIGHT:</code></td><td>first extrusion's Z; difference from the layer below</td></tr>
-<tr><td>Feature</td><td><code>; FEATURE: &lt;name&gt;</code></td><td><code>;TYPE:&lt;name&gt;</code></td><td><code>;TYPE:&lt;NAME&gt;</code></td></tr>
-<tr><td>Bead width</td><td><code>; LINE_WIDTH:</code></td><td><code>;WIDTH:</code></td><td>from the extrusion: filament volume / (length × layer thickness)</td></tr>
-<tr><td>Wipe</td><td><code>; WIPE_START</code> / <code>; WIPE_END</code></td><td><code>;WIPE_START</code> / <code>;WIPE_END</code></td><td></td></tr>
-<tr><td>Progress marks</td><td><code>M73 P&lt;percent&gt; R&lt;minutes left&gt;</code></td><td><code>M73 P R</code></td><td><code>;TIME_ELAPSED:&lt;s&gt;</code></td></tr>
-<tr><td>Total time</td><td><code>; total estimated time: 1d 2h 3m 4s</code></td><td><code>; estimated printing time (normal mode) = ...</code></td><td><code>;TIME:&lt;s&gt;</code></td></tr>
-<tr><td>Filament</td><td><code>; total filament weight [g] :</code></td><td><code>; filament used [g] =</code>, <code>[mm] =</code></td><td><code>;Filament used: &lt;m&gt;m</code></td></tr>
+<tr><td>Layer starts</td><td data-label="Bambu Studio"><code>; CHANGE_LAYER</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>;LAYER_CHANGE</code></td><td data-label="Cura"><code>;LAYER:&lt;n&gt;</code></td></tr>
+<tr><td>Layer top and thickness</td><td data-label="Bambu Studio"><code>; Z_HEIGHT:</code> <code>; LAYER_HEIGHT:</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>;Z:</code> <code>;HEIGHT:</code></td><td data-label="Cura">first extrusion's Z; difference from the layer below</td></tr>
+<tr><td>Feature</td><td data-label="Bambu Studio"><code>; FEATURE: &lt;name&gt;</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>;TYPE:&lt;name&gt;</code></td><td data-label="Cura"><code>;TYPE:&lt;NAME&gt;</code></td></tr>
+<tr><td>Bead width</td><td data-label="Bambu Studio"><code>; LINE_WIDTH:</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>;WIDTH:</code></td><td data-label="Cura">from the extrusion: filament volume / (length × layer thickness)</td></tr>
+<tr><td>Wipe</td><td data-label="Bambu Studio"><code>; WIPE_START</code> / <code>; WIPE_END</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>;WIPE_START</code> / <code>;WIPE_END</code></td><td data-label="Cura"></td></tr>
+<tr><td>Progress marks</td><td data-label="Bambu Studio"><code>M73 P&lt;percent&gt; R&lt;minutes left&gt;</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>M73 P R</code></td><td data-label="Cura"><code>;TIME_ELAPSED:&lt;s&gt;</code></td></tr>
+<tr><td>Total time</td><td data-label="Bambu Studio"><code>; total estimated time: 1d 2h 3m 4s</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>; estimated printing time (normal mode) = ...</code></td><td data-label="Cura"><code>;TIME:&lt;s&gt;</code></td></tr>
+<tr><td>Filament</td><td data-label="Bambu Studio"><code>; total filament weight [g] :</code></td><td data-label="OrcaSlicer, PrusaSlicer"><code>; filament used [g] =</code>, <code>[mm] =</code></td><td data-label="Cura"><code>;Filament used: &lt;m&gt;m</code></td></tr>
 </tbody>
 </table></div>
 <p>The first layer-start marker kind in a file is the one counted; the others are ignored. So a
@@ -80,22 +87,22 @@ PrusaSlicer and OrcaSlicer) give <code>printer_model</code>, <code>printer_setti
 <div class="table"><table>
 <thead><tr><th scope="col">Feature</th><th scope="col">Bambu Studio, OrcaSlicer</th><th scope="col">PrusaSlicer</th><th scope="col">Cura</th></tr></thead>
 <tbody>
-<tr><td><code>outer_wall</code></td><td>Outer wall</td><td>External perimeter</td><td>WALL-OUTER</td></tr>
-<tr><td><code>inner_wall</code></td><td>Inner wall</td><td>Perimeter</td><td>WALL-INNER</td></tr>
-<tr><td><code>infill</code></td><td>Sparse infill</td><td>Internal infill</td><td>FILL</td></tr>
-<tr><td><code>solid_infill</code></td><td>Internal solid infill, Gap infill, Floating vertical shell</td><td>Solid infill, Gap fill</td><td>SKIN</td></tr>
-<tr><td><code>top_surface</code></td><td>Top surface</td><td>Top solid infill</td><td></td></tr>
-<tr><td><code>bottom_surface</code></td><td>Bottom surface</td><td>Bottom solid infill</td><td></td></tr>
-<tr><td><code>bridge</code></td><td>Bridge, Internal Bridge</td><td>Bridge infill, Internal bridge infill</td><td></td></tr>
-<tr><td><code>overhang</code></td><td>Overhang wall</td><td>Overhang perimeter</td><td></td></tr>
-<tr><td><code>support</code></td><td>Support, Support transition</td><td>Support material</td><td>SUPPORT, SUPPORT-INFILL</td></tr>
-<tr><td><code>support_interface</code></td><td>Support interface</td><td>Support material interface</td><td>SUPPORT-INTERFACE, SUPPORT-ROOF, SUPPORT-BOTTOM</td></tr>
-<tr><td><code>skirt_brim</code></td><td>Skirt, Brim</td><td>Skirt/Brim</td><td>SKIRT</td></tr>
-<tr><td><code>prime_tower</code></td><td>Prime tower</td><td>Wipe tower</td><td>PRIME-TOWER</td></tr>
-<tr><td><code>ironing</code></td><td>Ironing</td><td>Ironing</td><td></td></tr>
-<tr><td><code>travel</code></td><td>any move that does not extrude</td><td></td><td></td></tr>
-<tr><td><code>wipe</code></td><td>a move between the wipe markers that does not extrude</td><td></td><td></td></tr>
-<tr><td><code>custom</code></td><td>Custom, anything else, and waits</td><td></td><td></td></tr>
+<tr><td><code>outer_wall</code></td><td data-label="Bambu Studio, OrcaSlicer">Outer wall</td><td data-label="PrusaSlicer">External perimeter</td><td data-label="Cura">WALL-OUTER</td></tr>
+<tr><td><code>inner_wall</code></td><td data-label="Bambu Studio, OrcaSlicer">Inner wall</td><td data-label="PrusaSlicer">Perimeter</td><td data-label="Cura">WALL-INNER</td></tr>
+<tr><td><code>infill</code></td><td data-label="Bambu Studio, OrcaSlicer">Sparse infill</td><td data-label="PrusaSlicer">Internal infill</td><td data-label="Cura">FILL</td></tr>
+<tr><td><code>solid_infill</code></td><td data-label="Bambu Studio, OrcaSlicer">Internal solid infill, Gap infill, Floating vertical shell</td><td data-label="PrusaSlicer">Solid infill, Gap fill</td><td data-label="Cura">SKIN</td></tr>
+<tr><td><code>top_surface</code></td><td data-label="Bambu Studio, OrcaSlicer">Top surface</td><td data-label="PrusaSlicer">Top solid infill</td><td data-label="Cura"></td></tr>
+<tr><td><code>bottom_surface</code></td><td data-label="Bambu Studio, OrcaSlicer">Bottom surface</td><td data-label="PrusaSlicer">Bottom solid infill</td><td data-label="Cura"></td></tr>
+<tr><td><code>bridge</code></td><td data-label="Bambu Studio, OrcaSlicer">Bridge, Internal Bridge</td><td data-label="PrusaSlicer">Bridge infill, Internal bridge infill</td><td data-label="Cura"></td></tr>
+<tr><td><code>overhang</code></td><td data-label="Bambu Studio, OrcaSlicer">Overhang wall</td><td data-label="PrusaSlicer">Overhang perimeter</td><td data-label="Cura"></td></tr>
+<tr><td><code>support</code></td><td data-label="Bambu Studio, OrcaSlicer">Support, Support transition</td><td data-label="PrusaSlicer">Support material</td><td data-label="Cura">SUPPORT, SUPPORT-INFILL</td></tr>
+<tr><td><code>support_interface</code></td><td data-label="Bambu Studio, OrcaSlicer">Support interface</td><td data-label="PrusaSlicer">Support material interface</td><td data-label="Cura">SUPPORT-INTERFACE, SUPPORT-ROOF, SUPPORT-BOTTOM</td></tr>
+<tr><td><code>skirt_brim</code></td><td data-label="Bambu Studio, OrcaSlicer">Skirt, Brim</td><td data-label="PrusaSlicer">Skirt/Brim</td><td data-label="Cura">SKIRT</td></tr>
+<tr><td><code>prime_tower</code></td><td data-label="Bambu Studio, OrcaSlicer">Prime tower</td><td data-label="PrusaSlicer">Wipe tower</td><td data-label="Cura">PRIME-TOWER</td></tr>
+<tr><td><code>ironing</code></td><td data-label="Bambu Studio, OrcaSlicer">Ironing</td><td data-label="PrusaSlicer">Ironing</td><td data-label="Cura"></td></tr>
+<tr><td><code>travel</code></td><td data-label="Bambu Studio, OrcaSlicer">any move that does not extrude</td><td data-label="PrusaSlicer"></td><td data-label="Cura"></td></tr>
+<tr><td><code>wipe</code></td><td data-label="Bambu Studio, OrcaSlicer">a move between the wipe markers that does not extrude</td><td data-label="PrusaSlicer"></td><td data-label="Cura"></td></tr>
+<tr><td><code>custom</code></td><td data-label="Bambu Studio, OrcaSlicer">Custom, anything else, and waits</td><td data-label="PrusaSlicer"></td><td data-label="Cura"></td></tr>
 </tbody>
 </table></div>
 <h3 id="commands"><a class="anchor" href="#commands">Commands</a></h3>
@@ -114,7 +121,7 @@ are stripped. Other commands are ignored.</p>
 <p>Filament is counted for moves that advance the extruder while the nozzle moves; retractions,
 wipes and extruder-only moves do not count. It is attributed to the tool selected at the time.</p>
 <h2 id="time"><a class="anchor" href="#time">Time</a></h2>
-<p><strong>The total a person sees</strong> (<code>Summary::seconds</code>) is the slicer's own: the container's plate
+<p><strong>The total a person sees</strong> (<code>seconds</code>) is the slicer's own: the container's plate
 <code>prediction</code>, else the G-code header's total. With neither, it is the playback's length, from
 the marks or, with no marks either, from the planner alone (<code>seconds_source: planner</code>, an
 estimate).</p>
@@ -131,13 +138,13 @@ planner streams: a move is released as soon as a later junction's speed is fixed
 so no later move can change it; it holds a few thousand moves, never the print.</p>
 <p>Limits come from <code>M201</code>/<code>M203</code>/<code>M204</code>/<code>M205</code> in the G-code, else from the configuration's
 <code>machine_max_*</code> lines when they come before the first move, else these neutral defaults
-(<code>Limits::NEUTRAL</code>):</p>
+:</p>
 <div class="table"><table>
 <thead><tr><th scope="col"></th><th scope="col">X</th><th scope="col">Y</th><th scope="col">Z</th><th scope="col">E</th></tr></thead>
 <tbody>
-<tr><td>Acceleration, mm/s²</td><td>3000</td><td>3000</td><td>200</td><td>5000</td></tr>
-<tr><td>Speed, mm/s</td><td>500</td><td>500</td><td>20</td><td>100</td></tr>
-<tr><td>Jerk, mm/s</td><td>10</td><td>10</td><td>0.4</td><td>5</td></tr>
+<tr><td>Acceleration, mm/s²</td><td data-label="X">3000</td><td data-label="Y">3000</td><td data-label="Z">200</td><td data-label="E">5000</td></tr>
+<tr><td>Speed, mm/s</td><td data-label="X">500</td><td data-label="Y">500</td><td data-label="Z">20</td><td data-label="E">100</td></tr>
+<tr><td>Jerk, mm/s</td><td data-label="X">10</td><td data-label="Y">10</td><td data-label="Z">0.4</td><td data-label="E">5</td></tr>
 </tbody>
 </table></div>
 <p>and 3000 mm/s² for extruding, travel and retraction moves.</p>
@@ -159,64 +166,26 @@ take the rest;</li>
 place.</p>
 <p><strong>Stale marks.</strong> When the container's total and the G-code header's (which the marks count down
 from) differ by more than a minute and 1 %, the G-code was changed after the slicer wrote its
-marks (<code>Summary::stale_marks</code>), and the marks describe moves that no longer exist. They do not
+marks (<code>stale_marks</code>), and the marks describe moves that no longer exist. They do not
 drive playback; every move keeps the planner's time, and then:</p>
 <ul><li>if the planner's total is within 10 % of the container's, the whole timeline is scaled by that
-one factor so playback ends exactly at the total shown (<code>Summary::time_scale</code>);</li>
+one factor so playback ends exactly at the total shown (<code>time_scale</code>);</li>
 <li>otherwise the planner's times stand, playback is as long as the planner's total, <code>seconds</code> is
-still the container's, and <code>Summary::time_disagreement</code> gives both numbers so the app can say
+still the container's, and <code>time_disagreement</code> gives both numbers so the app can say
 the stated time and the toolpath disagree.</li></ul>
-<p><code>Summary::planner_seconds</code> is the planner's own total. <code>Toolpath::marks</code> lists every mark with the
-planner's time at it, stale or not; <code>Toolpath::pins</code> lists what playback is pinned to.</p>
-<h2 id="the-move-store"><a class="anchor" href="#the-move-store">The move store</a></h2>
-<p><code>Toolpath::moves</code> is a <code>Vec&lt;Move&gt;</code> in time order: everything up to time <code>t</code> is the prefix
-<code>moves[..toolpath.moves_until(t)]</code>, found by binary search on <code>time</code>.</p>
-<p>One move is 16 bytes, <code>repr(C)</code>, little-endian, 4-byte aligned:</p>
-<div class="table"><table>
-<thead><tr><th scope="col">Offset</th><th scope="col">Size</th><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead>
-<tbody>
-<tr><td>0</td><td>4</td><td><code>time: f32</code></td><td>Seconds from the start of the print at which the move ends. Non-decreasing.</td></tr>
-<tr><td>4</td><td>6</td><td><code>end: [u16; 3]</code></td><td>End point, X Y Z, in hundredths of a millimetre from <code>Toolpath::origin</code>.</td></tr>
-<tr><td>10</td><td>2</td><td><code>layer: u16</code></td><td>0 before the first layer, then 1, 2, ...</td></tr>
-<tr><td>12</td><td>1</td><td><code>width: u8</code></td><td>Bead width, hundredths of a millimetre (up to 2.55 mm); 0 if the move deposits nothing.</td></tr>
-<tr><td>13</td><td>1</td><td><code>height: u8</code></td><td>Bead height, hundredths of a millimetre; 0 if the move deposits nothing.</td></tr>
-<tr><td>14</td><td>1</td><td><code>kind: u8</code></td><td>Low four bits: the feature (table below). High four bits: the tool, 0 to 15.</td></tr>
-<tr><td>15</td><td>1</td><td><code>flags: u8</code></td><td>Bits below.</td></tr>
-</tbody>
-</table></div>
-<p>A move starts where the previous one ends; the first starts at <code>Toolpath::start</code> (mm). A point
-in millimetres is <code>origin + end / 100</code> (<code>dequantise</code>); <code>origin</code> is a whole number of hundredths,
-so the round trip is exact to 0.01 mm. The span along each axis is 655.35 mm; a toolpath wider
-than that is refused.</p>
-<p>Feature values: 0 <code>outer_wall</code>, 1 <code>inner_wall</code>, 2 <code>infill</code>, 3 <code>solid_infill</code>, 4 <code>top_surface</code>,
-5 <code>bottom_surface</code>, 6 <code>bridge</code>, 7 <code>overhang</code>, 8 <code>support</code>, 9 <code>support_interface</code>,
-10 <code>skirt_brim</code>, 11 <code>prime_tower</code>, 12 <code>ironing</code>, 13 <code>travel</code>, 14 <code>wipe</code>, 15 <code>custom</code>.</p>
-<p>Flags: 1 <code>EXTRUDE</code> (deposits filament), 2 <code>ARC</code>, 4 <code>RETRACT</code>, 8 <code>UNRETRACT</code>, 16 <code>WAIT</code> (stands
-still for its duration), 32 <code>TOOL_CHANGE</code> (the first move on a new tool).</p>
-<p><strong>Arcs.</strong> An arc stays one move. <code>Toolpath::arcs</code> holds, in move order, 16 bytes per arc:
-<code>index: u32</code> (the move), <code>centre: [f32; 2]</code> (mm, absolute, not quantised), <code>sweep: f32</code>
-(radians, counter-clockwise positive; ±2π·n for full turns). The arc runs from the move's start
-to its end around the centre through the sweep, with Z rising linearly. Quantising the ends can
-leave the start and end radii a few micrometres apart; interpolate the radius along the sweep.</p>
-<p><strong>Layers.</strong> <code>Toolpath::layers[n - 1]</code> is layer <code>n</code>: <code>first: u32</code> (its first move), <code>z: f32</code> (its
-top, mm), <code>height: f32</code> (its thickness, mm). Layer <code>n</code>'s moves run to the next layer's <code>first</code>.
-<code>layer_moves(n)</code>, <code>layer_at(t)</code> and <code>layer_seconds(n)</code> look these up.</p>
-<h3 id="drawing-it"><a class="anchor" href="#drawing-it">Drawing it</a></h3>
-<ul><li>Upload <code>moves</code> as one instance buffer; draw instance <code>i</code> as a segment from instance <code>i - 1</code>'s
-end (or <code>start</code>) to its own end. Moves with <code>width == 0</code> are travel, retraction or waits:
-thin lines or nothing.</li>
-<li>For playback at time <code>t</code>, draw instances <code>0..moves_until(t)</code> whole, and the next one partly:
-the fraction <code>(t - time[i-1]) / (time[i] - time[i-1])</code> of its length.</li>
-<li>A layer slider at layer <code>n</code> draws instances <code>0..layer_moves(n).end</code>.</li>
-<li>Colour by feature or tool from <code>kind</code>; by height from <code>layer</code> or Z; by speed as the move's
-length over its duration (the average speed the head moved at, including acceleration; the
-commanded feed is not stored); by filament from the tool.</li>
-<li>Flagged <code>ARC</code> instances take their shape from <code>arcs</code>, looked up by <code>index</code> (both are in move
-order).</li></ul>
+<p><code>planner_seconds</code> is the planner's own total, and <code>marks</code> lists every mark with the planner's time
+at it, stale or not.</p>
+<h2 id="playback"><a class="anchor" href="#playback">Playback</a></h2>
+<p>Every move is kept in time order with its end point (to 0.01 mm), its layer, its bead width and
+height, its feature and tool, and whether it extrudes, retracts, waits or changes tool. An arc
+stays one move. Playing back to a moment shows every move finished by then and the part of the
+next one under way, and the layer slider shows everything up to the end of a layer. Moves are
+coloured by feature, tool, height, filament, or speed (the move's length over its duration,
+acceleration included).</p>
 <h2 id="summary"><a class="anchor" href="#summary">Summary</a></h2>
-<p><code>Summary</code> serialises to the fields <code>print.summary</code> returns (<code>plate</code>, <code>plates</code>, <code>layers</code>,
-<code>seconds</code>, <code>filament</code> with <code>material</code>, <code>grams</code>, <code>metres</code>, <code>color</code>, <code>printer</code>, <code>nozzle</code>,
-<code>sliced_at</code>, <code>features</code> with <code>type</code>, <code>seconds</code>, <code>grams</code>), plus <code>dialect</code>, <code>slicer</code>,
+<p>A print's summary gives <code>plate</code>, <code>plates</code>, <code>layers</code>, <code>seconds</code>, <code>filament</code> (with <code>material</code>,
+<code>grams</code>, <code>metres</code> and <code>color</code>), <code>printer</code>, <code>nozzle</code>, <code>sliced_at</code> and <code>features</code> (with <code>type</code>,
+<code>seconds</code> and <code>grams</code>), plus <code>dialect</code>, <code>slicer</code>,
 <code>stated_layers</code>, <code>seconds_source</code>, <code>playback_seconds</code>, <code>planner_seconds</code>, <code>marks</code>,
 <code>stale_marks</code>, <code>time_scale</code>, <code>time_disagreement</code> (<code>stated_seconds</code>, <code>toolpath_seconds</code>),
 <code>first_layer_seconds</code>, <code>grams</code>, <code>bed</code>, <code>build_volume</code> (the box spanned by the
@@ -225,30 +194,15 @@ extruding moves of the layers, without custom G-code; arcs count by their ends) 
 stated, else computed from the extruder's moves with the filament's diameter and density (1.75 mm
 and 1.24 g/cm³ when the file states none). Grams per feature are always computed. Seconds per
 feature are the playback's.</p>
-<p><code>PrintFile::sliced_from</code> and each <code>Plate</code> are what the slice says it was made from: the slicer
-and version, the container's dates, the objects and their source files, the model parts' sizes
-and CRC-32s, the G-code's MD5 and when it was written into the container.</p>
-<h2 id="test-file"><a class="anchor" href="#test-file">Test file</a></h2>
-<p><code>tests/data/limit_switch.gcode.3mf</code> is a real Bambu Studio 02.08.02.61 slice of
-<code>examples/bracket/stl/limit_switch.stl</code> on a Bambu Lab A1 mini with the stock profiles
-<code>Bambu Lab A1 mini 0.4 nozzle</code>, <code>0.20mm Standard @BBL A1M</code> and <code>Bambu PLA Basic @BBL A1M</code>.
-The command line does not follow a preset's <code>inherits</code> chain (a filament loaded by path comes
-out with no density), so each stock preset was first merged with its parents, from the
-application's <code>Resources/profiles/BBL</code> folder, into one JSON file (child keys win, <code>inherits</code>
-dropped). Then, with an empty data folder:</p>
-<pre><code class="language-sh">BambuStudio --datadir "$PWD/data" \
-  --load-settings "machine.json;process.json" --load-filaments "filament.json" \
-  --arrange 1 --orient 0 --ensure-on-bed --slice 0 \
-  --outputdir "$PWD/out" --export-3mf limit_switch.gcode.3mf limit_switch.stl</code></pre>
-<p>The folders are absolute: with a relative <code>--outputdir</code> the slice is written but the 3MF is not.</p>
-<p>(<code>BambuStudio</code> is <code>BambuStudio.app/Contents/MacOS/BambuStudio</code> on a Mac; it opens no window and
-takes about a second.)</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/crates/print/PRINT.md"><code>crates/print/PRINT.md</code></a> on GitHub.</p>
+<p>Each plate also says what the slice was made from: the slicer and version, the container's dates,
+the objects and their source files, the model parts' sizes and CRC-32s, the G-code's MD5 and when
+it was written into the container.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

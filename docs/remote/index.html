@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
-<title>Remote · bomcad</title>
-<meta name="description" content="Inspect your open Mac CAD projects from your phone or tablet over an end-to-end encrypted tunnel.">
+<title>Remote access · Bomcad</title>
+<meta name="description" content="Look at the CAD projects open in Bomcad on your Mac from a phone or tablet, encrypted end to end.">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="bomcad">
+<meta name="apple-mobile-web-app-title" content="Bomcad">
 <meta name="theme-color" content="#fcfdfd" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e171c" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="./manifest.webmanifest">
@@ -319,11 +319,11 @@ p:last-child { margin-bottom: 0; }
 
     <section id="view-welcome" hidden>
       <h1>Remote access</h1>
-      <p class="soft">Inspect open CAD projects from your Mac on your phone or tablet.</p>
+      <p class="soft">Look at the CAD projects open on your Mac from this phone or tablet.</p>
       <ol class="steps">
-        <li><span>Open <strong>Settings › Remote</strong> in bomcad on your Mac and turn on remote access.</span></li>
+        <li><span>Open <strong>Settings › Remote</strong> in Bomcad on your Mac and turn on remote access.</span></li>
         <li><span>Scan the QR code with your phone or tablet camera.</span></li>
-        <li><span>Choose <strong>Add to Home Screen</strong> to open bomcad full screen like an app.</span></li>
+        <li><span>Choose <strong>Add to Home Screen</strong> to open Bomcad full screen, like an app.</span></li>
       </ol>
       <details class="paste-box">
         <summary>Paste a pairing link instead</summary>
@@ -350,16 +350,16 @@ p:last-child { margin-bottom: 0; }
     <section id="view-connecting" hidden>
       <div class="status-pill"><span class="pulse-dot" aria-hidden="true"></span><span>End-to-end encrypted</span></div>
       <h1 id="connecting-title">Connecting to your Mac</h1>
-      <p id="connecting-detail" class="soft">Securing end-to-end connection to your Mac…</p>
+      <p id="connecting-detail" class="soft">Securing the connection to your Mac…</p>
       <div class="actions">
         <button id="btn-connecting-cancel" class="button link-like" type="button">Cancel</button>
       </div>
     </section>
 
     <section id="view-offline" hidden>
-      <div class="status-pill"><span class="pulse-dot offline" aria-hidden="true"></span><span>Retrying automatically…</span></div>
+      <div class="status-pill"><span class="pulse-dot offline" aria-hidden="true"></span><span>Trying again…</span></div>
       <h1 id="offline-title">Your Mac is offline</h1>
-      <p id="offline-detail" class="soft">Open bomcad on your Mac and check that Remote Access is turned on in Settings › Remote.</p>
+      <p id="offline-detail" class="soft">Open Bomcad on your Mac and check that remote access is on in Settings › Remote.</p>
       <div class="actions">
         <button id="btn-retry" class="button" type="button">Retry now</button>
         <button id="btn-offline-unpair" class="button quiet" type="button">Unpair</button>

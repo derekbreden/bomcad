@@ -23,13 +23,32 @@ const BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+// Everything a person can read about a connection that went wrong. The codes carried beside these
+// sentences say what happened to the program; the sentences say it to the person.
+const SAYS = {
+  pasteLink: "Paste the pairing link from Settings › Remote in Bomcad on your Mac.",
+  brokenLink: "This isn't a whole pairing link. Copy it again from Settings › Remote on your Mac.",
+  badRelay: "The relay address in this pairing link isn't valid.",
+  noRelay: "Couldn't reach the relay. Check this device's internet connection.",
+  closedEarly: "The connection to your Mac closed before it was secured.",
+  noAnswer: "Your Mac didn't answer.",
+  unreadable: "A message from your Mac couldn't be read, so the connection was closed.",
+  unverified: "A message from your Mac couldn't be verified, so the connection was closed.",
+  damaged: "A file from your Mac arrived damaged.",
+  noConnect: "Couldn't connect to your Mac.",
+  interrupted: "The connection to your Mac was interrupted.",
+  offline: "Your Mac is offline.",
+  notConnected: "Not connected to your Mac.",
+  revoked: "Access was revoked on your Mac.",
+};
+
 export function parsePairingInput(raw) {
   if (typeof raw !== "string") {
-    throw new Error("Paste a bomcad pairing link from Settings › Remote on your Mac.");
+    throw new Error(SAYS.pasteLink);
   }
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error("Paste a bomcad pairing link from Settings › Remote on your Mac.");
+    throw new Error(SAYS.pasteLink);
   }
 
   let frag = trimmed;
@@ -47,17 +66,17 @@ export function parsePairingInput(raw) {
   const relayRaw = params.get("r");
 
   if (!HOST_ID_RE.test(hostId)) {
-    throw new Error("This pairing link has an invalid Mac identifier.");
+    throw new Error(SAYS.brokenLink);
   }
 
   try {
     validateUncompressedP256PublicKey(b64uDecode(hostPk));
   } catch {
-    throw new Error("This pairing link has an invalid Mac public key.");
+    throw new Error(SAYS.brokenLink);
   }
 
   if (!PAIR_SECRET_RE.test(secret)) {
-    throw new Error("This pairing link is missing a valid one-time pairing secret.");
+    throw new Error(SAYS.brokenLink);
   }
 
   let relayUrl = DEFAULT_RELAY_URL;
@@ -66,10 +85,10 @@ export function parsePairingInput(raw) {
     try {
       parsed = new URL(relayRaw);
     } catch {
-      throw new Error("This pairing link has an invalid relay address.");
+      throw new Error(SAYS.badRelay);
     }
     if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
-      throw new Error("Relay address must use wss:// or ws://.");
+      throw new Error(SAYS.badRelay);
     }
     relayUrl = parsed.toString().replace(/\/+$/, "");
   }
@@ -313,7 +332,7 @@ export class BomcadTunnel {
     }
   }
 
-  _failAllInFlight(reason = "Connection closed") {
+  _failAllInFlight(reason = SAYS.interrupted) {
     const err = makeError("disconnected", reason);
     for (const entry of this._pendingRpc.values()) entry.reject(err);
     this._pendingRpc.clear();
@@ -326,7 +345,7 @@ export class BomcadTunnel {
     this._ws = null;
     this._channel = null;
     this._authenticated = false;
-    this._failAllInFlight("Connection reset");
+    this._failAllInFlight(SAYS.interrupted);
     if (ws) {
       ws.onopen = null;
       ws.onmessage = null;
@@ -379,7 +398,7 @@ export class BomcadTunnel {
       ws.binaryType = "arraybuffer";
     } catch (err) {
       if (gen !== this._generation) return;
-      this._emitStatus("offline", err.message || "Could not open relay connection.");
+      this._emitStatus("offline", SAYS.noRelay);
       this._scheduleReconnect();
       return;
     }
@@ -428,7 +447,7 @@ export class BomcadTunnel {
     ws.onclose = (event) => {
       if (gen !== this._generation) return;
       closedEarly = true;
-      failHandshake(makeError(`ws_close_${event.code}`, event.reason || `Closed (${event.code})`));
+      failHandshake(makeError(`ws_close_${event.code}`, SAYS.closedEarly));
       this._handleDisconnect(gen, event.code, event.reason);
     };
 
@@ -454,11 +473,11 @@ export class BomcadTunnel {
         exchange: (clientHelloBytes) =>
           new Promise((resolve, reject) => {
             if (closedEarly || gen !== this._generation || ws.readyState !== WebSocket.OPEN) {
-              reject(makeError("disconnected", "Connection closed before handshake."));
+              reject(makeError("disconnected", SAYS.closedEarly));
               return;
             }
             const timer = setTimeout(() => {
-              failHandshake(makeError("handshake_timeout", "Timed out waiting for your Mac."));
+              failHandshake(makeError("handshake_timeout", SAYS.noAnswer));
             }, HANDSHAKE_TIMEOUT_MS);
 
             handshakeResolve = (raw) => {
@@ -468,7 +487,7 @@ export class BomcadTunnel {
               } else if (raw instanceof Uint8Array) {
                 resolve(raw);
               } else {
-                reject(makeError("handshake_failed", "Expected binary handshake reply from Mac."));
+                reject(makeError("handshake_failed", SAYS.unreadable));
               }
             };
             handshakeReject = (err) => {
@@ -548,7 +567,7 @@ export class BomcadTunnel {
       const code = err?.code || "";
 
       if (code === "revoked" || code === "unauthorized") {
-        this._handleRevoked(err.message || "Access was revoked on your Mac.");
+        this._handleRevoked(err.message || SAYS.revoked);
         return;
       }
 
@@ -571,7 +590,7 @@ export class BomcadTunnel {
       // If closed during handshake, onclose already handled offline/revoked transitions.
       if (!closedEarly) {
         this._closeSocket(1011, "handshake_error");
-        this._emitStatus("offline", err.message || "Could not connect to your Mac.");
+        this._emitStatus("offline", SAYS.noConnect);
         this._scheduleReconnect();
       }
     }
@@ -582,18 +601,14 @@ export class BomcadTunnel {
     this._ws = null;
     this._channel = null;
     this._authenticated = false;
-    this._failAllInFlight(reason || "Connection closed");
+    this._failAllInFlight(SAYS.interrupted);
 
     if (code === CLOSE_REVOKED) {
-      this._handleRevoked("Access was revoked on your Mac.");
+      this._handleRevoked(SAYS.revoked);
       return;
     }
 
-    const msg =
-      code === CLOSE_LAPTOP_OFFLINE
-        ? "Your Mac is offline."
-        : reason || "Connection to your Mac was interrupted.";
-    this._emitStatus("offline", msg);
+    this._emitStatus("offline", code === CLOSE_LAPTOP_OFFLINE ? SAYS.offline : SAYS.interrupted);
     this._scheduleReconnect();
   }
 
@@ -617,7 +632,7 @@ export class BomcadTunnel {
     } else if (rawData instanceof Uint8Array) {
       frameBytes = rawData;
     } else {
-      this._abortProtocol(gen, "Unexpected non-binary tunnel frame.");
+      this._abortProtocol(gen, SAYS.unreadable);
       return;
     }
 
@@ -625,7 +640,7 @@ export class BomcadTunnel {
     try {
       plaintext = await this._channel.decrypt(frameBytes);
     } catch {
-      this._abortProtocol(gen, "Encrypted tunnel verification failed.");
+      this._abortProtocol(gen, SAYS.unverified);
       return;
     }
 
@@ -637,7 +652,7 @@ export class BomcadTunnel {
       try {
         msg = JSON.parse(dec.decode(plaintext.subarray(1)));
       } catch {
-        this._abortProtocol(gen, "Malformed JSON tunnel frame.");
+        this._abortProtocol(gen, SAYS.unreadable);
         return;
       }
       this._dispatchJsonMessage(msg);
@@ -649,7 +664,7 @@ export class BomcadTunnel {
       return;
     }
 
-    this._abortProtocol(gen, `Unknown tunnel frame type 0x${tag.toString(16)}.`);
+    this._abortProtocol(gen, SAYS.unreadable);
   }
 
   _abortProtocol(gen, reason) {
@@ -694,7 +709,7 @@ export class BomcadTunnel {
     if (typeof msg.event === "string") {
       this._emitEvent(msg);
       if (msg.event === "session.revoked") {
-        this._handleRevoked(msg.reason || "Access was revoked on your Mac.");
+        this._handleRevoked(msg.reason || SAYS.revoked);
       }
     }
   }
@@ -726,7 +741,7 @@ export class BomcadTunnel {
         try {
           bytes = await gunzip(bytes);
         } catch (err) {
-          stream.reject(makeError("decompress_failed", err.message || "Failed to decompress asset"));
+          stream.reject(makeError("decompress_failed", SAYS.damaged));
           return;
         }
       }
@@ -752,11 +767,11 @@ export class BomcadTunnel {
         !this._ws ||
         this._ws.readyState !== WebSocket.OPEN
       ) {
-        throw makeError("disconnected", "Not connected to your Mac.");
+        throw makeError("disconnected", SAYS.notConnected);
       }
       const wire = await this._channel.encrypt(plaintext);
       if (gen !== this._generation || !this._ws || this._ws.readyState !== WebSocket.OPEN) {
-        throw makeError("disconnected", "Not connected to your Mac.");
+        throw makeError("disconnected", SAYS.notConnected);
       }
       this._ws.send(wire);
     };
@@ -779,7 +794,7 @@ export class BomcadTunnel {
 
   call(method, params = {}) {
     if (!this._authenticated) {
-      return Promise.reject(makeError("disconnected", "Not connected to your Mac."));
+      return Promise.reject(makeError("disconnected", SAYS.notConnected));
     }
     return this._sendRawRequest({
       op: "api.call",
@@ -790,7 +805,7 @@ export class BomcadTunnel {
 
   getAsset(path) {
     if (!this._authenticated) {
-      return Promise.reject(makeError("disconnected", "Not connected to your Mac."));
+      return Promise.reject(makeError("disconnected", SAYS.notConnected));
     }
     return this._sendRawRequest({
       op: "asset.get",
@@ -876,35 +891,23 @@ function initBootstrapper() {
     shellEl.hidden = false;
   }
 
-  function showErrorScreen(code, fallbackMessage) {
+  // What each way of failing to connect looks like on this page.
+  const ERROR_SCREENS = {
+    revoked: ["Access revoked", "This device was revoked on your Mac. Scan a new QR code in Settings › Remote to pair it again."],
+    unauthorized: ["Access revoked", "This device was revoked on your Mac. Scan a new QR code in Settings › Remote to pair it again."],
+    already_used: ["Pairing link already used", "Each pairing link works once. Make a new one in Settings › Remote on your Mac."],
+    expired: ["Pairing link expired", "A pairing link works for ten minutes. Make a new one in Settings › Remote on your Mac."],
+    invalid_secret: ["Pairing link not recognized", "Your Mac didn't recognize this pairing link. Make a new one in Settings › Remote on your Mac."],
+    broken_link: ["Pairing link incomplete", "This isn't a whole pairing link. Scan the QR code again, or copy the link again from Settings › Remote on your Mac."],
+    host_proof_invalid: ["Couldn't confirm it's your Mac", "This page couldn't confirm it was talking to your Mac, so it stopped before sending anything. Make a new pairing link in Settings › Remote on your Mac and pair again."],
+  };
+
+  function showErrorScreen(code) {
     unmountRemoteApp();
-    let title = "Could not connect";
-    let detail =
-      fallbackMessage ||
-      "Scan a new QR code in Settings › Remote on your Mac to pair this device.";
-
-    if (code === "revoked" || code === "unauthorized") {
-      title = "Access revoked";
-      detail =
-        "This device was revoked on your Mac. Scan a new QR code in Settings › Remote to pair it again.";
-    } else if (code === "already_used") {
-      title = "Pairing link already used";
-      detail =
-        "Each pairing link can only be used once. Create a fresh QR code in Settings › Remote on your Mac.";
-    } else if (code === "expired") {
-      title = "Pairing link expired";
-      detail =
-        "This pairing link timed out before it was used. Create a fresh QR code in Settings › Remote on your Mac.";
-    } else if (code === "invalid_secret") {
-      title = "Invalid pairing link";
-      detail =
-        "Your Mac did not recognize this pairing secret. Create a fresh QR code in Settings › Remote on your Mac.";
-    } else if (code === "host_proof_invalid") {
-      title = "Could not verify your Mac";
-      detail =
-        "The end-to-end cryptographic check failed, so this connection was aborted. Create a new pairing link on your Mac and try again.";
-    }
-
+    const [title, detail] = ERROR_SCREENS[code] || [
+      "Couldn't connect",
+      "Scan a new QR code in Settings › Remote on your Mac to pair this device.",
+    ];
     errorTitle.textContent = title;
     errorDetail.textContent = detail;
     showBootView("error");
@@ -916,7 +919,7 @@ function initBootstrapper() {
     }
 
     if (!appMounted) {
-      connectingTitle.textContent = "Loading bomcad";
+      connectingTitle.textContent = "Loading Bomcad";
       connectingDetail.textContent = saved.hostName
         ? `Fetching the app directly from ${saved.hostName}…`
         : "Fetching the app directly from your Mac…";
@@ -1019,11 +1022,11 @@ function initBootstrapper() {
       if (appMounted) return;
       if (phase === "pairing") {
         connectingTitle.textContent = "Pairing with your Mac";
-        connectingDetail.textContent = "Securing end-to-end connection to your Mac…";
+        connectingDetail.textContent = "Securing the connection to your Mac…";
         if (connectingAction) connectingAction.textContent = "Cancel pairing";
       } else {
         connectingTitle.textContent = hostName ? `Connecting to ${hostName}` : "Connecting to your Mac";
-        connectingDetail.textContent = "Securing end-to-end connection to your Mac…";
+        connectingDetail.textContent = "Securing the connection to your Mac…";
         if (connectingAction) connectingAction.textContent = "Unpair this device";
       }
       showBootView("connecting");
@@ -1037,15 +1040,15 @@ function initBootstrapper() {
         const hostName = tunnel.savedSession?.hostName;
         offlineTitle.textContent = hostName ? `${hostName} is offline` : "Your Mac is offline";
         offlineDetail.textContent =
-          "Open bomcad on your Mac and check that Remote Access is turned on in Settings › Remote.";
+          "Open Bomcad on your Mac and check that remote access is on in Settings › Remote.";
         showBootView("offline");
       }
     },
-    onRevoked(reason) {
-      showErrorScreen("revoked", reason);
+    onRevoked() {
+      showErrorScreen("revoked");
     },
-    onFatalError(code, message) {
-      showErrorScreen(code, message);
+    onFatalError(code) {
+      showErrorScreen(code);
     },
     onUnpaired() {
       unmountRemoteApp();
@@ -1110,8 +1113,8 @@ function initBootstrapper() {
       const parsed = parsePairingInput(initialHash);
       tunnel.startPairing(parsed);
       return;
-    } catch (err) {
-      showErrorScreen("invalid_secret", err.message);
+    } catch {
+      showErrorScreen("broken_link");
       return;
     }
   }

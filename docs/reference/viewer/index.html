@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bomcad viewer · bomcad reference</title>
+<title>bomcad viewer · Bomcad</title>
 <meta name="description" content="Put the &lt;bomcad-viewer&gt; 3D component on your own web page.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,10 +19,22 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
-<nav class="toc" aria-label="On this page"><h2>On this page</h2><ol><li><a href="#embed">Embed</a></li><li><a href="#files-to-copy">Files to copy</a></li><li><a href="#size-on-the-wire">Size on the wire</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#coordinates">Coordinates</a></li><li><a href="#looking">Looking</a></li><li><a href="#pointing">Pointing</a></li><li><a href="#events">Events</a></li><li><a href="#methods">Methods</a></li><li><a href="#files-it-refuses">Files it refuses</a></li><li><a href="#browser-support">Browser support</a></li><li><a href="#tests">Tests</a></li></ol></nav>
-<article>
 <h1 id="bomcad-viewer">bomcad viewer</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#embed">Embed</a></li><li><a href="#files-to-copy">Files to copy</a></li><li><a href="#size-on-the-wire">Size on the wire</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#coordinates">Coordinates</a></li><li><a href="#looking">Looking</a></li><li><a href="#pointing">Pointing</a></li><li><a href="#events">Events</a></li><li><a href="#methods">Methods</a></li><li><a href="#files-it-refuses">Files it refuses</a></li><li><a href="#browser-support">Browser support</a></li><li><a href="#tests">Tests</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
+<article>
 <p><code>&lt;bomcad-viewer&gt;</code> shows a bomcad scene in a browser and lets a person point at it. A click
 in pick mode writes the same pick text an agent reads, so the person and the agent name the
 same face, edge or point. Plain ES modules: no build step and nothing fetched from a CDN.</p>
@@ -46,9 +58,9 @@ headers.</p>
 <div class="table"><table>
 <thead><tr><th scope="col"></th><th scope="col">raw</th><th scope="col">gzip -9</th></tr></thead>
 <tbody>
-<tr><td>the component's own modules</td><td>106 KB</td><td>34 KB</td></tr>
-<tr><td>three.js and its five addons</td><td>2.2 MB</td><td>436 KB</td></tr>
-<tr><td>total</td><td>2.3 MB</td><td>470 KB</td></tr>
+<tr><td>the component's own modules</td><td data-label="raw">106 KB</td><td data-label="gzip -9">34 KB</td></tr>
+<tr><td>three.js and its five addons</td><td data-label="raw">2.2 MB</td><td data-label="gzip -9">436 KB</td></tr>
+<tr><td>total</td><td data-label="raw">2.3 MB</td><td data-label="gzip -9">470 KB</td></tr>
 </tbody>
 </table></div>
 <p>The scene file is extra: the two example scenes are 58 KB and 207 KB.</p>
@@ -56,13 +68,13 @@ headers.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">attribute</th><th scope="col">values</th><th scope="col"></th></tr></thead>
 <tbody>
-<tr><td><code>src</code></td><td>URL</td><td>A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file.</td></tr>
-<tr><td><code>mode</code></td><td><code>select</code> (default), <code>pick</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
-<tr><td><code>theme</code></td><td><code>auto</code> (default), <code>light</code>, <code>dark</code></td><td><code>auto</code> follows the page's <code>prefers-color-scheme</code>.</td></tr>
-<tr><td><code>transparent</code></td><td>boolean</td><td>No background: the page shows through.</td></tr>
-<tr><td><code>find</code></td><td>text</td><td>A body name, <code>body::feature</code>, or pick text. Lights and frames that spot.</td></tr>
-<tr><td><code>view</code></td><td><code>az,el</code></td><td>The side to look from, in degrees: azimuth from +X toward +Y, elevation up from level.</td></tr>
-<tr><td><code>file</code></td><td>path</td><td>What the <code>file:</code> line of a pick names. Defaults to the path of <code>src</code>.</td></tr>
+<tr><td><code>src</code></td><td data-label="values">URL</td><td>A flat scene file (versions 2 and 3), a GLB, or a binary/ASCII STL. Changing it loads the new file.</td></tr>
+<tr><td><code>mode</code></td><td data-label="values"><code>select</code> (default), <code>pick</code></td><td>What a click does. The component also draws a toggle for it.</td></tr>
+<tr><td><code>theme</code></td><td data-label="values"><code>auto</code> (default), <code>light</code>, <code>dark</code></td><td><code>auto</code> follows the page's <code>prefers-color-scheme</code>.</td></tr>
+<tr><td><code>transparent</code></td><td data-label="values">boolean</td><td>No background: the page shows through.</td></tr>
+<tr><td><code>find</code></td><td data-label="values">text</td><td>A body name, <code>body::feature</code>, or pick text. Lights and frames that spot.</td></tr>
+<tr><td><code>view</code></td><td data-label="values"><code>az,el</code></td><td>The side to look from, in degrees: azimuth from +X toward +Y, elevation up from level.</td></tr>
+<tr><td><code>file</code></td><td data-label="values">path</td><td>What the <code>file:</code> line of a pick names. Defaults to the path of <code>src</code>.</td></tr>
 </tbody>
 </table></div>
 <p>When <code>find</code> or <code>view</code> is not set on the element, the page URL's <code>?find=</code> and <code>?view=</code> are used.</p>
@@ -100,11 +112,11 @@ search to those bodies.</p>
 <div class="table"><table>
 <thead><tr><th scope="col">event</th><th scope="col"><code>detail</code></th></tr></thead>
 <tbody>
-<tr><td><code>load</code></td><td><code>{digest, solids, triangles, bounds: {min, max}, format}</code>. <code>digest</code> is the SHA-256 of the file's bytes, as the command line prints it; the element shows its first 12 hex digits.</td></tr>
-<tr><td><code>select</code></td><td><code>{solid, index, triangles, bounds}</code>, or <code>{solid: null}</code> when cleared.</td></tr>
-<tr><td><code>pick</code></td><td><code>{text, pick, request, solid, face, sources, features, point, digest}</code>. <code>pick</code> is the typed object for the face or edge (<code>{kind: "cylinder", r, axis, dir}</code> and the like, points as <code>[x, y, z]</code>); <code>request</code> is everything the text holds; <code>face</code> is the face number, or both face numbers for an edge; <code>sources</code> is the face's source records, or <code>null</code> when the file carries none; <code>features</code> lists the named features holding the clicked triangle.</td></tr>
-<tr><td><code>find</code></td><td><code>{query, found, solids, missing}</code>.</td></tr>
-<tr><td><code>error</code></td><td><code>{message, src}</code>. The file could not be fetched or read. Nothing of it is shown.</td></tr>
+<tr><td><code>load</code></td><td data-label="detail"><code>{digest, solids, triangles, bounds: {min, max}, format}</code>. <code>digest</code> is the SHA-256 of the file's bytes, as the command line prints it; the element shows its first 12 hex digits.</td></tr>
+<tr><td><code>select</code></td><td data-label="detail"><code>{solid, index, triangles, bounds}</code>, or <code>{solid: null}</code> when cleared.</td></tr>
+<tr><td><code>pick</code></td><td data-label="detail"><code>{text, pick, request, solid, face, sources, features, point, digest}</code>. <code>pick</code> is the typed object for the face or edge (<code>{kind: "cylinder", r, axis, dir}</code> and the like, points as <code>[x, y, z]</code>); <code>request</code> is everything the text holds; <code>face</code> is the face number, or both face numbers for an edge; <code>sources</code> is the face's source records, or <code>null</code> when the file carries none; <code>features</code> lists the named features holding the clicked triangle.</td></tr>
+<tr><td><code>find</code></td><td data-label="detail"><code>{query, found, solids, missing}</code>.</td></tr>
+<tr><td><code>error</code></td><td data-label="detail"><code>{message, src}</code>. The file could not be fetched or read. Nothing of it is shown.</td></tr>
 </tbody>
 </table></div>
 <h2 id="methods"><a class="anchor" href="#methods">Methods</a></h2>
@@ -141,12 +153,12 @@ where no worker can start. The SHA-256 uses Web Crypto on secure origins (HTTPS,
 <p>Scene file decoding and every refusal, the pick text against the shared fixture byte for byte
 and read back, the fitting functions on geometry built in the tests, and the regions of clicks
 on the sample against <code>crates/render/fixtures/regions.json</code>, which the app's own test writes.</p>
-<p class="source">The source of this page is <a href="https://github.com/derekbreden/bomcad/blob/main/web/viewer/README.md"><code>web/viewer/README.md</code></a> on GitHub.</p>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>

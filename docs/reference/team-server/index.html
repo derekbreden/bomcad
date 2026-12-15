@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Self-Hosted Team Server Deployment · bomcad reference</title>
+<title>Bomcad for your team · Bomcad</title>
 <meta name="description" content="Run one Bomcad server for your team, over HTTPS, on a computer with Docker.">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="../../brand/favicon-180.png">
@@ -19,46 +19,73 @@
 </div>
 </header>
 <main id="content" class="reference">
+<div class="doc">
+<header class="doc-head">
 <p class="crumbs"><a href="../">Reference</a></p>
+<h1 id="bomcad-for-your-team">Bomcad for your team</h1>
+</header>
+<nav class="contents" aria-label="On this page"><details open><summary>On this page</summary><ol><li><a href="#start-it-with-docker">Start it with Docker</a></li><li><a href="#backups-and-updates">Backups and updates</a></li><li><a href="#without-docker">Without Docker</a></li></ol></details></nav>
+<script>
+{
+  const contents = document.currentScript.previousElementSibling.querySelector("details");
+  const wide = matchMedia("(min-width: 64rem)");
+  const fit = () => { contents.open = wide.matches; };
+  fit();
+  wide.addEventListener("change", fit);
+}
+</script>
 <article>
-<h1 id="self-hosted-team-server-deployment">Self-Hosted Team Server Deployment</h1>
-<p>Run a shared Bomcad workspace for your team: use Docker Compose with Caddy for automatic HTTPS, or run a standalone server archive behind your existing reverse proxy.</p>
-<h2 id="option-1-docker-compose--caddy-automatic-https-recommended"><a class="anchor" href="#option-1-docker-compose--caddy-automatic-https-recommended">Option 1: Docker Compose + Caddy Automatic HTTPS (Recommended)</a></h2>
-<p><code>bomcad</code> runs on an internal Docker network (not exposed on plain HTTP), fronted by Caddy on ports 80 and 443 with automatic TLS certificates and persistent SQLite storage in the <code>bomcad_data</code> volume. Download the three Compose files into a new folder:</p>
-<pre><code class="language-sh">mkdir -p bomcad-server &amp;&amp; cd bomcad-server
-BASE="https://raw.githubusercontent.com"
-DIR="derekbreden/bomcad/main/deploy"
+<p>One Bomcad that everyone on your team opens in their browser, with the same companies and records
+for all of them. It runs on a computer you choose, over HTTPS.</p>
+<h2 id="start-it-with-docker"><a class="anchor" href="#start-it-with-docker">Start it with Docker</a></h2>
+<p>On a computer with Docker, make a folder for Bomcad and download its three files into it:</p>
+<pre><code class="language-sh">mkdir bomcad-server &amp;&amp; cd bomcad-server
 for f in docker-compose.yml Caddyfile .env.example; do
-  curl -fsSLO "$BASE/$DIR/$f"
+  curl -fsSLO "https://raw.githubusercontent.com/derekbreden/bomcad/main/deploy/$f"
 done
-cp .env.example .env
-# Edit .env and set BOMCAD_DOMAIN=erp.yourcompany.com (or keep localhost for local testing)
-docker compose up -d</code></pre>
-<p>Open <code>https://&lt;BOMCAD_DOMAIN&gt;</code> in your browser and register the first Administrator account.</p>
-<ul><li><strong>Public domain:</strong> Point an <code>A</code> / <code>AAAA</code> DNS record for <code>BOMCAD_DOMAIN</code> to your host with ports <code>80</code> and <code>443</code> reachable; Caddy provisions and renews Let's Encrypt HTTPS automatically.</li>
-<li><strong>Private LAN hostname without public DNS:</strong> Uncomment <code>tls internal</code> in <code>Caddyfile</code> and restart Caddy (<code>docker compose restart caddy</code>). Because internal certificates are issued by Caddy's local certificate authority, each teammate's browser will show a certificate prompt on a private LAN until you trust Caddy's root certificate on their machine (or use a public domain for automatic Let's Encrypt HTTPS).</li>
-<li><strong>Backups &amp; restore:</strong> All company workspaces (<code>workspace.sqlite</code>) and user accounts (<code>auth.sqlite</code>) live under <code>/data/.bomcad/</code> inside the <code>bomcad_data</code> volume. Admins and Accountants can export any company as a <code>.tar.gz</code> archive from <strong>Download backup</strong> in the bottom status bar or <strong>Backup &amp; Restore</strong> in the top-right user menu, and Admins can restore an archive from the same menu (Bomcad saves an automatic safety snapshot before restoring).</li>
-<li><strong>Upgrades:</strong> Pull the newer image and recreate the service:</li></ul>
+cp .env.example .env</code></pre>
+<p>In <code>.env</code>, set <code>BOMCAD_DOMAIN</code> to the address your team will open, such as
+<code>bomcad.yourcompany.com</code>. Then start Bomcad:</p>
+<pre><code class="language-sh">docker compose up -d</code></pre>
+<p>Open that address in your browser and create the administrator account.</p>
+<ul><li><strong>A public address:</strong> point its DNS record at this computer and keep ports 80 and 443 open.
+The HTTPS certificate is issued and renewed for you.</li>
+<li><strong>An address only your office network knows,</strong> such as <code>bomcad.office.lan</code>: remove the <code>#</code>
+before <code>tls internal</code> in <code>Caddyfile</code>, then run <code>docker compose restart caddy</code>. Each teammate's
+browser warns about the certificate until their computer trusts it, so a public address is
+simpler.</li>
+<li><strong>To try it on this computer,</strong> leave <code>BOMCAD_DOMAIN=localhost</code> and open <code>https://localhost</code>.</li></ul>
+<h2 id="backups-and-updates"><a class="anchor" href="#backups-and-updates">Backups and updates</a></h2>
+<p>Download a backup of a company from <strong>Download backup</strong> at the bottom of the screen, or from
+<strong>Backup &amp; Restore</strong> in your account menu, where an administrator can also restore one. Before a
+restore, Bomcad saves a copy of the company as it was. Every company and account lives in the
+<code>bomcad_data</code> Docker volume, so back that volume up with the rest of your server.</p>
+<p>To move to the newest Bomcad:</p>
 <pre><code class="language-sh">docker compose pull &amp;&amp; docker compose up -d</code></pre>
-<h2 id="option-2-standalone-server-archive"><a class="anchor" href="#option-2-standalone-server-archive">Option 2: Standalone Server Archive</a></h2>
-<p>Download the archive for your host from <a href="https://github.com/derekbreden/bomcad/releases/latest">GitHub Releases</a> and verify its checksum with <code>SHA256SUMS.txt</code>:</p>
-<ul><li>macOS (Apple Silicon): <code>bomcad-server-macos-aarch64.tar.gz</code></li>
-<li>macOS (Intel): <code>bomcad-server-macos-x86_64.tar.gz</code></li>
-<li>Linux (x86_64): <code>bomcad-server-linux-x86_64.tar.gz</code></li>
-<li>Linux (ARM64): <code>bomcad-server-linux-aarch64.tar.gz</code></li>
-<li>Windows (x86_64): <code>bomcad-server-windows-x86_64.zip</code></li></ul>
-<p>Each archive bundles the standalone <code>bomcad</code> binary (with the web app embedded) alongside the replaceable LGPL-2.1 <code>step/</code> assets. Start it behind your reverse proxy with multi-user auth enabled:</p>
+<h2 id="without-docker"><a class="anchor" href="#without-docker">Without Docker</a></h2>
+<p>If you already run a web server in front of your services, take the Bomcad server for your
+computer from the <a href="https://github.com/derekbreden/bomcad/releases/latest">latest release</a> and check
+it against <code>SHA256SUMS.txt</code>:</p>
+<ul><li>Mac with Apple silicon: <code>bomcad-server-macos-aarch64.tar.gz</code></li>
+<li>Mac with Intel: <code>bomcad-server-macos-x86_64.tar.gz</code></li>
+<li>Linux on x86-64: <code>bomcad-server-linux-x86_64.tar.gz</code></li>
+<li>Linux on ARM: <code>bomcad-server-linux-aarch64.tar.gz</code></li>
+<li>Windows: <code>bomcad-server-windows-x86_64.zip</code></li></ul>
+<p>Each holds the <code>bomcad</code> server, with the web app built in, and the files it uses to open STEP
+models. Start it with a sign-in for each person, and have your web server send HTTPS requests for
+your address to port 3480:</p>
 <pre><code class="language-sh">tar -xzf bomcad-server-linux-x86_64.tar.gz
 cd bomcad-server-linux-x86_64
 BOMCAD_AUTH_MODE=multi_user \
 BOMCAD_SECURE_COOKIES=true \
-BOMCAD_CORS_ORIGINS="https://erp.yourcompany.com" \
+BOMCAD_CORS_ORIGINS="https://bomcad.yourcompany.com" \
   ./bomcad serve --workspace /var/lib/bomcad --host 127.0.0.1 --port 3480</code></pre>
 </article>
+</div>
 </main>
 <footer class="site">
 <div class="bar">
-<p>Bomcad is free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
+<p>Made by Derek Bredensteiner · <a class="maker" href="https://derekbreden.com">derekbreden.com</a>. Free software under the <a href="https://github.com/derekbreden/bomcad/blob/main/LICENSE">MIT license</a>.</p>
 <nav aria-label="Footer"><a href="../../erp/">Workflows</a><a href="../../samples/">Samples</a><a href="../../reference/">Reference</a><a href="../../support/">Support</a><a href="../../privacy/">Privacy</a><a href="../../contributors/">Contributors</a><a href="https://github.com/derekbreden/bomcad">GitHub</a><a href="../../#get">Download</a></nav>
 </div>
 </footer>
