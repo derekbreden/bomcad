@@ -1373,10 +1373,9 @@ fn evaluate_order_with_snapshot(
         }
 
         let line_plant = effective_line_plant(order, line);
-        let is_non_inventory = stored_item.is_some_and(|s| {
+        let exempt_from_stock = stored_item.is_some_and(|s| {
             matches!(s.data.kind, ItemKind::Service | ItemKind::NonInventory)
         });
-        let exempt_from_stock = line.is_configured_mto || is_non_inventory;
 
         let stock_key = (
             line.item_id.as_str().to_string(),
@@ -1449,7 +1448,7 @@ fn evaluate_order_with_snapshot(
             let (suggested_action, target_route) = if other_plant_avail > Decimal::ZERO {
                 (
                     format!(
-                        "{other_plant_avail} {} available in another plant — run Multi-Plant ATP to stage a rescue stock transfer or switch this line's fulfillment plant for {}.",
+                        "Other plants have {other_plant_avail} {} of {}. Check transfer dates before changing the shipping plant.",
                         line.unit,
                         line.item_id.as_str()
                     ),
@@ -1458,7 +1457,7 @@ fn evaluate_order_with_snapshot(
             } else if available > Decimal::ZERO {
                 (
                     format!(
-                        "Split this line to ship {available} {} now and backorder {shortfall} {}, or expedite purchasing/production.",
+                        "Ship {available} {} now and put {shortfall} {} on backorder, or check when the rest will arrive.",
                         line.unit, line.unit
                     ),
                     "ops.planning",
@@ -1466,7 +1465,7 @@ fn evaluate_order_with_snapshot(
             } else {
                 (
                     format!(
-                        "Check MRP supply, swap to an approved substitute SKU, or receive purchase orders for {} before shipping.",
+                        "Check when {} will be ready in Planning before promising a ship date.",
                         line.item_id.as_str()
                     ),
                     "ops.planning",

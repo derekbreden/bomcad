@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_docs_pdf::{
     PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc,
-    QuotePricing, render_quote_pdf,
+    QuotePricing, quote::QuoteState, render_quote_pdf,
 };
 use bomcad_erp_core::{
-    Authorizer, CompanyCode, CustomerId, ErpError, EventEnvelope, EventFilter, EventStore,
+    Authorizer, CompanyCode, CustomerId, ErpError, ErpResult, EventEnvelope, EventFilter, EventStore,
     FiscalPeriod, JournalEntry, JournalLine, PartId, Permission, PlantId, Qty, Revision, Unit,
 };
 use bomcad_ledger::inventory_service::{
@@ -181,7 +181,7 @@ const CRM_EV_QUOTE_LIFECYCLE_CHANGED: &str = "crm.quote_lifecycle_changed";
 fn load_quote_lifecycle_statuses(
     db: &TenantDb,
     company: &CompanyCode,
-) -> SalesOrdersResult<BTreeMap<String, String>> {
+) -> ErpResult<BTreeMap<String, String>> {
     let events = db.query(&EventFilter {
         company: Some(company.clone()),
         aggregate_type: Some(CRM_QUOTE_LIFECYCLE_AGG.to_string()),
@@ -220,7 +220,7 @@ fn resolve_quote_lifecycle_status(
     crm_status: Option<&str>,
     today: NaiveDate,
 ) -> String {
-    if quote.status == QuoteStatus::Converted || quote.converted_so_id.is_some() {
+    if quote.status == QuoteStatus::Converted || quote.converted_so_id.is_some() || !quote.converted_invoice_ids.is_empty() {
         return "converted".to_string();
     }
     if let Some(st) = crm_status {
@@ -231,16 +231,14 @@ fn resolve_quote_lifecycle_status(
             _ => {}
         }
     }
-    if quote.status == QuoteStatus::Approved
-        || (crm_status == Some("accepted") && quote.status != QuoteStatus::Declined)
-    {
-        return "accepted".to_string();
+    if crm_status == Some("declined") || quote.status == QuoteStatus::Declined {
+        return "declined".to_string();
     }
     if quote.valid_until.is_some_and(|expiry| expiry < today) {
         return "expired".to_string();
     }
-    if quote.status == QuoteStatus::Declined || crm_status == Some("declined") {
-        return "declined".to_string();
+    if quote.status == QuoteStatus::Approved || crm_status == Some("accepted") {
+        return "accepted".to_string();
     }
     if let Some(st) = crm_status {
         return st.to_string();
@@ -445,6 +443,39 @@ pub(crate) fn build_quote_converted_lifecycle_event(
     )
 }
 
+fn production_unit_price(option: &QuoteQtyBreakOption) -> Decimal {
+    if option.total_price > Decimal::ZERO && option.qty > Decimal::ZERO {
+        (option.total_price - option.setup_fee) / option.qty
+    } else {
+        option.unit_price
+    }
+}
+
+pub(crate) fn quote_rows(
+    db: &TenantDb,
+    company: &CompanyCode,
+    quotes: impl IntoIterator<Item = QuoteEstimateRecord>,
+) -> ErpResult<Vec<Value>> {
+    let today = Utc::now().date_naive();
+    let statuses = load_quote_lifecycle_statuses(db, company)?;
+    quotes
+        .into_iter()
+        .map(|mut quote| {
+            for option in &mut quote.qty_options {
+                option.unit_price = production_unit_price(option);
+            }
+            let status = resolve_quote_lifecycle_status(
+                &quote,
+                statuses.get(&quote.id).map(String::as_str),
+                today,
+            );
+            let mut row = serde_json::to_value(&quote)?;
+            row["lifecycle_status"] = Value::String(status);
+            Ok(row)
+        })
+        .collect()
+}
+
 /// Lists persisted sales quotes for a company, optionally filtered by customer ID.
 pub fn list_quotes(
     db: &TenantDb,
@@ -461,28 +492,10 @@ pub fn list_quotes(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let today = Utc::now().date_naive();
-    let lifecycle_statuses = load_quote_lifecycle_statuses(db, &company)?;
-    let quotes: Vec<Value> = list_all_master::<QuoteEstimateRecord>(db, &company)?
+    let visible = list_all_master::<QuoteEstimateRecord>(db, &company)?
         .into_iter()
-        .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid))
-        .map(|q| {
-            let lifecycle_status = resolve_quote_lifecycle_status(
-                &q,
-                lifecycle_statuses.get(&q.id).map(String::as_str),
-                today,
-            );
-            let mut val = serde_json::to_value(&q)
-                .map_err(|e| SalesOrdersError::Internal(format!("serializing quote: {e}")))?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "lifecycle_status".to_string(),
-                    Value::String(lifecycle_status),
-                );
-            }
-            Ok(val)
-        })
-        .collect::<SalesOrdersResult<Vec<Value>>>()?;
+        .filter(|q| cust_filter.is_none_or(|cid| q.customer_id.as_str() == cid));
+    let quotes = quote_rows(db, &company, visible)?;
 
     Ok(SalesOrdersOutcome::ok(json!({
         "company": company.as_str(),
@@ -545,7 +558,7 @@ pub fn create_quote(
         lines: req.lines,
         qty_options: req.qty_options,
         tax_amount,
-        status: QuoteStatus::Sent,
+        status: QuoteStatus::Draft,
         converted_invoice_ids: Vec::new(),
         converted_so_id: None,
         approval_token: None,
@@ -690,7 +703,12 @@ pub fn award_quote(
 
     let currency = company_currency(db, &company)?;
 
-    let mut lead_days: i64 = 14;
+    let mut lead_days = quote.lines.iter()
+        .filter(|line| line.is_configured_mto)
+        .filter_map(|line| line.configuration_json.as_ref()?.get("lead_days")?.as_i64())
+        .filter(|days| (0..=36_500).contains(days))
+        .max()
+        .unwrap_or(14);
     let mut so_master_lines: Vec<SalesOrderLineRecord> = Vec::new();
     let mut order_total = Decimal::ZERO;
 
@@ -716,22 +734,12 @@ pub fn award_quote(
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty())
         });
-        let raw_item_id = req
-            .part_id
-            .as_deref()
+        let raw_item_id = first_ql
+            .and_then(|line| line.item_id.as_ref().map(|p| p.as_str()).or(line.configured_sku.as_deref()))
+            .or(req.part_id.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| first_ql.and_then(|l| l.item_id.as_ref().map(|p| p.as_str().to_string())))
-            .or_else(|| {
-                first_ql.and_then(|l| {
-                    l.configured_sku
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-            })
             .ok_or_else(|| {
                 SalesOrdersError::Validation(format!(
                     "Cannot award quote '{}': a valid catalog part_id is required to convert quantity-break option '{}' into a sales order.",
@@ -1300,24 +1308,28 @@ pub fn render_quote_pdf_bytes(
             .first()
             .and_then(|l| l.item_id.as_ref())
             .map(|p| p.as_str().to_string());
+        let spec = |key: &str| {
+            quote.lines.first()?.configuration_json.as_ref()?.get(key)?.as_str()
+                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
         let tiers: Vec<PdfQtyBreakTier> = quote
             .qty_options
             .iter()
             .map(|o| PdfQtyBreakTier {
                 quantity: o.qty,
-                unit_price: o.unit_price,
+                unit_price: production_unit_price(o),
                 setup_nre_fee: o.setup_fee,
-                lead_time: o.lead_time_days.map(|d| format!("{d} business days")),
+                lead_time: o.lead_time_days.map(|d| format!("{d} days")),
                 notes: Some(o.label.clone()),
             })
             .collect();
         QuotePricing::QtyBreakMatrix {
             part_number: part_num,
-            part_description: quote.title.clone(),
-            revision: None,
-            material_spec: None,
-            finish_spec: None,
-            setup_nre_amount: quote.qty_options.first().map(|o| o.setup_fee),
+            part_description: quote.lines.first().map(|l| l.description.clone()).unwrap_or_else(|| quote.title.clone()),
+            revision: spec("revision"),
+            material_spec: spec("material_spec"),
+            finish_spec: spec("finish_spec"),
+            setup_nre_amount: None,
             setup_nre_note: None,
             tiers,
         }
@@ -1343,8 +1355,25 @@ pub fn render_quote_pdf_bytes(
         }
     };
 
+    let statuses = load_quote_lifecycle_statuses(db, &company)?;
+    let status = resolve_quote_lifecycle_status(
+        &quote,
+        statuses.get(&quote.id).map(String::as_str),
+        Utc::now().date_naive(),
+    );
+    let state = match status.as_str() {
+        "draft" | "sent" => QuoteState::Open,
+        "expired" => QuoteState::Expired,
+        "superseded" => QuoteState::Superseded,
+        "declined" => QuoteState::Declined,
+        "converted" => QuoteState::Converted,
+        "accepted" => QuoteState::Accepted,
+        _ => return Err(SalesOrdersError::Validation(
+            format!("Check the status of quote {quote_id} before printing it."),
+        )),
+    };
     let doc = QuotePdfDoc {
-        kind: QuoteKind::Quotation,
+        kind: QuoteKind::Quotation(state),
         quote_number: quote.id.clone(),
         quote_date: quote.quote_date,
         valid_until: quote.valid_until,
@@ -1384,6 +1413,15 @@ mod tests {
     use bomcad_master::{ItemKind, PlantRecord};
 
     use super::*;
+
+    #[test]
+    fn setup_is_charged_once_on_the_saved_tier_total() {
+        let option: QuoteQtyBreakOption = serde_json::from_value(json!({
+            "option_id": "10", "label": "10 EA", "qty": "10", "setup_fee": "50",
+            "unit_price": "25", "total_price": "250"
+        })).unwrap();
+        assert_eq!(production_unit_price(&option), Decimal::from(20));
+    }
 
     fn seed_quote_fixture(quote_id: &str) -> TenantDb {
         let db = TenantDb::open_in_memory().expect("in-memory tenant db");
@@ -1442,6 +1480,31 @@ mod tests {
         })
         .expect("seed quote fixture");
         db
+    }
+
+    #[test]
+    fn saving_and_awarding_a_configuration_preserves_the_offer() {
+        let db = seed_quote_fixture("QT-SEED");
+        let rep = sales_rep_actor();
+        let caller = SalesOrdersCaller { actor: &rep, is_agent: false };
+        let req = serde_json::from_value(json!({
+            "id": "QT-VALVE", "company": "US01", "customer_id": "CUST-DEP-1", "title": "Valve",
+            "lines": [{
+                "line_no": 10, "item_id": "VALVE-VITON", "description": "Valve — Seal: Viton",
+                "configured_sku": "VALVE-VITON", "is_configured_mto": true,
+                "configuration_json": { "lead_days": 8, "selections": { "seal_kit": "Viton" } },
+                "qty": "3", "unit": "ea", "unit_price": "720.00", "line_total": "2160.00"
+            }]
+        })).unwrap();
+        let saved = create_quote(&db, caller, req).unwrap();
+        assert_eq!(saved.data["quote"]["status"], "draft");
+        let result = award_quote(&db, caller, "QT-VALVE", default_award_req()).unwrap();
+        let order = &result.data["sales_order_record"];
+        assert_eq!(order["requested_date"], (Utc::now().date_naive() + chrono::Duration::days(8)).to_string());
+        let line = &order["lines"][0];
+        assert_eq!(line["qty_ordered"], "3");
+        assert_eq!(line["unit_price"], "720.00");
+        assert_eq!(line["configuration_json"]["selections"]["seal_kit"], "Viton");
     }
 
     #[test]
@@ -1766,7 +1829,7 @@ mod tests {
         );
         assert_eq!(
             by_id.get("QT-LAPSED-DECL").map(String::as_str),
-            Some("expired")
+            Some("declined")
         );
         assert_eq!(
             by_id.get("QT-DECL-OPEN").map(String::as_str),

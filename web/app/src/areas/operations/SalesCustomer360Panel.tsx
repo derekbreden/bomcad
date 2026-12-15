@@ -983,7 +983,10 @@ export function SalesCustomer360Panel({
                             · <span className="mono">{q.id}</span> · {formatShortDate(q.quote_date, true)}
                           </span>
                         </span>
-                        <span className="cell-muted">{formatStatusLabel(q.status ?? "draft")}</span>
+                        <span className="cell-muted">
+                          {formatStatusLabel("lifecycle_status" in q && typeof q.lifecycle_status === "string"
+                            ? q.lifecycle_status : q.status ?? "draft")}
+                        </span>
                       </button>
                     ))}
                   </section>

@@ -138,7 +138,7 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
     devon_brand.show_barcode = false;
 
     let quote = QuotePdfDoc {
-        kind: QuoteKind::Quotation,
+        kind: QuoteKind::Quotation(crate::quote::QuoteState::Open),
         quote_number: "EST-2026-104".into(),
         quote_date: nd(2026, 4, 10),
         valid_until: Some(nd(2026, 5, 10)),
@@ -194,6 +194,13 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
     assert!(text.contains("Spring Mulch Install & Bed Edging"));
     assert!(text.contains("1,047.60 USD"));
     assert!(text.contains("CUSTOMER AUTHORIZED SIGNATURE"));
+    let mut expired = quote;
+    expired.kind = QuoteKind::Quotation(crate::quote::QuoteState::Expired);
+    let reprint = crate::page_text::page_text(&render_quote_pdf(&expired).unwrap());
+    assert!(reprint.contains("EXPIRED"));
+    assert!(!reprint.to_uppercase().contains("VALID UNTIL"));
+    assert!(!reprint.contains("valid through"));
+    assert!(!reprint.contains("CUSTOMER AUTHORIZED SIGNATURE"));
     // Barcode is opt-in (show_barcode=false): ensure no barcode caption rendered at top-right.
     assert!(
         !text.contains("1.600 30.000 re f"),
@@ -205,7 +212,7 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
 fn cnc_qty_break_matrix_quote_never_sums_mutually_exclusive_tiers() {
     let owen_brand = sample_branding("Heartland Precision CNC LLC");
     let quote = QuotePdfDoc {
-        kind: QuoteKind::Quotation,
+        kind: QuoteKind::Quotation(crate::quote::QuoteState::Open),
         quote_number: "Q-2026-4410".into(),
         quote_date: nd(2026, 5, 1),
         valid_until: Some(nd(2026, 5, 31)),
@@ -264,7 +271,7 @@ fn cnc_qty_break_matrix_quote_never_sums_mutually_exclusive_tiers() {
     let (_pages, text) = decompress_all_pdf_streams(&bytes);
     assert!(!text.contains("BOMCAD INDUSTRIAL ERP"));
     assert!(text.contains("Heartland Precision CNC LLC"));
-    assert!(text.contains("MUTUALLY EXCLUSIVE"));
+    assert!(text.contains("Each quantity has its own price"));
     assert!(text.contains("MH-4410-B"));
     assert!(text.contains("6061-T651"));
     assert!(text.contains("770.00 USD")); // Qty 1 * 320 + 450 = 770.00
@@ -909,7 +916,7 @@ fn opt_in_barcode_renders_only_when_branding_show_barcode_is_true() {
     let mut brand = sample_branding("Timberline Service Co.");
     brand.show_barcode = true;
     let quote = QuotePdfDoc {
-        kind: QuoteKind::Quotation,
+        kind: QuoteKind::Quotation(crate::quote::QuoteState::Open),
         quote_number: "Q-BC-101".into(),
         quote_date: nd(2026, 4, 1),
         valid_until: Some(nd(2026, 5, 1)),

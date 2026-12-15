@@ -101,28 +101,55 @@ pub enum QuotePricing {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteState {
+    Open,
+    Accepted,
+    Converted,
+    Declined,
+    Expired,
+    Superseded,
+}
+
 /// What the priced offer is in the record it prints from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuoteKind {
     /// A sales quote.
-    #[default]
-    Quotation,
+    Quotation(QuoteState),
     /// A Books estimate.
     Estimate,
 }
 
+impl Default for QuoteKind {
+    fn default() -> Self {
+        Self::Quotation(QuoteState::Open)
+    }
+}
+
 impl QuoteKind {
+    fn closed_badge(self) -> Option<(&'static str, BadgeStyle)> {
+        match self {
+            Self::Estimate | Self::Quotation(QuoteState::Open) => None,
+            Self::Quotation(QuoteState::Accepted) => Some(("ACCEPTED", BadgeStyle::Neutral)),
+            Self::Quotation(QuoteState::Converted) => Some(("ORDER PLACED", BadgeStyle::Neutral)),
+            Self::Quotation(QuoteState::Declined) => Some(("DECLINED", BadgeStyle::Neutral)),
+            Self::Quotation(QuoteState::Expired) => Some(("EXPIRED", BadgeStyle::Warn)),
+            Self::Quotation(QuoteState::Superseded) => Some(("SUPERSEDED", BadgeStyle::Warn)),
+        }
+    }
+
     fn heading(self) -> &'static str {
         match self {
-            Self::Quotation => "QUOTATION",
+            Self::Quotation(_) => "QUOTATION",
             Self::Estimate => "ESTIMATE",
         }
     }
 
     fn noun(self) -> &'static str {
         match self {
-            Self::Quotation => "Quote",
+            Self::Quotation(_) => "Quote",
             Self::Estimate => "Estimate",
         }
     }
@@ -173,7 +200,9 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             "branding.legal_name cannot be empty".into(),
         ));
     }
-    if let Some(valid_until) = data.valid_until
+    let closed = data.kind.closed_badge();
+    let valid_until = data.valid_until.filter(|_| closed.is_none());
+    if let Some(valid_until) = valid_until
         && valid_until < data.quote_date
     {
         return Err(PdfError::InvalidInput(format!(
@@ -216,7 +245,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
 
     let mut meta = DocumentMeta::from_branding(
         format!("{} {} — {}", data.kind.noun(), data.quote_number, data.branding.legal_name),
-        match data.valid_until {
+        match valid_until {
             Some(day) => format!(
                 "{} · {} {} · Valid Until {day}",
                 data.branding.legal_name,
@@ -241,12 +270,14 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let valid_badge = data.valid_until.map(|day| format!("VALID UNTIL {day}"));
+    let valid_badge = valid_until.map(|day| format!("VALID UNTIL {day}"));
     let mut badges: Vec<(&str, BadgeStyle)> = Vec::new();
     if matches!(data.pricing, QuotePricing::QtyBreakMatrix { .. }) {
         badges.push(("QTY-BREAK OPTIONS", BadgeStyle::Teal));
     }
-    if let Some(ref vb) = valid_badge {
+    if let Some(badge) = closed {
+        badges.push(badge);
+    } else if let Some(ref vb) = valid_badge {
         badges.push((vb.as_str(), BadgeStyle::Neutral));
     }
     let subtitle = match &data.project_title {
@@ -265,11 +296,11 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     )?;
 
     let date_label = match data.kind {
-        QuoteKind::Quotation => "Quote Date",
+        QuoteKind::Quotation(_) => "Quote Date",
         QuoteKind::Estimate => "Estimate Date",
     };
     let mut kv = vec![(date_label, data.quote_date.to_string())];
-    if let Some(day) = data.valid_until {
+    if let Some(day) = valid_until {
         kv.push(("Valid Until", day.to_string()));
     }
     kv.push(("Currency", data.currency.to_string()));
@@ -402,37 +433,26 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             tiers,
         } => {
             doc.draw_section_heading("Part & Manufacturing Specification");
-            let mut spec_kv = vec![
-                ("Part Number", part_number.clone().unwrap_or_default()),
-                (
-                    "Revision",
-                    revision
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "-".into()),
-                ),
-                (
-                    "Material Spec",
-                    material_spec
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "Per Drawing".into()),
-                ),
-                (
-                    "Finish / Process",
-                    finish_spec
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "As Machined".into()),
-                ),
-            ];
+            let mut spec_kv = Vec::new();
+            for (label, value) in [
+                ("Part Number", part_number),
+                ("Revision", revision),
+                ("Material Spec", material_spec),
+                ("Finish / Process", finish_spec),
+            ] {
+                if let Some(text) = value.as_ref().filter(|s| !s.trim().is_empty()) {
+                    spec_kv.push((label, text.clone()));
+                }
+            }
             if let Some(nre) = setup_nre_amount {
                 spec_kv.push((
                     "One-Time Setup / NRE",
                     format_money(Money::new(*nre, data.currency)),
                 ));
             }
-            doc.draw_kv_strip(&spec_kv);
+            if !spec_kv.is_empty() {
+                doc.draw_kv_strip(&spec_kv);
+            }
 
             let mut part_notes = vec![format!("Part Description: {part_description}")];
             if let Some(nre_note) = setup_nre_note
@@ -440,13 +460,15 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             {
                 part_notes.push(format!("Setup / NRE Note: {}", nre_note.trim()));
             }
-            part_notes.push(
-                "Pricing tiers below are MUTUALLY EXCLUSIVE quantity-break options (select ONE quantity tier on your Purchase Order; tiers are NOT summed together)."
-                    .to_string(),
-            );
-            doc.draw_callout_box("Quantity-Break Pricing Options (Mutually Exclusive)", &part_notes);
+            if closed.is_none() {
+                part_notes.push(
+                    "Each quantity has its own price. Choose one quantity for your purchase order."
+                        .to_string(),
+                );
+            }
+            doc.draw_callout_box("Part details", &part_notes);
 
-            doc.draw_section_heading("Quantity-Break Pricing Matrix");
+            doc.draw_section_heading("Price by quantity");
             let columns = vec![
                 TableColumn::new("Option", 46.0, Align::Center),
                 TableColumn::new("Order Qty", 56.0, Align::Right),
@@ -480,7 +502,6 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                 ]));
             }
             doc.draw_table(&columns, &rows);
-            // Intentionally NO grand total box here: mutually exclusive tiers must NEVER be summed!
         }
     }
 
@@ -490,7 +511,7 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
 
     let mut terms = data.terms_and_conditions.clone();
     if terms.is_empty()
-        && let Some(day) = data.valid_until
+        && let Some(day) = valid_until
     {
         terms.push(format!(
             "This {} is valid through {day}. Pricing and lead times are subject to confirmation after expiration.",
@@ -500,9 +521,11 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     if !data.branding.remit_to_note.trim().is_empty() {
         terms.push(format!("Payment / Remit-To: {}", data.branding.remit_to_note.trim()));
     }
-    doc.draw_callout_box("Terms & Conditions", &terms);
+    if !terms.is_empty() {
+        doc.draw_callout_box("Terms & Conditions", &terms);
+    }
 
-    if data.include_acceptance_signature {
+    if data.include_acceptance_signature && closed.is_none() {
         let mut slots: Vec<(&str, Option<String>)> = vec![
             ("Customer Authorized Signature", None),
             ("Printed Name & Title", None),

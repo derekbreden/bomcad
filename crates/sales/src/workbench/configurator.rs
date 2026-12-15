@@ -142,6 +142,7 @@ pub(crate) struct LiveConfigurationOutcome {
     pub family_code: String,
     pub status: &'static str,
     pub configured_sku: String,
+    pub description: String,
     pub quote_id: String,
     pub unit_price: Decimal,
     pub extended_price: Decimal,
@@ -179,6 +180,7 @@ impl LiveConfigurationOutcome {
             "status": self.status,
             "family_id": &self.family_code,
             "configured_sku": &self.configured_sku,
+            "description": &self.description,
             "quote_id": &self.quote_id,
             "qty": qty.to_string(),
             "customer_id": customer_id,
@@ -212,6 +214,28 @@ impl LiveConfigurationOutcome {
         });
         attach_vk11_fields(&mut resp, self.vk11_applied.clone());
         resp
+    }
+}
+
+fn variant_description(model: &ProductModel, solved: &SolvedConfiguration) -> String {
+    let options: Vec<String> = model
+        .characteristics
+        .iter()
+        .filter_map(|field| {
+            let value = solved.values.get(&field.name)?;
+            let text = match value {
+                CharacteristicValue::Bool(true) => "Yes".into(),
+                CharacteristicValue::Bool(false) => "No".into(),
+                _ => value.to_string(),
+            };
+            let unit = field.unit.as_deref().map(|u| format!(" {u}")).unwrap_or_default();
+            Some(format!("{}: {text}{unit}", field.label))
+        })
+        .collect();
+    if options.is_empty() {
+        model.name.clone()
+    } else {
+        format!("{} — {}", model.name, options.join(", "))
     }
 }
 
@@ -793,6 +817,7 @@ pub(crate) fn execute_live_configuration(
 
                 Ok(Ok(LiveConfigurationOutcome {
                     family_code: canonical_code.to_string(),
+                    description: variant_description(model, &solved),
                     status: "verified",
                     configured_sku,
                     quote_id,
@@ -898,6 +923,7 @@ pub(crate) fn execute_live_configuration(
 
             Ok(Ok(LiveConfigurationOutcome {
                 family_code: quote.family_code,
+                description: variant_description(model, &quote.configuration),
                 status,
                 configured_sku,
                 quote_id,

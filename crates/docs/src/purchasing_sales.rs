@@ -691,6 +691,9 @@ fn shipment_holds(so: &SalesOrderRecord, diagnostics: &SalesOrderDiagnosticsResu
     {
         holds.push(ShipmentHold::DeliveryHold);
     }
+    if has_error(&["STOCK_SHORTAGE", "STOCK_PARTIAL_SHORTAGE"]) {
+        holds.push(ShipmentHold::AwaitingStock);
+    }
     if has_error(&["MISSING_TAX_EXEMPTION_CERT"]) {
         holds.push(ShipmentHold::TaxExemptionCertificate);
     }
@@ -1077,6 +1080,34 @@ mod tests {
         let pdf = render_sales_order_acknowledgement(&db, caller, "SO-DRAFT-CLEAN", &query)
             .expect("render ack pdf");
         assert!(pdf.bytes.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn a_configured_valve_awaits_finished_stock_before_shipping() {
+        let (db, actor) = seed_ack_fixture(json!({
+            "id": "SO-VALVE", "company": "US01", "plant_id": "P100", "customer_id": "CUST-ACK",
+            "order_date": "2026-06-10", "requested_date": "2026-06-25",
+            "currency": Currency::USD, "status": MasterSalesOrderStatus::Confirmed,
+            "lines": [{
+                "line_no": 10, "item_id": "VALVE-VITON", "description": "Viton valve",
+                "qty_ordered": "3", "unit": Unit::Ea, "unit_price": "720.00",
+                "is_configured_mto": true, "configured_sku": "VALVE-VITON"
+            }]
+        }));
+        let (lookup, query) = ack_caller_parts();
+        let caller = DocsCaller {
+            actor: &actor,
+            display_name: "Shari Sales",
+            email: "shari@mhc.example",
+            resolve_user: &lookup,
+        };
+        let order = db.with_reader(|conn| MasterStore::get::<SalesOrderRecord>(conn, "SO-VALVE"))
+            .unwrap().unwrap().data;
+        let diagnostics = evaluate_sales_order_diagnostics(&db, "US01", &order).unwrap();
+        assert!(!diagnostics.can_ship);
+        assert_eq!(diagnostics.line_availability[0].shortfall, "3");
+        let doc = build_sales_order_ack_doc(&db, caller, "SO-VALVE", &query).unwrap();
+        assert_eq!(doc.holds, vec![ShipmentHold::AwaitingStock]);
     }
 
     #[test]

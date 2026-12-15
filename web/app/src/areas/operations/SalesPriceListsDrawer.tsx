@@ -11,7 +11,8 @@ import {
   Tag,
   Trash2,
 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useSalesCheck } from "./useSalesCheck";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatMoney, parseDecimal, todayIsoDate, countOf } from "../../lib/format";
@@ -23,7 +24,6 @@ import type {
   SalesDiscountRule,
   SalesPriceListDto,
   SalesPriceListEntry,
-  SalesPriceLookupResponse,
 } from "../../types/domain";
 import type { ExtendedCustomerRecord } from "./SalesOrderModal";
 
@@ -140,8 +140,6 @@ export function SalesPriceListsDrawer({
   const [lookupPartId, setLookupPartId] = useState("");
   const [lookupQty, setLookupQty] = useState("10");
   const [lookupProposedPrice, setLookupProposedPrice] = useState("");
-  const [lookingUp, setLookingUp] = useState(false);
-  const [lookupResult, setLookupResult] = useState<SalesPriceLookupResponse | null>(null);
 
   const openCreateEditor = () => {
     if (!canManagePriceLists) return;
@@ -272,29 +270,20 @@ export function SalesPriceListsDrawer({
     }
   };
 
-  const handleRunLookup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetPart = lookupPartId.trim() || items[0]?.data?.id || items[0]?.id || "";
-    if (!targetPart || !isLiveServerConnected) return;
-    setLookingUp(true);
-    try {
-      const res = await bomcadApi.lookupSalesPrice(tenant, {
-        company,
-        customer_id: lookupCustomerId || undefined,
-        price_list_id: lookupPriceListId || undefined,
-        part_id: targetPart,
-        qty: Math.max(1, parseDecimal(lookupQty) || 1),
-        proposed_unit_price: lookupProposedPrice.trim()
-          ? parseDecimal(lookupProposedPrice).toFixed(2)
-          : undefined,
-      });
-      setLookupResult(res);
-    } catch (err) {
-      onError("Price lookup", err);
-    } finally {
-      setLookingUp(false);
-    }
-  };
+  const lookupRequest = useMemo(() => {
+    if (!open || !isLiveServerConnected || !lookupPartId || Number(lookupQty) < 1) return null;
+    return {
+      company,
+      customer_id: lookupCustomerId || undefined,
+      price_list_id: lookupPriceListId || undefined,
+      part_id: lookupPartId,
+      qty: Number(lookupQty),
+      proposed_unit_price: lookupProposedPrice.trim() || undefined,
+    };
+  }, [open, isLiveServerConnected, tenant, company, lookupCustomerId, lookupPriceListId,
+      lookupPartId, lookupQty, lookupProposedPrice, priceLists]);
+  const lookup = useSalesCheck(tenant, lookupRequest, bomcadApi.lookupSalesPrice);
+  const { result: lookupResult, checking: lookingUp } = lookup;
 
   return (
     <DrawerModal
@@ -365,10 +354,9 @@ export function SalesPriceListsDrawer({
                   <Calculator size={13} />
                   <span>Live Price &amp; Margin Floor Check</span>
                 </h3>
-                <span className="badge badge-teal">Instant Lookup</span>
               </div>
               <form
-                onSubmit={(e) => void handleRunLookup(e)}
+                onSubmit={(e) => { e.preventDefault(); lookup.run(); }}
                 className="card-body"
                 style={{ display: "flex", flexDirection: "column", gap: 10 }}
               >
@@ -454,13 +442,14 @@ export function SalesPriceListsDrawer({
                     type="submit"
                     className="btn btn-primary"
                     data-testid="vk11-lookup-submit-btn"
-                    disabled={lookingUp || (!lookupPartId && items.length === 0)}
+                    disabled={lookingUp || !lookupRequest}
                   >
                     <Calculator size={13} />
                     <span>{lookingUp ? "Calculating…" : "Check Net Price & Margin"}</span>
                   </button>
                 </div>
 
+                {lookup.error && <div role="alert">{formatApiError(lookup.error).message}</div>}
                 {lookupResult && (
                   <div
                     className={`blocker-banner ${
@@ -478,12 +467,13 @@ export function SalesPriceListsDrawer({
                       )}
                       <div style={{ flex: 1 }}>
                         <div className="blocker-banner-title">
-                          Net Unit Price: {formatMoney(lookupResult.net_unit_price, lookupResult.currency)} · Margin{" "}
-                          {parseDecimal(lookupResult.margin_pct).toFixed(1)}%
-                          {lookupResult.below_margin_floor && " — Below Margin Floor!"}
+                          {parseDecimal(lookupResult.margin_pct).toFixed(1)}% margin at the{" "}
+                          {lookupResult.proposed_unit_price ? "proposed" : "net"} price of{" "}
+                          {formatMoney(lookupResult.proposed_unit_price ?? lookupResult.net_unit_price, lookupResult.currency)}
+                          {lookupResult.below_margin_floor && " · Below margin floor"}
                         </div>
                         <div className="blocker-banner-detail mono">
-                          List {formatMoney(lookupResult.list_price, lookupResult.currency)} · Volume Tier{" "}
+                          Net {formatMoney(lookupResult.net_unit_price, lookupResult.currency)} · List {formatMoney(lookupResult.list_price, lookupResult.currency)} · Volume Tier{" "}
                           {formatMoney(lookupResult.volume_tier_price, lookupResult.currency)} · Floor{" "}
                           {formatMoney(lookupResult.floor_unit_price, lookupResult.currency)} · Cost{" "}
                           {formatMoney(lookupResult.unit_cost, lookupResult.currency)} · Discount{" "}

@@ -57,6 +57,7 @@ export interface ExtendedItemRecord extends Omit<ItemRecord, "plant_mrp"> {
 }
 
 export interface SalesOrderPrefill {
+  plantId?: string;
   customerId?: string;
   currency?: string;
   customerPo?: string;
@@ -375,6 +376,7 @@ export function SalesOrderModal({
   const [billingBlock, setBillingBlock] = useState("");
 
   const [lines, setLines] = useState<DraftLine[]>([makeBlankLine(10)]);
+  const hasConfiguredLines = lines.some((line) => line.is_configured_mto);
   const [linePriceLookups, setLinePriceLookups] = useState<Record<string, SalesPriceLookupResponse>>({});
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -582,7 +584,7 @@ export function SalesOrderModal({
     const year = today.slice(0, 4);
     const nextNum = 1001 + existingOrderCount;
     setOrderId(`SO-${year}-${nextNum}`);
-    setPlantId(defaultPlantId);
+    setPlantId(prefill?.plantId || defaultPlantId);
     setOrderDate(today);
     setRequestedDate(prefill?.requestedDate || addDaysIso(today, 14));
     setCustomerPo(prefill?.customerPo ?? "");
@@ -827,7 +829,7 @@ export function SalesOrderModal({
         qty_ordered: String(qtyNum),
         qty_shipped: l.qty_shipped || "0",
         unit: normalizeOrderUnit(l.unit),
-        unit_price: priceNum.toFixed(2),
+        unit_price: l.is_configured_mto ? l.unit_price : priceNum.toFixed(2),
         requested_date: l.requested_date.trim() || requestedDate || undefined,
         ...(l.wbs_id?.trim() ? { wbs_id: l.wbs_id.trim() } : {}),
         ...(l.configuration_json ? { configuration_json: l.configuration_json } : {}),
@@ -998,6 +1000,7 @@ export function SalesOrderModal({
               <select
                 id="so-modal-customer"
                 data-testid="so-modal-customer-select"
+                disabled={hasConfiguredLines}
                 className="select"
                 value={selectedCustomerObj ? selectedCustomerObj.id : "__custom__"}
                 onChange={(e) => handleCustomerChanged(e.target.value)}
@@ -1017,6 +1020,7 @@ export function SalesOrderModal({
               <input
                 id="so-modal-customer"
                 data-testid="so-modal-customer-input"
+                disabled={hasConfiguredLines}
                 className="input"
                 value={customerId}
                 onChange={(e) => setCustomerId(e.target.value)}
@@ -1098,6 +1102,7 @@ export function SalesOrderModal({
             <label htmlFor="so-modal-currency">Currency</label>
             <select
               id="so-modal-currency"
+              disabled={hasConfiguredLines}
               className="select mono"
               value={currency}
               onChange={(e) => setCurrency(e.target.value)}
@@ -1265,7 +1270,11 @@ export function SalesOrderModal({
                         {line.line_no}
                       </td>
                       <td>
-                        {items.length > 0 && !line.customMode ? (
+                        {line.is_configured_mto ? (
+                          <span className="mono" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>
+                            {line.configured_sku || line.item_id}
+                          </span>
+                        ) : items.length > 0 && !line.customMode ? (
                           <select
                             className="select"
                             aria-label={`Line ${idx + 1} part`}
@@ -1295,7 +1304,7 @@ export function SalesOrderModal({
                               onChange={(e) => handleUpdateLine(line.key, { item_id: e.target.value })}
                               placeholder="Part / SKU"
                             />
-                            {items.length > 0 && !line.is_configured_mto && !hasShippedQty && (
+                            {items.length > 0 && !hasShippedQty && (
                               <button
                                 type="button"
                                 className="btn btn-ghost"
@@ -1323,7 +1332,7 @@ export function SalesOrderModal({
                           {line.is_configured_mto && (
                             <span className="badge badge-blue" data-testid={`so-line-mto-badge-${idx}`}>
                               <Box size={10} />
-                              <span>3D Configured MTO</span>
+                              <span>Configured</span>
                             </span>
                           )}
                           {!line.is_configured_mto && mmsta.blocked && (
@@ -1352,62 +1361,70 @@ export function SalesOrderModal({
                         </div>
                       </td>
                       <td>
-                        <input
-                          className="input"
-                          aria-label={`Line ${idx + 1} description`}
-                          data-testid={`so-line-desc-${idx}`}
-                          value={line.description}
-                          onChange={(e) => handleUpdateLine(line.key, { description: e.target.value })}
-                          placeholder="Item or service description"
-                        />
+                        {line.is_configured_mto ? <span style={{ whiteSpace: "normal" }}>{line.description}</span> : (
+                          <input
+                            className="input"
+                            aria-label={`Line ${idx + 1} description`}
+                            data-testid={`so-line-desc-${idx}`}
+                            value={line.description}
+                            onChange={(e) => handleUpdateLine(line.key, { description: e.target.value })}
+                            placeholder="Item or service description"
+                          />
+                        )}
                       </td>
                       <td className="align-right">
-                        <input
-                          type="number"
-                          min={hasShippedQty ? shippedQty : 0.01}
-                          step="any"
-                          className="input mono num"
-                          aria-label={`Line ${idx + 1} quantity`}
-                          data-testid={`so-line-qty-${idx}`}
-                          value={line.qty_ordered}
-                          title={
-                            hasShippedQty
-                              ? `Minimum ${shippedQty} (already shipped)`
-                              : undefined
-                          }
-                          onChange={(e) => handleUpdateLine(line.key, { qty_ordered: e.target.value })}
-                        />
+                        {line.is_configured_mto ? line.qty_ordered : (
+                          <input
+                            type="number"
+                            min={hasShippedQty ? shippedQty : 0.01}
+                            step="any"
+                            className="input mono num"
+                            aria-label={`Line ${idx + 1} quantity`}
+                            data-testid={`so-line-qty-${idx}`}
+                            value={line.qty_ordered}
+                            title={
+                              hasShippedQty
+                                ? `Minimum ${shippedQty} (already shipped)`
+                                : undefined
+                            }
+                            onChange={(e) => handleUpdateLine(line.key, { qty_ordered: e.target.value })}
+                          />
+                        )}
                       </td>
                       <td>
-                        <select
-                          className="select mono"
-                          aria-label={`Line ${idx + 1} unit`}
-                          data-testid={`so-line-unit-${idx}`}
-                          value={line.unit}
-                          disabled={hasShippedQty}
-                          title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
-                          onChange={(e) => handleUpdateLine(line.key, { unit: e.target.value })}
-                        >
-                          {VALID_UNITS.map((u) => (
-                            <option key={u} value={u}>
-                              {u.toUpperCase()}
-                            </option>
-                          ))}
-                        </select>
+                        {line.is_configured_mto ? line.unit : (
+                          <select
+                            className="select mono"
+                            aria-label={`Line ${idx + 1} unit`}
+                            data-testid={`so-line-unit-${idx}`}
+                            value={line.unit}
+                            disabled={hasShippedQty}
+                            title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
+                            onChange={(e) => handleUpdateLine(line.key, { unit: e.target.value })}
+                          >
+                            {VALID_UNITS.map((u) => (
+                              <option key={u} value={u}>
+                                {u.toUpperCase()}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                       </td>
                       <td className="align-right">
-                        <input
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          className="input mono num"
-                          aria-label={`Line ${idx + 1} unit price`}
-                          data-testid={`so-line-price-${idx}`}
-                          value={line.unit_price}
-                          disabled={hasShippedQty}
-                          title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
-                          onChange={(e) => handleUpdateLine(line.key, { unit_price: e.target.value })}
-                        />
+                        {line.is_configured_mto ? formatMoney(line.unit_price, currency) : (
+                          <input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            className="input mono num"
+                            aria-label={`Line ${idx + 1} unit price`}
+                            data-testid={`so-line-price-${idx}`}
+                            value={line.unit_price}
+                            disabled={hasShippedQty}
+                            title={hasShippedQty ? shippedPriceUnitLockTitle : undefined}
+                            onChange={(e) => handleUpdateLine(line.key, { unit_price: e.target.value })}
+                          />
+                        )}
                         {lookup && (
                           <div style={{ marginTop: 4, textAlign: "right" }}>
                             {breachesFloor ? (

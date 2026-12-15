@@ -8,7 +8,7 @@ use bomcad_configurator::{
     ConfiguratorError, DynamicFamilyCatalog, deserialize_decimal_flex,
     deserialize_opt_decimal_flex,
 };
-use bomcad_erp_core::{Actor, CompanyCode, ErpError, EventEnvelope, EventStore};
+use bomcad_erp_core::{Actor, CompanyCode, ErpError, EventEnvelope, EventStore, PartId};
 use bomcad_ledger::StockLedger;
 use bomcad_master::{
     ItemRecord, MasterStore, PlantRecord, SalesOrderLineRecord, SalesOrderRecord, SalesOrderStatus,
@@ -1232,7 +1232,11 @@ pub fn reconfigure_sales_order_line(
 
     {
         let line = &mut updated.lines[line_idx];
+        if line.configured_sku.as_deref() == Some(line.item_id.as_str()) {
+            line.item_id = PartId::new(&outcome.configured_sku);
+        }
         line.is_configured_mto = true;
+        line.description = outcome.description.clone();
         line.configured_sku = Some(outcome.configured_sku.clone());
         line.unit_price = outcome.unit_price.round_dp(2);
         if let Some(new_qty) = req.qty {
@@ -1241,9 +1245,7 @@ pub fn reconfigure_sales_order_line(
         line.configuration_json = Some(Value::Object(cfg_obj));
         line.configured_bom_json = serde_json::to_value(&outcome.bom).ok();
         line.configured_routing_json = serde_json::to_value(&outcome.routing).ok();
-        if let Some(ref fid) = effective_file_id {
-            line.configured_file_id = Some(fid.clone());
-        }
+        line.configured_file_id = effective_file_id.clone();
     }
 
     let reason_suffix = reason_clean

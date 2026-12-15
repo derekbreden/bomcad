@@ -1,0 +1,176 @@
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { jsonResp, renderLive } from "../../test/liveView";
+import { SalesAtpModal } from "./SalesAtpModal";
+import { SalesCpqView } from "./SalesCpqView";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+function ok(data: unknown) {
+  return jsonResp({ ok: true, data });
+}
+
+it("saves and orders only the checked variant, even if an earlier price arrives last", async () => {
+  let releaseOldPrice: (() => void) | undefined;
+  let quote: Record<string, unknown> | undefined;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (path.endsWith("/master/customers")) {
+      return ok({ items: [{ id: "C1", data: { id: "C1", name: "Badger", currency: "USD" } }] });
+    }
+    if (path.endsWith("/configurator/families")) {
+      return ok({ families: [{
+        family_id: "VALVE", name: "Valve", revision: "A", currency: "USD", base_price: "665",
+        characteristics: [{
+          name: "seal_kit", label: "Seal", characteristic: { type: "enum", domain: ["Buna", "Viton"] }, default: "Buna",
+        }],
+      }] });
+    }
+    if (path.endsWith("/configurator/configure")) {
+      if (body.qty === 2) await new Promise<void>((resolve) => { releaseOldPrice = resolve; });
+      const seal = body.selections.seal_kit;
+      const price = seal === "Viton" ? 720 : 665;
+      return ok({
+        family_id: "VALVE", status: "verified", configured_sku: `V-${seal}-${body.qty}`,
+        description: `Valve — Seal: ${seal}`, qty: body.qty, unit_price: String(price), extended_price: String(price * body.qty),
+        currency: "USD", customer_id: body.customer_id, customer_name: body.customer_id && "Badger",
+        configuration: { family_id: "VALVE" }, lead_days: 8,
+        component_atp: { recommended_plant_id: "DE01", earliest_ship_date: "2027-01-10" },
+      });
+    }
+    if (path.endsWith("/sales/quotes") && init?.method === "POST") {
+      quote = { ...body, id: "Q42", status: "draft" };
+      return ok({ quote });
+    }
+    return ok({ items: [], quotes: quote ? [quote] : [], families: [], positions: [], members: [], pruned: [], escalations: [] });
+  });
+  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, {
+    capabilities: { can_write_sales: true, can_configure_quote: true },
+  });
+  fireEvent.click(await screen.findByTestId("sales-tab-configurator"));
+  expect(await screen.findByTestId("configurator-save-quote-btn")).toBeDisabled();
+  fireEvent.change(screen.getByTestId("configurator-customer-select"), { target: { value: "C1" } });
+  await waitFor(() => expect(screen.getByTestId("configurator-save-quote-btn")).toBeEnabled());
+  const quantity = screen.getByTestId("configurator-qty-input");
+  fireEvent.change(quantity, { target: { value: "2" } });
+  expect(screen.queryByTestId("configurator-create-order-btn")).toBeNull();
+  fireEvent.click(screen.getByTestId("configurator-run-btn"));
+  await waitFor(() => expect(releaseOldPrice).toBeDefined());
+  fireEvent.change(quantity, { target: { value: "3" } });
+  fireEvent.click(screen.getByTestId("cfg-pill-seal_kit-Viton"));
+  expect(screen.queryByTestId("configurator-sku")).toBeNull();
+  fireEvent.click(screen.getByTestId("configurator-run-btn"));
+  expect(await screen.findByTestId("configurator-sku")).toHaveTextContent("V-Viton-3");
+  await act(async () => releaseOldPrice!());
+  fireEvent.click(screen.getByTestId("configurator-save-quote-btn"));
+  expect(await screen.findByTestId("configurator-saved-quote-banner")).toHaveTextContent("Q42");
+  expect(quote).toMatchObject({
+    customer_id: "C1",
+    lines: [{
+      item_id: "V-Viton-3", qty: "3", description: "Valve — Seal: Viton", unit_price: "720", line_total: "2160",
+      configuration_json: { selections: { seal_kit: "Viton" } },
+    }],
+  });
+  expect(quote!.notes).not.toContain("seal_kit");
+  fireEvent.click(screen.getByTestId("configurator-create-order-btn"));
+  expect(await screen.findByTestId("so-modal-customer-select")).toBeDisabled();
+  expect(screen.getByTestId("so-line-mto-badge-0").closest("tr")).toHaveTextContent("Valve — Seal: Viton");
+  expect(screen.getByLabelText("Fulfillment Plant")).toHaveValue("DE01");
+  expect(screen.getByTestId("so-modal-req-date-input")).toHaveValue("2027-01-10");
+  fireEvent.click(within(screen.getByTestId("sales-order-modal")).getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "View in Quotes" }));
+  const savedRow = await screen.findByTestId("quote-row-Q42");
+  expect(savedRow).toHaveClass("selected");
+  expect(savedRow).toHaveTextContent("Draft");
+  fireEvent.click(screen.getByTestId("quote-award-Q42"));
+  const drawer = await screen.findByTestId("award-quote-drawer");
+  expect(drawer).toHaveTextContent("3 ea × $720.00");
+  expect(drawer).toHaveTextContent("Valve — Seal: Viton");
+  expect(within(drawer).getByLabelText("Fulfillment plant")).toHaveValue("DE01");
+});
+
+it("keeps build capacity separate from scheduled supply and retires the promise after an edit", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    return ok({
+      ...body, promised_date: "2027-01-15", local_available: "14", qty_requested: "30",
+      promised_qty: body.allow_ctp ? "30" : "26", shortage_qty: body.allow_ctp ? "0" : "4",
+      can_promise_on_time: body.allow_ctp, ctp_date: body.allow_ctp ? "2027-01-15" : null,
+      legs: [{ kind: { kind: "local_scheduled_receipt", receipt_id: "PO-01" }, qty: "12" }],
+    });
+  });
+  const noop = () => {};
+  renderLive("ridgeway-cnc", "cnc_job_shop", (
+    <SalesAtpModal open onClose={noop} tenant="ridgeway-cnc" company="US01" isLiveServerConnected
+      initial={{ partId: "VALVE", qtyRequested: "30", requestedPlant: "US01", requestedDate: "2027-01-20" }}
+      items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
+  ));
+  expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("Short 4");
+  fireEvent.click(screen.getByLabelText(/Include a potential build/));
+  expect(screen.queryByTestId("atp-results-panel")).toBeNull();
+  fireEvent.click(screen.getByTestId("atp-evaluate-btn"));
+  expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("if the extra build is scheduled");
+  fireEvent.change(screen.getByTestId("atp-qty-input"), { target: { value: "35" } });
+  expect(screen.queryByTestId("atp-results-panel")).toBeNull();
+});
+
+it("saves the priced part with one setup fee and awards it independently of later edits", async () => {
+  let quote: Record<string, unknown> | undefined;
+  let award: Record<string, unknown> | undefined;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (path.endsWith("/master/customers")) {
+      return ok({ items: [{ id: "C1", data: { id: "C1", name: "Badger", currency: "USD" } }] });
+    }
+    if (path.endsWith("/sales/quote-matrix")) {
+      return ok({ tiers: [{
+        qty: 10, unit_price: "25", production_unit_price: "20", nre_charge_total: "50", tier_total: "250",
+        lead_days: 7, gross_margin_pct: "32",
+      }] });
+    }
+    if (path.endsWith("/sales/quotes") && init?.method === "POST") {
+      quote = { ...body, id: "Q50", status: "draft" };
+      return ok({ quote });
+    }
+    if (path.endsWith("/sales/quotes/Q50/award")) {
+      award = body;
+      return ok({ sales_order_id: "SO50" });
+    }
+    return ok({ items: [], quotes: quote ? [quote] : [], families: [], positions: [], members: [], pruned: [], escalations: [] });
+  });
+  renderLive("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, {
+    capabilities: { can_write_sales: true, can_configure_quote: true },
+  });
+  fireEvent.click(await screen.findByTestId("sales-tab-quotes"));
+  fireEvent.click(screen.getByTestId("new-quote-btn"));
+  fireEvent.click(screen.getByTestId("quote-mode-cnc"));
+  fireEvent.change(screen.getByLabelText("Customer"), { target: { value: "Badger" } });
+  fireEvent.change(screen.getByLabelText("Part ID"), { target: { value: "V1" } });
+  fireEvent.change(screen.getByLabelText(/Quantity Breaks/), { target: { value: "10" } });
+  const save = screen.getByTestId("save-quote-btn");
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByTestId("evaluate-quote-matrix-btn"));
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("Part ID"), { target: { value: "V2" } });
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByTestId("evaluate-quote-matrix-btn"));
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  const awardButton = await screen.findByTestId("quote-award-Q50");
+  expect(quote).toMatchObject({
+    customer_id: "C1", title: "V2 Rev A", lines: [{ item_id: "V2" }],
+    qty_options: [{ qty: "10", unit_price: "20.00", setup_fee: "50.00", total_price: "250.00" }],
+  });
+  fireEvent.click(awardButton);
+  const drawer = await screen.findByTestId("award-quote-drawer");
+  expect(drawer).toHaveTextContent("Badger");
+  expect(drawer).toHaveTextContent("10 × $20.00 + $50.00 setup");
+  fireEvent.click(screen.getByRole("button", { name: /Award & Create SO/ }));
+  await waitFor(() => expect(award).toMatchObject({ selected_qty: "10", company: "US01" }));
+  expect(award).not.toHaveProperty("part_id");
+});

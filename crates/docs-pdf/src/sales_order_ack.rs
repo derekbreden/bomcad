@@ -35,6 +35,7 @@ pub enum ShipmentHold {
     AccountReview,
     /// A delivery block is set on the order or on the customer.
     DeliveryHold,
+    AwaitingStock,
     /// The customer is tax exempt and no exemption certificate is on file.
     TaxExemptionCertificate,
 }
@@ -241,10 +242,14 @@ fn status_badges(data: &SalesOrderAckDoc) -> Vec<(&'static str, BadgeStyle)> {
         AckStatus::Shipped => ("SHIPPED", BadgeStyle::Pass),
         AckStatus::Cancelled => ("CANCELLED", BadgeStyle::Fail),
     };
-    let mut badges = vec![status];
-    if !hold_lines(data).is_empty() {
-        badges.push(("ON HOLD", BadgeStyle::Warn));
+    if hold_lines(data).is_empty() {
+        return vec![status];
     }
+    let mut badges = Vec::new();
+    if data.status != AckStatus::Confirmed {
+        badges.push(status);
+    }
+    badges.push(("ON HOLD", BadgeStyle::Warn));
     badges
 }
 
@@ -258,7 +263,7 @@ fn hold_lines(data: &SalesOrderAckDoc) -> Vec<String> {
     let mut lines = Vec::new();
     if has(ShipmentHold::AccountReview) {
         lines.push(
-            "Your account is under credit review. We will ship once the review is complete."
+            "Your account is under credit review. We need approval before shipping."
                 .to_string(),
         );
     } else if has(ShipmentHold::DeliveryHold) {
@@ -266,6 +271,9 @@ fn hold_lines(data: &SalesOrderAckDoc) -> Vec<String> {
             "We are holding shipment of this order and will confirm a ship date when it is released."
                 .to_string(),
         );
+    }
+    if has(ShipmentHold::AwaitingStock) {
+        lines.push("We are waiting for stock to fill this order. The requested ship date is not yet confirmed.".to_string());
     }
     if has(ShipmentHold::TaxExemptionCertificate) {
         lines.push(
@@ -411,7 +419,7 @@ mod tests {
         let mut held = confirmed_order();
         held.holds = vec![ShipmentHold::AccountReview, ShipmentHold::DeliveryHold];
         let text = text_of(&held);
-        assert!(text.contains("CONFIRMED"), "{text}");
+        assert!(!text.contains("CONFIRMED"), "{text}");
         assert!(text.contains("ON HOLD"), "{text}");
         assert!(text.contains("under credit review"), "{text}");
         assert!(!text.contains("holding shipment"), "{text}");
@@ -424,6 +432,16 @@ mod tests {
         assert!(text.contains("holding shipment"), "{text}");
         assert!(text.contains("tax exemption certificate"), "{text}");
         assert!(!text.contains("credit review"), "{text}");
+    }
+
+    #[test]
+    fn a_short_order_does_not_promise_the_requested_date() {
+        let mut order = confirmed_order();
+        order.holds = vec![ShipmentHold::AwaitingStock];
+        let text = text_of(&order);
+        assert!(text.contains("ON HOLD"), "{text}");
+        assert!(text.contains("waiting for stock"), "{text}");
+        assert!(!text.contains("CONFIRMED"), "{text}");
     }
 
     #[test]

@@ -10,7 +10,8 @@ import {
   Send,
   Truck,
 } from "lucide-react";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, formatApiError } from "../../api/client";
+import { useSalesCheck } from "./useSalesCheck";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
@@ -67,66 +68,41 @@ function formatReceiptSource(raw: unknown): string {
   }
 }
 
-function describeLegKind(leg: Record<string, unknown>): { label: string; detail: string; badge: string } {
-  const kind = leg.kind;
-  if (typeof kind === "string") {
-    return { label: formatEnumLabel(kind), detail: "", badge: "badge-teal" };
-  }
-  if (kind && typeof kind === "object") {
-    const obj = kind as Record<string, unknown>;
-    if ("LocalStock" in obj || obj.type === "local_stock") {
-      return { label: "Local Stock", detail: "Immediate ship from requesting plant", badge: "badge-green" };
-    }
-    if ("CrossPlantTransfer" in obj) {
-      const inner = (obj.CrossPlantTransfer ?? {}) as Record<string, unknown>;
-      const td = inner.transit_working_days ?? 0;
-      const cd = inner.customs_days ?? 0;
+function describeLegKind(leg: Record<string, unknown>) {
+  const kind = (leg.kind ?? {}) as Record<string, unknown>;
+  switch (kind.kind) {
+    case "local_unrestricted":
+      return { label: "On hand", detail: "", badge: "badge-green" };
+    case "local_scheduled_receipt":
+      return { label: "Scheduled receipt", detail: asText(kind.receipt_id, ""), badge: "badge-blue" };
+    case "cross_plant_transfer":
+    case "cross_plant_scheduled_receipt": {
+      const transit = Number(kind.transit_working_days);
+      const customs = Number(kind.customs_days);
       return {
-        label: "Cross-Plant Transfer (STO)",
-        detail: `${String(td)} transit working day(s)${Number(cd) > 0 ? ` + ${String(cd)} customs day(s)` : ""}`,
+        label: kind.receipt_id ? `Transfer after ${kind.receipt_id}` : "Stock transfer",
+        detail: `${transit} working day${transit === 1 ? "" : "s"} in transit${customs ? `, ${customs} days in customs` : ""}`,
         badge: "badge-blue",
       };
     }
-    if ("CrossPlantScheduledReceipt" in obj) {
-      const inner = (obj.CrossPlantScheduledReceipt ?? {}) as Record<string, unknown>;
-      const td = inner.transit_working_days ?? 0;
+    case "finite_ctp_make":
       return {
-        label: "Cross-Plant Receipt + STO",
-        detail: `Incoming receipt + ${String(td)} transit day(s)`,
-        badge: "badge-blue",
-      };
-    }
-    if ("LocalScheduledReceipt" in obj || "ScheduledReceipt" in obj) {
-      const inner = ((obj.LocalScheduledReceipt ?? obj.ScheduledReceipt) ?? {}) as Record<string, unknown>;
-      return {
-        label: "Scheduled Receipt",
-        detail: inner.receipt_id ? `Ref ${String(inner.receipt_id)}` : "Open PO / Work Order",
+        label: "Potential build",
+        detail: `${kind.bottleneck_work_center ? `${kind.bottleneck_work_center} · ` : ""}${kind.finite_start_date} – ${kind.mfg_completion_date}`,
         badge: "badge-amber",
       };
-    }
-    if ("FiniteCtpMake" in obj) {
-      const inner = (obj.FiniteCtpMake ?? {}) as Record<string, unknown>;
-      return {
-        label: "Finite-Capacity CTP Make",
-        detail: inner.mfg_completion_date
-          ? `Shop completion ${String(inner.mfg_completion_date)}`
-          : "Capacity-constrained build",
-        badge: "badge-orange",
-      };
-    }
-    const firstKey = Object.keys(obj)[0];
-    if (firstKey) {
-      return {
-        label: firstKey.replace(/([A-Z])/g, " $1").trim(),
-        detail: "",
-        badge: "badge-neutral",
-      };
-    }
+    default:
+      return { label: "Other supply", detail: "", badge: "badge-neutral" };
   }
-  return { label: "Supply Leg", detail: "", badge: "badge-neutral" };
 }
 
-export function SalesAtpModal({
+export function SalesAtpModal(props: SalesAtpModalProps) {
+  if (!props.open) return null;
+  const key = JSON.stringify([props.tenant, props.company, props.initial]);
+  return <SalesAvailability key={key} {...props} />;
+}
+
+function SalesAvailability({
   open,
   onClose,
   tenant,
@@ -144,121 +120,37 @@ export function SalesAtpModal({
   const canStageSto =
     caps.can_write_sales || caps.can_write_draft || caps.can_edit_planning_params || caps.is_admin;
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
-  const [partId, setPartId] = useState("");
-  const [requestedPlant, setRequestedPlant] = useState(defaultPlant);
-  const [qtyRequested, setQtyRequested] = useState("1");
-  const [requestedDate, setRequestedDate] = useState(todayIsoDate);
-  const [salesOrderId, setSalesOrderId] = useState("");
+  const [partId, setPartId] = useState(initial?.partId || items[0]?.data?.id || items[0]?.id || "");
+  const [requestedPlant, setRequestedPlant] = useState(initial?.requestedPlant || defaultPlant);
+  const [qtyRequested, setQtyRequested] = useState(initial?.qtyRequested || "1");
+  const [requestedDate, setRequestedDate] = useState(initial?.requestedDate || todayIsoDate());
+  const salesOrderId = initial?.salesOrderId;
   const [allowSplit, setAllowSplit] = useState(true);
-  const [allowCtp, setAllowCtp] = useState(true);
-
-  const [evaluating, setEvaluating] = useState(false);
-  const [result, setResult] = useState<SalesAtpResponse | null>(null);
+  const [allowCtp, setAllowCtp] = useState(false);
+  const request = useMemo(() => {
+    const qty = Number(qtyRequested);
+    if (!isLiveServerConnected || !partId.trim() || !Number.isFinite(qty) || qty <= 0 || !requestedDate) return null;
+    return {
+      company,
+      part_id: partId.trim(),
+      requested_plant: requestedPlant.trim() || undefined,
+      qty_requested: qty,
+      requested_date: requestedDate,
+      allow_split: allowSplit,
+      allow_ctp: allowCtp,
+      sales_order_id: salesOrderId?.trim() || undefined,
+    };
+  }, [company, isLiveServerConnected, partId, requestedPlant, qtyRequested, requestedDate, allowSplit, allowCtp, salesOrderId]);
+  const check = useSalesCheck(tenant, request, bomcadApi.evaluateSalesAtp, "open");
+  const { result, checking: evaluating } = check;
 
   const [stoFromPlant, setStoFromPlant] = useState("");
   const [stoQty, setStoQty] = useState("");
   const [stoDueDate, setStoDueDate] = useState("");
   const [stoReason, setStoReason] = useState("");
   const [stagingSto, setStagingSto] = useState(false);
-  const [stagedSto, setStagedSto] = useState<StageRescueStoResponse | null>(null);
-
-  const runAtpEvaluation = async (params: {
-    part: string;
-    plant: string;
-    qty: string;
-    reqDate: string;
-    soId: string;
-    split: boolean;
-    ctp: boolean;
-  }) => {
-    const cleanPart = params.part.trim();
-    if (!cleanPart) return;
-    if (!isLiveServerConnected) {
-      onToast({
-        tone: "info",
-        title: "Connect to your live workspace to run Multi-Plant ATP/CTP",
-      });
-      return;
-    }
-    setEvaluating(true);
-    setStagedSto(null);
-    try {
-      const res = await bomcadApi.evaluateSalesAtp(tenant, {
-        company,
-        part_id: cleanPart,
-        requested_plant: params.plant.trim() || undefined,
-        qty_requested: Math.max(0.01, parseDecimal(params.qty) || 1),
-        requested_date: params.reqDate || undefined,
-        allow_split: params.split,
-        allow_ctp: params.ctp,
-        sales_order_id: params.soId.trim() || undefined,
-      });
-      setResult(res);
-      if (res.recommended_rescue_sto) {
-        setStoFromPlant(res.recommended_rescue_sto.from_plant);
-        setStoQty(res.recommended_rescue_sto.qty);
-        setStoDueDate(res.recommended_rescue_sto.estimated_arrival_date || params.reqDate || todayIsoDate());
-        setStoReason(
-          `ATP rescue transfer for ${cleanPart}${params.soId ? ` (Sales Order ${params.soId})` : ""}`,
-        );
-      } else {
-        const altPlant = (res.plant_stocks ?? []).find(
-          (ps) =>
-            asText(ps.plant, "") !== res.requested_plant &&
-            parseDecimal(String(ps.available ?? "0")) > 0,
-        );
-        if (altPlant) {
-          const altCode = asText(altPlant.plant, "");
-          const availAmt = parseDecimal(String(altPlant.available ?? "0"));
-          const needAmt = Math.max(
-            0,
-            parseDecimal(res.qty_requested) - parseDecimal(res.local_available),
-          );
-          setStoFromPlant(altCode);
-          setStoQty(String(Math.min(availAmt, needAmt > 0 ? needAmt : availAmt)));
-          setStoDueDate(params.reqDate || todayIsoDate());
-          setStoReason(
-            `Cross-plant stock transfer from ${altCode} to ${res.requested_plant} for ${cleanPart}`,
-          );
-        } else {
-          setStoFromPlant("");
-          setStoQty("");
-        }
-      }
-    } catch (err) {
-      onError(`Multi-Plant ATP check for ${cleanPart}`, err);
-    } finally {
-      setEvaluating(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!open) return;
-    const nextPart = initial?.partId || items[0]?.data?.id || items[0]?.id || "";
-    const nextPlant = initial?.requestedPlant || defaultPlant;
-    const nextQty = initial?.qtyRequested || "1";
-    const nextDate = initial?.requestedDate || todayIsoDate();
-    const nextSo = initial?.salesOrderId || "";
-    setPartId(nextPart);
-    setRequestedPlant(nextPlant);
-    setQtyRequested(nextQty);
-    setRequestedDate(nextDate);
-    setSalesOrderId(nextSo);
-    setResult(null);
-    setStagedSto(null);
-
-    if (isLiveServerConnected && nextPart) {
-      void runAtpEvaluation({
-        part: nextPart,
-        plant: nextPlant,
-        qty: nextQty,
-        reqDate: nextDate,
-        soId: nextSo,
-        split: true,
-        ctp: true,
-      });
-    }
-  }, [open, initial?.partId, initial?.requestedPlant, initial?.qtyRequested, initial?.requestedDate, initial?.salesOrderId]);
+  const [staged, setStaged] = useState<{ proposal: StageRescueStoResponse; result: SalesAtpResponse } | null>(null);
+  const stagedSto = staged?.result === result ? staged?.proposal : null;
 
   const alternativeStockPlants = useMemo(() => {
     if (!result) return [];
@@ -268,6 +160,19 @@ export function SalesAtpModal({
         parseDecimal(String(ps.available ?? "0")) > 0,
     );
   }, [result]);
+
+  useEffect(() => {
+    if (!result) return;
+    const transfer = result.recommended_rescue_sto;
+    const source = alternativeStockPlants[0];
+    const from = transfer?.from_plant ?? asText(source?.plant, "");
+    const available = parseDecimal(String(source?.available ?? "0"));
+    const needed = Math.max(0, parseDecimal(result.qty_requested) - parseDecimal(result.local_available));
+    setStoFromPlant(from);
+    setStoQty(transfer?.qty ?? String(Math.min(available, needed)));
+    setStoDueDate(transfer?.estimated_arrival_date || result.requested_date);
+    setStoReason(`Transfer ${result.part_id} to ${result.requested_plant}${salesOrderId ? ` for ${salesOrderId}` : ""}`);
+  }, [result, alternativeStockPlants, salesOrderId]);
 
   const handleStageRescueSto = async () => {
     if (!result || !stoFromPlant || parseDecimal(stoQty) <= 0) return;
@@ -280,10 +185,10 @@ export function SalesAtpModal({
         part_id: result.part_id,
         qty: stoQty,
         due_date: stoDueDate || undefined,
-        sales_order_id: salesOrderId.trim() || undefined,
+        sales_order_id: salesOrderId?.trim() || undefined,
         reason: stoReason.trim() || undefined,
       });
-      setStagedSto(res);
+      setStaged({ proposal: res, result });
       onToast({
         tone: "info",
         title: `Rescue Transfer Proposal ${res.proposal_id} staged`,
@@ -326,15 +231,7 @@ export function SalesAtpModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void runAtpEvaluation({
-              part: partId,
-              plant: requestedPlant,
-              qty: qtyRequested,
-              reqDate: requestedDate,
-              soId: salesOrderId,
-              split: allowSplit,
-              ctp: allowCtp,
-            });
+            check.run();
           }}
           className="card"
         >
@@ -453,14 +350,14 @@ export function SalesAtpModal({
                     checked={allowCtp}
                     onChange={(e) => setAllowCtp(e.target.checked)}
                   />
-                  <span>Include finite-capacity shop build (CTP)</span>
+                  <span>Include a potential build in unused shop capacity</span>
                 </label>
               </div>
               <button
                 type="submit"
                 className="btn btn-primary"
                 data-testid="atp-evaluate-btn"
-                disabled={evaluating || !partId.trim()}
+                disabled={evaluating || !request}
               >
                 <RefreshCw size={13} />
                 <span>{evaluating ? "Checking Multi-Plant ATP…" : "Check Multi-Plant ATP"}</span>
@@ -477,6 +374,7 @@ export function SalesAtpModal({
           </div>
         )}
 
+        {check.error && <div role="alert">{formatApiError(check.error).message}</div>}
         {evaluating && !result && (
           <div className="card">
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
@@ -490,7 +388,7 @@ export function SalesAtpModal({
             {/* Delivery Promise Verdict Banner */}
             <div
               className={`blocker-banner ${
-                result.can_promise_on_time
+                result.can_promise_on_time && !result.ctp_date
                   ? "blocker-banner--ok"
                   : parseDecimal(result.shortage_qty) > 0
                     ? "blocker-banner--error"
@@ -499,7 +397,7 @@ export function SalesAtpModal({
               data-testid="atp-verdict-banner"
             >
               <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: 1 }}>
-                {result.can_promise_on_time ? (
+                {result.can_promise_on_time && !result.ctp_date ? (
                   <CheckCircle2 size={16} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
                 ) : (
                   <AlertTriangle
@@ -517,23 +415,21 @@ export function SalesAtpModal({
                 <div>
                   <div className="blocker-banner-title">
                     {result.can_promise_on_time
-                      ? `Can Promise On Time — ${result.promised_qty} ready by ${result.promised_date}`
+                      ? result.ctp_date
+                        ? `${result.promised_qty} by ${result.promised_date} if the extra build is scheduled`
+                        : `${result.promised_qty} available by ${result.promised_date}`
                       : parseDecimal(result.shortage_qty) > 0
-                        ? `Shortfall of ${result.shortage_qty} — Partial Promise (${result.promised_qty} of ${result.qty_requested})`
-                        : `Available After Requested Date — Promised ${result.promised_date} (Requested ${result.requested_date})`}
+                        ? `Short ${result.shortage_qty} · ${result.promised_qty} of ${result.qty_requested} covered`
+                        : `Available ${result.promised_date}, after the requested date`}
                   </div>
-                  {result.explanation && (
-                    <div className="blocker-banner-detail">{result.explanation}</div>
-                  )}
                 </div>
               </div>
-              <span className="badge badge-teal">{formatEnumLabel(result.fulfillment_path)}</span>
             </div>
 
             {/* 4 Key ATP Metrics */}
             <div className="kpi-grid">
               <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Promised Date</span>
+                <span className="kpi-label">Earliest ship date</span>
                 <span className="kpi-value mono" data-testid="atp-promised-date">
                   {result.promised_date}
                 </span>
@@ -545,7 +441,7 @@ export function SalesAtpModal({
                 <span className="kpi-sub">Immediate ship without transfer</span>
               </div>
               <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Promised / Shortfall</span>
+                <span className="kpi-label">Quantity covered</span>
                 <span className="kpi-value mono num">
                   {result.promised_qty}
                   {parseDecimal(result.shortage_qty) > 0 && (
@@ -557,11 +453,11 @@ export function SalesAtpModal({
                 <span className="kpi-sub mono">Requested {result.qty_requested}</span>
               </div>
               <div className="kpi-card" style={{ cursor: "default" }}>
-                <span className="kpi-label">Finite-Capacity CTP Date</span>
+                <span className="kpi-label">Potential build</span>
                 <span className="kpi-value mono" data-testid="atp-ctp-date">
-                  {result.ctp_date || "Not needed"}
+                  {result.ctp_date || (allowCtp ? "Not needed" : "Excluded")}
                 </span>
-                <span className="kpi-sub">Shop capacity completion date</span>
+                <span className="kpi-sub">Estimated completion</span>
               </div>
             </div>
 
@@ -573,7 +469,7 @@ export function SalesAtpModal({
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                     <Truck size={14} />
-                    <span>Stage Rescue Stock Transfer Proposal (STO)</span>
+                    <span>Request a stock transfer</span>
                   </h3>
                   {result.recommended_rescue_sto && (
                     <span className="badge badge-blue mono">
@@ -690,7 +586,7 @@ export function SalesAtpModal({
               </div>
             )}
 
-            {/* Two-Column Breakdown: Plant Stocks & Fulfillment Legs */}
+            {/* Two-Column Breakdown: Plant Stocks & Sources */}
             <div className="grid-2">
               <div className="card">
                 <div className="card-header">
@@ -739,13 +635,12 @@ export function SalesAtpModal({
                 <div className="card-header">
                   <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                     <Layers size={13} />
-                    <span>Fulfillment Supply Legs</span>
+                    <span>Where the parts come from</span>
                   </h3>
-                  <span className="badge badge-teal mono">{(result.legs ?? []).length} legs</span>
                 </div>
                 {(result.legs ?? []).length === 0 ? (
                   <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    No supply legs available for this quantity.
+                    No supply found for this quantity.
                   </div>
                 ) : (
                   <div className="table-wrap">
@@ -753,7 +648,7 @@ export function SalesAtpModal({
                       <thead>
                         <tr>
                           <th>Source Plant</th>
-                          <th>Fulfillment Leg</th>
+                          <th>Source</th>
                           <th className="align-right">Qty</th>
                           <th>Available Date</th>
                         </tr>
