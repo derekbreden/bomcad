@@ -174,7 +174,12 @@ export function InspectionDrawer({
           return (
             <fieldset key={id} style={{ minWidth: 0, display: "grid", gap: 10, margin: 0, padding: 12, border: "1px solid var(--border)" }}>
               <legend style={{ overflowWrap: "anywhere" }}><strong>{ch?.drawing_zone ?? id}{ch && ` · ${ch.label}`}</strong></legend>
-              {limits && <span>Limits {limits.minimum} to {limits.maximum} {limits.unit}</span>}
+              {(limits || ch?.measurement_method) && (
+                <div style={{ display: "flex", gap: "4px 16px", flexWrap: "wrap", overflowWrap: "anywhere" }}>
+                  {limits && <span>Limits {limits.minimum} to {limits.maximum} {limits.unit}</span>}
+                  {ch?.measurement_method && <span>{ch.measurement_method}</span>}
+                </div>
+              )}
               {!ch && (
                 <>
                   <div className="field">

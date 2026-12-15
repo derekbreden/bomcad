@@ -418,29 +418,39 @@ pub(crate) fn seed_cnc_job_shop_workspace(
     )?;
     ops.release_work_order(db.as_ref(), actor, &WorkOrderId::new(&wo_record.id), wo_start)?;
 
+    const BORE: &str = "Dial bore gauge, 18–35 mm";
+    const HEIGHT: &str = "Outside micrometer, 50–75 mm";
+    const FLATNESS: &str = "Dial indicator and surface plate";
+    let gauges = [
+        ("BORE-01", BORE, "BG-1835-24"),
+        ("MIC-01", HEIGHT, "OM-5075-82"),
+        ("FLAT-01", FLATNESS, "DI-001-07"),
+    ];
     let mut qm = QualityEngine::new(SAMPLE_SEEDER_WRITER);
-    let gauge = GaugeRecord {
-        gauge_id: "GAUGE-MIC-001".to_string(),
-        name: "Mitutoyo 0-25mm Digital Micrometer (ISO 17025)".to_string(),
-        serial_no: "MIT-293-88412".to_string(),
-        calibration_due_date: today + ChronoDuration::days(240),
-        cert_ref: "ISO17025-NIST-2026-0419".to_string(),
-    };
-    qm.register_gauge(db.as_ref(), actor, company.clone(), plant.clone(), gauge)?;
-    let gauge_meta_ev = EventEnvelope::new(
-        company.clone(),
-        Some(plant.clone()),
-        &actor.id,
-        SAMPLE_SEEDER_WRITER,
-        "qm",
-        "GAUGE-MIC-001",
-        "qm.gauge_meta",
-        json!({
-            "gauge_id": "GAUGE-MIC-001",
-            "calibrated_on": recent_ytd_date(today, 30),
-            "status": "calibrated",
-        }),
-    );
+    for (id, name, serial) in gauges {
+        let gauge = GaugeRecord {
+            gauge_id: id.into(),
+            name: name.into(),
+            serial_no: serial.into(),
+            calibration_due_date: today + ChronoDuration::days(240),
+            cert_ref: format!("CAL-{serial}"),
+        };
+        qm.register_gauge(db.as_ref(), actor, company.clone(), plant.clone(), gauge)?;
+        db.append(&[EventEnvelope::new(
+            company.clone(),
+            Some(plant.clone()),
+            &actor.id,
+            SAMPLE_SEEDER_WRITER,
+            "qm",
+            id,
+            "qm.gauge_meta",
+            json!({
+                "gauge_id": id,
+                "calibrated_on": recent_ytd_date(today, 30),
+                "status": "calibrated",
+            }),
+        )])?;
+    }
 
     let plan = InspectionPlan {
         id: InspectionPlanId::new("IP-RP-MANIFOLD-A"),
@@ -458,7 +468,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 Unit::Mm,
             )
             .with_critical(true)
-            .with_method("Mitutoyo 0-25mm Digital Micrometer / Bore Gauge")
+            .with_method(BORE)
             .with_drawing_zone("B2"),
             Characteristic::bilateral(
                 "B2",
@@ -468,7 +478,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 dec("0.050"),
                 Unit::Mm,
             )
-            .with_method("Mitutoyo 0-25mm Digital Micrometer")
+            .with_method(HEIGHT)
             .with_drawing_zone("C3"),
             Characteristic::gdt(
                 "B3",
@@ -479,6 +489,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
                 vec!["A".to_string()],
             )
             .with_critical(true)
+            .with_method(FLATNESS)
             .with_drawing_zone("A4"),
         ],
         required_digital_checks: Vec::new(),
@@ -495,7 +506,7 @@ pub(crate) fn seed_cnc_job_shop_workspace(
         "qm.plan_registered",
         json!({ "plan": plan }),
     );
-    db.append(&[gauge_meta_ev, plan_ev])?;
+    db.append(&[plan_ev])?;
 
     RemnantService::receive_bar(
         db.as_ref(),
@@ -596,11 +607,108 @@ pub(crate) fn seed_cnc_job_shop_workspace(
             "items": items.len(),
             "work_center": wc.id,
             "work_order": wo_record.id,
-            "gauge_id": "GAUGE-MIC-001",
+            "gauge_ids": gauges.map(|(id, _, _)| id),
             "inspection_plan_id": "IP-RP-MANIFOLD-A",
             "remnants": 2,
             "cad_file_id": cad_file.file_id,
         }),
         vec![cad_file],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{resolve_sample_spec, seed_sample_workspace_db};
+    use bomcad_quality::service::{
+        ListInspectionsQuery, ListPlansQuery, QualityCaller, QualityCompanyQuery, list_gauges,
+        list_inspections, list_plans, record_inspection,
+    };
+
+    #[test]
+    fn redstone_can_inspect_each_feature_with_its_calibrated_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(tmp.path().join("workspace.sqlite")).unwrap());
+        let spec = resolve_sample_spec("cnc_job_shop").unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let seeded = seed_sample_workspace_db(
+            spec,
+            spec.default_slug,
+            tmp.path(),
+            None,
+            &db,
+            spec.default_legal_name,
+            "owner",
+            "Pat Turner",
+            Some(today),
+        )
+        .unwrap();
+        let caller = QualityCaller {
+            actor: Actor::system_admin("owner"),
+            user_id: "owner".into(),
+            display_name: "Pat Turner".into(),
+            is_agent: false,
+        };
+        let company = Some(spec.company_code.to_string());
+        let gauges = list_gauges(
+            &db,
+            &caller,
+            &QualityCompanyQuery {
+                company: company.clone(),
+            },
+        )
+        .unwrap();
+        let plans = list_plans(
+            &db,
+            &caller,
+            &ListPlansQuery {
+                company: company.clone(),
+                part_id: Some("RP-MANIFOLD-01".into()),
+            },
+        )
+        .unwrap();
+        let plan = &plans["plans"][0];
+        let order = seeded["seeded"]["work_order"].as_str().unwrap();
+        let readings = [
+            ("BORE-01", "25.007"),
+            ("MIC-01", "64.032"),
+            ("FLAT-01", "0.008"),
+        ];
+        let mut measurements = Vec::new();
+        for (i, (id, reading)) in readings.into_iter().enumerate() {
+            let feature = &plan["characteristics"][i];
+            let gauge = gauges["gauges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["gauge_id"] == id)
+                .unwrap();
+            assert_eq!(feature["measurement_method"], gauge["name"]);
+            assert_eq!(gauge["status"], "calibrated");
+            measurements.push(json!({
+                "characteristic_id": feature["id"],
+                "gauge_id": id,
+                "measured_value": reading
+            }));
+        }
+        let request = serde_json::from_value(json!({
+            "company": company, "work_order_id": order, "plan_id": plan["plan_id"],
+            "inspected_at": today, "measurements": measurements
+        }))
+        .unwrap();
+        let result = record_inspection(&db, &caller, request).unwrap();
+        assert_eq!(result.data["inspection"]["passed"], true);
+        let list = list_inspections(
+            &db,
+            &caller,
+            &ListInspectionsQuery {
+                company,
+                work_order_id: Some(order.into()),
+            },
+        )
+        .unwrap();
+        let status = &list["certificates"][order];
+        assert_eq!(status["ready"], true, "{status}");
+        assert_eq!(status["measurement_count"], 3);
+    }
 }

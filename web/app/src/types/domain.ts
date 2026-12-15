@@ -1749,6 +1749,7 @@ export interface CreateQualityGaugeRequest {
 
 export interface QualityCharacteristicDto {
   limits?: { minimum: string; maximum: string; unit: string };
+  measurement_method?: string | null;
   unit?: string;
   drawing_zone?: string;
   kind?: string;

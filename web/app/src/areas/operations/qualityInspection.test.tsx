@@ -29,6 +29,7 @@ const drawing = {
     },
     {
       id: "RA", label: "Surface finish", nominal_mm: "0", tol_plus_mm: "0.0008", tol_minus_mm: "0",
+      measurement_method: "Profilometer",
       limits: { minimum: "0", maximum: "0.8", unit: "µm" },
     },
   ],
@@ -76,6 +77,7 @@ it("uses drawing limits and the server’s certificate decision, even after a pa
   const drawer = () => within(screen.getByTestId("quality-inspection-drawer"));
   const submit = () => drawer().getByRole("button", { name: "Record inspection" });
   expect(drawer().getByText("Limits 0 to 0.8 µm")).toBeVisible();
+  expect(drawer().getByText("Profilometer")).toBeVisible();
   expect(drawer().queryByRole("option", { name: /OTHER/ })).toBeNull();
   expect(drawer().getByLabelText("Reading for LEN (mm)")).toHaveValue(null);
   expect(submit()).toBeDisabled();
