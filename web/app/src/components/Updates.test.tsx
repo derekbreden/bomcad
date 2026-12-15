@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as client from "../api/client";
 import { listQueuedMutations } from "../offline/queue";
 import { version } from "../../package.json";
-import { supportAddress, supportDraft } from "./WriteToDerek";
+import { WriteToDerek, supportAddress, supportDraft } from "./WriteToDerek";
 import { Updates } from "./Updates";
 
 vi.mock("../offline/queue", () => ({ listQueuedMutations: vi.fn() }));
@@ -19,6 +19,25 @@ it("only includes a screen and version in a message on request", () => {
   expect(link.pathname).toBe(supportAddress);
   expect([...link.searchParams]).toEqual([["subject", "Bomcad"], ["body", "Ship & print?\nThanks!"]]);
   expect(supportDraft(draft.body, "Orders").subject).toBe(`Bomcad · Orders · ${version}`);
+});
+
+it("keeps the studio and screen optional and out of the message body", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const prior = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    render(<WriteToDerek destination="ops.sales" />);
+    fireEvent.change(screen.getByLabelText("What were you trying to do?"), { target: { value: "Split a line" } });
+    fireEvent.click(screen.getByText("Copy message"));
+    expect(writeText).toHaveBeenLastCalledWith("Bomcad\n\nSplit a line");
+    fireEvent.click(screen.getByLabelText(/Include Orders \/ Sales orders and version/));
+    fireEvent.click(screen.getByText("Copy message"));
+    expect(writeText).toHaveBeenLastCalledWith(`Bomcad · Orders / Sales orders · ${version}\n\nSplit a line`);
+    await screen.findByText(/Copied/);
+  } finally {
+    if (prior) Object.defineProperty(navigator, "clipboard", prior);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
 });
 
 it("only checks on demand, waits for sync and asks before installing the selected version", async () => {

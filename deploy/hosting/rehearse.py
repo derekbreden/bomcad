@@ -137,7 +137,9 @@ def exercise(root, package, previous):
             owner.request("/auth/register", registration(OWNER))
         else:
             owner.request("/auth/register", registration(OWNER), reject=True)
-            token = workspace.hosted(current, "--invite", OWNER).split("#access=")[1]
+            link = workspace.invitation(current, OWNER, "orders")
+            assert "/?studio=orders#access=" in link
+            token = link.split("#access=")[1]
             owner.request("/auth/register", registration(OWNER, token))
         owner.request("/tenants/seed-sample", dict(slug="midwest", sample="enterprise_mfg"))
         add_blocked_order(owner)

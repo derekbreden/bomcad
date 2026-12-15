@@ -19,9 +19,10 @@ read-only IMAP import, supply a Gmail app password through the secret store as
 The local register lives in `~/Library/Application Support/Bomcad Hosting`. Include that
 folder in the operator's encrypted backups.
 
-After replying in the thread, record the first reply with `python3 desk.py reply 1`, using its
-request number. Follow up until the person confirms the original job works. A download, an
-activity date and a deployment each tell you something different from that confirmation.
+An inquiry from a studio page opens that studio’s public sample from the register. Try
+the agreed job there. A person writing from the app can choose to include the studio,
+screen and version. After replying in the thread, run `python3 desk.py reply 1` with
+the request number. None of the register commands send mail.
 
 ## Prepare a server
 
@@ -59,22 +60,41 @@ bash deploy/hosting/install
 bomcad-host init
 bomcad-host activate 2.2.0
 bomcad-host status
-bomcad-host invite owner@example.org
 ```
 
 Initialize only a new repository. The installer configures Caddy, the service and its nightly
-timer. A link printed by `invite` is a secret. Send it privately to the verified address. It
-expires after one hour, works once and replaces older links. The owner creates one company
-and adds colleagues from **Team members**. For recovery, verify identity and use the same
-command for the existing address. Setting the new password revokes old sessions and API tokens.
+timer.
 
-Register the hostname and verified owner on the Mac with
-`python3 desk.py add team.example.org owner@example.org`. Configure the SSH host and verify its
-host key. The check uses the hostname, the operator's SSH configuration and noninteractive
-sudo for `/usr/local/sbin/bomcad-host status`. Run `python3 desk.py check team.example.org`
-after onboarding, after deploying and when following up. It compares the private version
-with the public HTTPS response and records the first and latest UTC dates a person opened
-the company. It reads no business records.
+## Invite the owner
+
+On the operator Mac, configure SSH and verify the host key. The operator needs noninteractive
+sudo for `/usr/local/sbin/bomcad-host status` and the owner’s specific `invite` command.
+Register the verified address and hostname once. Use the number from the original
+conversation with that owner.
+
+```sh
+python3 desk.py add team.example.org owner@example.org
+python3 desk.py invite 1 team.example.org
+```
+
+The invitation opens the studio named in the request. Add `--studio quotes` to choose
+Quotes explicitly, for example if the person wrote without a studio. The printed link is
+a secret. Send it privately to the verified address. It expires after one hour, works
+once and replaces prior links. The register records when it was created and omits
+the access code.
+
+The owner can try the studio with disposable data in a separate tab. Creating a company
+opens the chosen studio with its own records. Add colleagues from **Team members**.
+For account recovery, verify identity and run `bomcad-host invite owner@example.org`
+on the host for the existing address. Setting a new password revokes old sessions and
+API tokens.
+
+Run `python3 desk.py check team.example.org` after onboarding, after deployment and
+when following up. It compares the private server version with the public HTTPS
+response and records the first and most recent UTC dates a signed-in person opened the company. It
+reads no business records. After sign-in, ask the owner how the first job went and
+record the follow-up with `python3 desk.py ask 1`. Use `python3 desk.py confirm 1`
+only when the person confirms the job worked.
 
 ## Deliver a fix
 
@@ -86,15 +106,17 @@ the company. It reads no business records.
    verifies both sales orders after recovery, then restores an owner export into a new local
    workspace. It never uses the operator's live repository.
 3. Run `python3 desk.py ship 1 2.2.0 --domain team.example.org` on the Mac. Omit the domain
-   for a desktop request. The release must have a published desktop update manifest.
+   for a desktop request or an existing trial with a registered hostname. The register
+   links the release after checking the published desktop update manifest.
 4. On the company server run `bomcad-host activate 2.2.0`. The package is checked against
    the release SHA-256 list before the service stops. The operator takes an encrypted copy,
    restores it into a separate directory, runs the candidate on loopback and compares the
    vault key, accounts, roles and company events. Only then does the live pointer move.
    If preparation fails, the previous directory remains active and the service restarts.
 5. Run `python3 desk.py check team.example.org`. Ask the customer to save, refresh and try
-   the job again. Record their answer with `python3 desk.py confirm 1` only after it works.
-   Desktop delivery is recorded on confirmation. Keep unresolved requests open.
+   the job again. Record the follow-up with `python3 desk.py ask 1` and confirmation
+   with `python3 desk.py confirm 1` only after it works. Desktop delivery is recorded on
+   confirmation. Keep unresolved requests open.
 
 ## Recovery and departure
 

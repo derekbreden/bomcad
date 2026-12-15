@@ -8,29 +8,35 @@
 <style>
 * {{ box-sizing: border-box }}
 body {{ margin: 0; background: #f4f6f7; color:#152b3a; font: 16px/1.5 system-ui,sans-serif }}
-main {{ max-width: 910px; padding: 54px 28px; margin: auto }}
+main {{ max-width: 1020px; padding: 34px 28px; margin: auto }}
 header, article {{ display: flex; gap: 16px; align-items: center; justify-content: space-between }}
-header {{ margin-bottom: 36px; color: #0c665c }}
+header {{ margin-bottom: 22px; color: #0c665c }}
 header strong {{ font-size: 17px }}
 header a {{ background:#005f56; color:white; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600 }}
 a {{ text-decoration: none; color: #005f56 }}
 a:hover {{ text-decoration: underline }}
+nav {{ display: flex; flex-wrap: wrap; gap: 5px 18px; font-size: 14px; font-weight: 600; margin-top: 10px }}
+article:target {{ border-color: #005f56; box-shadow: 0 0 0 2px #005f5622 }}
+.quiet {{ color:#28546c; background:#eef4f6 }}
+h2 span {{ font-size: 14px; font-weight: 500; margin-left: 6px; color: #49606c }}
+article > div {{ min-width:0 }}
+article b {{ align-self:flex-start }}
 h1 {{ margin:0; font-size: clamp(28px,6vw,40px); letter-spacing: -.04em; line-height:1.15 }}
 h2 {{ font-size: 20px; margin: 32px 0 10px }}
 h3 {{ font-size: 17px; margin: 4px 0 }}
 p,small {{ color: #49606c; font-size: 14px; margin: 4px 0 }}
-article {{ background:white; border:1px solid #d9e2e5; border-radius: 12px; padding: 20px; margin-bottom: 10px; overflow-wrap: anywhere }}
+article {{ background:white; border:1px solid #d9e2e5; border-radius: 10px; padding: 15px 20px; margin-bottom: 10px; overflow-wrap: anywhere }}
 b {{ background: #fff0cb; color: #804610; border-radius: 24px; padding: 6px 12px; font-size: 13px; flex-shrink: 0 }}
 .green {{ background: #def5ec; color: #025e49 }}
 @media(max-width:600px) {{ main {{ padding:24px 16px }} article {{ align-items: start; flex-direction: column }} }}
 </style>
 <main>
-<header><strong>Bomcad &nbsp; / &nbsp; {banner}</strong><a href="{gmail}">Open mail ↗</a></header>
+<header><strong>Bomcad &nbsp; / &nbsp; {banner}</strong>{mailbox}</header>
 <h1>Conversations</h1>
 <p>Updated {updated}</p>
-<h2>Requests</h2>
+<h2>Requests <span>{open_count} open</span></h2>
 {threads}
-<h2>Hosted companies</h2>
+<h2>Hosted companies <span>{company_count}</span></h2>
 {companies}
 </main>
 </html>

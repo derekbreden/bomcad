@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { Mail, X } from "lucide-react";
 import { isTauriRuntime, tauriInvoke } from "../api/client";
+import { studioFor } from "../lib/studios";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
 import { version } from "../../package.json";
 
@@ -14,7 +15,9 @@ export function supportDraft(message: string, screen?: string) {
 }
 
 export function WriteToDerek({ destination }: { destination?: DestinationId }) {
-  const screen = DESTINATIONS.find((item) => item.id === destination)?.label ?? "Welcome";
+  const page = DESTINATIONS.find((item) => item.id === destination)?.label ?? "Welcome";
+  const studio = destination && studioFor(destination)?.title;
+  const screen = studio && studio !== page ? `${studio} / ${page}` : page;
   const dialog = useRef<HTMLDialogElement>(null);
   const [text, setText] = useState("");
   const [include, setInclude] = useState(false);

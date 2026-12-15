@@ -29,7 +29,7 @@ case "${1:-}" in
     backup) [[ $# == 1 ]] ;;
     activate) [[ $# == 2 ]] ;;
     recover) [[ $# == 3 && ! -e current ]] ;;
-    *) echo "Use init, activate VERSION, invite EMAIL, status, backup, snapshots or recover VERSION SNAPSHOT." >&2; exit 2 ;;
+    *) echo "Use init, activate VERSION, invite EMAIL [--studio STUDIO], status, backup, snapshots or recover VERSION SNAPSHOT." >&2; exit 2 ;;
 esac
 
 # Download before interrupting the company. The active pointer only moves after verification.

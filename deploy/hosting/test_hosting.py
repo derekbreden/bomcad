@@ -4,11 +4,12 @@ from email.utils import formatdate
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import billing
 import desk
@@ -19,13 +20,13 @@ DOMAIN = "midwest.example.org"
 OWNER = "owner@example.org"
 
 
-def note(mid="order", reply=False):
+def note(mid="order", reply=False, sender="shari@example.org", subject="Bomcad · Sales & Orders · 2.1.1"):
     message = EmailMessage()
     message["To"] = desk.ADDRESS
-    message["From"] = "Shari <shari@example.org>"
+    message["From"] = sender
     message["Message-ID"] = f"<{mid}@example.org>"
     message["Date"] = formatdate(time.time() - (0 if reply else 7200))
-    message["Subject"] = "Bomcad · Sales & Orders · 2.1.1"
+    message["Subject"] = subject
     if reply:
         message["In-Reply-To"] = "<order@example.org>"
     message.set_content("Private record that belongs in email only")
@@ -107,6 +108,81 @@ class Hosting(unittest.TestCase):
         self.assertIn("2.1.1 → 2.2.0", html)
         self.assertNotIn("Private record", html)
         self.assertNotIn(b"Private record", (self.root / "desk.sqlite").read_bytes())
+
+    @patch.dict(os.environ, BOMCAD_DOMAIN=DOMAIN, BOMCAD_HOSTED_OWNER=OWNER)
+    def test_trial_starts_in_requested_studio_without_storing_access(self):
+        item = desk.receive(self.db, note(sender=OWNER, subject="Hosted Bomcad · Quotes"))
+        self.assertIn("https://bomcad.com/try/?studio=quotes", desk.render(self.db, self.root).read_text())
+
+        def operator(cmd, text):
+            self.assertEqual(cmd[-2], DOMAIN)
+            args = shlex.split(cmd[-1])
+            self.assertEqual(args[-4:], ["invite", OWNER, "--studio", "quotes"])
+            return workspace.invitation(self.root, args[-3], args[-1])
+
+        generic = f"https://{DOMAIN}/#access=join_example"
+        with patch.object(workspace, "hosted", return_value=generic):
+            self.assertEqual(workspace.invitation(self.root, OWNER), generic)
+            link = desk.invite(self.db, item, DOMAIN, operator=operator)
+            self.assertEqual(link, f"https://{DOMAIN}/?studio=quotes#access=join_example")
+        html = desk.render(self.db, self.root).read_text()
+        self.assertIn("Invitation created", html)
+        self.assertNotIn("join_example", html)
+        self.assertNotIn(b"join_example", (self.root / "desk.sqlite").read_bytes())
+        self.assertNotIn("First reply in", html)
+        desk.advance(self.db, item, "reply")
+        for action in ("ask", "confirm"):
+            with self.assertRaises(ValueError):
+                desk.advance(self.db, item, action)
+        desk.check_company(self.db, DOMAIN, public_status, private_status)
+        self.assertIn("Check the first job", desk.render(self.db, self.root).read_text())
+        desk.advance(self.db, item, "ask")
+        self.charge("checkout")
+        self.api.pay()
+        self.assertEqual(self.charge("sync"), "active")
+        html = desk.render(self.db, self.root).read_text()
+        self.assertIn("Waiting for customer", html)
+        self.assertIn("Test · active", html)
+        desk.advance(self.db, item, "confirm")
+        self.assertIn("Confirmed", desk.render(self.db, self.root).read_text())
+
+    @patch.dict(os.environ, BOMCAD_DOMAIN=DOMAIN, BOMCAD_HOSTED_OWNER=OWNER)
+    def test_invitation_requires_an_explicit_match(self):
+        operator = Mock()
+        wrong = desk.receive(self.db, note(subject="Hosted Bomcad · Quotes"))
+        item = desk.receive(self.db, note("trial", sender=OWNER, subject="Hosted Bomcad · <script>bad</script>"))
+        for number, host, studio in [(wrong, DOMAIN, "quotes"), (item, "other.example.org", "orders"),
+                                     (item, DOMAIN, None), (item, DOMAIN, "no such studio")]:
+            with self.assertRaises(ValueError):
+                desk.invite(self.db, number, host, studio, operator)
+        operator.assert_not_called()
+        with self.assertRaises(ValueError):
+            workspace.invitation(self.root, "unverified@example.org", "quotes")
+        operator.return_value = "https://other.example.org/?studio=orders#access=join_example"
+        with self.assertRaises(ValueError):
+            desk.invite(self.db, item, DOMAIN, "orders", operator)
+        html = desk.render(self.db, self.root).read_text()
+        self.assertNotIn("Invitation created", html)
+        self.assertNotIn("<script>", html)
+
+    def test_feedback_tracks_the_relevant_release_until_customer_confirms(self):
+        item = desk.receive(self.db, note(subject="Bomcad · Orders / Sales orders · 2.1.1"))
+        desk.advance(self.db, item, "reply")
+        desk.advance(self.db, item, "ship", "2.2.0", DOMAIN, release)
+        html = desk.render(self.db, self.root).read_text()
+        self.assertIn("https://bomcad.com/try/?studio=orders", html)
+        self.assertIn("/releases/tag/v2.2.0", html)
+        self.assertIn("Check delivery", html)
+        with self.assertRaises(ValueError):
+            desk.advance(self.db, item, "ask")
+        desk.check_company(self.db, DOMAIN, public_status, private_status)
+        desk.advance(self.db, item, "ask")
+        desk.advance(self.db, item, "ship", "2.2.0", fetch=release)
+        self.assertIn("Waiting for customer", desk.render(self.db, self.root).read_text())
+        self.assertEqual(item, desk.receive(self.db, note("received", True)))
+        self.assertIn("Reply waiting", desk.render(self.db, self.root).read_text())
+        desk.advance(self.db, item, "confirm")
+        self.assertIn("Confirmed", desk.render(self.db, self.root).read_text())
 
     def test_company_checkout(self):
         self.assertEqual(self.charge("checkout"), self.charge("checkout"))

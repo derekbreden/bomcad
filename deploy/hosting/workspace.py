@@ -15,6 +15,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+STUDIOS = {key.lower(): key for key in ("BOM", "CAD", "Books", "Work", "Inventory", "Orders", "Quotes")}
+
 
 def server_env():
     domain = os.environ["BOMCAD_DOMAIN"]
@@ -35,6 +37,21 @@ def run(program, *args, **kwargs):
 def hosted(directory, *args):
     return run(directory / "app/bomcad", "hosted", "--workspace", directory / "data", *args,
                env=server_env())
+
+
+def invitation(directory, email, studio=None):
+    if studio:
+        if studio not in STUDIOS:
+            raise ValueError("Choose a Bomcad studio")
+        if email.casefold() != os.environ["BOMCAD_HOSTED_OWNER"].casefold():
+            raise ValueError("Use the registered owner for the first workspace")
+    link = hosted(directory, "--invite", email)
+    if not studio:
+        return link
+    home = "https://" + os.environ["BOMCAD_DOMAIN"] + "/"
+    if not link.startswith(home + "#access="):
+        raise ValueError("Check the company address before inviting its owner")
+    return home + "?studio=" + studio + link[len(home):]
 
 
 def inventory(data):
@@ -172,7 +189,9 @@ def main():
     commands.add_parser("serve").add_argument("--port", type=int, default=3480)
     commands.add_parser("backup")
     commands.add_parser("status")
-    commands.add_parser("invite").add_argument("email")
+    invite = commands.add_parser("invite")
+    invite.add_argument("email")
+    invite.add_argument("--studio", choices=STUDIOS)
     args = parser.parse_args()
     root = Path.cwd()
     current = (root / "current").resolve()
@@ -186,7 +205,7 @@ def main():
             cmd = server_args(current, args.port)
             os.execve(cmd[0], cmd, server_env())
         elif args.command == "invite":
-            print(hosted(current, "--invite", args.email))
+            print(invitation(current, args.email, args.studio))
         elif args.command == "status":
             print(hosted(current))
         elif args.command == "backup":
