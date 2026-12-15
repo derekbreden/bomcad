@@ -58,7 +58,7 @@ targets:
       base:
         PRODUCT_NAME: Bomcad
         PRODUCT_BUNDLE_IDENTIFIER: com.bomcad.mac.app
-        MARKETING_VERSION: "2.2.6"
+        MARKETING_VERSION: "2.2.7"
         CURRENT_PROJECT_VERSION: "1"
         ARCHS: arm64
         ONLY_ACTIVE_ARCH: NO
@@ -143,7 +143,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: QuickLook/Thumbnail/Thumbnail.entitlements
         INFOPLIST_FILE: QuickLook/Thumbnail/Info.plist
         <<: &quicklook
-          MARKETING_VERSION: "2.2.6"
+          MARKETING_VERSION: "2.2.7"
           CURRENT_PROJECT_VERSION: "1"
           ARCHS: arm64
           ONLY_ACTIVE_ARCH: NO
