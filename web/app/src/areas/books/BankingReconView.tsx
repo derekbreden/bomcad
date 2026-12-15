@@ -2667,9 +2667,8 @@ export function BankingReconView() {
                 {showQuickEntry && (
                   <tr
                     data-testid="checkbook-quick-entry-row"
-                    style={{
-                      background: "var(--bg-subtle)",
-                    }}
+                    className="quick-entry-row"
+                    style={{ background: "var(--bg-subtle)" }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
@@ -2677,7 +2676,7 @@ export function BankingReconView() {
                       }
                     }}
                   >
-                    <td style={{ padding: "7px 6px 7px 8px", verticalAlign: "top" }}>
+                    <td className="quick-entry-date">
                       <input
                         type="date"
                         className="input num"
@@ -2696,7 +2695,7 @@ export function BankingReconView() {
                         }}
                       />
                     </td>
-                    <td style={{ padding: "7px 5px", verticalAlign: "top" }}>
+                    <td className="quick-entry-ref">
                       <input
                         className="input num"
                         style={{ width: "100%", height: 28, padding: "2px 6px", fontSize: 12 }}
@@ -2708,7 +2707,7 @@ export function BankingReconView() {
                         disabled={!caps.can_post_journal}
                       />
                     </td>
-                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
+                    <td>
                       <input
                         className="input"
                         style={{ width: "100%", height: 28, padding: "2px 8px", fontSize: 12.5 }}
@@ -2720,8 +2719,8 @@ export function BankingReconView() {
                         disabled={!caps.can_post_journal}
                       />
                     </td>
-                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <td>
+                      <div className="quick-entry-stack">
                         <select
                           className="select"
                           style={{
@@ -2768,8 +2767,8 @@ export function BankingReconView() {
                         />
                       </div>
                     </td>
-                    <td style={{ paddingTop: 7, paddingBottom: 7, verticalAlign: "top" }}>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <td>
+                      <div className="quick-entry-stack">
                         <input
                           className="input num"
                           style={{
@@ -2832,22 +2831,8 @@ export function BankingReconView() {
                         />
                       </div>
                     </td>
-                    <td
-                      className="align-right num"
-                      style={{
-                        paddingTop: 12,
-                        paddingBottom: 7,
-                        verticalAlign: "top",
-                        color: "var(--ink-faint)",
-                        fontSize: 12,
-                      }}
-                    >
-                      —
-                    </td>
-                    <td
-                      className="align-right"
-                      style={{ paddingTop: 7, paddingBottom: 7, paddingLeft: 2, paddingRight: 6, verticalAlign: "top" }}
-                    >
+                    <td className="align-right num quick-entry-balance">—</td>
+                    <td className="align-right quick-entry-post">
                       <button
                         type="button"
                         className="btn"
@@ -2928,7 +2913,7 @@ export function BankingReconView() {
                     return (
                       <tr
                         key={entry.id}
-                        className={isSelected ? "selected" : undefined}
+                        className={isSelected ? "register-entry selected" : "register-entry"}
                         style={{
                           cursor: "pointer",
                           opacity: entry.is_reversed ? 0.58 : 1,
@@ -2936,14 +2921,18 @@ export function BankingReconView() {
                         onClick={() => inspectRegisterEntry(entry)}
                       >
                         <td
-                          className="date-cell num"
+                          className="date-cell num register-date"
                           style={{ color: "var(--ink-secondary)" }}
                           title={entry.date}
                         >
                           {formatShortDate(entry.date, registerIncludeYear)}
                         </td>
                         <td
-                          className="num"
+                          className={
+                            displayRef === "—" && !entry.is_reversed && !entry.reverses_entry_id
+                              ? "num register-ref is-empty"
+                              : "num register-ref"
+                          }
                           style={{
                             color: displayRef === "—" ? "var(--ink-faint)" : "var(--ink-secondary)",
                             fontSize: "var(--fs-sm)",
@@ -2962,6 +2951,7 @@ export function BankingReconView() {
                           )}
                         </td>
                         <td
+                          className="register-payee"
                           style={{ minWidth: 0 }}
                           title={displayMemo ? `${rowPayee} — ${displayMemo}` : rowPayee}
                         >
@@ -2982,7 +2972,7 @@ export function BankingReconView() {
                             )}
                           </div>
                         </td>
-                        <td style={{ minWidth: 0 }} title={offsetTooltip}>
+                        <td className="register-category" style={{ minWidth: 0 }} title={offsetTooltip}>
                           <div style={{ color: "var(--ink-secondary)" }}>{primaryOffset}</div>
                           {splitSummaryNames && (
                             <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
@@ -2991,7 +2981,7 @@ export function BankingReconView() {
                           )}
                         </td>
                         <td
-                          className={`align-right money num ${isInflow ? "money-pos" : ""}`}
+                          className={`align-right money num register-amount${isInflow ? " money-pos" : ""}`}
                           style={{
                             whiteSpace: "nowrap",
                             fontWeight: 500,
@@ -3001,7 +2991,7 @@ export function BankingReconView() {
                           {formatSignedMoney(delta)}
                         </td>
                         <td
-                          className="align-right money num"
+                          className="align-right money num register-balance"
                           style={{
                             whiteSpace: "nowrap",
                             fontWeight: 400,
@@ -3013,11 +3003,7 @@ export function BankingReconView() {
                             ? formatMoney(entry.running_balance)
                             : "—"}
                         </td>
-                        <td
-                          className="align-right"
-                          style={{ paddingLeft: 2, paddingRight: 6 }}
-                          onClick={(e) => e.stopPropagation()}
-                        >
+                        <td className="align-right register-status" onClick={(e) => e.stopPropagation()}>
                           <div style={{ display: "inline-flex", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
                             {entry.is_reversed ? (
                               <span style={{ fontSize: 11, color: "var(--ink-faint)" }}>Void</span>

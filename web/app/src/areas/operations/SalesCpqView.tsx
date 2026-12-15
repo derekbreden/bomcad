@@ -5647,9 +5647,12 @@ export function SalesCpqView() {
                   {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
                 </strong>
                 {orderKpis.blockedCount > 0 && (
-                  <span style={{ color: "var(--err-ink)" }}>
-                    · {orderKpis.blockedCount} blocked
-                  </span>
+                  <>
+                    <span className="metric-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span style={{ color: "var(--err-ink)" }}>{orderKpis.blockedCount} blocked</span>
+                  </>
                 )}
               </div>
             )}
@@ -9742,7 +9745,7 @@ export function SalesCpqView() {
                               {q.convertedSoId ? ` · Order ${q.convertedSoId}` : ""}
                             </div>
                           </td>
-                          <td>
+                          <td data-label="Type">
                             <span
                               className={`badge ${
                                 q.source === "books_estimate"
@@ -9759,8 +9762,10 @@ export function SalesCpqView() {
                                   : "Standard Quote"}
                             </span>
                           </td>
-                          <td className="align-right mono money">{q.totalDisplay}</td>
-                          <td>
+                          <td className="align-right mono money" data-label="Value">
+                            {q.totalDisplay}
+                          </td>
+                          <td data-label="Status">
                             <span
                               className={`status-signal ${
                                 alreadyConverted || isAccepted

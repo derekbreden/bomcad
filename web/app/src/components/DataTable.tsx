@@ -169,10 +169,12 @@ export function DataTable<T extends object>({
                   >
                     {row.getVisibleCells().map((cell) => {
                       const meta = cell.column.columnDef.meta as { align?: "right" | "left" } | undefined;
+                      const header = cell.column.columnDef.header;
                       return (
                         <td
                           key={cell.id}
                           className={meta?.align === "right" ? "align-right num" : undefined}
+                          data-label={typeof header === "string" && header ? header : undefined}
                         >
                           {flexRender(cell.column.columnDef.cell, cell.getContext())}
                         </td>

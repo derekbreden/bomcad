@@ -1487,6 +1487,40 @@ textarea {
   min-width: 940px;
 }
 
+.checkbook-register .quick-entry-row td {
+  padding-top: 7px;
+  padding-bottom: 7px;
+  vertical-align: top;
+}
+
+.checkbook-register .quick-entry-row td.quick-entry-date {
+  padding-left: 8px;
+  padding-right: 6px;
+}
+
+.checkbook-register .quick-entry-row td.quick-entry-ref {
+  padding-left: 5px;
+  padding-right: 5px;
+}
+
+.checkbook-register .quick-entry-row td.quick-entry-balance {
+  padding-top: 12px;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+
+.checkbook-register .quick-entry-row td.quick-entry-post,
+.checkbook-register td.register-status {
+  padding-left: 2px;
+  padding-right: 6px;
+}
+
+.quick-entry-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 @media (max-width: 640px) {
   /* A list of records reads top to bottom on a phone: one record per block, its cells as lines. */
   .data-table.stack-on-phone {
@@ -1501,13 +1535,15 @@ textarea {
 
   .data-table.stack-on-phone,
   .data-table.stack-on-phone tbody,
-  .data-table.stack-on-phone tr,
   .data-table.stack-on-phone td {
     display: block;
     width: 100%;
   }
 
   .data-table.stack-on-phone tr {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
     height: auto;
     padding: 10px var(--card-pad);
     border-top: 1px solid var(--line-subtle);
@@ -1529,14 +1565,127 @@ textarea {
     display: none;
   }
 
+  /* The cell a record is known by leads its block. */
+  .data-table.stack-on-phone td.lead-on-phone {
+    order: -1;
+  }
+
+  /* A value carries the name of its column beside it. */
+  .data-table.stack-on-phone td[data-label] {
+    position: relative;
+    padding-left: 36%;
+    text-align: left;
+  }
+
+  .data-table.stack-on-phone td[data-label]::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    width: calc(36% - 12px);
+    padding-top: 1px;
+    font-family: var(--font-sans);
+    font-size: var(--fs-xs);
+    font-weight: 400;
+    color: var(--ink-muted);
+  }
+
+  /* A register line reads like a bank statement: who and how much, then what for and the
+     balance after it. */
+  .data-table.checkbook-register tr.register-entry {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "date ref . status"
+      "payee payee payee amount"
+      "category category category balance";
+    column-gap: 10px;
+    row-gap: 2px;
+    align-items: start;
+  }
+
+  .data-table.checkbook-register tr.register-entry td {
+    width: auto;
+    padding: 0;
+  }
+
+  .data-table.checkbook-register td.register-date {
+    grid-area: date;
+    font-size: var(--fs-xs);
+  }
+
+  .data-table.checkbook-register td.register-ref {
+    grid-area: ref;
+  }
+
+  .data-table.checkbook-register td.register-ref.is-empty {
+    display: none;
+  }
+
+  .data-table.checkbook-register td.register-payee {
+    grid-area: payee;
+  }
+
+  .data-table.checkbook-register td.register-category {
+    grid-area: category;
+    font-size: var(--fs-sm);
+  }
+
+  .data-table.checkbook-register td.register-amount {
+    grid-area: amount;
+    text-align: right;
+  }
+
+  .data-table.checkbook-register td.register-balance {
+    grid-area: balance;
+    text-align: right;
+    font-size: var(--fs-xs);
+  }
+
+  .data-table.checkbook-register td.register-balance::before {
+    content: "Balance ";
+    color: var(--ink-faint);
+  }
+
+  .data-table.checkbook-register td.register-status {
+    grid-area: status;
+    text-align: right;
+  }
+
+  /* Quick entry: the date and number side by side, then one field to a line. */
+  .data-table.checkbook-register tr.quick-entry-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px var(--card-pad);
+  }
+
+  .data-table.checkbook-register tr.quick-entry-row td {
+    width: auto;
+    padding: 0;
+  }
+
+  .data-table.checkbook-register tr.quick-entry-row td:nth-child(n + 3) {
+    grid-column: 1 / -1;
+  }
+
+  .data-table.checkbook-register tr.quick-entry-row td.quick-entry-balance {
+    display: none;
+  }
+
   .attention-item {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
-  /* A page's summary line wraps under its title rather than running off the screen. */
+  /* A page's summary line wraps under its title rather than running off the screen; a wrapped
+     line never starts with a separator. */
   .inline-metric {
     flex-wrap: wrap;
+    column-gap: 12px;
     white-space: normal;
+  }
+
+  .inline-metric .metric-sep {
+    display: none;
   }
 
   .attention-item .status-signal {

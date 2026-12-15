@@ -4689,13 +4689,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                             {po.id}
                           </td>
-                          <td>
+                          <td data-label="Supplier">
                             <div style={{ fontWeight: 600 }}>{vendorName}</div>
                             <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                               {po.vendor_id}
                             </div>
                           </td>
-                          <td>
+                          <td data-label="Lines">
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                               <span>
                                 {lines.length === 0
@@ -4714,7 +4714,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               {linkedCc && <span className="badge badge-neutral mono">CC {linkedCc}</span>}
                             </div>
                           </td>
-                          <td>
+                          <td data-label="Expected">
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                               <span className="mono date-cell" style={{ fontWeight: 600 }}>
                                 {displayDate}
@@ -4756,10 +4756,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               )}
                             </div>
                           </td>
-                          <td className="align-right money" style={{ fontWeight: 700 }}>
+                          <td className="align-right money" data-label="Total" style={{ fontWeight: 700 }}>
                             {formatMoney(poTotal, po.currency)}
                           </td>
-                          <td>
+                          <td data-label="Status">
                             <span className={`badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
                           </td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>

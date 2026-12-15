@@ -3615,12 +3615,16 @@ export function PlanningApsView() {
                 })(),
               ]
                 .filter(Boolean)
-                .map((node, idx) => (
-                  <span key={idx} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    {idx > 0 && <span aria-hidden="true">·</span>}
-                    {node}
-                  </span>
-                ))}
+                .flatMap((node, idx) =>
+                  idx > 0
+                    ? [
+                        <span key={`sep-${idx}`} className="metric-sep" aria-hidden="true">
+                          ·
+                        </span>,
+                        node,
+                      ]
+                    : [node],
+                )}
             </div>
           )}
         </div>
@@ -4683,8 +4687,14 @@ export function PlanningApsView() {
                                 </span>
                               </span>
                             </td>
-                            <td className="nowrap">{row.plantId}</td>
-                            <td style={{ minWidth: 0 }} title={partName ? `${row.partId} — ${partName}` : row.partId}>
+                            <td className="nowrap" data-label="Plant">
+                              {row.plantId}
+                            </td>
+                            <td
+                              className="lead-on-phone"
+                              style={{ minWidth: 0 }}
+                              title={partName ? `${row.partId} — ${partName}` : row.partId}
+                            >
                               <div
                                 className="mono"
                                 style={{
@@ -4710,16 +4720,16 @@ export function PlanningApsView() {
                                 </div>
                               )}
                             </td>
-                            <td className="nowrap cell-secondary" title={row.mrpController}>
+                            <td className="nowrap cell-secondary" data-label="Planner" title={row.mrpController}>
                               {formatPlannerGroup(row.mrpController)}
                             </td>
-                            <td className="align-right num">
+                            <td className="align-right num" data-label="On hand">
                               <div className="nowrap">{row.onHand} ea</div>
                               <div className="cell-muted nowrap" style={{ fontSize: 11 }}>
                                 Safety {row.safetyStock}
                               </div>
                             </td>
-                            <td className="align-right num">
+                            <td className="align-right num" data-label="Supply">
                               {row.daysOfSupply === null && row.receiptDaysOfSupply === null ? (
                                 <span className="cell-muted">—</span>
                               ) : (
@@ -4736,7 +4746,12 @@ export function PlanningApsView() {
                                 </>
                               )}
                             </td>
-                            <td className="align-right num" style={{ minWidth: 0 }} title={needPegSummary || undefined}>
+                            <td
+                              className="align-right num"
+                              data-label="Planned"
+                              style={{ minWidth: 0 }}
+                              title={needPegSummary || undefined}
+                            >
                               <div className="nowrap">
                                 {formatPlannedOrders(row.plannedOrdersCount, row.totalPlannedOrderQty)}
                               </div>
@@ -4973,7 +4988,7 @@ export function PlanningApsView() {
                                   </div>
                                 )}
                               </td>
-                              <td style={{ minWidth: 0 }}>
+                              <td data-label="Document" style={{ minWidth: 0 }}>
                                 <div
                                   className={docDisplay.isCode ? "mono" : "num"}
                                   style={{
@@ -5024,14 +5039,16 @@ export function PlanningApsView() {
                                   {humanMessage}
                                 </div>
                               </td>
-                              <td className="num date-cell">
+                              <td className="num date-cell" data-label="Date">
                                 {formatShortDate(exc.date)}
                                 {displayTargetDate && displayTargetDate !== exc.date
                                   ? ` → ${formatShortDate(displayTargetDate)}`
                                   : ""}
                               </td>
-                              <td className="align-right num nowrap">{exc.qty}</td>
-                              <td>
+                              <td className="align-right num nowrap" data-label="Qty">
+                                {exc.qty}
+                              </td>
+                              <td data-label="Status">
                                 <select
                                   className="select inline-select"
                                   aria-label={`Triage ${exc.referenceId}`}

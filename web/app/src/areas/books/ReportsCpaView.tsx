@@ -3371,14 +3371,18 @@ export function ReportsCpaView() {
                       {formatMoney(scheduleFModel.grossFarmIncomeLine9)}
                     </strong>
                   </span>
-                  <span aria-hidden="true">·</span>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
                   <span>
                     Expenses{" "}
                     <strong style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
                       {formatMoney(scheduleFModel.totalFarmExpensesLine33)}
                     </strong>
                   </span>
-                  <span aria-hidden="true">·</span>
+                  <span className="metric-sep" aria-hidden="true">
+                    ·
+                  </span>
                   <span>
                     Net profit{" "}
                     <strong
