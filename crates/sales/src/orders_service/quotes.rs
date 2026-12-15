@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_docs_pdf::{
-    PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing,
-    render_quote_pdf,
+    PartyAddress, QtyBreakTier as PdfQtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc,
+    QuotePricing, render_quote_pdf,
 };
 use bomcad_erp_core::{
     Authorizer, CompanyCode, CustomerId, ErpError, EventEnvelope, EventFilter, EventStore,
@@ -1344,6 +1344,7 @@ pub fn render_quote_pdf_bytes(
     };
 
     let doc = QuotePdfDoc {
+        kind: QuoteKind::Quotation,
         quote_number: quote.id.clone(),
         quote_date: quote.quote_date,
         valid_until: quote.valid_until,

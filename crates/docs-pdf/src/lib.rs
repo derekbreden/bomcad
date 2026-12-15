@@ -90,7 +90,9 @@ pub use po_doc::{
 pub use quality_reports::{
     render_capa_8d_pdf, render_ncr_report_pdf, Capa8dReportPdfDoc, NcrReportPdfDoc,
 };
-pub use quote::{render_quote_pdf, QtyBreakTier, QuoteLineItem, QuotePdfDoc, QuotePricing};
+pub use quote::{
+    render_quote_pdf, QtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc, QuotePricing,
+};
 pub use sales_order_ack::{
     render_sales_order_ack_pdf, AckStatus, SalesOrderAckDoc, SalesOrderAckLine, ShipmentHold,
 };

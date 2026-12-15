@@ -6,14 +6,19 @@
 //! [`is_live_payment_url`].
 
 use bomcad_docs_pdf::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
-    format_amount, format_unit_price,
+    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PartyAddress, PdfDocument,
+    QtyBreakTier, QuoteKind, QuoteLineItem, QuotePdfDoc, QuotePricing, TableColumn, TableRow,
+    format_amount, format_unit_price, render_quote_pdf,
 };
 use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use crate::builds_sales::{BooksInvoice, BooksShipment, list_customer_invoices, list_shipments};
+use crate::builds_sales::{
+    BooksInvoice, BooksShipment, EstimateMode, InvoiceLineV2, list_customer_invoices,
+    list_estimates, list_shipments,
+};
+use crate::crm_service::list_service_customers;
 use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
 
@@ -190,6 +195,100 @@ fn render_invoice_pdf(
         }
     };
     render_invoice(ws, inv)
+}
+
+/// Prints a customer estimate as the record holds it: its lines or quantity options, its
+/// estimated tax, and the customer's contact details and terms when Books has the customer on file.
+pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<Vec<u8>> {
+    let est = list_estimates(ws)?
+        .into_iter()
+        .find(|e| e.estimate_id == estimate_id.trim())
+        .ok_or_else(|| ErpError::NotFound(format!("estimate '{estimate_id}' not found")))?;
+    let customer = list_service_customers(ws)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.customer_id == est.customer_id);
+
+    let lines: Vec<InvoiceLineV2> = if est.line_details.is_empty() {
+        est.lines.iter().cloned().map(Into::into).collect()
+    } else {
+        est.line_details.clone()
+    };
+    let part_code = |l: &InvoiceLineV2| Some(l.part_id.trim().to_string()).filter(|p| !p.is_empty());
+    let pricing = match est.mode {
+        EstimateMode::Standard => QuotePricing::LineItems {
+            lines: lines
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| QuoteLineItem {
+                    line_no: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                    item_code: part_code(l),
+                    description: l.description.clone(),
+                    quantity: l.quantity,
+                    unit: String::new(),
+                    unit_price: l.unit_price,
+                    taxable: false,
+                })
+                .collect(),
+            tax_rate_pct: None,
+            tax_amount: est.estimated_tax,
+            discount_amount: Decimal::ZERO,
+        },
+        EstimateMode::QtyBreaks => QuotePricing::QtyBreakMatrix {
+            part_number: lines.first().and_then(part_code),
+            part_description: lines.first().map(|l| l.description.clone()).unwrap_or_default(),
+            revision: None,
+            material_spec: None,
+            finish_spec: None,
+            setup_nre_amount: None,
+            setup_nre_note: None,
+            tiers: est
+                .option_totals
+                .iter()
+                .map(|o| QtyBreakTier {
+                    quantity: o.quantity,
+                    unit_price: o.unit_price,
+                    setup_nre_fee: Decimal::ZERO,
+                    lead_time: None,
+                    notes: Some(o.option_label.clone()).filter(|l| !l.trim().is_empty()),
+                })
+                .collect(),
+        },
+    };
+
+    let doc = QuotePdfDoc {
+        kind: QuoteKind::Estimate,
+        quote_number: est.estimate_id.clone(),
+        quote_date: est.date,
+        valid_until: Some(est.valid_until),
+        currency: ws.currency(),
+        branding: company_branding_from_workspace(ws),
+        customer: PartyAddress {
+            name: est.customer_name.clone(),
+            attention: None,
+            street: String::new(),
+            city: String::new(),
+            state: String::new(),
+            postal_code: String::new(),
+            country_iso2: String::new(),
+            tax_id: None,
+            email: customer.as_ref().and_then(|c| c.email.clone()),
+            phone: customer.as_ref().and_then(|c| c.phone.clone()),
+        },
+        service_or_property_address: None,
+        project_title: None,
+        payment_terms: customer
+            .as_ref()
+            .map(|c| c.payment_terms_days)
+            .filter(|days| *days > 0)
+            .map(|days| format!("Net {days}")),
+        pricing,
+        scope_notes: Vec::new(),
+        terms_and_conditions: Vec::new(),
+        include_acceptance_signature: true,
+        page_size_a4: false,
+    };
+    render_quote_pdf(&doc).map_err(|e| ErpError::Storage(format!("estimate PDF error: {e}")))
 }
 
 fn invoice_at(
@@ -458,8 +557,9 @@ mod tests {
 
     use super::*;
     use crate::builds_sales::{
-        CreateInvoiceRequest, CreateInvoiceV2Request, InvoiceLineInput, PaymentLinkRequest,
-        create_customer_invoice, create_payment_link,
+        CreateEstimateV2Request, CreateInvoiceRequest, CreateInvoiceV2Request, EstimateMode,
+        InvoiceLineInput, PaymentLinkRequest, create_customer_invoice, create_estimate,
+        create_payment_link,
     };
     use crate::types::ActionSignOff;
     use crate::vault::CreateCompanyRequest;
@@ -637,4 +737,57 @@ mod tests {
         );
         assert!(live_text.contains("Pay Online: https://pay.heartlandprecision.com/inv/INV-2026-501"));
     }
+    #[test]
+    fn an_estimate_prints_as_an_estimate_from_its_record() {
+        let tmp = TempDir::new().unwrap();
+        let ws = BooksWorkspace::create_blank(
+            tmp.path().join("vault"),
+            CreateCompanyRequest {
+                company_code: "SPX".into(),
+                legal_name: "Sparkline Exterior Services LLC".into(),
+                currency: Currency::USD,
+                fiscal_year_start_month: 1,
+                linked_cad_project: None,
+                tax_id: None,
+                street: Some("640 Meadowbrook Yard Dr".into()),
+                city: Some("Madison".into()),
+                state: Some("WI".into()),
+                postal_code: Some("53711".into()),
+                country_iso2: "US".into(),
+            },
+        )
+        .unwrap();
+        create_estimate(
+            &ws,
+            CreateEstimateV2Request {
+                estimate_id: "EST-1042".into(),
+                date: nd(2026, 4, 2),
+                valid_until: Some(nd(2026, 5, 2)),
+                customer_id: "CUST-OAKRIDGE".into(),
+                customer_name: "Oakridge Dental Plaza".into(),
+                mode: EstimateMode::Standard,
+                lines: vec![InvoiceLineInput {
+                    part_id: String::new(),
+                    description: "Spring hardwood mulch refresh (8 cu yd)".into(),
+                    quantity: dec("1"),
+                    unit_price: dec("1280.00"),
+                    is_service: true,
+                }
+                .into()],
+                estimated_tax: Some(dec("0.00")),
+                sign_off: ActionSignOff::owner_confirmed("dana"),
+            },
+        )
+        .unwrap();
+
+        let text = extract_pdf_text(&render_estimate_pdf(&ws, "EST-1042").expect("render estimate"));
+        assert!(text.contains("ESTIMATE"), "{text}");
+        assert!(!text.contains("QUOTATION"), "{text}");
+        assert!(text.contains("EST-1042"), "{text}");
+        assert!(text.contains("Oakridge Dental Plaza"), "{text}");
+        assert!(text.contains("1,280.00"), "{text}");
+        assert!(text.contains("This estimate is valid through 2026-05-02"), "{text}");
+        assert!(render_estimate_pdf(&ws, "EST-MISSING").is_err());
+    }
+
 }

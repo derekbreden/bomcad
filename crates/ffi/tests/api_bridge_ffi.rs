@@ -149,43 +149,16 @@ fn api_bridge_enforces_fail_closed_auth_and_dispatches_json_pdf_and_zip() {
     assert_eq!(tenants.len(), 1, "{listed_json}");
     assert_eq!(tenants[0]["slug"], "acme-shop");
 
-    // 5. Binary PDF download over base64: white-label quote PDF.
+    // 5. Binary PDF download over base64: the check printer's VOID alignment specimen.
     let pdf_resp = call(
         engine,
         json!({
             "op": "api.request",
             "data_dir": data_dir,
             "method": "POST",
-            "path": "/api/tenants/acme-shop/docs/quote",
+            "path": "/api/tenants/acme-shop/docs/checks/alignment-test",
             "use_local_owner": true,
-            "body": json!({
-                "quote_number": "QT-2026-001",
-                "quote_date": "2026-06-15",
-                "valid_until": "2026-07-15",
-                "currency": "USD",
-                "customer": {
-                    "name": "Northstar Hydraulics",
-                    "street": "410 Industrial Pkwy",
-                    "city": "Minneapolis",
-                    "state": "MN",
-                    "postal_code": "55401",
-                    "country_iso2": "US"
-                },
-                "pricing": {
-                    "mode": "line_items",
-                    "lines": [
-                        {
-                            "line_no": 1,
-                            "item_code": "PM-0003",
-                            "description": "CNC Machined Pump Bracket",
-                            "quantity": "10",
-                            "unit": "EA",
-                            "unit_price": "42.50",
-                            "taxable": false
-                        }
-                    ]
-                }
-            }).to_string()
+            "body": json!({ "offset_x_mm": 1.0 }).to_string()
         }),
     );
     assert_eq!(pdf_resp["result"]["status"], 200, "{pdf_resp}");

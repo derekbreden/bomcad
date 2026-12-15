@@ -176,24 +176,6 @@ pub(crate) fn company_branding_from_master(
     })
 }
 
-pub(crate) fn inject_default_branding(
-    payload: &mut Value,
-    db: &TenantDb,
-    company: &CompanyCode,
-) -> DocsResult<()> {
-    if let Some(obj) = payload.as_object_mut()
-        && !obj.contains_key("branding")
-    {
-        let branding = company_branding_from_master(db, company)?;
-        obj.insert(
-            "branding".to_string(),
-            serde_json::to_value(branding)
-                .map_err(|e| DocsError::Validation(format!("serializing branding: {e}")))?,
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn party_from_branding(b: &CompanyBranding) -> PartyAddress {
     PartyAddress {
         name: b.legal_name.clone(),

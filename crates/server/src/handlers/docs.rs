@@ -1,8 +1,8 @@
 use axum::http::{HeaderName, StatusCode};
 use bomcad_docs::commercial::{
     BankReconciliationPdfRequest, BatchVoucherCheckPdfRequest, CheckAlignmentTestRequest,
-    render_bank_reconciliation, render_books_check_by_id, render_check,
-    render_check_alignment_test, render_checks_batch, render_quote,
+    render_bank_reconciliation, render_books_check_by_id, render_books_estimate_by_id,
+    render_check_alignment_test, render_checks_batch,
 };
 use bomcad_docs::compliance::{
     render_work_order_cert_packet, render_work_order_coc, render_work_order_fai,
@@ -149,28 +149,11 @@ impl ApiSchema for PurchaseOrderPdfRequest {
     }
 }
 
-pub async fn post_quote(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<JsonValue>,
-) -> Result<BinaryReply, ApiError> {
-    with_docs_caller(&ctx, |caller| render_quote(&ctx.db, caller, body))
-}
-
 pub async fn post_traveler(
     ctx: TenantContext,
     JsonBody(body): JsonBody<TravelerPdfRequest>,
 ) -> Result<BinaryReply, ApiError> {
     with_docs_caller(&ctx, |caller| render_traveler(&ctx.db, caller, body))
-}
-
-pub async fn post_check(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<JsonValue>,
-) -> Result<BinaryReply, ApiError> {
-    let tenant_dir = ctx.tenant_dir()?;
-    with_docs_caller(&ctx, |caller| {
-        render_check(&ctx.db, &tenant_dir, caller, body)
-    })
 }
 
 pub async fn post_checks_batch(
@@ -221,6 +204,17 @@ pub async fn get_books_check_pdf(
     let tenant_dir = ctx.tenant_dir()?;
     with_docs_caller(&ctx, |caller| {
         render_books_check_by_id(&ctx.db, &tenant_dir, caller, &path.id, &query)
+    })
+}
+
+pub async fn get_books_estimate_pdf(
+    ctx: TenantContext,
+    PathParams(path): PathParams<DocumentIdPath>,
+    QueryParams(query): QueryParams<HydratedPdfQuery>,
+) -> Result<BinaryReply, ApiError> {
+    let tenant_dir = ctx.tenant_dir()?;
+    with_docs_caller(&ctx, |caller| {
+        render_books_estimate_by_id(&ctx.db, &tenant_dir, caller, &path.id, &query)
     })
 }
 

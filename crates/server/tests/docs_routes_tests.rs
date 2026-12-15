@@ -63,14 +63,13 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
 
     // Confirm every PDF route is emitted into the generated OpenAPI contract.
     for path in [
-        "/api/tenants/{tenant}/docs/quote",
         "/api/tenants/{tenant}/docs/traveler",
-        "/api/tenants/{tenant}/docs/check",
         "/api/tenants/{tenant}/docs/checks/batch",
         "/api/tenants/{tenant}/docs/checks/alignment-test",
         "/api/tenants/{tenant}/docs/purchase-order",
         "/api/tenants/{tenant}/docs/bank-reconciliation",
         "/api/tenants/{tenant}/books/checks/{id}/pdf",
+        "/api/tenants/{tenant}/books/estimates/{id}/pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/fai.pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/coc.pdf",
@@ -92,6 +91,8 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         "/api/tenants/{tenant}/docs/coc",
         "/api/tenants/{tenant}/docs/cert-packet",
         "/api/tenants/{tenant}/docs/pick-list",
+        "/api/tenants/{tenant}/docs/quote",
+        "/api/tenants/{tenant}/docs/check",
     ] {
         assert!(spec["paths"].get(path).is_none(), "unexpected route '{path}'");
     }
@@ -471,49 +472,8 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         &unauth_body,
     );
 
-    // 2. POST /docs/quote (branding auto-injected from master company).
-    let (st, hdrs, quote_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/quote",
-            None,
-            Some(&aud_cookie),
-            Some(json!({
-                "quote_number": "QT-2026-01",
-                "quote_date": "2026-04-10",
-                "valid_until": "2026-05-10",
-                "currency": "USD",
-                "customer": {
-                    "name": "Orbital Propulsion Systems",
-                    "street": "900 Launch Blvd",
-                    "city": "Huntsville",
-                    "state": "AL",
-                    "postal_code": "35801",
-                    "country_iso2": "US"
-                },
-                "pricing": {
-                    "mode": "line_items",
-                    "lines": [{
-                        "line_no": 1,
-                        "item_code": "IMP-AERO-9",
-                        "description": "Machined Titanium Impeller",
-                        "quantity": "2",
-                        "unit": "ea",
-                        "unit_price": "1250.00",
-                        "taxable": false
-                    }],
-                    "tax_amount": "0.00",
-                    "discount_amount": "0.00"
-                }
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &quote_pdf, "POST /docs/quote");
-
-    // 4. Write a real Books check, then verify POST /docs/check, POST /docs/checks/batch,
-    //    GET /books/checks/{id}/pdf, and POST /docs/bank-reconciliation.
+    // 2. Write a real Books check, then verify POST /docs/checks/batch, the VOID alignment
+    //    specimen, GET /books/checks/{id}/pdf, and POST /docs/bank-reconciliation.
     let (st, _, chk_resp) = send_json(
         &router,
         json_req(
@@ -544,23 +504,6 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
         .expect("check_id")
         .to_string();
 
-    let (st, hdrs, chk_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/check",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "company": "MP01",
-                "check_id": check_id,
-                "preprinted_stock": false
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &chk_pdf, "POST /docs/check");
-
     let (st, hdrs, batch_chk_pdf) = send(
         &router,
         json_req(
@@ -589,6 +532,45 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     )
     .await;
     assert_valid_inline_pdf(st, &hdrs, &align_pdf, "POST /docs/checks/alignment-test");
+
+    let (st, _, est_resp) = send_json(
+        &router,
+        json_req(
+            Method::POST,
+            "/api/tenants/docs-mfg/books/op/books.estimates.create",
+            Some(&owner_auth),
+            None,
+            Some(json!({
+                "company": "MP01",
+                "estimate_id": "EST-2026-07",
+                "date": "2026-04-11",
+                "valid_until": "2026-05-11",
+                "customer_id": "CUST-ORB",
+                "customer_name": "Orbital Propulsion Systems",
+                "lines": [{
+                    "part_id": "IMP-AERO-9",
+                    "description": "Machined Titanium Impeller",
+                    "quantity": "2",
+                    "unit_price": "1250.00"
+                }],
+                "sign_off": { "confirmed": true }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{est_resp}");
+    let (st, hdrs, est_pdf) = send(
+        &router,
+        json_req(
+            Method::GET,
+            "/api/tenants/docs-mfg/books/estimates/EST-2026-07/pdf?company=MP01",
+            None,
+            Some(&aud_cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_valid_inline_pdf(st, &hdrs, &est_pdf, "GET /books/estimates/{id}/pdf");
 
     let (st, hdrs, get_chk_pdf) = send(
         &router,
@@ -645,14 +627,14 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     let vault_dir = tenant_dir.join("files");
     std::fs::create_dir_all(&vault_dir).unwrap();
     let sample_pdf_path = vault_dir.join("drw-ti-bar.pdf");
-    std::fs::write(&sample_pdf_path, &quote_pdf).unwrap();
+    std::fs::write(&sample_pdf_path, &align_pdf).unwrap();
     let tdb = TenantDb::open(tenant_dir.join("workspace.sqlite")).unwrap();
     tdb.insert_tenant_file(&TenantFileRow {
         file_id: "FILE-DRW-UNREL".into(),
         company: CompanyCode::new("MP01"),
         filename: "TI-BAR-100-drawing-revB.pdf".into(),
         mime_type: "application/pdf".into(),
-        size_bytes: quote_pdf.len() as u64,
+        size_bytes: align_pdf.len() as u64,
         sha256: "a".repeat(64),
         storage_rel_path: "files/drw-ti-bar.pdf".into(),
         linked_entity_kind: Some("drawing".into()),

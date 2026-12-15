@@ -6522,6 +6522,87 @@ paths:
         kind: tenant
         permissions:
           - read_all
+  /api/tenants/{tenant}/books/estimates/{id}/pdf:
+    get:
+      operationId: get_books_estimate_pdf
+      parameters:
+        - in: path
+          name: tenant
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: company
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: internal_draft_preview
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: include_drawings
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: preprinted_stock
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: stock
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: draw_form_guides
+          required: false
+          schema:
+            type: boolean
+        - in: query
+          name: offset_x_mm
+          required: false
+          schema:
+            format: double
+            type: number
+        - in: query
+          name: offset_y_mm
+          required: false
+          schema:
+            format: double
+            type: number
+      responses:
+        "200":
+          content:
+            "*/*":
+              schema:
+                format: binary
+                type: string
+          description: Success
+        default:
+          content:
+            "application/json":
+              schema:
+                $ref: "#/components/schemas/ApiErrorEnvelope"
+          description: Canonical error envelope
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      summary: Render a Books estimate PDF from its record
+      tags:
+        - docs
+      x-bomcad-access:
+        allow_agent: true
+        kind: tenant
+        permissions:
+          - read_all
   /api/tenants/{tenant}/books/op/{op}:
     post:
       operationId: execute_books_op
@@ -9051,45 +9132,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/docs/check:
-    post:
-      operationId: render_check_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render a single voucher check PDF
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
   /api/tenants/{tenant}/docs/checks/alignment-test:
     post:
       operationId: render_check_alignment_test_pdf
@@ -9203,45 +9245,6 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Render a vendor purchase order PDF with optional released PDM drawings
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/docs/quote:
-    post:
-      operationId: render_quote_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render a white-label sales quotation PDF
       tags:
         - docs
       x-bomcad-access:

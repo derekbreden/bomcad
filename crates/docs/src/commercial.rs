@@ -1,4 +1,4 @@
-//! Quotes, voucher checks, and bank reconciliation PDFs.
+//! Voucher checks and bank reconciliation PDFs.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -8,24 +8,23 @@ use bomcad_books::finance_service::open_books_workspace;
 use bomcad_books::{
     BooksWorkspace, PaperReconcileHistoryRequest, PaperReconcileStatusRequest,
     ReconcileStatusRequest, build_voucher_check_doc, company_branding_from_workspace,
+    render_estimate_pdf,
     de_opt_decimal_flex, list_accounts, list_checks, list_receipts, list_statement_lines,
     list_vendor_bills, paper_reconcile_history, paper_reconcile_status, reconciliation_status,
 };
 use bomcad_docs_pdf::{
-    BankReconPdfDoc, CheckStubLine, QuotePdfDoc, ReconLineItem, VoucherCheckDoc,
-    VoucherCheckRenderOptions, render_bank_recon_pdf, render_quote_pdf,
-    render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options,
+    BankReconPdfDoc, CheckStubLine, ReconLineItem, VoucherCheckDoc, VoucherCheckRenderOptions,
+    render_bank_recon_pdf, render_voucher_check_batch_pdf, render_voucher_check_pdf_with_options,
 };
-use bomcad_erp_core::{AccountType, CompanyBranding, Currency};
+use bomcad_erp_core::{AccountType, Currency};
 use bomcad_platform_db::TenantDb;
 use chrono::{Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::{
     DocsCaller, DocsError, DocsResult, HydratedPdfQuery, PdfArtifact, company_branding_from_master,
-    inject_default_branding, pdf_artifact, resolve_and_enforce_read,
+    pdf_artifact, resolve_and_enforce_read,
     resolve_department_display_name,
 };
 
@@ -99,102 +98,6 @@ fn enrich_voucher_check_account_names(
                 .or_insert(acct.name);
         }
     }
-}
-
-pub fn render_quote(
-    db: &TenantDb,
-    caller: DocsCaller<'_>,
-    mut payload: Value,
-) -> DocsResult<PdfArtifact> {
-    let req_co = payload
-        .get("company")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let company = resolve_and_enforce_read(db, caller, req_co.as_deref())?;
-    inject_default_branding(&mut payload, db, &company)?;
-    let doc: QuotePdfDoc = serde_json::from_value(payload)
-        .map_err(|e| DocsError::Validation(format!("invalid QuotePdfDoc payload: {e}")))?;
-    let bytes = render_quote_pdf(&doc)
-        .map_err(|e| DocsError::Validation(format!("quote PDF rendering failed: {e}")))?;
-    Ok(pdf_artifact(bytes, &format!("quote-{}", doc.quote_number)))
-}
-
-pub fn render_check(
-    db: &Arc<TenantDb>,
-    tenant_dir: &Path,
-    caller: DocsCaller<'_>,
-    mut payload: Value,
-) -> DocsResult<PdfArtifact> {
-    let req_co = payload
-        .get("company")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let company = resolve_and_enforce_read(db, caller, req_co.as_deref())?;
-
-    let preprinted_opt = payload.get("preprinted_stock").and_then(Value::as_bool);
-    let draw_guides_opt = payload.get("draw_form_guides").and_then(Value::as_bool);
-    let mut opts = VoucherCheckRenderOptions {
-        offset_x_mm: payload
-            .get("offset_x_mm")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        offset_y_mm: payload
-            .get("offset_y_mm")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        bank_address_lines: payload
-            .get("bank_address_lines")
-            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-            .unwrap_or_default(),
-        account_names: payload
-            .get("account_names")
-            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
-            .unwrap_or_default(),
-    };
-
-    if let Some(check_id) = payload
-        .get("check_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let ws = open_books_workspace(db, tenant_dir, &company)?;
-        let mut doc = build_voucher_check_doc(&ws, check_id)?;
-        if let Some(branding_val) = payload.get("branding") {
-            let branding: CompanyBranding = serde_json::from_value(branding_val.clone())
-                .map_err(|e| DocsError::Validation(format!("invalid branding override: {e}")))?;
-            doc.branding = branding;
-        } else if doc.branding.legal_name.trim().is_empty() {
-            doc.branding = company_branding_from_master(db, &company)?;
-        }
-        if let Some(preprinted) = preprinted_opt {
-            doc.draw_form_guides = !preprinted;
-        }
-        if let Some(draw_guides) = draw_guides_opt {
-            doc.draw_form_guides = draw_guides;
-        }
-        enrich_voucher_check_account_names(&ws, doc.date, &mut opts.account_names);
-        let bytes = render_voucher_check_pdf_with_options(&doc, &opts).map_err(|e| {
-            DocsError::Validation(format!("voucher check PDF rendering failed: {e}"))
-        })?;
-        return Ok(pdf_artifact(bytes, &format!("check-{}", doc.check_number)));
-    }
-
-    inject_default_branding(&mut payload, db, &company)?;
-    let mut doc: VoucherCheckDoc = serde_json::from_value(payload)
-        .map_err(|e| DocsError::Validation(format!("invalid VoucherCheckDoc payload: {e}")))?;
-    if let Some(preprinted) = preprinted_opt {
-        doc.draw_form_guides = !preprinted;
-    }
-    if let Some(draw_guides) = draw_guides_opt {
-        doc.draw_form_guides = draw_guides;
-    }
-    if let Ok(ws) = open_books_workspace(db, tenant_dir, &company) {
-        enrich_voucher_check_account_names(&ws, doc.date, &mut opts.account_names);
-    }
-    let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
-        .map_err(|e| DocsError::Validation(format!("voucher check PDF rendering failed: {e}")))?;
-    Ok(pdf_artifact(bytes, &format!("check-{}", doc.check_number)))
 }
 
 pub fn render_checks_batch(
@@ -344,6 +247,20 @@ pub fn render_books_check_by_id(
     let bytes = render_voucher_check_pdf_with_options(&doc, &opts)
         .map_err(|e| DocsError::Validation(format!("voucher check PDF rendering failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("check-{}", doc.check_number)))
+}
+
+/// Prints a Books estimate from its record.
+pub fn render_books_estimate_by_id(
+    db: &Arc<TenantDb>,
+    tenant_dir: &Path,
+    caller: DocsCaller<'_>,
+    estimate_id: &str,
+    query: &HydratedPdfQuery,
+) -> DocsResult<PdfArtifact> {
+    let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
+    let ws = open_books_workspace(db, tenant_dir, &company)?;
+    let bytes = render_estimate_pdf(&ws, estimate_id)?;
+    Ok(pdf_artifact(bytes, &format!("estimate-{}", estimate_id.trim())))
 }
 
 pub fn render_bank_reconciliation(

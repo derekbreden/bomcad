@@ -18,8 +18,8 @@ use crate::{
     resolved_quality_standard_badge, validate_coc_doc, As9102Characteristic, As9102FaiDoc,
     As9102Form1, As9102Form2, As9102MaterialRecord, As9102SpecialProcessRecord, BankReconPdfDoc,
     CertificateOfConformanceData, CheckStubLine, HandlingUnit, MicrLine, PackingSlipData,
-    PackingSlipLine, PartyAddress, PdfError, QaSignOff, QtyBreakTier, QuoteLineItem, QuotePdfDoc,
-    QuotePricing, ReconLineItem, VoucherCheckDoc,
+    PackingSlipLine, PartyAddress, PdfError, QaSignOff, QtyBreakTier, QuoteKind, QuoteLineItem,
+    QuotePdfDoc, QuotePricing, ReconLineItem, VoucherCheckDoc,
 };
 
 fn d(s: &str) -> Decimal {
@@ -138,6 +138,7 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
     devon_brand.show_barcode = false;
 
     let quote = QuotePdfDoc {
+        kind: QuoteKind::Quotation,
         quote_number: "EST-2026-104".into(),
         quote_date: nd(2026, 4, 10),
         valid_until: Some(nd(2026, 5, 10)),
@@ -204,6 +205,7 @@ fn white_label_service_quote_has_no_bomcad_erp_stamp_and_no_default_barcode() {
 fn cnc_qty_break_matrix_quote_never_sums_mutually_exclusive_tiers() {
     let owen_brand = sample_branding("Heartland Precision CNC LLC");
     let quote = QuotePdfDoc {
+        kind: QuoteKind::Quotation,
         quote_number: "Q-2026-4410".into(),
         quote_date: nd(2026, 5, 1),
         valid_until: Some(nd(2026, 5, 31)),
@@ -907,6 +909,7 @@ fn opt_in_barcode_renders_only_when_branding_show_barcode_is_true() {
     let mut brand = sample_branding("Timberline Service Co.");
     brand.show_barcode = true;
     let quote = QuotePdfDoc {
+        kind: QuoteKind::Quotation,
         quote_number: "Q-BC-101".into(),
         quote_date: nd(2026, 4, 1),
         valid_until: Some(nd(2026, 5, 1)),

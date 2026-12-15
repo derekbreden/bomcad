@@ -101,9 +101,38 @@ pub enum QuotePricing {
     },
 }
 
+/// What the priced offer is in the record it prints from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteKind {
+    /// A sales quote.
+    #[default]
+    Quotation,
+    /// A Books estimate.
+    Estimate,
+}
+
+impl QuoteKind {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Quotation => "QUOTATION",
+            Self::Estimate => "ESTIMATE",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Quotation => "Quote",
+            Self::Estimate => "Estimate",
+        }
+    }
+}
+
 /// Complete white-label Quote / Estimate PDF payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotePdfDoc {
+    #[serde(default)]
+    pub kind: QuoteKind,
     pub quote_number: String,
     pub quote_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,17 +215,29 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     };
 
     let mut meta = DocumentMeta::from_branding(
-        format!("Quote {} — {}", data.quote_number, data.branding.legal_name),
+        format!("{} {} — {}", data.kind.noun(), data.quote_number, data.branding.legal_name),
         match data.valid_until {
             Some(day) => format!(
-                "{} · Quote {} · Valid Until {day}",
-                data.branding.legal_name, data.quote_number
+                "{} · {} {} · Valid Until {day}",
+                data.branding.legal_name,
+                data.kind.noun(),
+                data.quote_number
             ),
-            None => format!("{} · Quote {}", data.branding.legal_name, data.quote_number),
+            None => format!(
+                "{} · {} {}",
+                data.branding.legal_name,
+                data.kind.noun(),
+                data.quote_number
+            ),
         },
         &data.branding,
     );
-    meta.subject = format!("Quotation {} for {}", data.quote_number, data.customer.name);
+    meta.subject = format!(
+        "{} {} for {}",
+        data.kind.noun(),
+        data.quote_number,
+        data.customer.name
+    );
 
     let mut doc = PdfDocument::new(page_size, meta);
 
@@ -216,14 +257,18 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
     };
 
     doc.draw_header_banner(
-        "QUOTATION",
+        data.kind.heading(),
         &data.quote_number,
         &subtitle,
         &badges,
         Some(&data.quote_number),
     )?;
 
-    let mut kv = vec![("Quote Date", data.quote_date.to_string())];
+    let date_label = match data.kind {
+        QuoteKind::Quotation => "Quote Date",
+        QuoteKind::Estimate => "Estimate Date",
+    };
+    let mut kv = vec![(date_label, data.quote_date.to_string())];
     if let Some(day) = data.valid_until {
         kv.push(("Valid Until", day.to_string()));
     }
@@ -273,15 +318,24 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
             discount_amount,
         } => {
             doc.draw_section_heading("Scope & Estimate Breakdown");
-            let columns = vec![
-                TableColumn::new("Ln", 28.0, Align::Center),
-                TableColumn::new("Item", 76.0, Align::Left),
-                TableColumn::new("Description", 206.0, Align::Left),
-                TableColumn::new("Qty", 48.0, Align::Right),
-                TableColumn::new("Unit", 42.0, Align::Center),
-                TableColumn::new("Unit Price", 68.0, Align::Right),
-                TableColumn::new("Amount", 72.0, Align::Right),
-            ];
+            let with_units = lines.iter().any(|l| !l.unit.trim().is_empty());
+            let with_items = lines
+                .iter()
+                .any(|l| l.item_code.as_deref().is_some_and(|c| !c.trim().is_empty()));
+            let description_w = 206.0
+                + if with_units { 0.0 } else { 42.0 }
+                + if with_items { 0.0 } else { 76.0 };
+            let mut columns = vec![TableColumn::new("Ln", 28.0, Align::Center)];
+            if with_items {
+                columns.push(TableColumn::new("Item", 76.0, Align::Left));
+            }
+            columns.push(TableColumn::new("Description", description_w, Align::Left));
+            columns.push(TableColumn::new("Qty", 48.0, Align::Right));
+            if with_units {
+                columns.push(TableColumn::new("Unit", 42.0, Align::Center));
+            }
+            columns.push(TableColumn::new("Unit Price", 68.0, Align::Right));
+            columns.push(TableColumn::new("Amount", 72.0, Align::Right));
 
             let mut subtotal = Decimal::ZERO;
             let mut rows = Vec::with_capacity(lines.len());
@@ -290,21 +344,18 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
                     .rounded()
                     .amount;
                 subtotal += ext;
-                rows.push(TableRow::new(vec![
-                    CellContent::Monospace(l.line_no.to_string()),
-                    CellContent::Monospace(
-                        l.item_code
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("SERVICE")
-                            .to_string(),
-                    ),
-                    CellContent::Text(l.description.clone()),
-                    CellContent::Monospace(format_qty(l.quantity)),
-                    CellContent::Text(l.unit.clone()),
-                    CellContent::Monospace(format_unit_price(l.unit_price, data.currency)),
-                    CellContent::Monospace(format_amount(ext, data.currency)),
-                ]));
+                let mut cells = vec![CellContent::Monospace(l.line_no.to_string())];
+                if with_items {
+                    cells.push(CellContent::Monospace(l.item_code.clone().unwrap_or_default()));
+                }
+                cells.push(CellContent::Text(l.description.clone()));
+                cells.push(CellContent::Monospace(format_qty(l.quantity)));
+                if with_units {
+                    cells.push(CellContent::Text(l.unit.clone()));
+                }
+                cells.push(CellContent::Monospace(format_unit_price(l.unit_price, data.currency)));
+                cells.push(CellContent::Monospace(format_amount(ext, data.currency)));
+                rows.push(TableRow::new(cells));
             }
             doc.draw_table(&columns, &rows);
 
@@ -442,7 +493,8 @@ pub fn render_quote_pdf(data: &QuotePdfDoc) -> PdfResult<Vec<u8>> {
         && let Some(day) = data.valid_until
     {
         terms.push(format!(
-            "This quote is valid through {day}. Pricing and lead times are subject to confirmation after expiration."
+            "This {} is valid through {day}. Pricing and lead times are subject to confirmation after expiration.",
+            data.kind.noun().to_ascii_lowercase()
         ));
     }
     if !data.branding.remit_to_note.trim().is_empty() {
