@@ -1,20 +1,62 @@
 """The public introductions to Bomcad and its studios."""
 
+import json
 from html import escape
 from pathlib import Path
 
-from workflows import STUDIOS, WORKFLOWS
+from workflows import STARTS, STUDIOS, WORKFLOWS, company, invitation, trial
 
 
 def icon(key, prefix=""):
     return f'<svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="{prefix}brand/studios.svg#{key}"/></svg>'
 
 
-def entrances(prefix=""):
-    return '<nav class="entrances" aria-label="Studios">\n' + '\n'.join(
-        f'<a href="{prefix}{key}/" data-key="{key}" data-company="{studio.company}" data-route="{studio.route}">{icon(key, prefix)}<strong>{studio.name}</strong><span>{studio.task}</span></a>'
-        for key, studio in STUDIOS.items()
-    ) + '\n</nav>'
+def entrances():
+    groups = {
+        "bom": [("inventory", "Inventory"), ("bom", "Assembly cost")],
+        "cad": [("cad", "3D viewer"), ("change", "Change study")],
+        "books": [("books", "Checkbook"), ("reports", "Farm reports")],
+        "tickets": [("tickets", "Crew schedule"), ("software", "Software bugs")],
+        "sales": [("quotes", "Quotes"), ("sales", "Orders")],
+    }
+    rows = []
+    for key, tasks in groups.items():
+        name = STUDIOS[key].name
+        options = ''.join(f'<a href="{trial(start)}" data-trial="{start}">{label}</a>' for start, label in tasks)
+        rows.append(f'<div><a href="{key}/" data-key="{key}">{icon(key)}<strong>{name}</strong></a><div>{options}</div></div>')
+    return '<nav class="entrances" aria-label="Studios and browser samples">' + ''.join(rows) + '</nav>'
+
+
+def first_jobs():
+    jobs = [
+        ("tickets", "work-calendar", "job-scheduling", "Rain on Tuesday morning?", "Move a visit to Thursday. Check the crew’s new schedule and leave next week’s visits in place."),
+        ("quotes", "quote-review", "quoting-software", "What will the customer see?", "Price 30 valves for Northstar. Compare your margin with the copy you’ll hand the customer."),
+        ("reports", "books-reports", "farm-bookkeeping", "Where did that number come from?", "Follow a line of farm income back to the transactions in the orchard’s books."),
+        ("software", "software-board", "software-issues", "Two reports. One bug?", "Follow a photo upload problem through Friday’s release. See who owns the fix and whose work is waiting."),
+        ("bom", "assembly", "assembly-costing", "What does one monitor cost to build?", "Turn the Ranch Water Monitor in 3D. Open the parts list and change the build to 50 to see which parts run short."),
+    ]
+    panels = []
+    for i, (start, file, slug, title, detail) in enumerate(jobs):
+        job = STARTS[start]
+        screen = model() if start == "bom" else screenshot(file, company(start) + " · " + job["label"], eager=not i, prefix="")
+        panels.append(f"""<section class="showcase" id="example-{start}" aria-label="{job['label']}"{(" hidden" if i else "")}>
+        <div>
+          <p class="eyebrow">{company(start)} <span>/</span> {job['studio']}</p>
+          <h2>{title}</h2>
+          <p>{detail}</p>
+          <p class="actions"><a class="button" href="{trial(start)}">{job["action"]} →</a>
+            <a class="text-link" href="{slug}/">See how it works</a></p>
+        </div>
+        {screen}
+      </section>""")
+    return f"""<div class="wrap try-examples">
+      <div class="examples-control" hidden>
+        <button type="button" aria-label="Previous example">←</button>
+        <span aria-live="polite">1 / {len(jobs)}</span>
+        <button type="button" aria-label="Next example">→</button>
+      </div>
+      {''.join(panels)}
+    </div>"""
 
 
 def model(prefix=""):
@@ -34,24 +76,18 @@ def model(prefix=""):
 
 
 def home():
+    names = {key: { "name": item["label"] if key != item["studio"].lower() else item["studio"],
+                    "studio": item["studio"].lower(), "route": item["route"],
+                    "label": item["label"], "company": company(key)}
+             for key, item in STARTS.items()}
     return f"""<main id="content">
+  <script id="starts" type="application/json">{json.dumps(names)}</script>
   <section class="wrap welcome" aria-labelledby="studios">
     <h1 id="studios">What are you working on?</h1>
-    <p class="lead">Seven studios for one business. Free and open source on your computer or server.</p>
+    <p class="lead">Try a task in your browser. Free and open source on your computer or team server.</p>
     {entrances()}
   </section>
-  <div class="wrap">
-    <section class="showcase" aria-labelledby="tour">
-      <div>
-        <p class="eyebrow">Sunpulse Telemetry <span> / </span> Product design</p>
-        <h2 id="tour">What does one monitor cost to build?</h2>
-        <p>Turn the Ranch Water Monitor in 3D. Open its bill of materials, then change the build from one to 50 to see which parts run short.</p>
-        <p class="actions"><a class="button" href="try/?studio=bom#engineering/materials">Try BOM <span aria-hidden="true">→</span></a><a class="text-link" href="assembly-costing/">Explore assembly costing</a></p>
-        <p class="free">Sample records · No sign-up or download</p>
-      </div>
-      {model()}
-    </section>
-  </div>
+  {first_jobs()}
   <section class="wrap band" aria-labelledby="home-tasks">
     <div class="section-row"><h2 id="home-tasks">Find a task</h2><a href="erp/" class="text-link">All workflows →</a></div>
     {directory("")}
@@ -79,11 +115,11 @@ def directory(prefix, expanded=False):
         studio = STUDIOS[tour.studio]
         terms = f"{tour.keywords} {studio.name} {tour.title} {tour.heading}"
         add(tour.studio, f"{slug}/", tour.title, terms, tour.summary)
-    add("work", "samples/#redstone", "Quality inspections at Redstone", "quality inspection certificates calibration gauges machinist FAI drawing")
-    add("inventory", "inventory/#view-ops-purchasing", "Purchasing and open orders", "purchase orders purchasing requisitions buyer suppliers vendors receiving")
+    add("tickets", "samples/#redstone", "Quality inspections at Redstone", "quality inspection certificates calibration gauges machinist FAI drawing")
+    add("bom", "bom/#view-ops-purchasing", "Purchasing and open orders", "purchase orders purchasing requisitions buyer suppliers vendors receiving")
     add("books", "reference/quickbooks-pcmars/#at-tax-time", "Equipment and depreciation", "assets fixed equipment depreciation loans tax")
     add("books", "reference/quickbooks-pcmars/#bringing-your-prior-books-in", "Bring in prior books", "import migrate QuickBooks PcMars CSV")
-    add("orders", "reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find customer accounts and contacts", "customers contacts accounts CRM SAP")
+    add("sales", "reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find customer accounts and contacts", "customers contacts accounts CRM SAP")
     add("cad", "reference/print/", "Estimate a 3D print", "print printing 3d slicing filament 3mf cost gcode")
     add("cad", "reference/fit/", "Check a fit", "clearance interference fits tolerances")
     return f"""<div class="directory">
@@ -116,13 +152,13 @@ def bracket_link():
     return '<a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download the practice bracket</a>'
 
 
-def try_it(key, action="", route="", *, bracket=False):
-    studio = STUDIOS[key]
-    link = f"../try/?studio={key}#{route or studio.route}"
-    button = f'<a class="button" href="{link}">{escape(action or studio.action)} <span aria-hidden="true">→</span></a>'
+def try_it(key, *, bracket=False):
+    link = "../" + trial(key)
+    action = STARTS[key]["action"]
+    button = f'<a class="button" href="{link}">{escape(action)} <span aria-hidden="true">→</span></a>'
     if bracket:
         return f'<div class="actions">{button}{bracket_link()}</div><p class="free">No sign-up or installation</p>'
-    return button + '<p class="free">Sample records · No sign-up or download</p>'
+    return button + '<p class="free">Temporary sample · No sign-up</p>'
 
 
 # The desktop image is 1600 by 1000. Drawers and dialogs start at their own edge.
@@ -162,10 +198,10 @@ CROPS = {
 }
 
 
-def screenshot(file, alt, *, full=False, eager=False):
+def screenshot(file, alt, *, full=False, eager=False, prefix="../"):
     left, top, width, height = (0, 0, 1600, 1000) if full else CROPS.get(file, (285, 58, 1300, 855))
     trim = {"software-board": 202, "books-checkbook": 54, "jobs": 54, "cad-step": 105, "cad-step-cover": 86}.get(file, 0)
-    path = f"../images/app/{file}"
+    path = f"{prefix}images/app/{file}"
     loading = 'fetchpriority="high"' if eager else 'loading="lazy"'
     return f"""<a class="screen" href="{path}-light.webp" aria-label="Enlarge {escape(alt)}"
     style="--x:{left};--y:{top};--w:{width};--h:{height};--trim:{trim}">
@@ -179,21 +215,22 @@ def screenshot(file, alt, *, full=False, eager=False):
   </a>"""
 
 
-def sample_link(file, key):
+SCENE_START = {
+    "ops-inventory": "inventory", "ops-purchasing": "inventory", "ops-planning": "planning", "ops-supply": "planning",
+    "work-issues": "field", "software-board": "software", "capital": "capex", "support": "support",
+    "books-reports": "reports", "work-invoice": "billing", "jobs-ready": "tickets",
+    "quotes": "quotes", "quote-draft": "quotes", "quote-review": "quotes", "sales-configurator": "quotes",
+    "cad-bom": "bom", "change": "change", "clearance": "change",
+}
+
+
+def sample_link(file, current):
     if file == "cad-step":
         return " " + bracket_link()
-    links = {
-        "books-reports": ("books/reports", "Open Reports"),
-        "work-issues": ("work/issues?project=SITE", "Open the crew board"),
-        "work-project": ("work/projects/SITE", "Open Projects"),
-        "software-board": ("work/issues?project=APP", "Open the software board"),
-        "ops-planning": ("operations/planning", "Open Planning"),
-        "ops-supply": ("operations/planning", "Open Planning"),
-    }
-    if file not in links:
+    start = SCENE_START.get(file)
+    if not start or start == current:
         return ""
-    route, label = links[file]
-    return f' <a class="text-link" href="../try/?studio={key}#{route}">{label} →</a>'
+    return f' <a class="text-link" href="../{trial(start)}">{STARTS[start]["action"]} →</a>'
 
 
 def examples(key):
@@ -203,17 +240,19 @@ def examples(key):
         tab = f"view-{file}"
         selected = 'aria-selected="true"' if not i else 'aria-selected="false" tabindex="-1"'
         tabs.append(f'<button type="button" role="tab" id="{tab}" aria-controls="{file}" {selected}>{escape(label)}</button>')
-        panels.append(f"""<figure id="{file}" role="tabpanel" aria-labelledby="{tab}"{(" hidden" if i else "")}>
+        start = SCENE_START.get(file, key)
+        panels.append(f"""<figure id="{file}" role="tabpanel" aria-labelledby="{tab}"
+          data-trial="../{trial(start)}" data-get="../{invitation(start)}#get" data-action="{STARTS[start]['action']}"{(" hidden" if i else "")}>
           <figcaption>{escape(detail)}{sample_link(file, key)}</figcaption>
-          {screenshot(file, f'{studio.company} · {label}', full=True, eager=not i)}
+          {screenshot(file, f'{company(start)} · {label}', full=True, eager=not i)}
         </figure>""")
-    return f"""<section class="demonstration" aria-label="{studio.company}">
+    return f"""<section class="demonstration" aria-label="{studio.name} examples">
       <div role="tablist" class="selector" aria-label="Explore {studio.name}">{''.join(tabs)}</div>
       {''.join(panels)}
     </section>"""
 
 
-def pathways(key, omit=None):
+def pathways(key, omit=None, start=None):
     studio = STUDIOS[key]
     links = [(f"{slug}/", tour.title) for slug, tour in WORKFLOWS.items() if tour.studio == key and slug != omit]
     if omit:
@@ -222,7 +261,7 @@ def pathways(key, omit=None):
     return f"""<section class="paths" aria-label="Related guides">
     <div><h2>More in {studio.name}</h2>
       <p>Free on your computer or team server. Hosting by invitation is $20 a month for your whole company.</p>
-      <a href="../?studio={key}#get" class="text-link">Get Bomcad {studio.name} →</a>
+      <a href="../{invitation(start or key)}#get" class="text-link">Get Bomcad {studio.name} →</a>
     </div>
     <ul>{rows}</ul>
   </section>"""
@@ -251,22 +290,22 @@ def tour_page(slug):
     <p class="crumbs"><a href="../{key}/">{icon(key, "../")}Bomcad {studio.name}</a><span>/</span>{escape(tour.title)}</p>
     <h1>{escape(tour.heading)}</h1>
     <p class="lead">{escape(tour.summary)}</p>
-    {try_it(start, tour.action, tour.route, bracket=slug == "step-viewer")}
+    {try_it(start, bracket=slug == "step-viewer")}
   </header>"""
     sections = []
     for i, (file, title, text) in enumerate(tour.steps):
         sections.append(f"""<section class="step">
       <div class="lesson">
-        <p class="eyebrow">{STUDIOS[start].company} <span>/</span> {i+1} of {len(tour.steps)}</p>
+        <p class="eyebrow">{company(start)} <span>/</span> {i+1} of {len(tour.steps)}</p>
         <h2>{escape(title)}</h2>
-        <p>{escape(text)}{sample_link(file, key) if i else ""}</p>
+        <p>{escape(text)}{sample_link(file, start) if i else ""}</p>
       </div>
       <div class="illustration">{screenshot(file, title, eager=not i)}</div>
     </section>""")
     return f"""<main id="content" class="wrap tone-{key}">
   {intro}
   {''.join(sections)}
-  {pathways(key, slug)}
+  {pathways(key, slug, start)}
 </main>"""
 
 
@@ -278,14 +317,14 @@ SAMPLES = [
     ("cedar-ridge", "Farm", "Cedar Ridge Orchard", "books", "books-checkbook",
      "Find grain sales, fuel purchases and a machinery loan in the checkbook. Follow the interest on one payment to Schedule F.",
      "farm-bookkeeping", "Trace the tractor payment"),
-    ("sparkline", "Field service", "Sparkline Exterior", "work", "jobs",
+    ("sparkline", "Field service", "Sparkline Exterior", "tickets", "jobs",
      "Check the crew’s next lawn care job, read a customer’s reply about a locked gate and see which visits are ready to bill.",
      "service-invoices", "Review Friday’s billing"),
-    ("midwest", "Two plants", "Midwest Hydraulic Controls", "orders", "sales-orders",
+    ("midwest", "Two plants", "Midwest Hydraulic Controls", "sales", "sales-orders",
      "Northstar needs 30 valves. Check the work already in the shop, see what the other plant can spare and plan a split delivery.",
      "engineering-change-orders", "Review a special request"),
-    ("redstone", "Machine shop", "Redstone Precision", "work", "example-redstone",
-     "On the first screen of the installed app, choose Browse companies, then Redstone Precision. Under Work, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
+    ("redstone", "Machine shop", "Redstone Precision", "tickets", "example-redstone",
+     "On the first screen of the installed app, choose Browse companies, then Redstone Precision. Under Tickets, open Quality & Certs to check a manifold’s bore, height and flatness against the drawing.",
      "reference/formats", "Bring in a drawing"),
 ]
 
@@ -296,9 +335,9 @@ def samples_page():
         buttons.append(f'<a href="#{anchor}">{tag}</a>')
         studio = STUDIOS[key]
         if anchor == "redstone":
-            button = '<a class="button" href="../?studio=work#get">Get the desktop app →</a>'
+            button = '<a class="button" href="../?studio=tickets#get">Get the desktop app →</a>'
         else:
-            button = f'<a class="button" href="../try/?studio={key}#{studio.route}">Try {studio.name} →</a>'
+            button = f'<a class="button" href="../{trial(key)}">Try {studio.name} →</a>'
         sections.append(f"""<section class="step tone-{key}" id="{anchor}">
           <div class="lesson">
             <p class="eyebrow">{tag}</p>
@@ -338,4 +377,4 @@ def write_pages(docs, page):
     for key, studio in STUDIOS.items():
         publish(f"{key}/", f"{studio.title} · Bomcad {studio.name}", studio.pitch, studio_page(key), key, studio.scenes[0][0])
     for slug, tour in WORKFLOWS.items():
-        publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.start or tour.studio, tour.steps[0][0], tour.route)
+        publish(f"{slug}/", f"{tour.title} · Bomcad {STUDIOS[tour.studio].name}", tour.summary, tour_page(slug), tour.studio, tour.steps[0][0], tour.start or tour.studio)

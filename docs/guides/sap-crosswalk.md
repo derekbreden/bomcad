@@ -32,26 +32,26 @@ Where the SAP S/4HANA transactions and Business One screens you use are in Bomca
 
 | Business task | SAP S/4HANA | SAP Business One | Where it lives in Bomcad |
 | --- | --- | --- | --- |
-| Material requirements planning & shortages | `MD01N` / `MD04` / `MD07` | MRP Wizard (`OMRP`) | **Inventory → Planning & MRP** |
-| Purchase requisitions & Non-Stock PRs | `ME51N` / `ME53N` | Purchase Request (`OPRQ`) | **Inventory → Purchasing** (`Non-Stock PR`) |
-| Purchase orders & PO expediting | `ME21N` / `ME23N` | Purchase Order (`OPOR`) | **Inventory → Purchasing** |
-| Stock overview across plants & quarantine | `MMBE` / `MARD` | Item Warehouse Info (`OITW`) | **Inventory → Parts & Inventory** |
-| Goods receipt, issue, transfer & scrap | `MIGO` (`101` / `261` / `301` / `322` / `551`) | GRPO / Goods Issue / Transfer | **Inventory → Parts & Inventory** & **Work Orders & Shop** |
-| Production orders & shop floor travelers | `CO01` / `COHV` / `CM25` | Production Order (`OWOR`) | **Work → Work Orders & Shop** |
-| Quality inspection lots, NCRs, CAPAs & certs | `QA32` / `QM01` / `QC20` | External QMS | **Work → Quality & Certs** |
+| Material requirements planning & shortages | `MD01N` / `MD04` / `MD07` | MRP Wizard (`OMRP`) | **BOM → Planning & MRP** |
+| Purchase requisitions & Non-Stock PRs | `ME51N` / `ME53N` | Purchase Request (`OPRQ`) | **BOM → Purchasing** (`Non-Stock PR`) |
+| Purchase orders & PO expediting | `ME21N` / `ME23N` | Purchase Order (`OPOR`) | **BOM → Purchasing** |
+| Stock overview across plants & quarantine | `MMBE` / `MARD` | Item Warehouse Info (`OITW`) | **BOM → Parts & Inventory** |
+| Goods receipt, issue, transfer & scrap | `MIGO` (`101` / `261` / `301` / `322` / `551`) | GRPO / Goods Issue / Transfer | **BOM → Parts & Inventory** & **Work Orders & Shop** |
+| Production orders & shop floor travelers | `CO01` / `COHV` / `CM25` | Production Order (`OWOR`) | **Tickets → Work Orders & Shop** |
+| Quality inspection lots, NCRs, CAPAs & certs | `QA32` / `QM01` / `QC20` | External QMS | **Tickets → Quality & Certs** |
 | Cross-department holds & approvals | `VKM3` / Workflow inbox | Alerts & Approvals | **Company → Escalations** & **Company → Approvals** |
-| Engineering & shop sprint tasks | External tracker | External tracker | **Work → Issues** |
+| Engineering & shop sprint tasks | External tracker | External tracker | **Tickets → Ticket board** |
 
 ## Sales, CRM, pricing & 3D configurator
 
 | Business task | SAP S/4HANA | SAP Business One | Where it lives in Bomcad |
 | --- | --- | --- | --- |
-| Customer accounts & contacts | `BP` / `XD03` | Business Partner Master (`OCRD`) | **Orders → Customers** |
-| Price lists, volume breaks & margin floors | `VK11` / `VK13` | Price Lists (`OPLN`) | **Quotes → Price lists** |
-| Variant configuration & 3D CPQ | `CU41` / `CU50` / `AVC` | External CPQ add-on | **Quotes → Design** |
-| Quotes, sales orders & blocked orders | `VA21` / `VA01` / `VA05` | Sales Quotation / Order (`OQUT` / `ORDR`) | **Quotes** and **Orders → Sales orders** |
-| Multi-plant availability check (ATP) | `CO09` | Available-to-Promise | **Check availability** inside **Orders → Sales orders** |
-| Recurring service routes & batch billing | External field tool | Recurring Transactions | **Work → Jobs** and **Books → Money In** |
+| Customer accounts & contacts | `BP` / `XD03` | Business Partner Master (`OCRD`) | **Sales → Customers** |
+| Price lists, volume breaks & margin floors | `VK11` / `VK13` | Price Lists (`OPLN`) | **Sales → Quotes → Price lists** |
+| Variant configuration & 3D CPQ | `CU41` / `CU50` / `AVC` | External CPQ add-on | **Sales → Quotes → Design** |
+| Quotes, sales orders & blocked orders | `VA21` / `VA01` / `VA05` | Sales Quotation / Order (`OQUT` / `ORDR`) | **Quotes** and **Sales → Sales orders** |
+| Multi-plant availability check (ATP) | `CO09` | Available-to-Promise | **Check availability** inside **Sales → Sales orders** |
+| Recurring service routes & batch billing | External field tool | Recurring Transactions | **Tickets → Jobs** and **Books → Money In** |
 
 ## Accounting, checkbook & tax reporting
 

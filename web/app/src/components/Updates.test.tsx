@@ -30,9 +30,9 @@ it("keeps the studio and screen optional and out of the message body", async () 
     fireEvent.change(screen.getByLabelText("What were you trying to do?"), { target: { value: "Split a line" } });
     fireEvent.click(screen.getByText("Copy message"));
     expect(writeText).toHaveBeenLastCalledWith("Bomcad\n\nSplit a line");
-    fireEvent.click(screen.getByLabelText(/Include Orders \/ Sales orders and version/));
+    fireEvent.click(screen.getByLabelText(/Include Sales \/ Sales orders and version/));
     fireEvent.click(screen.getByText("Copy message"));
-    expect(writeText).toHaveBeenLastCalledWith(`Bomcad · Orders / Sales orders · ${version}\n\nSplit a line`);
+    expect(writeText).toHaveBeenLastCalledWith(`Bomcad · Sales / Sales orders · ${version}\n\nSplit a line`);
     await screen.findByText(/Copied/);
   } finally {
     if (prior) Object.defineProperty(navigator, "clipboard", prior);

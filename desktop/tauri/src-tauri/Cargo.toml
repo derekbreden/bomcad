@@ -1,6 +1,6 @@
 [package]
 name = "bomcad-desktop"
-version = "2.3.2"
+version = "2.4.0"
 description = "Cross-platform Bomcad v2 desktop shell (Windows, Linux, macOS)"
 authors = ["Bomcad Contributors"]
 license = "MIT"

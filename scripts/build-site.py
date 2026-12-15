@@ -91,13 +91,13 @@ def header(prefix, current, route=None):
         here = ' aria-current="page"' if key == current else ""
         return f'<a href="{prefix}{href}"{here}>{label}</a>'
 
-    get = f"?studio={current}#get" if current in studios.STUDIOS else "#get"
+    get = studios.invitation(route or current) + "#get" if current in studios.STUDIOS else "#get"
     if current in studios.STUDIOS:
-        start = route or studios.STUDIOS[current].route
-        trial = f'<a class="button" href="{prefix}try/?studio={current}#{start}">Try in browser <span aria-hidden="true">→</span></a>'
+        start = route or current
+        trial = f'<a class="button" href="{prefix}{studios.trial(start)}">Try in browser <span aria-hidden="true">→</span></a>'
     else:
         choices = "".join(
-            f'<a href="{prefix}try/?studio={key}#{studio.route}">{studios.icon(key, prefix)}{studio.name}<small>{studio.task}</small></a>'
+            f'<a href="{prefix}{studios.trial(key)}">{studios.icon(key, prefix)}{studio.name}<small>{studios.STARTS[key]["label"]}</small></a>'
             for key, studio in studios.STUDIOS.items()
         )
         trial = f'<details class="trial"><summary class="button">Try in browser <span aria-hidden="true">⌄</span></summary><div class="trial-menu">{choices}</div></details>'
@@ -118,8 +118,8 @@ def header(prefix, current, route=None):
     )
 
 
-def footer(prefix, current):
-    get = f"?studio={current}#get" if current in studios.STUDIOS else "#get"
+def footer(prefix, current, route=None):
+    get = studios.invitation(route or current) + "#get" if current in studios.STUDIOS else "#get"
     return (
         '<footer class="site">\n<div class="bar">\n'
         f'<p>Made by Derek Bredensteiner · <a class="maker" href="{MAKER}">derekbreden.com</a>. Free software under the <a href="{REPO}/blob/main/LICENSE">MIT license</a>.</p>\n'
@@ -154,7 +154,7 @@ def page(title, description, prefix, current, body, extra="", route=None):
 <a class="skip" href="#content">Skip to content</a>
 {header(prefix, current, route)}
 {body}
-{footer(prefix, current)}
+{footer(prefix, current, route)}
 </body>
 </html>
 """

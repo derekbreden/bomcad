@@ -4,13 +4,13 @@
 
 | Studio | What you can do |
 | --- | --- |
-| **BOM** | Price a build, find a component in every assembly that uses it and review the jobs an engineering change affects. |
-| **CAD** | Inspect a 3D model, measure a clearance, open the print and review a CNC program. |
-| **Books** | Record checks and bills, reconcile statements, compare cash and accrual results and prepare year-end records. Import from QuickBooks or PcMars. |
-| **Work** | Schedule a recurring visit, assign an issue, plan a release, inspect a production run or turn a completed job into an invoice draft. |
-| **Inventory** | Locate parts, check shortages across plants and plan purchases. Compare a plan with a read-only copy of SAP data. |
-| **Orders** | Check what you can promise, split a delivery and follow an order through shipment. |
-| **Quotes** | Configure an item, set a price, print an offer and bring the accepted lines into an order. |
+| **[BOM](https://bomcad.com/bom/)** | Count inventory, plan purchases and builds, cost an assembly or study the impact of a change. |
+| **[CAD](https://bomcad.com/cad/)** | Open a model, measure a clearance, inspect drawings and review a CNC program. |
+| **[Books](https://bomcad.com/books/)** | Record checks and bills, reconcile statements and prepare reports. Bring in QuickBooks or PcMars records. |
+| **[Tickets](https://bomcad.com/tickets/)** | Dispatch crews, track a software release, review a capital request or follow a support ticket through delivery. |
+| **[Sales](https://bomcad.com/sales/)** | Price a quote, accept an order, check availability, split a delivery and follow it through shipment. |
+
+Try [counting stock](https://bomcad.com/try/?studio=bom&start=inventory#operations/inventory), [planning a software release](https://bomcad.com/try/?studio=tickets&start=software#work/issues?project=APP) or [pricing a job](https://bomcad.com/try/?studio=sales&start=quotes#operations/quotes) in a temporary browser sample. No account or installation is required.
 
 ![Bomcad showing the pump mount in the Mac app](docs/images/hero-3d-1600.webp)
 

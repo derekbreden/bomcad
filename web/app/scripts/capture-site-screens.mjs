@@ -51,7 +51,7 @@ print(sys.argv[2], im.size)
 
 async function startServer(workspace) {
   let web = DIST;
-  if (!only.size || [...only].some((name) => name.startsWith("cad-step"))) {
+  if (!only.size || [...only].some((name) => name.startsWith("cad-step") || /^(change|clearance)/.test(name))) {
     web = path.join(workspace, "web");
     fs.cpSync(DIST, web, { recursive: true });
     fs.copyFileSync(path.join(REPO, "docs/viewer/pump-mount.mesh"), path.join(web, "viewer/pump-mount.mesh"));
@@ -106,7 +106,7 @@ try {
     const page = await context.newPage();
     const query = new URLSearchParams({ theme, ...(studio ? { studio } : { tenant }) });
     await page.goto(`${base}/${studio ? "try/" : ""}?${query}#${route}`, { waitUntil: "networkidle" });
-    page.setDefaultTimeout(6000);
+    page.setDefaultTimeout(15_000);
     await page.waitForTimeout(500);
     return { context, page };
   }
@@ -162,6 +162,14 @@ try {
     before: (page) => page.getByText("Side gate locked", { exact: true }).first().click(),
     settle: 500,
   });
+  for (const [name, key, detail] of [["capital", "CAP", "capital-decision"], ["support", "SUP", "support-delivery"]]) {
+    await pair(name, "work/issues?project=" + key, sparkline, {
+      before: page => page.getByText(key + "-1", { exact: true }).first().waitFor(),
+    });
+    await pair(detail, "work/issues/" + key + "-1?project=" + key, sparkline, {
+      before: page => page.getByTestId("issue-detail-drawer").waitFor(),
+    });
+  }
   const software = "work/issues?project=APP";
   const duplicate = (page) => page.getByText("Oakridge sees two copies of one photo", { exact: true }).first();
   await pair("software-board", software, sparkline, {
@@ -214,6 +222,23 @@ try {
     await page.getByLabel("Build quantity", { exact: true }).blur();
     await page.getByTestId("bom-explosion-table").getByText("SP-PCBA-01").first().waitFor();
   };
+  const study = async (page) => {
+    await page.getByLabel("Study batch").fill("20");
+    await page.getByLabel("Proposed quantity", { exact: true }).fill("2");
+    await page.getByText(/930\.00/).first().waitFor();
+  };
+  await pair("change", "engineering/materials?tab=change", null, { studio: "bom", before: study });
+  await pair("clearance", "engineering/materials?tab=change", null, {
+    studio: "bom",
+    before: async page => {
+      await study(page);
+      await page.getByRole("button", { name: "Check clearance" }).click();
+      await page.getByText(/0.2 mm clear/).first().waitFor();
+      await page.getByRole("button", { name: "+1 mm", exact: true }).click();
+      await page.getByText(/overlap/).first().scrollIntoViewIfNeeded();
+    },
+    settle: 500,
+  });
   await pair("assembly", "engineering/materials", sunpulse, { before: (page) => assembly(page, 1) });
   await pair("assembly-run", "engineering/materials", sunpulse, { before: (page) => assembly(page, 50) });
   await pair("assembly-uses", "engineering/materials", sunpulse, {
@@ -281,7 +306,7 @@ try {
       const canvas = modal.locator("canvas").first();
       const box = await canvas.boundingBox();
       await canvas.click({ position: { x: box.width * .465, y: box.height * .324 } });
-      await modal.getByText("cover", { exact: true }).waitFor();
+      await modal.getByText("cover", { exact: true }).first().waitFor();
       await modal.getByRole("button", { name: "Show all" }).waitFor();
     },
     settle: 600,
@@ -368,9 +393,9 @@ try {
       const willow = page.getByRole("button", { name: /Willow Court/ });
       if (await willow.isVisible()) {
         await willow.click();
-        await button("Open issue").click();
-        await button("Resolve issue").click();
-        await button("Resolve issue").waitFor({ state: "hidden" });
+        await button("Open ticket").click();
+        await button("Resolve ticket").click();
+        await button("Resolve ticket").waitFor({ state: "hidden" });
         await button("Return to job").click();
         await button("Complete visit").click();
       } else {

@@ -1,14 +1,37 @@
 """Examples a visitor can open in a studio, and the records each example follows."""
 
 from typing import NamedTuple
+import json
+from pathlib import Path
+
+
+STARTS = {row["id"]: row for row in json.loads(
+    (Path(__file__).resolve().parents[1] / "web/app/src/lib/starts.json").read_text()
+)}
+
+COMPANIES = {
+    "hardware_d2c": "Sunpulse Telemetry",
+    "enterprise_mfg": "Midwest Hydraulic Controls",
+    "ag_farm": "Cedar Ridge Orchard",
+    "local_service": "Sparkline Exterior",
+}
+
+
+def company(start):
+    return COMPANIES[STARTS[start]["sample"]]
+
+
+def invitation(start):
+    studio = STARTS[start]["studio"].lower()
+    return "?studio=" + studio + ("&amp;start=" + start if studio != start else "")
+
+
+def trial(start):
+    return "try/" + invitation(start) + "#" + STARTS[start]["route"]
 
 
 class Studio(NamedTuple):
     name: str
-    task: str
-    company: str
-    route: str
-    action: str
     pitch: str
     title: str
     # Each entry names a screen, a tab and the decision shown on that tab.
@@ -18,30 +41,35 @@ class Studio(NamedTuple):
 
 STUDIOS = {
     "bom": Studio(
-        "BOM", "Cost a build", "Sunpulse Telemetry", "engineering/materials", "Cost a monitor",
+        "BOM",
         "See what goes into an assembly, what each part costs and how many units your stock will cover.",
         "Bill of materials software for assembly costing and stock checks",
         (
             ("assembly", "One assembly", "A $46.50 core and a $9.75 clamp put the Ranch Water Monitor at $56.25 in materials."),
             ("assembly-run", "A run of 50", "Three mainboards are available for this build. With 15 held as safety stock, Sunpulse needs another 47."),
             ("assembly-uses", "Where used", "Follow the mainboard up through the sealed core to the finished monitor before changing suppliers."),
+            ("change", "Change preview", "Try a second sealed core in each monitor. Check the extra cost, shortages and open orders before proposing a revision."),
+            ("ops-inventory", "Inventory", "Find the spool cores at both plants. Compare what’s on hand with what the other plant can spare."),
+            ("ops-planning", "Shortages", "See which builds need parts and the quantities planning suggests buying or making."),
+            ("ops-purchasing", "Purchasing", "In the installed app, check an open purchase order for the supplier, delivery date and quantity still due."),
         ),
         (("samples/#midwest", "Engineering changes at Midwest"), ("reference/sap-crosswalk/#engineering-3d-cad-boms--ecos", "BOMs and change orders in SAP")),
     ),
     "cad": Studio(
-        "CAD", "Open a model", "Sunpulse Telemetry", "engineering/parts", "Open a 3D model",
+        "CAD",
         "Open a STEP file on this device, pick out a part and check its dimensions. Explore a sample assembly and its parts list.",
         "3D CAD viewer for parts, drawings and assemblies",
         (
             ("eng-3d-studio", "Model", "Start with the assembled monitor. Orbit around the mounting plate to see how the pump sits under the cover."),
             ("cad-step", "Your STEP file", "Choose Open model in the browser. The file stays on your device. Try the practice bracket if you don’t have a file handy."),
             ("cad-bracket", "Part", "Pick the bracket in the parts list. Switch to millimeters to compare its size with a supplier’s drawing."),
+            ("clearance", "Clearance", "Move the bracket 1 mm toward the pump. A gap of 0.2 mm turns into an overlap. Save the measurement with the proposed change."),
             ("cad-bom", "Parts list", "Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit."),
         ),
         (("reference/formats/", "Export from SolidWorks"), ("reference/fit/", "Check a fit"), ("reference/print/", "Estimate a 3D print")),
     ),
     "books": Studio(
-        "Books", "Balance the books", "Cedar Ridge Orchard", "books/banking", "Open the checkbook",
+        "Books",
         "Enter a check or deposit, match it to the bank and follow the money all the way to your year-end reports.",
         "Checkbook software, bank reconciliation and farm bookkeeping",
         (
@@ -52,53 +80,33 @@ STUDIOS = {
         ),
         (("reference/quickbooks-pcmars/", "Bring in QuickBooks or PcMars records"), ("samples/#sparkline", "Invoice a week of service calls")),
     ),
-    "work": Studio(
-        "Work", "Track jobs & issues", "Sparkline Exterior", "work/jobs", "Open the schedule",
-        "Schedule a crew and bill for each visit. For a software team, follow bugs from the first report through review and release.",
-        "Job scheduling, project management and issue tracking",
+    "tickets": Studio(
+        "Tickets",
+        "Dispatch a crew, follow a software fix, decide on a purchase or help a customer. See who can act next and what’s waiting on them.",
+        "Tickets for service calls, software releases, purchase approvals and support",
         (
-            ("jobs", "Jobs", "Check the next visit, the crew and the price you agreed with the customer."),
-            ("work-calendar", "Calendar", "Pick a day and a crew. If the weather turns, move the affected visits together."),
-            ("work-issues", "Field issues", "Open the issue holding up a visit. The crew can see the problem and who is following up."),
-            ("jobs-ready", "To invoice", "A completed visit appears under To invoice. Check the agreed price before you open the draft."),
-            ("work-invoice", "Draft", "Willow Court’s bill carries the $185 price and the visit date from the job. Check the due date before posting it to Books."),
-            ("software-board", "Software issues", "Two customers reported the same bug. Check who’s fixing it and which tests depend on the fix before Friday’s release."),
+            ("jobs", "Crew schedule", "Check the next visit, who’s going and the price the customer agreed to."),
+            ("work-issues", "Field issues", "Find the locked gate holding up a visit and see who’s following up."),
+            ("software-board", "Software bugs", "Two customers reported the same bug. Check who owns the fix and which tests depend on it."),
+            ("capital", "Capital requests", "The crew wants a $4,800 lift. Compare the quote with the remaining fleet budget and record a decision."),
+            ("support", "Customer support", "An invoice printed with half an address. Check which release includes the fix and who’s waiting for confirmation."),
         ),
         (("samples/#redstone", "Inspect a machined part"), ("samples/#sparkline", "Review the week’s invoices")),
     ),
-    "inventory": Studio(
-        "Inventory", "Check stock", "Midwest Hydraulic Controls", "operations/inventory", "Look up stock",
-        "Check a shelf, find parts at another location and decide whether to transfer, buy or make more.",
-        "Parts inventory, purchasing and material requirements planning",
-        (
-            ("ops-inventory", "Stock", "Find the spool cores at both plants. Compare what’s on hand with what the other plant can spare."),
-            ("ops-planning", "Shortages", "See which builds need parts and the quantities planning suggests buying or making."),
-            ("ops-purchasing", "Purchasing", "In the installed app, check an open purchase order for the supplier, delivery date and quantity still due."),
-        ),
-        (("reference/sap-crosswalk/#planning-purchasing-inventory--shop-floor", "Find a planning or purchasing transaction from SAP"), ("samples/#midwest", "See both of Midwest’s plants")),
-    ),
-    "orders": Studio(
-        "Orders", "Take an order", "Midwest Hydraulic Controls", "operations/orders", "Open sales orders",
-        "Take an order, check what can ship and agree on delivery dates while the customer is still on the phone.",
-        "Sales order management and delivery scheduling",
+    "sales": Studio(
+        "Sales",
+        "Price a customer’s request, send a quote and check what you can deliver before promising a date.",
+        "Sales quotes, orders, stock availability and delivery dates",
         (
             ("sales-list", "Orders", "Northstar’s order for 30 valves is worth $17,700. Open the row to see what’s holding it up."),
             ("sales-orders", "Availability", "Milwaukee has 14 valves on hand and 12 more in production. Four still need a plan."),
             ("sales-split", "Split delivery", "In the installed app, separate what can ship first from the balance. Keep each quantity beside its promised date."),
-        ),
-        (("reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find sales screens from SAP"), ("samples/#midwest", "Follow the order into the shop")),
-    ),
-    "quotes": Studio(
-        "Quotes", "Price a job", "Midwest Hydraulic Controls", "operations/quotes", "Start a quote",
-        "Price a customer’s request, compare quantities and keep the quote with the order it becomes.",
-        "Quoting software for sales and manufacturing",
-        (
             ("quotes", "Quotes", "Start a quote from scratch, a customer inquiry, a spreadsheet or a design."),
             ("quote-draft", "Line items", "Choose a customer, add the valve and compare the unit price with the total for the order."),
             ("quote-review", "Review", "Check the quote as Northstar will see it. Your internal cost and margin stay off the customer’s copy."),
             ("sales-configurator", "Design", "In the installed app, choose the options for a product and review the design before quoting it."),
         ),
-        (("samples/#redstone", "Inside a machine shop"), ("reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Find pricing screens from SAP")),
+        (("samples/#redstone", "Inside a machine shop"), ("reference/sap-crosswalk/#sales-crm-pricing--3d-configurator", "Pricing and configuration in SAP")),
     ),
 }
 
@@ -110,12 +118,21 @@ class Workflow(NamedTuple):
     summary: str
     keywords: str
     steps: tuple[tuple[str, str, str], ...]
-    route: str = ""
-    action: str = ""
     start: str = ""
 
 
 WORKFLOWS = {
+    "change-preview": Workflow(
+        "bom", "Design change", "Will it fit? What will it cost?",
+        "Try a change to the Ranch Water Monitor. Check the fit and the cost of twenty units before committing to a revision.",
+        "ECO engineering change order clearance test interference check design CAD assembly BOM cost revision compare",
+        (
+            ("change", "Add a second core", "Set the batch to 20. Choose the sealed telemetry core and change its quantity to 2. Materials rise by $930. See which parts are short and which orders need review."),
+            ("clearance", "Move the bracket", "Choose Check clearance. Move the bracket +1 mm along X and check the overlap with the pump. Reset it to see the original gap."),
+            ("assembly-uses", "Take it to review", "Save the brief to share the quantities, cost and measurement. Check Where used on the parts list. In your own company you can start an engineering change for review."),
+        ),
+        start="change",
+    ),
     "assembly-costing": Workflow(
         "bom", "Assembly costing", "How much for one? How much for 50?",
         "Price a monitor from its bill of materials and find the parts that would hold up a production run.",
@@ -135,7 +152,7 @@ WORKFLOWS = {
             ("engineering-change", "Review the revised bill", "In BOM, open Changes & ECO. This example adds one $2.50 kit per valve. Keeping the selling price puts $75 of margin at stake. Check the supplier’s lead time alongside the new date."),
             ("ops-shop", "Find work already under way", "The order already has 12 units in production. Follow the work order to the shop and settle how to handle those units before releasing a new revision."),
         ),
-        action="Open Northstar’s order", start="orders",
+        start="sales",
     ),
     "step-viewer": Workflow(
         "cad", "STEP viewer", "Open a STEP file in your browser",
@@ -145,7 +162,6 @@ WORKFLOWS = {
             ("cad-step", "Check the whole assembly", "Choose Open model and select a .step or .stp file. The practice bracket has ten solids. Together they measure 120.0 × 80.0 × 59.8 mm."),
             ("cad-step-cover", "Pick the orange cover", "Select the cover to measure it on its own. It’s 50 × 70 mm and 3 mm thick. Switch to inches to check it against a supplier’s drawing. Choose Show all to return to the assembly."),
         ),
-        action="Open the STEP viewer",
     ),
     "checkbook": Workflow(
         "books", "Checkbook register", "An ordinary day in the checkbook",
@@ -167,20 +183,21 @@ WORKFLOWS = {
             ("books-reports", "Find the interest on the report", "Open Schedule F under Reports. Find the $354.17 on line 21b and select the interest account beside it."),
             ("books-interest", "Trace it back to the checkbook", "The entry shows the full payment and the two amounts it covered. Close it to review the other expenses, then print or export the report for your accountant."),
         ),
+        start="reports",
     ),
     "job-scheduling": Workflow(
-        "work", "Job scheduling", "Who’s due on site today?",
+        "tickets", "Job scheduling", "Who’s due on site today?",
         "Schedule a service call, follow a crew’s progress and find completed visits ready to invoice.",
         "jobs scheduling calendar dispatch schedule field service visit appointments customer work order crew time",
         (
             ("work-calendar", "Check the week", "Open Calendar and choose a crew to see its visits. If rain cancels the morning, select the affected visits and move them to another day."),
             ("jobs", "Check the morning visit", "Willow Court Apartments expects Elena at 9 a.m. The weekly lawn care visit is worth $185. Open it to see why the crew is waiting."),
-            ("work-ticket", "Get the crew back in", "Follow the issue from the visit. The customer has replied about the locked gate. Confirm access before resolving the issue, then return to the job."),
+            ("work-ticket", "Get the crew back in", "Follow the ticket from the visit. The customer has replied about the locked gate. Confirm access before resolving the ticket, then return to the job."),
             ("jobs-ready", "Review completed work", "When the crew finishes, complete the visit. Open To invoice and check the customer, visit and price before reviewing the draft."),
         ),
     ),
     "software-issues": Workflow(
-        "work", "Software issue tracking", "Two customer reports. One bug?",
+        "tickets", "Software issue tracking", "Two customer reports. One bug?",
         "Follow duplicate photos from a support ticket to the team working on Friday’s mobile app release.",
         "jira issues kanban scrum sprint board bug tracker software developer github linear tasks backlog release duplicate ticket project manager",
         (
@@ -189,31 +206,31 @@ WORKFLOWS = {
             ("software-investigation", "Find the owner", "Maya reproduced the problem on Android. Check what she’s testing and which verification task needs her fix."),
             ("software-backlog", "Decide what can wait", "Open Backlog. Compare Friday’s release with next week’s work. Street search is already planned for next week, while a larger check-in button has no sprint yet."),
         ),
-        "work/issues?project=APP", "Open the software board",
+        start="software",
     ),
     "issue-tracking": Workflow(
-        "work", "Field service issues", "What’s holding up the crew?",
+        "tickets", "Field service issues", "What’s holding up the crew?",
         "Follow a problem from the project board to the customer’s reply and the job that depends on it.",
         "tickets project task kanban board issues service crew visit blocker status tracking work management",
         (
             ("work-issues", "Scan the board", "Open Grounds maintenance. A locked gate, sprinkler heads and a parking question are at different stages. Choose the locked gate."),
-            ("work-ticket", "Read the reply", "June Kim says the side gate is unlocked. Check the conversation before marking the issue resolved and leaving a note for the crew."),
-            ("work-project", "Look at the whole project", "Open Projects. Check which visits belong to this project and which issues still need attention."),
+            ("work-ticket", "Read the reply", "June Kim says the side gate is unlocked. Check the conversation before marking the ticket resolved and leaving a note for the crew."),
+            ("work-project", "Look at the whole project", "Open Projects. Check which visits belong to this project and which tickets still need attention."),
         ),
-        "work/issues?project=SITE", "Open the crew board",
+        start="field",
     ),
     "service-invoices": Workflow(
-        "work", "Service invoices", "Which visits still need a bill?",
+        "tickets", "Service invoices", "Which visits still need a bill?",
         "Take a $185 visit from the crew schedule to the customer’s bill at Sparkline Exterior.",
         "jobber lawn care route recurring batch billing service jobs invoice field service payment visits",
         (
-            ("jobs", "Start with the crew schedule", "Willow Court is on hold. Open the issue to read the customer’s reply. Choose Resolve issue and return to the job."),
+            ("jobs", "Start with the crew schedule", "Willow Court is on hold. Open the ticket to read the customer’s reply. Choose Resolve ticket and return to the job."),
             ("work-invoice", "Review the draft", "When the crew finishes, choose Complete visit, then Review draft. Check the date, address and $185 total against the visit, then print the draft."),
             ("example-sparkline", "Bill the week together", "In the installed app, open Money In in Books. Sparkline has four visits totaling $720 ready for Friday billing. Check those visits before creating invoices."),
         ),
     ),
     "parts-inventory": Workflow(
-        "inventory", "Parts inventory", "Which shelf has the parts?",
+        "bom", "Parts inventory", "Which shelf has the parts?",
         "Compare stock across two plants and decide whether an existing order or a transfer will cover the gap.",
         "warehouse inventory management available stock check bin receipt parts movement material shelf transfer stock MMBE",
         (
@@ -221,20 +238,21 @@ WORKFLOWS = {
             ("ops-purchasing", "Check what’s coming in", "The stock list also shows 40 valve body castings on order. In the installed app, open Purchasing to check the order with Great Lakes Forgings before buying more."),
             ("ops-supply", "Look at the dates", "Open Supply & Demand in Planning. Follow each receipt and requirement in date order to see when a part will actually be available."),
         ),
+        start="inventory",
     ),
     "production-planning": Workflow(
-        "inventory", "Production planning", "What will hold up the next build?",
+        "bom", "Production planning", "What will hold up the next build?",
         "Use material requirements planning to trace a shortage to its order, then check supply and timing.",
         "MRP production planning controller shortage exception suggested planned orders capacity availability SAP MD04 MD07 safety stock supply demand",
         (
             ("ops-planning", "Find the part at risk", "Look for the finished valve at Milwaukee. The customer needs four more valves. Planning also allows for ten in safety stock, so the suggested build is 14."),
             ("ops-supply", "Trace the demand", "In Supply & Demand, find the sales order and read across to the balance. Compare the requested date with the incoming work order."),
-            ("ops-shop", "Check the job in the shop", "Before releasing more work, check the existing build. In the installed app, open Work and find the work order for 12 valves at Milwaukee."),
+            ("ops-shop", "Check the job in the shop", "Before releasing more work, check the existing build. In the installed app, open Tickets and find the work order for 12 valves at Milwaukee."),
         ),
-        "operations/planning", "Check shortages",
+        start="planning",
     ),
     "sales-orders": Workflow(
-        "orders", "Sales orders", "Can you promise all 30 valves?",
+        "sales", "Sales orders", "Can you promise all 30 valves?",
         "Check a customer order against stock and production, then plan a split delivery for the balance.",
         "customer sales orders crm VA01 VA05 ATP shipping split line partial delivery date shortage fulfillment sap",
         (
@@ -244,7 +262,7 @@ WORKFLOWS = {
         ),
     ),
     "quoting-software": Workflow(
-        "quotes", "Quoting software", "A price for the customer on the phone",
+        "sales", "Quoting software", "A price for the customer on the phone",
         "Turn a request into a line-by-line quote, check your margin and download the customer’s copy.",
         "make create estimate quote sales proposal price list volume discount quantity break spreadsheet inquiry manufacturing CPQ configure pricing",
         (
@@ -252,5 +270,26 @@ WORKFLOWS = {
             ("quote-draft", "Price the line", "Northstar Heavy Equipment wants 30 hydraulic control valves. At $487.60 each, the quote comes to $14,628. Check your margin before reviewing the total."),
             ("quote-review", "Read the customer’s copy", "Download the printable quote. The customer sees quantities and prices. Your margin stays private. In the installed app, save an email draft with the PDF attached."),
         ),
+        start="quotes",
+    ),
+    "capital-requests": Workflow(
+        "tickets", "Capital requests", "Can the fleet budget cover a new lift?",
+        "Follow a purchase request from a crew’s first estimate through budget review and a manager’s decision.",
+        "capex capital expenditure request purchase approvals budget workflow sign off equipment",
+        (
+            ("capital", "Compare the two requests", "The trailer still needs a budget review. Open the lift request to see the supplier’s price and how much is available."),
+            ("capital-decision", "Make the decision", "Approve or decline the purchase and record why. The request keeps the decision with the original estimate."),
+        ),
+        start="capex",
+    ),
+    "customer-support": Workflow(
+        "tickets", "Customer support", "Did the customer get the fix?",
+        "Trace a printing problem from the first report to the release that addressed it, then check back with the customer.",
+        "customer service help desk support ticket incident release delivery response follow up",
+        (
+            ("support", "Pick up a report", "Find the invoice with the clipped address. Compare it with the scheduling question, which may only need an answer."),
+            ("support-delivery", "Check the result", "Record the version the customer has received. Keep the ticket open for follow-up until the customer confirms the printout looks right."),
+        ),
+        start="support",
     ),
 }

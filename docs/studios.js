@@ -41,22 +41,40 @@ if (screens.length) {
   }
 }
 
-const chosen = new URLSearchParams(location.search).get("studio");
-const entrance = [...document.querySelectorAll(".entrances a")].find(a => a.dataset.key === chosen);
-if (entrance) {
-  const studio = entrance.querySelector("strong").textContent;
-  const example = entrance.dataset.company;
+const params = new URLSearchParams(location.search);
+const chosen = params.get("studio");
+const starts = JSON.parse(document.getElementById("starts")?.textContent || "{}");
+const choice = params.get("start") || chosen;
+const task = starts[choice];
+const entrance = [...document.querySelectorAll(".entrances [data-key]")].find(a => a.dataset.key === chosen);
+if (entrance && task?.studio === chosen) {
   const heading = document.getElementById("get-title");
   heading.prepend(entrance.querySelector("svg").cloneNode(true));
-  heading.append(" " + studio);
-  heading.nextElementSibling.textContent = "After installing, choose “Your company” and set “Open in” to " + studio + ". Or choose " + studio + " on the first screen to explore " + example + ". All seven studios are included.";
+  heading.append(" · " + task.name);
+  heading.nextElementSibling.textContent = "To start with your own records, choose “Your company” and set “Open in” to “" + task.label + "”. You can also choose “" + task.label + "” on the first screen to try " + task.company + ".";
   const back = document.querySelector(".back-to-sample");
-  back.href = "try/?studio=" + chosen + "#" + entrance.dataset.route;
-  back.textContent = "Return to " + example + " →";
+  const query = new URLSearchParams({ studio: chosen, start: choice });
+  back.href = "try/?" + query + "#" + task.route;
+  back.textContent = "Return to " + task.company + " →";
   back.hidden = false;
   const invite = document.getElementById("invitation");
   const url = new URL(invite.href);
-  url.search = "?subject=" + encodeURIComponent("Hosted Bomcad · " + studio) + "&body=" +
-    encodeURIComponent("Hi Derek,\n\nI’d like to try hosted Bomcad with " + studio + ". The first job I have in mind is ");
+  url.search = "?subject=" + encodeURIComponent("Hosted Bomcad · " + task.name) + "&body=" +
+    encodeURIComponent("Hi Derek,\n\nI’d like to try hosted Bomcad with " + task.name + ". The first job I have in mind is ");
   invite.href = url.href;
+}
+
+const controls = document.querySelector(".examples-control");
+if (controls) {
+  const examples = [...document.querySelectorAll(".showcase")];
+  let active = 0;
+  controls.hidden = false;
+  controls.querySelectorAll("button").forEach((button, index) => {
+    button.addEventListener("click", () => {
+      examples[active].hidden = true;
+      active = (active + (index ? 1 : -1) + examples.length) % examples.length;
+      examples[active].hidden = false;
+      controls.querySelector("span").textContent = (active + 1) + " / " + examples.length;
+    });
+  });
 }

@@ -28,11 +28,12 @@
   <header class="studio-head">
     <div class="identity"><svg class="mini" aria-hidden="true" viewBox="0 0 112 112"><use href="../brand/studios.svg#cad"/></svg><h1>Bomcad CAD</h1></div>
     <p class="lead">Open a STEP file on this device, pick out a part and check its dimensions. Explore a sample assembly and its parts list.</p>
-    <div class="studio-try"><a class="button" href="../try/?studio=cad#engineering/parts">Open a 3D model <span aria-hidden="true">→</span></a><p class="free">Sample records · No sign-up or download</p></div>
+    <div class="studio-try"><a class="button" href="../try/?studio=cad#engineering/parts">Open a 3D model <span aria-hidden="true">→</span></a><p class="free">Temporary sample · No sign-up</p></div>
   </header>
-  <section class="demonstration" aria-label="Sunpulse Telemetry">
-      <div role="tablist" class="selector" aria-label="Explore CAD"><button type="button" role="tab" id="view-eng-3d-studio" aria-controls="eng-3d-studio" aria-selected="true">Model</button><button type="button" role="tab" id="view-cad-step" aria-controls="cad-step" aria-selected="false" tabindex="-1">Your STEP file</button><button type="button" role="tab" id="view-cad-bracket" aria-controls="cad-bracket" aria-selected="false" tabindex="-1">Part</button><button type="button" role="tab" id="view-cad-bom" aria-controls="cad-bom" aria-selected="false" tabindex="-1">Parts list</button></div>
-      <figure id="eng-3d-studio" role="tabpanel" aria-labelledby="view-eng-3d-studio">
+  <section class="demonstration" aria-label="CAD examples">
+      <div role="tablist" class="selector" aria-label="Explore CAD"><button type="button" role="tab" id="view-eng-3d-studio" aria-controls="eng-3d-studio" aria-selected="true">Model</button><button type="button" role="tab" id="view-cad-step" aria-controls="cad-step" aria-selected="false" tabindex="-1">Your STEP file</button><button type="button" role="tab" id="view-cad-bracket" aria-controls="cad-bracket" aria-selected="false" tabindex="-1">Part</button><button type="button" role="tab" id="view-clearance" aria-controls="clearance" aria-selected="false" tabindex="-1">Clearance</button><button type="button" role="tab" id="view-cad-bom" aria-controls="cad-bom" aria-selected="false" tabindex="-1">Parts list</button></div>
+      <figure id="eng-3d-studio" role="tabpanel" aria-labelledby="view-eng-3d-studio"
+          data-trial="../try/?studio=cad#engineering/parts" data-get="../?studio=cad#get" data-action="Open a 3D model">
           <figcaption>Start with the assembled monitor. Orbit around the mounting plate to see how the pump sits under the cover.</figcaption>
           <a class="screen" href="../images/app/eng-3d-studio-light.webp" aria-label="Enlarge Sunpulse Telemetry · Model"
     style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
@@ -44,7 +45,8 @@
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>
-        </figure><figure id="cad-step" role="tabpanel" aria-labelledby="view-cad-step" hidden>
+        </figure><figure id="cad-step" role="tabpanel" aria-labelledby="view-cad-step"
+          data-trial="../try/?studio=cad#engineering/parts" data-get="../?studio=cad#get" data-action="Open a 3D model" hidden>
           <figcaption>Choose Open model in the browser. The file stays on your device. Try the practice bracket if you don’t have a file handy. <a class="text-link" href="../try/step/bracket.step" download="bracket.step">Download the practice bracket</a></figcaption>
           <a class="screen" href="../images/app/cad-step-light.webp" aria-label="Enlarge Sunpulse Telemetry · Your STEP file"
     style="--x:0;--y:0;--w:1600;--h:1000;--trim:105">
@@ -56,7 +58,8 @@
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>
-        </figure><figure id="cad-bracket" role="tabpanel" aria-labelledby="view-cad-bracket" hidden>
+        </figure><figure id="cad-bracket" role="tabpanel" aria-labelledby="view-cad-bracket"
+          data-trial="../try/?studio=cad#engineering/parts" data-get="../?studio=cad#get" data-action="Open a 3D model" hidden>
           <figcaption>Pick the bracket in the parts list. Switch to millimeters to compare its size with a supplier’s drawing.</figcaption>
           <a class="screen" href="../images/app/cad-bracket-light.webp" aria-label="Enlarge Sunpulse Telemetry · Part"
     style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
@@ -68,8 +71,22 @@
     </picture>
     <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
   </a>
-        </figure><figure id="cad-bom" role="tabpanel" aria-labelledby="view-cad-bom" hidden>
-          <figcaption>Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit.</figcaption>
+        </figure><figure id="clearance" role="tabpanel" aria-labelledby="view-clearance"
+          data-trial="../try/?studio=bom&amp;start=change#engineering/materials?tab=change" data-get="../?studio=bom&amp;start=change#get" data-action="Preview a change" hidden>
+          <figcaption>Move the bracket 1 mm toward the pump. A gap of 0.2 mm turns into an overlap. Save the measurement with the proposed change. <a class="text-link" href="../try/?studio=bom&amp;start=change#engineering/materials?tab=change">Preview a change →</a></figcaption>
+          <a class="screen" href="../images/app/clearance-light.webp" aria-label="Enlarge Sunpulse Telemetry · Clearance"
+    style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
+    <picture>
+      <source media="(max-width:40rem) and (prefers-color-scheme:dark)" srcset="../images/app/clearance-mobile-dark.webp">
+      <source media="(max-width:40rem)" srcset="../images/app/clearance-mobile-light.webp">
+      <source media="(prefers-color-scheme:dark)" srcset="../images/app/clearance-dark.webp">
+      <img src="../images/app/clearance-light.webp" width="1600" height="1000" loading="lazy" alt="Sunpulse Telemetry · Clearance">
+    </picture>
+    <span class="expand" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg></span>
+  </a>
+        </figure><figure id="cad-bom" role="tabpanel" aria-labelledby="view-cad-bom"
+          data-trial="../try/?studio=bom#engineering/materials" data-get="../?studio=bom#get" data-action="Cost a build" hidden>
+          <figcaption>Open the BOM beside the design. The sealed core and clamp each appear once in the finished unit. <a class="text-link" href="../try/?studio=bom#engineering/materials">Cost a build →</a></figcaption>
           <a class="screen" href="../images/app/cad-bom-light.webp" aria-label="Enlarge Sunpulse Telemetry · Parts list"
     style="--x:0;--y:0;--w:1600;--h:1000;--trim:0">
     <picture>

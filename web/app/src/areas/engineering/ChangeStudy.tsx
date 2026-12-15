@@ -5,6 +5,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RecordLink } from "../../components/RecordLink";
 import { countOf, formatMoney, formatSignedMoney, triggerBlobDownload } from "../../lib/format";
+import { inBrowserSample } from "../../lib/browserSample";
 import { useAppState } from "../../state/AppStateContext";
 import type { BomLineRecord, BomRecord, ItemRecord } from "../../types/domain";
 import { buildPlan, effectiveOn, materialCost, stillValid, type BomExplosionLine, type BuildData } from "./buildPlan";
@@ -189,6 +190,7 @@ export function ChangeStudy({ bom, selected, data, components, buildQty, canDraf
         <button type="button" className="btn" disabled={!canUseStudy} onClick={saveBrief}>
           <Download size={14} /> Save brief
         </button>
+        {inBrowserSample && <a className="btn btn-primary" target="_blank" rel="noreferrer" href="../?studio=bom&start=change#get">Use my own parts</a>}
         {canDraft && <button type="button" className="btn btn-primary" disabled={!canUseStudy || (ambiguous && changed)}
           onClick={draftEco}><GitBranch size={14} /> Draft ECO</button>}
       </>}>
