@@ -57,7 +57,8 @@ test("a gift return restores stock at cost and a credited visit shows no payment
     ]);
     expect(response.ok(), await response.text()).toBeTruthy();
     await expect(inspector).toContainText("Credit available");
-    await expect(inspector).toContainText("Gift receipt 747");
+    await expect(inspector).toContainText("Unopened rear light · Gift receipt 747");
+    await expect(inspector).not.toContainText("Gift receipt 747 · Rear light");
     await expect(inspector).not.toContainText("Balance due");
     await post("/books/op/books.invoices.credit", response.request().postDataJSON());
     const { positions } = await server.apiFetch<{ positions: { on_hand: string; total_value: string; storage_location: string }[] }>(

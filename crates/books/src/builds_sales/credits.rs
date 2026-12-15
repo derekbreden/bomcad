@@ -23,6 +23,15 @@ fn nonempty(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn names_item(description: &str, name: &str) -> bool {
+    let text = description.to_lowercase();
+    let item = name.to_lowercase();
+    text.match_indices(&item).any(|(start, _)| {
+        !text[..start].ends_with(char::is_alphanumeric)
+            && !text[start + item.len()..].starts_with(char::is_alphanumeric)
+    })
+}
+
 fn prior_issue(
     ws: &BooksWorkspace,
     credit_id: &str,
@@ -226,10 +235,12 @@ pub fn record_customer_credit_v3(
         units = returned.quantity;
         let name = posting.restock(returned, original.as_ref())?;
         primary_je_id = format!("RMA-{credit_id}");
-        if !description.is_empty() {
+        if description.is_empty() {
+            description = name;
+        } else if !names_item(&description, &name) {
             description.push_str(" · ");
+            description.push_str(&name);
         }
-        description.push_str(&name);
     }
     if let Some(part) = &req.replacement_part_id {
         let replacement_journal = posting.replace(part)?;
