@@ -30,6 +30,9 @@ export interface SalesEscalationsPanelProps {
   isLiveServerConnected: boolean;
   focusEscalationId?: string | null;
   onFocusConsumed?: () => void;
+  autoOpenCreate?: boolean;
+  initialCreateDepartment?: string | null;
+  onAutoOpenCreateConsumed?: () => void;
   onOpenOrder: (orderId: string) => void;
   onOpenProposal: (proposalId: string) => void;
   onInspect: (rec: InspectedRecord) => void;
@@ -295,6 +298,9 @@ export function SalesEscalationsPanel({
   isLiveServerConnected,
   focusEscalationId,
   onFocusConsumed,
+  autoOpenCreate,
+  initialCreateDepartment,
+  onAutoOpenCreateConsumed,
   onOpenOrder,
   onInspect,
   onToast,
@@ -376,6 +382,18 @@ export function SalesEscalationsPanel({
     setSelectedId(focusEscalationId);
     onFocusConsumed?.();
   }, [focusEscalationId, onFocusConsumed]);
+
+  useEffect(() => {
+    if (!autoOpenCreate) return;
+    if (canMutateEscalations) {
+      const resolved = resolveDepartmentFilterKey(initialCreateDepartment ?? null);
+      if (resolved && resolved !== "All") {
+        setNewDept(resolved);
+      }
+      setCreateOpen(true);
+    }
+    onAutoOpenCreateConsumed?.();
+  }, [autoOpenCreate, initialCreateDepartment, canMutateEscalations, onAutoOpenCreateConsumed]);
 
   const handleDownloadAttachment = async (att: HubAttachment) => {
     setDownloadingAttachmentId(att.id);
@@ -898,16 +916,65 @@ export function SalesEscalationsPanel({
         ) : visibleItems.length === 0 ? (
           <div
             className="card-body"
-            style={{ display: "flex", alignItems: "center", gap: 10, color: "var(--text-secondary)" }}
+            data-testid="escalations-empty-state"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 12,
+              color: "var(--text-secondary)",
+            }}
           >
-            <CheckCircle2 size={16} style={{ color: "var(--status-green)" }} />
-            <span>
-              {statusMode === "active"
-                ? `No active escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}.`
-                : statusMode === "resolved"
-                  ? `No resolved or closed escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}.`
-                  : "No escalations match the current filters."}
-            </span>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0 }}>
+              <CheckCircle2 size={16} style={{ color: "var(--status-green)", marginTop: 2, flexShrink: 0 }} />
+              <div>
+                <div className="cell-focal">
+                  {statusMode === "active"
+                    ? `No active escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}`
+                    : statusMode === "resolved"
+                      ? `No resolved or closed escalations${department !== "All" ? ` in ${deptLabel(department)}` : ""}`
+                      : "No escalations match the current filters"}
+                </div>
+                <div className="cell-muted" style={{ fontSize: "var(--text-xs)", marginTop: 2 }}>
+                  Route credit holds, engineering questions, or delivery blockers to the right team with SLA tracking.
+                </div>
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {(department !== "All" || overdueOnly || preOrderOnly || statusMode !== "active") && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="escalations-empty-clear-filters-btn"
+                  onClick={() => {
+                    setDepartment("All");
+                    setOverdueOnly(false);
+                    setPreOrderOnly(false);
+                    setStatusMode("active");
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+              {canMutateEscalations && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-testid="escalations-empty-create-btn"
+                  disabled={!isLiveServerConnected}
+                  onClick={() => {
+                    if (department !== "All") {
+                      setNewDept(department);
+                    }
+                    setCreateOpen(true);
+                  }}
+                >
+                  <Plus size={13} />
+                  <span>Log escalation</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="table-wrap">

@@ -12,6 +12,7 @@ import {
 } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
+import { AccountSearchSelect } from "./AccountSearchSelect";
 import { ContactPickerField } from "./ContactsBookPanel";
 
 export interface CheckbookAccountOption {
@@ -283,6 +284,10 @@ export function CheckbookWriteCheckModal({
     () => normalizeZero(lines.reduce((sum, l) => sum + parseDecimal(l.amount), 0)),
     [lines],
   );
+  const checkCategoryAccounts = useMemo(
+    () => allAccounts.filter((a) => a.code !== bankAccount),
+    [allAccounts, bankAccount],
+  );
 
   const submitCheck = async (printPdf: boolean) => {
     if (!payeeName.trim()) {
@@ -514,16 +519,6 @@ export function CheckbookWriteCheckModal({
         onSubmit={handleSubmit}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <datalist id="checkbook-check-coa">
-          {allAccounts
-            .filter((a) => a.code !== bankAccount)
-            .map((a) => (
-              <option key={a.code} value={a.code}>
-                {a.code} — {a.name}
-              </option>
-            ))}
-        </datalist>
-
         <div className="form-grid">
           <div className="field">
             <label htmlFor="cb-chk-bank">Bank Account</label>
@@ -662,97 +657,118 @@ export function CheckbookWriteCheckModal({
               <span>Add Split Line</span>
             </button>
           </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {lines.map((line, idx) => (
               <div
                 key={line.id}
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "minmax(115px, 1.2fr) minmax(95px, 0.9fr) minmax(105px, 1fr) minmax(105px, 1fr) auto",
+                  display: "flex",
+                  flexDirection: "column",
                   gap: 6,
-                  alignItems: "end",
+                  paddingTop: idx > 0 ? 10 : 0,
+                  borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
                 }}
               >
-                <div className="field">
-                  <label htmlFor={`cb-chk-cat-${idx}`}>Category Account</label>
-                  <input
-                    id={`cb-chk-cat-${idx}`}
-                    list="checkbook-check-coa"
-                    className="input mono"
-                    placeholder="e.g. 6280"
-                    value={line.accountCode}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) => (r.id === line.id ? { ...r, accountCode: e.target.value } : r)),
-                      )
-                    }
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`cb-chk-amt-${idx}`}>
-                    {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
-                  </label>
-                  <input
-                    id={`cb-chk-amt-${idx}`}
-                    className="input mono num"
-                    placeholder="0.00 or -credit"
-                    value={line.amount}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
-                      )
-                    }
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`cb-chk-ent-${idx}`}>Enterprise</label>
-                  <input
-                    id={`cb-chk-ent-${idx}`}
-                    className="input"
-                    placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
-                    value={line.enterprise}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
-                      )
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor={`cb-chk-field-${idx}`}>
-                    {isAgFarm ? "Field / Tract" : "Line Note"}
-                  </label>
-                  <input
-                    id={`cb-chk-field-${idx}`}
-                    className="input"
-                    placeholder={isAgFarm ? "e.g. North 80" : "Optional"}
-                    value={isAgFarm ? line.fieldTract : line.memo}
-                    onChange={(e) =>
-                      setLines((prev) =>
-                        prev.map((r) =>
-                          r.id === line.id
-                            ? isAgFarm
-                              ? { ...r, fieldTract: e.target.value }
-                              : { ...r, memo: e.target.value }
-                            : r,
-                        ),
-                      )
-                    }
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-icon btn-ghost"
-                  aria-label="Remove check split line"
-                  disabled={lines.length <= 1}
-                  onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(220px, 1.8fr) minmax(135px, 0.9fr) auto",
+                    gap: 8,
+                    alignItems: "end",
+                  }}
                 >
-                  <Trash2 size={13} />
-                </button>
+                  <div className="field">
+                    <label htmlFor={`cb-chk-cat-${idx}`}>Category Account</label>
+                    <AccountSearchSelect
+                      id={`cb-chk-cat-${idx}`}
+                      accounts={checkCategoryAccounts}
+                      value={line.accountCode}
+                      placeholder="Search account code or name…"
+                      testId={`checkbook-check-account-${idx}`}
+                      required
+                      onChange={(code) =>
+                        setLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, accountCode: code } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`cb-chk-amt-${idx}`}>
+                      {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
+                    </label>
+                    <input
+                      id={`cb-chk-amt-${idx}`}
+                      className="input mono num"
+                      placeholder="0.00"
+                      value={line.amount}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                        )
+                      }
+                      required
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-icon btn-ghost"
+                    aria-label="Remove check split line"
+                    disabled={lines.length <= 1}
+                    onClick={() => setLines((prev) => prev.filter((r) => r.id !== line.id))}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                  }}
+                >
+                  <div className="field">
+                    <label htmlFor={`cb-chk-ent-${idx}`}>Enterprise</label>
+                    <input
+                      id={`cb-chk-ent-${idx}`}
+                      className="input"
+                      placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                      value={line.enterprise}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor={`cb-chk-field-${idx}`}>
+                      {isAgFarm ? "Field / Tract" : "Line Note"}
+                    </label>
+                    <input
+                      id={`cb-chk-field-${idx}`}
+                      className="input"
+                      placeholder={isAgFarm ? "e.g. North 80" : "Optional"}
+                      value={isAgFarm ? line.fieldTract : line.memo}
+                      onChange={(e) =>
+                        setLines((prev) =>
+                          prev.map((r) =>
+                            r.id === line.id
+                              ? isAgFarm
+                                ? { ...r, fieldTract: e.target.value }
+                                : { ...r, memo: e.target.value }
+                              : r,
+                          ),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
               </div>
             ))}
+            <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+              Enter a negative amount (e.g. -320.00) for a credit or rebate offset line.
+            </div>
           </div>
         </div>
       </form>
@@ -816,6 +832,10 @@ export function CheckbookRecordDepositModal({
   }, [open, defaultBankAccount, bankAccounts, allAccounts]);
 
   const effectiveBankAccount = depositKind === "undeposited" ? "1120" : bankAccount;
+  const depositSourceAccounts = useMemo(
+    () => allAccounts.filter((a) => a.code !== effectiveBankAccount),
+    [allAccounts, effectiveBankAccount],
+  );
   const totalDepositAmount = useMemo(() => {
     if (depositKind === "customer_retainer") {
       return Math.max(0, parseDecimal(retainerAmount));
@@ -1054,16 +1074,6 @@ export function CheckbookRecordDepositModal({
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 10 }}
       >
-        <datalist id="checkbook-deposit-coa">
-          {allAccounts
-            .filter((a) => a.code !== effectiveBankAccount)
-            .map((a) => (
-              <option key={a.code} value={a.code}>
-                {a.code} — {a.name}
-              </option>
-            ))}
-        </datalist>
-
         <div className="segmented" role="group" aria-label="Deposit type" style={{ alignSelf: "flex-start" }}>
           <button
             type="button"
@@ -1193,97 +1203,118 @@ export function CheckbookRecordDepositModal({
                 <span>Add Split Line</span>
               </button>
             </div>
-            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {splitLines.map((line, idx) => (
                 <div
                   key={line.id}
                   style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(115px, 1.2fr) minmax(95px, 0.9fr) minmax(105px, 1fr) minmax(105px, 1fr) auto",
+                    display: "flex",
+                    flexDirection: "column",
                     gap: 6,
-                    alignItems: "end",
+                    paddingTop: idx > 0 ? 10 : 0,
+                    borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
                   }}
                 >
-                  <div className="field">
-                    <label htmlFor={`cb-dep-cat-${idx}`}>Source / Income Account</label>
-                    <input
-                      id={`cb-dep-cat-${idx}`}
-                      list="checkbook-deposit-coa"
-                      className="input mono"
-                      placeholder="e.g. 4120 or 1120"
-                      value={line.accountCode}
-                      onChange={(e) =>
-                        setSplitLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, accountCode: e.target.value } : r)),
-                        )
-                      }
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`cb-dep-amt-${idx}`}>
-                      {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
-                    </label>
-                    <input
-                      id={`cb-dep-amt-${idx}`}
-                      className="input mono num"
-                      placeholder="0.00 or -deduction"
-                      value={line.amount}
-                      onChange={(e) =>
-                        setSplitLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
-                        )
-                      }
-                      required
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`cb-dep-ent-${idx}`}>Enterprise</label>
-                    <input
-                      id={`cb-dep-ent-${idx}`}
-                      className="input"
-                      placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
-                      value={line.enterprise}
-                      onChange={(e) =>
-                        setSplitLines((prev) =>
-                          prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
-                        )
-                      }
-                    />
-                  </div>
-                  <div className="field">
-                    <label htmlFor={`cb-dep-field-${idx}`}>
-                      {isAgFarm ? "Field / Tract" : "Line Note"}
-                    </label>
-                    <input
-                      id={`cb-dep-field-${idx}`}
-                      className="input"
-                      placeholder={isAgFarm ? "e.g. South 160" : "Optional"}
-                      value={isAgFarm ? line.fieldTract : line.memo}
-                      onChange={(e) =>
-                        setSplitLines((prev) =>
-                          prev.map((r) =>
-                            r.id === line.id
-                              ? isAgFarm
-                                ? { ...r, fieldTract: e.target.value }
-                                : { ...r, memo: e.target.value }
-                              : r,
-                          ),
-                        )
-                      }
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-icon btn-ghost"
-                    aria-label="Remove deposit split line"
-                    disabled={splitLines.length <= 1}
-                    onClick={() => setSplitLines((prev) => prev.filter((r) => r.id !== line.id))}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "minmax(220px, 1.8fr) minmax(135px, 0.9fr) auto",
+                      gap: 8,
+                      alignItems: "end",
+                    }}
                   >
-                    <Trash2 size={13} />
-                  </button>
+                    <div className="field">
+                      <label htmlFor={`cb-dep-cat-${idx}`}>Source / Income Account</label>
+                      <AccountSearchSelect
+                        id={`cb-dep-cat-${idx}`}
+                        accounts={depositSourceAccounts}
+                        value={line.accountCode}
+                        placeholder="Search account code or name…"
+                        testId={`checkbook-deposit-account-${idx}`}
+                        required
+                        onChange={(code) =>
+                          setSplitLines((prev) =>
+                            prev.map((r) => (r.id === line.id ? { ...r, accountCode: code } : r)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor={`cb-dep-amt-${idx}`}>
+                        {idx === 0 ? "Amount ($)" : `Line ${idx + 1} ($)`}
+                      </label>
+                      <input
+                        id={`cb-dep-amt-${idx}`}
+                        className="input mono num"
+                        placeholder="0.00"
+                        value={line.amount}
+                        onChange={(e) =>
+                          setSplitLines((prev) =>
+                            prev.map((r) => (r.id === line.id ? { ...r, amount: e.target.value } : r)),
+                          )
+                        }
+                        required
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-icon btn-ghost"
+                      aria-label="Remove deposit split line"
+                      disabled={splitLines.length <= 1}
+                      onClick={() => setSplitLines((prev) => prev.filter((r) => r.id !== line.id))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: 8,
+                    }}
+                  >
+                    <div className="field">
+                      <label htmlFor={`cb-dep-ent-${idx}`}>Enterprise</label>
+                      <input
+                        id={`cb-dep-ent-${idx}`}
+                        className="input"
+                        placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                        value={line.enterprise}
+                        onChange={(e) =>
+                          setSplitLines((prev) =>
+                            prev.map((r) => (r.id === line.id ? { ...r, enterprise: e.target.value } : r)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor={`cb-dep-field-${idx}`}>
+                        {isAgFarm ? "Field / Tract" : "Line Note"}
+                      </label>
+                      <input
+                        id={`cb-dep-field-${idx}`}
+                        className="input"
+                        placeholder={isAgFarm ? "e.g. South 160" : "Optional"}
+                        value={isAgFarm ? line.fieldTract : line.memo}
+                        onChange={(e) =>
+                          setSplitLines((prev) =>
+                            prev.map((r) =>
+                              r.id === line.id
+                                ? isAgFarm
+                                  ? { ...r, fieldTract: e.target.value }
+                                  : { ...r, memo: e.target.value }
+                                : r,
+                            ),
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
                 </div>
               ))}
+              <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                Enter a negative amount (e.g. -450.00) for drying, hauling, or checkoff deductions.
+              </div>
             </div>
           </div>
         )}

@@ -13,6 +13,7 @@ import { MoneyInView } from "./MoneyInView";
 import { AssetsLoansTaxView, formatAssetMacrsLabel } from "./AssetsLoansTaxView";
 import { ReportsCpaView } from "./ReportsCpaView";
 import { emitNavHints } from "../../lib/navHints";
+import { todayIsoDate } from "../../lib/format";
 import {
   ACCOUNT_ROLE_OPTIONS,
   cleanCheckbookMemo,
@@ -23,7 +24,8 @@ import {
 import { ChartOfAccountsPanel } from "./components/ChartOfAccountsPanel";
 import { PaperReconcilePanel } from "./components/PaperReconcilePanel";
 import { AgDomainQuickPanel, CreateInvoiceModal, CustomerDepositModal } from "./components/InvoiceModals";
-import { DisposeAssetModal, RegisterFixedAssetModal } from "./components/AssetLoanFuelModals";
+import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal } from "./components/AssetLoanFuelModals";
+import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
 import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
@@ -3419,5 +3421,360 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const shopAssets = renderLiveView("acme-cnc", "cnc_job_shop", <AssetsLoansTaxView />);
     expect(screen.getByLabelText("Gross Wages (5300 / 6010)")).toBeInTheDocument();
     shopAssets.unmount();
+  });
+
+  it("RegisterLoanModal defaults Origination Proceeds GL to Register Only and starts principal and APR blank with placeholders", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.accounts.list")) {
+        return jsonResp({
+          ok: true,
+          data: [
+            { code: "1100", name: "Farm Checking", account_type: "asset", role: "bank", active: true },
+            { code: "2500", name: "Term Equipment Loans", account_type: "liability", role: "loan_payable", active: true },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.loans.register")) {
+        return jsonResp({ ok: true, data: { loan_id: "LN-TEST-1" } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const onClose = vi.fn();
+    renderLiveView("callahan-farm", "ag_farm", <RegisterLoanModal open={true} onClose={onClose} />);
+
+    const drawer = await screen.findByTestId("register-loan-drawer");
+    const proceedsSelect = within(drawer).getByTestId("register-loan-proceeds-select") as HTMLSelectElement;
+    const principalInput = within(drawer).getByTestId("register-loan-principal-input") as HTMLInputElement;
+    const aprInput = within(drawer).getByTestId("register-loan-apr-input") as HTMLInputElement;
+
+    expect(proceedsSelect.value).toBe("");
+    expect(proceedsSelect.selectedOptions[0]?.textContent).toContain("Register Only");
+    expect(drawer.textContent).toContain(
+      "Leave as Register Only if this loan is an existing balance or proceeds were already recorded in your checkbook",
+    );
+    expect(principalInput.value).toBe("");
+    expect(principalInput.placeholder).toBe("e.g. 75000.00");
+    expect(aprInput.value).toBe("");
+    expect(aprInput.placeholder).toBe("e.g. 6.75");
+
+    // Submitting without a starting principal blocks registration with validation guidance
+    fireEvent.change(within(drawer).getByLabelText(/Lender Name/i), {
+      target: { value: "Farm Credit Services" },
+    });
+    fireEvent.submit(drawer.querySelector("form")!);
+    expect(requests.some((r) => r.path.endsWith("/books/op/books.loans.register"))).toBe(false);
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("Enter a starting principal amount");
+    });
+
+    // Submitting with explicit principal and APR registers without booking phantom cash proceeds
+    fireEvent.change(principalInput, { target: { value: "42000.00" } });
+    fireEvent.change(aprInput, { target: { value: "6.25" } });
+    fireEvent.submit(drawer.querySelector("form")!);
+
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.loans.register"))).toBe(true);
+    });
+    const regReq = requests.find((r) => r.path.endsWith("/books/op/books.loans.register"))!;
+    expect(regReq.body).toMatchObject({
+      lender_name: "Farm Credit Services",
+      original_principal: "42000.00",
+      apr_percent: "6.250",
+    });
+    expect(regReq.body as Record<string, unknown>).not.toHaveProperty("proceeds_account");
+  });
+
+  it("CheckbookActionModals displays full code and name account labels and submits the exact GL code", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.checks.next_number")) {
+        return jsonResp({ ok: true, data: { next_check_number: "1104" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.checks.write")) {
+        return jsonResp({ ok: true, data: { check_id: "CHK-1104", check_number: "1104" } });
+      }
+      return jsonResp({ ok: true, data: { items: [], total: 0 } });
+    });
+
+    const accounts = [
+      { code: "1100", name: "Farm Checking", role: "bank", accountType: "asset", balance: "50000.00", active: true },
+      { code: "6280", name: "Farm Supplies", role: "expense", accountType: "expense", balance: "1200.00", active: true },
+      { code: "6170", name: "Fertilizers & Lime", role: "expense", accountType: "expense", balance: "4200.00", active: true },
+    ];
+
+    renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <CheckbookWriteCheckModal
+        open={true}
+        onClose={vi.fn()}
+        defaultBankAccount="1100"
+        bankAccounts={[accounts[0]]}
+        allAccounts={accounts}
+      />,
+    );
+
+    const drawer = await screen.findByTestId("checkbook-write-check-drawer");
+    const acctInput = within(drawer).getByTestId("checkbook-check-account-0") as HTMLInputElement;
+    expect(acctInput.value).toBe("6280 — Farm Supplies");
+
+    // Search by account name and select an option from the dropdown
+    fireEvent.focus(acctInput);
+    fireEvent.change(acctInput, { target: { value: "fert" } });
+    const listbox = await within(drawer).findByTestId("checkbook-check-account-0-listbox");
+    const fertOption = within(listbox).getByRole("option", { name: /6170 — Fertilizers & Lime/i });
+    fireEvent.click(fertOption);
+    expect(acctInput.value).toBe("6170 — Fertilizers & Lime");
+
+    const amtInput = within(drawer).getByLabelText(/Amount \(\$\)/i) as HTMLInputElement;
+    expect(amtInput.placeholder).toBe("0.00");
+
+    fireEvent.change(within(drawer).getByLabelText(/Pay to the Order of/i), {
+      target: { value: "Prairie Ag Co-op" },
+    });
+    fireEvent.change(amtInput, { target: { value: "850.00" } });
+    fireEvent.click(within(drawer).getByTestId("checkbook-write-check-submit"));
+
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.checks.write"))).toBe(true);
+    });
+    const writeReq = requests.find((r) => r.path.endsWith("/books/op/books.checks.write"))!;
+    expect(writeReq.body).toMatchObject({
+      bank_account_code: "1100",
+      payee_name: "Prairie Ag Co-op",
+      lines: [expect.objectContaining({ account_code: "6170", amount: "850.00" })],
+    });
+  });
+
+  it("BooksOverviewView passes local as_of date, uses responsive shortcuts grid, and exposes Entity Type and Fiscal Year in CompanyTaxInfoModal", async () => {
+    const requests: CapturedRequest[] = [];
+    const expectedLocalToday = todayIsoDate();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/overview")) {
+        const requestedAsOf = new URLSearchParams(url.search).get("as_of") || expectedLocalToday;
+        return jsonResp({
+          ok: true,
+          data: {
+            as_of: requestedAsOf,
+            books: {
+              checking_balance: "48200.00",
+              ar_open_total: "0.00",
+              ap_open_total: "0.00",
+              credit_card_balance: "0.00",
+              ytd_net_income: "12500.00",
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/finance/statements")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            income_statement: { total_revenue: "20000.00", total_opex: "7500.00", net_income: "12500.00" },
+            balance_sheet: { assets: { "1100": "48200.00" }, liabilities: {} },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding")) {
+        return jsonResp({ ok: true, data: { legal_name: "Callahan Farms LLC", tax_id: "47-1234567" } });
+      }
+      if (url.pathname.endsWith("/books/op/books.company.branding.set")) {
+        return jsonResp({ ok: true, data: parsedBody });
+      }
+      if (url.pathname.endsWith("/master/companies") && (init?.method ?? "GET") === "GET") {
+        return jsonResp({
+          ok: true,
+          data: {
+            items: [
+              {
+                id: "US01",
+                version: 2,
+                archived: false,
+                data: {
+                  company_code: "US01",
+                  legal_name: "Callahan Farms LLC",
+                  business_profile: "ag_farm",
+                  base_currency: "USD",
+                  fiscal_year_start_month: 1,
+                },
+              },
+            ],
+            total: 1,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/master/companies/US01") && init?.method === "PUT") {
+        return jsonResp({ ok: true, data: { id: "US01", version: 3, data: parsedBody } });
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+
+    renderLiveView("callahan-farm", "ag_farm", <BooksOverviewView offlineQueuedCount={0} />);
+
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/overview"))).toBe(true);
+    });
+    const overviewReq = requests.find((r) => r.path.endsWith("/overview"))!;
+    expect(new URLSearchParams(overviewReq.search).get("as_of")).toBe(expectedLocalToday);
+
+    const shortcutsCard = await screen.findByTestId("books-quick-actions");
+    const shortcutsGrid = shortcutsCard.querySelector(".books-shortcuts-grid") as HTMLElement | null;
+    expect(shortcutsGrid).not.toBeNull();
+    expect(shortcutsGrid!.style.gridTemplateColumns).toBe("");
+
+    fireEvent.click(screen.getByTestId("books-overview-more-btn"));
+    fireEvent.click(await screen.findByTestId("books-overview-tax-info-btn"));
+    const taxModal = await screen.findByTestId("company-tax-info-modal");
+
+    const entitySelect = within(taxModal).getByTestId("company-tax-entity-type") as HTMLSelectElement;
+    const fiscalSelect = within(taxModal).getByTestId("company-tax-fiscal-year") as HTMLSelectElement;
+    fireEvent.change(entitySelect, { target: { value: "llc" } });
+    fireEvent.change(fiscalSelect, { target: { value: "7" } });
+    fireEvent.click(within(taxModal).getByTestId("company-tax-info-save-btn"));
+
+    await waitFor(() => {
+      expect(requests.some((r) => r.path.endsWith("/books/op/books.company.branding.set"))).toBe(true);
+      expect(requests.some((r) => r.path.endsWith("/master/companies/US01") && r.method === "PUT")).toBe(true);
+    });
+    const companyPut = requests.find((r) => r.path.endsWith("/master/companies/US01") && r.method === "PUT")!;
+    expect(companyPut.body).toMatchObject({
+      expected_version: 2,
+      data: expect.objectContaining({ fiscal_year_start_month: 7 }),
+    });
+  });
+
+  it("ReceiptInboxPanel provides View receipt preview on approved receipts and embeds the receipt image above collapsed OCR text in View entry", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname.endsWith("/books/op/books.receipts.list")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            receipts: [
+              {
+                receipt_id: "RCP-APP-1",
+                attachment_id: "ATT-APP-1",
+                sha256: "abc123",
+                filename: "tractor-parts.jpg",
+                mime_type: "image/jpeg",
+                status: "approved",
+                linked_journal_id: "JE-RCP-1",
+                approved_vendor: "Midwest Implement",
+                approved_date: "2026-06-14",
+                approved_total: "315.40",
+                ocr_raw_text: "MIDWEST IMPLMT\nFILTER KIT 315.40",
+                extracted: { vendor: "Midwest Implement", date: "2026-06-14", total: "315.40", suggested_category: "6280" },
+              },
+              {
+                receipt_id: "RCP-PEND-2",
+                attachment_id: "ATT-PEND-2",
+                sha256: "def456",
+                filename: "shop-supplies.png",
+                mime_type: "image/png",
+                status: "needs_review",
+                extracted: { vendor: "Tractor Supply", date: "2026-06-15", total: "89.95", suggested_category: "6280" },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/finance/journal")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            entries: [
+              {
+                id: "JE-RCP-1",
+                date: "2026-06-14",
+                description: "Receipt RCP-APP-1 — Midwest Implement",
+                reference: "RCP-APP-1",
+                is_reversed: false,
+                total_debit: "315.40",
+                total_credit: "315.40",
+                lines: [
+                  { account: "6280", account_name: "Farm Supplies", debit: "315.40", credit: "0.00", memo: "Filter kit" },
+                  { account: "1100", account_name: "Farm Checking", debit: "0.00", credit: "315.40", memo: "Paid receipt RCP-APP-1 (Midwest Implement)" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/books/op/books.attachments.read")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            meta: { mime_type: "image/jpeg" },
+            content_base64: btoa("fake-jpeg-bytes"),
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const coa = [
+      { code: "6280", name: "Farm Supplies" },
+      { code: "6170", name: "Fertilizers & Lime" },
+    ];
+
+    renderLiveView("callahan-farm", "ag_farm", <ReceiptInboxPanel stagedPreviewReceipts={[]} coaAccounts={coa} />);
+
+    // Approved receipt exposes View receipt preview
+    const viewReceiptBtn = await screen.findByTestId("view-receipt-file-RCP-APP-1");
+    fireEvent.click(viewReceiptBtn);
+    const previewModal = await screen.findByTestId("receipt-file-preview-modal");
+    await waitFor(() => {
+      expect(within(previewModal).getByAltText("tractor-parts.jpg")).toBeInTheDocument();
+    });
+    expect(
+      requests.some(
+        (r) =>
+          r.path.endsWith("/books/op/books.attachments.read") &&
+          (r.body as Record<string, unknown>)?.attachment_id === "ATT-APP-1",
+      ),
+    ).toBe(true);
+    fireEvent.click(within(previewModal).getAllByRole("button", { name: /^Close$/i })[0]);
+
+    // View entry embeds original receipt image prominently and keeps raw OCR collapsed in <details>
+    fireEvent.click(screen.getByTestId("view-receipt-entry-RCP-APP-1"));
+    const entryDrawer = await screen.findByTestId("receipt-entry-drawer");
+    await waitFor(() => {
+      expect(within(entryDrawer).getByAltText("tractor-parts.jpg")).toBeInTheDocument();
+    });
+    expect(entryDrawer).toHaveTextContent("JE-RCP-1");
+    expect(entryDrawer).toHaveTextContent("6280 — Farm Supplies");
+    const ocrDetails = within(entryDrawer).getByTestId("receipt-entry-ocr-details") as HTMLDetailsElement;
+    expect(ocrDetails.open).toBe(false);
+    expect(ocrDetails).toHaveTextContent("Show extracted OCR text");
+    fireEvent.click(within(entryDrawer).getAllByRole("button", { name: /^Close$/i })[0]);
+
+    // Pending receipt approve drawer displays readable code — name label in split account selector
+    fireEvent.click(screen.getByTestId("approve-receipt-btn-RCP-PEND-2"));
+    const approveDrawer = await screen.findByTestId("approve-receipt-drawer");
+    const splitAcct = within(approveDrawer).getByTestId("receipt-split-account-0") as HTMLInputElement;
+    expect(splitAcct.value).toBe("6280 — Farm Supplies");
   });
 });

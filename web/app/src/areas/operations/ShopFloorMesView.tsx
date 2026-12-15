@@ -688,7 +688,16 @@ export function ShopFloorMesView() {
     [itemsQuery.data],
   );
   const plantsList = useMemo<PlantRecord[]>(
-    () => (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data),
+    () =>
+      (plantsQuery.data?.items ?? [])
+        .filter((p) => !p.archived)
+        .map((p) => p.data)
+        .sort((a, b) =>
+          String(a.plant_id ?? "").localeCompare(String(b.plant_id ?? ""), undefined, {
+            numeric: true,
+            sensitivity: "base",
+          }),
+        ),
     [plantsQuery.data],
   );
   const routingsList = useMemo<RoutingRecord[]>(
@@ -696,6 +705,64 @@ export function ShopFloorMesView() {
     [routingsQuery.data],
   );
   const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
+
+  const resolveDefaultPlantForItem = (item: ItemRecord | undefined | null): string => {
+    if (!item) return defaultPlantId;
+    const mrpPlants = Object.keys(item.plant_mrp ?? {})
+      .map((k) => k.trim())
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    if (mrpPlants.length > 0) return mrpPlants[0];
+    const routingPlants = Array.from(
+      new Set(
+        routingsList
+          .filter((r) => r.item_id === item.id && r.plant_id?.trim())
+          .map((r) => r.plant_id.trim()),
+      ),
+    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    return routingPlants[0] ?? defaultPlantId;
+  };
+
+  const newWoMatchedItem = useMemo(() => {
+    const trimmed = newWoPartId.trim();
+    if (!trimmed) return null;
+    return itemsList.find((it) => it.id === trimmed || it.sku === trimmed) ?? null;
+  }, [itemsList, newWoPartId]);
+
+  const newWoPlantWarning = useMemo(() => {
+    const plant = newWoPlantId.trim();
+    if (!newWoMatchedItem || !plant) return null;
+    const mrpMap = newWoMatchedItem.plant_mrp ?? {};
+    const mrpPlants = Object.keys(mrpMap)
+      .map((k) => k.trim())
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    const hasPlantMrp = Object.prototype.hasOwnProperty.call(mrpMap, plant);
+    const partRoutings = routingsList.filter((r) => r.item_id === newWoMatchedItem.id);
+    const routingPlants = Array.from(
+      new Set(partRoutings.map((r) => r.plant_id?.trim() ?? "").filter(Boolean)),
+    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    const hasPlantRouting = routingPlants.includes(plant);
+
+    if (hasPlantMrp && (partRoutings.length === 0 || hasPlantRouting)) {
+      return null;
+    }
+    const configuredPlants = Array.from(
+      new Set([...mrpPlants, ...routingPlants]),
+    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+    const missingDesc =
+      !hasPlantMrp && !hasPlantRouting
+        ? "no MRP view or routing"
+        : !hasPlantMrp
+          ? "no MRP view"
+          : "no routing";
+    return {
+      plant,
+      partId: newWoMatchedItem.id,
+      missingDesc,
+      configuredPlants,
+    };
+  }, [newWoMatchedItem, newWoPlantId, routingsList]);
 
   const jobs = useMemo<MesJob[]>(() => {
     if (!isLiveServerConnected) return previewJobs;
@@ -1357,7 +1424,7 @@ export function ShopFloorMesView() {
     setNewWoPartId(firstItem?.id ?? "");
     setNewWoRevision(resolveItemRevision(firstItem));
     setNewWoQty("10");
-    setNewWoPlantId(defaultPlantId);
+    setNewWoPlantId(resolveDefaultPlantForItem(firstItem));
     const today = todayIsoDate();
     setNewWoStartDate(today);
     setNewWoDueDate(addDaysIso(today, 7));
@@ -3179,6 +3246,7 @@ export function ShopFloorMesView() {
                 const matched = itemsList.find((it) => it.id === val || it.sku === val);
                 if (matched) {
                   setNewWoRevision(resolveItemRevision(matched));
+                  setNewWoPlantId(resolveDefaultPlantForItem(matched));
                 }
               }}
             />
@@ -3208,13 +3276,14 @@ export function ShopFloorMesView() {
             {plantsList.length > 0 ? (
               <select
                 id="new-wo-plant"
-                className="select mono"
+                className="select"
+                style={{ width: "100%" }}
                 value={newWoPlantId}
                 onChange={(e) => setNewWoPlantId(e.target.value)}
               >
                 {plantsList.map((p) => (
                   <option key={p.plant_id} value={p.plant_id}>
-                    {p.name} ({p.plant_id})
+                    {p.name && p.name !== p.plant_id ? `${p.plant_id} — ${p.name}` : p.plant_id}
                   </option>
                 ))}
               </select>
@@ -3227,6 +3296,39 @@ export function ShopFloorMesView() {
               />
             )}
           </div>
+          {newWoPlantWarning && (
+            <div
+              className="banner banner-warn"
+              data-testid="new-wo-plant-warning"
+              style={{
+                gridColumn: "1 / -1",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+                fontSize: "var(--text-xs)",
+              }}
+            >
+              <span>
+                <strong>Plant {newWoPlantWarning.plant}</strong> has {newWoPlantWarning.missingDesc} configured for{" "}
+                <span className="mono">{newWoPlantWarning.partId}</span>.
+                {newWoPlantWarning.configuredPlants.length > 0
+                  ? ` Configured ${newWoPlantWarning.configuredPlants.length === 1 ? "plant" : "plants"}: ${newWoPlantWarning.configuredPlants.join(", ")}.`
+                  : ""}
+              </span>
+              {newWoPlantWarning.configuredPlants.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-testid="new-wo-switch-configured-plant-btn"
+                  onClick={() => setNewWoPlantId(newWoPlantWarning.configuredPlants[0])}
+                >
+                  Use {newWoPlantWarning.configuredPlants[0]}
+                </button>
+              )}
+            </div>
+          )}
           <div className="field">
             <label htmlFor="new-wo-priority">Priority</label>
             <select

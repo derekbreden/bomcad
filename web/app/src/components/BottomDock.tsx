@@ -6,7 +6,7 @@
  * drawer, agent connection trigger, active HANA status, and workspace link.
  */
 import { useState } from "react";
-import { Check, ChevronDown, ChevronUp, CloudOff, Copy, Download, Terminal } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, CloudOff, Copy, Download, Terminal, Upload } from "lucide-react";
 import { bomcadApi } from "../api/client";
 import { triggerBlobDownload } from "../lib/format";
 import { getProfileConfig } from "../lib/profiles";
@@ -18,9 +18,15 @@ interface BottomDockProps {
   offlineSync: OfflineSyncState;
   streamStatus: StreamStatus;
   isColdStartGate?: boolean;
+  onOpenBackupRestore?: () => void;
 }
 
-export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false }: BottomDockProps) {
+export function BottomDock({
+  offlineSync,
+  streamStatus,
+  isColdStartGate = false,
+  onOpenBackupRestore,
+}: BottomDockProps) {
   const {
     area,
     destination,
@@ -70,9 +76,8 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
     setBackingUp(true);
     try {
       const backup = await bomcadApi.downloadTenantBackup(activeTenant);
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
-      triggerBlobDownload(blob, `${activeTenant}-backup.json`);
-      pushToast({ tone: "ok", title: "Backup downloaded", detail: `${activeTenant}-backup.json` });
+      triggerBlobDownload(backup.blob, backup.filename);
+      pushToast({ tone: "ok", title: "Backup downloaded", detail: backup.filename });
     } catch (err) {
       reportApiError("Download backup", err);
     } finally {
@@ -160,6 +165,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
             <button
               type="button"
               className="dock-trigger"
+              data-testid="dock-download-backup-btn"
               onClick={handleDownloadBackup}
               disabled={backingUp}
             >
@@ -168,18 +174,31 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
             </button>
           )}
 
+          {caps.can_restore_backup && isLiveServerConnected && onOpenBackupRestore && (
+            <button
+              type="button"
+              className="dock-trigger"
+              data-testid="dock-restore-backup-btn"
+              onClick={onOpenBackupRestore}
+              title="Restore workspace from a backup archive"
+            >
+              <Upload size={12} />
+              <span>Restore</span>
+            </button>
+          )}
+
           {showDevelopers && (
             <>
               <button
                 type="button"
-                className="dock-trigger"
+                className="dock-trigger dock-hide-mobile"
                 data-testid="dock-agents-btn"
                 onClick={() => setAgentConnectOpen(true)}
               >
                 <span>Connect Agent</span>
               </button>
               {hanaMeta.active && (
-                <span className="dock-status mono" data-testid="dock-hana-status">
+                <span className="dock-status mono dock-hide-mobile" data-testid="dock-hana-status">
                   {hanaMeta.sourceSystem} · MANDT {hanaMeta.mandt}
                 </span>
               )}
@@ -188,7 +207,7 @@ export function BottomDock({ offlineSync, streamStatus, isColdStartGate = false 
 
           <button
             type="button"
-            className="dock-trigger"
+            className="dock-trigger dock-hide-mobile"
             onClick={() => setCommandPaletteOpen(true)}
             title="Open quick jump & shortcuts (⌘K)"
           >

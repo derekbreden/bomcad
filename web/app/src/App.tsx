@@ -5,6 +5,7 @@ import { useTenantEventStream } from "./api/sse";
 import { useQueryErrorToast } from "./api/useQueryErrorToast";
 import { AgentConnectModal } from "./components/AgentConnectModal";
 import { AuthModal } from "./components/AuthModal";
+import { BackupRestoreModal } from "./components/BackupRestoreModal";
 import { BottomDock } from "./components/BottomDock";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateTenantModal } from "./components/CreateTenantModal";
@@ -74,6 +75,7 @@ function WorkspaceShell() {
   const [pendingReviewCount, setPendingReviewCount] = useState(
     () => DEMO_PROPOSALS.filter((p) => p.status === "verified").length,
   );
+  const [backupRestoreOpen, setBackupRestoreOpen] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window === "undefined" ? 1280 : window.innerWidth,
   );
@@ -367,6 +369,7 @@ function WorkspaceShell() {
             offlineSync={offlineSync}
             streamStatus={stream.status}
             isColdStartGate={isColdStartGate}
+            onOpenBackupRestore={() => setBackupRestoreOpen(true)}
           />
           <main className={`main-pane${isFullBleedStudio ? " main-pane--studio" : ""}`} tabIndex={-1}>
             {showAuthGate ? (
@@ -384,6 +387,7 @@ function WorkspaceShell() {
           offlineSync={offlineSync}
           streamStatus={stream.status}
           isColdStartGate={isColdStartGate}
+          onOpenBackupRestore={() => setBackupRestoreOpen(true)}
         />
       )}
       {showDrawerScrim && (
@@ -398,7 +402,13 @@ function WorkspaceShell() {
         />
       )}
       {!isColdStartGate && <PropertiesInspector />}
-      <CommandPalette />
+      {!isColdStartGate && (
+        <BackupRestoreModal
+          open={backupRestoreOpen}
+          onClose={() => setBackupRestoreOpen(false)}
+        />
+      )}
+      <CommandPalette onOpenBackupRestore={() => setBackupRestoreOpen(true)} />
       <CreateTenantModal />
       <AuthModal />
       <AgentConnectModal />

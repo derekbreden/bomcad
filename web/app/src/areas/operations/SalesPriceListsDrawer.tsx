@@ -13,6 +13,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useCapabilities } from "../../state/AppStateContext";
 import { CUSTOMER_TIER_OPTIONS } from "../../types/domain";
 import type {
@@ -93,6 +94,7 @@ export function SalesPriceListsDrawer({
   onError,
 }: SalesPriceListsDrawerProps) {
   const caps = useCapabilities();
+  const [showSapCodes] = useShowSapCodes();
   const canManagePriceLists =
     !caps.is_agent &&
     (caps.can_manage_finance_master || caps.can_post_journal || caps.is_admin);
@@ -287,7 +289,11 @@ export function SalesPriceListsDrawer({
       variant="drawer"
       width="xl"
       testId="sales-price-lists-drawer"
-      title="Sales Price Lists & Margin Floors (VK11)"
+      title={
+        showSapCodes
+          ? "Sales Price Lists & Margin Floors (VK11)"
+          : "Sales Price Lists & Margin Floors"
+      }
       subtitle={
         canManagePriceLists
           ? "Maintain tiered customer pricing, quantity breaks, discount caps, and verify net margin floors."
@@ -471,7 +477,10 @@ export function SalesPriceListsDrawer({
                         </div>
                         {lookupResult.applied_rules.length > 0 && (
                           <div className="blocker-banner-detail">
-                            Applied rules: {lookupResult.applied_rules.join(", ")}
+                            Applied rules:{" "}
+                            {lookupResult.applied_rules
+                              .map((r) => (showSapCodes ? r : r.replace(/^VK11:\s*/i, "")))
+                              .join(", ")}
                           </div>
                         )}
                       </div>
@@ -914,10 +923,33 @@ export function SalesPriceListsDrawer({
                   Loading price lists…
                 </div>
               ) : priceLists.length === 0 ? (
-                <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
-                  {canManagePriceLists
-                    ? "No price lists configured yet. Click New Price List below to define tiered pricing and discount caps."
-                    : "No price lists configured yet. Finance manages commercial price lists and discount caps."}
+                <div
+                  className="card-body"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 12,
+                  }}
+                >
+                  <span style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>
+                    {canManagePriceLists
+                      ? "No price lists configured yet. Define tiered pricing and discount caps."
+                      : "No price lists configured yet. Finance manages commercial price lists and discount caps."}
+                  </span>
+                  {canManagePriceLists && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="price-lists-empty-create-btn"
+                      disabled={!isLiveServerConnected}
+                      onClick={openCreateEditor}
+                    >
+                      <Plus size={13} />
+                      <span>New Price List</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="table-wrap">

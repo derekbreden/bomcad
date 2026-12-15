@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  HardDrive,
   Moon,
   PanelLeft,
   PanelRight,
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
+import { useShowSapCodes } from "../lib/preferences";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -19,6 +21,7 @@ interface TopbarProps {
   offlineSync: OfflineSyncState;
   streamStatus: StreamStatus;
   isColdStartGate?: boolean;
+  onOpenBackupRestore?: () => void;
 }
 
 export function getUserInitials(name?: string | null, email?: string | null): string {
@@ -38,7 +41,7 @@ export function getUserInitials(name?: string | null, email?: string | null): st
   return fallback ? fallback[0].toUpperCase() : "U";
 }
 
-export function Topbar({ isColdStartGate = false }: TopbarProps) {
+export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarProps) {
   const {
     theme,
     setTheme,
@@ -60,6 +63,7 @@ export function Topbar({ isColdStartGate = false }: TopbarProps) {
     showAllWorkspaces,
   } = useAppState();
   const caps = useCapabilities();
+  const [showSapCodes, setShowSapCodes] = useShowSapCodes();
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
@@ -92,6 +96,10 @@ export function Topbar({ isColdStartGate = false }: TopbarProps) {
 
   const isBooksCalm = profileConfig.isCalmBooksFirst && !showAllWorkspaces;
   const canConnectAgents = caps.can_manage_agents && !isBooksCalm;
+  const canBackupOrRestore =
+    (caps.can_download_backup || caps.can_restore_backup) &&
+    isLiveServerConnected &&
+    Boolean(onOpenBackupRestore);
 
   return (
     <header className="topbar">
@@ -232,6 +240,40 @@ export function Topbar({ isColdStartGate = false }: TopbarProps) {
                 >
                   <span>{density === "comfortable" ? "Dense layout" : "Comfortable layout"}</span>
                 </button>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showSapCodes}
+                  className="topbar-menu-item topbar-menu-switch"
+                  data-testid="toggle-show-sap-codes"
+                  onClick={() => setShowSapCodes(!showSapCodes)}
+                >
+                  <span className="topbar-menu-switch-label">Show SAP transaction codes</span>
+                  <span
+                    className={`topbar-switch-track${showSapCodes ? " is-on" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <span className="topbar-switch-thumb" />
+                  </span>
+                </button>
+                {canBackupOrRestore && (
+                  <>
+                    <div className="topbar-menu-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="topbar-menu-item"
+                      data-testid="topbar-user-menu-backup-restore"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onOpenBackupRestore?.();
+                      }}
+                    >
+                      <HardDrive size={14} />
+                      <span>Backup &amp; Restore</span>
+                    </button>
+                  </>
+                )}
                 {canConnectAgents && (
                   <>
                     <div className="topbar-menu-divider" />

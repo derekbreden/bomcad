@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   AppStateProvider,
@@ -12,11 +12,14 @@ import { PlanningApsView } from "./PlanningApsView";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { ShopFloorMesView } from "./ShopFloorMesView";
 import { QualityCertsView } from "./QualityCertsView";
+import { SalesCpqView } from "./SalesCpqView";
+import { SalesPriceListsDrawer } from "./SalesPriceListsDrawer";
 import { MasterDataView } from "./MasterDataView";
 import { OpsOverviewView } from "./OpsOverviewView";
 import { PoNewRequisitionModal } from "./PoNewRequisitionModal";
 import { PendingReviewView } from "./PendingReviewView";
 import { IntegrationsImportView } from "./IntegrationsImportView";
+import { setShowSapCodes } from "../../lib/preferences";
 import type { BusinessProfile, CapabilityMap, TenantSummary } from "../../types/domain";
 
 interface CapturedRequest {
@@ -1422,7 +1425,12 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       expect(screen.getByTestId("ncr-row-NCR-2026-001")).toBeInTheDocument();
     });
     expect(screen.queryByText(/WO-8824/i)).not.toBeInTheDocument();
+    const quarantineBadge = screen.getByTestId("ncr-quarantine-badge-NCR-2026-001");
+    expect(quarantineBadge).toHaveTextContent(/Quality Quarantine Hold/i);
+    expect(quarantineBadge.textContent).not.toContain("SAP 322");
+    act(() => setShowSapCodes(true));
     expect(screen.getByTestId("ncr-quarantine-badge-NCR-2026-001")).toHaveTextContent(/SAP 322/i);
+    act(() => setShowSapCodes(false));
     expect(screen.getByTestId("ncr-wo-hold-badge-NCR-2026-001")).toHaveTextContent(/Quality hold/i);
 
     // 2. NCR creation sends affected_qty, lot_id, serial_no, unit_cost, defect_codes, work_order_id
@@ -1700,57 +1708,17 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         body: parsedBody,
       });
       if (url.pathname.endsWith("/master/items")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            items: [
-              {
-                id: "PRT-REV-C",
-                version: 1,
-                archived: false,
-                data: { id: "PRT-REV-C", sku: "PRT-REV-C", name: "Valve Body", current_revision: "C", base_unit: "ea" },
-              },
-              {
-                id: "PRT-REV-D",
-                version: 1,
-                archived: false,
-                data: { id: "PRT-REV-D", sku: "PRT-REV-D", name: "Shaft Assembly", revision: "D", base_unit: "ea" },
-              },
-            ],
-          },
-        });
+        return jsonResp({ ok: true, data: { items: [
+          { id: "PRT-REV-C", version: 1, archived: false, data: { id: "PRT-REV-C", sku: "PRT-REV-C", name: "Valve Body", current_revision: "C", base_unit: "ea" } },
+          { id: "PRT-REV-D", version: 1, archived: false, data: { id: "PRT-REV-D", sku: "PRT-REV-D", name: "Shaft Assembly", revision: "D", base_unit: "ea" } },
+        ] } });
       }
       if (url.pathname.endsWith("/master/work-orders") || url.pathname.endsWith("/ops/work-orders")) {
-        if ((init?.method ?? "GET") === "POST") {
-          return jsonResp({ ok: true, data: { work_order: { id: "WO-NEW-99" } } });
-        }
-        return jsonResp({
-          ok: true,
-          data: {
-            items: [
-              {
-                id: "WO-REL-20",
-                version: 1,
-                archived: false,
-                data: {
-                  id: "WO-REL-20",
-                  item_id: "PRT-REV-C",
-                  revision: "C",
-                  sales_order_id: "SO-2026-088",
-                  priority: "high",
-                  is_rush: false,
-                  plant_id: "US01-01",
-                  qty_ordered: "10",
-                  qty_completed: "2",
-                  status: "released",
-                  due_date: "2026-12-30",
-                  components: [],
-                },
-              },
-            ],
-            work_orders: [],
-          },
-        });
+        if ((init?.method ?? "GET") === "POST") return jsonResp({ ok: true, data: { work_order: { id: "WO-NEW-99" } } });
+        return jsonResp({ ok: true, data: {
+          items: [{ id: "WO-REL-20", version: 1, archived: false, data: { id: "WO-REL-20", item_id: "PRT-REV-C", revision: "C", sales_order_id: "SO-2026-088", priority: "high", is_rush: false, plant_id: "US01-01", qty_ordered: "10", qty_completed: "2", status: "released", due_date: "2026-12-30", components: [] } }],
+          work_orders: [],
+        } });
       }
       if (url.pathname.endsWith("/components") && init?.method === "PUT") {
         return jsonResp({ ok: true, data: { id: "WO-REL-20", is_rush: true, priority: "rush" } });
@@ -1809,41 +1777,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
       requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
       if (url.pathname.endsWith("/master/items")) {
-        return jsonResp({
-          ok: true,
-          data: {
-            items: [
-              {
-                id: "VAR-10",
-                version: 1,
-                archived: false,
-                data: {
-                  id: "VAR-10",
-                  sku: "Variant 10",
-                  name: "Variant 10",
-                  kind: "manufactured",
-                  base_unit: "ea",
-                  revision: "C",
-                  standard_unit_cost_6dp: "25.00",
-                },
-              },
-              {
-                id: "VAR-2",
-                version: 1,
-                archived: false,
-                data: {
-                  id: "VAR-2",
-                  sku: "Variant 2",
-                  name: "Variant 2",
-                  kind: "manufactured",
-                  base_unit: "ea",
-                  revision: "B",
-                  standard_unit_cost_6dp: "25.00",
-                },
-              },
-            ],
-          },
-        });
+        return jsonResp({ ok: true, data: { items: [
+          { id: "VAR-10", version: 1, archived: false, data: { id: "VAR-10", sku: "Variant 10", name: "Variant 10", kind: "manufactured", base_unit: "ea", revision: "C", standard_unit_cost_6dp: "25.00" } },
+          { id: "VAR-2", version: 1, archived: false, data: { id: "VAR-2", sku: "Variant 2", name: "Variant 2", kind: "manufactured", base_unit: "ea", revision: "B", standard_unit_cost_6dp: "25.00" } },
+        ] } });
       }
       if (url.pathname.endsWith("/ops/work-orders") && init?.method === "POST") {
         return jsonResp({ ok: true, data: { id: "WO-BUILD-10" } });
@@ -1957,5 +1894,67 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
     expect(text).not.toContain("COHV");
     expect(text).not.toContain("ME51N");
     expect(text).not.toContain("VA01");
+  });
+
+  it("SalesPriceListsDrawer hides (VK11) by default and shows it when SAP codes preference is enabled", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResp({ ok: true, data: { price_lists: [] } }));
+    renderLiveOps(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <SalesPriceListsDrawer open onClose={() => {}} tenant="ridgeway-cnc" company="US01" isLiveServerConnected customers={[]} items={[]} onToast={() => {}} onError={() => {}} />,
+      { capabilities: { can_manage_finance_master: true } },
+    );
+    const drawer = await screen.findByTestId("sales-price-lists-drawer");
+    expect(drawer.textContent).toContain("Sales Price Lists & Margin Floors");
+    expect(drawer.textContent).not.toContain("VK11");
+    act(() => setShowSapCodes(true));
+    expect(drawer.textContent).toContain("(VK11)");
+    act(() => setShowSapCodes(false));
+    expect(drawer.textContent).not.toContain("VK11");
+    fireEvent.click(await screen.findByTestId("price-lists-empty-create-btn"));
+    expect(await screen.findByTestId("vk11-price-list-editor")).toBeInTheDocument();
+  });
+
+  it("SalesCpqView renders mobile sales order cards with Order, Customer, Total, Resolve button and empty Escalations CTA", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/sales-orders")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "SO-2026-104", version: 1, archived: false, data: {
+          id: "SO-2026-104", customer_id: "CUST-1", plant_id: "US01-01", order_date: "2026-06-10", requested_date: "2026-06-20",
+          currency: "USD", status: "open", delivery_block: "credit_hold", lines: [{ line_no: 1, item_id: "PRT-1", description: "Valve", qty_ordered: "10", unit_price: "250.00", unit: "ea" }],
+        } }] } });
+      }
+      if (url.pathname.endsWith("/master/customers")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "CUST-1", version: 1, archived: false, data: { id: "CUST-1", name: "Acme Robotics", currency: "USD" } }] } });
+      }
+      if (url.pathname.endsWith("/sales/orders/readiness-summary")) {
+        return jsonResp({ ok: true, data: { company: "US01", orders: [{ order_id: "SO-2026-104", status: "open", ready_to_ship: false, blocker_error_count: 1, blocker_warning_count: 0, total_net_short_qty: "0", top_blocker_title: "Credit hold active", top_blocker_department: "Finance" }] } });
+      }
+      if (url.pathname.endsWith("/escalations")) {
+        return jsonResp({ ok: true, data: { company: "US01", total: 0, overdue_count: 0, pre_order_count: 0, department_counts: {}, escalations: [] } });
+      }
+      if (url.pathname.endsWith("/diagnostics")) {
+        return jsonResp({ ok: true, data: { order_id: "SO-2026-104", ready_to_ship: false, blockers: [{ code: "CREDIT_HOLD", severity: "error", title: "Credit hold active", detail: "Requires Finance release", department: "Finance" }], line_availability: [] } });
+      }
+      return jsonResp({ ok: true, data: { items: [], quotes: [], families: [], positions: [], members: [] } });
+    });
+
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, { capabilities: { can_write_sales: true } });
+    const mobileCards = await screen.findByTestId("sales-orders-mobile-cards");
+    const card = within(mobileCards).getByTestId("so-mobile-card-SO-2026-104");
+    expect(card.textContent).toContain("SO-2026-104");
+    expect(card.textContent).toContain("Acme Robotics");
+    expect(card.textContent).toContain("$2,500.00");
+    expect(card.textContent).toContain("Blocked");
+    const resolveBtn = within(card).getByTestId("so-mobile-action-SO-2026-104");
+    expect(resolveBtn).toHaveTextContent(/^Resolve$/);
+    fireEvent.click(resolveBtn);
+    expect(await screen.findByTestId("so-escalations-section")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sales-tab-escalations"));
+    const logBtn = await screen.findByTestId("escalations-empty-create-btn");
+    expect(logBtn).toHaveTextContent(/Log escalation/i);
+    fireEvent.click(logBtn);
+    expect(await screen.findByTestId("create-escalation-modal")).toBeInTheDocument();
   });
 });

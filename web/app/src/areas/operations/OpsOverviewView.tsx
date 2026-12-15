@@ -1,8 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
+  AlertTriangle,
   Boxes,
   CheckCircle2,
+  ClipboardList,
+  GitCompare,
   Inbox,
   Plug,
   RefreshCw,
@@ -22,8 +25,9 @@ import {
   DEMO_REMNANTS,
 } from "../../data/demoWorkspace";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
+import { emitNavHints } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import { DESTINATIONS, type DestinationId } from "../../types/domain";
+import { DESTINATIONS, type DestinationId, type EcoRecordDto } from "../../types/domain";
 
 const VALID_DESTINATION_IDS = new Set<string>(DESTINATIONS.map((d) => d.id));
 
@@ -61,6 +65,7 @@ interface AttentionRow {
   detail: string;
   destination: DestinationId | null;
   actionLabel: string;
+  onAction?: () => void;
 }
 
 export function OpsOverviewView() {
@@ -76,7 +81,28 @@ export function OpsOverviewView() {
   } = useAppState();
   const caps = useCapabilities();
   const isNonMfg = NON_MFG_PROFILES.has(activeTenantProfile);
-  const canSeeEcoReviewPill = !isNonMfg && (caps.can_review_eco || caps.can_edit_planning_params);
+  const canSeeEcoReviewPill = !isNonMfg;
+  const openPurchasingWorkbench = () => {
+    emitNavHints({ "bomcad.inventory.tab": "purchasing" });
+    navigate("ops.inventory");
+  };
+  const openEscalationsHub = () => {
+    try {
+      sessionStorage.removeItem("bomcad.sales.escalationDept");
+    } catch {
+      // Ignore restricted storage contexts.
+    }
+    emitNavHints({ "bomcad.sales.tab": "escalations" });
+    navigate("ops.sales");
+  };
+  const openEcoWorkbench = (ecoId?: string) => {
+    if (ecoId) {
+      emitNavHints({ "bomcad.eco.tab": "queue", "bomcad.eco.focusEcoId": ecoId });
+    } else {
+      emitNavHints({ "bomcad.eco.tab": "queue" });
+    }
+    navigate("eng.eco");
+  };
   const hasPlannerRole = activeRoles.some((r) => {
     const norm = r.trim().toLowerCase();
     return norm === "planner" || norm === "manufacturing";
@@ -105,10 +131,38 @@ export function OpsOverviewView() {
     retry: false,
   });
 
-  const ecosInReviewCount = (() => {
-    if (!isLiveServerConnected || !canSeeEcoReviewPill) return 0;
+  const ecosInReview: EcoRecordDto[] = (() => {
+    if (!isLiveServerConnected || !canSeeEcoReviewPill) return [];
     const list = Array.isArray(openEcosQuery.data?.ecos) ? openEcosQuery.data.ecos : [];
-    return list.filter((eco) => String(eco.status ?? "").trim().toLowerCase() === "in_review").length;
+    return list.filter((eco) => {
+      const st = String(eco.status ?? "").trim().toLowerCase();
+      return st === "in_review" || st === "pending_review" || st === "pending_approval";
+    });
+  })();
+  const ecosInReviewCount = ecosInReview.length;
+  const overdueEcoCount = ecosInReview.filter((eco) => eco.is_overdue === true).length;
+
+  const escalationsQuery = useQuery({
+    queryKey: ["hub-escalations-summary", activeTenant, activeCompany],
+    queryFn: () =>
+      bomcadApi.listHubEscalations(activeTenant, {
+        company: activeCompany,
+        include_closed: false,
+      }),
+    enabled: Boolean(liveAuthenticated && activeTenant && !isNonMfg),
+    staleTime: 20_000,
+    retry: false,
+  });
+
+  const openEscalationsCount = (() => {
+    if (!isLiveServerConnected || isNonMfg) return 0;
+    const raw = escalationsQuery.data as Record<string, unknown> | undefined;
+    const list =
+      raw && Array.isArray(raw.escalations) ? (raw.escalations as Array<Record<string, unknown>>) : [];
+    return list.filter((item) => {
+      const status = String(item.status ?? "open").toLowerCase();
+      return status !== "resolved" && status !== "closed";
+    }).length;
   })();
 
   const companiesQuery = useQuery({
@@ -167,15 +221,9 @@ export function OpsOverviewView() {
     live && typeof live.master_counts === "object" && live.master_counts !== null
       ? (live.master_counts as Record<string, unknown>)
       : {};
-  const opsRecordCount =
-    Number(masterCounts.item ?? 0) +
-    Number(masterCounts.bom ?? 0) +
-    Number(masterCounts.work_order ?? 0) +
-    Number(masterCounts.sales_order ?? 0) +
-    Number(masterCounts.quote_estimate ?? 0) +
-    Number(masterCounts.purchase_order ?? 0) +
-    Number(masterCounts.purchase_requisition ?? 0) +
-    Number(masterCounts.planned_order ?? 0);
+  const openPoCount = Number(masterCounts.purchase_order ?? 0);
+  const openPrCount = Number(masterCounts.purchase_requisition ?? 0);
+  const purchasingRecordCount = openPoCount + openPrCount;
 
   // Order exceptions with critical holds first, followed by warnings.
   const attentionRows: AttentionRow[] = [];
@@ -235,6 +283,43 @@ export function OpsOverviewView() {
         });
       }
     }
+    if (ecosInReviewCount > 0) {
+      const previewEcos = ecosInReview
+        .slice(0, 2)
+        .map((eco) => {
+          const stage =
+            typeof eco.active_stage_name === "string" && eco.active_stage_name.trim()
+              ? ` · ${eco.active_stage_name.trim()}`
+              : "";
+          return `${eco.eco_id} (${eco.part_id}${stage})`;
+        })
+        .join(", ");
+      const extraSuffix = ecosInReviewCount > 2 ? ` +${ecosInReviewCount - 2} more` : "";
+      attentionRows.push({
+        id: "eco-ccb-signoffs",
+        severity: overdueEcoCount > 0 ? "err" : "warn",
+        severityLabel: overdueEcoCount > 0 ? "Overdue CCB" : "CCB Sign-Off",
+        area: "Engineering",
+        title: `${ecosInReviewCount} ECO${ecosInReviewCount === 1 ? "" : "s"} awaiting CCB sign-off`,
+        detail: `${previewEcos}${extraSuffix}`,
+        destination: "eng.eco",
+        actionLabel: "Review & Sign Off",
+        onAction: () => openEcoWorkbench(ecosInReviewCount === 1 ? ecosInReview[0].eco_id : undefined),
+      });
+    }
+    if (openEscalationsCount > 0) {
+      attentionRows.push({
+        id: "hub-escalations",
+        severity: "warn",
+        severityLabel: "Escalation",
+        area: "Escalations",
+        title: `${openEscalationsCount} open cross-department escalation${openEscalationsCount === 1 ? "" : "s"}`,
+        detail: "Review open engineering, planning, quality, and purchasing handoffs in the Escalations Hub.",
+        destination: "ops.sales",
+        actionLabel: "Open Hub",
+        onAction: openEscalationsHub,
+      });
+    }
     if (readyProposals > 0) {
       attentionRows.push({
         id: "pending-approvals",
@@ -289,6 +374,16 @@ export function OpsOverviewView() {
     return rank[a.severity] - rank[b.severity];
   });
 
+  const opsRecordCount =
+    Number(masterCounts.item ?? 0) +
+    Number(masterCounts.bom ?? 0) +
+    Number(masterCounts.work_order ?? 0) +
+    Number(masterCounts.sales_order ?? 0) +
+    Number(masterCounts.quote_estimate ?? 0) +
+    openPoCount +
+    openPrCount +
+    Number(masterCounts.planned_order ?? 0);
+
   const isBlankMfgWorkspace =
     isLiveServerConnected &&
     liveAuthenticated &&
@@ -298,18 +393,23 @@ export function OpsOverviewView() {
     attentionRows.length === 0 &&
     opsRecordCount === 0 &&
     remnantCount === 0 &&
-    ecosInReviewCount === 0;
+    ecosInReviewCount === 0 &&
+    openEscalationsCount === 0;
 
   const destinations: Array<{
+    key: string;
     id: DestinationId;
     label: string;
     metric: string;
     detail: string;
     icon: typeof Inbox;
     visible: boolean;
+    onOpen?: () => void;
+    testId?: string;
   }> = isNonMfg
     ? [
         {
+          key: "ops.review",
           id: "ops.review",
           label: "Approvals",
           metric: `${readyProposals} pending`,
@@ -318,6 +418,7 @@ export function OpsOverviewView() {
           visible: true,
         },
         {
+          key: "ops.master",
           id: "ops.master",
           label: "Contacts & Accounts",
           metric: `${companyCount} compan${companyCount === 1 ? "y" : "ies"}`,
@@ -326,6 +427,7 @@ export function OpsOverviewView() {
           visible: true,
         },
         {
+          key: "ops.integrations",
           id: "ops.integrations",
           label: "Integrations",
           metric: "Ready",
@@ -334,6 +436,7 @@ export function OpsOverviewView() {
           visible: caps.is_admin || caps.can_manage_agents || caps.can_manage_finance_master || caps.can_read_all,
         },
         {
+          key: "books.overview",
           id: "books.overview",
           label: "Books Overview",
           metric: "Ledger",
@@ -344,6 +447,7 @@ export function OpsOverviewView() {
       ]
     : [
         {
+          key: "ops.sales",
           id: "ops.sales",
           label: "Sales & Orders",
           metric: "Orders & Quotes",
@@ -352,6 +456,7 @@ export function OpsOverviewView() {
           visible: true,
         },
         {
+          key: "ops.planning",
           id: "ops.planning",
           label: "Planning & MRP",
           metric: isBlankMfgWorkspace
@@ -362,6 +467,7 @@ export function OpsOverviewView() {
           visible: true,
         },
         {
+          key: "ops.mes",
           id: "ops.mes",
           label: "Work Orders & Shop",
           metric: "Production Queue",
@@ -370,18 +476,63 @@ export function OpsOverviewView() {
           visible: true,
         },
         {
+          key: "ops.inventory",
           id: "ops.inventory",
           label: "Parts & Inventory",
           metric: isBlankMfgWorkspace ? "No stock yet" : `${remnantCount} bar remnants`,
-          detail: "On-hand stock, purchase orders, requisitions, plant transfers, lot traceability, and bar remnants",
+          detail: "On-hand stock, quarantine holds, plant transfers, lot traceability, and bar remnants",
           icon: Boxes,
           visible: true,
         },
         {
+          key: "ops.purchasing",
+          id: "ops.inventory",
+          label: "Purchasing & Requisitions",
+          metric: isBlankMfgWorkspace
+            ? "Ready"
+            : `${openPoCount} PO${openPoCount === 1 ? "" : "s"} · ${openPrCount} PR${openPrCount === 1 ? "" : "s"}`,
+          detail: "Purchase orders, buyer queue, non-stock requisitions, and receiving",
+          icon: ClipboardList,
+          visible: true,
+          onOpen: openPurchasingWorkbench,
+          testId: "ops-workbench-purchasing",
+        },
+        {
+          key: "ops.escalations",
+          id: "ops.sales",
+          label: "Cross-Department Escalations",
+          metric:
+            openEscalationsCount > 0
+              ? `${openEscalationsCount} open`
+              : "All clear",
+          detail: "Shared escalations across operations, engineering, purchasing, and quality",
+          icon: AlertTriangle,
+          visible: true,
+          onOpen: openEscalationsHub,
+          testId: "ops-workbench-escalations",
+        },
+        {
+          key: "eng.eco",
+          id: "eng.eco",
+          label: "ECO Change Control (CCB)",
+          metric:
+            ecosInReviewCount > 0
+              ? `${ecosInReviewCount} awaiting sign-off`
+              : "All clear",
+          detail: "Engineering change orders, CCB stage sign-offs, and revision cutovers",
+          icon: GitCompare,
+          visible: true,
+          onOpen: () => openEcoWorkbench(),
+          testId: "ops-workbench-eco",
+        },
+        {
+          key: "ops.review",
           id: "ops.review",
           label: "Approvals",
-          metric: isBlankMfgWorkspace ? "None pending" : `${readyProposals} ready`,
-          detail: "Staged proposals awaiting review and sign-off",
+          metric: isBlankMfgWorkspace
+            ? "None pending"
+            : `${readyProposals} ready${ecosInReviewCount > 0 ? ` · ${ecosInReviewCount} ECO` : ""}`,
+          detail: "Staged proposals and ECO CCB sign-offs awaiting review",
           icon: Inbox,
           visible: true,
         },
@@ -451,6 +602,7 @@ export function OpsOverviewView() {
               onClick={() => {
                 void overviewQuery.refetch();
                 if (canSeeEcoReviewPill) void openEcosQuery.refetch();
+                if (!isNonMfg) void escalationsQuery.refetch();
               }}
               title="Refresh operations status"
             >
@@ -498,6 +650,100 @@ export function OpsOverviewView() {
           </button>
         </div>
       </div>
+
+      {/* Quick-action KPI cards for manufacturing operations */}
+      {!isBlankMfgWorkspace && !isNonMfg && (
+        <div className="kpi-grid" data-testid="ops-overview-quick-kpis">
+          <div
+            className="kpi-card"
+            data-testid="ops-kpi-eco-ccb"
+            onClick={() => openEcoWorkbench(ecosInReviewCount === 1 ? ecosInReview[0].eco_id : undefined)}
+            style={{ cursor: "pointer" }}
+          >
+            <span className="kpi-label">ECO CCB Sign-Offs</span>
+            <span
+              className="kpi-value mono num"
+              style={{
+                color:
+                  overdueEcoCount > 0
+                    ? "var(--status-red)"
+                    : ecosInReviewCount > 0
+                      ? "var(--status-amber, var(--warn-ink))"
+                      : "var(--status-green)",
+              }}
+            >
+              {ecosInReviewCount}
+            </span>
+            <span className="kpi-sub">
+              {ecosInReviewCount > 0
+                ? overdueEcoCount > 0
+                  ? `${overdueEcoCount} overdue · Open ECO Queue`
+                  : "Awaiting CCB review · Open ECOs"
+                : "No ECOs waiting for sign-off"}
+            </span>
+          </div>
+          <div
+            className="kpi-card"
+            data-testid="ops-kpi-purchasing"
+            onClick={openPurchasingWorkbench}
+            style={{ cursor: "pointer" }}
+          >
+            <span className="kpi-label">Purchasing &amp; Requisitions</span>
+            <span className="kpi-value mono num" style={{ color: "var(--accent)" }}>
+              {purchasingRecordCount}
+            </span>
+            <span className="kpi-sub">
+              {openPoCount} PO{openPoCount === 1 ? "" : "s"} · {openPrCount} requisition{openPrCount === 1 ? "" : "s"} · Open Purchasing
+            </span>
+          </div>
+          <div
+            className="kpi-card"
+            data-testid="ops-kpi-escalations"
+            onClick={openEscalationsHub}
+            style={{ cursor: "pointer" }}
+          >
+            <span className="kpi-label">Open Escalations</span>
+            <span
+              className="kpi-value mono num"
+              style={{
+                color:
+                  openEscalationsCount > 0
+                    ? "var(--status-amber, var(--warn-ink))"
+                    : "var(--status-green)",
+              }}
+            >
+              {openEscalationsCount}
+            </span>
+            <span className="kpi-sub">
+              {openEscalationsCount > 0
+                ? "Cross-department handoffs · Open Hub"
+                : "No open escalations · View Hub"}
+            </span>
+          </div>
+          <div
+            className="kpi-card"
+            data-testid="ops-kpi-approvals"
+            onClick={() => navigate("ops.review")}
+            style={{ cursor: "pointer" }}
+          >
+            <span className="kpi-label">Pending Approvals</span>
+            <span
+              className="kpi-value mono num"
+              style={{
+                color:
+                  readyProposals > 0
+                    ? "var(--status-amber, var(--warn-ink))"
+                    : "var(--status-green)",
+              }}
+            >
+              {readyProposals}
+            </span>
+            <span className="kpi-sub">
+              {readyProposals > 0 ? "Staged drafts ready to review" : "Review Approvals & CCB"}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Blank-slate setup guide or exception-first attention queue */}
       {isBlankMfgWorkspace ? (
@@ -753,7 +999,8 @@ export function OpsOverviewView() {
                     <tr
                       key={row.id}
                       onClick={() => {
-                        if (row.destination) navigate(row.destination);
+                        if (row.onAction) row.onAction();
+                        else if (row.destination) navigate(row.destination);
                       }}
                     >
                       <td>
@@ -769,12 +1016,15 @@ export function OpsOverviewView() {
                           {row.detail && <span className="payee-memo">{row.detail}</span>}
                         </div>
                       </td>
-                      <td className="r">
-                        {row.destination && (
+                      <td className="r" onClick={(e) => e.stopPropagation()}>
+                        {(row.onAction || row.destination) && (
                           <RowActionMenu
                             primary={{
                               label: row.actionLabel,
-                              onClick: () => navigate(row.destination!),
+                              onClick: () => {
+                                if (row.onAction) row.onAction();
+                                else if (row.destination) navigate(row.destination);
+                              },
                             }}
                             menuLabel={`Actions for ${row.title}`}
                           />
@@ -808,8 +1058,12 @@ export function OpsOverviewView() {
             <tbody>
               {visibleDestinations.map((dest) => {
                 const Icon = dest.icon;
+                const handleOpen = () => {
+                  if (dest.onOpen) dest.onOpen();
+                  else navigate(dest.id);
+                };
                 return (
-                  <tr key={dest.id} onClick={() => navigate(dest.id)}>
+                  <tr key={dest.key} data-testid={dest.testId} onClick={handleOpen}>
                     <td>
                       <span
                         className="cell-focal"
@@ -821,11 +1075,11 @@ export function OpsOverviewView() {
                     </td>
                     <td className="num cell-secondary">{dest.metric}</td>
                     <td className="cell-muted">{dest.detail}</td>
-                    <td className="r">
+                    <td className="r" onClick={(e) => e.stopPropagation()}>
                       <RowActionMenu
                         primary={{
                           label: "Open",
-                          onClick: () => navigate(dest.id),
+                          onClick: handleOpen,
                         }}
                         menuLabel={`Open ${dest.label}`}
                       />

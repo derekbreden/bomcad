@@ -781,4 +781,372 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();
   });
+
+  it("downloads raw binary .tar.gz blob from BottomDock Download backup without JSON.stringify corruption", async () => {
+    const gzipPayload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x42, 0x4f, 0x4d]);
+    const createdBlobs: Blob[] = [];
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((obj: Blob | MediaSource) => {
+      if (obj instanceof Blob) createdBlobs.push(obj);
+      return "blob:bomcad-test-backup";
+    });
+    URL.revokeObjectURL = vi.fn();
+
+    const clickedDownloads: string[] = [];
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        clickedDownloads.push(this.download);
+      });
+
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/status") {
+          return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+        }
+        if (url.pathname === "/api/auth/me") {
+          return jsonResp({
+            ok: true,
+            data: {
+              email: "owner@heartland.test",
+              display_name: "Heartland Owner",
+              tenants: ["heartland-cnc"],
+            },
+          });
+        }
+        if (url.pathname === "/api/tenants") {
+          return jsonResp({
+            ok: true,
+            data: {
+              tenants: [
+                {
+                  slug: "heartland-cnc",
+                  legal_name: "Heartland CNC LLC",
+                  business_profile: "cnc_job_shop",
+                  schema_version: 2,
+                  last_seq: 18,
+                  event_count: 18,
+                  companies: ["US01"],
+                  wal_mode: true,
+                  reader_pool_size: 4,
+                },
+              ],
+            },
+          });
+        }
+        if (url.pathname === "/api/tenants/heartland-cnc/backup") {
+          return new Response(gzipPayload, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/gzip",
+              "Content-Disposition": 'attachment; filename="heartland-cnc-2026-12-15.tar.gz"',
+              "X-Bomcad-Sha256": "abc123def456",
+            },
+          });
+        }
+        return jsonResp({ ok: true, data: {} });
+      });
+
+      window.history.replaceState({}, "", "/#operations/overview");
+      renderApp();
+
+      const downloadBtn = await screen.findByTestId("dock-download-backup-btn");
+      fireEvent.click(downloadBtn);
+
+      await waitFor(() => {
+        expect(clickedDownloads).toEqual(["heartland-cnc-2026-12-15.tar.gz"]);
+      });
+
+      expect(createdBlobs).toHaveLength(1);
+      expect(createdBlobs[0].type).toBe("application/gzip");
+      expect(createdBlobs[0].size).toBe(gzipPayload.byteLength);
+      const downloadedBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+        reader.readAsArrayBuffer(createdBlobs[0]);
+      });
+      expect(Array.from(new Uint8Array(downloadedBuffer))).toEqual(Array.from(gzipPayload));
+      expect(clickedDownloads[0]).not.toMatch(/\.json$/i);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("toast-ok")).toHaveTextContent(
+          "heartland-cnc-2026-12-15.tar.gz",
+        );
+      });
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+    }
+  });
+
+  it("toggles Show SAP transaction codes in Topbar user menu, persists to localStorage, and gates Sidebar and CommandPalette hints", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
+    window.history.replaceState({}, "", "/#operations/planning");
+    renderApp();
+
+    expect(localStorage.getItem("bomcad.show_sap_codes")).toBeNull();
+    expect(screen.queryByTestId("sidebar-tcode-ops.planning")).not.toBeInTheDocument();
+
+    // Open CommandPalette with preference off: typing MD04 finds the screen without rendering a T-code badge
+    fireEvent.click(screen.getByRole("button", { name: /Open Command Palette/i }));
+    const paletteInput = screen.getByPlaceholderText(/Search views/i);
+    fireEvent.change(paletteInput, { target: { value: "MD04" } });
+    expect(screen.getByText("MRP Supply & Demand")).toBeInTheDocument();
+    expect(screen.queryByTestId("cmd-tcode-tcode-md04")).not.toBeInTheDocument();
+    fireEvent.keyDown(paletteInput, { key: "Escape" });
+
+    // Toggle Show SAP transaction codes on via Topbar user menu
+    fireEvent.click(screen.getByTestId("topbar-user-menu-btn"));
+    const sapSwitch = screen.getByTestId("toggle-show-sap-codes");
+    expect(sapSwitch).toHaveAttribute("role", "switch");
+    expect(sapSwitch).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(sapSwitch);
+    expect(sapSwitch).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem("bomcad.show_sap_codes")).toBe("1");
+
+    // Sidebar immediately shows mono T-code hints
+    expect(screen.getByTestId("sidebar-tcode-ops.planning")).toHaveTextContent("MD04");
+    expect(screen.getByTestId("sidebar-tcode-ops.purchasing")).toHaveTextContent("ME21N");
+
+    // CommandPalette immediately shows SAP T-code hints when toggled on
+    fireEvent.click(screen.getByRole("button", { name: /Open Command Palette/i }));
+    const enabledInput = screen.getByPlaceholderText(/SAP codes/i);
+    fireEvent.change(enabledInput, { target: { value: "MD04" } });
+    expect(screen.getByTestId("cmd-tcode-tcode-md04")).toHaveTextContent("MD04");
+  });
+
+  it("opens Backup & Restore modal from Topbar user menu with Download and Restore confirmation controls", async () => {
+    let restoreCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/status") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            email: "admin@heartland.test",
+            display_name: "Heartland Admin",
+            tenants: ["heartland-cnc"],
+          },
+        });
+      }
+      if (url.pathname === "/api/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "heartland-cnc",
+                legal_name: "Heartland CNC LLC",
+                business_profile: "cnc_job_shop",
+                schema_version: 2,
+                last_seq: 18,
+                event_count: 18,
+                companies: ["US01"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname === "/api/tenants/heartland-cnc/backups/restore" && init?.method === "POST") {
+        restoreCalls += 1;
+        return jsonResp({
+          ok: true,
+          data: {
+            tenant: "heartland-cnc",
+            restored: true,
+            integrity_check: "ok",
+            event_count: 142,
+            last_seq: 142,
+            companies: ["US01"],
+            business_profile: "cnc_job_shop",
+            restored_attachments: 4,
+            pre_restore_snapshot: {
+              filename: "heartland-cnc-pre-restore-20261215.tar.gz",
+              sha256: "deadbeef",
+              bytes: 4096,
+            },
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    window.history.replaceState({}, "", "/#engineering/parts");
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("dock-restore-backup-btn")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("topbar-user-menu-btn"));
+    fireEvent.click(screen.getByTestId("topbar-user-menu-backup-restore"));
+
+    const modal = screen.getByTestId("backup-restore-modal");
+    expect(within(modal).getByTestId("backup-modal-download-btn")).toBeInTheDocument();
+    expect(within(modal).getByTestId("backup-modal-select-file-btn")).toBeInTheDocument();
+
+    const archiveFile = new File([new Uint8Array([0x1f, 0x8b, 0x08])], "heartland-cnc-snapshot.tar.gz", {
+      type: "application/gzip",
+    });
+    fireEvent.change(within(modal).getByTestId("backup-modal-file-input"), {
+      target: { files: [archiveFile] },
+    });
+
+    expect(within(modal).getByTestId("backup-modal-restore-confirm")).toHaveTextContent(
+      "pre-restore safety snapshot",
+    );
+    expect(within(modal).getByTestId("backup-modal-restore-confirm")).toHaveTextContent(
+      "heartland-cnc-snapshot.tar.gz",
+    );
+
+    fireEvent.click(within(modal).getByTestId("backup-modal-confirm-restore-btn"));
+
+    await waitFor(() => {
+      expect(restoreCalls).toBe(1);
+      expect(screen.getByTestId("toast-ok")).toHaveTextContent(
+        "heartland-cnc-pre-restore-20261215.tar.gz",
+      );
+    });
+  });
+
+  it("surfaces Operations Purchasing & Escalations nav items and live pending ECO CCB badge on Changes & ECO", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/status") {
+        return jsonResp({ ok: true, data: { status: "ok", version: "2.0.0" } });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp({
+          ok: true,
+          data: {
+            email: "eng@heartland.test",
+            display_name: "Lead Engineer",
+            tenants: ["heartland-cnc"],
+          },
+        });
+      }
+      if (url.pathname === "/api/tenants") {
+        return jsonResp({
+          ok: true,
+          data: {
+            tenants: [
+              {
+                slug: "heartland-cnc",
+                legal_name: "Heartland CNC LLC",
+                business_profile: "cnc_job_shop",
+                schema_version: 2,
+                last_seq: 18,
+                event_count: 18,
+                companies: ["US01"],
+                wal_mode: true,
+                reader_pool_size: 4,
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/ecm/ecos")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            ecos: [
+              {
+                eco_id: "ECO-101",
+                part_id: "PART-01",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Tighten bore tolerance",
+                status: "in_review",
+              },
+              {
+                eco_id: "ECO-102",
+                part_id: "PART-02",
+                from_rev: "B",
+                to_rev: "C",
+                title: "Update chamfer callout",
+                status: "changes_requested",
+              },
+              {
+                eco_id: "ECO-103",
+                part_id: "PART-03",
+                from_rev: "A",
+                to_rev: "B",
+                title: "Completed release",
+                status: "implemented",
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.endsWith("/escalations")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            escalations: [
+              {
+                id: "ESC-1",
+                status: "open",
+                department: "finance",
+                title: "Credit limit review",
+                severity: "high",
+                hours_remaining: 6.5,
+                sla_hours: 24,
+                created_at: "2026-12-15T00:00:00Z",
+              },
+              {
+                id: "ESC-2",
+                status: "in_progress",
+                department: "engineering",
+                title: "Drawing tolerance check",
+                severity: "medium",
+                hours_remaining: 12.0,
+                sla_hours: 24,
+                created_at: "2026-12-15T00:00:00Z",
+              },
+              {
+                id: "ESC-3",
+                status: "resolved",
+                department: "sales",
+                title: "Resolved quote question",
+                severity: "low",
+                hours_remaining: 0,
+                sla_hours: 24,
+                created_at: "2026-12-14T00:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    window.history.replaceState({}, "", "/#operations/overview");
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("sidebar-ops-purchasing")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-ops-escalations")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-escalations-badge")).toHaveTextContent("2");
+      expect(screen.getByTestId("sidebar-module-badge-engineering")).toHaveTextContent("2");
+    });
+
+    fireEvent.click(screen.getByTestId("sidebar-ops-purchasing"));
+    expect(screen.getByTestId("sidebar-ops-purchasing")).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByTestId("sidebar-ops-escalations"));
+    expect(screen.getByTestId("sidebar-ops-escalations")).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByTestId("sidebar-module-engineering"));
+    expect(screen.getByTestId("sidebar-eco-badge")).toHaveTextContent("2");
+  });
 });

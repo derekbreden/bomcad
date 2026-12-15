@@ -47,6 +47,7 @@ import {
 import { formatMoney, formatShortDate, parseDecimal, todayIsoDate } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 
@@ -305,6 +306,10 @@ function formatPlanningDocumentLabel(refId: string): {
   isCode: boolean;
 } {
   const trimmed = refId.trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === "INITIAL_STOCK" || upper === "OPENING_STOCK") {
+    return { label: "Opening stock", isCode: false };
+  }
   const bucketMatch = /^BUCKET-(\d{4}-\d{2}-\d{2})/i.exec(trimmed);
   if (bucketMatch) {
     return { label: `Projected stock · ${formatShortDate(bucketMatch[1])}`, isCode: false };
@@ -312,8 +317,14 @@ function formatPlanningDocumentLabel(refId: string): {
   return { label: trimmed || "—", isCode: true };
 }
 
+function isInitialStockRef(refId: string | undefined | null): boolean {
+  const upper = (refId ?? "").trim().toUpperCase();
+  return upper === "INITIAL_STOCK" || upper === "OPENING_STOCK" || upper === "STOCK";
+}
+
 function formatInlineExceptionDates(text: string): string {
   return text
+    .replace(/\b(?:INITIAL_STOCK|OPENING_STOCK)\b/gi, "Opening stock")
     .replace(/['"]?BUCKET-(\d{4}-\d{2}-\d{2})['"]?/g, (_, d: string) => formatShortDate(d))
     .replace(
       /(^|[^A-Za-z0-9_:-])(\d{4}-\d{2}-\d{2})(?=$|[^A-Za-z0-9_-])/g,
@@ -614,7 +625,9 @@ function decodeMd04ElementKind(rawKind: unknown, isSubcontract = false): {
 } {
   if (typeof rawKind === "string") {
     const lower = rawKind.toLowerCase();
-    if (lower === "stock") return { label: "Stock" };
+    if (lower === "stock" || lower === "initial_stock" || lower === "opening_stock") {
+      return { label: "Stock" };
+    }
     if (lower === "dependent_demand") return { label: "DepReq" };
     if (lower === "planned_order") return { label: "PlannedOrder", plannedOrderKind: isSubcontract ? "subcontract" : "make" };
     return { label: rawKind };
@@ -1426,6 +1439,7 @@ export function PlanningApsView() {
     [activeTenantProfile, isLiveServerConnected, hanaMeta.active, activeTenant],
   );
 
+  const [showSapCodes] = useShowSapCodes();
   const caps = useCapabilities();
   const canPlan = !isLiveServerConnected || caps.can_edit_planning_params;
   const canReleaseProd = !isLiveServerConnected || caps.can_release_production;
@@ -1740,6 +1754,7 @@ export function PlanningApsView() {
       (r) =>
         r.partId.toLowerCase().includes(needle) ||
         r.docRef.toLowerCase().includes(needle) ||
+        formatPlanningDocumentLabel(r.docRef).label.toLowerCase().includes(needle) ||
         r.plant.toLowerCase().includes(needle),
     );
   }, [allMd04Rows, partFilter]);
@@ -2343,7 +2358,7 @@ export function PlanningApsView() {
           ? `Dispatched Expedite Transfer ${stoId}`
           : `Queued Expedite Transfer ${stoId}`,
         detail: wasDispatched
-          ? `${transferQty} of ${row.part_id} shipped${profileConfig.showHanaTabs ? " (SAP 641)" : ""} from ${row.plant_id} to ${row.active_plant_id}.`
+          ? `${transferQty} of ${row.part_id} shipped${showSapCodes ? " (SAP 641)" : ""} from ${row.plant_id} to ${row.active_plant_id}.`
           : `Expedited transfer created and queued for warehouse shipment (${transferQty} of ${row.part_id}, ${row.plant_id} → ${row.active_plant_id}).`,
       });
     } catch (err) {
@@ -2404,7 +2419,7 @@ export function PlanningApsView() {
         tone: "ok",
         title: nextRush ? `Promoted ${woId} to Rush` : `Cleared Rush priority on ${woId}`,
         detail: nextRush
-          ? profileConfig.showHanaTabs
+          ? showSapCodes
             ? "Work order moved to top of CM25 dispatch queue and MRP schedules refreshed."
             : "Work order moved to the top of the dispatch queue and planning schedules refreshed."
           : "Work order returned to normal priority.",
@@ -2678,7 +2693,7 @@ export function PlanningApsView() {
       pushToast({
         tone: "ok",
         title: `Collective conversion completed (${conversions.length} orders)`,
-        detail: profileConfig.showHanaTabs
+        detail: showSapCodes
           ? "MD14 / CO41 planned orders converted."
           : "Planned orders converted.",
       });
@@ -2848,7 +2863,7 @@ export function PlanningApsView() {
       pushToast({
         tone: "ok",
         title: `Maintenance breakdown logged (${String(res.order_id ?? wcId)})`,
-        detail: `${wcId} capacity updated in the ${profileConfig.showHanaTabs ? "CM25 " : ""}capacity schedule.`,
+        detail: `${wcId} capacity updated in the ${showSapCodes ? "CM25 " : ""}capacity schedule.`,
       });
     } catch (err) {
       reportApiError("Log maintenance breakdown", err);
@@ -2868,7 +2883,7 @@ export function PlanningApsView() {
       pushToast({
         tone: "ok",
         title: `Maintenance breakdown ${outageId} resolved`,
-        detail: `Work center capacity restored in the ${profileConfig.showHanaTabs ? "CM25 " : ""}capacity schedule.`,
+        detail: `Work center capacity restored in the ${showSapCodes ? "CM25 " : ""}capacity schedule.`,
       });
     } catch (err) {
       reportApiError(`Resolve breakdown ${outageId}`, err);
@@ -3182,7 +3197,11 @@ export function PlanningApsView() {
         case "mrpElement":
           return a.mrpElement.localeCompare(b.mrpElement) * factor;
         case "docRef":
-          return a.docRef.localeCompare(b.docRef) * factor;
+          return (
+            formatPlanningDocumentLabel(a.docRef).label.localeCompare(
+              formatPlanningDocumentLabel(b.docRef).label,
+            ) * factor
+          );
         case "deltaQty":
           return (a.deltaQty - b.deltaQty) * factor;
         case "projectedAvail":
@@ -3241,7 +3260,7 @@ export function PlanningApsView() {
           onClick: () => openSplitPlannedOrderModal(r),
         });
       }
-      if (isLiveServerConnected && r.docRef && r.docRef !== "STOCK") {
+      if (isLiveServerConnected && r.docRef && !isInitialStockRef(r.docRef)) {
         overflow.push({
           label: "Trace pegging",
           dividerBefore: overflow.length > 0,
@@ -3398,6 +3417,7 @@ export function PlanningApsView() {
                   (s) => parseDecimal(s.net_available_qty) > 0,
                 );
                 const inbound = inboundTransfersByPart.get(r.partId) ?? [];
+                const docDisplay = formatPlanningDocumentLabel(r.docRef);
                 const canSelect = r.mrpElement === "PlannedOrder" && !convertedOrders.has(r.docRef);
                 const checked = selectedPloIds.has(r.docRef);
                 return (
@@ -3463,7 +3483,9 @@ export function PlanningApsView() {
                         {r.firmed && <span className="badge badge-amber">Firmed</span>}
                       </div>
                     </td>
-                    <td className="mono nowrap">{r.docRef}</td>
+                    <td className={docDisplay.isCode ? "mono nowrap" : "nowrap"}>
+                      {docDisplay.label}
+                    </td>
                     <td className={`align-right num nowrap ${r.deltaQty < 0 ? "money-neg" : "money-pos"}`}>
                       {r.deltaQty > 0 ? `+${r.deltaQty}` : r.deltaQty}
                     </td>
@@ -3476,12 +3498,12 @@ export function PlanningApsView() {
                     <td className="nowrap">
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                         <span>{r.peggedTo}</span>
-                        {r.docRef && r.mrpElement !== "Stock" && (
+                        {r.docRef && r.mrpElement !== "Stock" && !isInitialStockRef(r.docRef) && (
                           <button
                             type="button"
                             className="btn btn-ghost"
                             style={{ padding: "2px 6px", fontSize: "11px" }}
-                            title={`Trace multi-level pegging for ${r.docRef}`}
+                            title={`Trace multi-level pegging for ${docDisplay.label}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               setPeggingDocId(r.docRef);
@@ -3668,7 +3690,7 @@ export function PlanningApsView() {
           aria-selected={subtab === "md07"}
           className={`subtab${subtab === "md07" ? " active" : ""}`}
           data-testid="planning-tab-md07"
-          title={profileConfig.showHanaTabs ? "MD07 MRP exceptions" : "Planning exceptions"}
+          title={showSapCodes ? "MD07 MRP exceptions" : "Planning exceptions"}
           onClick={() => setSubtab("md07")}
         >
           <AlertTriangle size={13} />
@@ -3681,7 +3703,7 @@ export function PlanningApsView() {
           aria-selected={subtab === "md04"}
           className={`subtab${subtab === "md04" ? " active" : ""}`}
           data-testid="planning-tab-md04"
-          title={profileConfig.showHanaTabs ? "MD04 stock and requirements pegging" : "Supply & Demand pegging"}
+          title={showSapCodes ? "MD04 stock and requirements pegging" : "Supply & Demand pegging"}
           onClick={() => setSubtab("md04")}
         >
           <Activity size={13} />
@@ -3693,7 +3715,7 @@ export function PlanningApsView() {
           aria-selected={subtab === "cm25"}
           className={`subtab${subtab === "cm25" ? " active" : ""}`}
           data-testid="planning-tab-cm25"
-          title={profileConfig.showHanaTabs ? "CM25 work center capacity schedule" : "Work center capacity schedule"}
+          title={showSapCodes ? "CM25 work center capacity schedule" : "Work center capacity schedule"}
           onClick={() => setSubtab("cm25")}
         >
           <Wrench size={13} />
@@ -4247,8 +4269,9 @@ export function PlanningApsView() {
           )}
           {renderMd04Table(md04Rows, (row) => {
             setSelectedId(row.id);
+            const docLabel = formatPlanningDocumentLabel(row.docRef).label;
             inspect({
-              id: row.docRef,
+              id: docLabel,
               kind: row.mrpElement,
               area: "operations",
               title: `${row.partId} (${row.plant})`,
@@ -4499,7 +4522,7 @@ export function PlanningApsView() {
                       <th
                         className="sortable align-right"
                         title={
-                          profileConfig.showHanaTabs
+                          showSapCodes
                             ? "Stock days of supply / Receipt days of supply (RDS1 / RDS2)"
                             : "Stock days of supply / Receipt days of supply"
                         }
@@ -4557,7 +4580,7 @@ export function PlanningApsView() {
                               row.convertibleWoOrderIds.length > 1
                                 ? `Convert to WO (${row.convertibleWoOrderIds.length})`
                                 : "Convert to WO",
-                            title: profileConfig.showHanaTabs
+                            title: showSapCodes
                               ? "Convert planned orders to work orders (CO41)"
                               : "Convert planned orders to work orders",
                             onClick: () => void handleCollectiveMd07Convert(row.convertibleWoOrderIds, "wo"),
@@ -4569,7 +4592,7 @@ export function PlanningApsView() {
                               row.convertiblePrOrderIds.length > 1
                                 ? `Convert to PR (${row.convertiblePrOrderIds.length})`
                                 : "Convert to PR",
-                            title: profileConfig.showHanaTabs
+                            title: showSapCodes
                               ? "Convert planned orders to purchase requisitions (MD14)"
                               : "Convert planned orders to purchase requisitions",
                             onClick: () => void handleCollectiveMd07Convert(row.convertiblePrOrderIds, "pr"),
@@ -4786,7 +4809,7 @@ export function PlanningApsView() {
                               <RowActionMenu
                                 primary={{
                                   label: "Inspect",
-                                  title: profileConfig.showHanaTabs
+                                  title: showSapCodes
                                     ? "Open supply & demand pegging (MD04)"
                                     : "Open supply & demand pegging",
                                   onClick: () => {
@@ -4856,7 +4879,7 @@ export function PlanningApsView() {
                           const isPoRef = /^PO-/i.test(trimmedRef);
                           const basePoRef = trimmedRef.replace(/-L\d+$/i, "").toUpperCase();
                           const isDraftPoRef = isPoRef && poStatusById.get(basePoRef) === "draft";
-                          const isBucketRef = /^BUCKET-/i.test(trimmedRef);
+                          const isBucketRef = /^BUCKET-/i.test(trimmedRef) || isInitialStockRef(trimmedRef);
                           const canRescheduleExc = isPoRef
                             ? canPlan || canApprovePo || canCreatePo
                             : canPlan || canReleaseProd;
@@ -5871,9 +5894,15 @@ export function PlanningApsView() {
                           <tr key={`peg-${idx}`}>
                             <td className="mono num">L{String(link.level ?? 0)}</td>
                             <td className="mono" style={{ fontWeight: 650 }}>
-                              {String(link.planned_order_id ?? link.supply_doc_id ?? link.supply_ref ?? "")}
+                              {formatPlanningDocumentLabel(
+                                String(link.planned_order_id ?? link.supply_doc_id ?? link.supply_ref ?? ""),
+                              ).label}
                             </td>
-                            <td className="mono">{String(link.parent_planned_order_id ?? "—")}</td>
+                            <td className="mono">
+                              {link.parent_planned_order_id
+                                ? formatPlanningDocumentLabel(String(link.parent_planned_order_id)).label
+                                : "—"}
+                            </td>
                             <td className="mono">{String(link.root_demand_id ?? link.demand_id ?? "")}</td>
                             <td className="align-right mono num">{String(link.pegged_qty ?? link.quantity ?? "0")}</td>
                           </tr>
@@ -5894,7 +5923,9 @@ export function PlanningApsView() {
               .filter((r) => r.docRef === peggingDocId || r.peggedTo === peggingDocId)
               .map((r) => (
                 <div key={r.id} className="kpi-card">
-                  <span className="kpi-label mono">{r.mrpElement} · {r.docRef}</span>
+                  <span className="kpi-label mono">
+                    {r.mrpElement} · {formatPlanningDocumentLabel(r.docRef).label}
+                  </span>
                   <span className="kpi-value mono" style={{ fontSize: "var(--text-md)" }}>
                     {r.partId} → {r.peggedTo}
                   </span>
@@ -5911,7 +5942,7 @@ export function PlanningApsView() {
         onClose={() => setBreakdownDrawerOpen(false)}
         title="Log Maintenance Breakdown"
         subtitle={
-          profileConfig.showHanaTabs
+          showSapCodes
             ? "Records a machine maintenance outage and recalculates CM25 finite capacity."
             : "Records a machine outage and recalculates work center capacity."
         }

@@ -11,6 +11,7 @@ import {
 import { bomcadApi } from "../../api/client";
 import {
   isLocalDirectCadFormat,
+  PDM_VAULT_FILE_ACCEPT,
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -505,7 +506,7 @@ export function PdmVaultPanel({
         {filteredFiles.length === 0 ? (
           <div className="card-body" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
             {engineeringFiles.length === 0
-              ? "No CAD models or controlled 2D drawings in the PDM vault yet. Upload a STEP model or 2D PDF drawing to track revisions and release state."
+              ? "No CAD models or controlled 2D drawings in the PDM vault yet. Upload a 3D CAD model (STEP, 3MF, glTF/GLB, STL, or OBJ) or 2D PDF drawing to track revisions and release state."
               : "No files match the active PDM state filter."}
           </div>
         ) : (
@@ -813,11 +814,11 @@ export function PdmVaultPanel({
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
           <label className="field">
-            <span>Select File (.pdf, .step, .stl, .glb, .3mf, .mesh)</span>
+            <span>Select File (PDF, STEP, 3MF, glTF/GLB, STL, OBJ, or DXF)</span>
             <input
               type="file"
               className="input"
-              accept=".pdf,.step,.stp,.stl,.glb,.3mf,.mesh,.dxf"
+              accept={PDM_VAULT_FILE_ACCEPT}
               onChange={(e) => setUploadFileObj(e.target.files?.[0] ?? null)}
               data-testid="pdm-upload-file-input"
             />
@@ -956,7 +957,9 @@ export function PdmVaultPanel({
             <input
               type="file"
               className="input"
+              accept={PDM_VAULT_FILE_ACCEPT}
               onChange={(e) => setCheckinNewFile(e.target.files?.[0] ?? null)}
+              data-testid="pdm-checkin-file-input"
             />
           </label>
           <label className="field">

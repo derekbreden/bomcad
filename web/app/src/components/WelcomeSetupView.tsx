@@ -35,8 +35,22 @@ export interface WelcomeSetupViewProps {
   mode: "auth" | "onboarding";
 }
 
-type AuthTab = "register" | "login" | "token";
-type QuickJumpTarget = "default" | "import_books" | "upload_cad";
+type AuthTab = "register" | "login";
+type QuickJumpTarget = "default" | "import_books" | "import_mfg_csv" | "upload_cad";
+
+const MANUFACTURING_PROFILES = new Set<BusinessProfile>([
+  "hardware_d2c",
+  "cnc_job_shop",
+  "enterprise_mfg",
+]);
+
+function isQuickJumpAllowedForProfile(
+  target: QuickJumpTarget,
+  profile: BusinessProfile,
+): boolean {
+  if (target === "default" || target === "import_books") return true;
+  return MANUFACTURING_PROFILES.has(profile);
+}
 
 const PROFILE_CHOICES: Array<{
   id: BusinessProfile;
@@ -117,7 +131,7 @@ const SAMPLE_WORKSPACES: Array<{
   },
   {
     profile: "enterprise_mfg",
-    category: "Multi-Plant Manufacturing",
+    category: "Manufacturing",
     companyName: "Midwest Hydraulic Controls",
     highlights: "Multi-Plant MRP",
     detail: "Multi-plant supply planning, capacity scheduling, and consolidated books.",
@@ -223,18 +237,6 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     setAuthBusy(true);
     setAuthError(null);
     try {
-      if (authTab === "token") {
-        const cleanToken = bearerToken.trim();
-        if (!cleanToken) {
-          setAuthError("Paste a personal or agent access token to continue.");
-          return;
-        }
-        setStoredBearerToken(cleanToken);
-        await hydrateAfterAuth();
-        pushToast({ tone: "ok", title: "Signed in with access token" });
-        return;
-      }
-
       const cleanEmail = email.trim();
       if (!cleanEmail || !password) {
         setAuthError("Enter your email address and password.");
@@ -254,6 +256,27 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
     } catch (err) {
       const formatted = formatApiError(err);
       setAuthError(formatted.message || "Could not sign in. Please check your details and try again.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleTokenSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const cleanToken = bearerToken.trim();
+      if (!cleanToken) {
+        setAuthError("Paste a personal or agent access token to continue.");
+        return;
+      }
+      setStoredBearerToken(cleanToken);
+      await hydrateAfterAuth();
+      pushToast({ tone: "ok", title: "Signed in with access token" });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      setAuthError(formatted.message || "Could not sign in with that access token.");
     } finally {
       setAuthBusy(false);
     }
@@ -310,11 +333,16 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
       }
 
       const cfg = getProfileConfig(profile, { isLive: true, hasHanaSandbox: false });
+      const activeQuickJump = isQuickJumpAllowedForProfile(quickJump, profile)
+        ? quickJump
+        : "default";
       let targetDest: DestinationId = cfg.defaultRoute;
-      if (quickJump === "import_books") {
+      if (activeQuickJump === "import_books") {
         emitNavHints({ "bomcad.books.openQuickBooksImport": "1" });
         targetDest = "books.overview";
-      } else if (quickJump === "upload_cad") {
+      } else if (activeQuickJump === "import_mfg_csv") {
+        targetDest = "ops.integrations";
+      } else if (activeQuickJump === "upload_cad") {
         targetDest = "eng.parts";
       }
 
@@ -396,7 +424,12 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
 
   if (mode === "auth") {
     return (
-      <section className="welcome-shell" data-testid="welcome-auth-view" aria-label="Sign in to Bomcad">
+      <section
+        className="welcome-shell"
+        data-testid="welcome-auth-view"
+        aria-label="Sign in to Bomcad"
+        style={{ padding: "16px 0 40px" }}
+      >
         <div className="welcome-auth-card">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <BrandCubeMark />
@@ -442,19 +475,6 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             >
               Sign In
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authTab === "token"}
-              className={authTab === "token" ? "active" : ""}
-              onClick={() => {
-                setAuthError(null);
-                setAuthTab("token");
-              }}
-            >
-              <KeyRound size={11} />
-              <span>Access Token</span>
-            </button>
           </div>
 
           {authError && (
@@ -467,7 +487,90 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
             onSubmit={handleAuthSubmit}
             style={{ display: "flex", flexDirection: "column", gap: 10 }}
           >
-            {authTab === "token" ? (
+            {authTab === "register" && (
+              <div className="field">
+                <label htmlFor="welcome-display-name">Your Name</label>
+                <input
+                  id="welcome-display-name"
+                  className="input"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Your Name"
+                  autoComplete="name"
+                  required
+                />
+              </div>
+            )}
+            <div className="field">
+              <label htmlFor="welcome-email">Email</label>
+              <input
+                id="welcome-email"
+                type="email"
+                className="input"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@company.com"
+                autoComplete="email"
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="welcome-password">Password</label>
+              <input
+                id="welcome-password"
+                type="password"
+                className="input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={authTab === "register" ? "Choose a password" : "Enter your password"}
+                autoComplete={authTab === "register" ? "new-password" : "current-password"}
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={authBusy}
+              style={{ marginTop: 4, justifyContent: "center", width: "100%", padding: "8px 14px" }}
+            >
+              <span>
+                {authBusy
+                  ? "Signing in…"
+                  : authTab === "register"
+                    ? "Create Local Owner Account"
+                    : "Sign In"}
+              </span>
+              <ArrowRight size={14} />
+            </button>
+          </form>
+
+          <details
+            data-testid="welcome-token-disclosure"
+            style={{
+              borderTop: "1px solid var(--line-subtle)",
+              paddingTop: 10,
+              marginTop: 2,
+            }}
+          >
+            <summary
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: "var(--text-xs)",
+                color: "var(--text-secondary)",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <KeyRound size={12} />
+              <span>Have an access token?</span>
+            </summary>
+            <form
+              onSubmit={handleTokenSubmit}
+              style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}
+            >
               <div className="field">
                 <label htmlFor="welcome-bearer-token">Access Token</label>
                 <input
@@ -481,79 +584,32 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                   required
                 />
               </div>
-            ) : (
-              <>
-                {authTab === "register" && (
-                  <div className="field">
-                    <label htmlFor="welcome-display-name">Your Name</label>
-                    <input
-                      id="welcome-display-name"
-                      className="input"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="Your Name"
-                      autoComplete="name"
-                      required
-                    />
-                  </div>
-                )}
-                <div className="field">
-                  <label htmlFor="welcome-email">Email</label>
-                  <input
-                    id="welcome-email"
-                    type="email"
-                    className="input"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@company.com"
-                    autoComplete="email"
-                    required
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="welcome-password">Password</label>
-                  <input
-                    id="welcome-password"
-                    type="password"
-                    className="input"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={authTab === "register" ? "Choose a password" : "Enter your password"}
-                    autoComplete={authTab === "register" ? "new-password" : "current-password"}
-                    required
-                  />
-                </div>
-              </>
-            )}
-
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={authBusy}
-              style={{ marginTop: 4, justifyContent: "center", width: "100%", padding: "8px 14px" }}
-            >
-              <span>
-                {authBusy
-                  ? "Signing in…"
-                  : authTab === "register"
-                    ? "Create Local Owner Account"
-                    : authTab === "token"
-                      ? "Connect with Token"
-                      : "Sign In"}
-              </span>
-              <ArrowRight size={14} />
-            </button>
-          </form>
+              <button
+                type="submit"
+                className="btn"
+                disabled={authBusy}
+                style={{ justifyContent: "center", width: "100%", padding: "7px 12px" }}
+              >
+                <span>{authBusy ? "Signing in…" : "Connect with Token"}</span>
+                <ArrowRight size={13} />
+              </button>
+            </form>
+          </details>
         </div>
       </section>
     );
   }
+
+  const isManufacturingProfile = MANUFACTURING_PROFILES.has(profile);
+  const isFarmProfile = profile === "ag_farm";
+  const activeQuickJump = isQuickJumpAllowedForProfile(quickJump, profile) ? quickJump : "default";
 
   return (
     <section
       className="welcome-shell"
       data-testid="welcome-onboarding-view"
       aria-label="Start Your Workspace"
+      style={{ alignItems: "flex-start", padding: "16px 0 40px" }}
     >
       <div className="welcome-onboarding">
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 14, flexWrap: "wrap" }}>
@@ -645,7 +701,12 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                           type="button"
                           data-testid={`onboarding-profile-${choice.id}`}
                           aria-pressed={active}
-                          onClick={() => setProfile(choice.id)}
+                          onClick={() => {
+                            setProfile(choice.id);
+                            if (!isQuickJumpAllowedForProfile(quickJump, choice.id)) {
+                              setQuickJump("default");
+                            }
+                          }}
                           className={`sample-card${active ? " selected" : ""}`}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
@@ -670,26 +731,44 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button
                       type="button"
-                      className={`btn${quickJump === "default" ? " btn-primary" : ""}`}
+                      data-testid="quick-jump-default"
+                      className={`btn${activeQuickJump === "default" ? " btn-primary" : ""}`}
                       onClick={() => setQuickJump("default")}
                     >
                       <span>Open Workspace</span>
                     </button>
+                    {isManufacturingProfile && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="quick-jump-upload-cad"
+                          className={`btn${activeQuickJump === "upload_cad" ? " btn-primary" : ""}`}
+                          onClick={() => setQuickJump("upload_cad")}
+                        >
+                          <Box size={13} />
+                          <span>Upload 3D CAD Files</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="quick-jump-import-mfg-csv"
+                          className={`btn${activeQuickJump === "import_mfg_csv" ? " btn-primary" : ""}`}
+                          onClick={() => setQuickJump("import_mfg_csv")}
+                        >
+                          <FileSpreadsheet size={13} />
+                          <span>Import Parts / BOM / Stock CSV</span>
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
-                      className={`btn${quickJump === "import_books" ? " btn-primary" : ""}`}
+                      data-testid="quick-jump-import-books"
+                      className={`btn${activeQuickJump === "import_books" ? " btn-primary" : ""}`}
                       onClick={() => setQuickJump("import_books")}
                     >
                       <FileSpreadsheet size={13} />
-                      <span>Import Books / CSV</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn${quickJump === "upload_cad" ? " btn-primary" : ""}`}
-                      onClick={() => setQuickJump("upload_cad")}
-                    >
-                      <Box size={13} />
-                      <span>Upload 3D CAD Files</span>
+                      <span>
+                        {isFarmProfile ? "Import PcMars / QuickBooks" : "Import Books / CSV"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -736,18 +815,35 @@ export function WelcomeSetupView({ mode }: WelcomeSetupViewProps) {
                       <div style={{ paddingTop: 2 }}>{sample.icon}</div>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div
+                          data-testid={`sample-card-header-${sample.profile}`}
                           style={{
                             display: "flex",
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: 8,
-                            flexWrap: "wrap",
+                            flexWrap: "nowrap",
+                            minWidth: 0,
                           }}
                         >
-                          <span style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+                          <span
+                            title={`${sample.category} — ${sample.companyName}`}
+                            style={{
+                              fontWeight: 650,
+                              fontSize: "var(--text-sm)",
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
                             {sample.category} — {sample.companyName}
                           </span>
-                          <span className="badge badge-neutral">{sample.highlights}</span>
+                          <span
+                            className="badge badge-neutral"
+                            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                          >
+                            {sample.highlights}
+                          </span>
                         </div>
                         <div
                           style={{

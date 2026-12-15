@@ -7,14 +7,35 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
+import { ArrowRight, HardDrive, Plus, Search, SlidersHorizontal, SunMoon, Terminal } from "lucide-react";
 import { bomcadApi } from "../api/client";
-import { useAppState } from "../state/AppStateContext";
+import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { DESTINATIONS, type DestinationId } from "../types/domain";
 import { DEMO_ENGINEERING_PARTS, DEMO_INVOICES, DEMO_PROPOSALS } from "../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
 import { emitNavHints } from "../lib/navHints";
+import { useShowSapCodes } from "../lib/preferences";
 import { getDestinationDisplayLabel, getProfileConfig } from "../lib/profiles";
+
+interface CommandPaletteProps {
+  onOpenBackupRestore?: () => void;
+}
+
+const DEST_SAP_TCODE: Partial<Record<DestinationId, string>> = {
+  "eng.parts": "CV03N",
+  "eng.materials": "CS03",
+  "eng.eco": "CC01",
+  "ops.review": "VKM3",
+  "ops.planning": "MD04",
+  "ops.inventory": "MMBE",
+  "ops.mes": "CO01",
+  "ops.quality": "QA32",
+  "ops.sales": "VA01",
+  "ops.master": "MM03",
+  "books.money-in": "FBL5N",
+  "books.money-out": "FBL1N",
+  "books.reports": "FB50",
+};
 
 interface CommandEntry {
   id: string;
@@ -332,7 +353,7 @@ function asStr(val: unknown, fallback = ""): string {
   return fallback;
 }
 
-export function CommandPalette() {
+export function CommandPalette({ onOpenBackupRestore }: CommandPaletteProps = {}) {
   const {
     commandPaletteOpen,
     setCommandPaletteOpen,
@@ -354,6 +375,8 @@ export function CommandPalette() {
     showAllWorkspaces,
     setShowAllWorkspaces,
   } = useAppState();
+  const caps = useCapabilities();
+  const [showSapCodes] = useShowSapCodes();
 
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -494,13 +517,9 @@ export function CommandPalette() {
     ],
   );
 
-  const showSapCodes = profileConfig.showHanaTabs;
-
   const entries = useMemo<CommandEntry[]>(() => {
     const allowedRouteSet = new Set<DestinationId>(profileConfig.recommendedRoutes);
 
-    // Order recommended destinations for the profile's default area first, then other recommended,
-    // then collapsed routes (searchable on query and auto-revealed cleanly on selection).
     const recommendedDestinations = DESTINATIONS.filter((d) => allowedRouteSet.has(d.id));
     const collapsedDestinations = DESTINATIONS.filter((d) => !allowedRouteSet.has(d.id));
     const orderedDestinations = [
@@ -517,16 +536,38 @@ export function CommandPalette() {
         isLiveServerConnected,
       );
       const isVisible = allowedRouteSet.has(d.id);
+      const destCode = DEST_SAP_TCODE[d.id];
       return {
         id: `dest-${d.id}`,
         group: d.area.toUpperCase(),
         label: displayLabel,
         detail: d.description,
-        keywords: `${d.area} ${d.label} ${displayLabel} ${d.route} ${d.description}`.toLowerCase(),
+        tcode: showSapCodes ? destCode : undefined,
+        tcodeAliases: destCode ? [destCode.toLowerCase()] : undefined,
+        keywords: `${d.area} ${d.label} ${displayLabel} ${d.route} ${d.description} ${destCode ?? ""}`.toLowerCase(),
         showWhenEmpty: isVisible,
         run: () => navigateClean(d.id),
       };
     });
+
+    const opsShortcutEntries: CommandEntry[] = [
+      {
+        id: "dest-ops-escalations",
+        group: "OPERATIONS",
+        label: "Escalations Hub",
+        detail: "Review and resolve cross-department holds, credit issues, and exceptions",
+        keywords: "operations escalations hub holds alerts exceptions sales credit engineering finance",
+        showWhenEmpty: false,
+        run: () => {
+          try {
+            sessionStorage.removeItem("bomcad.sales.escalationDept");
+          } catch {
+            // Ignore restricted storage contexts.
+          }
+          navigateClean("ops.sales", { "bomcad.sales.tab": "escalations" });
+        },
+      },
+    ];
 
     const tcodeEntries: CommandEntry[] = SAP_TCODE_SHORTCUTS.map((sc) => {
       const allCodes = [sc.code, ...(sc.aliases ?? [])];
@@ -1131,6 +1172,24 @@ export function CommandPalette() {
           setCreateTenantOpen(true);
         },
       },
+      ...(isLiveServerConnected &&
+      (caps.can_download_backup || caps.can_restore_backup) &&
+      onOpenBackupRestore
+        ? [
+            {
+              id: "act-backup-restore",
+              group: "ACTIONS",
+              label: "Backup & Restore Workspace",
+              detail: "Download a .tar.gz archive or restore this workspace from a backup",
+              keywords: "backup restore archive tar gz export snapshot disaster recovery",
+              showWhenEmpty: true,
+              run: () => {
+                setCommandPaletteOpen(false);
+                onOpenBackupRestore();
+              },
+            },
+          ]
+        : []),
       {
         id: "act-connect-agent",
         group: "ACTIONS",
@@ -1201,6 +1260,7 @@ export function CommandPalette() {
 
     return [
       ...destEntries,
+      ...opsShortcutEntries,
       ...tcodeEntries,
       ...actions,
       ...salesOrderEntries,
@@ -1217,6 +1277,8 @@ export function CommandPalette() {
     activeTenant,
     activeTenantProfile,
     baseProfileConfig.hiddenByDefaultRoutes.length,
+    caps.can_download_backup,
+    caps.can_restore_backup,
     density,
     hanaMeta.active,
     inspect,
@@ -1231,6 +1293,7 @@ export function CommandPalette() {
     liveSalesOrdersQuery.data,
     liveWorkOrdersQuery.data,
     navigateClean,
+    onOpenBackupRestore,
     profileConfig.defaultArea,
     profileConfig.primaryDestinationsByArea.engineering,
     profileConfig.recommendedRoutes,
@@ -1367,6 +1430,7 @@ export function CommandPalette() {
                     {item.tcode && (
                       <span
                         className="badge badge-blue mono"
+                        data-testid={`cmd-tcode-${item.id}`}
                         style={{ fontSize: "10px", padding: "1px 5px", flexShrink: 0 }}
                       >
                         {item.tcode}
@@ -1390,6 +1454,8 @@ export function CommandPalette() {
                   <span className="badge badge-neutral">{item.group}</span>
                   {item.id.startsWith("act-create") ? (
                     <Plus size={12} />
+                  ) : item.id.startsWith("act-backup") ? (
+                    <HardDrive size={12} />
                   ) : item.id.startsWith("act-connect-agent") ? (
                     <Terminal size={12} />
                   ) : item.id.startsWith("act-theme") ? (

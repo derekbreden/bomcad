@@ -25,6 +25,8 @@ import {
 } from "lucide-react";
 import {
   BomcadViewer3D,
+  CAD_AND_DRAWING_FILE_ACCEPT,
+  CAD_MODEL_FILE_ACCEPT,
   isLocalDirectCadFormat,
   requiresServerCadConversion,
   type BomcadViewerBounds,
@@ -1635,7 +1637,7 @@ export function PartsStageView() {
         pushToast({
           tone: "info",
           title: `${filename} requires workspace conversion`,
-          detail: "Connect to your workspace to convert STEP and 3MF models for 3D viewing.",
+          detail: "Connect to your workspace to convert STEP, 3MF, glTF, and OBJ models for 3D viewing.",
         });
       } else if (!isDirect) {
         pushToast({
@@ -1687,7 +1689,7 @@ export function PartsStageView() {
         pushToast({
           tone: "ok",
           title: `Uploaded ${uploaded.filename}`,
-          detail: "Preparing STEP/3MF geometry for interactive 3D viewing…",
+          detail: "Preparing 3D CAD geometry for interactive viewing…",
         });
       } else if (isDirect) {
         setRemoteModelFileId(uploaded.file_id);
@@ -1968,6 +1970,7 @@ export function PartsStageView() {
       ];
 
   const hasLoaded3dModel = Boolean(localModelBytes || remoteModelFileId);
+  const hasActive3dScene = viewportMode === "webgl" ? hasLoaded3dModel : activeParts.length > 0;
   const loadedModelDims = useMemo(() => boundsDimensionsMm(viewerMeta?.bounds), [viewerMeta?.bounds]);
   const selectedSolidDims = useMemo(
     () => boundsDimensionsMm(selectedSolidBounds ?? undefined),
@@ -2622,14 +2625,14 @@ export function PartsStageView() {
               <label
                 className="btn"
                 style={{ cursor: uploadingCad ? "wait" : "pointer" }}
-                title="Upload 3D CAD (.step, .stp, .stl, .glb, .3mf, .mesh) or 2D PDF"
+                title="Upload 3D file (STEP, 3MF, glTF/GLB, STL, or OBJ) or 2D PDF"
               >
                 <Upload size={13} />
-                <span>{uploadingCad ? "Uploading…" : "Upload CAD"}</span>
+                <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
                 <input
                   type="file"
                   data-testid="cad-file-upload-input"
-                  accept=".mesh,.glb,.stl,.step,.stp,.3mf,.pdf"
+                  accept={CAD_AND_DRAWING_FILE_ACCEPT}
                   hidden
                   disabled={uploadingCad}
                   onChange={(e) => {
@@ -2971,55 +2974,57 @@ export function PartsStageView() {
                 void handleUploadCadFile(dropped);
               }}
             >
-              {/* Top-Right Unit & Bounds Floating Pill */}
-              <div className={`canvas-top-right${floatingInspectorOpen ? " shifted" : ""}`}>
-                <div className="canvas-pill" data-testid="studio-bounds-pill">
-                  {!floatingInspectorOpen && (
-                    <>
-                      <span className="num mono">
-                        {activeDimsMm ? formatStudioDims(activeDimsMm, studioUnit) : "No CAD bounds"}
-                      </span>
-                      <span className="pill-sep" />
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    className={`pill-mini-btn${studioUnit === "in" ? " active" : ""}`}
-                    data-testid="studio-unit-in-btn"
-                    style={
-                      studioUnit === "in"
-                        ? {
-                            background: "var(--bg-elevated)",
-                            color: "var(--ink-primary)",
-                            border: "1px solid var(--line-control)",
-                            boxShadow: "var(--shadow-btn)",
-                          }
-                        : { border: "1px solid transparent" }
-                    }
-                    onClick={() => setUnitDisplay("in")}
-                  >
-                    in
-                  </button>
-                  <button
-                    type="button"
-                    className={`pill-mini-btn${studioUnit === "mm" ? " active" : ""}`}
-                    data-testid="studio-unit-mm-btn"
-                    style={
-                      studioUnit === "mm"
-                        ? {
-                            background: "var(--bg-elevated)",
-                            color: "var(--ink-primary)",
-                            border: "1px solid var(--line-control)",
-                            boxShadow: "var(--shadow-btn)",
-                          }
-                        : { border: "1px solid transparent" }
-                    }
-                    onClick={() => setUnitDisplay("mm")}
-                  >
-                    mm
-                  </button>
+              {/* Top-Right Unit & Bounds Floating Pill (hidden when no 3D scene is loaded) */}
+              {hasActive3dScene && (
+                <div className={`canvas-top-right${floatingInspectorOpen ? " shifted" : ""}`}>
+                  <div className="canvas-pill" data-testid="studio-bounds-pill">
+                    {!floatingInspectorOpen && activeDimsMm && (
+                      <>
+                        <span className="num mono">
+                          {formatStudioDims(activeDimsMm, studioUnit)}
+                        </span>
+                        <span className="pill-sep" />
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className={`pill-mini-btn${studioUnit === "in" ? " active" : ""}`}
+                      data-testid="studio-unit-in-btn"
+                      style={
+                        studioUnit === "in"
+                          ? {
+                              background: "var(--bg-elevated)",
+                              color: "var(--ink-primary)",
+                              border: "1px solid var(--line-control)",
+                              boxShadow: "var(--shadow-btn)",
+                            }
+                          : { border: "1px solid transparent" }
+                      }
+                      onClick={() => setUnitDisplay("in")}
+                    >
+                      in
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-mini-btn${studioUnit === "mm" ? " active" : ""}`}
+                      data-testid="studio-unit-mm-btn"
+                      style={
+                        studioUnit === "mm"
+                          ? {
+                              background: "var(--bg-elevated)",
+                              color: "var(--ink-primary)",
+                              border: "1px solid var(--line-control)",
+                              boxShadow: "var(--shadow-btn)",
+                            }
+                          : { border: "1px solid transparent" }
+                      }
+                      onClick={() => setUnitDisplay("mm")}
+                    >
+                      mm
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {viewerError && (
                 <div
@@ -3144,17 +3149,15 @@ export function PartsStageView() {
                       {filesQuery.isLoading
                         ? "Checking CAD vault…"
                         : selectedPart
-                          ? "No 3D model attached to this part yet — upload a STEP or mesh file"
+                          ? "No 3D model attached to this part yet"
                           : isLiveServerConnected && engineeringFiles.length > 0
                             ? `${engineeringFiles.length} vault model${engineeringFiles.length === 1 ? "" : "s"} uploaded — create a part to get started`
-                            : "Drop a .STEP, .STL, or .3MF file to get started"}
+                            : "Drop a 3D CAD file to get started"}
                     </div>
                     <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", marginTop: 6, maxWidth: 440, lineHeight: 1.5 }}>
                       {selectedPart ? (
                         <>
-                          Drag a <span className="mono">.STEP</span>, <span className="mono">.STL</span>,{" "}
-                          <span className="mono">.3MF</span>, <span className="mono">.GLB</span>, or{" "}
-                          <span className="mono">.MESH</span> file anywhere here to attach 3D geometry to{" "}
+                          Drag a STEP, 3MF, glTF/GLB, STL, or OBJ file anywhere here to attach 3D geometry to{" "}
                           <span className="mono">{selectedPart.id}</span>.
                         </>
                       ) : isLiveServerConnected && engineeringFiles.length > 0 ? (
@@ -3163,9 +3166,7 @@ export function PartsStageView() {
                         </>
                       ) : (
                         <>
-                          Upload a CAD model to inspect 3D geometry, check clearances, build a BOM, and track revisions. Also supports{" "}
-                          <span className="mono">.STP</span>, <span className="mono">.GLB</span>, and{" "}
-                          <span className="mono">.MESH</span>.
+                          Upload STEP, 3MF, glTF/GLB, STL, or OBJ to inspect 3D geometry, check clearances, build a BOM, and track revisions.
                         </>
                       )}
                     </div>
@@ -3195,7 +3196,8 @@ export function PartsStageView() {
                         <span>{uploadingCad ? "Uploading…" : "Upload 3D File"}</span>
                         <input
                           type="file"
-                          accept=".mesh,.glb,.stl,.step,.stp,.3mf"
+                          data-testid="cad-empty-upload-input"
+                          accept={CAD_MODEL_FILE_ACCEPT}
                           hidden
                           disabled={uploadingCad}
                           onChange={(e) => {
@@ -3225,79 +3227,80 @@ export function PartsStageView() {
                 schematicSvgStage
               )}
 
-              {/* Bottom-left right-handed axis triad (X × Y = Z) */}
-              <RightHandedAxisTriad theme={theme} />
+              {/* Bottom-left right-handed axis triad & floating 3D tool dock (only when a 3D scene is active) */}
+              {hasActive3dScene && <RightHandedAxisTriad theme={theme} />}
 
-              {/* Bottom Center Floating 3D Tool Dock */}
-              <div
-                className={`canvas-floating-dock${floatingInspectorOpen ? " shifted" : ""}`}
-                role="toolbar"
-                aria-label="3D Viewport Tools"
-                data-testid="studio-floating-dock"
-              >
-                <button
-                  type="button"
-                  className={`canvas-tool-btn${viewerPickMode === "select" ? " active" : ""}`}
-                  title="Select (V)"
-                  onClick={() => setViewerPickMode("select")}
+              {hasActive3dScene && (
+                <div
+                  className={`canvas-floating-dock${floatingInspectorOpen ? " shifted" : ""}`}
+                  role="toolbar"
+                  aria-label="3D Viewport Tools"
+                  data-testid="studio-floating-dock"
                 >
-                  <MousePointerClick size={14} />
-                  <span>Select</span>
-                </button>
-                <button
-                  type="button"
-                  className={`canvas-tool-btn${viewerPickMode === "pick" ? " active" : ""}`}
-                  title="Pick Face / Edge (M)"
-                  onClick={() => setViewerPickMode("pick")}
-                >
-                  <Crosshair size={14} />
-                  <span>Pick Face</span>
-                </button>
-                <span className="canvas-tool-sep" />
-                <button
-                  type="button"
-                  className={`canvas-tool-btn${xray ? " active" : ""}`}
-                  title={selectedWebglSolid ? "Isolate selected solid (X)" : "X-Ray mode (X)"}
-                  onClick={() => setXray((v) => !v)}
-                >
-                  <Eye size={14} />
-                  <span>{selectedWebglSolid ? (xray ? "Isolated" : "Isolate") : "X-Ray"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="canvas-tool-btn"
-                  title="Fit view (F)"
-                  onClick={() => {
-                    if (viewportMode === "webgl") {
-                      setFrameSignal((n) => n + 1);
-                    } else {
-                      setYaw(34);
-                      setPitch(26);
-                    }
-                  }}
-                >
-                  {viewportMode === "webgl" ? <Maximize2 size={14} /> : <RotateCw size={14} />}
-                  <span>Fit</span>
-                </button>
-                {floatingInspectorOpen && (
-                  <>
-                    <span className="canvas-tool-sep" />
-                    <button
-                      type="button"
-                      className="canvas-tool-btn"
-                      title="Show all (Esc)"
-                      onClick={() => {
-                        setSelectedWebglSolid(null);
-                        setSelectedSolidBounds(null);
-                        setLastPick(null);
-                        setXray(false);
-                      }}
-                    >
-                      <span>Show all</span>
-                    </button>
-                  </>
-                )}
-              </div>
+                  <button
+                    type="button"
+                    className={`canvas-tool-btn${viewerPickMode === "select" ? " active" : ""}`}
+                    title="Select (V)"
+                    onClick={() => setViewerPickMode("select")}
+                  >
+                    <MousePointerClick size={14} />
+                    <span>Select</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`canvas-tool-btn${viewerPickMode === "pick" ? " active" : ""}`}
+                    title="Pick Face / Edge (M)"
+                    onClick={() => setViewerPickMode("pick")}
+                  >
+                    <Crosshair size={14} />
+                    <span>Pick Face</span>
+                  </button>
+                  <span className="canvas-tool-sep" />
+                  <button
+                    type="button"
+                    className={`canvas-tool-btn${xray ? " active" : ""}`}
+                    title={selectedWebglSolid ? "Isolate selected solid (X)" : "X-Ray mode (X)"}
+                    onClick={() => setXray((v) => !v)}
+                  >
+                    <Eye size={14} />
+                    <span>{selectedWebglSolid ? (xray ? "Isolated" : "Isolate") : "X-Ray"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="canvas-tool-btn"
+                    title="Fit view (F)"
+                    onClick={() => {
+                      if (viewportMode === "webgl") {
+                        setFrameSignal((n) => n + 1);
+                      } else {
+                        setYaw(34);
+                        setPitch(26);
+                      }
+                    }}
+                  >
+                    {viewportMode === "webgl" ? <Maximize2 size={14} /> : <RotateCw size={14} />}
+                    <span>Fit</span>
+                  </button>
+                  {floatingInspectorOpen && (
+                    <>
+                      <span className="canvas-tool-sep" />
+                      <button
+                        type="button"
+                        className="canvas-tool-btn"
+                        title="Show all (Esc)"
+                        onClick={() => {
+                          setSelectedWebglSolid(null);
+                          setSelectedSolidBounds(null);
+                          setLastPick(null);
+                          setXray(false);
+                        }}
+                      >
+                        <span>Show all</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* Floating selection inspector */}
               {floatingInspectorOpen && (

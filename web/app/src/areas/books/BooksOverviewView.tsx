@@ -24,7 +24,6 @@ import {
   parseDecimal,
   todayIsoDate,
   triggerBlobDownload,
-  yearStartIsoDate,
 } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
@@ -96,20 +95,26 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
     }
   });
 
+  const localToday = todayIsoDate();
+  const overviewParams: { area: string; as_of: string } = {
+    area: "books",
+    as_of: localToday,
+  };
+
   const overviewQuery = useQuery({
-    queryKey: ["overview", activeTenant, "books"],
-    queryFn: () => bomcadApi.getOverview(activeTenant, { area: "books" }),
+    queryKey: ["overview", activeTenant, "books", localToday],
+    queryFn: () => bomcadApi.getOverview(activeTenant, overviewParams),
     enabled: liveAuthenticated,
     retry: false,
   });
 
   const statementsQuery = useQuery({
-    queryKey: ["books-overview-statements", activeTenant, basis],
+    queryKey: ["books-overview-statements", activeTenant, basis, localToday],
     queryFn: () =>
       bomcadApi.getStatements(activeTenant, {
         basis,
-        from: yearStartIsoDate(),
-        to: todayIsoDate(),
+        from: `${localToday.slice(0, 4)}-01-01`,
+        to: localToday,
       }),
     enabled: liveAuthenticated,
     retry: false,
@@ -136,9 +141,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
   const liveBooks = (liveOverview?.books ?? {}) as Record<string, unknown>;
   const liveProposals = (liveOverview?.proposals ?? {}) as Record<string, unknown>;
   const balanceAsOfDate =
-    (typeof liveOverview?.as_of === "string" && liveOverview.as_of.trim()) || todayIsoDate();
-  const statementYear =
-    /^\d{4}/.exec(balanceAsOfDate)?.[0] || String(new Date().getFullYear());
+    (typeof liveOverview?.as_of === "string" && liveOverview.as_of.trim()) || localToday;
+  const statementYear = localToday.slice(0, 4);
 
   const liveBs = (liveStatements?.balance_sheet ?? {}) as Record<string, unknown>;
   const liveIs = (liveStatements?.income_statement ?? {}) as Record<string, unknown>;
@@ -660,8 +664,8 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
                       {isAgFarm
-                        ? "Add your EIN, entity type, and tax year so Schedule F and 1099s are ready."
-                        : "Add your EIN, entity type, and fiscal year so tax reports and 1099s are ready."}
+                        ? "Add your EIN, entity type, tax year, and address so Schedule F and 1099s are ready."
+                        : "Add your EIN, entity type, fiscal year, and address so tax reports and 1099s are ready."}
                     </div>
                   </div>
                 </div>
@@ -848,14 +852,7 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                 <ArrowUpRight size={12} />
               </button>
             </div>
-            <div
-              className="card-body"
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                gap: 10,
-              }}
-            >
+            <div className="card-body books-shortcuts-grid">
               <button
                 type="button"
                 className="btn"

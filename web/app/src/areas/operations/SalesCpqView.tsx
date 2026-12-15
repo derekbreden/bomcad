@@ -51,6 +51,7 @@ import {
   triggerBlobDownload,
 } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
@@ -1640,6 +1641,7 @@ export function SalesCpqView() {
     simulateHanaOrderReleasePreview,
   } = useAppState();
   const caps = useCapabilities();
+  const [showSapCodes] = useShowSapCodes();
   const normalizedUserRoles = useMemo(
     () => activeRoles.map(normalizeSalesRoleKey).filter(Boolean),
     [activeRoles],
@@ -1785,7 +1787,15 @@ export function SalesCpqView() {
   const [submittingEscalation, setSubmittingEscalation] = useState(false);
   const [patchingEscId, setPatchingEscId] = useState<string | null>(null);
   const [focusEscalationId, setFocusEscalationId] = useState<string | null>(null);
+  const [autoOpenEscalationCreate, setAutoOpenEscalationCreate] = useState(false);
+  const [initialEscalationDept, setInitialEscalationDept] = useState<string | null>(null);
   const escFormRef = useRef<HTMLFormElement | null>(null);
+  const openNewEscalationInHub = useCallback((dept?: string | null) => {
+    setInitialEscalationDept(dept ?? null);
+    setAutoOpenEscalationCreate(true);
+    setOrderDrawerOpen(false);
+    setSubtab("escalations");
+  }, []);
 
   // Staged Approval Banner (VKM3 / PricingApproval 202 Accepted), MTO WO Banner & Request Engineering ECO Drawer
   const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
@@ -5831,14 +5841,11 @@ export function SalesCpqView() {
       </div>
 
       {/* Hairline Subtabs + Secondary Modal Actions */}
-      <div
-        className="subtabs"
-        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
-      >
+      <div className="subtabs sales-subtabs-bar">
         <div
           role="tablist"
           aria-label="Sales sections"
-          style={{ display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}
+          className="sales-subtabs-list"
         >
           <button
             type="button"
@@ -6037,6 +6044,20 @@ export function SalesCpqView() {
                     ))}
                 </select>
               )}
+
+              {ordersFilter === "blocked" && canLogEscalation && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="orders-blocked-log-escalation-btn"
+                  onClick={() =>
+                    openNewEscalationInHub(ordersDeptFilter !== "all" ? ordersDeptFilter : "finance")
+                  }
+                >
+                  <Plus size={13} />
+                  <span>Log escalation</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -6069,25 +6090,55 @@ export function SalesCpqView() {
                       : "Clear the search input or switch filter chips above to view all orders."}
                   </div>
                 </div>
-                {salesOrderEntries.length === 0 && caps.can_write_sales && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => {
-                      setEditingOrderEntry(null);
-                      setSoPrefill(null);
-                      setSoModalOpen(true);
-                    }}
-                  >
-                    <Plus size={13} />
-                    <span>New Sales Order</span>
-                  </button>
-                )}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {salesOrderEntries.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid="orders-empty-reset-filters-btn"
+                      onClick={() => {
+                        setOrdersFilter("all");
+                        setOrdersSearch("");
+                        setOrdersDeptFilter("all");
+                        setOrdersPlantFilter("all");
+                      }}
+                    >
+                      Show all orders
+                    </button>
+                  )}
+                  {salesOrderEntries.length === 0 && caps.can_write_sales && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        setEditingOrderEntry(null);
+                        setSoPrefill(null);
+                        setSoModalOpen(true);
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>New Sales Order</span>
+                    </button>
+                  )}
+                  {canLogEscalation && (ordersFilter === "blocked" || !caps.can_write_sales) && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="orders-empty-log-escalation-btn"
+                      onClick={() =>
+                        openNewEscalationInHub(ordersDeptFilter !== "all" ? ordersDeptFilter : "finance")
+                      }
+                    >
+                      <Plus size={13} />
+                      <span>Log escalation</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           ) : (
             <div>
-              <div className="table-wrap">
+              <div className="table-wrap sales-orders-desktop-table">
                 <table
                   className="data-table"
                   data-testid="sales-orders-table"
@@ -6586,6 +6637,223 @@ export function SalesCpqView() {
                     })}
                   </tbody>
                 </table>
+              </div>
+
+              <div
+                className="sales-orders-mobile-cards"
+                data-testid="sales-orders-mobile-cards"
+              >
+                {filteredOrderEntries.map((entry) => {
+                  const ord = entry.data;
+                  const selected = orderDrawerOpen && ord.id === selectedSoId;
+                  const custName = resolveCustomerName(ord.customer_id, ord);
+                  const total = computeOrderTotal(ord);
+                  const statusMeta = humanOrderStatus(ord.status);
+                  const cls = classifyOrderRow(entry);
+                  const openEscCount = openHubEscCountByOrder.get(ord.id) ?? 0;
+                  const lineCount = ord.lines?.length ?? 0;
+                  const topBlocker = cls.rowReadiness?.top_blocker_title;
+                  const shortTopBlocker = topBlocker
+                    ? topBlocker.toLowerCase().includes("shipping address is missing")
+                      ? "Needs address"
+                      : topBlocker.toLowerCase().includes("billing address is missing")
+                        ? "Needs bill-to"
+                        : topBlocker
+                    : "";
+                  const blockerNote = cls.blocked
+                    ? [
+                        shortTopBlocker,
+                        cls.totalNetShortQty > 0 &&
+                        !shortTopBlocker.toLowerCase().includes("short") &&
+                        !shortTopBlocker.toLowerCase().includes("stock")
+                          ? `Short ${cls.totalNetShortQty} ea`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : cls.needsReview
+                      ? topBlocker || (cls.dateInvalid ? "Requested ship precedes order date" : "")
+                      : "";
+                  const mobileAction = cls.blocked
+                    ? {
+                        label: isReadOnlySalesUser ? "View" : "Resolve",
+                        primary: !isReadOnlySalesUser,
+                        onClick: () => openOrderDrawer(ord),
+                      }
+                    : cls.ready && !cls.closed && caps.can_post_stock
+                      ? {
+                          label: "Ship",
+                          primary: true,
+                          onClick: () => openShipDrawerFor(ord),
+                        }
+                      : {
+                          label: "View",
+                          primary: false,
+                          onClick: () => openOrderDrawer(ord),
+                        };
+
+                  return (
+                    <div
+                      key={`mobile-${ord.id}`}
+                      className={`sales-order-mobile-card${selected ? " selected" : ""}`}
+                      data-testid={`so-mobile-card-${ord.id}`}
+                      onClick={() => openOrderDrawer(ord)}
+                      style={{ cursor: "pointer", minWidth: 0 }}
+                    >
+                      <div className="sales-order-mobile-card-head">
+                        <span className="mono" style={{ fontWeight: 700, fontSize: "13px" }}>
+                          {ord.id}
+                        </span>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            justifyContent: "flex-end",
+                            minWidth: 0,
+                          }}
+                        >
+                          {cls.blocked ? (
+                            <span className="status-signal err">
+                              <span className="dot" />
+                              <span>
+                                {cls.errorCount > 1 ? `Blocked · ${cls.errorCount}` : "Blocked"}
+                              </span>
+                            </span>
+                          ) : cls.needsReview ? (
+                            <span className="status-signal warn">
+                              <span className="dot" />
+                              <span>Needs review</span>
+                            </span>
+                          ) : cls.ready ? (
+                            <span className="status-signal ok">
+                              <span className="dot" />
+                              <span>Ready to ship</span>
+                            </span>
+                          ) : cls.statusLower === "draft" ? (
+                            <span className="status-signal neutral">
+                              <span className="dot hollow" />
+                              <span>Draft</span>
+                            </span>
+                          ) : cls.statusLower === "cancelled" ? (
+                            <span className="status-signal neutral">
+                              <span className="dot hollow" />
+                              <span>Cancelled</span>
+                            </span>
+                          ) : (
+                            <span className="status-signal neutral">
+                              {cls.closed ? (
+                                <Check size={12} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                              ) : (
+                                <span className="dot" />
+                              )}
+                              <span>{statusMeta.label}</span>
+                            </span>
+                          )}
+                          {openEscCount > 0 && (
+                            <span
+                              className="badge badge-amber mono"
+                              style={{ fontSize: "10.5px", padding: "1px 6px", lineHeight: 1.35 }}
+                            >
+                              {openEscCount} esc.
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {blockerNote && (
+                        <div
+                          style={{
+                            fontSize: "11.5px",
+                            lineHeight: 1.35,
+                            color: cls.blocked ? "var(--err-ink)" : "var(--warn-ink)",
+                          }}
+                        >
+                          {blockerNote}
+                        </div>
+                      )}
+
+                      <div className="sales-order-mobile-card-meta">
+                        <span
+                          className="cell-focal"
+                          style={{
+                            fontSize: "13.5px",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            maxWidth: "100%",
+                          }}
+                        >
+                          {custName}
+                        </span>
+                        <span
+                          className="cell-muted"
+                          style={{
+                            fontSize: "12px",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span
+                            style={
+                              cls.dateInvalid
+                                ? { color: "var(--warn-ink)", fontWeight: 550 }
+                                : undefined
+                            }
+                          >
+                            Ship {formatShortDate(ord.requested_date, true)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {lineCount} {lineCount === 1 ? "item" : "items"}
+                          </span>
+                          {ord.customer_po && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="mono">PO {ord.customer_po}</span>
+                            </>
+                          )}
+                        </span>
+                      </div>
+
+                      <div
+                        className="sales-order-mobile-card-actions"
+                        style={{ justifyContent: "space-between" }}
+                      >
+                        <span
+                          className="num money"
+                          style={{
+                            fontWeight: 700,
+                            fontSize: "14px",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {formatMoney(total, ord.currency)}
+                        </span>
+                        <button
+                          type="button"
+                          className={`btn${mobileAction.primary ? " btn-primary" : ""}`}
+                          data-testid={`so-mobile-action-${ord.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            mobileAction.onClick();
+                          }}
+                          style={{
+                            minHeight: 32,
+                            padding: "4px 12px",
+                            fontSize: "12.5px",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {mobileAction.label}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="table-footer">
@@ -8253,8 +8521,44 @@ export function SalesCpqView() {
                           Loading linked Escalations Hub tickets…
                         </div>
                       ) : activeOrderHubEscalations.length === 0 ? (
-                        <div className="cell-muted" style={{ marginBottom: 10 }}>
-                          No Escalations Hub tickets linked to this order yet.
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            marginBottom: 10,
+                          }}
+                        >
+                          <span className="cell-muted">
+                            No escalations linked to this order yet.
+                          </span>
+                          {canLogEscalation && (
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="so-drawer-empty-log-escalation-btn"
+                              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+                              onClick={() => {
+                                if (!escTitle.trim()) {
+                                  const firstBlocker = primaryErrorBlocker ?? blockers[0];
+                                  setEscTitle(
+                                    firstBlocker
+                                      ? `${activeSelectedOrder.id}: ${firstBlocker.title}`
+                                      : `Escalation for ${activeSelectedOrder.id}`,
+                                  );
+                                }
+                                escFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                                escFormRef.current
+                                  ?.querySelector<HTMLInputElement>('[data-testid="so-esc-title-input"]')
+                                  ?.focus();
+                              }}
+                            >
+                              <Plus size={12} />
+                              <span>Log escalation</span>
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div
@@ -8589,6 +8893,12 @@ export function SalesCpqView() {
           isLiveServerConnected={isLiveServerConnected}
           focusEscalationId={focusEscalationId}
           onFocusConsumed={() => setFocusEscalationId(null)}
+          autoOpenCreate={autoOpenEscalationCreate}
+          initialCreateDepartment={initialEscalationDept}
+          onAutoOpenCreateConsumed={() => {
+            setAutoOpenEscalationCreate(false);
+            setInitialEscalationDept(null);
+          }}
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
             setOrderDrawerOpen(true);
@@ -9083,16 +9393,16 @@ export function SalesCpqView() {
                                       style={{ fontSize: "10.5px", padding: "1px 6px" }}
                                       title={
                                         lookup.applied_rules.length > 0
-                                          ? `${profileConfig.showHanaTabs ? "VK11 " : ""}Applied: ${lookup.applied_rules
+                                          ? `${showSapCodes ? "VK11 " : ""}Applied: ${lookup.applied_rules
                                               .map((r) =>
-                                                profileConfig.showHanaTabs
+                                                showSapCodes
                                                   ? r
                                                   : r.replace(/^VK11:\s*/i, ""),
                                               )
                                               .join(", ")}`
                                           : lookup.price_list_id
                                             ? `Price List ${lookup.price_list_id}`
-                                            : profileConfig.showHanaTabs
+                                            : showSapCodes
                                               ? "VK11 Pricing Lookup"
                                               : "Price List Lookup"
                                       }
@@ -9101,13 +9411,13 @@ export function SalesCpqView() {
                                       <span>
                                         {[
                                           lookup.price_list_id ||
-                                            (profileConfig.showHanaTabs ? "VK11" : "Price List"),
+                                            (showSapCodes ? "VK11" : "Price List"),
                                           selectedStdCustomer?.customer_tier || "",
                                           appliedDiscPct > 0
                                             ? `-${lookup.applied_discount_pct}%`
                                             : "",
                                           lookup.applied_rules[0] && appliedDiscPct === 0
-                                            ? profileConfig.showHanaTabs
+                                            ? showSapCodes
                                               ? lookup.applied_rules[0]
                                               : lookup.applied_rules[0].replace(/^VK11:\s*/i, "")
                                             : "",
@@ -9544,8 +9854,45 @@ export function SalesCpqView() {
               <span className="badge badge-teal mono">{unifiedQuotes.length} total</span>
             </div>
             {unifiedQuotes.length === 0 ? (
-              <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                No quotes or estimates saved yet. Save a quote above or create an estimate in Books → Money In.
+              <div
+                className="card-body"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
+              >
+                <span style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                  No quotes or estimates saved yet. Save a quote above or create an estimate in Books → Money In.
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setPriceListsOpen(true)}
+                  >
+                    <Tag size={12} />
+                    <span>Price Lists</span>
+                  </button>
+                  {caps.can_write_sales && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="quotes-empty-focus-builder-btn"
+                      onClick={() => {
+                        setQuoteMode("standard");
+                        window.setTimeout(() => {
+                          document.getElementById("std-quote-no")?.focus();
+                        }, 20);
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>New Quote</span>
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="table-wrap">
@@ -9934,10 +10281,42 @@ export function SalesCpqView() {
 
               {configuratorFamilies.length === 0 ? (
                 <div className="card">
-                  <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
-                    {canManageCustomFamilies
-                      ? "No configurable product families are available yet. Click Custom Product Family above to define one."
-                      : "No configurable product families are available yet. Engineering manages configurable product families."}
+                  <div
+                    className="card-body"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 12,
+                    }}
+                  >
+                    <span style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+                      {canManageCustomFamilies
+                        ? "No configurable product families are available yet. Define one to launch 3D quoting."
+                        : "No configurable product families are available yet. Engineering manages configurable product families."}
+                    </span>
+                    {canManageCustomFamilies ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid="configurator-empty-create-btn"
+                        onClick={() => setCustomFamilyOpen(true)}
+                      >
+                        <Plus size={13} />
+                        <span>New Product Family</span>
+                      </button>
+                    ) : canLogEscalation ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        data-testid="configurator-empty-escalate-btn"
+                        onClick={() => openNewEscalationInHub("engineering")}
+                      >
+                        <Plus size={13} />
+                        <span>Log escalation</span>
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               ) : (
@@ -10465,7 +10844,7 @@ export function SalesCpqView() {
                                     className="badge badge-green mono"
                                     data-testid="configurator-vk11-badge"
                                   >
-                                    {profileConfig.showHanaTabs
+                                    {showSapCodes
                                       ? "VK11 "
                                       : typeof configResult.customer_tier === "string"
                                         ? ""
@@ -10774,7 +11153,7 @@ export function SalesCpqView() {
                                           className="badge badge-green mono"
                                           data-testid="configurator-vk11-pricing-badge"
                                         >
-                                          {profileConfig.showHanaTabs
+                                          {showSapCodes
                                             ? `VK11 ${vk11PriceListId}`
                                             : vk11PriceListId}
                                           {vk11CustomerTier ? ` · ${vk11CustomerTier}` : ""}
@@ -10808,7 +11187,7 @@ export function SalesCpqView() {
                                           const ruleCode = String(pl.rule_id ?? `OPT-${idx + 1}`);
                                           const isVk11Line = ruleCode.toUpperCase().startsWith("VK11:");
                                           const displayRuleCode =
-                                            isVk11Line && !profileConfig.showHanaTabs
+                                            isVk11Line && !showSapCodes
                                               ? ruleCode.replace(/^VK11:/i, "").trim() || "PRICE-LIST"
                                               : ruleCode;
                                           return (
@@ -10855,7 +11234,7 @@ export function SalesCpqView() {
                                           >
                                             <td className="mono">
                                               <span className="badge badge-green mono">
-                                                {profileConfig.showHanaTabs
+                                                {showSapCodes
                                                   ? `VK11:${vk11PriceListId || "TIER"}`
                                                   : vk11PriceListId || "PRICE-LIST"}
                                               </span>
@@ -10863,14 +11242,14 @@ export function SalesCpqView() {
                                             <td>
                                               {vk11PriceListName || vk11PriceListId
                                                 ? `Price list ${vk11PriceListName || vk11PriceListId} `
-                                                : profileConfig.showHanaTabs
+                                                : showSapCodes
                                                   ? "Price list VK11 "
                                                   : "Price list "}
                                               discount ({vk11DiscountPct}% —{" "}
                                               {vk11Rules.length > 0
                                                 ? vk11Rules
                                                     .map((r) =>
-                                                      profileConfig.showHanaTabs
+                                                      showSapCodes
                                                         ? r
                                                         : r.replace(/^VK11:\s*/i, ""),
                                                     )

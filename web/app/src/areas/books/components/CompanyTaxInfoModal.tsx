@@ -5,6 +5,71 @@ import { bomcadApi } from "../../../api/client";
 import { DrawerModal } from "../../../components/DrawerModal";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../../lib/format";
 import { useAppState } from "../../../state/AppStateContext";
+import type { CompanyRecord } from "../../../types/domain";
+import { AccountSearchSelect } from "./AccountSearchSelect";
+
+export type CompanyEntityType = "sole_prop" | "llc" | "partnership" | "s_corp" | "c_corp";
+
+const VALID_ENTITY_TYPES = new Set<CompanyEntityType>([
+  "sole_prop",
+  "llc",
+  "partnership",
+  "s_corp",
+  "c_corp",
+]);
+
+const FISCAL_YEAR_OPTIONS: Array<{ startMonth: number; label: string }> = [
+  { startMonth: 1, label: "January – December (Calendar Year · ends Dec 31)" },
+  { startMonth: 2, label: "February – January (ends Jan 31)" },
+  { startMonth: 3, label: "March – February (ends Feb 28/29)" },
+  { startMonth: 4, label: "April – March (ends Mar 31)" },
+  { startMonth: 5, label: "May – April (ends Apr 30)" },
+  { startMonth: 6, label: "June – May (ends May 31)" },
+  { startMonth: 7, label: "July – June (ends Jun 30)" },
+  { startMonth: 8, label: "August – July (ends Jul 31)" },
+  { startMonth: 9, label: "September – August (ends Aug 31)" },
+  { startMonth: 10, label: "October – September (ends Sep 30)" },
+  { startMonth: 11, label: "November – October (ends Oct 31)" },
+  { startMonth: 12, label: "December – November (ends Nov 30)" },
+];
+
+function taxProfileStorageKey(tenant: string, company?: string): string {
+  return `bomcad.books.companyTaxProfile.${tenant}.${company || "default"}`;
+}
+
+function readStoredTaxProfile(
+  tenant: string,
+  company?: string,
+): { entityType?: CompanyEntityType; fiscalYearStartMonth?: number } {
+  try {
+    const raw = localStorage.getItem(taxProfileStorageKey(tenant, company));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const entityType =
+      typeof parsed.entityType === "string" &&
+      VALID_ENTITY_TYPES.has(parsed.entityType as CompanyEntityType)
+        ? (parsed.entityType as CompanyEntityType)
+        : undefined;
+    const month = Number(parsed.fiscalYearStartMonth);
+    const fiscalYearStartMonth =
+      Number.isInteger(month) && month >= 1 && month <= 12 ? month : undefined;
+    return { entityType, fiscalYearStartMonth };
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredTaxProfile(
+  tenant: string,
+  company: string | undefined,
+  profile: { entityType: CompanyEntityType; fiscalYearStartMonth: number },
+): void {
+  try {
+    localStorage.setItem(taxProfileStorageKey(tenant, company), JSON.stringify(profile));
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
 
 /**
  * Auto-defaults to prior year during Jan–Apr tax filing season, otherwise current year.
@@ -87,8 +152,28 @@ export function CompanyTaxInfoModal({
     retry: false,
   });
 
+  const companiesQuery = useQuery({
+    queryKey: ["master-companies", activeTenant, companyCode],
+    queryFn: () => bomcadApi.listMaster<CompanyRecord>(activeTenant, "companies", { limit: 10 }),
+    enabled: open && liveAuthenticated,
+    retry: false,
+  });
+
+  const activeCompanyItem = useMemo(() => {
+    const items = companiesQuery.data?.items ?? [];
+    if (companyCode) {
+      const exact = items.find(
+        (item) => item.id === companyCode || item.data?.company_code === companyCode,
+      );
+      if (exact) return exact;
+    }
+    return items[0] ?? null;
+  }, [companiesQuery.data, companyCode]);
+
   const [legalName, setLegalName] = useState("");
   const [taxId, setTaxId] = useState("");
+  const [entityType, setEntityType] = useState<CompanyEntityType>(isFarm ? "sole_prop" : "llc");
+  const [fiscalYearStartMonth, setFiscalYearStartMonth] = useState<number>(1);
   const [street, setStreet] = useState("");
   const [city, setCity] = useState("");
   const [stateCode, setStateCode] = useState("");
@@ -100,6 +185,14 @@ export function CompanyTaxInfoModal({
   useEffect(() => {
     if (!open) return;
     const b = brandingQuery.data;
+    const stored = readStoredTaxProfile(activeTenant, companyCode);
+    const serverMonth = activeCompanyItem?.data?.fiscal_year_start_month;
+    const resolvedMonth =
+      typeof serverMonth === "number" && serverMonth >= 1 && serverMonth <= 12
+        ? serverMonth
+        : (stored.fiscalYearStartMonth ?? 1);
+    setEntityType(stored.entityType ?? (isFarm ? "sole_prop" : "llc"));
+    setFiscalYearStartMonth(resolvedMonth);
     if (b) {
       setLegalName(b.legal_name ?? activeTenantObj?.legal_name ?? "");
       setTaxId(b.tax_id ?? "");
@@ -119,7 +212,15 @@ export function CompanyTaxInfoModal({
       setPhone("");
       setEmail("");
     }
-  }, [open, brandingQuery.data, activeTenantObj?.legal_name]);
+  }, [
+    open,
+    brandingQuery.data,
+    activeCompanyItem,
+    activeTenant,
+    companyCode,
+    activeTenantObj?.legal_name,
+    isFarm,
+  ]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,6 +228,11 @@ export function CompanyTaxInfoModal({
       pushToast({ tone: "warn", title: "Legal business name is required" });
       return;
     }
+
+    writeStoredTaxProfile(activeTenant, companyCode, {
+      entityType,
+      fiscalYearStartMonth,
+    });
 
     if (!isLiveServerConnected) {
       pushToast({
@@ -152,8 +258,33 @@ export function CompanyTaxInfoModal({
         phone: phone.trim(),
         email: email.trim(),
       });
+      if (
+        activeCompanyItem &&
+        activeCompanyItem.data?.fiscal_year_start_month !== fiscalYearStartMonth
+      ) {
+        try {
+          const latestList = await bomcadApi.listMaster<CompanyRecord>(activeTenant, "companies", {
+            limit: 10,
+          });
+          const latest =
+            latestList.items.find(
+              (item) =>
+                item.id === activeCompanyItem.id ||
+                (companyCode && item.data?.company_code === companyCode),
+            ) ?? latestList.items[0];
+          if (latest) {
+            await bomcadApi.updateMaster(activeTenant, "companies", latest.id, latest.version, {
+              ...(latest.data as unknown as Record<string, unknown>),
+              fiscal_year_start_month: fiscalYearStartMonth,
+            });
+          }
+        } catch {
+          // Standalone vaults without master company records still persist branding above.
+        }
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["company-branding", activeTenant] }),
+        queryClient.invalidateQueries({ queryKey: ["master-companies", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["books-1099", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
       ]);
@@ -229,6 +360,44 @@ export function CompanyTaxInfoModal({
               value={taxId}
               onChange={(e) => setTaxId(e.target.value)}
             />
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="co-tax-entity-type">Entity Type</label>
+            <select
+              id="co-tax-entity-type"
+              className="select"
+              data-testid="company-tax-entity-type"
+              value={entityType}
+              onChange={(e) => setEntityType(e.target.value as CompanyEntityType)}
+            >
+              <option value="sole_prop">
+                {isFarm ? "Sole Proprietorship (Schedule F)" : "Sole Proprietorship (Schedule C)"}
+              </option>
+              <option value="llc">Limited Liability Company (LLC)</option>
+              <option value="partnership">Partnership (Form 1065)</option>
+              <option value="s_corp">S-Corporation (Form 1120-S)</option>
+              <option value="c_corp">C-Corporation (Form 1120)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="co-tax-fiscal-year">
+              {isFarm ? "Tax Year / Fiscal Year Start" : "Fiscal Year Start / Tax Year End"}
+            </label>
+            <select
+              id="co-tax-fiscal-year"
+              className="select"
+              data-testid="company-tax-fiscal-year"
+              value={fiscalYearStartMonth}
+              onChange={(e) => setFiscalYearStartMonth(Number(e.target.value) || 1)}
+            >
+              {FISCAL_YEAR_OPTIONS.map((opt) => (
+                <option key={opt.startMonth} value={opt.startMonth}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
         <div className="field">
@@ -521,14 +690,6 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: "flex", flexDirection: "column", gap: 12 }}
       >
-        <datalist id="opening-bs-accounts">
-          {bsAccounts.map((a) => (
-            <option key={a.code} value={a.code}>
-              {a.code} — {a.name}
-            </option>
-          ))}
-        </datalist>
-
         <div className="form-grid">
           <div className="field">
             <label htmlFor="ob-entry-id">Reference ID</label>
@@ -604,14 +765,12 @@ export function OpeningBalancesModal({ open, onClose, accounts }: OpeningBalance
               >
                 <div className="field">
                   <label htmlFor={`ob-acct-${idx}`}>Account (1xxx / 2xxx / 3xxx)</label>
-                  <input
+                  <AccountSearchSelect
                     id={`ob-acct-${idx}`}
-                    list="opening-bs-accounts"
-                    className="input mono"
-                    placeholder="e.g. 1100"
+                    accounts={bsAccounts}
                     value={line.account}
-                    onChange={(e) => {
-                      const val = e.target.value;
+                    placeholder="Search balance sheet account…"
+                    onChange={(val) => {
                       const defaultSide: "debit" | "credit" = val.startsWith("1") ? "debit" : "credit";
                       setLines((prev) =>
                         prev.map((r) =>

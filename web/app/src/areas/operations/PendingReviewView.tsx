@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileSearch,
+  GitCompare,
   Plug,
   RefreshCw,
   ShieldCheck,
@@ -20,9 +21,10 @@ import { DEMO_PROPOSALS, type DemoProposal } from "../../data/demoWorkspace";
 import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { fileToBase64, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
+import { emitNavHints } from "../../lib/navHints";
 import { getProfileConfig } from "../../lib/profiles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { BomcadArea, StatusTone } from "../../types/domain";
+import type { BomcadArea, EcoRecordDto, StatusTone } from "../../types/domain";
 
 interface PendingReviewViewProps {
   onPendingCountChange?: (count: number) => void;
@@ -720,6 +722,7 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
+    navigate,
     setAgentConnectOpen,
     focusedProposalId,
     setFocusedProposalId,
@@ -856,6 +859,30 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
     enabled: liveAuthenticated,
     retry: false,
   });
+
+  const pendingEcosQuery = useQuery({
+    queryKey: ["pending-review-ecos", activeTenant, activeCompany],
+    queryFn: () => bomcadApi.listEcos(activeTenant, { company: activeCompany, status: "in_review" }),
+    enabled: liveAuthenticated && Boolean(activeTenant),
+    staleTime: 20_000,
+    retry: false,
+  });
+  const pendingEcos = useMemo<EcoRecordDto[]>(() => {
+    if (!liveAuthenticated) return [];
+    const list = Array.isArray(pendingEcosQuery.data?.ecos) ? pendingEcosQuery.data.ecos : [];
+    return list.filter((eco) => {
+      const st = String(eco.status ?? "").trim().toLowerCase();
+      return st === "in_review" || st === "pending_review" || st === "pending_approval";
+    });
+  }, [liveAuthenticated, pendingEcosQuery.data]);
+  const showPendingEcosSection =
+    pendingEcos.length > 0 &&
+    (areaFilter === "all" || areaFilter === "engineering") &&
+    (statusFilter === "all" || statusFilter === "pending_approval");
+  const openEcoSignoff = (ecoId: string) => {
+    emitNavHints({ "bomcad.eco.tab": "queue", "bomcad.eco.focusEcoId": ecoId });
+    navigate("eng.eco");
+  };
 
   useQueryErrorToast("Approvals queue", proposalsQuery.error, liveAuthenticated);
 
@@ -1402,7 +1429,12 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
         </div>
         <div className="page-actions">
           <div className="inline-metric">
-            <span>{statusCounts.pending} pending · {statusCounts.approved} ready to execute</span>
+            <span>
+              {statusCounts.pending} pending · {statusCounts.approved} ready to execute
+              {pendingEcos.length > 0
+                ? ` · ${pendingEcos.length} ECO ${pendingEcos.length === 1 ? "CCB sign-off" : "CCB sign-offs"}`
+                : ""}
+            </span>
           </div>
           {caps.can_manage_agents && (
             <button
@@ -1524,6 +1556,72 @@ export function PendingReviewView({ onPendingCountChange }: PendingReviewViewPro
           data-testid="analyzer-result-banner"
         >
           {analyzerBanner.text}
+        </div>
+      )}
+
+      {/* Pending ECO CCB Sign-Offs */}
+      {showPendingEcosSection && (
+        <div className="card" data-testid="pending-eco-ccb-section">
+          <div className="card-header">
+            <h2 className="card-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <GitCompare size={14} />
+              <span>Pending ECO CCB Sign-Offs</span>
+            </h2>
+            <span className="cell-muted num">{pendingEcos.length} in review</span>
+          </div>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 148 }}>ECO</th>
+                  <th>Change &amp; Stage</th>
+                  <th style={{ width: 156 }}>Part &amp; Revision</th>
+                  <th style={{ width: 140 }}>Status</th>
+                  <th className="r" style={{ width: 168 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {pendingEcos.map((eco) => {
+                  const stageNames = Array.isArray(eco.active_stage_names)
+                    ? (eco.active_stage_names as string[]).filter(Boolean).join(", ")
+                    : typeof eco.active_stage_name === "string"
+                      ? eco.active_stage_name
+                      : "";
+                  const isOverdue = eco.is_overdue === true;
+                  const metaLine = [
+                    stageNames ? `Stage: ${stageNames}` : "",
+                    eco.lane ? formatEnumLabel(eco.lane) : "CCB Review",
+                    eco.due_date ? `Due ${eco.due_date}` : "",
+                  ].filter(Boolean).join(" · ");
+                  const revTag = eco.from_rev || eco.to_rev ? ` (${eco.from_rev || "—"} → ${eco.to_rev || "—"})` : "";
+                  return (
+                    <tr key={eco.eco_id} data-testid={`pending-eco-row-${eco.eco_id}`} onClick={() => openEcoSignoff(eco.eco_id)}>
+                      <td className="mono" style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{eco.eco_id}</td>
+                      <td>
+                        <div className="payee-cell">
+                          <span className="payee-name">{eco.title || eco.eco_id}</span>
+                          <span className="payee-memo">{metaLine}</span>
+                        </div>
+                      </td>
+                      <td className="mono" style={{ whiteSpace: "nowrap", fontSize: "12.5px" }}>{eco.part_id}{revTag}</td>
+                      <td>
+                        <span className={`status-signal ${isOverdue ? "err" : "warn"}`}>
+                          <span className="dot" />
+                          <span>{isOverdue ? "Overdue CCB" : "Awaiting Sign-Off"}</span>
+                        </span>
+                      </td>
+                      <td className="r" onClick={(e) => e.stopPropagation()}>
+                        <RowActionMenu
+                          primary={{ label: "Review & Sign Off", testId: `pending-eco-review-btn-${eco.eco_id}`, onClick: () => openEcoSignoff(eco.eco_id) }}
+                          menuLabel={`Actions for ECO ${eco.eco_id}`}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

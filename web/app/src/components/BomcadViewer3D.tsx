@@ -1,7 +1,8 @@
 /**
  * React wrapper for `<bomcad-viewer>` (`/viewer/bomcad-viewer.js`).
  *
- * - Local `.mesh`, `.glb`, `.stl` files load immediately in-browser via `el.loadBytes(bytes, { name })`.
+ * - Local `.mesh`, `.glb`, and `.stl` files decode directly in-browser via `el.loadBytes(bytes, { name })`.
+ * - `.step`, `.stp`, `.3mf`, `.gltf`, and `.obj` files convert server-side through `/api/.../cad/models/{fileId}`.
  * - Authenticated `/api/...` model URLs fetch converted `.mesh` bytes via `bomcadApi.fetchBinary(...)`
  *   (sending HttpOnly cookies + Bearer Authorization) and feed `el.loadBytes(...)` directly so Tauri
  *   WebViews and Bearer-token sessions never hit 401 inside `<bomcad-viewer>`.
@@ -133,6 +134,15 @@ export interface BomcadViewer3DProps {
 const VIEWER_SCRIPT_URLS = ["./viewer/bomcad-viewer.js", "/viewer/bomcad-viewer.js"];
 let viewerModuleLoadPromise: Promise<void> | null = null;
 
+/** File picker accept list for user-facing 3D CAD model uploads. */
+export const CAD_MODEL_FILE_ACCEPT = ".step,.stp,.3mf,.glb,.gltf,.stl,.obj";
+
+/** File picker accept list for 3D CAD models plus 2D PDF drawings. */
+export const CAD_AND_DRAWING_FILE_ACCEPT = ".step,.stp,.3mf,.glb,.gltf,.stl,.obj,.pdf";
+
+/** File picker accept list for PDM Vault uploads (drawings and 3D CAD models). */
+export const PDM_VAULT_FILE_ACCEPT = ".pdf,.step,.stp,.3mf,.glb,.gltf,.stl,.obj,.dxf";
+
 /**
  * `.mesh`, `.glb`, and `.stl` decode directly in `<bomcad-viewer>.loadBytes()`.
  */
@@ -143,12 +153,18 @@ export function isLocalDirectCadFormat(filename?: string | null): boolean {
 }
 
 /**
- * `.step`, `.stp`, and `.3mf` require server-side conversion to `.mesh`.
+ * `.step`, `.stp`, `.3mf`, `.gltf`, and `.obj` convert server-side to `.mesh` for viewing.
  */
 export function requiresServerCadConversion(filename?: string | null): boolean {
   if (!filename) return false;
   const lower = filename.trim().toLowerCase();
-  return lower.endsWith(".step") || lower.endsWith(".stp") || lower.endsWith(".3mf");
+  return (
+    lower.endsWith(".step") ||
+    lower.endsWith(".stp") ||
+    lower.endsWith(".3mf") ||
+    lower.endsWith(".gltf") ||
+    lower.endsWith(".obj")
+  );
 }
 
 function isAuthenticatedApiUrl(url?: string): boolean {
@@ -346,6 +362,7 @@ export function BomcadViewer3D({
   const useAuthenticatedFetch = Boolean(
     !useLocalBytes && resolvedSrc && isAuthenticatedApiUrl(resolvedSrc),
   );
+  const hasModelSource = Boolean(useLocalBytes || resolvedSrc);
 
   // Store latest callbacks in refs so DOM event listeners never churn on re-renders.
   const callbacksRef = useRef({ onLoad, onSelectSolid, onPick, onPickFaceEdge, onError });
@@ -633,7 +650,7 @@ export function BomcadViewer3D({
         mode,
         theme,
         transparent: transparent ? "" : undefined,
-        "data-hide-toolbar": hideBuiltinToolbar ? "true" : undefined,
+        "data-hide-toolbar": hideBuiltinToolbar || !hasModelSource ? "true" : undefined,
         "data-testid": "bomcad-viewer-3d",
         style: {
           display: "block",

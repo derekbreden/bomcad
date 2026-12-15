@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Camera,
+  Download,
   ExternalLink,
+  Eye,
   FileText,
   FileUp,
   Plus,
@@ -20,6 +22,7 @@ import { emitNavHints } from "../../../lib/navHints";
 import { captureReceiptNative, hasNativeReceiptCamera } from "../../../lib/nativeBridge";
 import { useAppState, useCapabilities } from "../../../state/AppStateContext";
 import type { JournalEntryView } from "../../../types/domain";
+import { AccountSearchSelect } from "./AccountSearchSelect";
 import { getHumanEntryDescription, type JournalEntryWithHumanDesc } from "./booksExportUtils";
 
 export interface ApprovedReceiptSplit {
@@ -308,6 +311,207 @@ function extractLiveReceipts(raw: unknown): LiveReceiptRecord[] {
     });
 }
 
+interface ReceiptAttachmentPreviewProps {
+  tenant: string;
+  liveAuthenticated: boolean;
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  testId?: string;
+  minHeight?: number;
+  maxHeight?: number;
+}
+
+function ReceiptAttachmentPreview({
+  tenant,
+  liveAuthenticated,
+  attachmentId,
+  filename,
+  mimeType,
+  testId = "receipt-preview-pane",
+  minHeight = 320,
+  maxHeight = 520,
+}: ReceiptAttachmentPreviewProps) {
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMime, setPreviewMime] = useState(mimeType);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [rotateDeg, setRotateDeg] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    setPreviewUrl(null);
+    setError(null);
+    setZoom(1);
+    setRotateDeg(0);
+    setPreviewMime(mimeType);
+
+    if (!attachmentId || !liveAuthenticated) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    void bomcadApi
+      .booksOp<{ meta?: { mime_type?: string }; content_base64?: string }>(
+        tenant,
+        "books.attachments.read",
+        { attachment_id: attachmentId },
+      )
+      .then((res) => {
+        if (!active) return;
+        const b64 = typeof res.content_base64 === "string" ? res.content_base64 : "";
+        const mime = res.meta?.mime_type || mimeType || "application/octet-stream";
+        if (!b64) {
+          setError("Receipt preview unavailable.");
+          return;
+        }
+        createdUrl = base64ToBlobUrl(b64, mime);
+        setPreviewMime(mime);
+        setPreviewUrl(createdUrl);
+      })
+      .catch(() => {
+        if (active) setError("Could not load receipt file preview.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (createdUrl && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [attachmentId, mimeType, tenant, liveAuthenticated]);
+
+  const isPdf = previewMime.toLowerCase().includes("pdf") || filename.toLowerCase().endsWith(".pdf");
+
+  return (
+    <div className="card" style={{ margin: 0 }} data-testid={testId}>
+      <div className="card-header" style={{ padding: "8px 10px" }}>
+        <span
+          className="card-title"
+          style={{
+            fontSize: "var(--text-xs)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+          title={filename}
+        >
+          Original Receipt
+        </span>
+        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            title="Zoom out"
+            onClick={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))}
+            data-testid="receipt-zoom-out-btn"
+          >
+            <ZoomOut size={13} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon"
+            title="Zoom in"
+            onClick={() => setZoom((z) => Math.min(3, Math.round((z + 0.25) * 100) / 100))}
+            data-testid="receipt-zoom-in-btn"
+          >
+            <ZoomIn size={13} />
+          </button>
+          {!isPdf && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              title="Rotate 90°"
+              onClick={() => setRotateDeg((deg) => (deg + 90) % 360)}
+              data-testid="receipt-rotate-btn"
+            >
+              <RotateCw size={13} />
+            </button>
+          )}
+          {previewUrl && (
+            <a
+              href={previewUrl}
+              download={filename}
+              className="btn btn-ghost btn-icon"
+              title={`Download ${filename}`}
+              aria-label={`Download ${filename}`}
+              data-testid="receipt-download-file-btn"
+            >
+              <Download size={13} />
+            </a>
+          )}
+        </div>
+      </div>
+      <div
+        style={{
+          minHeight,
+          maxHeight,
+          overflow: "auto",
+          background: "var(--bg-panel)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 10,
+        }}
+      >
+        {loading ? (
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            Loading receipt image…
+          </span>
+        ) : error ? (
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>{error}</span>
+        ) : previewUrl ? (
+          isPdf ? (
+            <iframe
+              src={previewUrl}
+              title={filename}
+              style={{
+                width: "100%",
+                height: Math.max(360, maxHeight - 40),
+                border: "none",
+                borderRadius: "var(--radius-sm)",
+                transform: `scale(${zoom})`,
+                transformOrigin: "top left",
+              }}
+            />
+          ) : (
+            <img
+              src={previewUrl}
+              alt={filename}
+              style={{
+                maxWidth: "100%",
+                maxHeight: maxHeight - 24,
+                objectFit: "contain",
+                transform: `scale(${zoom}) rotate(${rotateDeg}deg)`,
+                transition: "transform 120ms ease",
+              }}
+            />
+          )
+        ) : (
+          <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+            {attachmentId
+              ? "Preview will appear once the receipt finishes uploading."
+              : "No receipt attachment file stored for this record."}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface InspectedReceiptEntry {
+  receipt: LiveReceiptRecord;
+  journalId: string;
+  entry: JournalEntryWithHumanDesc | null;
+  postedTotal: string | null;
+}
+
 export function ReceiptInboxPanel({
   stagedPreviewReceipts,
   coaAccounts = [],
@@ -318,7 +522,6 @@ export function ReceiptInboxPanel({
     activeTenantProfile,
     isLiveServerConnected,
     liveAuthenticated,
-    inspect,
     navigate,
     pushToast,
     reportApiError,
@@ -422,6 +625,8 @@ export function ReceiptInboxPanel({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [uploadingBatch, setUploadingBatch] = useState(false);
   const [reviewReceipt, setReviewReceipt] = useState<LiveReceiptRecord | null>(null);
+  const [receiptPreviewTarget, setReceiptPreviewTarget] = useState<LiveReceiptRecord | null>(null);
+  const [inspectedEntry, setInspectedEntry] = useState<InspectedReceiptEntry | null>(null);
   const [approveVendor, setApproveVendor] = useState("");
   const [approveDate, setApproveDate] = useState(todayIsoDate);
   const [paidFromAccount, setPaidFromAccount] = useState("2100");
@@ -429,66 +634,8 @@ export function ReceiptInboxPanel({
   const [linkStatementLineId, setLinkStatementLineId] = useState("");
   const [splits, setSplits] = useState<ReceiptSplitDraft[]>([]);
   const [approving, setApproving] = useState(false);
-  const [expandedOcrIds, setExpandedOcrIds] = useState<Set<string>>(() => new Set());
-  const [drawerOcrExpanded, setDrawerOcrExpanded] = useState(false);
-
-  // Side-by-side attachment preview state (loaded via `books.attachments.read`)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewMime, setPreviewMime] = useState<string>("");
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewZoom, setPreviewZoom] = useState(1);
-  const [previewRotateDeg, setPreviewRotateDeg] = useState(0);
 
   const nativeCameraAvailable = hasNativeReceiptCamera();
-
-  useEffect(() => {
-    let active = true;
-    let createdUrl: string | null = null;
-    setPreviewUrl(null);
-    setPreviewError(null);
-    setPreviewZoom(1);
-    setPreviewRotateDeg(0);
-
-    if (!reviewReceipt || !reviewReceipt.attachment_id || !liveAuthenticated) {
-      setPreviewLoading(false);
-      return;
-    }
-
-    setPreviewLoading(true);
-    setPreviewMime(reviewReceipt.mime_type);
-    void bomcadApi
-      .booksOp<{ meta?: { mime_type?: string }; content_base64?: string }>(
-        activeTenant,
-        "books.attachments.read",
-        { attachment_id: reviewReceipt.attachment_id },
-      )
-      .then((res) => {
-        if (!active) return;
-        const b64 = typeof res.content_base64 === "string" ? res.content_base64 : "";
-        const mime = res.meta?.mime_type || reviewReceipt.mime_type || "application/octet-stream";
-        if (!b64) {
-          setPreviewError("Receipt preview unavailable.");
-          return;
-        }
-        createdUrl = base64ToBlobUrl(b64, mime);
-        setPreviewMime(mime);
-        setPreviewUrl(createdUrl);
-      })
-      .catch(() => {
-        if (active) setPreviewError("Could not load receipt file preview.");
-      })
-      .finally(() => {
-        if (active) setPreviewLoading(false);
-      });
-
-    return () => {
-      active = false;
-      if (createdUrl && typeof URL.revokeObjectURL === "function") {
-        URL.revokeObjectURL(createdUrl);
-      }
-    };
-  }, [reviewReceipt, activeTenant, liveAuthenticated]);
 
   const handleBatchUpload = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -530,7 +677,6 @@ export function ReceiptInboxPanel({
 
   const openApproveDrawer = (rec: LiveReceiptRecord) => {
     setReviewReceipt(rec);
-    setDrawerOcrExpanded(false);
     setApproveVendor(rec.extracted.vendor ?? rec.filename.replace(/\.[^.]+$/, ""));
     setApproveDate(rec.extracted.date ?? todayIsoDate());
     setPaidFromAccount("2100");
@@ -680,15 +826,10 @@ export function ReceiptInboxPanel({
 
   const handleViewPostedEntry = async (rec: LiveReceiptRecord) => {
     const localMeta = approvedMetaById[rec.receipt_id];
-    const journalId = rec.linked_journal_id || localMeta?.journalId;
-    if (!journalId) {
-      emitNavHints({ "bomcad.books.reportsTab": "general-ledger" });
-      navigate("books.reports");
-      return;
-    }
+    const journalId = rec.linked_journal_id || localMeta?.journalId || "";
 
-    let entry = postedJournalById.get(journalId);
-    if (!entry && liveAuthenticated) {
+    let entry = journalId ? postedJournalById.get(journalId) : undefined;
+    if (journalId && !entry && liveAuthenticated) {
       setLoadingEntryId(rec.receipt_id);
       try {
         const res = await bomcadApi.getFinanceJournal(activeTenant, {
@@ -709,75 +850,15 @@ export function ReceiptInboxPanel({
       rec.approved_total ??
       localMeta?.total ??
       (entry ? computePostedReceiptTotal(entry) : null) ??
-      rec.extracted.total;
+      rec.extracted.total ??
+      null;
 
-    if (entry) {
-      inspect({
-        id: entry.id,
-        kind: "Posted Receipt Entry",
-        area: "books",
-        title:
-          rec.approved_vendor ||
-          localMeta?.vendor ||
-          getHumanEntryDescription(entry) ||
-          rec.extracted.vendor ||
-          rec.filename,
-        subtitle: rec.receipt_id,
-        status: entry.is_reversed
-          ? { label: "Reversed", tone: "orange" }
-          : { label: "Approved & Posted", tone: "green" },
-        deepLink: `bomcad://${activeTenant}/books/reports/general-ledger?entry=${entry.id}`,
-        sections: [
-          {
-            title: "Posted Entry",
-            items: [
-              { label: "Entry ID", value: entry.id, mono: true },
-              { label: "Posting Date", value: entry.date, mono: true },
-              ...(postedTotal
-                ? [{ label: "Approved Total", value: formatMoney(postedTotal), mono: true }]
-                : []),
-              { label: "Receipt File", value: rec.filename },
-              { label: "Total Debits", value: formatMoney(entry.total_debit), mono: true },
-              { label: "Total Credits", value: formatMoney(entry.total_credit), mono: true },
-            ],
-          },
-          {
-            title: `Debit / Credit Lines (${entry.lines.length})`,
-            items: entry.lines.map((l) => {
-              const dr = parseDecimal(l.debit);
-              const cr = parseDecimal(l.credit);
-              const amt = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
-              return {
-                label: `${l.account} ${l.account_name}`,
-                value: l.memo ? `${amt} · ${l.memo}` : amt,
-                mono: true,
-              };
-            }),
-          },
-        ],
-      });
-      return;
-    }
-
-    inspect({
-      id: journalId,
-      kind: "Posted Receipt Entry",
-      area: "books",
-      title: rec.approved_vendor || localMeta?.vendor || rec.extracted.vendor || rec.filename,
-      subtitle: rec.receipt_id,
-      status: { label: "Approved & Posted", tone: "green" },
-      deepLink: `bomcad://${activeTenant}/books/reports/general-ledger?entry=${journalId}`,
-      sections: [
-        {
-          title: "Posted Entry",
-          items: [
-            { label: "Entry ID", value: journalId, mono: true },
-            { label: "Date", value: rec.approved_date || localMeta?.date || rec.extracted.date || "—", mono: true },
-            { label: "Approved Total", value: postedTotal ? formatMoney(postedTotal) : "—", mono: true },
-            { label: "Receipt File", value: rec.filename },
-          ],
-        },
-      ],
+    setReceiptPreviewTarget(null);
+    setInspectedEntry({
+      receipt: rec,
+      journalId: entry?.id || journalId,
+      entry: entry ?? null,
+      postedTotal,
     });
   };
 
@@ -898,16 +979,16 @@ export function ReceiptInboxPanel({
           <div className="table-wrap">
             <table
               className="data-table data-table--compact"
-              style={{ tableLayout: "fixed", width: "100%", minWidth: 840 }}
+              style={{ tableLayout: "fixed", width: "100%", minWidth: 900 }}
             >
               <colgroup>
-                <col style={{ width: 104 }} />
-                <col style={{ width: 146 }} />
+                <col style={{ width: 100 }} />
+                <col style={{ width: 140 }} />
                 <col />
                 <col />
-                <col style={{ width: 102 }} />
-                <col style={{ width: 128 }} />
-                <col style={{ width: 124 }} />
+                <col style={{ width: 96 }} />
+                <col style={{ width: 126 }} />
+                <col style={{ width: 196 }} />
               </colgroup>
               <thead>
                 <tr>
@@ -978,18 +1059,8 @@ export function ReceiptInboxPanel({
                     const ocrDiffers =
                       Boolean(postedTotal && rec.extracted.total) &&
                       Math.abs(parseDecimal(postedTotal) - parseDecimal(rec.extracted.total)) >= 0.005;
-                    const hasOcrRaw = Boolean(rec.ocr_raw_text && rec.ocr_raw_text.trim().length > 0);
-                    const isOcrExpanded = expandedOcrIds.has(rec.receipt_id);
-                    const toggleOcr = () =>
-                      setExpandedOcrIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(rec.receipt_id)) next.delete(rec.receipt_id);
-                        else next.add(rec.receipt_id);
-                        return next;
-                      });
                     return (
-                    <React.Fragment key={rec.receipt_id}>
-                    <tr>
+                    <tr key={rec.receipt_id}>
                       <td
                         className="mono"
                         style={{
@@ -1168,25 +1239,6 @@ export function ReceiptInboxPanel({
                         }
                       >
                         <div>{displayTotal ? formatMoney(displayTotal) : "—"}</div>
-                        {hasOcrRaw && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            style={{
-                              height: 20,
-                              minHeight: 20,
-                              padding: "0 4px",
-                              marginTop: 2,
-                              fontSize: "11px",
-                              color: "var(--accent-ink)",
-                            }}
-                            aria-expanded={isOcrExpanded}
-                            data-testid={`toggle-ocr-text-${rec.receipt_id}`}
-                            onClick={toggleOcr}
-                          >
-                            {isOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
-                          </button>
-                        )}
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <span
@@ -1199,29 +1251,49 @@ export function ReceiptInboxPanel({
                       </td>
                       <td className="align-right" style={{ whiteSpace: "nowrap" }}>
                         {rec.status === "approved" ? (
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            style={{
-                              height: 26,
-                              minHeight: 26,
-                              padding: "0 8px",
-                              fontSize: 12,
-                              color: "var(--accent-ink)",
-                              fontWeight: 500,
-                            }}
-                            disabled={loadingEntryId === rec.receipt_id}
-                            title={
-                              rec.linked_journal_id
-                                ? `Inspect posted journal entry ${rec.linked_journal_id}`
-                                : "Inspect posted journal entry"
-                            }
-                            data-testid={`view-receipt-entry-${rec.receipt_id}`}
-                            onClick={() => void handleViewPostedEntry(rec)}
-                          >
-                            <span>{loadingEntryId === rec.receipt_id ? "Loading…" : "View entry"}</span>
-                            <ExternalLink size={11} />
-                          </button>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{
+                                height: 26,
+                                minHeight: 26,
+                                padding: "0 8px",
+                                fontSize: 12,
+                                color: "var(--ink-primary)",
+                                fontWeight: 500,
+                              }}
+                              title={`Preview original receipt (${rec.filename})`}
+                              data-testid={`view-receipt-file-${rec.receipt_id}`}
+                              onClick={() => setReceiptPreviewTarget(rec)}
+                            >
+                              <Eye size={12} />
+                              <span>View receipt</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost"
+                              style={{
+                                height: 26,
+                                minHeight: 26,
+                                padding: "0 8px",
+                                fontSize: 12,
+                                color: "var(--accent-ink)",
+                                fontWeight: 500,
+                              }}
+                              disabled={loadingEntryId === rec.receipt_id}
+                              title={
+                                rec.linked_journal_id
+                                  ? `Inspect posted journal entry ${rec.linked_journal_id}`
+                                  : "Inspect posted journal entry"
+                              }
+                              data-testid={`view-receipt-entry-${rec.receipt_id}`}
+                              onClick={() => void handleViewPostedEntry(rec)}
+                            >
+                              <span>{loadingEntryId === rec.receipt_id ? "Loading…" : "View entry"}</span>
+                              <ExternalLink size={11} />
+                            </button>
+                          </div>
                         ) : (
                           <RowActionMenu
                             menuLabel={`Actions for receipt ${rec.receipt_id}`}
@@ -1235,58 +1307,6 @@ export function ReceiptInboxPanel({
                         )}
                       </td>
                     </tr>
-                    {hasOcrRaw && isOcrExpanded && (
-                      <tr data-testid={`receipt-ocr-text-${rec.receipt_id}`}>
-                        <td
-                          colSpan={7}
-                          style={{
-                            padding: "8px 12px",
-                            background: "var(--bg-subtle)",
-                            borderTop: "none",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              marginBottom: 4,
-                              fontSize: "11px",
-                              color: "var(--ink-muted)",
-                            }}
-                          >
-                            <span>Raw OCR Text — {rec.filename}</span>
-                            <button
-                              type="button"
-                              className="btn btn-ghost"
-                              style={{ height: 20, minHeight: 20, padding: "0 6px", fontSize: "11px" }}
-                              onClick={toggleOcr}
-                            >
-                              Hide
-                            </button>
-                          </div>
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: 0,
-                              padding: "8px 10px",
-                              maxHeight: 180,
-                              overflowY: "auto",
-                              whiteSpace: "pre-wrap",
-                              wordBreak: "break-word",
-                              fontSize: "11px",
-                              lineHeight: 1.4,
-                              background: "var(--bg-panel)",
-                              border: "1px solid var(--border-hairline)",
-                              borderRadius: "var(--radius-sm)",
-                            }}
-                          >
-                            {rec.ocr_raw_text}
-                          </pre>
-                        </td>
-                      </tr>
-                    )}
-                    </React.Fragment>
                     );
                   })
                 )}
@@ -1334,95 +1354,16 @@ export function ReceiptInboxPanel({
             }}
           >
             {/* Left Pane: Side-by-Side Receipt Image / PDF Preview */}
-            <div className="card" style={{ margin: 0 }} data-testid="receipt-preview-pane">
-              <div className="card-header" style={{ padding: "8px 10px" }}>
-                <span className="card-title" style={{ fontSize: "var(--text-xs)" }}>
-                  Original Receipt
-                </span>
-                <div style={{ display: "flex", gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    title="Zoom out"
-                    onClick={() => setPreviewZoom((z) => Math.max(0.5, Math.round((z - 0.25) * 100) / 100))}
-                    data-testid="receipt-zoom-out-btn"
-                  >
-                    <ZoomOut size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    title="Zoom in"
-                    onClick={() => setPreviewZoom((z) => Math.min(3, Math.round((z + 0.25) * 100) / 100))}
-                    data-testid="receipt-zoom-in-btn"
-                  >
-                    <ZoomIn size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    title="Rotate 90°"
-                    onClick={() => setPreviewRotateDeg((deg) => (deg + 90) % 360)}
-                    data-testid="receipt-rotate-btn"
-                  >
-                    <RotateCw size={13} />
-                  </button>
-                </div>
-              </div>
-              <div
-                style={{
-                  minHeight: 340,
-                  maxHeight: 520,
-                  overflow: "auto",
-                  background: "var(--bg-panel)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  padding: 10,
-                }}
-              >
-                {previewLoading ? (
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Loading receipt image…
-                  </span>
-                ) : previewError ? (
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    {previewError}
-                  </span>
-                ) : previewUrl ? (
-                  previewMime.includes("pdf") ? (
-                    <iframe
-                      src={previewUrl}
-                      title={reviewReceipt.filename}
-                      style={{
-                        width: "100%",
-                        height: 460,
-                        border: "none",
-                        borderRadius: "var(--radius-sm)",
-                        transform: `scale(${previewZoom})`,
-                        transformOrigin: "top left",
-                      }}
-                    />
-                  ) : (
-                    <img
-                      src={previewUrl}
-                      alt={reviewReceipt.filename}
-                      style={{
-                        maxWidth: "100%",
-                        maxHeight: 480,
-                        objectFit: "contain",
-                        transform: `scale(${previewZoom}) rotate(${previewRotateDeg}deg)`,
-                        transition: "transform 120ms ease",
-                      }}
-                    />
-                  )
-                ) : (
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Preview will appear once the receipt finishes uploading.
-                  </span>
-                )}
-              </div>
-            </div>
+            <ReceiptAttachmentPreview
+              tenant={activeTenant}
+              liveAuthenticated={liveAuthenticated}
+              attachmentId={reviewReceipt.attachment_id}
+              filename={reviewReceipt.filename}
+              mimeType={reviewReceipt.mime_type}
+              testId="receipt-preview-pane"
+              minHeight={340}
+              maxHeight={520}
+            />
 
             {/* Right Pane: Coding & Approval Form */}
             <form
@@ -1430,66 +1371,53 @@ export function ReceiptInboxPanel({
               onSubmit={(e) => void handleConfirmApprove(e)}
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
-              <datalist id="receipt-coa-options">
-                {coaAccounts.map((a) => (
-                  <option key={a.code} value={a.code}>
-                    {a.code} — {a.name}
-                  </option>
-                ))}
-              </datalist>
-
-              {hasOcrExtraction(reviewReceipt) ? (
-                <div
-                  className="banner banner-info"
-                  data-testid="receipt-ocr-status"
-                  style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div>
-                      <strong>
-                        {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
-                        {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
-                      </strong>
-                      {reviewReceipt.extracted.suggested_category_reason && (
-                        <span>
-                          {" "}
-                          — Suggested account{" "}
-                          <strong>
-                            {reviewReceipt.extracted.suggested_category
-                              ? formatGlLabel(reviewReceipt.extracted.suggested_category)
-                              : defaultExpenseAccount}
-                          </strong>{" "}
-                          ({reviewReceipt.extracted.suggested_category_reason})
-                        </span>
-                      )}
-                    </div>
-                    {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        style={{ height: 22, minHeight: 22, padding: "0 6px", fontSize: "11px" }}
-                        aria-expanded={drawerOcrExpanded}
-                        data-testid="drawer-toggle-ocr-text"
-                        onClick={() => setDrawerOcrExpanded((v) => !v)}
-                      >
-                        {drawerOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
-                      </button>
+              <div
+                className="banner banner-info"
+                data-testid="receipt-ocr-status"
+                style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
+              >
+                {hasOcrExtraction(reviewReceipt) ? (
+                  <div>
+                    <strong>
+                      {formatExtractorMode(reviewReceipt.extracted.extractor_mode)} (
+                      {formatStatusLabel(reviewReceipt.extracted.confidence ?? "local")})
+                    </strong>
+                    {reviewReceipt.extracted.suggested_category_reason && (
+                      <span>
+                        {" "}
+                        — Suggested account{" "}
+                        <strong>
+                          {reviewReceipt.extracted.suggested_category
+                            ? formatGlLabel(reviewReceipt.extracted.suggested_category)
+                            : formatGlLabel(defaultExpenseAccount)}
+                        </strong>{" "}
+                        ({reviewReceipt.extracted.suggested_category_reason})
+                      </span>
                     )}
                   </div>
-                  {drawerOcrExpanded && reviewReceipt.ocr_raw_text && (
+                ) : (
+                  <span style={{ fontSize: "var(--text-xs)" }}>
+                    <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
+                  </span>
+                )}
+                {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
+                  <details data-testid="drawer-ocr-details">
+                    <summary
+                      style={{
+                        cursor: "pointer",
+                        fontSize: "11px",
+                        color: "var(--ink-secondary)",
+                        fontWeight: 500,
+                      }}
+                      data-testid="drawer-toggle-ocr-text"
+                    >
+                      Show extracted OCR text
+                    </summary>
                     <pre
                       className="mono"
                       data-testid="drawer-receipt-ocr-text"
                       style={{
-                        margin: 0,
+                        margin: "6px 0 0",
                         padding: "8px 10px",
                         maxHeight: 160,
                         overflowY: "auto",
@@ -1504,61 +1432,9 @@ export function ReceiptInboxPanel({
                     >
                       {reviewReceipt.ocr_raw_text}
                     </pre>
-                  )}
-                </div>
-              ) : (
-                <div
-                  className="banner banner-info"
-                  data-testid="receipt-ocr-status"
-                  style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <span style={{ fontSize: "var(--text-xs)" }}>
-                      <strong>Photo attached — review side-by-side and enter vendor &amp; total</strong>
-                    </span>
-                    {reviewReceipt.ocr_raw_text && reviewReceipt.ocr_raw_text.trim().length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        style={{ height: 22, minHeight: 22, padding: "0 6px", fontSize: "11px" }}
-                        aria-expanded={drawerOcrExpanded}
-                        data-testid="drawer-toggle-ocr-text"
-                        onClick={() => setDrawerOcrExpanded((v) => !v)}
-                      >
-                        {drawerOcrExpanded ? "Hide OCR Text" : "View OCR Text"}
-                      </button>
-                    )}
-                  </div>
-                  {drawerOcrExpanded && reviewReceipt.ocr_raw_text && (
-                    <pre
-                      className="mono"
-                      data-testid="drawer-receipt-ocr-text"
-                      style={{
-                        margin: 0,
-                        padding: "8px 10px",
-                        maxHeight: 160,
-                        overflowY: "auto",
-                        whiteSpace: "pre-wrap",
-                        wordBreak: "break-word",
-                        fontSize: "11px",
-                        lineHeight: 1.4,
-                        background: "var(--bg-panel)",
-                        border: "1px solid var(--border-hairline)",
-                        borderRadius: "var(--radius-sm)",
-                      }}
-                    >
-                      {reviewReceipt.ocr_raw_text}
-                    </pre>
-                  )}
-                </div>
-              )}
+                  </details>
+                )}
+              </div>
 
               <div className="form-grid">
                 <div className="field">
@@ -1660,91 +1536,368 @@ export function ReceiptInboxPanel({
                       <span>Add Split</span>
                     </button>
                   </div>
-                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     {splits.map((s, idx) => (
                       <div
                         key={s.id}
                         style={{
-                          display: "grid",
-                          gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
+                          display: "flex",
+                          flexDirection: "column",
                           gap: 6,
-                          alignItems: "end",
+                          paddingTop: idx > 0 ? 10 : 0,
+                          borderTop: idx > 0 ? "1px solid var(--line-subtle)" : undefined,
                         }}
                       >
-                        <div className="field">
-                          <label htmlFor={`rcp-acct-${idx}`}>Category Account</label>
-                          <input
-                            id={`rcp-acct-${idx}`}
-                            list="receipt-coa-options"
-                            className="input mono"
-                            value={s.category_account}
-                            onChange={(e) =>
-                              setSplits((prev) =>
-                                prev.map((r) =>
-                                  r.id === s.id ? { ...r, category_account: e.target.value } : r,
-                                ),
-                              )
-                            }
-                          />
-                        </div>
-                        <div className="field">
-                          <label htmlFor={`rcp-amt-${idx}`}>Amount ($)</label>
-                          <input
-                            id={`rcp-amt-${idx}`}
-                            className="input mono num"
-                            placeholder="0.00 or -credit"
-                            value={s.amount}
-                            onChange={(e) =>
-                              setSplits((prev) =>
-                                prev.map((r) => (r.id === s.id ? { ...r, amount: e.target.value } : r)),
-                              )
-                            }
-                          />
-                        </div>
-                        <div className="field">
-                          <label htmlFor={`rcp-job-${idx}`}>
-                            {isAgFarm ? "Enterprise / Field" : "Job / WBS"}
-                          </label>
-                          <input
-                            id={`rcp-job-${idx}`}
-                            className="input mono"
-                            placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
-                            value={s.job_or_wbs}
-                            onChange={(e) =>
-                              setSplits((prev) =>
-                                prev.map((r) => (r.id === s.id ? { ...r, job_or_wbs: e.target.value } : r)),
-                              )
-                            }
-                          />
-                        </div>
-                        <div className="field">
-                          <label htmlFor={`rcp-memo-${idx}`}>Memo</label>
-                          <input
-                            id={`rcp-memo-${idx}`}
-                            className="input"
-                            value={s.memo}
-                            onChange={(e) =>
-                              setSplits((prev) =>
-                                prev.map((r) => (r.id === s.id ? { ...r, memo: e.target.value } : r)),
-                              )
-                            }
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-icon btn-ghost"
-                          aria-label="Remove split line"
-                          disabled={splits.length <= 1}
-                          onClick={() => setSplits((prev) => prev.filter((r) => r.id !== s.id))}
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "minmax(0, 1.7fr) minmax(115px, 0.9fr) auto",
+                            gap: 8,
+                            alignItems: "end",
+                          }}
                         >
-                          <Trash2 size={13} />
-                        </button>
+                          <div className="field">
+                            <label htmlFor={`rcp-acct-${idx}`}>Category Account</label>
+                            <AccountSearchSelect
+                              id={`rcp-acct-${idx}`}
+                              accounts={coaAccounts}
+                              value={s.category_account}
+                              placeholder="Search account code or name…"
+                              testId={`receipt-split-account-${idx}`}
+                              onChange={(code) =>
+                                setSplits((prev) =>
+                                  prev.map((r) =>
+                                    r.id === s.id ? { ...r, category_account: code } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`rcp-amt-${idx}`}>Amount ($)</label>
+                            <input
+                              id={`rcp-amt-${idx}`}
+                              className="input mono num"
+                              placeholder="0.00"
+                              value={s.amount}
+                              onChange={(e) =>
+                                setSplits((prev) =>
+                                  prev.map((r) => (r.id === s.id ? { ...r, amount: e.target.value } : r)),
+                                )
+                              }
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-icon btn-ghost"
+                            aria-label="Remove split line"
+                            disabled={splits.length <= 1}
+                            onClick={() => setSplits((prev) => prev.filter((r) => r.id !== s.id))}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "1fr 1fr",
+                            gap: 8,
+                          }}
+                        >
+                          <div className="field">
+                            <label htmlFor={`rcp-job-${idx}`}>
+                              {isAgFarm ? "Enterprise / Field" : "Job / WBS"}
+                            </label>
+                            <input
+                              id={`rcp-job-${idx}`}
+                              className="input mono"
+                              placeholder={isAgFarm ? "e.g. corn-2026" : "Optional"}
+                              value={s.job_or_wbs}
+                              onChange={(e) =>
+                                setSplits((prev) =>
+                                  prev.map((r) => (r.id === s.id ? { ...r, job_or_wbs: e.target.value } : r)),
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`rcp-memo-${idx}`}>Memo</label>
+                            <input
+                              id={`rcp-memo-${idx}`}
+                              className="input"
+                              value={s.memo}
+                              onChange={(e) =>
+                                setSplits((prev) =>
+                                  prev.map((r) => (r.id === s.id ? { ...r, memo: e.target.value } : r)),
+                                )
+                              }
+                            />
+                          </div>
+                        </div>
                       </div>
                     ))}
+                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)" }}>
+                      Enter a negative amount (e.g. -320.00) for a credit or rebate offset line.
+                    </div>
                   </div>
                 </div>
               )}
             </form>
+          </div>
+        )}
+      </DrawerModal>
+
+      <DrawerModal
+        open={Boolean(receiptPreviewTarget)}
+        onClose={() => setReceiptPreviewTarget(null)}
+        title="Original Receipt"
+        subtitle={
+          receiptPreviewTarget
+            ? `${receiptPreviewTarget.receipt_id} · ${receiptPreviewTarget.filename}`
+            : undefined
+        }
+        variant="modal"
+        width="lg"
+        testId="receipt-file-preview-modal"
+        footer={
+          <>
+            {receiptPreviewTarget &&
+              (receiptPreviewTarget.linked_journal_id ||
+                approvedMetaById[receiptPreviewTarget.receipt_id]?.journalId) && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleViewPostedEntry(receiptPreviewTarget)}
+                >
+                  <ExternalLink size={13} />
+                  <span>View posted entry</span>
+                </button>
+              )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setReceiptPreviewTarget(null)}
+            >
+              Close
+            </button>
+          </>
+        }
+      >
+        {receiptPreviewTarget && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <ReceiptAttachmentPreview
+              tenant={activeTenant}
+              liveAuthenticated={liveAuthenticated}
+              attachmentId={receiptPreviewTarget.attachment_id}
+              filename={receiptPreviewTarget.filename}
+              mimeType={receiptPreviewTarget.mime_type}
+              testId="approved-receipt-preview-pane"
+              minHeight={380}
+              maxHeight={540}
+            />
+            {receiptPreviewTarget.ocr_raw_text &&
+              receiptPreviewTarget.ocr_raw_text.trim().length > 0 && (
+                <details data-testid="receipt-preview-ocr-details">
+                  <summary
+                    style={{
+                      cursor: "pointer",
+                      fontSize: "var(--fs-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 500,
+                    }}
+                  >
+                    Show extracted OCR text
+                  </summary>
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: "6px 0 0",
+                      padding: "8px 10px",
+                      maxHeight: 180,
+                      overflowY: "auto",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                      fontSize: "11px",
+                      lineHeight: 1.4,
+                      background: "var(--bg-panel)",
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-sm)",
+                    }}
+                  >
+                    {receiptPreviewTarget.ocr_raw_text}
+                  </pre>
+                </details>
+              )}
+          </div>
+        )}
+      </DrawerModal>
+
+      <DrawerModal
+        open={Boolean(inspectedEntry)}
+        onClose={() => setInspectedEntry(null)}
+        title={
+          inspectedEntry
+            ? inspectedEntry.receipt.approved_vendor ||
+              approvedMetaById[inspectedEntry.receipt.receipt_id]?.vendor ||
+              (inspectedEntry.entry ? getHumanEntryDescription(inspectedEntry.entry) : null) ||
+              inspectedEntry.receipt.extracted.vendor ||
+              inspectedEntry.receipt.filename
+            : "Posted Receipt Entry"
+        }
+        subtitle={
+          inspectedEntry
+            ? `${inspectedEntry.receipt.receipt_id}${inspectedEntry.journalId ? ` · ${inspectedEntry.journalId}` : ""}`
+            : undefined
+        }
+        variant="drawer"
+        width="lg"
+        testId="receipt-entry-drawer"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setInspectedEntry(null);
+                emitNavHints({ "bomcad.books.reportsTab": "general-ledger" });
+                navigate("books.reports");
+              }}
+            >
+              <ExternalLink size={13} />
+              <span>Open in General Ledger</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setInspectedEntry(null)}
+            >
+              Close
+            </button>
+          </>
+        }
+      >
+        {inspectedEntry && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <ReceiptAttachmentPreview
+              tenant={activeTenant}
+              liveAuthenticated={liveAuthenticated}
+              attachmentId={inspectedEntry.receipt.attachment_id}
+              filename={inspectedEntry.receipt.filename}
+              mimeType={inspectedEntry.receipt.mime_type}
+              testId="receipt-entry-preview-pane"
+              minHeight={260}
+              maxHeight={400}
+            />
+
+            <div className="card" style={{ margin: 0 }}>
+              <div className="card-header">
+                <span className="card-title">Posted Entry</span>
+                <span
+                  className={`badge ${
+                    inspectedEntry.entry?.is_reversed ? "badge-amber" : "badge-green"
+                  }`}
+                >
+                  {inspectedEntry.entry?.is_reversed ? "Reversed" : "Approved & Posted"}
+                </span>
+              </div>
+              <div className="card-body">
+                <div className="kv-list">
+                  <span className="kv-k">Entry ID</span>
+                  <span className="kv-v mono">{inspectedEntry.journalId || "—"}</span>
+                  <span className="kv-k">Posting Date</span>
+                  <span className="kv-v mono">
+                    {inspectedEntry.entry?.date ||
+                      inspectedEntry.receipt.approved_date ||
+                      approvedMetaById[inspectedEntry.receipt.receipt_id]?.date ||
+                      inspectedEntry.receipt.extracted.date ||
+                      "—"}
+                  </span>
+                  <span className="kv-k">Approved Total</span>
+                  <span className="kv-v mono">
+                    {inspectedEntry.postedTotal ? formatMoney(inspectedEntry.postedTotal) : "—"}
+                  </span>
+                  <span className="kv-k">Receipt File</span>
+                  <span className="kv-v">{inspectedEntry.receipt.filename}</span>
+                  {inspectedEntry.entry && (
+                    <>
+                      <span className="kv-k">Total Debits</span>
+                      <span className="kv-v mono">
+                        {formatMoney(inspectedEntry.entry.total_debit)}
+                      </span>
+                      <span className="kv-k">Total Credits</span>
+                      <span className="kv-v mono">
+                        {formatMoney(inspectedEntry.entry.total_credit)}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {inspectedEntry.entry && inspectedEntry.entry.lines.length > 0 && (
+              <div className="card" style={{ margin: 0 }}>
+                <div className="card-header">
+                  <span className="card-title">
+                    Debit / Credit Lines ({inspectedEntry.entry.lines.length})
+                  </span>
+                </div>
+                <div className="card-body">
+                  <div className="kv-list">
+                    {inspectedEntry.entry.lines.map((line, i) => {
+                      const dr = parseDecimal(line.debit);
+                      const cr = parseDecimal(line.credit);
+                      const amt = dr > 0 ? `Dr ${formatMoney(dr)}` : `Cr ${formatMoney(cr)}`;
+                      const acctName = line.account_name || coaNameByCode.get(line.account) || "";
+                      return (
+                        <React.Fragment key={`${line.account}-${i}`}>
+                          <span className="kv-k">
+                            {acctName ? `${line.account} — ${acctName}` : line.account}
+                          </span>
+                          <span className="kv-v mono">
+                            {line.memo ? `${amt} · ${line.memo}` : amt}
+                          </span>
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {inspectedEntry.receipt.ocr_raw_text &&
+              inspectedEntry.receipt.ocr_raw_text.trim().length > 0 && (
+                <details data-testid="receipt-entry-ocr-details">
+                  <summary
+                    style={{
+                      cursor: "pointer",
+                      fontSize: "var(--fs-xs)",
+                      color: "var(--ink-muted)",
+                      fontWeight: 500,
+                    }}
+                  >
+                    Show extracted OCR text
+                  </summary>
+                  <pre
+                    className="mono"
+                    data-testid="receipt-entry-ocr-text"
+                    style={{
+                      margin: "6px 0 0",
+                      padding: "8px 10px",
+                      maxHeight: 180,
+                      overflowY: "auto",
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-word",
+                      fontSize: "11px",
+                      lineHeight: 1.4,
+                      background: "var(--bg-panel)",
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-sm)",
+                    }}
+                  >
+                    {inspectedEntry.receipt.ocr_raw_text}
+                  </pre>
+                </details>
+              )}
           </div>
         )}
       </DrawerModal>

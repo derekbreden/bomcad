@@ -27,7 +27,6 @@ import {
   type DemoGauge,
   type DemoQualityCert,
 } from "../../data/demoWorkspace";
-import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import {
   fileToBase64,
   formatMoney,
@@ -37,6 +36,7 @@ import {
 } from "../../lib/format";
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CreateQualityInspectionRequest,
@@ -285,7 +285,6 @@ export function QualityCertsView() {
     activeTenant,
     activeTenantObj,
     authUser,
-    hanaMeta,
     isLiveServerConnected,
     liveAuthenticated,
     inspect,
@@ -293,7 +292,7 @@ export function QualityCertsView() {
     pushToast,
     reportApiError,
   } = useAppState();
-  const showSapCodes = isLiveServerConnected ? hanaMeta.active : isHanaSandboxTenant(activeTenant);
+  const [showSapCodes] = useShowSapCodes();
   const caps = useCapabilities();
   const canManageQuality = !isLiveServerConnected || caps.can_manage_quality;
   const canVerifyCloseCapa = useMemo(() => {
@@ -2729,11 +2728,11 @@ export function QualityCertsView() {
                           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
                             {quarantined ? (
                               <span
-                                className="badge badge-red mono"
+                                className={`badge badge-red${showSapCodes ? " mono" : ""}`}
                                 data-testid={`ncr-quarantine-badge-${ncrId}`}
                                 style={{ fontSize: 10 }}
                               >
-                                SAP 322 · GL 1340
+                                {showSapCodes ? "SAP 322 · GL 1340" : "Quality Quarantine Hold"}
                                 {quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, ncr.currency)})` : ""}
                               </span>
                             ) : quarantineReleased ? (
@@ -2750,7 +2749,9 @@ export function QualityCertsView() {
                                 data-testid={`ncr-not-in-stock-badge-${ncrId}`}
                                 style={{ fontSize: 10 }}
                               >
-                                Not in shelf stock · No GL 1340
+                                {showSapCodes
+                                  ? "Not in shelf stock · No GL 1340"
+                                  : "Not in shelf stock · No quarantine transfer"}
                               </span>
                             ) : null}
                             {woOnHold && (
@@ -4832,8 +4833,9 @@ export function QualityCertsView() {
                   </span>
                 )}
                 {quarantined ? (
-                  <span className="badge badge-red mono">
-                    Quarantined · GL 1340{quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, detailNcr.currency)})` : ""}
+                  <span className={`badge badge-red${showSapCodes ? " mono" : ""}`}>
+                    {showSapCodes ? "SAP 322 · GL 1340" : "Quality Quarantine Hold"}
+                    {quarantinedVal > 0 ? ` (${formatMoney(quarantinedVal, detailNcr.currency)})` : ""}
                   </span>
                 ) : quarantineReleased ? (
                   <span
@@ -4844,7 +4846,9 @@ export function QualityCertsView() {
                   </span>
                 ) : notInShelfStock ? (
                   <span className="badge badge-amber" data-testid="ncr-detail-not-in-stock-badge">
-                    Not in shelf stock · No GL 1340
+                    {showSapCodes
+                      ? "Not in shelf stock · No GL 1340"
+                      : "Not in shelf stock · No quarantine transfer"}
                   </span>
                 ) : null}
                 {woOnHold && <span className="badge badge-amber">WO On Hold</span>}

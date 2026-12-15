@@ -26,8 +26,8 @@ export interface CoaAccountOption {
 
 const PREVIEW_EXPENSE_ACCOUNTS: CoaAccountOption[] = [
   { code: "6200", name: "Tooling & Consumables", accountType: "expense", role: "supplies" },
-  { code: "5200", name: "Outside Processing", accountType: "cogs", role: "cogs" },
   { code: "6100", name: "Shop Operations & Utilities", accountType: "expense", role: "operating" },
+  { code: "6300", name: "Equipment Maintenance & MRO", accountType: "expense", role: "maintenance" },
   { code: "6500", name: "General & Admin Expense", accountType: "expense", role: "admin" },
 ];
 
@@ -61,23 +61,44 @@ function extractCoaExpenseOptions(
   return pool.sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
 }
 
+const EXCLUDED_DEFAULT_EXPENSE_RE =
+  /direct\s*labor|labor\s*applied|overhead\s*applied|absorption/i;
+
+function isExcludedDefaultExpenseAccount(opt: CoaAccountOption): boolean {
+  if (opt.code.trim() === "5200") return true;
+  return EXCLUDED_DEFAULT_EXPENSE_RE.test(`${opt.role} ${opt.name}`);
+}
+
 function selectDefaultExpenseAccount(options: CoaAccountOption[]): string {
   if (options.length === 0) return "";
-  const preferred = options.find((opt) => {
+  const eligible = options.filter((opt) => !isExcludedDefaultExpenseAccount(opt));
+  if (eligible.length === 0) return "";
+  const preferred = eligible.find((opt) => {
     const hay = `${opt.role} ${opt.name}`.toLowerCase();
     return (
       hay.includes("supplies") ||
       hay.includes("tooling") ||
       hay.includes("consumable") ||
-      hay.includes("shop") ||
       hay.includes("mro") ||
-      hay.includes("direct")
+      hay.includes("maintenance") ||
+      hay.includes("shop") ||
+      hay.includes("office") ||
+      hay.includes("purchasing")
     );
   });
   if (preferred) return preferred.code;
-  const firstExpense = options.find((opt) => opt.accountType === "expense");
+  const operatingExpense = eligible.find(
+    (opt) =>
+      opt.accountType === "expense" &&
+      (opt.role.includes("operating") ||
+        opt.role.includes("expense") ||
+        opt.role.includes("admin") ||
+        opt.code.startsWith("6")),
+  );
+  if (operatingExpense) return operatingExpense.code;
+  const firstExpense = eligible.find((opt) => opt.accountType === "expense");
   if (firstExpense) return firstExpense.code;
-  return options[0].code;
+  return "";
 }
 
 export interface ExtendedRequisitionRecord extends PurchaseRequisitionRecord {
@@ -190,6 +211,22 @@ export function PoNewRequisitionModal({
     () => selectDefaultExpenseAccount(expenseAccountOptions),
     [expenseAccountOptions],
   );
+  const sortedPlantsList = useMemo(
+    () =>
+      [...plantsList].sort((a, b) =>
+        String(a.plant_id ?? "").localeCompare(String(b.plant_id ?? ""), undefined, {
+          numeric: true,
+          sensitivity: "base",
+        }),
+      ),
+    [plantsList],
+  );
+  const resolvedDefaultPlantId = useMemo(() => {
+    if (defaultPlantId && sortedPlantsList.some((p) => p.plant_id === defaultPlantId)) {
+      return defaultPlantId;
+    }
+    return sortedPlantsList[0]?.plant_id ?? defaultPlantId;
+  }, [defaultPlantId, sortedPlantsList]);
   const expenseAccountTouchedRef = useRef(false);
 
   const [reqId, setReqId] = useState("");
@@ -201,7 +238,7 @@ export function PoNewRequisitionModal({
   const [estimatedUnitCost, setEstimatedUnitCost] = useState("");
   const [currency, setCurrency] = useState(() => (defaultCurrency || "USD").toUpperCase());
   const [neededDate, setNeededDate] = useState(() => addDaysIso(todayIsoDate(), 7));
-  const [plantId, setPlantId] = useState(defaultPlantId);
+  const [plantId, setPlantId] = useState(resolvedDefaultPlantId);
   const [preferredVendorId, setPreferredVendorId] = useState("");
   const [expenseAccount, setExpenseAccount] = useState(() => defaultExpenseAccount);
   const [costCenter, setCostCenter] = useState("");
@@ -228,8 +265,8 @@ export function PoNewRequisitionModal({
     setEstimatedUnitCost("");
     setCurrency((defaultCurrency || "USD").toUpperCase());
     setNeededDate(addDaysIso(todayIsoDate(), 7));
-    setPlantId(defaultPlantId);
-    setPreferredVendorId(vendorsList[0]?.id ?? "");
+    setPlantId(resolvedDefaultPlantId);
+    setPreferredVendorId("");
     setExpenseAccount(defaultExpenseAccount);
     setCostCenter("");
     setWorkOrderId("");
@@ -241,7 +278,7 @@ export function PoNewRequisitionModal({
     setOtvTaxId("");
     setOtvJustification("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialMode, defaultPlantId, defaultCurrency, vendorsList]);
+  }, [open, initialMode, resolvedDefaultPlantId, defaultCurrency]);
 
   useEffect(() => {
     if (!open || expenseAccountTouchedRef.current) return;
@@ -622,18 +659,19 @@ export function PoNewRequisitionModal({
               onChange={(e) => setNeededDate(e.target.value)}
             />
           </div>
-          <div className="field">
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="new-req-plant">Location / Plant</label>
-            {plantsList.length > 0 ? (
+            {sortedPlantsList.length > 0 ? (
               <select
                 id="new-req-plant"
-                className="select mono"
+                className="select"
+                style={{ width: "100%" }}
                 value={plantId}
                 onChange={(e) => setPlantId(e.target.value)}
               >
-                {plantsList.map((p) => (
+                {sortedPlantsList.map((p) => (
                   <option key={p.plant_id} value={p.plant_id}>
-                    {p.name} ({p.plant_id})
+                    {p.name && p.name !== p.plant_id ? `${p.plant_id} — ${p.name}` : p.plant_id}
                   </option>
                 ))}
               </select>
@@ -789,7 +827,7 @@ export function PoNewRequisitionModal({
                     }
                   }}
                 >
-                  <option value="">Any approved supplier…</option>
+                  <option value="">— Optional: select supplier —</option>
                   {vendorsList.map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.name} ({v.code || v.id})

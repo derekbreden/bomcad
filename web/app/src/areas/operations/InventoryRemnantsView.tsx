@@ -331,6 +331,7 @@ interface ShelfPartRow {
   unit: string;
   onHand: number;
   available: number;
+  quarantined: number;
   onOrder: number;
   openPoQty: number;
   openWoQty: number;
@@ -1286,19 +1287,24 @@ export function InventoryRemnantsView() {
   }, [vendorsList]);
 
   const plantsList = useMemo<PlantRecord[]>(() => {
-    if (isLiveServerConnected) {
-      return (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data);
-    }
-    return [
-      {
-        plant_id: "US01-01",
-        company: activeCompany,
-        name: "Main Shop",
-        country_iso2: "US",
-        timezone: "America/Chicago",
-        calendar_code: "US_STD",
-      },
-    ];
+    const raw = isLiveServerConnected
+      ? (plantsQuery.data?.items ?? []).filter((p) => !p.archived).map((p) => p.data)
+      : [
+          {
+            plant_id: "US01-01",
+            company: activeCompany,
+            name: "Main Shop",
+            country_iso2: "US",
+            timezone: "America/Chicago",
+            calendar_code: "US_STD",
+          },
+        ];
+    return [...raw].sort((a, b) =>
+      String(a.plant_id ?? "").localeCompare(String(b.plant_id ?? ""), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      }),
+    );
   }, [plantsQuery.data, isLiveServerConnected, activeCompany]);
 
   const defaultPlantId = plantsList[0]?.plant_id ?? `${activeCompany}-01`;
@@ -1429,7 +1435,9 @@ export function InventoryRemnantsView() {
         if (pid.trim()) set.add(pid.trim());
       }
     }
-    return Array.from(set).sort();
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+    );
   }, [plantsList, stockPositions, itemsList]);
 
   const ecoWarningsByPart = useMemo(() => {
@@ -1494,10 +1502,14 @@ export function InventoryRemnantsView() {
   const multiPlantPlants = useMemo<Array<{ plant_id: string; name: string }>>(() => {
     const raw = multiPlantStockQuery.data?.plants;
     if (!Array.isArray(raw)) return [];
-    return (raw as Array<Record<string, unknown>>).map((p) => ({
-      plant_id: String(p.plant_id ?? ""),
-      name: String(p.name ?? p.plant_id ?? ""),
-    }));
+    return (raw as Array<Record<string, unknown>>)
+      .map((p) => ({
+        plant_id: String(p.plant_id ?? ""),
+        name: String(p.name ?? p.plant_id ?? ""),
+      }))
+      .sort((a, b) =>
+        a.plant_id.localeCompare(b.plant_id, undefined, { numeric: true, sensitivity: "base" }),
+      );
   }, [multiPlantStockQuery.data]);
 
   const multiPlantParts = useMemo<MultiPlantPartDto[]>(() => {
@@ -1538,6 +1550,7 @@ export function InventoryRemnantsView() {
           unit: defaults?.unit || "ea",
           onHand: 0,
           available: 0,
+          quarantined: 0,
           onOrder: 0,
           openPoQty: 0,
           openWoQty: 0,
@@ -1594,6 +1607,7 @@ export function InventoryRemnantsView() {
         unit: item.base_unit || "ea",
         onHand: 0,
         available: 0,
+        quarantined: 0,
         onOrder: 0,
         openPoQty: 0,
         openWoQty: 0,
@@ -1623,9 +1637,16 @@ export function InventoryRemnantsView() {
         unitCost: pos.unitCost || "0.00",
       });
       const onHandVal = parseDecimal(pos.onHand);
-      const availVal = parseDecimal(pos.available);
+      const isQuarantinedBucket =
+        pos.bucket === "Quarantine" ||
+        pos.bucket === "QualityInspection" ||
+        pos.bucket === "Blocked";
+      const availVal = isQuarantinedBucket ? 0 : parseDecimal(pos.available);
       row.onHand += onHandVal;
       row.available += availVal;
+      if (isQuarantinedBucket) {
+        row.quarantined += onHandVal;
+      }
       row.totalValue += parseDecimal(pos.totalValue);
       if (parseDecimal(row.unitCost) <= 0 && parseDecimal(pos.unitCost) > 0) {
         row.unitCost = pos.unitCost;
@@ -1796,9 +1817,9 @@ export function InventoryRemnantsView() {
             .map(([plant, vals]) => ({ plant, onHand: vals.onHand, available: vals.available }))
         : [];
       let status: ShelfPartRow["status"] = "in_stock";
-      if (row.onHand <= 0) {
+      if (row.available <= 0) {
         status = "out_of_stock";
-      } else if ((row.reorderPoint > 0 && row.onHand <= row.reorderPoint) || row.available <= 0) {
+      } else if (row.reorderPoint > 0 && row.available <= row.reorderPoint) {
         status = "low_stock";
       }
       return { ...row, plantBreakdown, status };
@@ -2375,8 +2396,8 @@ export function InventoryRemnantsView() {
     const suggestedQty = prefillPart
       ? Math.max(
           1,
-          prefillPart.reorderPoint > prefillPart.onHand
-            ? Math.ceil(prefillPart.reorderPoint * 2 - prefillPart.onHand)
+          prefillPart.reorderPoint > prefillPart.available
+            ? Math.ceil(prefillPart.reorderPoint * 2 - prefillPart.available)
             : 10,
         )
       : 10;
@@ -2663,7 +2684,7 @@ export function InventoryRemnantsView() {
   };
 
   const openBuildWoModal = (row: ShelfPartRow) => {
-    const suggestedQty = Math.max(1, Math.ceil(Math.max(row.reorderPoint - row.onHand, 10)));
+    const suggestedQty = Math.max(1, Math.ceil(Math.max(row.reorderPoint - row.available, 10)));
     setBuildWoPart(row);
     setBuildWoQty(String(suggestedQty));
     setBuildWoPlantId(shelfPlantFilter || row.plantBreakdown[0]?.plant || defaultPlantId);
@@ -3321,6 +3342,16 @@ export function InventoryRemnantsView() {
             { label: "Part ID / SKU", value: row.sku, mono: true },
             { label: "On Hand", value: `${formatQty(row.onHand)} ${row.unit}`, mono: true },
             { label: "Available to Use", value: `${formatQty(row.available)} ${row.unit}`, mono: true },
+            ...(row.quarantined > 0
+              ? [
+                  {
+                    label: "Quarantined / Blocked",
+                    value: `${formatQty(row.quarantined)} ${row.unit}`,
+                    mono: true,
+                    tone: "amber" as StatusTone,
+                  },
+                ]
+              : []),
             { label: "On Order", value: `${formatQty(row.onOrder)} ${row.unit}`, mono: true },
             {
               label:
@@ -4014,11 +4045,11 @@ export function InventoryRemnantsView() {
                 <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col />
-                    <col style={{ width: 152 }} />
+                    <col style={{ width: 196 }} />
                     <col style={{ width: 74 }} />
                     <col style={{ width: 68 }} />
-                    <col style={{ width: 212 }} />
-                    <col style={{ width: 228 }} />
+                    <col style={{ width: 204 }} />
+                    <col style={{ width: 224 }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -4141,6 +4172,20 @@ export function InventoryRemnantsView() {
                             <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                               {formatQty(row.onHand)} {row.unit}
                             </div>
+                            {row.quarantined > 0 && (
+                              <div
+                                data-testid={`shelf-quarantine-breakdown-${row.partId}`}
+                                style={{
+                                  fontSize: "10.5px",
+                                  color: "var(--status-amber, var(--warn-ink, #b45309))",
+                                  marginTop: 2,
+                                  lineHeight: 1.3,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {formatQty(row.available)} avail ({formatQty(row.quarantined)} quarantine)
+                              </div>
+                            )}
                             {!shelfPlantFilter && row.plantBreakdown.length > 0 && (
                               <div
                                 data-testid={`shelf-plant-breakdown-${row.partId}`}
@@ -6177,18 +6222,19 @@ export function InventoryRemnantsView() {
                 />
               )}
             </div>
-            <div className="field">
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="po-plant-select">Location / Plant</label>
               {plantsList.length > 0 ? (
                 <select
                   id="po-plant-select"
-                  className="select mono"
+                  className="select"
+                  style={{ width: "100%" }}
                   value={newPoPlantId}
                   onChange={(e) => setNewPoPlantId(e.target.value)}
                 >
                   {plantsList.map((p) => (
                     <option key={p.plant_id} value={p.plant_id}>
-                      {p.name} ({p.plant_id})
+                      {p.name && p.name !== p.plant_id ? `${p.plant_id} — ${p.name}` : p.plant_id}
                     </option>
                   ))}
                 </select>
@@ -7001,34 +7047,36 @@ export function InventoryRemnantsView() {
               onChange={(e) => setManualTransferPartId(e.target.value)}
             />
           </div>
-          <div className="field">
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="exp-from-plant">From Plant (Supplying)</label>
             <select
               id="exp-from-plant"
-              className="select mono"
+              className="select"
+              style={{ width: "100%" }}
               required
               value={manualTransferFromPlant}
               onChange={(e) => setManualTransferFromPlant(e.target.value)}
             >
               {multiPlantPlants.map((pl) => (
                 <option key={pl.plant_id} value={pl.plant_id}>
-                  {pl.name} ({pl.plant_id})
+                  {pl.name && pl.name !== pl.plant_id ? `${pl.plant_id} — ${pl.name}` : pl.plant_id}
                 </option>
               ))}
             </select>
           </div>
-          <div className="field">
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label htmlFor="exp-to-plant">To Plant (Receiving)</label>
             <select
               id="exp-to-plant"
-              className="select mono"
+              className="select"
+              style={{ width: "100%" }}
               required
               value={manualTransferToPlant}
               onChange={(e) => setManualTransferToPlant(e.target.value)}
             >
               {multiPlantPlants.map((pl) => (
                 <option key={pl.plant_id} value={pl.plant_id}>
-                  {pl.name} ({pl.plant_id})
+                  {pl.name && pl.name !== pl.plant_id ? `${pl.plant_id} — ${pl.name}` : pl.plant_id}
                 </option>
               ))}
             </select>
@@ -7863,20 +7911,28 @@ export function InventoryRemnantsView() {
                 onChange={(e) => setBuildWoQty(e.target.value)}
               />
             </div>
-            <div className="field">
+            <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="build-wo-plant">Plant</label>
               {availableShelfPlants.length > 0 ? (
                 <select
                   id="build-wo-plant"
-                  className="select mono"
+                  className="select"
+                  style={{ width: "100%" }}
                   value={buildWoPlantId}
                   onChange={(e) => setBuildWoPlantId(e.target.value)}
                 >
-                  {availableShelfPlants.map((pid) => (
-                    <option key={pid} value={pid}>
-                      {pid}
-                    </option>
-                  ))}
+                  {availableShelfPlants.map((pid) => {
+                    const matchedPlant = plantsList.find((p) => p.plant_id === pid);
+                    const label =
+                      matchedPlant?.name && matchedPlant.name !== pid
+                        ? `${pid} — ${matchedPlant.name}`
+                        : pid;
+                    return (
+                      <option key={pid} value={pid}>
+                        {label}
+                      </option>
+                    );
+                  })}
                 </select>
               ) : (
                 <input

@@ -10,6 +10,8 @@ import {
 import type { AuthMeResponse } from "../../api/client";
 import { ToastStack } from "../../components/ToastStack";
 import { PropertiesInspector } from "../../components/PropertiesInspector";
+import { requiresServerCadConversion } from "../../components/BomcadViewer3D";
+import { WelcomeSetupView } from "../../components/WelcomeSetupView";
 import { CncGcodeView } from "./CncGcodeView";
 import { ChangesEcoView } from "./ChangesEcoView";
 import { EcoDetailDrawer } from "./EcoDetailDrawer";
@@ -1430,9 +1432,8 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
 
     fireEvent.click(screen.getByTestId("rail-part-MHC-COMP-020"));
     const emptyStage = await screen.findByTestId("cad-stage-empty-dropzone");
-    expect(emptyStage.textContent).toContain(
-      "No 3D model attached to this part yet — upload a STEP or mesh file",
-    );
+    expect(emptyStage.textContent).toContain("No 3D model attached to this part yet");
+    expect(emptyStage.textContent).not.toMatch(/\.mesh\b/i);
     expect(screen.queryByTestId("webgl-3d-stage-card")).toBeNull();
     expect(screen.getByTestId("studio-tab-vault").textContent).not.toContain("1");
   });
@@ -1514,5 +1515,158 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
       "Digest verified",
     );
     expect(screen.getByTestId("cad-digest-row-PRT-NONE").textContent).toContain("No CAD digest");
+  });
+
+  it("PartsStageView and PdmVaultPanel accept .obj and .gltf, hide internal .MESH, unify Upload 3D File label, and hide toolbar and No CAD bounds on empty 3D stage", async () => {
+    expect(requiresServerCadConversion("bracket.obj")).toBe(true);
+    expect(requiresServerCadConversion("enclosure.gltf")).toBe(true);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({ ok: true, data: { items: [] } });
+      }
+      if (url.pathname.endsWith("/files")) {
+        return jsonResp({ ok: true, data: { files: [] } });
+      }
+      if (url.pathname.endsWith("/ledger/stock")) {
+        return jsonResp({ ok: true, data: { positions: [] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const partsRender = renderLiveEng("blank-shop", "hardware_d2c", <PartsStageView />);
+
+    const emptyDropzone = await screen.findByTestId("cad-stage-empty-dropzone");
+    expect(emptyDropzone.textContent).toContain("STEP, 3MF, glTF/GLB, STL, or OBJ");
+    expect(emptyDropzone.textContent).not.toMatch(/\.mesh\b/i);
+    expect(document.body.textContent).not.toContain("No CAD bounds");
+    expect(screen.queryByTestId("studio-bounds-pill")).toBeNull();
+    expect(screen.queryByTestId("studio-floating-dock")).toBeNull();
+    expect(screen.queryByTestId("studio-axis-triad")).toBeNull();
+
+    // Header and empty-state upload controls share the unified Upload 3D File label and accept .obj and .gltf
+    const uploadLabels = screen.getAllByText("Upload 3D File");
+    expect(uploadLabels.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("Upload CAD")).toBeNull();
+
+    const headerInput = screen.getByTestId("cad-file-upload-input") as HTMLInputElement;
+    expect(headerInput.accept).toContain(".obj");
+    expect(headerInput.accept).toContain(".gltf");
+    expect(headerInput.accept).not.toContain(".mesh");
+
+    const emptyInput = screen.getByTestId("cad-empty-upload-input") as HTMLInputElement;
+    expect(emptyInput.accept).toContain(".obj");
+    expect(emptyInput.accept).toContain(".gltf");
+    expect(emptyInput.accept).not.toContain(".mesh");
+
+    partsRender.unmount();
+
+    const pdmFiles = [
+      {
+        file_id: "FILE-OBJ-1",
+        filename: "impeller.obj",
+        mime_type: "model/obj",
+        size_bytes: 4096,
+        sha256: "11112222333344445555666677778888",
+        url: "/api/tenants/blank-shop/files/FILE-OBJ-1",
+        linked_entity_kind: "item",
+        linked_entity_id: "PRT-1",
+        pdm_state: "in_work",
+        revision: "A",
+        created_at: "2026-04-05T10:00:00Z",
+      },
+      {
+        file_id: "FILE-GLTF-1",
+        filename: "housing.gltf",
+        mime_type: "model/gltf+json",
+        size_bytes: 6144,
+        sha256: "9999aaaabbbbccccddddeeeeffff0000",
+        url: "/api/tenants/blank-shop/files/FILE-GLTF-1",
+        linked_entity_kind: "item",
+        linked_entity_id: "PRT-2",
+        pdm_state: "in_work",
+        revision: "A",
+        created_at: "2026-04-05T10:00:00Z",
+      },
+    ];
+
+    renderLiveEng(
+      "blank-shop",
+      "hardware_d2c",
+      <PdmVaultPanel
+        files={pdmFiles}
+        selectedPartId=""
+        active3dFileId={null}
+        downloadingFileId={null}
+        onLoad3dFile={vi.fn()}
+        onDownloadFile={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByTestId("pdm-view-3d-btn-FILE-OBJ-1")).toBeInTheDocument();
+    expect(screen.getByTestId("pdm-view-3d-btn-FILE-GLTF-1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("pdm-upload-open-btn"));
+    const uploadModal = await screen.findByTestId("pdm-upload-modal");
+    expect(uploadModal.textContent).not.toMatch(/\.mesh\b/i);
+    const pdmInput = screen.getByTestId("pdm-upload-file-input") as HTMLInputElement;
+    expect(pdmInput.accept).toContain(".obj");
+    expect(pdmInput.accept).toContain(".gltf");
+    expect(pdmInput.accept).not.toContain(".mesh");
+  });
+
+  it("WelcomeSetupView demotes access token on first launch, adapts quick-start actions by business type, and keeps sample pills inline", () => {
+    const qcAuth = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const authRender = render(
+      <QueryClientProvider client={qcAuth}>
+        <AppStateProvider>
+          <WelcomeSetupView mode="auth" />
+        </AppStateProvider>
+      </QueryClientProvider>,
+    );
+
+    const authTabs = screen.getAllByRole("tab");
+    expect(authTabs.map((t) => t.textContent)).toEqual(["Create Account", "Sign In"]);
+    const tokenDisclosure = screen.getByTestId("welcome-token-disclosure") as HTMLDetailsElement;
+    expect(tokenDisclosure.open).toBe(false);
+    expect(tokenDisclosure.textContent).toContain("Have an access token?");
+    authRender.unmount();
+
+    const qcOnboard = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qcOnboard}>
+        <AppStateProvider>
+          <WelcomeSetupView mode="onboarding" />
+        </AppStateProvider>
+      </QueryClientProvider>,
+    );
+
+    // Default hardware_d2c profile shows CAD upload and manufacturing CSV import
+    expect(screen.getByTestId("quick-jump-upload-cad")).toHaveTextContent("Upload 3D CAD Files");
+    expect(screen.getByTestId("quick-jump-import-mfg-csv")).toHaveTextContent(
+      "Import Parts / BOM / Stock CSV",
+    );
+
+    // Switching to Farm / Agriculture hides CAD upload and shows PcMars / QuickBooks import
+    fireEvent.click(screen.getByTestId("onboarding-profile-ag_farm"));
+    expect(screen.queryByTestId("quick-jump-upload-cad")).toBeNull();
+    expect(screen.queryByTestId("quick-jump-import-mfg-csv")).toBeNull();
+    expect(screen.getByTestId("quick-jump-import-books")).toHaveTextContent(
+      "Import PcMars / QuickBooks",
+    );
+
+    // Switching to CNC Job Shop restores manufacturing CSV and CAD quick starts
+    fireEvent.click(screen.getByTestId("onboarding-profile-cnc_job_shop"));
+    expect(screen.getByTestId("quick-jump-upload-cad")).toBeInTheDocument();
+    expect(screen.getByTestId("quick-jump-import-mfg-csv")).toBeInTheDocument();
+
+    // Sample company headers stay single-line with bottom breathing room
+    const mfgHeader = screen.getByTestId("sample-card-header-enterprise_mfg");
+    expect(mfgHeader.style.flexWrap).toBe("nowrap");
+    expect(mfgHeader.textContent).toContain("Midwest Hydraulic Controls");
+    expect(mfgHeader.textContent).toContain("Multi-Plant MRP");
+    const onboardingShell = screen.getByTestId("welcome-onboarding-view");
+    expect(parseInt(onboardingShell.style.paddingBottom, 10)).toBeGreaterThanOrEqual(32);
   });
 });

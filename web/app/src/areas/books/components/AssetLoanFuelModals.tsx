@@ -1104,13 +1104,13 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
   const [lenderName, setLenderName] = useState("");
   const [liabilityAccount, setLiabilityAccount] = useState("2500");
   const [liabilityAccountTouched, setLiabilityAccountTouched] = useState(false);
-  const [originalPrincipal, setOriginalPrincipal] = useState("75000.00");
-  const [creditLimit, setCreditLimit] = useState("250000.00");
-  const [aprPercent, setAprPercent] = useState("6.75");
+  const [originalPrincipal, setOriginalPrincipal] = useState("");
+  const [creditLimit, setCreditLimit] = useState("");
+  const [aprPercent, setAprPercent] = useState("");
   const [originationDate, setOriginationDate] = useState(today);
   const [maturityDate, setMaturityDate] = useState(() => `${Number(today.slice(0, 4)) + 5}${today.slice(4)}`);
   const [paymentFrequency, setPaymentFrequency] = useState("monthly");
-  const [proceedsAccount, setProceedsAccount] = useState("1100");
+  const [proceedsAccount, setProceedsAccount] = useState("");
   const [isMortgage, setIsMortgage] = useState(false);
   const [mortgageTouched, setMortgageTouched] = useState(false);
   const [notes, setNotes] = useState("");
@@ -1118,6 +1118,10 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    setOriginalPrincipal("");
+    setCreditLimit("");
+    setAprPercent("");
+    setProceedsAccount("");
     setLiabilityAccountTouched(false);
     setMortgageTouched(false);
     setNotes("");
@@ -1141,18 +1145,35 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const principalNum = parseDecimal(originalPrincipal);
+    if (loanKind === "term_loan" && (!originalPrincipal.trim() || principalNum <= 0)) {
+      pushToast({ tone: "warn", title: "Enter a starting principal amount", detail: "Provide a principal balance greater than $0.00 before registering." });
+      return;
+    }
+    if (loanKind === "operating_loc" && originalPrincipal.trim() && principalNum < 0) {
+      pushToast({ tone: "warn", title: "Starting principal cannot be negative" });
+      return;
+    }
+    if (loanKind === "operating_loc" && (!creditLimit.trim() || parseDecimal(creditLimit) <= 0)) {
+      pushToast({ tone: "warn", title: "Enter an LOC credit limit greater than $0.00" });
+      return;
+    }
+    if (!aprPercent.trim() || parseDecimal(aprPercent) < 0) {
+      pushToast({ tone: "warn", title: "Enter an APR percentage", detail: "Provide the loan interest rate (e.g. 6.75) before registering." });
+      return;
+    }
     const payload: Record<string, unknown> = {
       loan_id: loanId.trim(),
       loan_kind: loanKind,
       lender_name: lenderName.trim(),
       liability_account: liabilityAccount.trim(),
-      original_principal: parseDecimal(originalPrincipal).toFixed(2),
+      original_principal: principalNum.toFixed(2),
       ...(loanKind === "operating_loc" ? { credit_limit: parseDecimal(creditLimit).toFixed(2) } : {}),
       apr_percent: parseDecimal(aprPercent).toFixed(3),
       origination_date: originationDate,
       maturity_date: maturityDate,
       payment_frequency: paymentFrequency,
-      ...(proceedsAccount.trim() && parseDecimal(originalPrincipal) > 0
+      ...(proceedsAccount.trim() && principalNum > 0
         ? { proceeds_account: proceedsAccount.trim() }
         : {}),
       is_mortgage: isMortgage,
@@ -1237,7 +1258,6 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
                 setLiabilityAccountTouched(false);
                 setMortgageTouched(false);
                 setIsMortgage(isMortgageAccountOption(nextLiab, liabilityAccountOptions));
-                if (next === "operating_loc") setOriginalPrincipal("0.00");
               }}
             >
               <option value="term_loan">Equipment / Term Loan</option>
@@ -1246,14 +1266,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
           </div>
           <div className="field">
             <label htmlFor="ln-lender">Lender Name</label>
-            <input
-              id="ln-lender"
-              className="input"
-              placeholder="e.g. Farm Credit Services / John Deere Financial"
-              value={lenderName}
-              onChange={(e) => setLenderName(e.target.value)}
-              required
-            />
+            <input id="ln-lender" className="input" placeholder="e.g. Farm Credit Services / John Deere Financial" value={lenderName} onChange={(e) => setLenderName(e.target.value)} required />
           </div>
           <div className="field">
             <label htmlFor="ln-gl">Liability GL Account</label>
@@ -1270,9 +1283,7 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
               }}
             >
               {liabilityAccountOptions.map((opt) => (
-                <option key={opt.code} value={opt.code}>
-                  {opt.label}
-                </option>
+                <option key={opt.code} value={opt.code}>{opt.label}</option>
               ))}
             </select>
           </div>
@@ -1281,17 +1292,17 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
         <div className="form-grid">
           <div className="field">
             <label htmlFor="ln-principal">Starting Principal ($)</label>
-            <input id="ln-principal" className="input mono num" value={originalPrincipal} onChange={(e) => setOriginalPrincipal(e.target.value)} />
+            <input id="ln-principal" className="input mono num" placeholder={loanKind === "operating_loc" ? "e.g. 0.00" : "e.g. 75000.00"} value={originalPrincipal} onChange={(e) => setOriginalPrincipal(e.target.value)} required={loanKind === "term_loan"} data-testid="register-loan-principal-input" />
           </div>
           {loanKind === "operating_loc" && (
             <div className="field">
               <label htmlFor="ln-limit">LOC Credit Limit ($)</label>
-              <input id="ln-limit" className="input mono num" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} />
+              <input id="ln-limit" className="input mono num" placeholder="e.g. 250000.00" value={creditLimit} onChange={(e) => setCreditLimit(e.target.value)} required data-testid="register-loan-limit-input" />
             </div>
           )}
           <div className="field">
             <label htmlFor="ln-apr">APR (%)</label>
-            <input id="ln-apr" className="input mono num" value={aprPercent} onChange={(e) => setAprPercent(e.target.value)} required />
+            <input id="ln-apr" className="input mono num" placeholder="e.g. 6.75" value={aprPercent} onChange={(e) => setAprPercent(e.target.value)} required data-testid="register-loan-apr-input" />
           </div>
           <div className="field">
             <label htmlFor="ln-freq">Payment Frequency</label>
@@ -1313,17 +1324,19 @@ export function RegisterLoanModal({ open, onClose }: RegisterLoanModalProps) {
             <label htmlFor="ln-mat">Maturity Date</label>
             <input id="ln-mat" type="date" className="input mono" value={maturityDate} onChange={(e) => setMaturityDate(e.target.value)} required />
           </div>
-          <div className="field">
-            <label htmlFor="ln-proc">Origination Proceeds GL (Optional)</label>
-            <select id="ln-proc" className="select mono" value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}>
-              {proceedsAccountOptions.map((opt) => (
-                <option key={opt.code} value={opt.code}>
-                  {opt.label}
-                </option>
-              ))}
-              <option value="">Register Only (Already Booked)</option>
-            </select>
-          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="ln-proc">Origination Proceeds GL (Optional)</label>
+          <select id="ln-proc" className="select mono" data-testid="register-loan-proceeds-select" value={proceedsAccount} onChange={(e) => setProceedsAccount(e.target.value)}>
+            <option value="">Register Only — Already Booked / Opening Balance</option>
+            {proceedsAccountOptions.map((opt) => (
+              <option key={opt.code} value={opt.code}>{opt.label}</option>
+            ))}
+          </select>
+          <span style={{ fontSize: "var(--fs-xs)", color: "var(--ink-muted)", lineHeight: 1.4 }}>
+            Leave as Register Only if this loan is an existing balance or proceeds were already recorded in your checkbook; select a bank account only when booking new cash proceeds.
+          </span>
         </div>
 
         <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
