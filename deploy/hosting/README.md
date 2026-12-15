@@ -102,9 +102,10 @@ only when the person confirms the job worked.
 2. On a disposable test machine, run the exact release against the previous version's sample
    workspace. With Python 3.12 or later, Restic and two extracted server packages, run
    `python3 rehearse.py /path/to/new --previous /path/to/old`. Run it again without
-   `--previous` to check a clean setup. The exercise uses a temporary encrypted repository,
-   verifies both sales orders after recovery, then restores an owner export into a new local
-   workspace. It never uses the operator's live repository.
+   `--previous` to check a clean setup. Both runs start a hosted company and invite the owner
+   and salesperson. Recovery uses a temporary encrypted repository. The check compares account
+   roles, activity dates, orders and the attachment, then restores the owner’s export into the
+   free app and verifies that the local accounts and key stay in place.
 3. Run `python3 desk.py ship 1 2.2.0 --domain team.example.org` on the Mac. Omit the domain
    for a desktop request or an existing trial with a registered hostname. The register
    links the release after checking the published desktop update manifest.

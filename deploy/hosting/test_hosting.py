@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import billing
 import desk
 import package
+import rehearse
 import workspace
 
 DOMAIN = "midwest.example.org"
@@ -236,6 +237,34 @@ class Hosting(unittest.TestCase):
         with patch.dict(os.environ, BOMCAD_STRIPE_KEY="sk_live_fixture"):
             with self.assertRaises(ValueError):
                 billing.stripe(False)
+
+    @patch.dict(os.environ)
+    def test_upgrade_rehearsal_requires_hosting_on_the_previous_release(self):
+        previous = self.root / "previous"
+        with (
+            patch.object(workspace, "run", return_value="bomcad 1.0.0"),
+            patch.object(workspace, "activate") as activate,
+            patch.object(rehearse.subprocess, "Popen") as launch,
+            patch.object(rehearse.Client, "request", return_value={"hosted": False}) as request,
+        ):
+            launch.return_value.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "wrong hosting mode"):
+                rehearse.exercise(self.root, self.root / "new", previous)
+            activate.assert_called_once_with(self.root / "server", previous, "1.0.0")
+            self.assertEqual(launch.call_args.kwargs["env"]["BOMCAD_HOSTED_OWNER"], rehearse.OWNER)
+            request.assert_called_once_with("/status")
+
+    def test_owner_export_requires_a_local_destination(self):
+        with (
+            patch.object(rehearse.subprocess, "Popen") as launch,
+            patch.object(rehearse.Client, "request", return_value={"hosted": True}) as request,
+        ):
+            launch.return_value.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "wrong hosting mode"):
+                with rehearse.serve(self.root / "bomcad", self.root / "desktop", local=True):
+                    self.fail("Expected a local company")
+            self.assertNotIn("BOMCAD_HOSTED_OWNER", launch.call_args.kwargs["env"])
+            request.assert_called_once_with("/status")
 
     def test_reject_unverified_release_and_restore_over_live_data(self):
         archive = self.root / "server.tar.gz"

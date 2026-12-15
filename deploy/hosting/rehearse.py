@@ -55,19 +55,17 @@ class Client:
 
 
 @contextlib.contextmanager
-def serve(binary, data, *, hosted=False, local=False):
+def serve(binary, data, *, local=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env = workspace.server_env() if hosted else {"HOME": str(Path.home()), "PATH": os.environ["PATH"]}
+    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"]} if local else workspace.server_env()
     if os.name == "nt":
         for key in ("SystemRoot", "TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "APPDATA"):
             if key in os.environ:
                 env[key] = os.environ[key]
     if local:
         env["BOMCAD_LOOPBACK_TOKEN"] = secrets.token_hex(32)
-    elif not hosted:
-        env["BOMCAD_AUTH_MODE"] = "multi_user"
     child = subprocess.Popen([binary, "serve", "--workspace", data, "--port", str(port)],
                              env=env, cwd=data.parent, stderr=subprocess.DEVNULL)
     try:
@@ -76,10 +74,14 @@ def serve(binary, data, *, hosted=False, local=False):
             if child.poll() is not None:
                 raise RuntimeError("Test server stopped")
             try:
-                user.request("/status")
+                status = user.request("/status")
+                if status.get("hosted", False) != (not local):
+                    raise RuntimeError("The test server started in the wrong hosting mode")
                 break
             except OSError:
                 time.sleep(.1)
+        else:
+            raise RuntimeError("Test server did not become ready")
         if local:
             user.request("/auth/loopback-exchange", {"token": env["BOMCAD_LOOPBACK_TOKEN"]})
         yield user, Client(port)
@@ -115,6 +117,27 @@ def add_blocked_order(user):
     })
 
 
+def seed_company(site, package):
+    version = workspace.run(package / "bomcad", "--version").split()[-1]
+    workspace.activate(site, package, version)
+    current = site / "current"
+    with serve(current / "app/bomcad", current / "data") as (owner, rep):
+        owner.request("/auth/register", registration(OWNER), reject=True)
+        link = workspace.invitation(current, OWNER, "orders")
+        assert "/?studio=orders#access=" in link
+        token = link.split("#access=")[1]
+        owner.request("/auth/register", registration(OWNER, token))
+        owner.request("/tenants/seed-sample", dict(slug="midwest", sample="enterprise_mfg"))
+        add_blocked_order(owner)
+        added = owner.request(COMPANY + "/members", dict(email=REP, display_name="Shari", role="sales"))
+        rep.request("/auth/register", registration(REP, added["invitation"]))
+        assert "midwest" in rep.login(REP)["tenants"]
+        initial = backlog(rep)
+        rep.request(COMPANY + "/backup", reject=True)
+        print("Two accounts, a sales role and a restricted export verified.", flush=True)
+        return initial
+
+
 def exercise(root, package, previous):
     repository = root / "offsite"
     os.environ.update(BOMCAD_DOMAIN="test.example.org", BOMCAD_HOSTED_OWNER=OWNER,
@@ -124,41 +147,21 @@ def exercise(root, package, previous):
     site = root / "server"
     site.mkdir()
     current = site / "current"
+    initial = seed_company(site, previous or package)
     version = workspace.run(package / "bomcad", "--version").split()[-1]
-    if previous:
-        legacy = site / "original"
-        legacy.mkdir()
-        current.symlink_to(legacy)
-        (legacy / "app").symlink_to(previous)
-    else:
-        workspace.activate(site, package, version)
-    with serve(current / "app/bomcad", current / "data", hosted=not previous) as (owner, rep):
-        if previous:
-            owner.request("/auth/register", registration(OWNER))
-        else:
-            owner.request("/auth/register", registration(OWNER), reject=True)
-            link = workspace.invitation(current, OWNER, "orders")
-            assert "/?studio=orders#access=" in link
-            token = link.split("#access=")[1]
-            owner.request("/auth/register", registration(OWNER, token))
-        owner.request("/tenants/seed-sample", dict(slug="midwest", sample="enterprise_mfg"))
-        add_blocked_order(owner)
-        member = dict(email=REP, display_name="Shari", role="sales")
-        if previous:
-            member["password"] = PASSWORD
-        added = owner.request(COMPANY + "/members", member)
-        if not previous:
-            rep.request("/auth/register", registration(REP, added["invitation"]))
-        assert "midwest" in rep.login(REP)["tenants"]
-        initial = backlog(rep)
-        rep.request(COMPANY + "/backup", reject=True)
-        print("Two accounts, a sales role and a restricted export verified.", flush=True)
+    activity = json.loads(workspace.hosted(current))
+    assert activity["first_day"] and activity["last_day"]
+    with contextlib.closing(sqlite3.connect(current / "data/.bomcad/auth.sqlite")) as db:
+        db.execute("""UPDATE hosted_company SET first_day=date('now','-7 days'),
+                      last_day=date('now','-1 day') WHERE id=1""")
+        db.commit()
+    history = json.loads(workspace.hosted(current))
 
     receipt = current / "data/.bomcad/tenants/midwest/attachments/rehearsal.txt"
     receipt.parent.mkdir(exist_ok=True)
     receipt.write_text("Sample receipt")
     original = current.resolve()
-    key = (current / "data/.bomcad/.vault_master.key").read_bytes()
+    original_inventory = workspace.inventory(current / "data")
     try:
         workspace.activate(site, package, "999.99.99")
     except ValueError as err:
@@ -169,19 +172,16 @@ def exercise(root, package, previous):
     print("Failed promotion left the old company in place.", flush=True)
     workspace.activate(site, package, version)
     assert receipt.read_text() == "Sample receipt"
-    assert (current / "data/.bomcad/.vault_master.key").read_bytes() == key
+    assert workspace.inventory(current / "data") == original_inventory
     snapshot = workspace.snapshot((current / "data").resolve())
     rescue = root / "clean-machine"
     rescue.mkdir()
     workspace.activate(rescue, package, version, snapshot)
     restored = rescue / "current"
-    assert bool(json.loads(workspace.hosted(restored))["last_day"]) == (not previous)
-    with contextlib.closing(sqlite3.connect(restored / "data/.bomcad/auth.sqlite")) as db:
-        db.execute("""UPDATE hosted_company SET first_day=date('now','-7 days'),
-                      last_day=date('now','-1 day') WHERE id=1""")
-        db.commit()
+    assert workspace.inventory(restored / "data") == original_inventory
     earlier = json.loads(workspace.hosted(restored))
-    with serve(restored / "app/bomcad", restored / "data", hosted=True) as (owner, rep):
+    assert earlier["first_day"] == history["first_day"] and earlier["last_day"] == history["last_day"]
+    with serve(restored / "app/bomcad", restored / "data") as (owner, rep):
         owner.request("/status")
         assert json.loads(workspace.hosted(restored)) == earlier
         rep.request("/auth/register", registration("unknown@example.org"), reject=True)
@@ -204,14 +204,17 @@ def exercise(root, package, previous):
     desktop = root / "desktop"
     with serve(package / "bomcad", desktop, local=True) as (user, _):
         user.request("/tenants", dict(slug="midwest", legal_name="Empty company"))
+        local = workspace.inventory(desktop)
         user.request(COMPANY + "/backups/restore", backup)
         assert "midwest" in user.request("/auth/me")["tenants"]
         assert backlog(user)["sales-orders"] == recovered["sales-orders"]
     after = workspace.inventory(desktop)
+    assert after["auth.sqlite"] == local["auth.sqlite"]
+    assert after["key"] == local["key"] and after["key"] != before["key"]
     db = "tenants/midwest/workspace.sqlite"
     assert before[db] == after[db] and after[db][0] > 0
     assert (desktop / ".bomcad/tenants/midwest/attachments/rehearsal.txt").read_text() == "Sample receipt"
-    print(f"Recovered the accounts, key and attachment. Local exit verified for {after[db][0]} events.")
+    print(f"Verified {after[db][0]} events and the attachment in the free app with its own accounts and key.")
     return recovered
 
 
