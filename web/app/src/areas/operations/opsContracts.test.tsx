@@ -482,6 +482,14 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
         clocks.set(work_order_id, action === "pause" ? "paused" : action === "complete_operation" ? "completed" : "running");
         return jsonResp({ ok: true, data: { recorded: true } });
       }
+      if (url.pathname.endsWith("/WO-501/costing")) {
+        return jsonResp({ ok: true, data: {
+          actual_material_cost: "41.25",
+          actual_total_labor_cost: "11.00",
+          scrap_cost: "7.25",
+          actual_total_cost: "52.25",
+        } });
+      }
       if (url.pathname.endsWith("/ops/scrap-remake")) {
         return jsonResp({ ok: true, data: { remake_queued: true } });
       }
@@ -513,6 +521,10 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
       .getByRole("group", { name: "Clock phase for WO-502" })
       .closest(".card") as HTMLElement;
 
+    await within(wo501Card).findByText("$52.25");
+    expect(wo501Card).toHaveTextContent("Mat $41.25 · Lab $11.00");
+    expect(wo502Card).toHaveTextContent("View job cost");
+    expect(requests.some(r => r.path.endsWith("/WO-502/costing"))).toBe(false);
     // 1. start_setup
     fireEvent.click(within(wo501Card).getByRole("button", { name: /^Setup$/i }));
     // 2. start_run

@@ -88,6 +88,20 @@ interface MesJob {
   quotedTotal?: string;
 }
 
+function jobCosts(job: MesJob, sheet?: Record<string, unknown>) {
+  const material = parseDecimal(String(sheet?.actual_material_cost ?? job.actualMaterial));
+  const labor = parseDecimal(String(sheet?.actual_total_labor_cost ?? job.actualLabor));
+  const overhead = parseDecimal(String(sheet?.actual_machine_overhead_cost ?? job.actualOverhead));
+  const outside = parseDecimal(String(sheet?.outside_processing_cost ?? job.actualOutside));
+  const scrap = parseDecimal(String(sheet?.scrap_cost ?? job.actualScrap));
+  const direct = material + labor + overhead + outside;
+  const total = parseDecimal(String(sheet?.actual_total_cost ?? (direct || scrap)));
+  const complete = parseDecimal(String(sheet?.qty_completed ?? job.goodQty));
+  const basis = complete || job.targetQty;
+  const unit = sheet?.actual_unit_cost ?? (basis ? total / basis : null);
+  return { material, labor, overhead, outside, scrap, total, unit, started: complete > 0 || total > 0 };
+}
+
 interface ComponentDraftRow {
   part_id: string;
   description: string;
@@ -816,14 +830,14 @@ export function ShopFloorMesView() {
     [jobs, selectedWo],
   );
 
-  const costingQuery = useQuery({
-    queryKey: ["wo-costing", activeTenant, selectedJob?.workOrderId ?? ""],
-    queryFn: () =>
-      bomcadApi.getWorkOrderCosting(activeTenant, selectedJob!.workOrderId, {
-        company: activeCompany,
-      }),
-    enabled: liveAuthenticated && Boolean(selectedJob?.workOrderId),
+  const costingFor = (id: string) => ({
+    queryKey: ["wo-costing", activeTenant, id, activeCompany],
+    queryFn: () => bomcadApi.getWorkOrderCosting(activeTenant, id, { company: activeCompany }),
     retry: false,
+  });
+  const costingQuery = useQuery({
+    ...costingFor(selectedJob?.workOrderId ?? ""),
+    enabled: liveAuthenticated && Boolean(selectedJob),
   });
 
   // Live availability inside Edit Components modal
@@ -2139,17 +2153,24 @@ export function ShopFloorMesView() {
     }
   };
 
-  const costingData = costingQuery.data as Record<string, unknown> | undefined;
+  const costingData = costingQuery.data;
+  const costs = selectedJob && (!isLiveServerConnected || costingData)
+    ? jobCosts(selectedJob, costingData)
+    : undefined;
   const woErr = workOrdersQuery.isError ? formatApiError(workOrdersQuery.error) : null;
+  const inspecting = React.useRef("");
 
-  const inspectJob = (job: MesJob) => {
-    const totalCost =
-      parseDecimal(job.actualLabor) +
-      parseDecimal(job.actualMaterial) +
-      parseDecimal(job.actualOverhead) +
-      parseDecimal(job.actualOutside);
+  useEffect(() => () => { inspecting.current = ""; }, [activeTenant, activeCompany]);
+
+  const inspectJob = async (job: MesJob) => {
     const displayStatus = getDisplayWoStatus(job);
+    inspecting.current = job.workOrderId;
     setSelectedWo(job.workOrderId);
+    const sheet = liveAuthenticated
+      ? await queryClient.fetchQuery(costingFor(job.workOrderId)).catch(() => undefined)
+      : undefined;
+    if (inspecting.current !== job.workOrderId) return;
+    const detail = !isLiveServerConnected || sheet ? jobCosts(job, sheet) : undefined;
     inspect({
       id: job.workOrderId,
       kind: "Work Order",
@@ -2195,10 +2216,13 @@ export function ShopFloorMesView() {
               label: "Good / Scrap / Target",
               value: `${job.goodQty} / ${job.scrapQty} / ${job.targetQty}`,
             },
-            { label: "Direct material", value: formatMoney(job.actualMaterial) },
-            { label: "Direct labor", value: formatMoney(job.actualLabor) },
-            { label: "Machine overhead", value: formatMoney(job.actualOverhead) },
-            { label: "Total actual WIP", value: formatMoney(totalCost) },
+            ...(detail ? [
+              { label: "Direct material", value: formatMoney(detail.material) },
+              { label: "Direct labor", value: formatMoney(detail.labor) },
+              { label: "Machine overhead", value: formatMoney(detail.overhead) },
+              { label: "Outside processing", value: formatMoney(detail.outside) },
+              { label: "Total job cost", value: formatMoney(detail.total) },
+            ] : [{ label: "Job cost", value: "Unavailable" }]),
           ],
         },
         ...(job.components.length > 0
@@ -2844,11 +2868,9 @@ export function ShopFloorMesView() {
       ) : (
         <div style={{ display: "grid", gap: "var(--gap-md)" }}>
           {jobs.map((job) => {
-            const totalCost =
-              parseDecimal(job.actualLabor) +
-              parseDecimal(job.actualMaterial) +
-              parseDecimal(job.actualOverhead) +
-              parseDecimal(job.actualOutside);
+            const cardCosts = isLiveServerConnected
+              ? selectedJob?.workOrderId === job.workOrderId ? costs : undefined
+              : jobCosts(job);
             const isClosedOrCancelled = isJobClosedOrCancelled(job);
             const statusBadge = getDisplayWoStatus(job);
             const rowMenu = buildRowActions(job);
@@ -2991,11 +3013,25 @@ export function ShopFloorMesView() {
                       </div>
                     </div>
                     <div>
-                      <div className="kpi-label">Actual WIP cost</div>
-                      <div className="money" style={{ fontWeight: 650 }}>{formatMoney(totalCost)}</div>
-                      <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                        Mat {formatMoney(job.actualMaterial)} · Lab {formatMoney(job.actualLabor)}
-                      </div>
+                      {cardCosts ? (
+                        <>
+                          <div className="kpi-label">Job cost</div>
+                          <div className="money" style={{ fontWeight: 650 }}>{formatMoney(cardCosts.total)}</div>
+                          <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                            Mat {formatMoney(cardCosts.material)} · Lab {formatMoney(cardCosts.labor)}
+                          </div>
+                        </>
+                      ) : (
+                        <button type="button" className="btn" onClick={(e) => {
+                          e.stopPropagation();
+                          inspecting.current = "";
+                          setSelectedWo(job.workOrderId);
+                          if (selectedJob?.workOrderId === job.workOrderId) void costingQuery.refetch();
+                        }}>
+                          {selectedJob?.workOrderId !== job.workOrderId ? "View job cost" :
+                            costingQuery.isFetching ? "Loading job cost…" : "Retry job cost"}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -3005,110 +3041,81 @@ export function ShopFloorMesView() {
         </div>
       )}
 
-      {selectedJob && (() => {
-        const actualMaterialVal = parseDecimal(String(costingData?.actual_material_cost ?? selectedJob.actualMaterial));
-        const actualLaborVal = parseDecimal(String(costingData?.actual_total_labor_cost ?? selectedJob.actualLabor));
-        const actualOverheadVal = parseDecimal(String(costingData?.actual_machine_overhead_cost ?? selectedJob.actualOverhead));
-        const actualOutsideVal = parseDecimal(String(costingData?.outside_processing_cost ?? selectedJob.actualOutside));
-        const actualScrapVal = parseDecimal(String(costingData?.scrap_cost ?? selectedJob.actualScrap));
-        const totalActualCostVal =
-          actualMaterialVal + actualLaborVal + actualOverheadVal + actualOutsideVal + actualScrapVal;
-        const qtyCompletedVal =
-          costingData?.qty_completed !== undefined && costingData?.qty_completed !== null
-            ? parseDecimal(String(costingData.qty_completed))
-            : selectedJob.goodQty;
-        const jobNotStarted = totalActualCostVal <= 0 && qtyCompletedVal <= 0;
-
-        return (
-          <section
-            data-testid="mes-job-costing-card"
-            style={{
-              marginTop: "var(--gap-sm)",
-              paddingTop: "var(--gap-md)",
-              borderTop: "1px solid var(--line-default)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-              <h2 className="card-title">
-                <span>
-                  Job costing · <span className="mono">{selectedJob.workOrderId}</span>
-                </span>
-              </h2>
+      {selectedJob && (
+        <section
+          data-testid="mes-job-costing-card"
+          style={{
+            marginTop: "var(--gap-sm)",
+            paddingTop: "var(--gap-md)",
+            borderTop: "1px solid var(--line-default)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+            <h2 className="card-title">
+              <span>
+                Job costing · <span className="mono">{selectedJob.workOrderId}</span>
+              </span>
+            </h2>
+          </div>
+          {!costs ? (
+            <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+              {costingQuery.isFetching ? "Loading job cost…" : "Job cost unavailable"}
             </div>
-            {isLiveServerConnected && costingQuery.isLoading ? (
-              <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-                Loading job costing for {selectedJob.workOrderId}…
-              </div>
-            ) : (
-              <div className="kpi-grid">
-                <div>
-                  <div className="kpi-label">Quoted revenue</div>
-                  <div className="money" style={{ fontWeight: 650 }}>
-                    {formatMoney(String(costingData?.quoted_revenue ?? selectedJob.quotedTotal ?? "0.00"))}
-                  </div>
-                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    {jobNotStarted ? (
-                      <>Gross margin: — (Not started)</>
-                    ) : costingData?.actual_gross_margin_pct !== undefined &&
-                      costingData?.actual_gross_margin_pct !== null ? (
-                      <>Gross margin: {String(costingData.actual_gross_margin_pct)}%</>
-                    ) : (
-                      <>Gross margin: —</>
-                    )}
-                  </div>
+          ) : (
+            <div className="kpi-grid">
+              <div>
+                <div className="kpi-label">Quoted revenue</div>
+                <div className="money" style={{ fontWeight: 650 }}>
+                  {formatMoney(String(costingData?.quoted_revenue ?? selectedJob.quotedTotal ?? "0.00"))}
                 </div>
-                <div>
-                  <div className="kpi-label">Net direct material</div>
-                  <div className="money" style={{ fontWeight: 650 }}>
-                    {formatMoney(actualMaterialVal)}
-                  </div>
-                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Remnant credit: {formatMoney(String(costingData?.remnant_credit_cost ?? "0.00"))}
-                  </div>
-                </div>
-                <div>
-                  <div className="kpi-label">Setup + Run labor</div>
-                  <div className="money" style={{ fontWeight: 650 }}>
-                    {formatMoney(actualLaborVal)}
-                  </div>
-                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Setup {String(costingData?.actual_setup_minutes ?? "0")}m · Run{" "}
-                    {String(costingData?.actual_run_minutes ?? "0")}m
-                  </div>
-                </div>
-                <div>
-                  <div className="kpi-label">Overhead · Subcontract · Scrap</div>
-                  <div className="money" style={{ fontWeight: 650 }}>
-                    {formatMoney(actualOverheadVal + actualOutsideVal + actualScrapVal)}
-                  </div>
-                  <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                    Unit cost:{" "}
-                    {selectedJob.goodQty <= 0 &&
-                    actualMaterialVal + actualLaborVal + actualOverheadVal + actualOutsideVal + actualScrapVal <= 0
-                      ? "—"
-                      : formatMoney(
-                          String(
-                            costingData?.actual_unit_cost ??
-                              (selectedJob.targetQty > 0
-                                ? (
-                                    (parseDecimal(selectedJob.actualMaterial) +
-                                      parseDecimal(selectedJob.actualLabor) +
-                                      parseDecimal(selectedJob.actualOverhead)) /
-                                    selectedJob.targetQty
-                                  ).toFixed(2)
-                                : "0.00"),
-                          ),
-                        )}
-                    {costingData?.effective_shop_rate_per_hr
-                      ? ` · ${formatMoney(String(costingData.effective_shop_rate_per_hr))}/hr`
-                      : ""}
-                  </div>
+                <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  {!costs.started ? (
+                    <>Gross margin: — (Not started)</>
+                  ) : costingData?.actual_gross_margin_pct !== undefined &&
+                    costingData?.actual_gross_margin_pct !== null ? (
+                    <>Gross margin: {String(costingData.actual_gross_margin_pct)}%</>
+                  ) : (
+                    <>Gross margin: —</>
+                  )}
                 </div>
               </div>
-            )}
-          </section>
-        );
-      })()}
+              <div>
+                <div className="kpi-label">Net direct material</div>
+                <div className="money" style={{ fontWeight: 650 }}>
+                  {formatMoney(costs.material)}
+                </div>
+                <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  Remnant credit: {formatMoney(String(costingData?.remnant_credit_cost ?? "0.00"))}
+                </div>
+              </div>
+              <div>
+                <div className="kpi-label">Setup + Run labor</div>
+                <div className="money" style={{ fontWeight: 650 }}>
+                  {formatMoney(costs.labor)}
+                </div>
+                <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  Setup {String(costingData?.actual_setup_minutes ?? "0")}m · Run{" "}
+                  {String(costingData?.actual_run_minutes ?? "0")}m
+                </div>
+              </div>
+              <div>
+                <div className="kpi-label">Overhead · Outside processing</div>
+                <div className="money" style={{ fontWeight: 650 }}>
+                  {formatMoney(costs.overhead + costs.outside)}
+                </div>
+                <div className="num" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                  Unit cost:{" "}
+                  {costs.started && costs.unit != null ? formatMoney(String(costs.unit)) : "—"}
+                  {costs.scrap > 0 && ` · Scrap ${formatMoney(costs.scrap)}`}
+                  {costingData?.effective_shop_rate_per_hr
+                    ? ` · ${formatMoney(String(costingData.effective_shop_rate_per_hr))}/hr`
+                    : ""}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Shared part datalist */}
       <datalist id="mes-part-options">
