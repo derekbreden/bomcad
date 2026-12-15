@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import * as format from "../../lib/format";
 import { jsonResp, renderLive } from "../../test/liveView";
+import type { SalesOrderLineRecord, ShipSalesOrderRequest } from "../../types/domain";
 import { SalesAtpModal } from "./SalesAtpModal";
 import { SalesCpqView } from "./SalesCpqView";
 
@@ -397,20 +398,21 @@ it("distinguishes scheduled supply from stock on hand while retaining the open e
   expect(screen.queryByTestId("so-action-ship")).toBeNull();
 });
 
-it("ships from the chosen warehouse lot and never selects it on the operator’s behalf", async () => {
+async function openShipment(lines: Partial<SalesOrderLineRecord>[] = [{}]) {
   const order = {
     id: "SO1", customer_id: "C1", plant_id: "P100", currency: "USD",
     status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
-    lines: [{
-      line_no: 1, item_id: "VALVE", description: "Valve", qty_ordered: "14", qty_shipped: "0", unit: "ea", unit_price: "590",
-    }],
+    lines: lines.map((line, index) => ({
+      line_no: index + 1, item_id: "VALVE", description: "Valve", qty_ordered: "14",
+      qty_shipped: "0", unit: "ea", unit_price: "590", ...line,
+    })),
   };
   const status = { can_ship: true, error_count: 0, warning_count: 0 };
   const stock = {
     plant: "P100", storage_location: "WH-MKE", part_id: "VALVE", bucket: { kind: "unrestricted" },
     lot_id: "LOT-VLV-2601", available: "14",
   };
-  const posted: unknown[] = [];
+  const posted: ShipSalesOrderRequest[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const path = new URL(String(input), "http://localhost").pathname;
     if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
@@ -423,6 +425,9 @@ it("ships from the chosen warehouse lot and never selects it on the operator’s
         stock,
         { ...stock, plant: "P200", lot_id: "OTHER-PLANT" },
         { ...stock, part_id: "PUMP", lot_id: "OTHER-PART" },
+        { ...stock, part_id: "PUMP", storage_location: "ANNEX", lot_id: "LOT-PUMP", available: "20" },
+        { ...stock, plant: "P200", storage_location: "ANNEX", lot_id: "LOT-P200", available: "20" },
+        { ...stock, storage_location: "ANNEX", bucket: { kind: "project_q_stock", wbs_id: "P2" }, lot_id: "LOT-P2" },
         { ...stock, bucket: { kind: "quarantine" }, lot_id: "HELD" },
         { ...stock, bucket: { kind: "project_q_stock", wbs_id: "P1" }, lot_id: "PROJECT" },
         { ...stock, lot_id: "RESERVED", available: "0" },
@@ -431,7 +436,7 @@ it("ships from the chosen warehouse lot and never selects it on the operator’s
       ],
     });
     if (path.endsWith("/ship")) {
-      posted.push(JSON.parse(String(init?.body)).lines);
+      posted.push(JSON.parse(String(init?.body)));
       return ok({});
     }
     return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
@@ -441,10 +446,20 @@ it("ships from the chosen warehouse lot and never selects it on the operator’s
   });
   fireEvent.click(await screen.findByTestId("so-mobile-card-SO1"));
   fireEvent.click(await screen.findByTestId("so-action-ship"));
-  const lot = await screen.findByLabelText(/Lot for line 1/);
+  await screen.findByLabelText(/Lot for line 1/);
+  return posted;
+}
+
+it("ships from the chosen warehouse lot and never selects it on the operator’s behalf", async () => {
+  const posted = await openShipment();
+  const drawer = within(screen.getByTestId("ship-sales-order-drawer"));
+  expect(drawer.queryByLabelText(/Default Storage Location/i)).toBeNull();
+  expect(drawer.getAllByRole("combobox")).toHaveLength(2);
+  const line = within(drawer.getByRole("region", { name: "Line 1 · VALVE" }));
+  const lot = line.getByLabelText(/Lot for line 1/);
   expect(lot).toHaveValue("");
   expect(within(lot).getAllByRole("option").map((o) => o.textContent)).toEqual([
-    "Choose a lot", "LOT-VLV-2601 · 14 ea available",
+    "Choose a lot", "LOT-VLV-2601 · 14 ea",
   ]);
   fireEvent.click(screen.getByTestId("ship-so-submit-btn"));
   expect(screen.getByTestId("ship-order-error-banner")).toHaveTextContent("Choose a lot for VALVE on line 1");
@@ -455,15 +470,66 @@ it("ships from the chosen warehouse lot and never selects it on the operator’s
   expect(lot).toHaveValue("");
   expect(lot).toHaveTextContent("LOT-A");
   expect(lot).not.toHaveTextContent("LOT-VLV-2601");
-  const quantity = within(screen.getByTestId("ship-sales-order-drawer")).getByRole("spinbutton");
+  const quantity = line.getByRole("spinbutton");
   fireEvent.change(quantity, { target: { value: "3" } });
-  expect(lot).toHaveTextContent("No lot · 3 ea available");
+  expect(lot).toHaveTextContent("No lot · 3 ea");
   fireEvent.change(warehouse, { target: { value: "WH-MKE" } });
   expect(lot).toHaveValue("");
   fireEvent.change(quantity, { target: { value: "14" } });
   fireEvent.change(lot, { target: { value: "LOT-VLV-2601" } });
   fireEvent.click(screen.getByTestId("ship-so-submit-btn"));
-  await waitFor(() => expect(posted).toEqual([[
+  await waitFor(() => expect(posted).toHaveLength(1));
+  expect(posted[0].storage_location).toBe("WH-MKE");
+  expect(posted[0].lines).toEqual([
     { line_no: 1, storage_location: "WH-MKE", quantity_shipped: "14", lot_id: "LOT-VLV-2601" },
-  ]]));
+  ]);
+});
+
+it("applies a warehouse to eligible lines at its plant and clears only their lot choices", async () => {
+  const posted = await openShipment([
+    {},
+    { item_id: "PUMP", description: "Pump", qty_ordered: "8", qty_shipped: "2" },
+    { configuration_json: { fulfillment_plant_id: "P200" } },
+    { wbs_id: "P2" },
+  ]);
+  const lot = (n: number) => screen.getByLabelText(`Lot for line ${n}`);
+  const warehouse = (n: number) => screen.getByTestId(`ship-line-sloc-${n}`);
+  const qty = (n: number) => screen.getByLabelText(`Ship now for line ${n} (ea)`);
+  expect(screen.getByTestId("ship-mixed-plant-banner")).toBeVisible();
+  expect(screen.getByTestId("ship-line-plant-3")).toHaveTextContent("P200");
+  expect(screen.getByTestId("ship-line-plant-4")).toHaveTextContent("Project P2");
+  expect(lot(4)).not.toHaveTextContent("LOT-A");
+  expect(qty(2)).toHaveValue(6);
+  ["LOT-VLV-2601", "LOT-PUMP", "LOT-P200", "LOT-P2"].forEach((value, index) => {
+    fireEvent.change(lot(index + 1), { target: { value } });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Use WH-MKE for line 2" }));
+  expect(warehouse(2)).toHaveValue("WH-MKE");
+  expect(lot(2)).toHaveValue("");
+  expect(lot(1)).toHaveValue("LOT-VLV-2601");
+  expect(warehouse(3)).toHaveValue("ANNEX");
+  expect(lot(3)).toHaveValue("LOT-P200");
+  expect(warehouse(4)).toHaveValue("ANNEX");
+  expect(lot(4)).toHaveValue("LOT-P2");
+  fireEvent.change(lot(2), { target: { value: "OTHER-PART" } });
+  fireEvent.change(qty(1), { target: { value: "0" } });
+  fireEvent.change(qty(3), { target: { value: "3" } });
+  fireEvent.click(screen.getByTestId("ship-so-submit-btn"));
+  await waitFor(() => expect(posted).toHaveLength(1));
+  expect(posted[0]).not.toHaveProperty("storage_location");
+  expect(posted[0].lines).toEqual([
+    { line_no: 2, storage_location: "WH-MKE", quantity_shipped: "6", lot_id: "OTHER-PART" },
+    { line_no: 3, storage_location: "ANNEX", quantity_shipped: "3", lot_id: "LOT-P200" },
+    { line_no: 4, storage_location: "ANNEX", quantity_shipped: "14", lot_id: "LOT-P2" },
+  ]);
+});
+
+it("uses the warehouse of the lines actually shipping even when the first line is skipped", async () => {
+  const posted = await openShipment([{}, { qty_ordered: "3" }]);
+  fireEvent.change(screen.getByLabelText(/Ship now for line 1/), { target: { value: "0" } });
+  fireEvent.change(screen.getByTestId("ship-line-sloc-2"), { target: { value: "ANNEX" } });
+  fireEvent.click(screen.getByTestId("ship-so-submit-btn"));
+  await waitFor(() => expect(posted).toHaveLength(1));
+  expect(posted[0].storage_location).toBe("ANNEX");
+  expect(posted[0].lines).toEqual([{ line_no: 2, storage_location: "ANNEX", quantity_shipped: "3" }]);
 });
