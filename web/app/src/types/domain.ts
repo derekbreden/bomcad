@@ -2364,6 +2364,7 @@ export interface JournalEntryView {
   total_debit: string;
   total_credit: string;
   account_delta?: string;
+  cleared_on?: string;
   running_balance?: string;
   lines: JournalEntryLineView[];
 }
@@ -2758,6 +2759,7 @@ export interface PaperReconcileEntryDto {
   description: string;
   amount: string;
   cleared: boolean;
+  bank_match?: boolean;
 }
 
 export interface PaperReconcileStatusReport {
