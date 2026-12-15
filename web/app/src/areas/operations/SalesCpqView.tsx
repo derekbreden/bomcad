@@ -1,3 +1,4 @@
+import { SalesOrderPrint } from "./SalesOrderPrint";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -387,8 +388,7 @@ interface ConfiguratorComponentAtpView {
     part_id: string;
     description: string;
     required_qty: string;
-    best_plant_id?: string | null;
-    total_available: string;
+    available_at_plant: string;
     shortage_qty: string;
     item_lead_time_days: number;
     component_ready: boolean;
@@ -2299,36 +2299,72 @@ export function SalesCpqView() {
     setShipSloc((prev) => (!prev.trim() || (prev === "MAIN" && headerPreferred !== "MAIN") ? headerPreferred : prev));
   }, [shipOrderTarget, defaultWarehouseForLine]);
 
-  const scheduledWoSupplyForLine = (
-    orderId: string,
-    itemId: string,
-    plantId: string | undefined,
-    dueByIso: string | undefined,
-  ): { qty: number; orders: Array<{ id: string; qty: number; dueDate: string }> } => {
-    const items = openWorkOrdersQuery.data?.items ?? [];
-    const orders: Array<{ id: string; qty: number; dueDate: string }> = [];
-    let total = 0;
-    for (const entry of items) {
+  const supplyForOrder = (order: ExtendedSalesOrderRecord, diagnostics?: SalesOrderLineAvailability[]) => {
+    const receipts = (openWorkOrdersQuery.data?.items ?? []).flatMap((entry) => {
       const data = (entry.data ?? {}) as Record<string, unknown>;
-      const woItem = String(data.item_id ?? data.part_id ?? "");
-      if (woItem !== itemId) continue;
       const status = String(data.status ?? "").toLowerCase();
-      if (status !== "released" && status !== "in_progress") continue;
-      if (data.sales_order_id && data.sales_order_id !== orderId) continue;
-      const woPlant = String(data.plant_id ?? data.plant ?? "");
-      if (plantId && woPlant && woPlant !== plantId) continue;
-      const dueDate = String(data.due_date ?? data.scheduled_end ?? "");
-      if (!dueDate || (dueByIso && dueDate > dueByIso)) continue;
-      const ordered = parseDecimal(String(data.qty_ordered ?? data.quantity ?? "0"));
-      const completed = parseDecimal(String(data.qty_completed ?? "0"));
-      const rem = Math.max(0, ordered - completed);
-      if (rem > 0) {
-        total += rem;
-        orders.push({ id: String(data.id ?? entry.id), qty: rem, dueDate });
+      if (status !== "released" && status !== "in_progress") return [];
+      if (data.sales_order_id && data.sales_order_id !== order.id) return [];
+      const dueDate = String(data.due_date ?? data.scheduled_end ?? "").slice(0, 10);
+      const remaining = parseDecimal(String(data.qty_ordered ?? data.quantity ?? "0"))
+        - parseDecimal(String(data.qty_completed ?? "0"));
+      return dueDate && remaining > 0 ? [{
+        id: String(data.id ?? entry.id), dueDate, remaining,
+        item: String(data.item_id ?? data.part_id ?? ""),
+        plant: String(data.plant_id ?? data.plant ?? ""),
+      }] : [];
+    }).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    const stock = new Map<string, number>();
+    const supply = new Map<number, {
+      available: number; qty: number; short: number; orders: Array<{ id: string; qty: number; dueDate: string }>;
+    }>();
+    // Match the shipping check's line priority. Each receipt has one balance across the order.
+    for (const line of [...order.lines].sort((a, b) => a.line_no - b.line_no)) {
+      const plant = resolveLineFulfillmentPlant(line, order.plant_id);
+      const key = `${plant || "*"}::${line.item_id}`;
+      const due = line.requested_date || order.requested_date;
+      const check = diagnostics?.find((d) => d.line_no === line.line_no);
+      const open = Math.max(0, parseDecimal(line.qty_ordered) - parseDecimal(line.qty_shipped ?? "0"));
+      const available = check ? parseDecimal(check.available)
+        : stock.get(key) ?? unrestrictedAvailByPlantPart.get(key) ?? 0;
+      stock.set(key, Math.max(0, available - open));
+      let short = check ? parseDecimal(check.shortfall) : Math.max(0, open - available);
+      let qty = 0;
+      const orders = [];
+      for (const receipt of receipts) {
+        if (short <= 0) break;
+        if (receipt.remaining <= 0 || receipt.item !== line.item_id || receipt.plant !== plant
+          || (due && receipt.dueDate > due)) continue;
+        const assigned = Math.min(receipt.remaining, short);
+        receipt.remaining -= assigned;
+        short -= assigned;
+        qty += assigned;
+        orders.push({ id: receipt.id, qty: assigned, dueDate: receipt.dueDate });
       }
+      supply.set(line.line_no, { available, qty, short, orders });
     }
-    orders.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-    return { qty: total, orders };
+    return supply;
+  };
+
+  const checkOrderStock = (order: ExtendedSalesOrderRecord, selected?: ExtendedSalesOrderRecord["lines"][number]) => {
+    const line = selected ?? order.lines[0];
+    const plant = resolveLineFulfillmentPlant(line, order.plant_id);
+    const demand = order.lines.filter((l) => l.item_id === line?.item_id &&
+      (!selected || l.line_no <= selected.line_no) && resolveLineFulfillmentPlant(l, order.plant_id) === plant &&
+      parseDecimal(l.qty_ordered) > parseDecimal(l.qty_shipped ?? "0"));
+    const qty = demand.reduce((sum, l) => sum + parseDecimal(l.qty_ordered) - parseDecimal(l.qty_shipped ?? "0"), 0);
+    setAtpInitial(line ? {
+      partId: line.item_id,
+      description: demand.length > 1
+        ? `${order.id} · open quantity on lines ${demand.map((l) => l.line_no).join(", ")}`
+        : line.description,
+      requestedPlant: plant,
+      qtyRequested: String(qty),
+      requestedDate: selected?.requested_date || (selected ? order.requested_date :
+        demand.map((l) => l.requested_date || order.requested_date).sort().at(-1)) || order.requested_date,
+      salesOrderId: order.id,
+    } : null);
+    setAtpModalOpen(true);
   };
 
   const readinessSummaryQuery = useQuery({
@@ -2644,23 +2680,7 @@ export function SalesCpqView() {
     let netShortLines = 0;
     let totalNetShortQty = 0;
     if (!closed && stockLedgerQuery.data && Array.isArray(ord.lines)) {
-      for (const line of ord.lines) {
-        const orderedQty = parseDecimal(line.qty_ordered);
-        const shippedQty = parseDecimal(line.qty_shipped ?? "0");
-        const openQty = Math.max(0, orderedQty - shippedQty);
-        if (openQty <= 0) continue;
-        const linePlant = resolveLineFulfillmentPlant(line, ord.plant_id);
-        const availAtPlant =
-          unrestrictedAvailByPlantPart.get(`${linePlant}::${line.item_id}`) ??
-          unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
-          0;
-        const woQty = scheduledWoSupplyForLine(
-          ord.id,
-          line.item_id,
-          linePlant,
-          line.requested_date || ord.requested_date || undefined,
-        ).qty;
-        const netShort = Math.max(0, openQty - availAtPlant - woQty);
+      for (const { short: netShort } of supplyForOrder(ord).values()) {
         if (netShort > 0) {
           netShortLines += 1;
           totalNetShortQty += netShort;
@@ -3148,7 +3168,7 @@ export function SalesCpqView() {
                   { label: "On Hand", value: `${avail.on_hand} ${avail.unit.toUpperCase()}`, mono: true },
                   { label: "Available to Ship", value: `${avail.available} ${avail.unit.toUpperCase()}`, mono: true },
                   {
-                    label: "Shortfall",
+                    label: "Short now",
                     value: `${avail.shortfall} ${avail.unit.toUpperCase()}`,
                     mono: true,
                     tone: parseDecimal(avail.shortfall) > 0 ? ("red" as const) : ("green" as const),
@@ -4005,16 +4025,8 @@ export function SalesCpqView() {
     setRescueReason("");
     const ordered = Math.max(1, parseDecimal(line.qty_ordered));
     const openQty = Math.max(1, ordered - shipped);
-    const linePlantOverride = resolveLineFulfillmentPlant(line, order.plant_id);
-    const diagAvail =
-      activeDiagnostics?.order?.id === order.id
-        ? activeDiagnostics.line_availability?.find((a) => a.line_no === line.line_no)
-        : undefined;
-    const availQty = diagAvail
-      ? parseDecimal(diagAvail.available)
-      : (unrestrictedAvailByPlantPart.get(`${linePlantOverride}::${line.item_id}`) ??
-        unrestrictedAvailByPlantPart.get(`*::${line.item_id}`) ??
-        0);
+    const availQty = supplyForOrder(order, activeDiagnostics?.order?.id === order.id
+      ? activeDiagnostics.line_availability : undefined).get(line.line_no)?.available ?? 0;
     const maxShipNow =
       openQty > 1 ? (Number.isInteger(openQty) ? openQty - 1 : Math.floor(openQty)) : 1;
     const defaultShipNow =
@@ -4029,7 +4041,7 @@ export function SalesCpqView() {
     setRescueSwapItemId("");
     setRescueSwapPrice(mode === "swap" ? "" : line.unit_price || "");
     setRescueSwapDesc("");
-    setRescuePlantId(linePlantOverride || livePlants[0]?.data?.plant_id || "MAIN");
+    setRescuePlantId(resolveLineFulfillmentPlant(line, order.plant_id) || livePlants[0]?.data?.plant_id || "MAIN");
     setRescueReconfigQty(line.qty_ordered);
 
     if (mode === "reconfigure") {
@@ -4115,7 +4127,7 @@ export function SalesCpqView() {
         pushToast({
           tone: "ok",
           title: childId ? `Split line ${line.line_no} into backorder ${childId}` : `Split line ${line.line_no} on ${order.id}`,
-          detail: `Ship-now quantity set to ${rescueShipNowQty}.`,
+          detail: `First line quantity set to ${rescueShipNowQty}.`,
         });
       } else if (mode === "swap") {
         if (!rescueSwapItemId.trim()) {
@@ -5618,22 +5630,11 @@ export function SalesCpqView() {
               style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
               data-testid="sales-tab-atp"
               onClick={() => {
-                setAtpInitial(
-                  activeSelectedOrder?.lines?.[0]
-                    ? {
-                        partId: activeSelectedOrder.lines[0].item_id,
-                        description: activeSelectedOrder.lines[0].description,
-                        requestedPlant: resolveLineFulfillmentPlant(
-                          activeSelectedOrder.lines[0],
-                          activeSelectedOrder.plant_id,
-                        ),
-                        qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
-                        requestedDate: activeSelectedOrder.requested_date,
-                        salesOrderId: activeSelectedOrder.id,
-                      }
-                    : null,
-                );
-                setAtpModalOpen(true);
+                if (activeSelectedOrder) checkOrderStock(activeSelectedOrder);
+                else {
+                  setAtpInitial(null);
+                  setAtpModalOpen(true);
+                }
               }}
             >
               <Calendar size={12} />
@@ -5650,6 +5651,22 @@ export function SalesCpqView() {
               <Tag size={12} />
               <span>Price Lists</span>
             </button>
+            {subtab === "orders" && filteredOrderEntries.length > 0 && !orderDrawerOpen && (
+              <SalesOrderPrint
+                company={activeTenantObj?.legal_name || activeCompany}
+                orders={() => filteredOrderEntries.map((entry) => {
+                  const ord = entry.data;
+                  return {
+                    order: ord.id,
+                    customer: resolveCustomerName(ord.customer_id, ord),
+                    date: formatShortDate(ord.requested_date),
+                    status: classifyOrderRow(entry).blocked ? "Blocked" : humanOrderStatus(ord.status).label,
+                    amount: computeOrderTotal(ord),
+                    currency: ord.currency || "USD",
+                  };
+                })}
+              />
+            )}
             {subtab === "orders" && isLiveServerConnected && openOrders.length > 0 && (
               <button
                 type="button"
@@ -6237,18 +6254,7 @@ export function SalesCpqView() {
                                 },
                                 {
                                   label: "Check availability",
-                                  onClick: () => {
-                                    const firstLine = ord.lines?.[0];
-                                    setAtpInitial({
-                                      partId: firstLine?.item_id ?? "",
-                                      description: firstLine?.description,
-                                      requestedPlant: resolveLineFulfillmentPlant(firstLine, ord.plant_id),
-                                      qtyRequested: firstLine?.qty_ordered ?? "1",
-                                      requestedDate: firstLine?.requested_date || ord.requested_date,
-                                      salesOrderId: ord.id,
-                                    });
-                                    setAtpModalOpen(true);
-                                  },
+                                  onClick: () => checkOrderStock(ord),
                                 },
                                 ...(caps.can_write_sales && !cls.closed
                                   ? [
@@ -6539,6 +6545,7 @@ export function SalesCpqView() {
             const statusMeta = humanOrderStatus(activeSelectedOrder.status);
             const shipClosed = isOrderClosedStatus(activeSelectedOrder.status);
             const isPartiallyShippedOrder = isOrderPartiallyShipped(activeSelectedOrder);
+            const lineSupply = supplyForOrder(activeSelectedOrder, activeDiagnostics?.line_availability);
             const rawBlockers = (activeDiagnostics?.blockers ?? []) as ExtendedSalesOrderBlocker[];
             const blockers: ExtendedSalesOrderBlocker[] = rawBlockers.map((b) => {
               const c = b.code.toUpperCase();
@@ -6550,15 +6557,16 @@ export function SalesCpqView() {
               if (!line || !available) return b;
               const plant = resolveLineFulfillmentPlant(line, activeSelectedOrder.plant_id);
               const due = line.requested_date || activeSelectedOrder.requested_date;
-              const supply = scheduledWoSupplyForLine(activeSelectedOrder.id, line.item_id, plant, due);
-              if (supply.qty <= 0) return b;
-              const short = Math.max(0, parseDecimal(available.shortfall) - supply.qty);
+              const supply = lineSupply.get(line.line_no);
+              if (!supply || !openWorkOrdersQuery.data) return b;
+              const { short } = supply;
               const refs = supply.orders.map((w) => `${w.id} due ${formatShortDate(w.dueDate)}`).join(", ");
+              const incoming = supply.qty ? ` and ${supply.qty} in production (${refs})` : "";
               const deadline = due ? ` by ${formatShortDate(due)}` : "";
               return {
                 ...b,
                 title: short ? `${line.item_id} · ${short} ${line.unit} short${deadline}` : `Waiting on ${line.item_id}`,
-                detail: `Line ${line.line_no} needs ${available.qty_open} ${line.unit}${deadline}. ${plant} has ${available.available} available and ${supply.qty} in production (${refs}).`,
+                detail: `Line ${line.line_no} needs ${available.qty_open} ${line.unit}${deadline}. ${plant} has ${available.available} available now${incoming}.`,
                 suggested_action: short
                   ? `Can Operations source the remaining ${short} ${line.unit}${deadline} or confirm a later ship date?`
                   : "Confirm the production date before promising shipment.",
@@ -6772,35 +6780,14 @@ export function SalesCpqView() {
                 primaryBlockerCode === "STOCK_SHORTAGE" ||
                 primaryBlockerCode === "STOCK_PARTIAL_SHORTAGE"
               ) {
-                const matchedLine = (activeSelectedOrder.lines ?? []).find(
-                  (l) => l.item_id === primaryErrorBlocker?.target_id,
-                );
-                const matchedAvail = activeDiagnostics?.line_availability?.find(
-                  (a) => a.item_id === (matchedLine?.item_id ?? primaryErrorBlocker?.target_id),
-                );
+                const lineNo = Number(/\bLine\s+(\d+)\b/i.exec(primaryErrorBlocker?.detail ?? "")?.[1]);
+                const matchedLine = activeSelectedOrder.lines.find((l) => l.line_no === lineNo) ??
+                  activeSelectedOrder.lines.find((l) => l.item_id === primaryErrorBlocker?.target_id);
                 return {
                   kind: "atp",
                   label: "Check availability",
                   testId: "so-action-next-step",
-                  onClick: () => {
-                    setAtpInitial({
-                      partId:
-                        matchedLine?.item_id ||
-                        primaryErrorBlocker?.target_id ||
-                        activeSelectedOrder.lines?.[0]?.item_id ||
-                        "",
-                      description: matchedLine?.description,
-                      requestedPlant: resolveLineFulfillmentPlant(
-                        matchedLine,
-                        activeSelectedOrder.plant_id,
-                      ),
-                      qtyRequested: matchedAvail?.qty_open || matchedLine?.qty_ordered || "1",
-                      requestedDate:
-                        matchedLine?.requested_date || activeSelectedOrder.requested_date,
-                      salesOrderId: activeSelectedOrder.id,
-                    });
-                    setAtpModalOpen(true);
-                  },
+                  onClick: () => checkOrderStock(activeSelectedOrder, matchedLine),
                 };
               }
               if (
@@ -7455,39 +7442,9 @@ export function SalesCpqView() {
                                       };
                                     }
                                     if (isStockBlocker) {
-                                      const matchedLine = stockLineForBlocker;
-                                      const matchedAvail =
-                                        stockAvailForBlocker ??
-                                        activeDiagnostics.line_availability.find(
-                                          (a) =>
-                                            a.item_id ===
-                                            (matchedLine?.item_id ?? blocker.target_id),
-                                        );
                                       return {
                                         label: "Check other plants →",
-                                        run: () => {
-                                          setAtpInitial({
-                                            partId:
-                                              matchedLine?.item_id ||
-                                              blocker.target_id ||
-                                              activeSelectedOrder.lines?.[0]?.item_id ||
-                                              "",
-                                            description: matchedLine?.description,
-                                            requestedPlant: resolveLineFulfillmentPlant(
-                                              matchedLine,
-                                              activeSelectedOrder.plant_id,
-                                            ),
-                                            qtyRequested:
-                                              matchedAvail?.qty_open ||
-                                              matchedLine?.qty_ordered ||
-                                              "1",
-                                            requestedDate:
-                                              matchedLine?.requested_date ||
-                                              activeSelectedOrder.requested_date,
-                                            salesOrderId: activeSelectedOrder.id,
-                                          });
-                                          setAtpModalOpen(true);
-                                        },
+                                        run: () => checkOrderStock(activeSelectedOrder, stockLineForBlocker),
                                       };
                                     }
                                     if (
@@ -7762,26 +7719,14 @@ export function SalesCpqView() {
                               );
                               const ext =
                                 parseDecimal(line.qty_ordered) * parseDecimal(line.unit_price);
-                              const woSupply = scheduledWoSupplyForLine(
-                                activeSelectedOrder.id,
-                                line.item_id,
-                                linePlant,
-                                line.requested_date || activeSelectedOrder.requested_date || undefined,
-                              );
-                              const rawShortfall = parseDecimal(avail?.shortfall ?? "0");
-                              const netShortfall =
-                                woSupply.qty > 0
-                                  ? Math.max(0, rawShortfall - woSupply.qty)
-                                  : rawShortfall;
+                              const woSupply = lineSupply.get(line.line_no)!;
+                              const netShortfall = woSupply.short;
                               const stockStatus = avail?.status;
                               const isConfiguredMto = Boolean(
                                 line.is_configured_mto || line.configured_sku,
                               );
                               const mtoKey = `${activeSelectedOrder.id}:${line.line_no}`;
                               const isReleasingMto = releasingMtoLineKey === mtoKey;
-                              const firstWoDue = woSupply.orders[0]?.dueDate
-                                ? formatShortDate(woSupply.orders[0].dueDate)
-                                : "";
                               const lineShippedQty = parseDecimal(line.qty_shipped ?? "0");
                               const lineOrderedQty = parseDecimal(line.qty_ordered ?? "0");
                               const isPartiallyShippedLine = lineShippedQty > 0;
@@ -7847,17 +7792,16 @@ export function SalesCpqView() {
                                     >
                                       <span className="dot" />
                                       <span>
-                                        {avail
-                                          ? stockStatus === "available"
-                                            ? `${avail.available} available`
-                                            : netShortfall > 0 ? `Short ${netShortfall}` : "Expected"
-                                          : "Not checked"}
+                                        {avail ? `${avail.available} available now` : "Not checked"}
                                       </span>
                                     </span>
-                                    {woSupply.qty > 0 && (
-                                      <div className="cell-muted num" style={{ fontSize: 11, marginTop: 1 }}>
-                                        {woSupply.qty} in prod{firstWoDue ? ` · ${firstWoDue}` : ""}
+                                    {woSupply.orders.map((w) => (
+                                      <div key={w.id} className="cell-muted num" style={{ fontSize: 11, marginTop: 1 }}>
+                                        {w.qty} due {formatShortDate(w.dueDate)}
                                       </div>
+                                    ))}
+                                    {avail && netShortfall > 0 && (
+                                      <div className="num">{netShortfall} short by {formatShortDate(line.requested_date || activeSelectedOrder.requested_date)}</div>
                                     )}
                                   </td>
                                   <td data-label="Amount" className="r num money" style={{ fontSize: "12.5px" }}>
@@ -7869,19 +7813,7 @@ export function SalesCpqView() {
                                         {
                                           label: "Check availability",
                                           testId: `so-line-atp-${line.line_no}`,
-                                          onClick: () => {
-                                            setAtpInitial({
-                                              partId: line.item_id,
-                                              description: line.description,
-                                              requestedPlant: linePlant,
-                                              qtyRequested: avail?.qty_open || line.qty_ordered,
-                                              requestedDate:
-                                                line.requested_date ||
-                                                activeSelectedOrder.requested_date,
-                                              salesOrderId: activeSelectedOrder.id,
-                                            });
-                                            setAtpModalOpen(true);
-                                          },
+                                          onClick: () => checkOrderStock(activeSelectedOrder, line),
                                         },
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&
@@ -9769,10 +9701,11 @@ export function SalesCpqView() {
                                               key={opt}
                                               type="button"
                                               aria-pressed={isPicked}
+                                              disabled={Boolean(pruned) && !isPicked}
                                               data-testid={`cfg-pill-${ch.name}-${opt}`}
                                               title={
                                                 pruned
-                                                  ? `Unavailable (${pruned.ruleId}): ${pruned.reason}`
+                                                  ? pruned.reason
                                                   : `Select ${opt}`
                                               }
                                               onClick={() =>
@@ -9824,8 +9757,8 @@ export function SalesCpqView() {
                                         {ch.enumOptions.map((opt) => {
                                           const pruned = prunedMap?.get(opt);
                                           return (
-                                            <option key={opt} value={opt}>
-                                              {pruned ? `${opt} (Incompatible — ${pruned.ruleId})` : opt}
+                                            <option key={opt} value={opt} disabled={Boolean(pruned)}>
+                                              {pruned ? `${opt} (unavailable)` : opt}
                                             </option>
                                           );
                                         })}
@@ -9843,7 +9776,7 @@ export function SalesCpqView() {
                                       >
                                         {prunedList.slice(0, 2).map(([val, info]) => (
                                           <div key={val}>
-                                            <span className="mono">{val}</span> dimmed ({info.ruleId}): {info.reason}
+                                            <strong>{val} {String(curVal) === val ? "conflicts with this selection" : "is unavailable"}.</strong> {info.reason}
                                           </div>
                                         ))}
                                       </div>
@@ -10355,7 +10288,7 @@ export function SalesCpqView() {
                               <div className="card-header">
                                 <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                                   <Truck size={13} />
-                                  <span>Multi-Plant Component ATP &amp; Promise</span>
+                                  <span>Component availability</span>
                                 </h3>
                                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                                   {componentAtp.recommended_plant_id && (
@@ -10365,7 +10298,7 @@ export function SalesCpqView() {
                                   )}
                                   {componentAtp.earliest_ship_date && (
                                     <span className="badge badge-neutral mono" data-testid="configurator-atp-ship-date">
-                                      Earliest Ship: {componentAtp.earliest_ship_date}
+                                      Estimated ship date {componentAtp.earliest_ship_date}
                                     </span>
                                   )}
                                   {componentAtp.total_lead_time_days != null && (
@@ -10381,8 +10314,8 @@ export function SalesCpqView() {
                                     <span className="dot" />
                                     <span>
                                       {componentAtp.all_components_available
-                                        ? "All components in stock"
-                                        : "Component lead time applies"}
+                                        ? `All components in stock at ${componentAtp.recommended_plant_id}`
+                                        : `Parts needed at ${componentAtp.recommended_plant_id}`}
                                     </span>
                                   </span>
                                 </div>
@@ -10422,8 +10355,8 @@ export function SalesCpqView() {
                                         <div className="cell-muted" style={{ marginTop: 2 }}>
                                           {ps.all_components_in_stock
                                             ? "All parts in stock"
-                                            : `${ps.missing_components_count} short`}
-                                          {" · "}Ship {ps.estimated_ship_date} ({ps.total_lead_time_days}d)
+                                            : `${ps.missing_components_count} component${ps.missing_components_count === 1 ? "" : "s"} short`}
+                                          {" · "}Est. ship {ps.estimated_ship_date} ({ps.total_lead_time_days}d)
                                         </div>
                                       </div>
                                     );
@@ -10438,10 +10371,10 @@ export function SalesCpqView() {
                                       <tr>
                                         <th>Component</th>
                                         <th className="align-right">Required</th>
-                                        <th className="align-right">Available</th>
+                                        <th className="align-right">At {componentAtp.recommended_plant_id}</th>
                                         <th className="align-right">Shortage</th>
-                                        <th>Best Plant</th>
-                                        <th className="align-right">Item Lead</th>
+                                        <th>Other stock</th>
+                                        <th className="align-right">Plant lead</th>
                                         <th>Status</th>
                                       </tr>
                                     </thead>
@@ -10457,10 +10390,13 @@ export function SalesCpqView() {
                                             </div>
                                           </td>
                                           <td data-label="Required" className="r mono num">{comp.required_qty}</td>
-                                          <td data-label="Available" className="r mono num">{comp.total_available}</td>
+                                          <td data-label={`At ${componentAtp.recommended_plant_id}`} className="r mono num">{comp.available_at_plant}</td>
                                           <td data-label="Shortage" className="r mono num">{comp.shortage_qty}</td>
-                                          <td data-label="Best Plant" className="mono">{comp.best_plant_id || "—"}</td>
-                                          <td data-label="Item Lead" className="r mono num">{comp.item_lead_time_days}d</td>
+                                          <td data-label="Other stock" className="mono">
+                                            {comp.stock_by_plant?.filter((p) => p.plant_id !== componentAtp.recommended_plant_id && parseDecimal(p.available) > 0)
+                                              .map((p) => `${p.available} at ${p.plant_id}`).join(", ") || "—"}
+                                          </td>
+                                          <td data-label="Plant lead" className="r mono num">{comp.item_lead_time_days}d</td>
                                           <td data-label="Status">
                                             <span
                                               className={`status-signal ${
@@ -10781,7 +10717,7 @@ export function SalesCpqView() {
                                       <th className="align-right">Qty</th>
                                       <th className="align-right">Unit Cost</th>
                                       <th className="align-right">Extended Cost</th>
-                                      <th className="align-right">Lead</th>
+                                      <th className="align-right">Default lead</th>
                                     </tr>
                                   </thead>
                                   <tbody>
@@ -10812,7 +10748,7 @@ export function SalesCpqView() {
                                           <td data-label="Extended Cost" className="align-right money" style={{ fontWeight: 650 }}>
                                             {fmtCcy(bl.extended_cost, configResult.currency)}
                                           </td>
-                                          <td data-label="Lead" className="align-right mono">
+                                          <td data-label="Default lead" className="align-right mono">
                                             {bl.lead_time_days != null ? `${String(bl.lead_time_days)}d` : "—"}
                                           </td>
                                         </tr>
@@ -12535,21 +12471,8 @@ export function SalesCpqView() {
               const splitOrdered = Math.max(1, parseDecimal(rescueModal.line.qty_ordered));
               const splitShipped = Math.max(0, parseDecimal(rescueModal.line.qty_shipped ?? "0"));
               const splitOpenQty = Math.max(0, splitOrdered - splitShipped);
-              const splitPlant = resolveLineFulfillmentPlant(
-                rescueModal.line,
-                rescueModal.order.plant_id,
-              );
-              const splitDiagAvail =
-                activeDiagnostics?.order?.id === rescueModal.order.id
-                  ? activeDiagnostics.line_availability?.find(
-                      (a) => a.line_no === rescueModal.line.line_no,
-                    )
-                  : undefined;
-              const splitAvailQty = splitDiagAvail
-                ? parseDecimal(splitDiagAvail.available)
-                : (unrestrictedAvailByPlantPart.get(`${splitPlant}::${rescueModal.line.item_id}`) ??
-                  unrestrictedAvailByPlantPart.get(`*::${rescueModal.line.item_id}`) ??
-                  0);
+              const supply = supplyForOrder(rescueModal.order, activeDiagnostics?.order?.id === rescueModal.order.id
+                ? activeDiagnostics.line_availability : undefined).get(rescueModal.line.line_no)!;
               const splitUnit = (rescueModal.line.unit || "ea").toLowerCase();
               const shipNowNum = Math.max(0, parseDecimal(rescueShipNowQty));
               const backorderRem = Math.max(0, splitOrdered - shipNowNum);
@@ -12557,7 +12480,7 @@ export function SalesCpqView() {
                 <>
                   <div className="form-grid">
                     <div className="field">
-                      <label htmlFor="rescue-ship-now">Ship-Now Quantity</label>
+                      <label htmlFor="rescue-ship-now">First line quantity</label>
                       <input
                         id="rescue-ship-now"
                         data-testid="rescue-ship-now-input"
@@ -12570,11 +12493,10 @@ export function SalesCpqView() {
                         required
                       />
                       <span className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
-                        {splitShipped > 0
-                          ? `${splitShipped} ${splitUnit} already shipped of ${splitOrdered} ${splitUnit} ordered (${backorderRem} ${splitUnit} moved to new line)`
-                          : splitAvailQty > 0
-                            ? `${splitAvailQty} ${splitUnit} available now of ${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`
-                            : `${splitOpenQty} ${splitUnit} open (${backorderRem} ${splitUnit} backordered)`}
+                        {splitShipped > 0 && `Includes ${splitShipped} ${splitUnit} already shipped. `}
+                        {supply.available} {splitUnit} available now for {splitOpenQty} open.
+                        {supply.orders.map((w) => ` ${w.qty} more due ${formatShortDate(w.dueDate)} (${w.id}).`)}
+                        {supply.short > 0 && ` ${supply.short} short by the requested date.`}
                       </span>
                     </div>
                     <div className="field">
@@ -12605,7 +12527,7 @@ export function SalesCpqView() {
                     >
                       {rescueSplitNewOrder
                         ? `Moves the ${backorderRem} ${splitUnit} remainder onto child order ${rescueModal.order.id}-BO1, which inherits any order delivery, billing, or credit holds.`
-                        : `Keeps both lines on ${rescueModal.order.id} so the ship-now line can ship immediately while the ${backorderRem} ${splitUnit} remainder stays open. Check above to spin off ${rescueModal.order.id}-BO1 instead (inherits any order delivery or billing holds).`}
+                        : `Keeps both lines on ${rescueModal.order.id} with ${backorderRem} ${splitUnit} on the backorder line.`}
                     </p>
                   </div>
                 </>

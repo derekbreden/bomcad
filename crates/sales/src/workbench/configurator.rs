@@ -92,9 +92,7 @@ pub struct ComponentAtpLine {
     pub description: String,
     pub required_qty: String,
     pub stock_by_plant: Vec<ComponentPlantStock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub best_plant_id: Option<String>,
-    pub total_available: String,
+    pub available_at_plant: String,
     pub shortage_qty: String,
     pub item_lead_time_days: u32,
     pub component_ready: bool,
@@ -605,12 +603,9 @@ fn compute_configurator_component_atp(
         }
     }
 
-    let mut per_component: Vec<ComponentAtpLine> = Vec::with_capacity(bom_lines.len());
-    let mut plant_avail_matrix: BTreeMap<PlantId, Vec<(Decimal, Decimal, u32)>> = BTreeMap::new();
-    for pid in plant_names.keys() {
-        plant_avail_matrix.insert(pid.clone(), Vec::with_capacity(bom_lines.len()));
-    }
-
+    let mut stock_by_component = Vec::with_capacity(bom_lines.len());
+    let mut plant_avail_matrix: BTreeMap<&str, Vec<(Decimal, Decimal, u32)>> = BTreeMap::new();
+    let mut remaining = BTreeMap::new();
     for line in bom_lines {
         let required_qty = (line.qty.value * qty).normalize();
         let item_opt = items_by_id
@@ -619,73 +614,31 @@ fn compute_configurator_component_atp(
             .copied();
 
         let mut stock_by_plant: Vec<ComponentPlantStock> = Vec::with_capacity(plant_names.len());
-        let mut total_available = Decimal::ZERO;
-        let mut best_plant: Option<(PlantId, Decimal, bool)> = None;
-
         for pid in plant_names.keys() {
             let sum = ledger.summary_filtered(&line.part_id, Some(pid), None);
-            let avail = sum.available.max(Decimal::ZERO);
-            let unres = sum.unrestricted.max(Decimal::ZERO);
-            total_available += avail;
-
-            let plant_item_lt =
-                resolve_item_lead_time_days(item_opt, Some(pid), line.lead_time_days);
-            if let Some(vec) = plant_avail_matrix.get_mut(pid) {
-                vec.push((required_qty, avail, plant_item_lt));
-            }
-
-            let covers_full = avail >= required_qty;
-            let replace_best = match &best_plant {
-                None => avail > Decimal::ZERO,
-                Some((prev_pid, prev_avail, prev_covers)) => {
-                    (covers_full && !*prev_covers)
-                        || (covers_full == *prev_covers && avail > *prev_avail)
-                        || (covers_full == *prev_covers
-                            && avail == *prev_avail
-                            && pid.as_str() < prev_pid.as_str())
-                }
-            };
-            if replace_best {
-                best_plant = Some((pid.clone(), avail, covers_full));
-            }
-
+            let balance = remaining
+                .entry((pid, &line.part_id))
+                .or_insert_with(|| sum.available.max(Decimal::ZERO));
+            let avail = *balance;
+            *balance = (avail - required_qty).max(Decimal::ZERO);
+            let lead = resolve_item_lead_time_days(item_opt, Some(pid), line.lead_time_days);
+            plant_avail_matrix
+                .entry(pid.as_str())
+                .or_default()
+                .push((required_qty, avail, lead));
             stock_by_plant.push(ComponentPlantStock {
                 plant_id: pid.as_str().to_string(),
-                unrestricted: unres.normalize().to_string(),
+                unrestricted: sum.unrestricted.max(Decimal::ZERO).normalize().to_string(),
                 available: avail.normalize().to_string(),
             });
         }
-
-        let best_plant_id = best_plant
-            .as_ref()
-            .map(|(pid, _, _)| pid.as_str().to_string());
-        let item_lead_time_days = resolve_item_lead_time_days(
-            item_opt,
-            best_plant.as_ref().map(|(pid, _, _)| pid),
-            line.lead_time_days,
-        );
-        let shortage_qty = (required_qty - total_available)
-            .max(Decimal::ZERO)
-            .normalize();
-        let component_ready = shortage_qty <= Decimal::ZERO;
-
-        per_component.push(ComponentAtpLine {
-            part_id: line.part_id.as_str().to_string(),
-            description: line.description.clone(),
-            required_qty: required_qty.to_string(),
-            stock_by_plant,
-            best_plant_id,
-            total_available: total_available.normalize().to_string(),
-            shortage_qty: shortage_qty.to_string(),
-            item_lead_time_days,
-            component_ready,
-        });
+        stock_by_component.push(stock_by_plant);
     }
 
     let mut per_plant_summary: Vec<PlantAtpSummary> = Vec::with_capacity(plant_names.len());
     for (pid, pname) in &plant_names {
         let entries = plant_avail_matrix
-            .get(pid)
+            .get(pid.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let mut missing_components_count = 0usize;
@@ -726,26 +679,33 @@ fn compute_configurator_component_atp(
                 .then_with(|| a.total_lead_time_days.cmp(&b.total_lead_time_days))
                 .then_with(|| a.plant_id.cmp(&b.plant_id))
         })
-        .cloned();
+        .ok_or_else(|| WorkbenchError::Validation("Choose a plant to check stock.".into()))?;
 
-    let recommended_plant_id = recommended.as_ref().map(|r| r.plant_id.clone());
-    let all_components_available = per_component.iter().all(|c| c.component_ready);
-    let total_lead_time_days = match &recommended {
-        Some(r) => r.total_lead_time_days,
-        None => {
-            let max_lt = per_component
-                .iter()
-                .filter(|c| !c.component_ready)
-                .map(|c| c.item_lead_time_days)
-                .max()
-                .unwrap_or(0);
-            (i64::from(max_lt) + i64::from(shop_lead_time_days) + custom_lead_time_delta_days)
-                .max(0) as u32
-        }
-    };
-    let earliest_ship_date = (today + Duration::days(i64::from(total_lead_time_days)))
-        .format("%Y-%m-%d")
-        .to_string();
+    let recommended_plant_id = Some(recommended.plant_id.clone());
+    let all_components_available = recommended.all_components_in_stock;
+    let total_lead_time_days = recommended.total_lead_time_days;
+    let earliest_ship_date = recommended.estimated_ship_date.clone();
+    let entries = plant_avail_matrix
+        .remove(recommended.plant_id.as_str())
+        .unwrap_or_default();
+    let per_component = bom_lines
+        .iter()
+        .zip(stock_by_component)
+        .zip(entries)
+        .map(|((line, stock_by_plant), (required, available, item_lead_time_days))| {
+            let short = (required - available).max(Decimal::ZERO).normalize();
+            ComponentAtpLine {
+                part_id: line.part_id.as_str().to_string(),
+                description: line.description.clone(),
+                required_qty: required.to_string(),
+                stock_by_plant,
+                available_at_plant: available.normalize().to_string(),
+                shortage_qty: short.to_string(),
+                item_lead_time_days,
+                component_ready: short.is_zero(),
+            }
+        })
+        .collect();
 
     Ok(ConfiguratorComponentAtp {
         per_component,
@@ -1242,4 +1202,81 @@ pub fn evaluate_domains(
         "domains_by_characteristic": domains_by_characteristic,
         "pruned_options": pruned_options,
     }))
+}
+
+#[test]
+fn component_stock_at_other_plants_does_not_fill_a_local_shortage() {
+    use bomcad_erp_core::{Actor, Currency, Qty, Unit};
+    use bomcad_ledger::{
+        InventoryClass, LedgerPolicy, LedgerService, MovementRequest, PartValuationConfig,
+        ValuationMethod,
+    };
+
+    let db = TenantDb::open_in_memory().unwrap();
+    let mut policy = LedgerPolicy::new(Currency::USD);
+    policy.register_part(PartValuationConfig::new(
+        "SPOOL",
+        Unit::Ea,
+        ValuationMethod::Fifo,
+        InventoryClass::Raw,
+        Currency::USD,
+    ));
+    for plant in ["P100", "P200"] {
+        LedgerService::post_movement(
+            &db,
+            &Actor::system_admin("warehouse"),
+            &policy,
+            MovementRequest::goods_receipt_po(
+                "MH01",
+                plant,
+                "MAIN",
+                "SPOOL",
+                Qty::each(2),
+                Decimal::ONE,
+                Utc::now().date_naive(),
+                format!("PO-{plant}"),
+            ),
+        )
+        .unwrap();
+    }
+    let line = ExplodedBomLine {
+        item_no: 10,
+        part_id: "SPOOL".into(),
+        description: "Valve spool".into(),
+        category: "Component".into(),
+        qty: Qty::each(1),
+        unit_cost: Money::zero(Currency::USD),
+        extended_cost: Money::zero(Currency::USD),
+        lead_time_days: 5,
+        solid_name: None,
+    };
+    let routing = Routing {
+        id: "ROUTE".into(),
+        part_id: "VALVE".into(),
+        revision: "A".into(),
+        plant: "P100".into(),
+        operations: vec![],
+    };
+    let solved = SolvedConfiguration {
+        family_code: "VALVE".into(),
+        values: BTreeMap::new(),
+        propagated: BTreeSet::new(),
+        defaulted: BTreeSet::new(),
+    };
+    let result = compute_configurator_component_atp(
+        &db,
+        &CompanyCode::from("MH01"),
+        &[line],
+        &routing,
+        Decimal::from(3),
+        None,
+        &solved,
+        2,
+    )
+    .unwrap();
+    assert!(!result.all_components_available);
+    assert_eq!(result.per_plant_summary.len(), 2);
+    assert_eq!(result.per_component[0].available_at_plant, "2");
+    assert_eq!(result.per_component[0].shortage_qty, "1");
+    assert_eq!(result.total_lead_time_days, 7);
 }

@@ -40,7 +40,14 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
         description: `Valve — Seal: ${seal}`, qty: body.qty, unit_price: String(price), extended_price: String(price * body.qty),
         currency: "USD", customer_id: body.customer_id, customer_name: body.customer_id && "Badger",
         configuration: { family_id: "VALVE" }, lead_days: 8,
-        component_atp: { recommended_plant_id: "DE01", earliest_ship_date: "2027-01-10" },
+        component_atp: {
+          recommended_plant_id: "DE01", earliest_ship_date: "2027-01-10", all_components_available: false,
+          per_component: [{
+            part_id: "SEAL", required_qty: "3", available_at_plant: "2", shortage_qty: "1",
+            component_ready: false, item_lead_time_days: 5,
+            stock_by_plant: [{ plant_id: "DE01", available: "2" }, { plant_id: "US01", available: "2" }],
+          }],
+        },
       });
     }
     if (path.endsWith("/sales/quotes") && init?.method === "POST") {
@@ -67,6 +74,10 @@ it("saves and orders only the checked variant, even if an earlier price arrives 
   fireEvent.click(screen.getByTestId("configurator-run-btn"));
   expect(await screen.findByTestId("configurator-sku")).toHaveTextContent("V-Viton-3");
   await act(async () => releaseOldPrice!());
+  const stock = screen.getByTestId("configurator-component-atp-card");
+  expect(stock).toHaveTextContent("Parts needed at DE01");
+  expect(stock).toHaveTextContent("2 at US01");
+  expect(within(stock).getByRole("cell", { name: "1" })).toHaveAttribute("data-label", "Shortage");
   fireEvent.click(screen.getByTestId("configurator-save-quote-btn"));
   expect(await screen.findByTestId("configurator-saved-quote-banner")).toHaveTextContent("Q42");
   expect(quote).toMatchObject({
@@ -98,7 +109,7 @@ it("keeps build capacity separate from scheduled supply and retires the promise 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
     return ok({
-      ...body, promised_date: "2027-01-15", local_available: "14", qty_requested: "30",
+      ...body, promised_date: body.allow_ctp ? "2027-01-15" : null, local_available: "14", qty_requested: "30",
       promised_qty: body.allow_ctp ? "30" : "26", shortage_qty: body.allow_ctp ? "0" : "4",
       can_promise_on_time: body.allow_ctp, ctp_date: body.allow_ctp ? "2027-01-15" : null,
       legs: [{ kind: { kind: "local_scheduled_receipt", receipt_id: "PO-01" }, qty: "12" }],
@@ -111,6 +122,7 @@ it("keeps build capacity separate from scheduled supply and retires the promise 
       items={[]} plants={[]} onOpenApprovals={noop} onToast={noop} onError={noop} />
   ));
   expect(await screen.findByTestId("atp-verdict-banner")).toHaveTextContent("Short 4");
+  expect(screen.getByTestId("atp-promised-date")).toHaveTextContent("Not covered");
   fireEvent.click(screen.getByLabelText(/Include a potential build/));
   expect(screen.queryByTestId("atp-results-panel")).toBeNull();
   fireEvent.click(screen.getByTestId("atp-evaluate-btn"));
@@ -231,6 +243,47 @@ it("uses scheduled production for the escalation and exports only outstanding sa
   fireEvent.click(within(issue).getByRole("button", { name: "Log escalation" }));
   expect(screen.getByTestId("so-esc-dept-select")).toHaveValue("operations");
   const draft = (screen.getByTestId("so-esc-summary-input") as HTMLTextAreaElement).value;
-  expect(draft).toMatch(/14 available and 12 in production.*WO-MH-3001.*remaining 4 ea/);
+  expect(draft).toMatch(/14 available now and 12 in production.*WO-MH-3001.*remaining 4 ea/);
   expect(draft).not.toContain("16");
+});
+
+it("counts each incoming valve once across split lines and checks the cumulative demand", async () => {
+  const line = { item_id: "VALVE", description: "Valve", qty_shipped: "0", unit: "ea", unit_price: "590" };
+  const order = {
+    id: "SO1", customer_id: "C1", plant_id: "P100", currency: "USD",
+    status: "confirmed", order_date: "2026-12-13", requested_date: "2026-12-29",
+    lines: [
+      { ...line, line_no: 1, qty_ordered: "26" },
+      { ...line, line_no: 2, qty_ordered: "4", requested_date: "2027-01-12" },
+    ],
+  };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (path.endsWith("/master/sales-orders")) return ok({ items: [{ id: order.id, data: order }] });
+    if (path.endsWith("/master/work-orders")) return ok({ items: [{ id: "WO1", data: {
+      sales_order_id: order.id, plant_id: "P100", item_id: "VALVE", status: "released",
+      qty_ordered: "12", qty_completed: "0", due_date: "2026-12-21",
+    } }] });
+    if (path.endsWith("/diagnostics")) return ok({
+      order, can_ship: false, error_count: 2, warning_count: 0,
+      line_availability: [
+        { line_no: 1, qty_open: "26", available: "14", shortfall: "12", status: "partial" },
+        { line_no: 2, qty_open: "4", available: "0", shortfall: "4", status: "short" },
+      ],
+      blockers: ["STOCK_PARTIAL_SHORTAGE", "STOCK_SHORTAGE"].map((code, i) => ({
+        code, severity: "error", department: "Operations", target_id: "VALVE",
+        title: "Insufficient stock", detail: `Line ${i + 1} needs stock.`, suggested_action: "Review",
+      })),
+    });
+    return ok({ items: [], quotes: [], families: [], positions: [], members: [], escalations: [] });
+  });
+  renderLive("midwest", "enterprise_mfg", <SalesCpqView />, { capabilities: { can_write_sales: true } });
+  fireEvent.click(await screen.findByTestId("so-mobile-card-SO1"));
+  const first = await screen.findByTestId("so-blocker-STOCK_PARTIAL_SHORTAGE");
+  const second = await screen.findByTestId("so-blocker-STOCK_SHORTAGE");
+  expect(first).toHaveTextContent("14 available now and 12 in production");
+  expect(second).toHaveTextContent("4 ea short");
+  expect(second).not.toHaveTextContent("WO1");
+  fireEvent.click(within(second).getByText(/Check other plants/));
+  expect(await screen.findByTestId("atp-qty-input")).toHaveValue(30);
 });

@@ -431,7 +431,7 @@ function SalesAvailability({
               <div className="kpi-card" style={{ cursor: "default" }}>
                 <span className="kpi-label">Earliest ship date</span>
                 <span className="kpi-value mono" data-testid="atp-promised-date">
-                  {result.promised_date}
+                  {result.promised_date || "Not covered"}
                 </span>
                 <span className="kpi-sub mono">Requested {result.requested_date}</span>
               </div>
@@ -455,7 +455,7 @@ function SalesAvailability({
               <div className="kpi-card" style={{ cursor: "default" }}>
                 <span className="kpi-label">Potential build</span>
                 <span className="kpi-value mono" data-testid="atp-ctp-date">
-                  {result.ctp_date || (allowCtp ? "Not needed" : "Excluded")}
+                  {result.ctp_date || (allowCtp ? parseDecimal(result.shortage_qty) > 0 ? "None found" : "Not needed" : "Excluded")}
                 </span>
                 <span className="kpi-sub">Estimated completion</span>
               </div>
