@@ -1246,7 +1246,7 @@ export function FarmRegistersPanel() {
             </button>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th style={{ whiteSpace: "nowrap" }}>Date</th>
@@ -1303,8 +1303,8 @@ export function FarmRegistersPanel() {
                       }
                     >
                       <td className="mono" style={{ whiteSpace: "nowrap" }}>{t.date}</td>
-                      <td className="mono" style={{ fontWeight: 650 }}>{t.ticket_id}</td>
-                      <td>
+                      <td data-label="Ticket #" className="mono" style={{ fontWeight: 650 }}>{t.ticket_id}</td>
+                      <td data-label="Elevator / Buyer">
                         <div>{t.elevator_name}</div>
                         {(t.enterprise_tag || t.field_tract) && (
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -1312,7 +1312,7 @@ export function FarmRegistersPanel() {
                           </div>
                         )}
                       </td>
-                      <td>
+                      <td data-label="Commodity & Contract">
                         <span className="badge badge-neutral" style={{ textTransform: "capitalize" }}>
                           {t.commodity} ({t.crop_year})
                         </span>
@@ -1327,12 +1327,12 @@ export function FarmRegistersPanel() {
                           </span>
                         )}
                       </td>
-                      <td className="align-right mono num">{t.net_bushels}</td>
-                      <td className="align-right money">${t.price_per_bushel}</td>
-                      <td className="align-right money money-neg">
+                      <td data-label="Net Bu" className="align-right mono num">{t.net_bushels}</td>
+                      <td data-label="$/Bu" className="align-right money">${t.price_per_bushel}</td>
+                      <td data-label="Deductions" className="align-right money money-neg">
                         {parseDecimal(t.total_deductions) > 0 ? `-${formatMoney(t.total_deductions)}` : "$0.00"}
                       </td>
-                      <td className="align-right money" style={{ fontWeight: 700 }}>
+                      <td data-label="Net Check" className="align-right money" style={{ fontWeight: 700 }}>
                         {formatMoney(t.net_settlement_amount)}
                       </td>
                     </tr>
@@ -1363,7 +1363,7 @@ export function FarmRegistersPanel() {
             </button>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Contract #</th>
@@ -1387,25 +1387,25 @@ export function FarmRegistersPanel() {
                   contracts.map((c) => (
                     <tr key={c.contract_id}>
                       <td className="mono" style={{ fontWeight: 650 }}>{c.contract_id}</td>
-                      <td>
+                      <td data-label="Buyer & Commodity">
                         <div style={{ fontWeight: 550 }}>{c.buyer_name}</div>
                         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", textTransform: "capitalize" }}>
                           {c.commodity} ({c.crop_year})
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Type">
                         <span className="badge badge-teal">
                           {CONTRACT_KIND_LABELS[c.contract_kind] ?? c.contract_kind}
                         </span>
                       </td>
-                      <td className="align-right mono num">{c.contracted_bushels}</td>
-                      <td className="align-right mono num" style={{ fontWeight: 650 }}>
+                      <td data-label="Contracted Bu" className="align-right mono num">{c.contracted_bushels}</td>
+                      <td data-label="Remaining Bu" className="align-right mono num" style={{ fontWeight: 650 }}>
                         {c.remaining_bushels}
                       </td>
-                      <td className="align-right money">
+                      <td data-label="Cash Price" className="align-right money">
                         {c.cash_price ? `$${c.cash_price}` : c.futures_price ? `Fut $${c.futures_price}` : "—"}
                       </td>
-                      <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                      <td data-label="Delivery / Pay Date" className="mono" style={{ fontSize: "var(--text-xs)" }}>
                         <div>{c.delivery_start} → {c.delivery_end}</div>
                         {c.deferred_payment_date && (
                           <div style={{ color: "var(--status-orange)" }}>
@@ -1465,7 +1465,7 @@ export function FarmRegistersPanel() {
             </button>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Bin</th>
@@ -1489,14 +1489,14 @@ export function FarmRegistersPanel() {
                   bins.map((b) => (
                     <tr key={`${b.bin_id}-${b.commodity}-${b.crop_year}`}>
                       <td className="mono" style={{ fontWeight: 650 }}>{b.bin_id}</td>
-                      <td style={{ textTransform: "capitalize" }}>{b.commodity}</td>
-                      <td className="mono">{b.crop_year}</td>
-                      <td className="align-right mono num">{b.total_deposited_bushels}</td>
-                      <td className="align-right mono num">{b.total_sold_bushels}</td>
-                      <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                      <td data-label="Commodity" style={{ textTransform: "capitalize" }}>{b.commodity}</td>
+                      <td data-label="Crop Year" className="mono">{b.crop_year}</td>
+                      <td data-label="Deposited Bu" className="align-right mono num">{b.total_deposited_bushels}</td>
+                      <td data-label="Sold / Hauled Bu" className="align-right mono num">{b.total_sold_bushels}</td>
+                      <td data-label="On-Hand Bu" className="align-right mono num" style={{ fontWeight: 700 }}>
                         {b.on_hand_bushels} bu
                       </td>
-                      <td className="align-right mono">
+                      <td data-label="Avg Moisture" className="align-right mono">
                         {b.weighted_moisture_pct ? `${b.weighted_moisture_pct}%` : "—"}
                       </td>
                       <td className="align-right">
@@ -1553,7 +1553,7 @@ export function FarmRegistersPanel() {
               </div>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th style={{ whiteSpace: "nowrap" }}>Date</th>
@@ -1576,19 +1576,19 @@ export function FarmRegistersPanel() {
                     patronageList.map((p) => (
                       <tr key={p.dividend_id}>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{p.date}</td>
-                        <td>
+                        <td data-label="Cooperative">
                           <div style={{ fontWeight: 550 }}>{p.coop_name}</div>
                           <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                             {p.dividend_id}
                           </div>
                         </td>
-                        <td className="align-right money">{formatMoney(p.cash_amount)}</td>
-                        <td className="align-right money">{formatMoney(p.qualified_retained_equity)}</td>
-                        <td className="align-right money">{formatMoney(p.nonqualified_retained_equity)}</td>
-                        <td className="align-right money" style={{ fontWeight: 700 }}>
+                        <td data-label="Cash Paid" className="align-right money">{formatMoney(p.cash_amount)}</td>
+                        <td data-label="Qualified Equity" className="align-right money">{formatMoney(p.qualified_retained_equity)}</td>
+                        <td data-label="Nonqualified (Box 5)" className="align-right money">{formatMoney(p.nonqualified_retained_equity)}</td>
+                        <td data-label="Taxable Income" className="align-right money" style={{ fontWeight: 700 }}>
                           {formatMoney(p.taxable_patronage_income)}
                         </td>
-                        <td className="align-right money">{formatMoney(p.section_199a_g_dpad)}</td>
+                        <td data-label="§199A(g) DPAD" className="align-right money">{formatMoney(p.section_199a_g_dpad)}</td>
                       </tr>
                     ))
                   )}
@@ -1603,7 +1603,7 @@ export function FarmRegistersPanel() {
                 <h3 className="card-title">Co-op Retained Equity Redemptions ({redemptions.length})</h3>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th style={{ whiteSpace: "nowrap" }}>Date</th>
@@ -1617,10 +1617,10 @@ export function FarmRegistersPanel() {
                     {redemptions.map((r) => (
                       <tr key={r.redemption_id}>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{r.date}</td>
-                        <td>{r.coop_name}</td>
-                        <td className="align-right money">{formatMoney(r.qualified_redemption_amount)}</td>
-                        <td className="align-right money">{formatMoney(r.nonqualified_redemption_amount)}</td>
-                        <td className="align-right money" style={{ fontWeight: 700 }}>
+                        <td data-label="Cooperative">{r.coop_name}</td>
+                        <td data-label="Qualified Redeemed" className="align-right money">{formatMoney(r.qualified_redemption_amount)}</td>
+                        <td data-label="Nonqualified Redeemed" className="align-right money">{formatMoney(r.nonqualified_redemption_amount)}</td>
+                        <td data-label="Total Cash Received" className="align-right money" style={{ fontWeight: 700 }}>
                           {formatMoney(r.total_cash_received)}
                         </td>
                       </tr>
@@ -1653,7 +1653,7 @@ export function FarmRegistersPanel() {
               </button>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Loan #</th>
@@ -1677,20 +1677,20 @@ export function FarmRegistersPanel() {
                     cccLoans.map((l) => (
                       <tr key={l.loan_id}>
                         <td className="mono" style={{ fontWeight: 650 }}>{l.loan_id}</td>
-                        <td style={{ textTransform: "capitalize" }}>
+                        <td data-label="Commodity" style={{ textTransform: "capitalize" }}>
                           {l.commodity} ({l.crop_year})
                         </td>
-                        <td className="align-right mono num">{l.pledged_bushels}</td>
-                        <td className="align-right mono">{l.apr_percent}%</td>
-                        <td>
+                        <td data-label="Pledged Bu" className="align-right mono num">{l.pledged_bushels}</td>
+                        <td data-label="APR" className="align-right mono">{l.apr_percent}%</td>
+                        <td data-label="Tax Election">
                           <span className="badge badge-neutral">
                             {l.tax_election.includes("77") ? "IRC §77 Income" : "Balance Sheet (2500)"}
                           </span>
                         </td>
-                        <td className="align-right money" style={{ fontWeight: 700 }}>
+                        <td data-label="Remaining Principal" className="align-right money" style={{ fontWeight: 700 }}>
                           {formatMoney(l.remaining_principal)}
                         </td>
-                        <td className="mono" style={{ whiteSpace: "nowrap" }}>{l.maturity_date}</td>
+                        <td data-label="Maturity" className="mono" style={{ whiteSpace: "nowrap" }}>{l.maturity_date}</td>
                         <td className="align-right">
                           {l.status === "active" ||
                           (!l.status && parseDecimal(l.remaining_principal) > 0) ? (
@@ -1720,7 +1720,7 @@ export function FarmRegistersPanel() {
                 <h3 className="card-title">CCC Loan Settlements &amp; Marketing Loan Gains ({cccSettlements.length})</h3>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th style={{ whiteSpace: "nowrap" }}>Date</th>
@@ -1736,12 +1736,12 @@ export function FarmRegistersPanel() {
                     {cccSettlements.map((s) => (
                       <tr key={s.settlement_id}>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{s.date}</td>
-                        <td className="mono">{s.loan_id}</td>
-                        <td>{CCC_SETTLEMENT_LABELS[s.settlement_kind] ?? s.settlement_kind}</td>
-                        <td className="align-right money">{formatMoney(s.principal_retired)}</td>
-                        <td className="align-right money">{formatMoney(s.cash_amount)}</td>
-                        <td className="align-right money">{formatMoney(s.interest_paid)}</td>
-                        <td className="align-right money money-pos" style={{ fontWeight: 700 }}>
+                        <td data-label="Loan #" className="mono">{s.loan_id}</td>
+                        <td data-label="Settlement Type">{CCC_SETTLEMENT_LABELS[s.settlement_kind] ?? s.settlement_kind}</td>
+                        <td data-label="Principal Retired" className="align-right money">{formatMoney(s.principal_retired)}</td>
+                        <td data-label="Cash" className="align-right money">{formatMoney(s.cash_amount)}</td>
+                        <td data-label="Interest" className="align-right money">{formatMoney(s.interest_paid)}</td>
+                        <td data-label="Marketing Loan Gain" className="align-right money money-pos" style={{ fontWeight: 700 }}>
                           {formatMoney(s.marketing_loan_gain)}
                         </td>
                       </tr>
@@ -1774,7 +1774,7 @@ export function FarmRegistersPanel() {
               </button>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Lease &amp; Tract</th>
@@ -1803,11 +1803,11 @@ export function FarmRegistersPanel() {
                               {lease.lease_id} · {lease.acres} ac
                             </div>
                           </td>
-                          <td>{lease.landlord_name}</td>
-                          <td className="mono">
+                          <td data-label="Landlord">{lease.landlord_name}</td>
+                          <td data-label="Split (Op / LL)" className="mono">
                             {lease.operator_share_pct}% / {lease.landlord_share_pct}%
                           </td>
-                          <td>
+                          <td data-label="1099-MISC Status">
                             <span
                               className="badge badge-green"
                               title="Crop-share rent paid in crop proceeds is exempt from Form 1099-MISC; landlord reports on IRS Form 4835."
@@ -1816,7 +1816,7 @@ export function FarmRegistersPanel() {
                               1099-MISC Exempt · {lease.tax_reporting_form || "Form 4835"}
                             </span>
                           </td>
-                          <td className="align-right money" style={{ fontWeight: 700 }}>
+                          <td data-label="Landlord Net (4835)" className="align-right money" style={{ fontWeight: 700 }}>
                             {summary ? formatMoney(summary.landlord_net_form_4835_income) : "$0.00"}
                           </td>
                           <td className="align-right">
@@ -1851,7 +1851,7 @@ export function FarmRegistersPanel() {
                 <h3 className="card-title">Crop-Share Split Activity ({taxYear})</h3>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th style={{ whiteSpace: "nowrap" }}>Date</th>
@@ -1866,21 +1866,21 @@ export function FarmRegistersPanel() {
                     {splits.map((sp) => (
                       <tr key={sp.split_id}>
                         <td className="mono" style={{ whiteSpace: "nowrap" }}>{sp.date}</td>
-                        <td>
+                        <td data-label="Tract / Landlord">
                           <div>{sp.field_tract}</div>
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                             {sp.landlord_name}
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Kind & Description">
                           <span className="badge badge-neutral" style={{ marginRight: 6 }}>
                             {sp.entry_kind === "grain_sale" ? "Grain Sale" : "Shared Input"}
                           </span>
                           {sp.item_description}
                         </td>
-                        <td className="align-right money">{formatMoney(sp.total_amount)}</td>
-                        <td className="align-right money">{formatMoney(sp.operator_amount)}</td>
-                        <td className="align-right money" style={{ fontWeight: 650 }}>
+                        <td data-label="Total" className="align-right money">{formatMoney(sp.total_amount)}</td>
+                        <td data-label="Operator Share" className="align-right money">{formatMoney(sp.operator_amount)}</td>
+                        <td data-label="Landlord Share (4835)" className="align-right money" style={{ fontWeight: 650 }}>
                           {formatMoney(sp.landlord_amount)}
                         </td>
                       </tr>

@@ -4321,7 +4321,7 @@ export function PlanningApsView() {
 
               {filteredMd04OtherPlants.length > 0 && (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Part</th>
@@ -4345,7 +4345,7 @@ export function PlanningApsView() {
                             data-testid={`md04-sibling-row-${row.part_id}-${row.plant_id}`}
                           >
                             <td className="mono nowrap" style={{ fontWeight: 650 }}>{row.part_id}</td>
-                            <td>
+                            <td data-label="Active plant shortage">
                               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                 <span>{row.active_plant_id}</span>
                                 {shortage > 0 ? (
@@ -4355,19 +4355,19 @@ export function PlanningApsView() {
                                 )}
                               </div>
                             </td>
-                            <td>
+                            <td data-label="Sibling plant">
                               <div style={{ fontWeight: 600 }}>{row.plant_name}</div>
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                                 {row.plant_id}
                               </div>
                             </td>
-                            <td className="align-right num">
+                            <td data-label="Unrestricted / Net avail" className="align-right num">
                               <div>{row.net_available_qty} avail</div>
                               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                                 {row.unrestricted_qty} shelf · {row.in_transit_in_qty} in transit
                               </div>
                             </td>
-                            <td className="align-right num">
+                            <td data-label="Recommended rescue" className="align-right num">
                               {recQty > 0 ? (
                                 <span className={`badge ${row.can_cover_shortage ? "badge-green" : "badge-amber"} num`}>
                                   {row.recommended_expedite_qty} {row.can_cover_shortage ? "(Covers full)" : "(Partial)"}
@@ -4422,7 +4422,7 @@ export function PlanningApsView() {
                     ACTIVE INBOUND TRANSFERS ({filteredMd04InboundTransfers.length})
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>STO #</th>
@@ -4437,15 +4437,15 @@ export function PlanningApsView() {
                         {filteredMd04InboundTransfers.map((t) => (
                           <tr key={t.transfer_id} data-testid={`md04-inbound-sto-${t.transfer_id}`}>
                             <td className="mono nowrap" style={{ fontWeight: 650 }}>{t.transfer_id}</td>
-                            <td className="mono nowrap">{t.part_id}</td>
-                            <td className="nowrap">{t.from_plant_id} → {t.to_plant_id}</td>
-                            <td className="align-right num nowrap">
+                            <td data-label="Part" className="mono nowrap">{t.part_id}</td>
+                            <td data-label="Route" className="nowrap">{t.from_plant_id} → {t.to_plant_id}</td>
+                            <td data-label="In transit / Ordered" className="align-right num nowrap">
                               {t.qty_in_transit} / {t.qty_ordered}
                             </td>
-                            <td className="num date-cell" title={t.due_date || undefined}>
+                            <td data-label="Due" className="num date-cell" title={t.due_date || undefined}>
                               {formatShortDate(t.due_date)}
                             </td>
-                            <td>
+                            <td data-label="Status">
                               <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
                                 <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
                                 {t.priority && t.priority !== "normal" && (
@@ -5402,7 +5402,7 @@ export function PlanningApsView() {
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Demand Date</th>
@@ -5455,9 +5455,9 @@ export function PlanningApsView() {
                         }}
                       >
                         <td className="mono date-cell">{row.demandDate}</td>
-                        <td className="mono" style={{ fontWeight: 700 }}>{row.component}</td>
-                        <td className="mono" style={{ fontSize: "var(--text-xs)" }}>{row.parentMaterial}</td>
-                        <td>
+                        <td data-label="Component" className="mono" style={{ fontWeight: 700 }}>{row.component}</td>
+                        <td data-label="Parent / Level" className="mono" style={{ fontSize: "var(--text-xs)" }}>{row.parentMaterial}</td>
+                        <td data-label="SAP MRP Rule">
                           <span
                             className={`badge ${
                               row.ruleTag.includes("CERAMIC") || row.ruleTag.includes("ECO") || row.ruleTag.includes("5000000412")
@@ -5472,10 +5472,10 @@ export function PlanningApsView() {
                             {row.ruleTag}
                           </span>
                         </td>
-                        <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                        <td data-label="Net Req" className="align-right mono num" style={{ fontWeight: 700 }}>
                           {row.reqQty} {row.unit}
                         </td>
-                        <td>
+                        <td data-label="PR / Source Allocation">
                           <div className="mono" style={{ fontWeight: 600 }}>{row.vendorOrSource}</div>
                           <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                             {row.plannedOrderOrPr}
@@ -5671,7 +5671,7 @@ export function PlanningApsView() {
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Warehouse / Bin</th>
@@ -5686,11 +5686,11 @@ export function PlanningApsView() {
                             <td className="mono" style={{ fontWeight: 650 }}>
                               {String(bin.lgnum ?? "")} / {String(bin.lgpla ?? bin.bin ?? "")}
                             </td>
-                            <td className="mono">{String(bin.matnr ?? bin.material ?? "")}</td>
-                            <td className="mono">
+                            <td data-label="Material" className="mono">{String(bin.matnr ?? bin.material ?? "")}</td>
+                            <td data-label="Plant / SLoc" className="mono">
                               {String(bin.werks ?? bin.plant ?? "")} / {String(bin.lgort ?? bin.sloc ?? "")}
                             </td>
-                            <td className="align-right mono num">
+                            <td data-label="Available Qty" className="align-right mono num">
                               {String(bin.verme ?? bin.qty ?? "0")} {String(bin.meins ?? bin.uom ?? "EA")}
                             </td>
                           </tr>
@@ -5714,7 +5714,7 @@ export function PlanningApsView() {
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Order / Equip</th>
@@ -5729,11 +5729,11 @@ export function PlanningApsView() {
                             <td className="mono" style={{ fontWeight: 650 }}>
                               {String(mo.aufnr ?? mo.order_id ?? mo.equnr ?? `PM-${idx + 1}`)}
                             </td>
-                            <td className="mono">
+                            <td data-label="Plant / WC" className="mono">
                               {String(mo.iwerk ?? mo.plant ?? "")} / {String(mo.arbpl ?? mo.work_center_id ?? "—")}
                             </td>
-                            <td>{String(mo.ktext ?? mo.description ?? mo.eqktx ?? "Maintenance Order")}</td>
-                            <td>
+                            <td data-label="Description">{String(mo.ktext ?? mo.description ?? mo.eqktx ?? "Maintenance Order")}</td>
+                            <td data-label="Status">
                               <span className="badge badge-red mono">
                                 {String(mo.status ?? mo.ilart ?? "ACTIVE")}
                               </span>
@@ -5860,7 +5860,7 @@ export function PlanningApsView() {
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Root Demand</th>
@@ -5875,9 +5875,9 @@ export function PlanningApsView() {
                             <td className="mono" style={{ fontWeight: 700 }}>
                               {String(rd.root_demand_id ?? rd.demand_id ?? rd.id ?? "")}
                             </td>
-                            <td className="mono">{String(rd.root_part_id ?? rd.part_id ?? "")}</td>
-                            <td className="mono">{String(rd.root_due_date ?? rd.due_date ?? "")}</td>
-                            <td className="align-right mono num">{String(rd.pegged_qty ?? rd.quantity ?? "0")}</td>
+                            <td data-label="Part" className="mono">{String(rd.root_part_id ?? rd.part_id ?? "")}</td>
+                            <td data-label="Due Date" className="mono">{String(rd.root_due_date ?? rd.due_date ?? "")}</td>
+                            <td data-label="Pegged Qty" className="align-right mono num">{String(rd.pegged_qty ?? rd.quantity ?? "0")}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -5896,7 +5896,7 @@ export function PlanningApsView() {
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Level</th>
@@ -5910,18 +5910,18 @@ export function PlanningApsView() {
                         {(peggingQuery.data?.links ?? []).map((link, idx) => (
                           <tr key={`peg-${idx}`}>
                             <td className="mono num">L{String(link.level ?? 0)}</td>
-                            <td className="mono" style={{ fontWeight: 650 }}>
+                            <td data-label="Supply / Planned Order" className="mono" style={{ fontWeight: 650 }}>
                               {formatPlanningDocumentLabel(
                                 String(link.planned_order_id ?? link.supply_doc_id ?? link.supply_ref ?? ""),
                               ).label}
                             </td>
-                            <td className="mono">
+                            <td data-label="Parent Order" className="mono">
                               {link.parent_planned_order_id
                                 ? formatPlanningDocumentLabel(String(link.parent_planned_order_id)).label
                                 : "—"}
                             </td>
-                            <td className="mono">{String(link.root_demand_id ?? link.demand_id ?? "")}</td>
-                            <td className="align-right mono num">{String(link.pegged_qty ?? link.quantity ?? "0")}</td>
+                            <td data-label="Root Demand" className="mono">{String(link.root_demand_id ?? link.demand_id ?? "")}</td>
+                            <td data-label="Qty" className="align-right mono num">{String(link.pegged_qty ?? link.quantity ?? "0")}</td>
                           </tr>
                         ))}
                       </tbody>

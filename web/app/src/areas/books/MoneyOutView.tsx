@@ -1621,7 +1621,7 @@ export function MoneyOutView() {
                 </h2>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Date</th>
@@ -1642,10 +1642,10 @@ export function MoneyOutView() {
                         }}
                       >
                         <td className="mono date-cell">{g.date}</td>
-                        <td className="mono">{g.po_id}</td>
-                        <td className="mono">{g.part_id}</td>
-                        <td className="align-right mono num">{g.quantity}</td>
-                        <td className="align-right money">{formatMoney(g.total_cost)}</td>
+                        <td data-label="PO #" className="mono">{g.po_id}</td>
+                        <td data-label="Part" className="mono">{g.part_id}</td>
+                        <td data-label="Qty" className="align-right mono num">{g.quantity}</td>
+                        <td data-label="Total Cost" className="align-right money">{formatMoney(g.total_cost)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1738,7 +1738,7 @@ export function MoneyOutView() {
               </div>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Vendor</th>
@@ -1766,14 +1766,14 @@ export function MoneyOutView() {
                             <div style={{ fontSize: "var(--text-xs)", color: "var(--status-orange)" }}>Unprofiled payee — W-9 required</div>
                           ) : null}
                         </td>
-                        <td className="mono">{v.category}</td>
-                        <td>
+                        <td data-label="Category" className="mono">{v.category}</td>
+                        <td data-label="W-9 Status">
                           <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-red"}`} data-testid={`w9-status-${v.id}`}>
                             {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
                           </span>
                         </td>
-                        <td className="align-right money">{formatMoney(v.amount)}</td>
-                        <td><span className="badge badge-amber">{v.boxLabel}</span></td>
+                        <td data-label="YTD Reportable" className="align-right money">{formatMoney(v.amount)}</td>
+                        <td data-label="Filing Status"><span className="badge badge-amber">{v.boxLabel}</span></td>
                       </tr>
                     ))
                   )}
@@ -1791,7 +1791,7 @@ export function MoneyOutView() {
                 <span className="badge badge-neutral">Tracked · No Filing Required</span>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Vendor</th>
@@ -1804,13 +1804,13 @@ export function MoneyOutView() {
                     {belowThreshold1099.map((v) => (
                       <tr key={`below-${v.id}`}>
                         <td style={{ fontWeight: 550 }}>{v.vendor}</td>
-                        <td>
+                        <td data-label="W-9 Status">
                           <span className={`badge ${v.w9OnFile ? "badge-green" : "badge-amber"}`}>
                             {v.w9OnFile ? "W-9 On File" : "Missing W-9"}
                           </span>
                         </td>
-                        <td className="align-right money">{formatMoney(v.amount)}</td>
-                        <td className="align-right money">
+                        <td data-label="Cash / Check / ACH" className="align-right money">{formatMoney(v.amount)}</td>
+                        <td data-label="Card / 1099-K Excluded" className="align-right money">
                           {formatMoney(v.excludedCardAmount ?? "0.00")}
                         </td>
                       </tr>
@@ -1830,7 +1830,7 @@ export function MoneyOutView() {
                 <span className="badge badge-neutral">IRS C-Corp / S-Corp Exempt</span>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Vendor</th>
@@ -1843,9 +1843,9 @@ export function MoneyOutView() {
                     {excludedCorporate1099.map((v) => (
                       <tr key={`corp-${v.id}`}>
                         <td style={{ fontWeight: 550 }}>{v.vendor}</td>
-                        <td>{formatEntityTypeLabel(v.entityType)}</td>
-                        <td className="align-right money">{formatMoney(v.amount)}</td>
-                        <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                        <td data-label="Entity Type">{formatEntityTypeLabel(v.entityType)}</td>
+                        <td data-label="YTD Paid" className="align-right money">{formatMoney(v.amount)}</td>
+                        <td data-label="Exemption Reason" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                           {v.exclusionReason || "Exempt corporate entity (non-attorney / non-medical)"}
                         </td>
                       </tr>

@@ -9565,7 +9565,7 @@ export function SalesCpqView() {
                   </div>
                 </div>
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th className="align-right">Break Qty</th>
@@ -9608,17 +9608,17 @@ export function SalesCpqView() {
                           <td className="align-right mono num" style={{ fontWeight: 700 }}>
                             {tier.qty} EA
                           </td>
-                          <td className="align-right money">{formatMoney(tier.setupAlloc)}</td>
-                          <td className="align-right money">{formatMoney(tier.materialUnit)}</td>
-                          <td className="align-right money">{formatMoney(tier.machiningUnit)}</td>
-                          <td className="align-right money">{formatMoney(tier.outsideUnit)}</td>
-                          <td className="align-right money" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                          <td data-label="Setup / pc" className="align-right money">{formatMoney(tier.setupAlloc)}</td>
+                          <td data-label="Material / pc" className="align-right money">{formatMoney(tier.materialUnit)}</td>
+                          <td data-label="Machining / pc" className="align-right money">{formatMoney(tier.machiningUnit)}</td>
+                          <td data-label="Outside / pc" className="align-right money">{formatMoney(tier.outsideUnit)}</td>
+                          <td data-label="Quoted Unit Price" className="align-right money" style={{ fontWeight: 700, color: "var(--accent)" }}>
                             {formatMoney(tier.unitPrice)}
                           </td>
-                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                          <td data-label="Extended Option Total" className="align-right money" style={{ fontWeight: 650 }}>
                             {formatMoney(tier.extPrice)}
                           </td>
-                          <td className="align-right mono">{tier.leadDays}d</td>
+                          <td data-label="Lead Time" className="align-right mono">{tier.leadDays}d</td>
                         </tr>
                       ))}
                     </tbody>
@@ -10768,7 +10768,7 @@ export function SalesCpqView() {
 
                               {(componentAtp.per_component ?? []).length > 0 && (
                                 <div className="table-wrap">
-                                  <table className="data-table">
+                                  <table className="data-table stack-on-phone">
                                     <thead>
                                       <tr>
                                         <th>Component</th>
@@ -10791,12 +10791,12 @@ export function SalesCpqView() {
                                               {comp.description}
                                             </div>
                                           </td>
-                                          <td className="r mono num">{comp.required_qty}</td>
-                                          <td className="r mono num">{comp.total_available}</td>
-                                          <td className="r mono num">{comp.shortage_qty}</td>
-                                          <td className="mono">{comp.best_plant_id || "—"}</td>
-                                          <td className="r mono num">{comp.item_lead_time_days}d</td>
-                                          <td>
+                                          <td data-label="Required" className="r mono num">{comp.required_qty}</td>
+                                          <td data-label="Available" className="r mono num">{comp.total_available}</td>
+                                          <td data-label="Shortage" className="r mono num">{comp.shortage_qty}</td>
+                                          <td data-label="Best Plant" className="mono">{comp.best_plant_id || "—"}</td>
+                                          <td data-label="Item Lead" className="r mono num">{comp.item_lead_time_days}d</td>
+                                          <td data-label="Status">
                                             <span
                                               className={`status-signal ${
                                                 comp.component_ready ? "ok" : "warn"
@@ -10831,7 +10831,7 @@ export function SalesCpqView() {
                                 </span>
                               </div>
                               <div className="table-wrap">
-                                <table className="data-table">
+                                <table className="data-table stack-on-phone">
                                   <thead>
                                     <tr>
                                       <th>Check</th>
@@ -10852,16 +10852,16 @@ export function SalesCpqView() {
                                           <td style={{ fontWeight: 600 }}>
                                             {String(f.name ?? f.spec_id ?? `Check ${idx + 1}`)}
                                           </td>
-                                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                                          <td data-label="Components" className="mono" style={{ fontSize: "var(--text-xs)" }}>
                                             {sideA} ↔ {sideB}
                                           </td>
-                                          <td className="align-right mono num">{gapMm.toFixed(2)} mm</td>
-                                          <td>
+                                          <td data-label="Measured Gap" className="align-right mono num">{gapMm.toFixed(2)} mm</td>
+                                          <td data-label="Verdict">
                                             <span className={`badge ${passed ? "badge-green" : "badge-red"}`}>
                                               {passed ? "Pass" : String(f.fit_state ?? "Clash")}
                                             </span>
                                           </td>
-                                          <td style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                                          <td data-label="Summary" style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                                             {String(f.summary ?? "")}
                                           </td>
                                         </tr>
@@ -11058,7 +11058,7 @@ export function SalesCpqView() {
                                     </span>
                                   </div>
                                   <div className="table-wrap">
-                                    <table className="data-table">
+                                    <table className="data-table stack-on-phone">
                                       <thead>
                                         <tr>
                                           <th>Seq</th>
@@ -11072,14 +11072,14 @@ export function SalesCpqView() {
                                         {rawRoutingOps.map((op, idx) => (
                                           <tr key={`${String(op.seq ?? op.op_seq ?? idx)}`} style={{ cursor: "default" }}>
                                             <td className="mono">{String(op.seq ?? op.op_seq ?? (idx + 1) * 10)}</td>
-                                            <td className="mono" style={{ fontWeight: 650 }}>
+                                            <td data-label="Work Center" className="mono" style={{ fontWeight: 650 }}>
                                               {String(op.work_center_id ?? "WC")}
                                             </td>
-                                            <td>{String(op.description ?? op.name ?? "Operation")}</td>
-                                            <td className="align-right mono num">
+                                            <td data-label="Operation">{String(op.description ?? op.name ?? "Operation")}</td>
+                                            <td data-label="Setup (m)" className="align-right mono num">
                                               {String(op.setup_minutes ?? "0")}
                                             </td>
-                                            <td className="align-right mono num">
+                                            <td data-label="Run (m/ea)" className="align-right mono num">
                                               {String(op.run_minutes_per_unit ?? op.run_minutes ?? "0")}
                                             </td>
                                           </tr>
@@ -11106,7 +11106,7 @@ export function SalesCpqView() {
                                 </span>
                               </div>
                               <div className="table-wrap">
-                                <table className="data-table">
+                                <table className="data-table stack-on-phone">
                                   <thead>
                                     <tr>
                                       <th>Item</th>
@@ -11131,23 +11131,23 @@ export function SalesCpqView() {
                                           }}
                                         >
                                           <td className="mono">{String(bl.item_no ?? (idx + 1) * 10)}</td>
-                                          <td className="mono" style={{ fontWeight: 650 }}>
+                                          <td data-label="Part" className="mono" style={{ fontWeight: 650 }}>
                                             {String(bl.part_id ?? "")}
                                           </td>
-                                          <td>{String(bl.description ?? "")}</td>
-                                          <td>
+                                          <td data-label="Description">{String(bl.description ?? "")}</td>
+                                          <td data-label="Category">
                                             <span className="badge badge-neutral">
                                               {String(bl.category ?? "Component")}
                                             </span>
                                           </td>
-                                          <td className="align-right mono num">{formatQtyField(bl.qty)}</td>
-                                          <td className="align-right money">
+                                          <td data-label="Qty" className="align-right mono num">{formatQtyField(bl.qty)}</td>
+                                          <td data-label="Unit Cost" className="align-right money">
                                             {fmtCcy(bl.unit_cost, configResult.currency)}
                                           </td>
-                                          <td className="align-right money" style={{ fontWeight: 650 }}>
+                                          <td data-label="Extended Cost" className="align-right money" style={{ fontWeight: 650 }}>
                                             {fmtCcy(bl.extended_cost, configResult.currency)}
                                           </td>
-                                          <td className="align-right mono">
+                                          <td data-label="Lead" className="align-right mono">
                                             {bl.lead_time_days != null ? `${String(bl.lead_time_days)}d` : "—"}
                                           </td>
                                         </tr>
@@ -11314,7 +11314,7 @@ export function SalesCpqView() {
 
                 {/* Order lines table; selecting a line updates the pricing waterfall */}
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Line</th>
@@ -11344,23 +11344,23 @@ export function SalesCpqView() {
                             onClick={() => inspectHanaOrderLine(selectedHanaOrder, line.posnr)}
                           >
                             <td className="mono">{line.posnr}</td>
-                            <td className="mono" style={{ fontWeight: 700 }}>
+                            <td data-label="Material" className="mono" style={{ fontWeight: 700 }}>
                               {line.matnr}
                             </td>
-                            <td>{line.description}</td>
-                            <td className="align-right mono num">
+                            <td data-label="Description">{line.description}</td>
+                            <td data-label="Ordered" className="align-right mono num">
                               {line.orderedQty} {line.unit}
                             </td>
-                            <td className="align-right mono num">
+                            <td data-label="Shipped" className="align-right mono num">
                               {line.shippedQty} {line.unit}
                             </td>
-                            <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                            <td data-label="Open" className="align-right mono num" style={{ fontWeight: 700 }}>
                               {line.openQty} {line.unit}
                             </td>
-                            <td className="align-right money" style={{ fontWeight: 700 }}>
+                            <td data-label="Net Value" className="align-right money" style={{ fontWeight: 700 }}>
                               {line.netValue}
                             </td>
-                            <td>
+                            <td data-label="Status / Tags">
                               <div className="no-strike" style={{ gap: 4, flexWrap: "wrap" }}>
                                 {line.rejectionCode && (
                                   <span className="badge badge-red mono">{line.rejectionLabel}</span>
@@ -11466,7 +11466,7 @@ export function SalesCpqView() {
                     </div>
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Step</th>
@@ -11494,7 +11494,7 @@ export function SalesCpqView() {
                               }
                             >
                               <td className="mono num">{step.step}</td>
-                              <td className="mono" style={{ fontWeight: 700 }}>
+                              <td data-label="Cond" className="mono" style={{ fontWeight: 700 }}>
                                 {step.kschl}
                                 {step.statistical && (
                                   <span
@@ -11515,9 +11515,9 @@ export function SalesCpqView() {
                                   </span>
                                 )}
                               </td>
-                              <td>{step.label}</td>
-                              <td className="align-right mono num">{step.rate}</td>
-                              <td
+                              <td data-label="Condition Description">{step.label}</td>
+                              <td data-label="Rate" className="align-right mono num">{step.rate}</td>
+                              <td data-label="Amount"
                                 className={`align-right money ${
                                   isInactive
                                     ? ""
@@ -11699,7 +11699,7 @@ export function SalesCpqView() {
                         </span>
                       </div>
                       <div className="table-wrap">
-                        <table className="data-table">
+                        <table className="data-table stack-on-phone">
                           <thead>
                             <tr>
                               <th>Item / Sched</th>
@@ -11715,10 +11715,10 @@ export function SalesCpqView() {
                                 <td className="mono">
                                   {sl.posnr} / {sl.etenr}
                                 </td>
-                                <td className="mono date-cell">{sl.edatu}</td>
-                                <td className="align-right mono num">{sl.wmeng}</td>
-                                <td className="align-right mono num">{sl.bmeng}</td>
-                                <td className="align-right mono num">{sl.shippedQty}</td>
+                                <td data-label="Delivery Date" className="mono date-cell">{sl.edatu}</td>
+                                <td data-label="Order (WMENG)" className="align-right mono num">{sl.wmeng}</td>
+                                <td data-label="Confirmed (BMENG)" className="align-right mono num">{sl.bmeng}</td>
+                                <td data-label="Shipped" className="align-right mono num">{sl.shippedQty}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -12591,7 +12591,7 @@ export function SalesCpqView() {
                       assigned fulfillment plant warehouse.
                     </div>
                   )}
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Line</th>
@@ -12619,8 +12619,8 @@ export function SalesCpqView() {
                         return (
                           <tr key={l.line_no} style={{ cursor: "default" }}>
                             <td className="mono">{l.line_no}</td>
-                            <td className="mono">{l.item_id}</td>
-                            <td className="mono" data-testid={`ship-line-plant-${l.line_no}`}>
+                            <td data-label="Part" className="mono">{l.item_id}</td>
+                            <td data-label="Plant" className="mono" data-testid={`ship-line-plant-${l.line_no}`}>
                               <span
                                 className={
                                   linePlant !== shipOrderTarget.plant_id
@@ -12631,7 +12631,7 @@ export function SalesCpqView() {
                                 {linePlant}
                               </span>
                             </td>
-                            <td>
+                            <td data-label="Warehouse">
                               {slocOptions.length > 0 ? (
                                 <select
                                   className="select mono"
@@ -12668,9 +12668,9 @@ export function SalesCpqView() {
                                 />
                               )}
                             </td>
-                            <td className="align-right mono num">{l.qty_ordered}</td>
-                            <td className="align-right mono num">{l.qty_shipped ?? "0"}</td>
-                            <td className="align-right">
+                            <td data-label="Ordered" className="align-right mono num">{l.qty_ordered}</td>
+                            <td data-label="Shipped" className="align-right mono num">{l.qty_shipped ?? "0"}</td>
+                            <td data-label="Ship Now" className="align-right">
                               <input
                                 type="number"
                                 min={0}
@@ -13303,7 +13303,7 @@ export function SalesCpqView() {
               </button>
             </div>
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th style={{ width: 140 }}>Part / SKU</th>
@@ -13329,7 +13329,7 @@ export function SalesCpqView() {
                           placeholder="SKU"
                         />
                       </td>
-                      <td>
+                      <td data-label="Description">
                         <input
                           className="input"
                           value={line.description}
@@ -13344,7 +13344,7 @@ export function SalesCpqView() {
                           required
                         />
                       </td>
-                      <td>
+                      <td data-label="Qty">
                         <input
                           type="number"
                           min={0.01}
@@ -13359,7 +13359,7 @@ export function SalesCpqView() {
                           }
                         />
                       </td>
-                      <td>
+                      <td data-label="Unit">
                         <input
                           className="input mono"
                           value={line.unit}
@@ -13370,7 +13370,7 @@ export function SalesCpqView() {
                           }
                         />
                       </td>
-                      <td>
+                      <td data-label="Unit Price">
                         <input
                           type="number"
                           min={0}
@@ -13431,7 +13431,7 @@ export function SalesCpqView() {
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Quote #</th>
@@ -13468,17 +13468,17 @@ export function SalesCpqView() {
                   return (
                     <tr key={rev.quote_id} style={{ cursor: "default" }}>
                       <td className="mono" style={{ fontWeight: 700 }}>{rev.quote_id}</td>
-                      <td className="mono">R{rev.revision_number}</td>
-                      <td className="mono date-cell">{rev.quote_date}</td>
-                      <td className="mono date-cell">{rev.valid_until || "—"}</td>
-                      <td className="r num money">{formatMoney(rev.grand_total)}</td>
-                      <td>
+                      <td data-label="Rev" className="mono">R{rev.revision_number}</td>
+                      <td data-label="Date" className="mono date-cell">{rev.quote_date}</td>
+                      <td data-label="Valid Until" className="mono date-cell">{rev.valid_until || "—"}</td>
+                      <td data-label="Total" className="r num money">{formatMoney(rev.grand_total)}</td>
+                      <td data-label="Status">
                         <span className={`status-signal ${revSignalTone}`}>
                           <span className="dot" />
                           <span>{revDisplayStatus}</span>
                         </span>
                       </td>
-                      <td className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
+                      <td data-label="Superseded By" className="mono cell-muted">{rev.superseded_by_quote_id || "—"}</td>
                     </tr>
                   );
                 })}

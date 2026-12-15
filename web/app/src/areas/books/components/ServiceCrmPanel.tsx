@@ -388,7 +388,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           </div>
         </div>
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone">
             <thead>
               <tr>
                 <th>Customer</th>
@@ -418,7 +418,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                           {c.customer_id}
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Property & Address">
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                           <MapPin size={12} />
                           <span>{p.label}</span>
@@ -427,8 +427,8 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                           {[p.street, p.city, p.state, p.postal_code].filter(Boolean).join(", ") || "—"}
                         </div>
                       </td>
-                      <td className="mono">{p.tax_zone || c.default_tax_zone || "—"}</td>
-                      <td>
+                      <td data-label="Tax Zone" className="mono">{p.tax_zone || c.default_tax_zone || "—"}</td>
+                      <td data-label="Field Access & Turf Notes">
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                           {p.gate_code && (
                             <span className="badge badge-neutral mono">
@@ -465,7 +465,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
           <h2 className="card-title">Recorded Field Visit History ({visits.length})</h2>
         </div>
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table stack-on-phone">
             <thead>
               <tr>
                 <th>Date</th>
@@ -492,8 +492,8 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                   return (
                     <tr key={v.visit_id}>
                       <td className="mono date-cell">{v.visit_date}</td>
-                      <td>{routes.find((r) => r.route_id === v.route_id)?.name ?? "Route"}</td>
-                      <td>
+                      <td data-label="Route">{routes.find((r) => r.route_id === v.route_id)?.name ?? "Route"}</td>
+                      <td data-label="Status">
                         <span
                           className={`badge ${
                             v.status === "completed"
@@ -510,17 +510,17 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                               : "Skipped (Gate)"}
                         </span>
                       </td>
-                      <td className="align-right money">
+                      <td data-label="Add-Ons" className="align-right money">
                         {addOnTotal > 0 ? formatMoney(addOnTotal) : "—"}
                       </td>
-                      <td className="mono">
+                      <td data-label="Invoice" className="mono">
                         {v.billed_invoice_id ? (
                           <span className="badge badge-green mono">{v.billed_invoice_id}</span>
                         ) : (
                           <span className="badge badge-neutral">Unbilled</span>
                         )}
                       </td>
-                      <td className="align-right">
+                      <td data-label="Proof Photo" className="align-right">
                         <label className="btn btn-ghost" style={{ cursor: "pointer" }}>
                           <Camera size={12} />
                           <span>{attachingVisitId === v.visit_id ? "Uploading…" : "Attach Proof"}</span>
@@ -588,7 +588,7 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
             </div>
           )}
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Customer / Property</th>
@@ -617,13 +617,13 @@ export function ServiceCrmPanel({ customers, routes, visits }: ServiceCrmPanelPr
                           {String(row.property_or_job_label ?? "")}
                         </div>
                       </td>
-                      <td className="align-right mono num">{String(row.completed_visits ?? 0)}</td>
-                      <td className="align-right money">{formatMoney(String(row.revenue ?? "0"))}</td>
-                      <td className="align-right money">{formatMoney(String(row.total_cost ?? "0"))}</td>
-                      <td className="align-right money" style={{ fontWeight: 700 }}>
+                      <td data-label="Visits" className="align-right mono num">{String(row.completed_visits ?? 0)}</td>
+                      <td data-label="Revenue" className="align-right money">{formatMoney(String(row.revenue ?? "0"))}</td>
+                      <td data-label="Total Cost" className="align-right money">{formatMoney(String(row.total_cost ?? "0"))}</td>
+                      <td data-label="Gross Profit" className="align-right money" style={{ fontWeight: 700 }}>
                         {formatMoney(String(row.gross_profit ?? "0"))}
                       </td>
-                      <td className="align-right mono">
+                      <td data-label="Margin" className="align-right mono">
                         {row.gross_margin_pct ? `${String(row.gross_margin_pct)}%` : "—"}
                       </td>
                     </tr>

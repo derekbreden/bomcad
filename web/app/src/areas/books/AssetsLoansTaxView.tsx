@@ -1342,7 +1342,7 @@ export function AssetsLoansTaxView() {
 
             {fuelPurchases.length > 0 && (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Date</th>
@@ -1356,12 +1356,12 @@ export function AssetsLoansTaxView() {
                     {fuelPurchases.map((fp, idx) => (
                       <tr key={String(fp.purchase_id ?? idx)}>
                         <td className="mono date-cell">{String(fp.date ?? "")}</td>
-                        <td>{String(fp.vendor_name ?? "")}</td>
-                        <td data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
+                        <td data-label="Vendor">{String(fp.vendor_name ?? "")}</td>
+                        <td data-label="Fuel Class" data-testid={`fuel-kind-label-${String(fp.purchase_id ?? idx)}`}>
                           {formatFuelKind(String(fp.fuel_kind ?? ""))}
                         </td>
-                        <td className="align-right mono num">{String(fp.gallons ?? "0")}</td>
-                        <td className="align-right money">{formatMoney(String(fp.total_cost ?? "0"))}</td>
+                        <td data-label="Gallons" className="align-right mono num">{String(fp.gallons ?? "0")}</td>
+                        <td data-label="Total Cost" className="align-right money">{formatMoney(String(fp.total_cost ?? "0"))}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1642,7 +1642,7 @@ export function AssetsLoansTaxView() {
             {/* Posted Payroll Batches Register with Reverse / Void */}
             {payrollBatches.length > 0 && (
               <div className="table-wrap" data-testid="payroll-batches-register">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Batch ID</th>
@@ -1662,19 +1662,19 @@ export function AssetsLoansTaxView() {
                       return (
                         <tr key={bId} style={{ opacity: isReversed ? 0.6 : 1 }}>
                           <td className="mono">{bId}</td>
-                          <td>
+                          <td data-label="Form">
                             <span className="badge badge-teal mono">
                               Form {String(b.payroll_form ?? "941")}
                             </span>
                           </td>
-                          <td>{String(b.provider_name ?? "Payroll")}</td>
-                          <td className="align-right money">
+                          <td data-label="Provider">{String(b.provider_name ?? "Payroll")}</td>
+                          <td data-label="Gross Wages" className="align-right money">
                             {formatMoney(String(b.total_gross_wages ?? "0"))}
                           </td>
-                          <td className="align-right money">
+                          <td data-label="H-2A Exempt" className="align-right money">
                             {formatMoney(String(b.total_h2a_exempt_wages ?? "0"))}
                           </td>
-                          <td className="align-right money">
+                          <td data-label="Net Pay" className="align-right money">
                             {formatMoney(String(b.total_net_pay ?? "0"))}
                           </td>
                           <td className="align-right">
@@ -1801,7 +1801,7 @@ export function AssetsLoansTaxView() {
 
           {liveNexusRows.length > 0 && (
             <div className="table-wrap" data-testid="live-nexus-summary-table">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>State</th>
@@ -1814,9 +1814,9 @@ export function AssetsLoansTaxView() {
                   {liveNexusRows.map((row) => (
                     <tr key={row.state}>
                       <td className="mono" style={{ fontWeight: 700 }}>{row.state}</td>
-                      <td className="align-right money">{formatMoney(row.gross_sales)}</td>
-                      <td className="align-right mono num">{row.tx_count}</td>
-                      <td>
+                      <td data-label="YTD Sales" className="align-right money">{formatMoney(row.gross_sales)}</td>
+                      <td data-label="Tx" className="align-right mono num">{row.tx_count}</td>
+                      <td data-label="Nexus Status">
                         <span className={`badge ${row.nexus_triggered ? "badge-red" : "badge-green"}`}>
                           {row.nexus_triggered ? "Nexus Triggered" : "Below Threshold"}
                         </span>

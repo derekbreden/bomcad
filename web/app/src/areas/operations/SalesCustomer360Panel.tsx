@@ -738,7 +738,7 @@ export function SalesCustomer360Panel({
           <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-muted)" }}>No customers match your search.</div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table" data-testid="customers-directory-table">
+            <table className="data-table stack-on-phone" data-testid="customers-directory-table">
               <thead>
                 <tr><th>Customer</th><th>Tier / Price List</th><th className="align-right">Credit Limit</th><th>Terms</th><th>Account Status</th><th className="align-right">Actions</th></tr>
               </thead>
@@ -751,16 +751,16 @@ export function SalesCustomer360Panel({
                         <div className="cell-focal">{c.name}</div>
                         <div className="mono cell-muted" style={{ fontSize: "11.5px" }}>{c.code || entry.id}{c.email ? ` · ${c.email}` : ""}</div>
                       </td>
-                      <td>
+                      <td data-label="Tier / Price List">
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                           {c.customer_tier && <span className="badge badge-teal">{c.customer_tier}</span>}
                           {c.price_list_id && <span className="badge badge-neutral mono">{c.price_list_id}</span>}
                           {!c.customer_tier && !c.price_list_id && <span className="cell-muted">Standard</span>}
                         </div>
                       </td>
-                      <td className="r num money">{c.credit_limit ? formatMoney(c.credit_limit) : "—"}</td>
-                      <td className="mono cell-muted" style={{ fontSize: "12px" }}>Net {c.payment_terms_days ?? 30}d</td>
-                      <td>
+                      <td data-label="Credit Limit" className="r num money">{c.credit_limit ? formatMoney(c.credit_limit) : "—"}</td>
+                      <td data-label="Terms" className="mono cell-muted" style={{ fontSize: "12px" }}>Net {c.payment_terms_days ?? 30}d</td>
+                      <td data-label="Account Status">
                         {c.credit_hold ? (
                           <span className="status-signal err"><span className="dot" /><span>Credit hold</span></span>
                         ) : c.delivery_block || c.billing_block ? (
@@ -926,7 +926,7 @@ export function SalesCustomer360Panel({
                       <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No sales orders on file for this customer.</div>
                     ) : (
                       <div className="table-wrap">
-                        <table className="data-table">
+                        <table className="data-table stack-on-phone">
                           <thead><tr><th>Order #</th><th>Date</th><th className="align-right">Total</th><th>Status</th><th /></tr></thead>
                           <tbody>
                             {c360.orders.slice(0, 12).map((o) => {
@@ -950,9 +950,9 @@ export function SalesCustomer360Panel({
                               return (
                                 <tr key={o.id} onClick={() => onOpenOrder(o.id)}>
                                   <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{o.id}</td>
-                                  <td className="mono date-cell">{o.order_date}</td>
-                                  <td className="align-right money">{formatMoney(tot, o.currency)}</td>
-                                  <td>
+                                  <td data-label="Date" className="mono date-cell">{o.order_date}</td>
+                                  <td data-label="Total" className="align-right money">{formatMoney(tot, o.currency)}</td>
+                                  <td data-label="Status">
                                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                       <span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(o.status ?? "confirmed")}</span></span>
                                       {isBlockedOrder && (
@@ -986,15 +986,15 @@ export function SalesCustomer360Panel({
                       <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>No quotes saved for this customer.</div>
                     ) : (
                       <div className="table-wrap">
-                        <table className="data-table">
+                        <table className="data-table stack-on-phone">
                           <thead><tr><th>Quote #</th><th>Title</th><th>Date</th><th>Status</th></tr></thead>
                           <tbody>
                             {c360.quotes.slice(0, 10).map((q) => (
                               <tr key={q.id} onClick={() => onOpenQuote(q.id)}>
                                 <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{q.id}</td>
-                                <td>{q.title}</td>
-                                <td className="mono date-cell">{q.quote_date}</td>
-                                <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(q.status ?? "draft")}</span></span></td>
+                                <td data-label="Title">{q.title}</td>
+                                <td data-label="Date" className="mono date-cell">{q.quote_date}</td>
+                                <td data-label="Status"><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(q.status ?? "draft")}</span></span></td>
                               </tr>
                             ))}
                           </tbody>
@@ -1014,7 +1014,7 @@ export function SalesCustomer360Panel({
                       <div className="card-body" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>Zero open receivables — all customer invoices are paid.</div>
                     ) : (
                       <div className="table-wrap">
-                        <table className="data-table">
+                        <table className="data-table stack-on-phone">
                           <thead><tr><th>Invoice #</th><th>Due Date</th><th className="align-right">Open Balance</th><th>Aging</th></tr></thead>
                           <tbody>
                             {c360.open_invoices.map((inv, idx) => {
@@ -1022,9 +1022,9 @@ export function SalesCustomer360Panel({
                               return (
                                 <tr key={asStr(inv.invoice_id, String(idx))} style={{ cursor: "default" }}>
                                   <td className="mono" style={{ fontWeight: 650, whiteSpace: "nowrap" }}>{asStr(inv.invoice_id)}</td>
-                                  <td className="mono date-cell">{asStr(inv.due_date ?? inv.date)}</td>
-                                  <td className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</td>
-                                  <td><span className={`badge ${pastDue > 0 ? "badge-red" : "badge-green"}`}>{pastDue > 0 ? `${pastDue}d overdue` : "Current"}</span></td>
+                                  <td data-label="Due Date" className="mono date-cell">{asStr(inv.due_date ?? inv.date)}</td>
+                                  <td data-label="Open Balance" className="align-right money" style={{ fontWeight: 650 }}>{formatMoney(asStr(inv.open_amount, "0"), asStr(inv.currency, "USD"))}</td>
+                                  <td data-label="Aging"><span className={`badge ${pastDue > 0 ? "badge-red" : "badge-green"}`}>{pastDue > 0 ? `${pastDue}d overdue` : "Current"}</span></td>
                                 </tr>
                               );
                             })}
@@ -1115,7 +1115,7 @@ export function SalesCustomer360Panel({
               )}
 
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead><tr><th>Opportunity</th><th>Stage</th><th className="align-right">Amount</th><th className="align-right">Weighted</th><th>Close Date</th><th>Owner</th></tr></thead>
                   <tbody>
                     {(opportunitiesQuery.data?.opportunities ?? []).length === 0 ? (
@@ -1127,7 +1127,7 @@ export function SalesCustomer360Panel({
                             <div className="cell-focal">{opp.title}</div>
                             <div className="cell-muted" style={{ fontSize: "11.5px" }}>{opp.id}{opp.customer_name ? ` · ${opp.customer_name}` : ""}{opp.next_step ? ` · Next: ${opp.next_step}` : ""}</div>
                           </td>
-                          <td>
+                          <td data-label="Stage">
                             {canWriteSales ? (
                               <select className="select inline-select" aria-label={`Stage for ${opp.title}`} value={opp.stage} onChange={(e) => void handlePatchOppStage(opp.id, e.target.value)}>
                                 {OPP_STAGES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
@@ -1136,10 +1136,10 @@ export function SalesCustomer360Panel({
                               <span className="badge badge-neutral">{stageLabel(opp.stage)}</span>
                             )}
                           </td>
-                          <td className="r num money">{formatMoney(opp.amount, opp.currency || "USD")}</td>
-                          <td className="r num money">{formatMoney(opp.weighted_amount ?? (parseDecimal(opp.amount) * opp.probability_pct) / 100, opp.currency || "USD")} <span className="cell-muted" style={{ fontSize: "11px" }}>({opp.probability_pct}%)</span></td>
-                          <td className="mono date-cell">{opp.expected_close_date || "—"}</td>
-                          <td>{opp.owner_name || "—"}</td>
+                          <td data-label="Amount" className="r num money">{formatMoney(opp.amount, opp.currency || "USD")}</td>
+                          <td data-label="Weighted" className="r num money">{formatMoney(opp.weighted_amount ?? (parseDecimal(opp.amount) * opp.probability_pct) / 100, opp.currency || "USD")} <span className="cell-muted" style={{ fontSize: "11px" }}>({opp.probability_pct}%)</span></td>
+                          <td data-label="Close Date" className="mono date-cell">{opp.expected_close_date || "—"}</td>
+                          <td data-label="Owner">{opp.owner_name || "—"}</td>
                         </tr>
                       ))
                     )}
@@ -1223,7 +1223,7 @@ export function SalesCustomer360Panel({
                     {(followUpsQuery.data?.overdue_count ?? 0) > 0 && <span className="badge badge-red mono">{followUpsQuery.data?.overdue_count} overdue</span>}
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead><tr><th>Follow-Up</th><th>Due</th><th>Contact</th><th className="align-right">Action</th></tr></thead>
                       <tbody>
                         {(followUpsQuery.data?.follow_ups ?? []).length === 0 ? (
@@ -1235,8 +1235,8 @@ export function SalesCustomer360Panel({
                                 <div className="cell-focal">{fu.subject}</div>
                                 <div className="cell-muted" style={{ fontSize: "11px" }}>{fu.customer_name || fu.customer_id}</div>
                               </td>
-                              <td><span className={`badge ${fu.is_overdue ? "badge-red" : "badge-neutral"} mono`}>{fu.follow_up_due_date}</span></td>
-                              <td style={{ fontSize: "11.5px" }}>
+                              <td data-label="Due"><span className={`badge ${fu.is_overdue ? "badge-red" : "badge-neutral"} mono`}>{fu.follow_up_due_date}</span></td>
+                              <td data-label="Contact" style={{ fontSize: "11.5px" }}>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                   {fu.mailto_href && <a href={fu.mailto_href}>Email</a>}
                                   {fu.tel_href && <a href={fu.tel_href}>Call</a>}
@@ -1316,7 +1316,7 @@ export function SalesCustomer360Panel({
               )}
 
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead><tr><th>Label</th><th>Address</th><th>Instructions</th><th className="align-right">Actions</th></tr></thead>
                   <tbody>
                     {(shipToQuery.data?.locations ?? []).length === 0 ? (
@@ -1328,8 +1328,8 @@ export function SalesCustomer360Panel({
                             <div className="cell-focal">{loc.label} {loc.is_default && <span className="badge badge-teal">Default</span>}</div>
                             {loc.recipient_name && <div className="cell-muted" style={{ fontSize: "11.5px" }}>{loc.recipient_name}{loc.phone ? ` · ${loc.phone}` : ""}</div>}
                           </td>
-                          <td>{formatAddr(loc.address)}</td>
-                          <td className="cell-muted">{loc.delivery_instructions || "—"}</td>
+                          <td data-label="Address">{formatAddr(loc.address)}</td>
+                          <td data-label="Instructions" className="cell-muted">{loc.delivery_instructions || "—"}</td>
                           <td className="r">
                             <RowActionMenu
                               overflow={canManageOwner ? [
@@ -1522,7 +1522,7 @@ export function SalesCustomer360Panel({
                     </div>
                   </div>
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th style={{ width: 54 }}>Line</th>
@@ -1538,10 +1538,10 @@ export function SalesCustomer360Panel({
                           return (
                             <tr key={line.line_no} style={{ cursor: "default" }}>
                               <td className="mono">{line.line_no}</td>
-                              <td className="mono" style={{ fontWeight: 600 }}>{line.item_id}</td>
-                              <td>{line.description || "—"}</td>
-                              <td className="r mono num">{line.remaining_qty}</td>
-                              <td className="r">
+                              <td data-label="Part" className="mono" style={{ fontWeight: 600 }}>{line.item_id}</td>
+                              <td data-label="Description">{line.description || "—"}</td>
+                              <td data-label="Remaining" className="r mono num">{line.remaining_qty}</td>
+                              <td data-label="Release Qty" className="r">
                                 <input
                                   type="number"
                                   min={0}
@@ -1577,7 +1577,7 @@ export function SalesCustomer360Panel({
               )}
 
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead><tr><th>Blanket PO</th><th>Valid Window</th><th className="align-right">Released / Agreed</th><th className="align-right">Remaining Value</th><th>Status</th><th className="align-right">Actions</th></tr></thead>
                   <tbody>
                     {customerBlankets.length === 0 ? (
@@ -1589,10 +1589,10 @@ export function SalesCustomer360Panel({
                             <div className="cell-focal mono">{b.blanket_po_number}</div>
                             <div className="cell-muted" style={{ fontSize: "11.5px" }}>{b.id} · {countOf(b.release_count, "release")}</div>
                           </td>
-                          <td className="mono date-cell">{b.valid_from} → {b.valid_until}</td>
-                          <td className="r mono num">{b.released_qty} / {b.agreed_qty}</td>
-                          <td className="r num money">{formatMoney(b.remaining_value, b.currency)}</td>
-                          <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(b.status)}</span></span></td>
+                          <td data-label="Valid Window" className="mono date-cell">{b.valid_from} → {b.valid_until}</td>
+                          <td data-label="Released / Agreed" className="r mono num">{b.released_qty} / {b.agreed_qty}</td>
+                          <td data-label="Remaining Value" className="r num money">{formatMoney(b.remaining_value, b.currency)}</td>
+                          <td data-label="Status"><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(b.status)}</span></span></td>
                           <td className="r">
                             <RowActionMenu
                               primary={canWriteSales && parseDecimal(b.remaining_qty) > 0 ? { label: "Release", onClick: () => openReleaseBlanket(b) } : undefined}
@@ -1744,7 +1744,7 @@ export function SalesCustomer360Panel({
               )}
 
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead><tr><th>RMA #</th><th>Reason &amp; Order</th><th className="align-right">Authorized</th><th>Status</th><th>Credit Memo</th><th className="align-right">Actions</th></tr></thead>
                   <tbody>
                     {customerRmas.length === 0 ? (
@@ -1783,13 +1783,13 @@ export function SalesCustomer360Panel({
                         return (
                           <tr key={r.id} style={{ cursor: "default" }}>
                             <td className="mono" style={{ fontWeight: 700 }}>{r.id}</td>
-                            <td>
+                            <td data-label="Reason & Order">
                               <div>{r.reason}</div>
                               <div className="cell-muted mono" style={{ fontSize: "11px" }}>{r.sales_order_id ? `SO ${r.sales_order_id}` : "Standalone"} · Plant {r.plant_id}</div>
                             </td>
-                            <td className="r num money">{formatMoney(r.authorized_total, r.currency)}</td>
-                            <td><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(r.status)}</span></span></td>
-                            <td className="mono" style={{ fontSize: "11.5px" }}>
+                            <td data-label="Authorized" className="r num money">{formatMoney(r.authorized_total, r.currency)}</td>
+                            <td data-label="Status"><span className="status-signal neutral"><span className="dot" /><span>{formatStatusLabel(r.status)}</span></span></td>
+                            <td data-label="Credit Memo" className="mono" style={{ fontSize: "11.5px" }}>
                               {r.credit_memo_id ? (
                                 r.credit_memo_id
                               ) : !isReceivedOrInspected && statusLower !== "closed" ? (

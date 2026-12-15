@@ -1602,18 +1602,19 @@ textarea {
     display: none;
   }
 
-  /* A value carries the name of its column beside it. */
+  /* A value carries the name of its column beside it, in the cell's left padding: 38% of the row
+     is 61.29% (38/62) of the cell's content width. The cell grows to fit a name on two lines. */
   .data-table.stack-on-phone td[data-label] {
-    position: relative;
-    padding-left: 36%;
+    display: flow-root;
+    padding-left: 38%;
     text-align: left;
   }
 
   .data-table.stack-on-phone td[data-label]::before {
     content: attr(data-label);
-    position: absolute;
-    left: 0;
-    width: calc(36% - 12px);
+    float: left;
+    width: calc(61.29% - 12px);
+    margin-left: -61.29%;
     padding-top: 1px;
     font-family: var(--font-sans);
     font-size: var(--fs-xs);

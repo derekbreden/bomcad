@@ -3968,7 +3968,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table" style={{ width: "100%", tableLayout: "fixed" }}>
+                <table className="data-table stack-on-phone" style={{ width: "100%", tableLayout: "fixed" }}>
                   <colgroup>
                     <col />
                     <col style={{ width: 196 }} />
@@ -4094,7 +4094,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </span>
                             </div>
                           </td>
-                          <td className="align-right mono num">
+                          <td className="align-right mono num" data-label={shelfPlantFilter ? `On Hand (${shelfPlantFilter})` : "On Hand"}>
                             <div style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                               {formatQty(row.onHand)} {row.unit}
                             </div>
@@ -4123,7 +4123,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </div>
                             )}
                           </td>
-                          <td
+                          <td data-label="On Order"
                             className="align-right mono num"
                             data-testid={`shelf-on-order-${row.partId}`}
                             title={
@@ -4141,7 +4141,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           >
                             {row.onOrder > 0 ? `${formatQty(row.onOrder)} ${row.unit}` : "0"}
                           </td>
-                          <td
+                          <td data-label="Reorder"
                             className="align-right mono num"
                             data-testid={`shelf-reorder-${row.partId}`}
                             title={
@@ -4155,7 +4155,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           >
                             {row.reorderPoint > 0 ? `${formatQty(row.reorderPoint)} ${row.unit}` : "—"}
                           </td>
-                          <td style={{ minWidth: 0, overflow: "hidden" }}>
+                          <td data-label="Status & Alerts" style={{ minWidth: 0, overflow: "hidden" }}>
                             <div style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center", minWidth: 0 }}>
                               {row.status === "out_of_stock" ? (
                                 <span className="badge badge-red">Out of Stock</span>
@@ -4310,7 +4310,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
                 {filteredMultiPlantParts.length > 0 && (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Part</th>
@@ -4336,7 +4336,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   </div>
                                 )}
                               </td>
-                              <td>
+                              <td data-label="Per-Plant Stock & Net ATP">
                                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                                   {mp.by_plant.map((bp) => {
                                     const atp = parseDecimal(bp.net_atp);
@@ -4357,7 +4357,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   })}
                                 </div>
                               </td>
-                              <td>
+                              <td data-label="Transfer Recommendation">
                                 {rec ? (
                                   <span className="badge badge-teal mono">
                                     Move {rec.suggested_transfer_qty}: {rec.from_plant_id} → {rec.to_plant_id} (short {rec.shortage_qty})
@@ -4420,7 +4420,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       ACTIVE INTER-PLANT TRANSFERS{profileConfig.showHanaTabs ? " (SAP 641)" : ""}
                     </div>
                     <div className="table-wrap">
-                      <table className="data-table">
+                      <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
                             <th>Transfer #</th>
@@ -4460,13 +4460,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             return (
                               <tr key={transferId} data-testid={`shelf-active-sto-${transferId}`}>
                                 <td className="mono" style={{ fontWeight: 650 }}>{transferId}</td>
-                                <td className="mono">{t.part_id}</td>
-                                <td className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
-                                <td className="align-right mono num">
+                                <td data-label="Part" className="mono">{t.part_id}</td>
+                                <td data-label="Route" className="mono">{t.from_plant_id} → {t.to_plant_id}</td>
+                                <td data-label="In Transit / Ordered" className="align-right mono num">
                                   {t.qty_in_transit} / {t.qty_ordered}
                                 </td>
-                                <td className="mono date-cell">{t.due_date || "—"}</td>
-                                <td>
+                                <td data-label="Due" className="mono date-cell">{t.due_date || "—"}</td>
+                                <td data-label="Status">
                                   <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
                                     <span className="badge badge-blue">{formatStatusLabel(t.status)}</span>
                                     {t.priority && t.priority !== "normal" && (
@@ -4864,7 +4864,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Requisition #</th>
@@ -4894,7 +4894,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
                             {req.id}
                           </td>
-                          <td>
+                          <td data-label="Part / Description">
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                               <span className="mono" style={{ fontWeight: 600 }}>
                                 {req.item_id}
@@ -4934,11 +4934,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 </div>
                               )}
                           </td>
-                          <td className="align-right mono num">
+                          <td data-label="Qty Needed" className="align-right mono num">
                             {req.qty} {req.unit}
                           </td>
-                          <td className="mono date-cell">{req.needed_date}</td>
-                          <td onClick={(e) => e.stopPropagation()}>
+                          <td data-label="Needed By" className="mono date-cell">{req.needed_date}</td>
+                          <td data-label="Supplier" onClick={(e) => e.stopPropagation()}>
                             {req.preferred_vendor_id ? (
                               <span>{vendorNameById.get(req.preferred_vendor_id) ?? req.preferred_vendor_id}</span>
                             ) : vendorsList.length > 0 ? (
@@ -5072,7 +5072,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Request #</th>
@@ -5098,26 +5098,26 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       return (
                         <tr key={otv.id} data-testid={`otv-row-${otv.id}`}>
                           <td className="mono" style={{ fontWeight: 700 }}>{otv.id}</td>
-                          <td>
+                          <td data-label="Vendor & Contact">
                             <div style={{ fontWeight: 600 }}>{otv.vendor_name}</div>
                             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
                               {[otv.email, otv.justification].filter(Boolean).join(" · ") || "—"}
                             </div>
                           </td>
-                          <td className="mono" style={{ fontSize: "var(--text-xs)" }}>
+                          <td data-label="Tax ID / Terms" className="mono" style={{ fontSize: "var(--text-xs)" }}>
                             <div>{otv.tax_id || "—"}</div>
                             <div style={{ color: "var(--text-muted)" }}>
                               Net {otv.payment_terms_days ?? 30}d
                             </div>
                           </td>
-                          <td className="mono">
+                          <td data-label="Linked PR" className="mono">
                             {otv.linked_pr_id ? (
                               <span className="badge badge-neutral mono">{otv.linked_pr_id}</span>
                             ) : (
                               "—"
                             )}
                           </td>
-                          <td>
+                          <td data-label="Status">
                             <span
                               className={`badge ${
                                 otv.status === "approved"
@@ -5194,7 +5194,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>PR #</th>
@@ -5229,7 +5229,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       return (
                         <tr key={prId} data-testid={`buyer-queue-pr-row-${prId}`}>
                           <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{prId}</td>
-                          <td>
+                          <td data-label="Description & Accounting">
                             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                               <span style={{ fontWeight: 600 }}>
                                 {pr.description || pr.item_id}
@@ -5253,13 +5253,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 .join(" · ") || pr.plant_id}
                             </div>
                           </td>
-                          <td className="align-right mono num">
+                          <td data-label="Qty / Est Total" className="align-right mono num">
                             <div>{pr.qty} {pr.unit}</div>
                             <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                               {formatMoney(pr.estimated_total ?? "0", companyCurrency)}
                             </div>
                           </td>
-                          <td>
+                          <td data-label="Supplier / Status">
                             {!pr.ready_to_convert && pr.pending_one_time_vendor_request_id ? (
                               <span className="badge badge-orange mono">
                                 Blocked · {pr.pending_one_time_vendor_request_id}
@@ -5273,7 +5273,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </span>
                             )}
                           </td>
-                          <td className="mono date-cell">{pr.needed_date}</td>
+                          <td data-label="Needed" className="mono date-cell">{pr.needed_date}</td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
                             <RowActionMenu
                               primary={
@@ -5325,7 +5325,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>PO #</th>
@@ -5354,8 +5354,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       return (
                         <tr key={poId} data-testid={`buyer-queue-draft-po-${poId}`}>
                           <td className="mono nowrap" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>{poId}</td>
-                          <td>{po.vendor_name || po.vendor_id}</td>
-                          <td>
+                          <td data-label="Vendor">{po.vendor_name || po.vendor_id}</td>
+                          <td data-label="Scope">
                             <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                               <span className="badge badge-neutral mono">
                                 {po.line_count} line{po.line_count === 1 ? "" : "s"}
@@ -5366,8 +5366,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               ))}
                             </div>
                           </td>
-                          <td className="align-right money">{formatMoney(po.total_value, po.currency)}</td>
-                          <td className="mono date-cell">{po.expected_date || "—"}</td>
+                          <td data-label="Total" className="align-right money">{formatMoney(po.total_value, po.currency)}</td>
+                          <td data-label="Expected" className="mono date-cell">{po.expected_date || "—"}</td>
                           <td className="align-right" onClick={(e) => e.stopPropagation()}>
                             <RowActionMenu
                               primary={
@@ -5535,7 +5535,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Date</th>
@@ -5589,22 +5589,22 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         }}
                       >
                         <td className="mono date-cell">{m.date}</td>
-                        <td>
+                        <td data-label="Type / Code">
                           <span className={`badge ${qtyNum >= 0 ? "badge-green" : "badge-orange"}`}>
                             {formatMovementLabel(m.sap_code || m.movement_type, profileConfig.showHanaTabs)}
                           </span>
                         </td>
-                        <td className="mono" style={{ fontWeight: 700 }}>
+                        <td data-label="Part" className="mono" style={{ fontWeight: 700 }}>
                           {m.part_id}
                         </td>
-                        <td className="mono">
+                        <td data-label="Plant / Location" className="mono">
                           {m.plant} · {m.sloc}
                         </td>
-                        <td className={`align-right mono num ${qtyNum < 0 ? "money-neg" : "money-pos"}`} style={{ fontWeight: 700 }}>
+                        <td data-label="Qty" className={`align-right mono num ${qtyNum < 0 ? "money-neg" : "money-pos"}`} style={{ fontWeight: 700 }}>
                           {qtyNum > 0 ? `+${m.qty}` : m.qty} {m.unit}
                         </td>
-                        <td className="align-right money">{formatMoney(m.unit_cost, m.currency)}</td>
-                        <td className="mono" style={{ color: "var(--text-secondary)" }}>
+                        <td data-label="Unit Cost" className="align-right money">{formatMoney(m.unit_cost, m.currency)}</td>
+                        <td data-label="Reference" className="mono" style={{ color: "var(--text-secondary)" }}>
                           {m.reference || m.order_id || "—"}
                         </td>
                       </tr>
@@ -5723,7 +5723,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                     </div>
                   ) : (
                     <div className="table-wrap">
-                      <table className="data-table">
+                      <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
                             <th>GL Account</th>
@@ -5770,16 +5770,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               <td className="mono" style={{ fontWeight: 700 }}>
                                 {bucket.account}
                               </td>
-                              <td>{bucket.label}</td>
-                              <td className="align-right money">{formatMoney(bucket.subledger_value)}</td>
-                              <td className="align-right money">{formatMoney(bucket.gl_value)}</td>
-                              <td
+                              <td data-label="Inventory Bucket">{bucket.label}</td>
+                              <td data-label="Subledger Value" className="align-right money">{formatMoney(bucket.subledger_value)}</td>
+                              <td data-label="GL Balance" className="align-right money">{formatMoney(bucket.gl_value)}</td>
+                              <td data-label="Variance"
                                 className="align-right money"
                                 style={{ color: bucket.verified ? "var(--status-green)" : "var(--status-red)" }}
                               >
                                 {formatMoney(bucket.variance)}
                               </td>
-                              <td>
+                              <td data-label="Proof">
                                 {bucket.verified ? (
                                   <span className="badge badge-green">Verified</span>
                                 ) : (
@@ -5939,7 +5939,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </div>
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>SAP Table / Bucket</th>
@@ -5966,9 +5966,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             <span style={{ fontWeight: 600 }}>{row.specialStockIndicator}</span>
                           </div>
                         </td>
-                        <td className="mono" style={{ fontWeight: 700 }}>{row.material}</td>
-                        <td className="mono">{row.plant} / {row.sloc}</td>
-                        <td>
+                        <td data-label="Material" className="mono" style={{ fontWeight: 700 }}>{row.material}</td>
+                        <td data-label="Plant / SLoc" className="mono">{row.plant} / {row.sloc}</td>
+                        <td data-label="Batch / Special Owner">
                           <div className="mono" style={{ fontWeight: 600 }}>{row.batchOrOwner}</div>
                           {row.zzHeatLot && (
                             <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
@@ -5976,16 +5976,16 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             </div>
                           )}
                         </td>
-                        <td className="align-right mono num" style={{ fontWeight: 700 }}>
+                        <td data-label="Qty" className="align-right mono num" style={{ fontWeight: 700 }}>
                           {row.qty} {row.unit}
                         </td>
-                        <td>
+                        <td data-label="GL / Valuation">
                           <div className="money" style={{ fontWeight: 700 }}>{row.valuation}</div>
                           <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                             GL {row.glAccount}
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Shelf-Life / QM Status">
                           {row.expired ? (
                             <span className="badge badge-red mono" data-testid={`batch-expired-${row.batchOrOwner}`}>
                               EXPIRED {row.expiryDate}
@@ -5998,7 +5998,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             <span className="badge badge-neutral">{row.bucketLabel}</span>
                           )}
                         </td>
-                        <td>
+                        <td data-label="MRP Nettable">
                           {row.nettableForMrp ? (
                             <span className="badge badge-green">
                               <ShieldCheck size={11} />
@@ -6023,7 +6023,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 <span className="badge badge-teal mono">{countOf(lquaBins.length, "bin quant")}</span>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Warehouse / Bin</th>
@@ -6038,11 +6038,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         <td className="mono" style={{ fontWeight: 650 }}>
                           {String(b.lgnum ?? "")} / {String(b.lgpla ?? b.bin ?? "")}
                         </td>
-                        <td className="mono">{String(b.matnr ?? b.material ?? "")}</td>
-                        <td className="mono">
+                        <td data-label="Material" className="mono">{String(b.matnr ?? b.material ?? "")}</td>
+                        <td data-label="Plant / SLoc" className="mono">
                           {String(b.werks ?? b.plant ?? "")} / {String(b.lgort ?? b.sloc ?? "")}
                         </td>
-                        <td className="align-right mono num">
+                        <td data-label="Available Qty" className="align-right mono num">
                           {String(b.verme ?? b.qty ?? "0")} {String(b.meins ?? b.uom ?? "EA")}
                         </td>
                       </tr>
@@ -6525,7 +6525,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             </div>
 
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Line / Item</th>
@@ -6546,7 +6546,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             #{line.line_no} · {line.item_id}
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Category">
                           {cat === "non_stock" && line.work_order_id ? (
                             <span className="badge badge-teal mono">WO WIP (1310) · {line.work_order_id}</span>
                           ) : cat === "service" && line.work_order_id ? (
@@ -6559,10 +6559,10 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                             <span className="badge badge-green">Stock</span>
                           )}
                         </td>
-                        <td className="align-right mono num">
+                        <td data-label="Open Qty" className="align-right mono num">
                           {formatQty(openQty)} {line.unit}
                         </td>
-                        <td className="align-right">
+                        <td data-label="Receive Now" className="align-right">
                           <input
                             className="input mono num"
                             style={{ width: 92, textAlign: "right" }}
@@ -6850,7 +6850,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                       </span>
                     </div>
                     {Array.isArray(je.lines) && je.lines.length > 0 && (
-                      <table className="data-table">
+                      <table className="data-table stack-on-phone">
                         <thead>
                           <tr>
                             <th>Account</th>
@@ -6863,11 +6863,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           {je.lines.map((ln, idx) => (
                             <tr key={`${je.id}-${idx}`}>
                               <td className="mono" style={{ fontWeight: 650 }}>{ln.account || "—"}</td>
-                              <td style={{ fontSize: "var(--text-xs)" }}>{ln.memo || je.description || "—"}</td>
-                              <td className="align-right money">
+                              <td data-label="Memo" style={{ fontSize: "var(--text-xs)" }}>{ln.memo || je.description || "—"}</td>
+                              <td data-label="Debit" className="align-right money">
                                 {parseDecimal(ln.debit) > 0 ? formatMoney(ln.debit, companyCurrency) : "—"}
                               </td>
-                              <td className="align-right money">
+                              <td data-label="Credit" className="align-right money">
                                 {parseDecimal(ln.credit) > 0 ? formatMoney(ln.credit, companyCurrency) : "—"}
                               </td>
                             </tr>

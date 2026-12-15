@@ -1382,7 +1382,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 <h2 className="card-title">Customer Estimates ({liveEstimates.length})</h2>
               </div>
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table stack-on-phone">
                   <thead>
                     <tr>
                       <th>Estimate #</th>
@@ -1403,11 +1403,11 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                       return (
                         <tr key={est.estimate_id}>
                           <td className="mono" style={{ fontWeight: 700 }}>{est.estimate_id}</td>
-                          <td>{est.customer_name}</td>
-                          <td className="mono date-cell">{est.date}</td>
-                          <td className="mono date-cell">{validUntil}</td>
-                          <td className="align-right money">{formatMoney(est.total)}</td>
-                          <td>
+                          <td data-label="Customer">{est.customer_name}</td>
+                          <td data-label="Date" className="mono date-cell">{est.date}</td>
+                          <td data-label="Valid Until" className="mono date-cell">{validUntil}</td>
+                          <td data-label="Total" className="align-right money">{formatMoney(est.total)}</td>
+                          <td data-label="Status">
                             <span className={`badge ${badgeClass}`} data-testid={`estimate-status-${est.estimate_id}`}>
                               {statusLabel}
                             </span>

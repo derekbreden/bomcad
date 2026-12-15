@@ -2274,7 +2274,7 @@ export function PartsStageView() {
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Document</th>
@@ -2327,13 +2327,13 @@ export function PartsStageView() {
                         <div className="mono cell-focal">{doc.doknr}</div>
                         <div className="cell-muted" style={{ fontSize: "var(--fs-xs)" }}>{doc.label}</div>
                       </td>
-                      <td className="mono">v{doc.dokvr}</td>
-                      <td>
+                      <td data-label="Ver" className="mono">v{doc.dokvr}</td>
+                      <td data-label="Status">
                         <span className={`badge ${doc.dokst === "RL" ? "badge-green" : "badge-red"} mono`}>
                           {doc.dokst}
                         </span>
                       </td>
-                      <td>
+                      <td data-label="Supplier Packet">
                         {doc.supplierReleasable ? (
                           <span className="status-signal ok">
                             <span className="dot" />
@@ -2525,7 +2525,7 @@ export function PartsStageView() {
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     {isLiveServerConnected && <th>Material (MATNR)</th>}
@@ -2555,12 +2555,12 @@ export function PartsStageView() {
                       {isLiveServerConnected && (
                         <td className="mono cell-focal">{pl.matnr}</td>
                       )}
-                      <td className="mono cell-focal">{pl.werks}</td>
-                      <td className="mono">{pl.mmsta || "—"}</td>
-                      <td>{pl.t141Text}</td>
-                      <td className="mono">{pl.mmstd}</td>
-                      <td className="mono">{formatRevDisplay(pl.revlv === "—" ? null : pl.revlv)}</td>
-                      <td>
+                      <td data-label="Plant (WERKS)" className="mono cell-focal">{pl.werks}</td>
+                      <td data-label="MARC.MMSTA" className="mono">{pl.mmsta || "—"}</td>
+                      <td data-label="T141 Rule Description">{pl.t141Text}</td>
+                      <td data-label="Effective (MMSTD)" className="mono">{pl.mmstd}</td>
+                      <td data-label="MARC.REVLV" className="mono">{formatRevDisplay(pl.revlv === "—" ? null : pl.revlv)}</td>
+                      <td data-label="PO / WO Creation">
                         {pl.orderAllowed ? (
                           <span className="status-signal warn">
                             <span className="dot" />
@@ -2592,7 +2592,7 @@ export function PartsStageView() {
             <span className="badge badge-orange mono">{countOf(livePlmQmel.length, "notification")}</span>
           </div>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table stack-on-phone">
               <thead>
                 <tr>
                   <th>Notification</th>
@@ -2607,11 +2607,11 @@ export function PartsStageView() {
                 {livePlmQmel.map((q) => (
                   <tr key={q.qmnum}>
                     <td className="mono cell-focal">{q.qmnum}</td>
-                    <td className="mono">{q.qmart}</td>
-                    <td className="mono">{q.matnr}</td>
-                    <td className="mono">{q.werks}</td>
-                    <td>{q.description}</td>
-                    <td className="mono">
+                    <td data-label="Type" className="mono">{q.qmart}</td>
+                    <td data-label="Material" className="mono">{q.matnr}</td>
+                    <td data-label="Plant" className="mono">{q.werks}</td>
+                    <td data-label="Description">{q.description}</td>
+                    <td data-label="Priority / Status" className="mono">
                       {q.priority !== "—" ? `P${q.priority} · ` : ""}
                       {q.status}
                     </td>
@@ -3527,7 +3527,7 @@ export function PartsStageView() {
                 </div>
               ) : (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Component</th>
@@ -3543,9 +3543,9 @@ export function PartsStageView() {
                           <td>
                             <RecordLink kind="part" id={line.component_item_id} />
                           </td>
-                          <td className="align-right mono num">{line.qty_per}</td>
-                          <td className="mono">{line.unit}</td>
-                          <td className="mono">{line.operation_seq ?? "—"}</td>
+                          <td data-label="Qty / Asm" className="align-right mono num">{line.qty_per}</td>
+                          <td data-label="Unit" className="mono">{line.unit}</td>
+                          <td data-label="Op Seq" className="mono">{line.operation_seq ?? "—"}</td>
                           <td className="align-right">
                             <RowActionMenu
                               primary={{
@@ -3589,7 +3589,7 @@ export function PartsStageView() {
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table stack-on-phone">
                       <thead>
                         <tr>
                           <th>Parent Assembly</th>
@@ -3616,12 +3616,12 @@ export function PartsStageView() {
                                 {p.parent_name}
                               </div>
                             </td>
-                            <td className="mono">L{p.depth}</td>
-                            <td className="align-right mono num">
+                            <td data-label="Depth" className="mono">L{p.depth}</td>
+                            <td data-label="Qty / Cumul." className="align-right mono num">
                               {p.qty_per} / {p.cumulative_qty_per} {p.unit}
                             </td>
-                            <td className="align-right mono num">{p.open_work_orders}</td>
-                            <td className="align-right mono num">{p.open_sales_orders}</td>
+                            <td data-label="Open WOs" className="align-right mono num">{p.open_work_orders}</td>
+                            <td data-label="Open SOs" className="align-right mono num">{p.open_sales_orders}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -3673,7 +3673,7 @@ export function PartsStageView() {
                 </div>
               ) : (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table stack-on-phone">
                     <thead>
                       <tr>
                         <th>Run ID</th>
@@ -3689,14 +3689,14 @@ export function PartsStageView() {
                         return (
                           <tr key={run.run_id}>
                             <td className="mono cell-focal">{run.run_id}</td>
-                            <td>
+                            <td data-label="Verdict">
                               <span className={`status-signal ${cls}`}>
                                 <span className="dot" />
                                 <span>{formatEnumLabel(run.verdict)}</span>
                               </span>
                             </td>
-                            <td>{run.actor_id || "—"}</td>
-                            <td className="mono cell-muted">
+                            <td data-label="Recorded By">{run.actor_id || "—"}</td>
+                            <td data-label="Date" className="mono cell-muted">
                               {run.created_at.slice(0, 16).replace("T", " ")}
                             </td>
                           </tr>

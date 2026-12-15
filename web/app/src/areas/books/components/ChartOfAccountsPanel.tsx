@@ -644,7 +644,7 @@ export function ChartOfAccountsPanel({
       )}
 
       <div className="table-wrap">
-        <table className="data-table">
+        <table className="data-table stack-on-phone">
           <thead>
             <tr>
               <th style={{ width: 90 }}>Code</th>
@@ -691,7 +691,7 @@ export function ChartOfAccountsPanel({
                         </div>
                       )}
                     </td>
-                    <td onClick={(e) => isEditing && e.stopPropagation()}>
+                    <td data-label="Account Name" onClick={(e) => isEditing && e.stopPropagation()}>
                       {isEditing ? (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <input
@@ -733,12 +733,12 @@ export function ChartOfAccountsPanel({
                         <span style={{ fontWeight: 550 }}>{acct.name}</span>
                       )}
                     </td>
-                    <td>
+                    <td data-label="Type">
                       <span className="badge badge-neutral">
                         {ACCOUNT_TYPE_LABELS[acct.accountType]}
                       </span>
                     </td>
-                    <td onClick={(e) => e.stopPropagation()}>
+                    <td data-label="Tax / Schedule Line" onClick={(e) => e.stopPropagation()}>
                       <select
                         aria-label={`Tax line for ${acct.code}`}
                         data-testid={`coa-tax-line-select-${acct.code}`}
@@ -763,12 +763,12 @@ export function ChartOfAccountsPanel({
                         ))}
                       </select>
                     </td>
-                    <td>
+                    <td data-label="Status">
                       <span className={`badge ${acct.active ? "badge-green" : "badge-neutral"}`}>
                         {acct.active ? "Active" : "Inactive"}
                       </span>
                     </td>
-                    <td
+                    <td data-label="Balance"
                       className={`align-right money ${
                         parseDecimal(acct.balance) < 0 ? "money-neg" : ""
                       }`}
