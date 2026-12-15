@@ -22,6 +22,7 @@ use crate::accounts::{
     load_accounts_catalog, require_active_account, resolve_account_by_role, small_biz_accounts,
 };
 use crate::purchasing::company_party_info;
+use crate::reports::{FARM_TAX_LINE, extract_schedule_f_line_key};
 use crate::types::{ActionSignOff, BOOKS_WRITER_ID, date_to_utc, de_decimal_flex, round_ccy};
 use crate::vault::BooksWorkspace;
 
@@ -865,11 +866,6 @@ pub fn import_payroll_register_v2(
         )?;
     }
     let is_ag_farm_profile = ws.business_profile() == Some(BusinessProfile::AgFarm);
-    let employer_tax_exp_acct = if is_ag_farm_profile {
-        resolve_ag_farm_taxes_account(&catalog).unwrap_or_else(|| payroll_exp_acct.clone())
-    } else {
-        payroll_exp_acct.clone()
-    };
     let ccy = ws.currency();
 
     let mut total_gross_wages = Decimal::ZERO;
@@ -971,6 +967,11 @@ pub fn import_payroll_register_v2(
         )));
     }
 
+    let employer_tax_exp_acct = if is_ag_farm_profile && total_employer_taxes > Decimal::ZERO {
+        farm_employer_tax_account(ws, &catalog, &req.sign_off)?
+    } else {
+        payroll_exp_acct.clone()
+    };
     let is_form_943 = req.is_agricultural_form_943
         || has_any_h2a
         || req.payroll_form.trim().eq_ignore_ascii_case("943")
@@ -1797,27 +1798,42 @@ pub fn fuel_tax_credit_summary(
     })
 }
 
-/// Resolves the Schedule F Line 29 farm taxes expense account on an agricultural chart of accounts.
-fn resolve_ag_farm_taxes_account(
+fn farm_employer_tax_account(
+    ws: &BooksWorkspace,
     catalog: &BTreeMap<AccountCode, BooksAccount>,
-) -> Option<AccountCode> {
-    let default_code = AccountCode::from("6290");
-    if let Some(acct) = catalog.get(&default_code)
-        && acct.active
-        && acct.account_type == AccountType::Expense
-    {
-        return Some(acct.code.clone());
+    sign_off: &ActionSignOff,
+) -> ErpResult<AccountCode> {
+    let mapped = catalog.values().filter(|account| {
+        account.active
+            && account.account_type == AccountType::Expense
+            && account.tax_line_hint.as_deref().and_then(extract_schedule_f_line_key).as_deref()
+                == Some("29")
+    });
+    if let Some(account) = mapped.min_by_key(|account| account.code.as_str() != "6290") {
+        return Ok(account.code.clone());
     }
-    catalog
-        .values()
-        .find(|a| {
-            a.active
-                && a.account_type == AccountType::Expense
-                && a.tax_line_hint
-                    .as_deref()
-                    .is_some_and(|h| h.to_ascii_lowercase().contains("schedule f line 29"))
+
+    let code = (6290..=6999)
+        .map(|n| n.to_string())
+        .find(|code| {
+            !catalog.contains_key(&AccountCode::from(code.as_str()))
+                && (code == "6290" || bomcad_master::ag_farm_template_account(code).is_none())
         })
-        .map(|a| a.code.clone())
+        .ok_or_else(|| ErpError::Validation(
+            "Assign an active expense account to Schedule F line 29 before importing payroll.".into(),
+        ))?;
+    let account = create_account(
+        ws,
+        CreateAccountRequest {
+            code,
+            name: "Employer Payroll Taxes".into(),
+            account_type: AccountType::Expense,
+            role: AccountRole::Expense,
+            tax_line_hint: Some(FARM_TAX_LINE.into()),
+            sign_off: sign_off.clone(),
+        },
+    )?;
+    Ok(account.code)
 }
 
 /// Ensures a standard Books account exists in the vault's persisted Chart of Accounts.
@@ -2213,14 +2229,11 @@ mod tests {
         assert_eq!(sum.estimated_form_4136_credit, dec("279.60")); // 1000*0.243 + 200*0.183
     }
 
-    #[test]
-    fn ag_farm_form_943_payroll_debits_wages_to_6220_and_employer_taxes_to_6290() {
+    fn farm_books() -> (TempDir, BooksWorkspace) {
         use std::sync::Arc;
         use bomcad_erp_core::CompanyCode;
         use bomcad_master::MasterStore;
         use bomcad_platform_db::TenantDb;
-        use crate::reports::build_schedule_f_report;
-        use crate::types::AccountingBasis;
 
         let tmp = TempDir::new().unwrap();
         let tenant_db = Arc::new(TenantDb::open(&tmp.path().join("workspace.sqlite")).unwrap());
@@ -2263,44 +2276,148 @@ mod tests {
         )
         .unwrap();
 
-        let res = import_payroll_register_v2(
-            &ws,
-            PayrollRegisterImportV2Request {
-                batch_id: "AG943-2026-10".into(),
-                provider_name: "AgPayroll Pro".into(),
-                pay_period_start: d(2026, 10, 1),
-                pay_period_end: d(2026, 10, 15),
-                posting_date: d(2026, 10, 15),
-                bank_account: "1100".into(),
-                lines: vec![
-                    PayrollLineV2Input {
-                        cost_center: "CC-HARVEST".into(),
-                        gross_wages: dec("4000.00"),
-                        employer_taxes: dec("306.00"),
-                        employee_withholdings: dec("600.00"),
-                        net_pay: dec("3400.00"),
-                        is_h2a_exempt: false,
-                        h2a_exempt_wages: None,
-                        enterprise_tag: Some("CORN-2026".into()),
-                    },
-                    PayrollLineV2Input {
-                        cost_center: "CC-H2A".into(),
-                        gross_wages: dec("2500.00"),
-                        employer_taxes: dec("0.00"),
-                        employee_withholdings: dec("0.00"),
-                        net_pay: dec("2500.00"),
-                        is_h2a_exempt: true,
-                        h2a_exempt_wages: None,
-                        enterprise_tag: Some("CORN-2026".into()),
-                    },
-                ],
-                tax_remittance_date: None,
-                payroll_form: "943".into(),
-                is_agricultural_form_943: true,
+        (tmp, ws)
+    }
+
+    fn harvest_payroll() -> PayrollRegisterImportV2Request {
+        PayrollRegisterImportV2Request {
+            batch_id: "AG943-2026-10".into(),
+            provider_name: "AgPayroll Pro".into(),
+            pay_period_start: d(2026, 10, 1),
+            pay_period_end: d(2026, 10, 15),
+            posting_date: d(2026, 10, 15),
+            bank_account: "1100".into(),
+            lines: vec![
+                PayrollLineV2Input {
+                    cost_center: "CC-HARVEST".into(),
+                    gross_wages: dec("4000.00"),
+                    employer_taxes: dec("306.00"),
+                    employee_withholdings: dec("600.00"),
+                    net_pay: dec("3400.00"),
+                    is_h2a_exempt: false,
+                    h2a_exempt_wages: None,
+                    enterprise_tag: Some("CORN-2026".into()),
+                },
+                PayrollLineV2Input {
+                    cost_center: "CC-H2A".into(),
+                    gross_wages: dec("2500.00"),
+                    employer_taxes: dec("0.00"),
+                    employee_withholdings: dec("0.00"),
+                    net_pay: dec("2500.00"),
+                    is_h2a_exempt: true,
+                    h2a_exempt_wages: None,
+                    enterprise_tag: Some("CORN-2026".into()),
+                },
+            ],
+            tax_remittance_date: None,
+            payroll_form: "943".into(),
+            is_agricultural_form_943: true,
+            sign_off: owner(),
+        }
+    }
+
+    #[test]
+    fn farm_payroll_keeps_imported_bank_fees_separate_from_employer_taxes() {
+        use crate::checks::{CheckSplitLine, WriteCheckRequest, write_check};
+        use crate::export_zip::build_accountant_zip_bytes;
+        use crate::reports::build_schedule_f_report;
+        use crate::types::AccountingBasis;
+        use std::io::Cursor;
+
+        let (_tmp, ws) = farm_books();
+        let expense = |code: &str, name: &str, hint: Option<&str>| {
+            create_account(&ws, CreateAccountRequest {
+                code: code.into(),
+                name: name.into(),
+                account_type: AccountType::Expense,
+                role: AccountRole::Expense,
+                tax_line_hint: hint.map(str::to_owned),
                 sign_off: owner(),
-            },
-        )
-        .unwrap();
+            }).unwrap()
+        };
+        let imported = expense("6290", "Bank Charges", None);
+        expense("6291", "Custom fee", Some("Schedule F Line 290"));
+        write_check(&ws, WriteCheckRequest {
+            check_id: None,
+            check_number: None,
+            bank_account_code: "1100".into(),
+            date: d(2026, 3, 5),
+            payee_vendor_id: None,
+            payee_name: "Pinnacle Bank".into(),
+            memo: "Wire fee".into(),
+            lines: vec![CheckSplitLine {
+                account_code: "6290".into(),
+                amount: dec("35.00"),
+                memo: "Wire fee".into(),
+                dimensions: None,
+            }],
+            sign_off: owner(),
+        }).unwrap();
+
+        let first = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        let replay = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.payroll_journal_id, first.payroll_journal_id);
+        let catalog = load_accounts_catalog(&ws).unwrap();
+        assert_eq!(catalog[&imported.code], imported);
+        assert_eq!(farm_employer_tax_account(&ws, &catalog, &owner()).unwrap().as_str(), "6292");
+        let from = d(2026, 1, 1);
+        let to = d(2026, 12, 31);
+        for basis in [AccountingBasis::Cash, AccountingBasis::Accrual] {
+            let report = build_schedule_f_report(&ws, from, to, basis).unwrap();
+            for (line, code, amount) in [("29", "6292", "306.00"), ("32", "6290", "35.00")] {
+                let row = report.part_ii_expenses.iter().find(|r| r.line == line).unwrap();
+                assert_eq!(row.amount, dec(amount));
+                assert_eq!(row.accounts.len(), 1);
+                assert_eq!(row.accounts[0].account_code.as_str(), code);
+            }
+        }
+
+        let package = build_accountant_zip_bytes(&ws, from, to, "ag_farm").unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(package.zip_bytes)).unwrap();
+        for name in ["01_profit_and_loss_cash.csv", "02_profit_and_loss_accrual.csv"] {
+            let mut csv = csv::Reader::from_reader(archive.by_name(name).unwrap());
+            let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+            let fee = rows.iter().find(|row| &row[1] == "6290").unwrap();
+            assert_eq!((&fee[2], &fee[3], &fee[4]), ("Bank Charges", "Schedule F Line 32", "-35.00"));
+            let tax = rows.iter().find(|row| &row[1] == "6292").unwrap();
+            assert_eq!(&tax[2], "Employer Payroll Taxes");
+            assert!(tax[3].starts_with(FARM_TAX_LINE));
+            assert_eq!(&tax[4], "-306.00");
+        }
+    }
+
+    #[test]
+    fn farm_payroll_uses_an_explicit_tax_mapping_when_the_template_number_is_taken() {
+        let (_tmp, ws) = farm_books();
+        for (code, name, hint) in [
+            ("6290", "Bank Charges", None),
+            ("6712", "Employer Contributions", Some("schedule F line 29 (payroll taxes)")),
+        ] {
+            create_account(&ws, CreateAccountRequest {
+                code: code.into(),
+                name: name.into(),
+                role: AccountRole::Expense,
+                account_type: AccountType::Expense,
+                tax_line_hint: hint.map(str::to_owned),
+                sign_off: owner(),
+            }).unwrap();
+        }
+        import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
+        let engine = build_finance_engine(&ws).unwrap();
+        let trial = engine.trial_balance(ws.store(), ws.company(), d(2026, 12, 31)).unwrap();
+        assert_eq!(trial.account_debit_minus_credit("6712"), dec("306"));
+        assert_eq!(trial.account_debit_minus_credit("6290"), Decimal::ZERO);
+        assert!(trial.is_balanced);
+    }
+
+    #[test]
+    fn ag_farm_form_943_payroll_debits_wages_to_6220_and_employer_taxes_to_6290() {
+        use crate::reports::build_schedule_f_report;
+        use crate::types::AccountingBasis;
+
+        let (_tmp, ws) = farm_books();
+        let res = import_payroll_register_v2(&ws, harvest_payroll()).unwrap();
 
         assert!(res.is_agricultural_form_943);
         assert_eq!(res.total_gross_wages, dec("6500.00"));

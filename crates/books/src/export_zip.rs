@@ -61,7 +61,7 @@ use crate::receipts::list_receipts;
 use crate::reports::{
     JournalHumanizer, build_schedule_f_report, build_schedule_f_report_from_is,
     classify_asset_class, classify_liability_class, collect_cash_basis_pnl_lines,
-    compute_cash_basis_income_statement, financial_statements, is_ag_farm_workspace,
+    compute_cash_basis_income_statement, farm_template_hint, financial_statements, is_ag_farm_workspace,
     is_form_4797_account,
 };
 use crate::tax_payroll::{
@@ -975,9 +975,8 @@ fn resolve_tax_line_hint(acct: &BooksAccount, line_hint: Option<&str>, profile: 
     let code = acct.code.as_str();
     match profile {
         "ag_farm" | "farm" | "schedule_f" => {
-            // Delegate strictly to the SSOT in `bomcad_master::ag_farm_schedule_f_line_hint`.
-            if let Some(ssot_hint) = bomcad_master::ag_farm_schedule_f_line_hint(code) {
-                return ssot_hint.to_string();
+            if let Some(hint) = farm_template_hint(code) {
+                return hint.to_string();
             }
             match acct.role {
                 AccountRole::Form4797Sec1231 => "Form 4797 Part I".into(),

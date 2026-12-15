@@ -952,7 +952,14 @@ pub fn build_classified_balance_sheet(
     }
 }
 
-fn extract_schedule_f_line_key(hint: &str) -> Option<String> {
+pub(crate) const FARM_TAX_LINE: &str = "Schedule F Line 29";
+
+/// The farm tax expense needs an explicit mapping. An import can reuse its number for another expense.
+pub(crate) fn farm_template_hint(code: &str) -> Option<&'static str> {
+    ag_farm_schedule_f_line_hint(code).filter(|hint| *hint != FARM_TAX_LINE)
+}
+
+pub(crate) fn extract_schedule_f_line_key(hint: &str) -> Option<String> {
     let lower = hint.trim().to_ascii_lowercase();
     let pos = lower.find("schedule f")?;
     let after = &lower[pos + "schedule f".len()..];
@@ -1091,7 +1098,7 @@ pub fn build_schedule_f_report_from_is(
         ("26", "Seeds and plants", "Schedule F Line 26"),
         ("27", "Storage and warehousing", "Schedule F Line 27"),
         ("28", "Supplies", "Schedule F Line 28"),
-        ("29", "Taxes", "Schedule F Line 29"),
+        ("29", "Taxes", FARM_TAX_LINE),
         ("30", "Utilities", "Schedule F Line 30"),
         ("31", "Veterinary, breeding, and medicine", "Schedule F Line 31"),
         ("32", "Other farm expenses", "Schedule F Line 32"),
@@ -1106,7 +1113,7 @@ pub fn build_schedule_f_report_from_is(
             continue;
         }
         let acct = catalog.get(code);
-        let ssot_hint = ag_farm_schedule_f_line_hint(code.as_str());
+        let ssot_hint = farm_template_hint(code.as_str());
         let live_hint = acct.and_then(|a| a.tax_line_hint.as_deref());
         let effective_hint = live_hint.or(ssot_hint);
         if is_form_4797_account(acct, code.as_str(), effective_hint, true) {

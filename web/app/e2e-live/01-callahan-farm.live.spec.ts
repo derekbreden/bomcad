@@ -126,10 +126,9 @@ const QBO_JSON_EXPORT = JSON.stringify(
   2,
 );
 
-test.use({ video: "off" });
-
-test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC (ag_farm)", () => {
+test.describe("Callahan Creek Grain & Cattle LLC", () => {
   test.describe.configure({ timeout: 120_000 });
+  test.use({ viewport: { width: 1440, height: 1080 } });
 
   let server: LiveBomcadServer;
 
@@ -152,126 +151,59 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     }
   });
 
-  test("full live ag_farm workflow: profile UI, QB dry-run->commit, bill+voucher check PDF, 1100/2510 banking, NE/943/4136, Cash vs Accrual P&L + Schedule F CPA .zip", async ({
-    page,
-  }) => {
+  test("Import farm books, pay a bill by check, post payroll and export Schedule F", async ({ page }) => {
     const auditor = attachLiveAuditor(page);
-
+    await page.clock.setFixedTime(new Date("2026-12-15T12:00:00Z"));
     await server.authenticatePage(page, "#callahan-farm/books/overview");
+    const company = page.getByRole("combobox", { name: "Company scope selector" });
+    await expect(company).toHaveValue("callahan-farm");
+    await expect(company.locator("option:checked")).toHaveText("Callahan Creek Grain & Cattle LLC");
 
-    // Wait for live session & tenant metadata to finish hydrating
-    await expect(page.getByTestId("topbar-tenant-pill")).toContainText(
-      "Callahan Creek Grain & Cattle LLC",
-    );
-    await expect(page.getByTestId("topbar-profile-pill")).toContainText("Ag / Schedule F");
+    const books = page.getByRole("navigation", { name: "Books destinations" });
+    await expect(books.getByRole("button", { name: /CNC|Planning|MD04/ })).toHaveCount(0);
+    await expect(books.getByRole("button", { name: "Equipment, Loans & Tax" })).toBeVisible();
+    await books.getByRole("button", { name: "All studios" }).click();
+    await page.getByTestId("studio-cad").click();
+    await expect(page.getByRole("navigation", { name: "CAD destinations" }).getByRole("button", { name: /CNC/ })).toBeVisible();
+    await page.getByRole("button", { name: "All studios" }).click();
+    await page.getByTestId("studio-inventory").click();
+    await expect(page.getByRole("button", { name: "Planning & MRP" })).toBeVisible();
+    await expect(company).toHaveValue("callahan-farm");
 
-    // 1. Verify profile-adapted UI: Sidebar hides CNC & MD04 by default, reveals ONLY via toggle-all-workspaces-btn
-    const areaTabs = page.getByRole("tablist", { name: "Bomcad Areas" });
-    await areaTabs.getByRole("tab", { name: "Engineering" }).click();
-    await expect(page.locator("aside.sidebar").getByRole("button", { name: /CNC/i })).toHaveCount(0);
-    await expect(page.getByTestId("toggle-all-workspaces-btn")).toBeVisible();
-
-    await areaTabs.getByRole("tab", { name: "Operations" }).click();
-    await expect(
-      page.locator("aside.sidebar").getByRole("button", { name: /Planning \(MD04/i }),
-    ).toHaveCount(0);
-
-    // Toggle "Show all workspaces" -> MD04 and CNC now appear
-    await page.getByTestId("toggle-all-workspaces-btn").click();
-    await expect(
-      page.locator("aside.sidebar").getByRole("button", { name: /Planning \(MD04/i }),
-    ).toBeVisible();
-    await areaTabs.getByRole("tab", { name: "Engineering" }).click();
-    await expect(
-      page.locator("aside.sidebar").getByRole("button", { name: /CNC/i }),
-    ).toBeVisible();
-
-    // Return to tailored Ag / Schedule F workspaces
-    await page.getByTestId("toggle-all-workspaces-btn").click();
-    await areaTabs.getByRole("tab", { name: "Operations" }).click();
-    await expect(
-      page.locator("aside.sidebar").getByRole("button", { name: /Planning \(MD04/i }),
-    ).toHaveCount(0);
-
-    // 2. QuickBooks CSV + QBO JSON 2-Step Dry-Run -> Commit in IntegrationsImportView
-    await page.locator("aside.sidebar").getByRole("button", { name: /Integrations/i }).click();
-    await expect(page.getByRole("heading", { name: /Integrations & Migration Import/i })).toBeVisible();
-    // HANA tab must be hidden on non-HANA ag_farm vault
+    await page.getByRole("button", { name: "Integrations & Import" }).click();
+    await expect(page.getByRole("heading", { name: "Integrations & Migration Import" })).toBeVisible();
     await expect(page.getByTestId("hana-sandbox-tab")).toHaveCount(0);
 
-    const qbFileInput = page.locator(
-      'input[type="file"][accept=".csv,.iif,.zip,.json"]',
-    );
+    const importFile = page.getByLabel("Import QuickBooks Export");
+    const preview = page.getByTestId("migration-dry-run-panel");
+    const migration = () => page.waitForResponse(res =>
+      res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") && res.request().method() === "POST");
+    for (const file of [
+      { name: "Callahan_GL_2026.csv", mimeType: "text/csv", buffer: Buffer.from(MESSY_QBD_GL_CSV) },
+      { name: "Callahan_QBO_2026.json", mimeType: "application/json", buffer: Buffer.from(QBO_JSON_EXPORT) },
+    ]) {
+      const [dryRun] = await Promise.all([migration(), importFile.setInputFiles(file)]);
+      expect(dryRun.status()).toBe(200);
+      expect(dryRun.request().postDataJSON().commit).toBe(false);
+      await expect(preview).toContainText("Ready to Commit");
+      const [commit] = await Promise.all([migration(), page.getByTestId("commit-migration-btn").click()]);
+      expect(commit.status()).toBe(200);
+      expect(commit.request().postDataJSON().commit).toBe(true);
+      await expect(preview).toContainText("Committed");
+      await expect(page.getByTestId("migration-import-log")).toContainText("QuickBooks migration committed to ledger");
+    }
 
-    // 2a. Messy QuickBooks Desktop GL CSV Dry-Run -> Commit
-    const csvDryRunResp = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
-        res.request().method() === "POST",
-    );
-    await qbFileInput.setInputFiles({
-      name: "Callahan_GL_2026.csv",
-      mimeType: "text/csv",
-      buffer: Buffer.from(MESSY_QBD_GL_CSV, "utf8"),
-    });
-    const csvDryRun = await csvDryRunResp;
-    expect(csvDryRun.status()).toBe(200);
-
-    await expect(page.getByTestId("migration-dry-run-panel")).toBeVisible();
-    await expect(page.getByTestId("migration-dry-run-panel")).toContainText("Ready to Commit");
-
-    const csvCommitResp = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
-        res.request().method() === "POST",
-    );
-    await page.getByTestId("commit-migration-btn").click();
-    const csvCommit = await csvCommitResp;
-    expect(csvCommit.status()).toBe(200);
-    await expect(page.getByTestId("migration-dry-run-panel")).toContainText("Committed");
-    await expect(page.getByTestId("migration-import-log")).toContainText(
-      /QuickBooks migration committed to live ledger/i,
-    );
-
-    // 2b. QuickBooks Online JSON Dry-Run -> Commit
-    const qboDryRunResp = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
-        res.request().method() === "POST",
-    );
-    await qbFileInput.setInputFiles({
-      name: "Callahan_QBO_2026.json",
-      mimeType: "application/json",
-      buffer: Buffer.from(QBO_JSON_EXPORT, "utf8"),
-    });
-    const qboDryRun = await qboDryRunResp;
-    expect(qboDryRun.status()).toBe(200);
-    await expect(page.getByTestId("migration-dry-run-panel")).toContainText("Ready to Commit");
-
-    const qboCommitResp = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/tenants/callahan-farm/migrations/quickbooks") &&
-        res.request().method() === "POST",
-    );
-    await page.getByTestId("commit-migration-btn").click();
-    const qboCommit = await qboCommitResp;
-    expect(qboCommit.status()).toBe(200);
-    await expect(page.getByTestId("migration-dry-run-panel")).toContainText("Committed");
-
-    // 3. Enter Vendor Bill + Write & Print Voucher Check (`books.checks.write` -> real %PDF-) in MoneyOutView
-    await areaTabs.getByRole("tab", { name: "Books" }).click();
-    await page.locator("aside.sidebar").getByRole("button", { name: /Money Out/i }).click();
+    await page.getByTestId("studio-books").click();
+    await books.getByRole("button", { name: /Money Out/i }).click();
     await expect(page.getByRole("heading", { name: /Money Out/i })).toBeVisible();
 
     await page.getByTestId("new-vendor-bill-btn").click();
     const billDrawer = page.getByTestId("new-vendor-bill-drawer");
     await expect(billDrawer).toBeVisible();
 
-    await billDrawer.locator("#vb-id").fill("BILL-FC-2026-01");
     await billDrawer.locator("#vb-ref").fill("FC-INV-8821");
     await billDrawer.locator("#vb-date").fill("2026-04-10");
     await billDrawer.locator("#vb-due").fill("2026-05-10");
-    await billDrawer.locator("#vb-vendor-id").fill("V-FRONTIER");
     await billDrawer.locator("#vb-vendor-name").fill("Frontier Co-op");
     await billDrawer.locator("#vb-desc").fill("Spring seed & chemical inputs");
 
@@ -294,22 +226,20 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     await page.getByTestId("submit-vendor-bill-btn").click();
     expect((await postBillResp).status()).toBe(200);
     await expect(billDrawer).toBeHidden();
-    await expect(page.locator("main.main-pane")).toContainText("BILL-FC-2026-01");
-    await expect(page.locator("main.main-pane")).toContainText("$18,700.00");
+    await expect(page.getByRole("main")).toContainText("FC-INV-8821");
+    await expect(page.getByRole("main")).toContainText("$18,700.00");
 
-    // Switch to Checks & Laser PDF subtab, apply check to open bill, write & verify real %PDF- stream!
-    await page.getByRole("button", { name: /Checks & Laser PDF/i }).click();
+    await page.getByTestId("tab-checks").click();
+    await page.getByRole("button", { name: /Pay bills/ }).click();
     await page.locator("#chk-num").fill("1055");
     await page.locator("#chk-date").fill("2026-04-18");
-    await page.locator("#chk-payee").fill("Frontier Co-op");
-    await page.locator("#chk-memo").fill("Spring inputs settlement");
 
-    // Apply check to BILL-FC-2026-01 (C6 unified AP settlement)
-    const billCheckboxLabel = page.locator("label", { hasText: "BILL-FC-2026-01" });
+    const billCheckboxLabel = page.locator("label", { hasText: "FC-INV-8821" });
     await expect(billCheckboxLabel).toBeVisible();
     await billCheckboxLabel.locator('input[type="checkbox"]').check();
-    await expect(page.locator("#chk-amt")).toHaveValue("18700.00");
+    await expect(page.getByRole("status").filter({ hasText: "Pay Frontier Co-op" })).toContainText("$18,700.00");
 
+    await page.locator("#chk-memo").fill("Spring inputs settlement");
     const checkWritePromise = page.waitForResponse(
       (res) =>
         res.url().includes("/api/tenants/callahan-farm/books/op/books.checks.write") &&
@@ -337,24 +267,18 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     const checkDownload = await checkDownloadPromise;
     expect(checkDownload.suggestedFilename().toLowerCase()).toContain(".pdf");
 
-    await expect(page.locator("main.main-pane")).toContainText("#1055");
+    const check = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "1055", exact: true }) });
+    await expect(check).toContainText("Frontier Co-op");
+    await expect(check).toContainText("$18,700.00");
 
-    // Capture crisp visual proof screenshot #1: Books / Money Out Check Register
     const booksShot = await captureVisualProof(page, "01-callahan-farm", "books");
     expect(fs.statSync(booksShot).size).toBeGreaterThan(5_000);
 
-    // 4. Assets, Loans (Operating LOC 2510), Form 4136 Fuel, NE Nebraska State, Form 943 Payroll
-    await page
-      .locator("aside.sidebar")
-      .getByRole("button", { name: /Equipment, Livestock, Loans & Tax/i })
-      .click();
-    await expect(page.getByTestId("form-4136-fuel-card")).toBeVisible();
-
-    // 4a. Register Operating LOC on GL 2510 so Banking Recon tests real 2510 LOC statements
+    await books.getByRole("button", { name: "Equipment, Loans & Tax" }).click();
+    await page.getByRole("tab", { name: "Loans" }).click();
     await page.getByTestId("register-loan-btn").click();
     const loanDrawer = page.getByTestId("register-loan-drawer");
     await expect(loanDrawer).toBeVisible();
-    await loanDrawer.locator("#ln-id").fill("LOC-FCSA-2026");
     await loanDrawer.locator("#ln-kind").selectOption("operating_loc");
     await loanDrawer.locator("#ln-lender").fill("Farm Credit Services of America");
     await loanDrawer.locator("#ln-gl").selectOption("2510");
@@ -368,15 +292,16 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
       (res) =>
         res.url().includes("/books/op/books.loans.register") && res.request().method() === "POST",
     );
-    await loanDrawer.getByRole("button", { name: /Register Loan \/ LOC/i }).click();
+    await loanDrawer.getByTestId("submit-register-loan-btn").click();
     expect((await regLoanResp).status()).toBe(200);
-    await expect(page.locator("main.main-pane")).toContainText("LOC-FCSA-2026");
+    await expect(page.getByRole("main")).toContainText("Farm Credit Services of America");
 
-    // 4b. Log Off-Road Diesel Fuel Purchase (Form 4136 credit)
+    await page.getByRole("tab", { name: "Fuel tax credit" }).click();
+    await expect(page.getByTestId("form-4136-fuel-card")).toBeVisible();
+
     await page.getByTestId("record-fuel-btn").click();
     const fuelDrawer = page.getByTestId("record-fuel-drawer");
     await expect(fuelDrawer).toBeVisible();
-    await fuelDrawer.locator("#fuel-id").fill("FUEL-2026-01");
     await fuelDrawer.locator("#fuel-date").fill("2026-05-15");
     await fuelDrawer.locator("#fuel-vendor").fill("Custer County Co-op Bulk Fuel");
     await fuelDrawer.locator("#fuel-kind").selectOption("undyed_off_road_diesel");
@@ -392,20 +317,26 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     expect((await fuelResp).status()).toBe(200);
     await expect(page.getByTestId("form-4136-fuel-card")).toContainText("$291.60");
 
-    // 4c. Verify NE (Nebraska) is selectable in 50-state tax table + run live nexus evaluation
+    await expect(page.getByRole("tab", { name: "Sales tax" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Open Command Palette" }).click();
+    const palette = page.getByRole("dialog", { name: "Command Palette" });
+    await palette.getByRole("textbox").fill("Show all business tools");
+    await palette.getByRole("button", { name: /Show all business tools/ }).click();
+    await page.getByRole("tab", { name: "Sales tax" }).click();
     const stateSelect = page.getByTestId("tax-state-select");
     await stateSelect.selectOption("NE");
     await expect(stateSelect).toHaveValue("NE");
-    await expect(page.locator("main.main-pane")).toContainText(/NE Rate:/);
+    await expect(page.getByRole("main")).toContainText("Rate in Nebraska");
 
     const nexusResp = page.waitForResponse(
       (res) => res.url().includes("/integrations/nexus") && res.request().method() === "POST",
     );
-    await page.getByRole("button", { name: /Evaluate 50-State Nexus/i }).click();
+    await page.getByRole("button", { name: "Check economic nexus" }).click();
     expect((await nexusResp).status()).toBe(200);
-    await expect(page.locator("main.main-pane")).toContainText(/Evaluated 51 jurisdictions/i);
+    await expect(page.getByRole("main")).toContainText("Under the nexus line in every state");
 
-    // 4d. Form 943 Agricultural Payroll Import (pinned C2)
+    await page.getByRole("tab", { name: "Payroll" }).click();
+    await page.getByTestId("payroll-import-btn").click();
     await expect(page.locator("#pr-form")).toHaveValue("943");
     await page.locator("#pr-batch-id").fill("PAY-943-2026-HARVEST");
     await page.locator("#pr-provider").fill("Gusto Ag Payroll");
@@ -421,25 +352,22 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
       (res) =>
         res.url().includes("/books/op/books.payroll.import") && res.request().method() === "POST",
     );
-    await page.getByRole("button", { name: /Post Payroll Journal/i }).click();
+    await page.getByRole("button", { name: "Post payroll" }).click();
     const payrollResp = await payrollRespPromise;
     expect(payrollResp.status()).toBe(200);
     const payrollReqJson = payrollResp.request().postDataJSON() as Record<string, unknown>;
     expect(payrollReqJson.payroll_form).toBe("943");
     expect(payrollReqJson.is_agricultural_form_943).toBe(true);
 
-    // Verify GET /finance/payroll-filing-summary reports Form 943 batch
     const pfSummary = await server.apiFetch<Record<string, unknown>>(
       "/tenants/callahan-farm/finance/payroll-filing-summary?year=2026&company=CCGC",
     );
     const form943 = pfSummary.form_943 as Record<string, unknown>;
     expect(form943.batch_count).toBe(1);
 
-    // 5. Banking & Recon: Account switch (`1100` -> `2510` Operating LOC) + CSV statement import (`source_label` C9)
-    await page.locator("aside.sidebar").getByRole("button", { name: /Banking & Recon/i }).click();
-    await expect(page.getByTestId("banking-account-select")).toBeVisible();
+    await books.getByRole("button", { name: "Checkbook & Bank" }).click();
+    await page.getByRole("tab", { name: "Bank feed" }).click();
 
-    // 5a. Import Checking (1100) CSV statement with check #1055
     await page.getByTestId("banking-account-select").selectOption("1100");
     const stmtInput = page.locator('input[type="file"][accept=".ofx,.qfx,.qbo,.csv,.jsonl,.json"]');
 
@@ -461,11 +389,10 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     const chkStmtBody = chkStmtResp.request().postDataJSON() as Record<string, unknown>;
     expect(chkStmtBody.source_label).toBe("Pinnacle_Checking_2026_04.csv");
     expect(chkStmtBody.account_code).toBe("1100");
-    await expect(page.locator("main.main-pane")).toContainText("CHECK 1055 FRONTIER CO-OP");
+    await expect(page.getByRole("main")).toContainText("CHECK 1055 FRONTIER CO-OP");
 
-    // 5b. Switch to Operating LOC (2510) and import LOC CSV statement
     await page.getByTestId("banking-account-select").selectOption("2510");
-    await expect(page.locator("main.main-pane")).toContainText("Statement Feed — 2510");
+    await expect(page.getByRole("main")).toContainText("Statement Feed — 2510");
 
     const locStmtPromise = page.waitForResponse(
       (res) =>
@@ -485,54 +412,51 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
     const locStmtBody = locStmtResp.request().postDataJSON() as Record<string, unknown>;
     expect(locStmtBody.source_label).toBe("FCSA_LOC_2026_04.csv");
     expect(locStmtBody.account_code).toBe("2510");
-    await expect(page.locator("main.main-pane")).toContainText("FCSA OPERATING LOC SPRING DRAW");
+    await expect(page.getByRole("main")).toContainText("FCSA OPERATING LOC SPRING DRAW");
 
-    // 6. ReportsCpaView: HANA tab hidden, Cash vs Accrual P&L, auto-Schedule-F CPA .zip
-    await page.locator("aside.sidebar").getByRole("button", { name: /Reports & CPA/i }).click();
-    await expect(page.getByTestId("pnl-statement")).toBeVisible();
-    await expect(page.getByTestId("hana-finance-tab")).toHaveCount(0);
-    await expect(page.getByTestId("books-close-actions-bar")).toContainText(
-      "Schedule F (Form 1040)",
-    );
-
-    // Ensure full 2026 window is selected so all Q1-Q4 entries appear regardless of clock date
-    await page.getByLabel("Report start date").fill("2026-01-01");
-    await page.getByLabel("Report end date").fill("2026-12-31");
-
-    // Verify Accrual P&L shows real Grain Sales & Crop Inputs
-    await expect(page.getByTestId("pnl-statement")).toContainText(
-      "Income Statement (P&L) — Accrual Basis",
-    );
-    await expect(page.getByTestId("pnl-statement")).toContainText("4010");
-    await expect(page.getByTestId("pnl-statement")).toContainText("6110");
-    const accrualNetText = await page.getByTestId("pnl-net-income").innerText();
-    expect(accrualNetText).toMatch(/\$[\d,]+\.\d{2}/);
-
-    // Toggle to Cash Basis P&L -> real backend Cash Basis statements!
     const cashStmtPromise = page.waitForResponse(
       (res) =>
         res.url().includes("/api/tenants/callahan-farm/finance/statements") &&
-        res.url().includes("basis=cash"),
+        res.url().includes("basis=cash") && res.url().includes("to=2026-12-31"),
     );
-    await page.getByTestId("basis-cash-btn").click();
+    await books.getByRole("button", { name: /Reports & CPA/i }).click();
+    await expect(page.getByTestId("hana-finance-tab")).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Schedule F", selected: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Schedule F/ })).toContainText("Form 1040");
+    await page.getByRole("group", { name: "Tax year" }).getByRole("button", { name: "2026" }).click();
     expect((await cashStmtPromise).status()).toBe(200);
-    await expect(page.getByTestId("pnl-statement")).toContainText(
-      "Income Statement (P&L) — Cash Basis",
-    );
-    await expect(page.getByTestId("pnl-statement")).toContainText("4010");
+    const taxes = page.getByRole("row", { name: /^29 Taxes/ });
+    await expect(taxes).toContainText("Employer Payroll Taxes");
+    await expect(taxes).toContainText("$489.60");
+    await expect(taxes).not.toContainText("Bank Charges");
+    const fees = page.getByRole("row", { name: /^32 Other farm expenses/ });
+    await expect(fees).toContainText("Bank Charges");
+    await expect(fees).toContainText("$35.00");
 
-    // Capture crisp visual proof screenshot #2: Schedule F Reports & Cash P&L
-    const reportsShot = await captureVisualProof(page, "01-callahan-farm", "reports");
-    expect(fs.statSync(reportsShot).size).toBeGreaterThan(5_000);
+    await page.getByRole("tab", { name: "Profit & Loss" }).click();
+    const pnl = page.getByTestId("pnl-statement");
+    for (const [basis, net] of [["Accrual", "-$22,536.75"], ["Cash", "$27,963.25"]]) {
+      await page.getByRole("button", { name: basis, exact: true }).click();
+      await expect(pnl).toContainText("Amount (" + basis + ")");
+      await expect(page.getByTestId("pnl-net-income")).toContainText(net);
+      await expect(pnl.getByRole("row", { name: /^4010 Grain Sales/ })).toContainText("$60,500.00");
+      await expect(pnl.getByRole("row", { name: /^6110 Chemicals/ })).toBeVisible();
+      await expect(pnl.getByRole("row", { name: /^6290 Bank Charges/ })).toContainText("$35.00");
+      await expect(pnl.getByRole("row", { name: /Employer Payroll Taxes/ })).toContainText("$489.60");
+      await page.getByRole("group", { name: "Accounting basis" }).evaluate(async (group) => {
+        await Promise.all(group.getAnimations({ subtree: true }).map(animation => animation.finished));
+      });
+      const shot = await captureVisualProof(page, "01-callahan-farm", basis === "Cash" ? "reports" : "accrual");
+      expect(fs.statSync(shot).size).toBeGreaterThan(5_000);
+    }
 
-    // Download auto-Schedule-F CPA .zip and verify real PK zip bytes + profile=ag_farm
     const cpaZipPromise = page.waitForResponse(
       (res) =>
         res.url().includes("/api/tenants/callahan-farm/exports/accountant/download") &&
         res.url().includes("profile=ag_farm"),
     );
     const cpaDownloadPromise = page.waitForEvent("download");
-    await page.getByRole("button", { name: /Download CPA \.zip/i }).click();
+    await page.getByRole("button", { name: "Send to CPA" }).click();
 
     const cpaZipResp = await cpaZipPromise;
     expect(cpaZipResp.status()).toBe(200);
@@ -543,8 +467,10 @@ test.describe("Live Server E2E — Customer 1: Callahan Creek Grain & Cattle LLC
 
     const cpaDownload = await cpaDownloadPromise;
     expect(cpaDownload.suggestedFilename().toLowerCase()).toContain(".zip");
+    const zipFile = test.info().outputPath("callahan.zip");
+    await cpaDownload.saveAs(zipFile);
+    expect(fs.readFileSync(zipFile).equals(zipBytes)).toBe(true);
 
-    // Final strict audit: 0 page errors, 0 console errors, 0 unexpected 4xx/5xx, 0 backticks, 0 AI-crutch copy
     await auditor.assertClean(page);
   });
 });

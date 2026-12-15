@@ -15,9 +15,7 @@ function todayIso(): string {
   return `${y}-${m}-${day}`;
 }
 
-test.use({ video: "off" });
-
-test.describe("Live Server E2E — Customer 4: Greenline Turf & Seasonal Care (local_service)", () => {
+test.describe("Greenline Turf & Seasonal Care", () => {
   test.describe.configure({ timeout: 120_000 });
 
   let server: LiveBomcadServer;
@@ -40,153 +38,105 @@ test.describe("Live Server E2E — Customer 4: Greenline Turf & Seasonal Care (l
     }
   });
 
-  test("full live local_service workflow: zero CNC/SAP clutter, customer+route+visit+addon+photo, Friday Batch Invoicing w/ KS/MO tax persisting across reload, Chase Ink 2050 recon, Books Overview KPIs", async ({
-    page,
-  }) => {
+  test("Bill completed visits, review taxes per property and match a credit card charge", async ({ page }) => {
     const auditor = attachLiveAuditor(page);
     const today = todayIso();
-
     await server.authenticatePage(page, "#greenline-turf/books/overview");
-
-    await expect(page.getByTestId("topbar-tenant-pill")).toContainText(
-      "Greenline Turf & Seasonal Care LLC",
-    );
-    await expect(page.getByTestId("topbar-profile-pill")).toContainText("Local Service");
-
-    // 1. Verify zero CNC / MD04 / SAP clutter by default
-    const areaTabs = page.getByRole("tablist", { name: "Bomcad Areas" });
-    await areaTabs.getByRole("tab", { name: "Engineering" }).click();
-    await expect(page.locator("aside.sidebar").getByRole("button", { name: /CNC/i })).toHaveCount(0);
-    await expect(page.getByTestId("toggle-all-workspaces-btn")).toBeVisible();
-
-    await areaTabs.getByRole("tab", { name: "Operations" }).click();
-    await expect(
-      page.locator("aside.sidebar").getByRole("button", { name: /Planning \(MD04/i }),
-    ).toHaveCount(0);
-
-    await areaTabs.getByRole("tab", { name: "Books" }).click();
-    await page.locator("aside.sidebar").getByRole("button", { name: /Reports & CPA/i }).click();
+    const company = page.getByRole("combobox", { name: "Company scope selector" });
+    await expect(company).toHaveValue("greenline-turf");
+    await expect(company.locator("option:checked")).toHaveText("Greenline Turf & Seasonal Care LLC");
+    const books = page.getByRole("navigation", { name: "Books destinations" });
+    await expect(books.getByRole("button", { name: /CNC|Planning|MD04|SAP/ })).toHaveCount(0);
+    await books.getByRole("button", { name: "All studios" }).click();
+    await page.getByTestId("studio-work").click();
+    const work = page.getByRole("navigation", { name: "Work destinations" });
+    await expect(work.getByRole("button", { name: "Jobs" })).toBeVisible();
+    await work.getByRole("button", { name: "All studios" }).click();
+    await page.getByTestId("studio-books").click();
+    await books.getByRole("button", { name: "Reports & CPA" }).click();
+    await expect(page.getByRole("tab", { name: "Profit & Loss", selected: true })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Schedule F" })).toHaveCount(0);
     await expect(page.getByTestId("hana-finance-tab")).toHaveCount(0);
 
-    // 2. Money In: Add KS & MO customers/properties + recurring routes in Service CRM
-    await page.locator("aside.sidebar").getByRole("button", { name: /Money In/i }).click();
-    await expect(page.getByRole("heading", { name: /Money In/i })).toBeVisible();
+    const main = page.getByRole("main");
+    await books.getByRole("button", { name: "Money In" }).click();
+    await main.getByRole("button", { name: "Routes and profit" }).click();
 
-    await page.getByRole("button", { name: /Service CRM & Profitability/i }).click();
+    const properties = [
+      {
+        customer: "Sarah Henderson", email: "sarah@overlandpark.example", label: "Overland Park Residence",
+        zone: "KS-OVERLAND-PARK", street: "9812 W 119th St", city: "Overland Park", state: "KS", zip: "66213",
+        route: "Weekly Mow + Turf Care (OP)", price: "75.00",
+      },
+      {
+        customer: "Mark Kowalski", email: "mark@brookside.example", label: "Brookside Colonial",
+        zone: "MO-KANSAS-CITY", street: "6314 Brookside Blvd", city: "Kansas City", state: "MO", zip: "64113",
+        route: "Weekly Mow (Brookside)", price: "65.00",
+      },
+    ];
+    const post = (op: string) => page.waitForResponse(res =>
+      res.url().endsWith("/books/op/books." + op) && res.request().method() === "POST");
+    const customer = page.getByTestId("service-customer-drawer");
+    for (const property of properties) {
+      await page.getByTestId("add-service-customer-btn").click();
+      await customer.locator("#crm-cust-name").fill(property.customer);
+      await customer.locator("#crm-cust-email").fill(property.email);
+      await customer.locator("#crm-prop-label").fill(property.label);
+      await customer.locator("#crm-tax-zone").selectOption(property.zone);
+      await customer.locator("#crm-street").fill(property.street);
+      await customer.locator("#crm-city").fill(property.city);
+      await customer.locator("#crm-state").fill(property.state);
+      await customer.locator("#crm-zip").fill(property.zip);
+      if (property.state === "KS") {
+        await customer.locator("#crm-gate").fill("4821#");
+        await customer.locator("#crm-sqft").fill("14500");
+        await customer.locator("#crm-mow-ht").fill("3.5");
+        await customer.getByLabel("Dog on the property").check();
+      }
+      const [saved] = await Promise.all([
+        post("service.customers.upsert"), customer.getByRole("button", { name: "Save customer" }).click(),
+      ]);
+      expect(saved.status()).toBe(200);
+      await expect(customer).toBeHidden();
+      const row = main.getByRole("row", { name: property.customer });
+      await expect(row).toContainText(property.label);
+      await expect(row).toContainText(property.zone);
+    }
 
-    // 2a. Add Kansas (taxable 9.1% Overland Park) customer + property
-    await page.getByTestId("add-service-customer-btn").click();
-    const custDrawer = page.getByTestId("service-customer-drawer");
-    await expect(custDrawer).toBeVisible();
-    await custDrawer.locator("#crm-cust-id").fill("CUST-HENDERSON");
-    await custDrawer.locator("#crm-cust-name").fill("Sarah Henderson");
-    await custDrawer.locator("#crm-cust-email").fill("sarah@overlandpark.example");
-    await custDrawer.locator("#crm-prop-id").fill("PROP-OP-1");
-    await custDrawer.locator("#crm-prop-label").fill("Overland Park Residence");
-    await custDrawer.locator("#crm-tax-zone").selectOption("KS-OVERLAND-PARK");
-    await custDrawer.locator("#crm-street").fill("9812 W 119th St");
-    await custDrawer.locator("#crm-city").fill("Overland Park");
-    await custDrawer.locator("#crm-state").fill("KS");
-    await custDrawer.locator("#crm-zip").fill("66213");
-    await custDrawer.locator("#crm-gate").fill("4821#");
-    await custDrawer.locator("#crm-sqft").fill("14500");
-    await custDrawer.locator("#crm-mow-ht").fill("3.5");
-    await custDrawer.getByLabel("Dog Warning on Property").check();
+    const route = page.getByTestId("service-route-drawer");
+    const routeIds: string[] = [];
+    for (const property of properties) {
+      await page.getByTestId("add-recurring-route-btn").click();
+      await route.locator("#rt-name").fill(property.route);
+      await route.getByLabel("Customer & property").fill(property.customer);
+      await route.getByRole("option", { name: property.label }).click();
+      await route.locator("#rt-cadence").selectOption("weekly");
+      await route.locator("#rt-start").fill(today);
+      await route.locator("#rt-price").fill(property.price);
+      await route.locator("#rt-crew").fill("CREW-1");
+      const [saved] = await Promise.all([
+        post("service.routes.upsert"), route.getByRole("button", { name: "Save Recurring Route" }).click(),
+      ]);
+      expect(saved.status()).toBe(200);
+      routeIds.push(saved.request().postDataJSON().route_id);
+      await expect(route).toBeHidden();
+    }
+    expect(new Set(routeIds).size).toBe(2);
 
-    const saveCustKsPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.customers.upsert") &&
-        res.request().method() === "POST",
-    );
-    await custDrawer.getByRole("button", { name: /Save Customer & Property/i }).click();
-    expect((await saveCustKsPromise).status()).toBe(200);
-    await expect(custDrawer).toBeHidden();
-    await expect(page.locator("main.main-pane")).toContainText("Sarah Henderson");
-
-    // 2b. Add Missouri (tax-exempt lawn care MO-KANSAS-CITY) customer + property
-    await page.getByTestId("add-service-customer-btn").click();
-    await expect(custDrawer).toBeVisible();
-    await custDrawer.locator("#crm-cust-id").fill("CUST-KOWALSKI");
-    await custDrawer.locator("#crm-cust-name").fill("Mark Kowalski");
-    await custDrawer.locator("#crm-cust-email").fill("mark@brookside.example");
-    await custDrawer.locator("#crm-prop-id").fill("PROP-MO-1");
-    await custDrawer.locator("#crm-prop-label").fill("Brookside Colonial");
-    await custDrawer.locator("#crm-tax-zone").selectOption("MO-KANSAS-CITY");
-    await custDrawer.locator("#crm-street").fill("6314 Brookside Blvd");
-    await custDrawer.locator("#crm-city").fill("Kansas City");
-    await custDrawer.locator("#crm-state").fill("MO");
-    await custDrawer.locator("#crm-zip").fill("64113");
-
-    const saveCustMoPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.customers.upsert") &&
-        res.request().method() === "POST",
-    );
-    await custDrawer.getByRole("button", { name: /Save Customer & Property/i }).click();
-    expect((await saveCustMoPromise).status()).toBe(200);
-    await expect(custDrawer).toBeHidden();
-    await expect(page.locator("main.main-pane")).toContainText("Mark Kowalski");
-
-    // 2c. Add Recurring Routes for KS ($75) & MO ($65)
-    const routeDrawer = page.getByTestId("service-route-drawer");
-
-    await page.getByTestId("add-recurring-route-btn").click();
-    await expect(routeDrawer).toBeVisible();
-    await routeDrawer.locator("#rt-id").fill("RT-KS-1");
-    await routeDrawer.locator("#rt-name").fill("Weekly Mow + Turf Care (OP)");
-    await routeDrawer.locator("#rt-cust").fill("CUST-HENDERSON");
-    await routeDrawer.locator("#rt-prop").fill("PROP-OP-1");
-    await routeDrawer.locator("#rt-cadence").selectOption("weekly");
-    await routeDrawer.locator("#rt-start").fill(today);
-    await routeDrawer.locator("#rt-price").fill("75.00");
-    await routeDrawer.locator("#rt-crew").fill("CREW-1");
-
-    const saveRtKsPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.routes.upsert") &&
-        res.request().method() === "POST",
-    );
-    await routeDrawer.getByRole("button", { name: /Save Recurring Route/i }).click();
-    expect((await saveRtKsPromise).status()).toBe(200);
-    await expect(routeDrawer).toBeHidden();
-
-    await page.getByTestId("add-recurring-route-btn").click();
-    await expect(routeDrawer).toBeVisible();
-    await routeDrawer.locator("#rt-id").fill("RT-MO-1");
-    await routeDrawer.locator("#rt-name").fill("Weekly Mow (Brookside)");
-    await routeDrawer.locator("#rt-cust").fill("CUST-KOWALSKI");
-    await routeDrawer.locator("#rt-prop").fill("PROP-MO-1");
-    await routeDrawer.locator("#rt-cadence").selectOption("weekly");
-    await routeDrawer.locator("#rt-start").fill(today);
-    await routeDrawer.locator("#rt-price").fill("65.00");
-    await routeDrawer.locator("#rt-crew").fill("CREW-1");
-
-    const saveRtMoPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.routes.upsert") &&
-        res.request().method() === "POST",
-    );
-    await routeDrawer.getByRole("button", { name: /Save Recurring Route/i }).click();
-    expect((await saveRtMoPromise).status()).toBe(200);
-    await expect(routeDrawer).toBeHidden();
-
-    // 3. Log completed visits: KS visit with C7 add-on ($35.00) + yard proof photo (`books.service.visits.attach_photo`), plus MO visit
-    await page.getByRole("button", { name: /Offline Field Visits/i }).click();
-    await page.locator("#visit-route").selectOption("RT-KS-1");
+    await page.getByRole("button", { name: "Field visits" }).click();
+    await page.locator("#visit-route").selectOption(routeIds[0]);
     await page.locator("#visit-date").fill(today);
     await page.locator("#visit-status").selectOption("completed");
     await page.locator("#visit-crew").fill("CREW-1");
     await page.locator("#visit-mins").fill("38");
     await page.getByRole("textbox", { name: "Mileage" }).fill("6.5");
 
-    // Add pinned C7 VisitAddOnLine (`unit_price`)
     await page.getByRole("button", { name: /Add Charge/i }).click();
     await page.getByLabel("Add-on description").fill("Brush & storm branch haul-off");
     await page.getByLabel("Add-on qty").fill("1");
     await page.getByLabel("Add-on unit price").fill("35.00");
     await page.locator("#visit-notes").fill("Back gate latched; fresh 3.5-inch stripes");
 
-    // Route attached photo as Visit Yard Proof (`books.service.visits.attach_photo`)
     await page
       .getByLabel(/Route photo as Visit Yard Proof/i)
       .check();
@@ -198,91 +148,55 @@ test.describe("Live Server E2E — Customer 4: Greenline Turf & Seasonal Care (l
       buffer: fakeJpeg,
     });
 
-    const ksVisitPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.visits.record") &&
-        res.request().method() === "POST",
-    );
-    const ksPhotoPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.visits.attach_photo") &&
-        res.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Record Visit/i }).click();
-    const ksVisitResp = await ksVisitPromise;
-    expect(ksVisitResp.status()).toBe(200);
-    const ksPhotoResp = await ksPhotoPromise;
-    expect(ksPhotoResp.status()).toBe(200);
+    const record = page.getByRole("button", { name: "Record Visit" });
+    const [visit, proof] = await Promise.all([
+      post("service.visits.record"), post("service.visits.attach_photo"), record.click(),
+    ]);
+    expect(visit.status()).toBe(200);
+    expect(proof.status()).toBe(200);
 
-    // Log second completed visit for MO customer (`RT-MO-1`)
-    await page.locator("#visit-route").selectOption("RT-MO-1");
+    await page.locator("#visit-route").selectOption(routeIds[1]);
     await page.locator("#visit-date").fill(today);
     await page.locator("#visit-status").selectOption("completed");
     await page.locator("#visit-mins").fill("30");
     await page.getByRole("textbox", { name: "Mileage" }).fill("5.0");
     await page.locator("#visit-notes").fill("Brookside lawn mowed & edged");
 
-    const moVisitPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.visits.record") &&
-        res.request().method() === "POST",
-    );
-    await page.getByRole("button", { name: /Record Visit/i }).click();
-    expect((await moVisitPromise).status()).toBe(200);
+    const [secondVisit] = await Promise.all([post("service.visits.record"), record.click()]);
+    expect(secondVisit.status()).toBe(200);
 
-    // 4. Trigger Friday Batch Invoicing live & verify KS (9.1% = $10.01) vs MO (0% = $0.00) tax + reload persistence!
-    await page.getByRole("button", { name: /Friday Batch Billing/i }).click();
-    await expect(page.getByTestId("friday-batch-invoice-btn")).toBeEnabled();
-    await expect(page.getByTestId("friday-batch-invoice-btn")).toContainText("2 · $175.00");
+    await main.getByRole("button", { name: "Friday billing" }).click();
+    await expect(main).toContainText("2 visits · $175.00");
+    await main.getByRole("button", { name: "Bill 2 visits" }).click();
+    const [batch] = await Promise.all([post("service.batch_invoice"), page.getByTestId("confirm-friday-batch-btn").click()]);
+    expect(batch.status()).toBe(200);
+    const { data } = await batch.json();
+    expect(data).toMatchObject({
+      invoice_count: 2, billed_visit_count: 2, total_subtotal: "175.00", total_tax: "10.01", total_grand_total: "185.01",
+    });
+    expect(data.invoices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ customer_name: "Sarah Henderson", tax_amount: "10.01", grand_total: "120.01" }),
+      expect.objectContaining({ customer_name: "Mark Kowalski", tax_amount: expect.stringMatching(/^0(\.0+)?$/), grand_total: "65.00" }),
+    ]));
+    async function verifyInvoices() {
+      await main.getByRole("button", { name: "Invoices", exact: true }).click();
+      await expect(main.getByRole("row", { name: /Sarah Henderson/ })).toContainText("$120.01");
+      await expect(main.getByRole("row", { name: /Mark Kowalski/ })).toContainText("$65.00");
+    }
+    await verifyInvoices();
 
-    await page.getByTestId("friday-batch-invoice-btn").click();
-    const batchPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/books/op/books.service.batch_invoice") &&
-        res.request().method() === "POST",
-    );
-    await page.getByTestId("confirm-friday-batch-btn").click();
-    const batchResp = await batchPromise;
-    expect(batchResp.status()).toBe(200);
-    const batchJson = (await batchResp.json()) as {
-      data: {
-        invoice_count: number;
-        total_subtotal: string;
-        total_tax: string;
-        total_grand_total: string;
-      };
-    };
-    expect(batchJson.data.invoice_count).toBe(2);
-    expect(batchJson.data.total_subtotal).toBe("175.00");
-    // KS Overland Park ($75 + $35 = $110 * 9.1% = $10.01) + MO Kansas City ($65 * 0% = $0.00)
-    expect(batchJson.data.total_tax).toBe("10.01");
-
-    // Inspect created invoices in Invoices & Credit Memos tab
-    await page.getByRole("button", { name: /Invoices & Credit Memos/i }).click();
-    await expect(page.locator("main.main-pane")).toContainText("Sarah Henderson");
-    await expect(page.locator("main.main-pane")).toContainText("$120.01");
-    await expect(page.locator("main.main-pane")).toContainText("Mark Kowalski");
-    await expect(page.locator("main.main-pane")).toContainText("$65.00");
-
-    // Capture crisp visual proof screenshot #1: Money In Invoices after Friday Batch
     const moneyInShot = await captureVisualProof(page, "04-greenline-lawn", "moneyin");
     expect(fs.statSync(moneyInShot).size).toBeGreaterThan(5_000);
 
-    // Reload browser page and verify real SQLite WAL persistence across reload!
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("tablist", { name: "Bomcad Areas" })).toBeVisible();
-    await page.locator("aside.sidebar").getByRole("button", { name: /Money In/i }).click();
-    await page.getByRole("button", { name: /Invoices & Credit Memos/i }).click();
-    await expect(page.locator("main.main-pane")).toContainText("Sarah Henderson");
-    await expect(page.locator("main.main-pane")).toContainText("$120.01");
-    await expect(page.locator("main.main-pane")).toContainText("Mark Kowalski");
-    await expect(page.locator("main.main-pane")).toContainText("$65.00");
+    await expect(company).toHaveValue("greenline-turf");
+    await books.getByRole("button", { name: "Money In" }).click();
+    await verifyInvoices();
 
-    // 5. Switch to Chase Ink `2050` in BankingReconView & reconcile a credit card line ("Unmatched" -> "Matched")
-    await page.locator("aside.sidebar").getByRole("button", { name: /Banking & Recon/i }).click();
-    await expect(page.getByTestId("banking-account-select")).toBeVisible();
+    await books.getByRole("button", { name: "Checkbook & Bank" }).click();
+    await page.getByRole("tab", { name: "Bank feed" }).click();
     await page.getByTestId("banking-account-select").selectOption("2050");
-    await expect(page.locator("main.main-pane")).toContainText("Statement Feed — 2050");
+    await expect(main).toContainText("Statement Feed — 2050");
 
     const ccStmtInput = page.locator(
       'input[type="file"][accept=".ofx,.qfx,.qbo,.csv,.jsonl,.json"]',
@@ -305,9 +219,8 @@ test.describe("Live Server E2E — Customer 4: Greenline Turf & Seasonal Care (l
 
     const ccRow = page.locator("tbody tr", { hasText: "QUIKTRIP #0214 OVERLAND PARK" });
     await expect(ccRow).toBeVisible();
-    await expect(ccRow).toContainText("Unmatched");
+    await expect(ccRow).toContainText("To match");
 
-    // Categorize & Match the Chase Ink 2050 charge to Fuel Expense (6400) -> flips cleanly from Unmatched to Matched!
     await ccRow.getByRole("button", { name: /Categorize/i }).click();
     const createMatchDrawer = page.getByTestId("banking-create-match-drawer");
     await expect(createMatchDrawer).toBeVisible();
@@ -322,22 +235,52 @@ test.describe("Live Server E2E — Customer 4: Greenline Turf & Seasonal Care (l
     expect((await createMatchPromise).status()).toBe(200);
     await expect(createMatchDrawer).toBeHidden();
 
-    // Verify status badge flipped cleanly from "Unmatched" -> "Matched"
     await expect(ccRow).toContainText("Matched");
-    await expect(ccRow).not.toContainText("Unmatched");
+    await expect(ccRow).not.toContainText("To match");
+    await expect(page.getByTestId("checkbook-current-balance")).toContainText("$94.18");
 
-    // Capture crisp visual proof screenshot #2: Chase Ink 2050 Reconciled Banking View
     const bankingShot = await captureVisualProof(page, "04-greenline-lawn", "banking");
     expect(fs.statSync(bankingShot).size).toBeGreaterThan(5_000);
 
-    // 6. Check live BooksOverviewView KPIs reflect real persisted AR ($185.01), Credit Card ($94.18), and Revenue ($175.00)!
-    await page.locator("aside.sidebar").getByRole("button", { name: /^Overview$/i }).click();
-    await expect(page.getByRole("heading", { name: /Books Overview/i })).toBeVisible();
-    await expect(page.locator("main.main-pane")).toContainText("$185.01");
-    await expect(page.locator("main.main-pane")).toContainText("2 open invoices");
-    await expect(page.locator("main.main-pane")).toContainText("$94.18");
-    await expect(page.locator("main.main-pane")).toContainText("Rev $175.00");
+    await page.getByTestId("sidebar-books.overview").click();
+    await expect(main.getByRole("heading", { name: "Books overview" })).toBeVisible();
+    const unpaid = page.getByTestId("books-attention");
+    await expect(unpaid).toContainText("$185.01");
+    await expect(unpaid).toContainText("2 invoices unpaid");
+    const income = page.getByTestId("books-year");
+    await expect(income).toContainText("Accrual basis");
+    await expect(income.getByRole("row", { name: /^Income / })).toContainText("$175.00");
+    await expect(income.getByRole("row", { name: /^Expenses / })).toContainText("$94.18");
+    await expect(page.getByTestId("books-net-income")).toContainText("$80.82");
+    await books.getByRole("button", { name: "Reports & CPA" }).click();
+    await page.getByTestId("basis-accrual-btn").click();
+    await expect(main.getByRole("row", { name: /Total Revenue/ })).toContainText("$175.00");
+    await expect(main.getByRole("row", { name: /Total Operating Expenses/ })).toContainText("$94.18");
 
+    await auditor.assertClean(page);
+  });
+
+  test("Add a field service company and return to it after reloading", async ({ page }) => {
+    const auditor = attachLiveAuditor(page);
+    await server.authenticatePage(page, "#greenline-turf/books/money-in");
+    await page.getByRole("button", { name: "Add a company" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a company" });
+    await dialog.getByRole("radio", { name: /^Field service/ }).click();
+    await dialog.getByLabel("Company name").fill("Devon Lawn & Turf LLC");
+    const [created] = await Promise.all([
+      page.waitForResponse(res => res.url().endsWith("/api/tenants") && res.request().method() === "POST"),
+      dialog.getByRole("button", { name: "Add company" }).click(),
+    ]);
+    expect(created.ok()).toBe(true);
+    expect(created.request().postDataJSON().business_profile).toBe("local_service");
+    await expect(dialog).toBeHidden();
+    const company = page.getByLabel("Company scope selector");
+    await expect(company.locator("option:checked")).toHaveText("Devon Lawn & Turf LLC");
+    await page.reload();
+    await expect(company.locator("option:checked")).toHaveText("Devon Lawn & Turf LLC");
+    await page.getByRole("navigation", { name: "Books destinations" }).getByRole("button", { name: "Money In" }).click();
+    await expect(page.getByRole("button", { name: "Friday billing" })).toBeVisible();
+    await expect(page.getByTestId("friday-batch-invoice-btn")).toBeDisabled();
     await auditor.assertClean(page);
   });
 });
