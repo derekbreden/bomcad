@@ -28,13 +28,15 @@ RUN mkdir -p /opt/bomcad-step \
 FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /src
 
+# The manifold build clones its C++ sources, oneTBB and Clipper2 with git.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       build-essential \
+      ca-certificates \
       cmake \
+      git \
       ninja-build \
       pkg-config \
-      ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
