@@ -137,8 +137,11 @@ try {
   await shoot("eng-3d-studio-mobile", PHONE, "engineering/parts", sunpulse, { settle: 1500 });
 
   await shoot("books-checkbook", DESKTOP, "books/checkbook", cedarRidge);
-  await shoot("books-reports", DESKTOP, "books/reports", cedarRidge);
-  await shoot("books-reports-mobile", PHONE, "books/reports", cedarRidge);
+  const farmStatement = {
+    before: (page) => page.getByTestId("schedule-f-hide-empty-btn").click(),
+  };
+  await shoot("books-reports", DESKTOP, "books/reports", cedarRidge, farmStatement);
+  await shoot("books-reports-mobile", PHONE, "books/reports", cedarRidge, farmStatement);
   await shoot("books-mobile", PHONE, "books/checkbook", cedarRidge);
 
   await shoot("ops-planning", DESKTOP, "operations/planning", midwest);
@@ -177,7 +180,7 @@ try {
     });
     const sprint = await api("POST", "/issues/projects/VALVE/sprints", {
       name: "Rev B release",
-      goal: "Coil, spool and seal changes ready for the Rev B change order",
+      goal: "Coil and seal checks",
       start_date: "2026-12-08",
       end_date: "2026-12-22",
     });
@@ -213,7 +216,10 @@ try {
     }
   }
   await shoot("issues-board", DESKTOP, "operations/issues", midwest);
-  await shoot("issues-board-mobile", PHONE, "operations/issues", midwest);
+  await shoot("issues-board-mobile", PHONE, "operations/issues", midwest, {
+    before: (page) => page.getByTestId("issues-tab-backlog").click(),
+    settle: 400,
+  });
 
   const inspectionPlans = async (page) => {
     await page.getByTestId("quality-tab-plans-gauges").click();
