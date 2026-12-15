@@ -7,7 +7,6 @@ import { RowActionMenu } from "../../components/RowActionMenu";
 import { bomcadApi } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
-import { formatEnumLabel } from "../../lib/enumLabels";
 import { countOf, formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
 import { useShowSapCodes } from "../../lib/preferences";
@@ -29,7 +28,7 @@ interface BomExplosionLine {
   level: number;
   /** The plant of the BOM this line belongs to, where the component is consumed. */
   plantId: string;
-  makeOrBuy: "Make" | "Buy";
+  makeOrBuy: "Make" | "Buy" | null;
   unit: string;
   qtyPerAssembly: number;
   scrapPct: number;
@@ -48,12 +47,23 @@ interface BomExplosionLine {
   usableQty: number;
   shortageQty: number;
   moqRoundedOrderQty: number;
-  unitCost: number;
-  extendedCost: number;
-  rollupExtendedCost?: number;
-  includedInRollup?: boolean;
-  material: string;
-  parentBomId?: string;
+  unitCost: number | null;
+  /** Quantity not already priced as part of a parent assembly. */
+  rollupQty: number;
+}
+
+function standardCost(value: string | number | null | undefined): number | null {
+  if (value == null || String(value).trim() === "") return null;
+  const cost = Number(value);
+  return Number.isFinite(cost) ? cost : null;
+}
+
+function formatCost(unitCost: number | null, qty = 1) {
+  return unitCost === null ? "Pending" : formatMoney(unitCost * qty);
+}
+
+function priced(line: BomExplosionLine): line is BomExplosionLine & { unitCost: number } {
+  return line.unitCost !== null;
 }
 
 interface PlantStock {
@@ -387,7 +397,6 @@ export function MaterialsBomView() {
           const req = per * buildQty;
           const free = Math.max(0, p.stockOnHand - p.stockReserved);
           const shortage = Math.max(0, req - free);
-          const unitCost = parseDecimal(p.unitCost);
           return {
             key: p.id,
             id: p.id,
@@ -407,9 +416,8 @@ export function MaterialsBomView() {
             usableQty: free,
             shortageQty: shortage,
             moqRoundedOrderQty: shortage,
-            unitCost,
-            extendedCost: unitCost * req,
-            material: p.material,
+            unitCost: standardCost(p.unitCost),
+            rollupQty: req,
           };
         }),
       };
@@ -478,7 +486,8 @@ export function MaterialsBomView() {
         }
 
         const item = itemById.get(compId);
-        const unitCost = parseDecimal(item?.standard_unit_cost_6dp ?? "0");
+        const unitCost = standardCost(item?.standard_unit_cost_6dp);
+        const pricedAssembly = unitCost !== null && unitCost > 0;
         const reqRounded = Math.ceil((line.fixed_qty ? rawQtyPer : effectivePer * buildQty) * 1000) / 1000;
         const key = `${plantId}|${compId}`;
         const existing = requirements.get(key);
@@ -486,32 +495,27 @@ export function MaterialsBomView() {
         const totalPer = (existing?.qtyPerAssembly ?? 0) + (line.fixed_qty ? rawQtyPer : effectivePer);
         const isBuy =
           item?.kind === "purchased" || item?.kind === "raw_bar_stock" || item?.kind === "service";
-        const occurrenceContributesCost = !ancestorHasCost && (!canRecurse || unitCost > 0);
+        const occurrenceContributesCost = !ancestorHasCost && (!canRecurse || pricedAssembly || unitCost === null);
 
         requirements.set(key, {
           key,
           id: compId,
-          name: item ? item.name : compId,
+          name: item?.name || compId,
           level: existing ? Math.min(existing.level, level) : level,
           plantId,
-          makeOrBuy: isBuy ? "Buy" : "Make",
+          makeOrBuy: !item ? null : isBuy ? "Buy" : "Make",
           unit: normalizeRustUnit(line.unit || item?.base_unit),
           qtyPerAssembly: round3(totalPer),
           scrapPct,
           requiredQty: round3(totalReq),
           unitCost,
-          extendedCost: unitCost * totalReq,
-          rollupExtendedCost:
-            (existing?.rollupExtendedCost ?? 0) + (occurrenceContributesCost ? unitCost * reqRounded : 0),
-          includedInRollup: (existing?.includedInRollup ?? false) || occurrenceContributesCost,
-          material: item?.description || (item?.kind ? formatEnumLabel(item.kind) : "Component"),
-          parentBomId: bom.id,
+          rollupQty: (existing?.rollupQty ?? 0) + (occurrenceContributesCost ? reqRounded : 0),
         });
 
         if (canRecurse && subBom) {
           const nextVisited = new Set(visited);
           nextVisited.add(compId);
-          explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost || unitCost > 0);
+          explode(subBom, effectivePer, level + 1, nextVisited, ancestorHasCost || pricedAssembly);
         }
       }
     };
@@ -563,11 +567,17 @@ export function MaterialsBomView() {
     stockByPart,
   ]);
 
-  const totalCost = lines.reduce((sum, l) => sum + (l.rollupExtendedCost ?? l.extendedCost), 0);
+  const costLines = lines.filter((l) => l.rollupQty > 0);
+  const totalCost = costLines.every(priced)
+    ? costLines.reduce((sum, l) => sum + l.rollupQty * l.unitCost, 0)
+    : null;
   const shortageLines = lines.filter((l) => l.shortageQty > 0);
   const buyShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Buy");
   const makeShortageLines = shortageLines.filter((l) => l.makeOrBuy === "Make");
-  const buyShortageValue = buyShortageLines.reduce((acc, l) => acc + l.shortageQty * l.unitCost, 0);
+  const buyShortageValue = buyShortageLines.every(priced)
+    ? buyShortageLines.reduce((acc, l) => acc + l.moqRoundedOrderQty * l.unitCost, 0)
+    : null;
+  const unsourcedCount = shortageLines.length - buyShortageLines.length - makeShortageLines.length;
   const { limitingCoverage, limitingPartId } = useMemo(() => {
     if (lines.length === 0) return { limitingCoverage: 0, limitingPartId: null as string | null };
     let minCov = Number.POSITIVE_INFINITY;
@@ -636,11 +646,12 @@ export function MaterialsBomView() {
       setPoModalOpen(false);
       return;
     }
+    if (!buyShortageLines.every(priced)) return;
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: `Preview shortage PO (${countOf(buyShortageLines.length, "purchased line")})`,
-        detail: `Total purchased shortage value ${formatMoney(buyShortageValue)}. Connect to your Bomcad workspace to save this draft PO.`,
+        detail: `Total purchased shortage value ${formatCost(buyShortageValue)}. Connect to your Bomcad workspace to save this draft PO.`,
       });
       setPoModalOpen(false);
       return;
@@ -665,7 +676,7 @@ export function MaterialsBomView() {
     const poStatus = effectiveDraft ? "draft" : "issued";
     const expectedDate = poExpectedDate || addDaysIso(14);
     // Each component is ordered into the plant that consumes it.
-    const linesByPlant = new Map<string, BomExplosionLine[]>();
+    const linesByPlant = new Map<string, typeof buyShortageLines>();
     for (const line of buyShortageLines) {
       const plantId = line.plantId || bomPlantId || defaultPlantId;
       linesByPlant.set(plantId, [...(linesByPlant.get(plantId) ?? []), line]);
@@ -738,6 +749,14 @@ export function MaterialsBomView() {
 
   const handleReviseViaEco = () =>
     startEco(activeBom?.parent_item_id || ctxSelectedPartId || "", activeBom?.revision || undefined);
+
+  const openMasterItem = (line: BomExplosionLine) => {
+    emitNavHints({
+      "bomcad.master.kind": "items",
+      ...(line.makeOrBuy && { "bomcad.master.focusId": line.id }),
+    });
+    navigate("ops.master");
+  };
 
   const handleOpenMasterBom = () => {
     const hints: Record<string, string> = { "bomcad.master.kind": "boms" };
@@ -929,7 +948,7 @@ export function MaterialsBomView() {
     setSelectedId(line.id);
     inspect({
       id: line.id,
-      kind: `BOM ${line.makeOrBuy} Line`,
+      kind: line.makeOrBuy ? `BOM ${line.makeOrBuy} Line` : "BOM component",
       area: "engineering",
       title: line.name,
       status: {
@@ -993,8 +1012,8 @@ export function MaterialsBomView() {
                   },
                 ]
               : []),
-            { label: "Unit Cost", value: formatMoney(line.unitCost), mono: true },
-            { label: "Extended Cost", value: formatMoney(line.extendedCost), mono: true },
+            { label: "Unit Cost", value: formatCost(line.unitCost), mono: true },
+            { label: "Extended Cost", value: formatCost(line.unitCost, line.requiredQty), mono: true },
           ],
         },
       ],
@@ -1105,7 +1124,7 @@ export function MaterialsBomView() {
       </div>
       )}
 
-      {lines.length > 0 && (
+      {!bomLoading && lines.length > 0 && (
         <div className="bom-summary">
           <div className="bom-summary-figures">
             <div className="bom-coverage" data-testid="bom-coverage">
@@ -1116,19 +1135,29 @@ export function MaterialsBomView() {
               </span>
             </div>
             <div className="inline-metric num">
-              <span>
-                <strong>{formatMoney(totalCost)}</strong> for {countOf(buildQty, "unit")}
-              </span>
-              <span className="metric-sep">·</span>
-              <span>{formatMoney(buildQty > 0 ? totalCost / buildQty : 0)} each</span>
+              {totalCost === null ? (
+                <>
+                  <strong>Cost pending for {countOf(buildQty, "unit")}</strong>
+                  <span className="metric-sep">·</span>
+                  <span>{countOf(costLines.filter((line) => !priced(line)).length, "unpriced component")}</span>
+                </>
+              ) : (
+                <>
+                  <span><strong>{formatMoney(totalCost)}</strong> for {countOf(buildQty, "unit")}</span>
+                  <span className="metric-sep">·</span>
+                  <span>{formatMoney(totalCost / buildQty)} each</span>
+                </>
+              )}
               <span className="metric-sep">·</span>
               {shortageLines.length > 0 ? (
                 <span className="status-signal err">
                   <span className="dot" />
                   <span>
                     {shortageLines.length} of {countOf(lines.length, "component")} short
-                    {buyShortageLines.length > 0 ? ` · ${formatMoney(buyShortageValue)} to buy` : ""}
+                    {buyShortageLines.length > 0 && (buyShortageValue === null
+                      ? " · Purchase cost pending" : ` · ${formatMoney(buyShortageValue)} to buy`)}
                     {makeShortageLines.length > 0 ? ` · ${makeShortageLines.length} to make` : ""}
+                    {unsourcedCount > 0 ? ` · ${unsourcedCount} without a source` : ""}
                   </span>
                 </span>
               ) : (
@@ -1257,11 +1286,22 @@ export function MaterialsBomView() {
                       <td className="lead-on-phone bom-component-cell" style={{ ["--bom-depth" as string]: line.level - 1 }}>
                         <div className="mono">
                           {line.level > 1 ? "↳ " : ""}
-                          <RecordLink kind="part" id={line.id} />
+                          {line.makeOrBuy ? <RecordLink kind="part" id={line.id} /> : line.id}
                         </div>
-                        <div className="bom-component-name" title={line.name}>{line.name}</div>
+                        {line.makeOrBuy && line.name !== line.id && (
+                          <div className="bom-component-name" title={line.name}>{line.name}</div>
+                        )}
+                        {line.unitCost === null && (
+                          <div className="bom-component-name">
+                            {line.makeOrBuy ? "No standard cost" : "No part record"} ·{" "}
+                            <button type="button" className="btn-link" onClick={(event) => {
+                              event.stopPropagation();
+                              openMasterItem(line);
+                            }}>Open Master Data</button>
+                          </div>
+                        )}
                       </td>
-                      <td className="cell-secondary" data-label="Source">{line.makeOrBuy}</td>
+                      <td className="cell-secondary" data-label="Source">{line.makeOrBuy ?? "—"}</td>
                       <td
                         className="align-right mono num nowrap"
                         data-label="Per unit"
@@ -1298,14 +1338,14 @@ export function MaterialsBomView() {
                           </span>
                         )}
                       </td>
-                      <td className="align-right money nowrap hide-on-phone">{formatMoney(line.unitCost)}</td>
+                      <td className="align-right money nowrap hide-on-phone">{formatCost(line.unitCost)}</td>
                       <td
                         className="align-right money nowrap"
                         data-label="Extended"
-                        style={line.includedInRollup === false ? { color: "var(--text-muted)" } : undefined}
-                        title={line.includedInRollup === false ? "Included in the subassembly's own cost" : undefined}
+                        style={line.rollupQty === 0 ? { color: "var(--text-muted)" } : undefined}
+                        title={line.rollupQty === 0 ? "Included in the subassembly's own cost" : undefined}
                       >
-                        {formatMoney(line.extendedCost)}
+                        {formatCost(line.unitCost, line.requiredQty)}
                       </td>
                       <td className="align-right nowrap row-actions" onClick={(e) => e.stopPropagation()}>
                         <RowActionMenu
@@ -1316,7 +1356,7 @@ export function MaterialsBomView() {
                             onClick: () => openWhereUsedForPart(line.id),
                           }}
                           overflow={[
-                            { label: "Open in Parts & 3D", onClick: () => openRecord("part", line.id) },
+                            ...(line.makeOrBuy ? [{ label: "Open in Parts & 3D", onClick: () => openRecord("part", line.id) }] : []),
                             { label: "Start ECO", disabled: !canEditBom, onClick: () => startEco(line.id) },
                             { label: "Inspect details", dividerBefore: true, onClick: () => handleInspectBomLine(line) },
                           ]}
@@ -1349,7 +1389,7 @@ export function MaterialsBomView() {
               type="button"
               className="btn btn-primary"
               data-testid="confirm-create-shortage-po-btn"
-              disabled={creatingPo || buyShortageLines.length === 0 || (isLiveServerConnected && !poVendorId)}
+              disabled={creatingPo || buyShortageLines.length === 0 || buyShortageValue === null || (isLiveServerConnected && !poVendorId)}
               onClick={() => void handleCreateShortagePo()}
             >
               <ShoppingCart size={13} />
@@ -1447,8 +1487,12 @@ export function MaterialsBomView() {
                       </td>
                       <td className="mono">{l.plantId || bomPlantId || defaultPlantId}</td>
                       <td className="align-right mono num">{qty} {l.unit}</td>
-                      <td className="align-right money">{formatMoney(l.unitCost)}</td>
-                      <td className="align-right money">{formatMoney(qty * l.unitCost)}</td>
+                      <td className="align-right money">
+                        {l.unitCost === null ? (
+                          <button type="button" className="btn-link" onClick={() => openMasterItem(l)}>Set cost</button>
+                        ) : formatMoney(l.unitCost)}
+                      </td>
+                      <td className="align-right money">{formatCost(l.unitCost, qty)}</td>
                     </tr>
                   );
                 })}
