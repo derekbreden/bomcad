@@ -36,8 +36,10 @@ pub struct As9102Form1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_number: Option<String>,
     pub part_revision_level: String,
-    pub drawing_number: String,
-    pub drawing_revision_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_revision_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_changes: Option<String>,
     pub manufacturing_process_ref: String,
@@ -53,7 +55,9 @@ pub struct As9102Form1 {
     pub reason_for_fai: Option<String>,
     #[serde(default)]
     pub sub_assemblies: Vec<As9102SubAssembly>,
-    pub prepared_by: String,
+    /// The inspector who prepared the report, when the record names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_by: Option<String>,
     pub prepared_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_by: Option<String>,
@@ -77,26 +81,34 @@ fn default_full_fai() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct As9102MaterialRecord {
     pub material_name: String,
-    pub specification_number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specification_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_code: Option<String>,
-    pub supplier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier: Option<String>,
     /// Mill Test Report Heat / Melt / Lot number.
-    pub heat_or_lot_number: String,
-    pub mtr_certificate_number: String,
-    #[serde(default = "default_true")]
-    pub customer_approved_supplier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heat_or_lot_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtr_certificate_number: Option<String>,
+    /// The customer's approval of this supplier, when it is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_approved_supplier: Option<bool>,
 }
 
 /// Special process record (Anodizing, Heat Treat, Plating, NDT, Passivation) on AS9102 Form 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct As9102SpecialProcessRecord {
     pub process_name: String,
-    pub specification_number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specification_number: Option<String>,
     pub processor_name: String,
-    pub certificate_number: String,
-    #[serde(default = "default_true")]
-    pub customer_approved_processor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_number: Option<String>,
+    /// The customer's approval of this processor, when it is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_approved_processor: Option<bool>,
 }
 
 /// Functional test procedure & report record on AS9102 Form 2.
@@ -105,10 +117,6 @@ pub struct As9102FunctionalTestRecord {
     pub test_procedure_number: String,
     pub acceptance_report_number: String,
     pub result: String,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// AS9102 Form 2 — Product Accountability (Raw Material/MTR, Special Processes, Functional Tests).
@@ -141,16 +149,30 @@ pub struct As9102Characteristic {
     #[serde(with = "rust_decimal::serde::str")]
     pub tolerance_minus: Decimal,
     pub unit: String,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub measured: Decimal,
-    pub gauge_id: String,
+    /// The recorded measurement; `None` while the characteristic has not been measured.
+    #[serde(default, with = "rust_decimal::serde::str_option", skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gauge_description: Option<String>,
-    pub calibration_expiry: NaiveDate,
+    /// The gauge's calibration due date, when the gauge is in the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_expiry: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_conformance_number: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+}
+
+/// What the record says about one characteristic on the inspection date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacteristicResult {
+    Pass,
+    Fail,
+    /// Measured with a gauge whose calibration had run out.
+    CalibrationExpired,
+    NotMeasured,
 }
 
 impl As9102Characteristic {
@@ -162,16 +184,18 @@ impl As9102Characteristic {
         self.nominal + self.tolerance_plus.abs()
     }
 
-    pub fn is_in_tolerance(&self) -> bool {
-        self.measured >= self.min_limit() && self.measured <= self.max_limit()
-    }
-
-    pub fn is_gauge_calibrated_on(&self, inspection_date: NaiveDate) -> bool {
-        self.calibration_expiry >= inspection_date
-    }
-
-    pub fn passed_on(&self, inspection_date: NaiveDate) -> bool {
-        self.is_in_tolerance() && self.is_gauge_calibrated_on(inspection_date)
+    pub fn result_on(&self, inspection_date: NaiveDate) -> CharacteristicResult {
+        let Some(measured) = self.measured else {
+            return CharacteristicResult::NotMeasured;
+        };
+        if self.calibration_expiry.is_some_and(|due| due < inspection_date) {
+            return CharacteristicResult::CalibrationExpired;
+        }
+        if measured >= self.min_limit() && measured <= self.max_limit() {
+            CharacteristicResult::Pass
+        } else {
+            CharacteristicResult::Fail
+        }
     }
 }
 
@@ -179,9 +203,11 @@ impl As9102Characteristic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct As9102FaiDoc {
     pub branding: CompanyBranding,
-    pub customer: PartyAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer: Option<PartyAddress>,
     pub inspection_date: NaiveDate,
-    pub inspector_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector_name: Option<String>,
     pub form1: As9102Form1,
     pub form2: As9102Form2,
     pub form3_characteristics: Vec<As9102Characteristic>,
@@ -208,28 +234,19 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             "form1.part_number cannot be empty".into(),
         ));
     }
-    if data.inspector_name.trim().is_empty() {
-        return Err(PdfError::InvalidInput(
-            "inspector_name cannot be empty".into(),
-        ));
-    }
     if data.form3_characteristics.is_empty() {
         return Err(PdfError::InvalidInput(
-            "AS9102 Form 3 requires at least one measured characteristic".into(),
+            "AS9102 Form 3 requires at least one characteristic".into(),
         ));
     }
-    for ch in &data.form3_characteristics {
-        if ch.char_no.trim().is_empty() {
-            return Err(PdfError::InvalidInput(
-                "AS9102 Form 3 characteristic char_no cannot be empty".into(),
-            ));
-        }
-        if ch.gauge_id.trim().is_empty() {
-            return Err(PdfError::InvalidInput(format!(
-                "AS9102 Form 3 characteristic '{}' requires an explicit calibrated gauge_id",
-                ch.char_no
-            )));
-        }
+    if data
+        .form3_characteristics
+        .iter()
+        .any(|ch| ch.char_no.trim().is_empty())
+    {
+        return Err(PdfError::InvalidInput(
+            "AS9102 Form 3 characteristic char_no cannot be empty".into(),
+        ));
     }
 
     let page_size = if data.page_size_a4 {
@@ -238,14 +255,18 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         PageSize::Letter
     };
 
-    let all_pass = data
+    let results: Vec<CharacteristicResult> = data
         .form3_characteristics
         .iter()
-        .all(|c| c.passed_on(data.inspection_date));
-    let any_expired_cal = data
-        .form3_characteristics
-        .iter()
-        .any(|c| !c.is_gauge_calibrated_on(data.inspection_date));
+        .map(|c| c.result_on(data.inspection_date))
+        .collect();
+    let count = |r: CharacteristicResult| results.iter().filter(|x| **x == r).count();
+    let (passed, failed, expired, open) = (
+        count(CharacteristicResult::Pass),
+        count(CharacteristicResult::Fail),
+        count(CharacteristicResult::CalibrationExpired),
+        count(CharacteristicResult::NotMeasured),
+    );
 
     let mut meta = DocumentMeta::from_branding(
         format!(
@@ -268,26 +289,30 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let (overall_badge, overall_style) = if all_pass {
-        ("FAI COMPLETE · PASS", BadgeStyle::Pass)
-    } else if any_expired_cal {
-        ("FAI FAIL · GAUGE CAL EXPIRED", BadgeStyle::Fail)
+    let (overall_badge, overall_style, verdict) = if failed > 0 {
+        ("FAI NON-CONFORMANT · FAIL", BadgeStyle::Fail, "FAIL")
+    } else if expired > 0 {
+        ("FAI FAIL · GAUGE CAL EXPIRED", BadgeStyle::Fail, "FAIL")
+    } else if open > 0 {
+        ("FAI INCOMPLETE", BadgeStyle::Warn, "INCOMPLETE")
     } else {
-        ("FAI NON-CONFORMANT · FAIL", BadgeStyle::Fail)
+        ("FAI COMPLETE · PASS", BadgeStyle::Pass, "PASS")
     };
     let fai_type_badge = format!(
         "{} · {}",
         data.form1.full_or_partial_fai.to_ascii_uppercase(),
         data.form1.detail_or_assembly.to_ascii_uppercase()
     );
-    let subtitle = format!(
-        "Part {} Rev {} — {} · Drawing {} Rev {}",
-        data.form1.part_number,
-        data.form1.part_revision_level,
-        data.form1.part_name,
-        data.form1.drawing_number,
-        data.form1.drawing_revision_level
+    let mut subtitle = format!(
+        "Part {} Rev {} — {}",
+        data.form1.part_number, data.form1.part_revision_level, data.form1.part_name
     );
+    if let Some(drawing) = data.form1.drawing_number.as_deref() {
+        subtitle.push_str(&format!(" · Drawing {drawing}"));
+        if let Some(rev) = data.form1.drawing_revision_level.as_deref() {
+            subtitle.push_str(&format!(" Rev {rev}"));
+        }
+    }
 
     doc.draw_header_banner(
         "AS9102 FIRST ARTICLE INSPECTION",
@@ -318,8 +343,14 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         ("5. Part Rev", data.form1.part_revision_level.clone()),
     ]);
     doc.draw_kv_strip(&[
-        ("6. Drawing No.", data.form1.drawing_number.clone()),
-        ("7. Drawing Rev", data.form1.drawing_revision_level.clone()),
+        (
+            "6. Drawing No.",
+            data.form1.drawing_number.clone().unwrap_or_default(),
+        ),
+        (
+            "7. Drawing Rev",
+            data.form1.drawing_revision_level.clone().unwrap_or_default(),
+        ),
         (
             "9. Mfg Process / WO",
             data.form1.manufacturing_process_ref.clone(),
@@ -338,12 +369,15 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
     if let Some(ref sc) = data.form1.supplier_code {
         org_lines.push(format!("Supplier Code: {sc}"));
     }
-    doc.draw_two_column_cards(
-        "10. Organization / Manufacturer",
-        &org_lines,
-        "Customer",
-        &data.customer.display_lines(),
-    );
+    match data.customer.as_ref() {
+        Some(customer) => doc.draw_two_column_cards(
+            "10. Organization / Manufacturer",
+            &org_lines,
+            "Customer",
+            &customer.display_lines(),
+        ),
+        None => doc.draw_card("10. Organization / Manufacturer", &org_lines),
+    }
 
     let mut form1_notes = Vec::new();
     if let Some(ref chg) = data.form1.additional_changes
@@ -400,15 +434,13 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         TableColumn::new("10. MTR Cert #", 86.0, Align::Left),
         TableColumn::new("9. Appr.", 50.0, Align::Center),
     ];
+    let approval = |approved: Option<bool>| match approved {
+        Some(true) => CellContent::Badge("YES".into(), BadgeStyle::Pass),
+        Some(false) => CellContent::Badge("NO".into(), BadgeStyle::Warn),
+        None => CellContent::Text(String::new()),
+    };
     let mat_rows: Vec<TableRow> = if data.form2.materials.is_empty() {
-        vec![TableRow::texts([
-            "No raw material records listed",
-            "-",
-            "-",
-            "-",
-            "-",
-            "-",
-        ])]
+        vec![TableRow::texts(["None recorded", "", "", "", "", ""])]
     } else {
         data.form2
             .materials
@@ -420,23 +452,11 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
                 };
                 TableRow::new(vec![
                     CellContent::Text(name),
-                    CellContent::Monospace(m.specification_number.clone()),
-                    CellContent::Text(m.supplier.clone()),
-                    CellContent::Monospace(m.heat_or_lot_number.clone()),
-                    CellContent::Monospace(m.mtr_certificate_number.clone()),
-                    CellContent::Badge(
-                        if m.customer_approved_supplier {
-                            "YES"
-                        } else {
-                            "NO"
-                        }
-                        .into(),
-                        if m.customer_approved_supplier {
-                            BadgeStyle::Pass
-                        } else {
-                            BadgeStyle::Warn
-                        },
-                    ),
+                    CellContent::Monospace(m.specification_number.clone().unwrap_or_default()),
+                    CellContent::Text(m.supplier.clone().unwrap_or_default()),
+                    CellContent::Monospace(m.heat_or_lot_number.clone().unwrap_or_default()),
+                    CellContent::Monospace(m.mtr_certificate_number.clone().unwrap_or_default()),
+                    approval(m.customer_approved_supplier),
                 ])
             })
             .collect()
@@ -453,13 +473,7 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         TableColumn::new("Appr.", 50.0, Align::Center),
     ];
     let proc_rows: Vec<TableRow> = if data.form2.special_processes.is_empty() {
-        vec![TableRow::texts([
-            "None required by drawing",
-            "-",
-            "-",
-            "-",
-            "-",
-        ])]
+        vec![TableRow::texts(["None recorded", "", "", "", ""])]
     } else {
         data.form2
             .special_processes
@@ -467,22 +481,10 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             .map(|p| {
                 TableRow::new(vec![
                     CellContent::Bold(p.process_name.clone()),
-                    CellContent::Monospace(p.specification_number.clone()),
+                    CellContent::Monospace(p.specification_number.clone().unwrap_or_default()),
                     CellContent::Text(p.processor_name.clone()),
-                    CellContent::Monospace(p.certificate_number.clone()),
-                    CellContent::Badge(
-                        if p.customer_approved_processor {
-                            "YES"
-                        } else {
-                            "NO"
-                        }
-                        .into(),
-                        if p.customer_approved_processor {
-                            BadgeStyle::Pass
-                        } else {
-                            BadgeStyle::Warn
-                        },
-                    ),
+                    CellContent::Monospace(p.certificate_number.clone().unwrap_or_default()),
+                    approval(p.customer_approved_processor),
                 ])
             })
             .collect()
@@ -518,10 +520,16 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
     // =========================================================================
     // FORM 3 — CHARACTERISTIC ACCOUNTABILITY
     // =========================================================================
-    doc.draw_section_heading(&format!(
-        "AS9102 Form 3 — Characteristic Accountability (Inspector: {} · {})",
-        data.inspector_name, data.inspection_date
-    ));
+    doc.draw_section_heading(&match data.inspector_name.as_deref() {
+        Some(name) => format!(
+            "AS9102 Form 3 — Characteristic Accountability (Inspector: {name} · {})",
+            data.inspection_date
+        ),
+        None => format!(
+            "AS9102 Form 3 — Characteristic Accountability ({})",
+            data.inspection_date
+        ),
+    });
     let char_cols = vec![
         TableColumn::new("5. #", 32.0, Align::Center),
         TableColumn::new("6. Zone", 46.0, Align::Center),
@@ -533,18 +541,8 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         TableColumn::new("Result", 54.0, Align::Center),
     ];
 
-    let mut pass_count = 0usize;
-    let mut fail_count = 0usize;
     let mut char_rows = Vec::with_capacity(data.form3_characteristics.len());
-    for ch in &data.form3_characteristics {
-        let in_tol = ch.is_in_tolerance();
-        let cal_ok = ch.is_gauge_calibrated_on(data.inspection_date);
-        let passed = in_tol && cal_ok;
-        if passed {
-            pass_count += 1;
-        } else {
-            fail_count += 1;
-        }
+    for (ch, result) in data.form3_characteristics.iter().zip(&results) {
 
         let mut req_text = ch.requirement_description.clone();
         if let Some(ref des) = ch.characteristic_designator
@@ -568,16 +566,26 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             format_fixed(ch.tolerance_plus.abs(), 3),
             format_fixed(ch.tolerance_minus.abs(), 3)
         );
-        let gauge_cell = match ch.gauge_description.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(desc) => format!("{}\n{}\nCal: {}", ch.gauge_id, desc, ch.calibration_expiry),
-            None => format!("{}\nCal: {}", ch.gauge_id, ch.calibration_expiry),
+        let gauge_cell = [
+            ch.gauge_id.clone(),
+            ch.gauge_description
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            ch.calibration_expiry.map(|due| format!("Cal: {due}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+        let (verdict_txt, verdict_style) = match result {
+            CharacteristicResult::Pass => ("PASS", BadgeStyle::Pass),
+            CharacteristicResult::Fail => ("FAIL", BadgeStyle::Fail),
+            CharacteristicResult::CalibrationExpired => ("CAL EXP", BadgeStyle::Fail),
+            CharacteristicResult::NotMeasured => ("OPEN", BadgeStyle::Warn),
         };
-        let (verdict_txt, verdict_style) = if passed {
-            ("PASS", BadgeStyle::Pass)
-        } else if !cal_ok {
-            ("CAL EXP", BadgeStyle::Fail)
-        } else {
-            ("FAIL", BadgeStyle::Fail)
+        let measured_cell = match ch.measured {
+            Some(v) => format!("{} {}", format_fixed(v, 3), ch.unit),
+            None => "Not measured".to_string(),
         };
 
         char_rows.push(TableRow::new(vec![
@@ -586,33 +594,36 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
             CellContent::Text(req_text),
             CellContent::Monospace(format!("{} {}", format_fixed(ch.nominal, 3), ch.unit)),
             CellContent::Monospace(tol_str),
-            CellContent::Monospace(format!("{} {}", format_fixed(ch.measured, 3), ch.unit)),
+            CellContent::Monospace(measured_cell),
             CellContent::Monospace(gauge_cell),
             CellContent::Badge(verdict_txt.into(), verdict_style),
         ]));
     }
     doc.draw_table(&char_cols, &char_rows);
 
-    doc.draw_totals_box(&[
+    let mut totals = vec![
         (
-            "Total Characteristics Inspected",
+            "Characteristics",
             data.form3_characteristics.len().to_string(),
             false,
         ),
-        ("Characteristics Passed", pass_count.to_string(), false),
-        ("Characteristics Failed / Expired Cal", fail_count.to_string(), false),
-        (
-            "OVERALL AS9102 FAI VERDICT",
-            if all_pass { "PASS" } else { "FAIL" }.to_string(),
-            true,
-        ),
-    ]);
+        ("Passed", passed.to_string(), false),
+        ("Failed / Expired Cal", (failed + expired).to_string(), false),
+    ];
+    if open > 0 {
+        totals.push(("Not Yet Measured", open.to_string(), false));
+    }
+    totals.push(("OVERALL AS9102 FAI VERDICT", verdict.to_string(), true));
+    doc.draw_totals_box(&totals);
 
     // Form 1 / FAI Sign-Off Block.
     doc.draw_signature_block(&[
         (
             "19. Prepared By (QA / Inspector)",
-            Some(format!("{} ({})", data.form1.prepared_by, data.form1.prepared_date)),
+            data.form1
+                .prepared_by
+                .as_ref()
+                .map(|name| format!("{name} ({})", data.form1.prepared_date)),
         ),
         (
             "21. Reviewed By",

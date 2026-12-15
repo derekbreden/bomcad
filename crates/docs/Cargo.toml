@@ -9,7 +9,6 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-base64.workspace = true
 bomcad-books.workspace = true
 bomcad-docs-pdf.workspace = true
 bomcad-ecm.workspace = true

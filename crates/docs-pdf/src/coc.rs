@@ -1,6 +1,6 @@
-//! Printable Certificate of Conformance (CoC) PDF generator (`render_coc_pdf`)
-//! integrating serialized lot genealogy, BOMCAD 3D `fit` clearance proof measurements (mm),
-//! and physical QA inspection records from `bomcad-quality`.
+//! Printable Certificate of Conformance (CoC) PDF generator (`render_coc_pdf`): the as-built
+//! components, CAD verification checks and physical inspection records from `bomcad-quality`
+//! that the certificate rests on. Every identifier and name on it is one the record holds.
 
 use bomcad_erp_core::{LotId, PartId, Qty, Revision, SerialNo, WbsId};
 use bomcad_quality::{CheckVerdict, DigitalCheckKind, InspectionRecord, InspectionVerdict};
@@ -12,26 +12,33 @@ use crate::pdf_writer::{
 };
 use crate::{format_fixed, format_qty, PartyAddress, PdfError, PdfResult};
 
-/// Frozen as-built component lot/serial consumed during assembly of a serialized unit.
+/// A component lot or serial consumed in building the certified unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsBuiltComponentLot {
     pub bom_position: String,
     pub part_id: PartId,
-    pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
     pub description: String,
-    pub lot_id: LotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<LotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_serial_no: Option<SerialNo>,
     pub supplier_or_plant: String,
     pub quantity: Qty,
 }
 
-/// Quality Assurance authority sign-off block on the Certificate of Conformance.
+/// The certificate's sign-off block. A name the record does not hold prints as a blank line for
+/// a hand signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QaSignOff {
-    pub qa_engineer_name: String,
-    pub qa_title: String,
-    pub inspector_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_engineer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_title: Option<String>,
+    /// The inspector whose recorded inspection the certificate rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector_name: Option<String>,
     pub signed_date: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_standard: Option<String>,
@@ -44,7 +51,8 @@ pub struct QaSignOff {
 pub struct CertificateOfConformanceData {
     pub certificate_id: String,
     pub issue_date: NaiveDate,
-    pub serial_no: SerialNo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_no: Option<SerialNo>,
     pub part_id: PartId,
     pub part_description: String,
     pub revision: Revision,
@@ -55,12 +63,11 @@ pub struct CertificateOfConformanceData {
     pub customer_po: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbs_id: Option<WbsId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_commit: Option<String>,
     pub manufacturer: PartyAddress,
-    pub customer: PartyAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer: Option<PartyAddress>,
     pub as_built_genealogy: Vec<AsBuiltComponentLot>,
-    /// Physical + BOMCAD digital CAD (`fit`/`rule`/`print`) inspection records proving conformance.
+    /// Physical inspection records and CAD verification checks (`fit`/`rule`/`print`).
     pub inspections: Vec<InspectionRecord>,
     pub conformance_statement: String,
     pub qa_sign_off: QaSignOff,
@@ -72,10 +79,10 @@ fn default_a4() -> bool {
     true
 }
 
-/// Validates Honest Certificate of Conformance invariants prior to PDF generation.
+/// Refuses a certificate the record cannot back.
 ///
 /// Refuses (`Err(PdfError::InvalidInput)`) if:
-/// - `certificate_id`, `serial_no`, or QA authority sign-off (`qa_engineer_name` / `inspector_id`) is empty;
+/// - `certificate_id` is empty or the sign-off date is not a real calendar date;
 /// - `inspections` contains zero recorded physical measurements (`measurements.is_empty()` across all records);
 /// - any inspection record lacks an explicit `inspector_id` or valid `inspected_at` date.
 pub fn validate_coc_doc(data: &CertificateOfConformanceData) -> PdfResult<()> {
@@ -84,22 +91,9 @@ pub fn validate_coc_doc(data: &CertificateOfConformanceData) -> PdfResult<()> {
             "certificate_id cannot be empty".into(),
         ));
     }
-    if data.serial_no.0.trim().is_empty() {
-        return Err(PdfError::InvalidInput("serial_no cannot be empty".into()));
-    }
-    if data.qa_sign_off.qa_engineer_name.trim().is_empty() {
-        return Err(PdfError::InvalidInput(
-            "honest CoC gate: qa_sign_off.qa_engineer_name cannot be empty".into(),
-        ));
-    }
-    if data.qa_sign_off.inspector_id.trim().is_empty() {
-        return Err(PdfError::InvalidInput(
-            "honest CoC gate: qa_sign_off.inspector_id cannot be empty".into(),
-        ));
-    }
     if !(1970..=2999).contains(&data.qa_sign_off.signed_date.year()) {
         return Err(PdfError::InvalidInput(format!(
-            "honest CoC gate: qa_sign_off.signed_date '{}' is not a valid calendar date",
+            "qa_sign_off.signed_date '{}' is not a valid calendar date",
             data.qa_sign_off.signed_date
         )));
     }
@@ -111,20 +105,20 @@ pub fn validate_coc_doc(data: &CertificateOfConformanceData) -> PdfResult<()> {
         .sum();
     if total_physical == 0 {
         return Err(PdfError::InvalidInput(
-            "honest CoC gate: cannot render Certificate of Conformance without recorded physical inspection measurements".into(),
+            "cannot render a Certificate of Conformance without recorded physical inspection measurements".into(),
         ));
     }
 
     for rec in &data.inspections {
         if rec.inspector_id.trim().is_empty() {
             return Err(PdfError::InvalidInput(format!(
-                "honest CoC gate: inspection '{}' lacks an explicit inspector_id",
+                "inspection '{}' lacks an explicit inspector_id",
                 rec.id
             )));
         }
         if !(1970..=2999).contains(&rec.inspected_at.year()) {
             return Err(PdfError::InvalidInput(format!(
-                "honest CoC gate: inspection '{}' lacks a valid inspection date ({})",
+                "inspection '{}' lacks a valid inspection date ({})",
                 rec.id, rec.inspected_at
             )));
         }
@@ -153,10 +147,10 @@ pub fn resolved_quality_standard_badge(qa: &QaSignOff) -> Option<String> {
     Some(std_label.to_string())
 }
 
-/// Renders a Certificate of Conformance PDF for a serialized industrial unit including
-/// shipped `SerialNo`, frozen as-built component lot genealogy, BOMCAD 3D `fit` clearance
-/// proof measurements (mm), physical QA inspection measurements, pass/fail badges,
-/// QA sign-off block, Code128 serial barcode, and verification QR code.
+/// Renders a Certificate of Conformance: the certified part and, when recorded, its serial
+/// number; as-built components; CAD verification checks; physical inspection measurements with
+/// pass/fail badges; the statement of conformance and sign-off block; and a Code128 barcode of
+/// the serial number, or of the certificate number for an unserialized part.
 pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>> {
     validate_coc_doc(data)?;
 
@@ -184,16 +178,23 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         ("PENDING QA VERIFICATION", BadgeStyle::Warn)
     };
 
+    let serial = data.serial_no.as_ref().map(|s| s.as_str().to_string());
     let mut meta = DocumentMeta::new(
-        format!("Certificate of Conformance {} (S/N {})", data.certificate_id, data.serial_no),
-        format!(
-            "CoC {} · S/N {} · Part {} Rev {} · {}",
-            data.certificate_id, data.serial_no, data.part_id, data.revision, data.manufacturer.name
-        ),
+        format!("Certificate of Conformance {}", data.certificate_id),
+        match serial.as_deref() {
+            Some(sn) => format!(
+                "CoC {} · S/N {sn} · Part {} Rev {} · {}",
+                data.certificate_id, data.part_id, data.revision, data.manufacturer.name
+            ),
+            None => format!(
+                "CoC {} · Part {} Rev {} · {}",
+                data.certificate_id, data.part_id, data.revision, data.manufacturer.name
+            ),
+        },
     );
     meta.subject = format!(
-        "Certificate of Conformance for Serial {}",
-        data.serial_no
+        "Certificate of Conformance for Part {} Rev {}",
+        data.part_id, data.revision
     );
     meta.author = data.manufacturer.name.clone();
     meta.header_eyebrow = Some(data.manufacturer.name.clone());
@@ -201,10 +202,14 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
 
     let mut doc = PdfDocument::new(page_size, meta);
 
-    let subtitle = format!(
-        "Serialized Unit S/N {} · Part {} Rev {} — {}",
-        data.serial_no, data.part_id, data.revision, data.part_description
+    let part_line = format!(
+        "Part {} Rev {} — {}",
+        data.part_id, data.revision, data.part_description
     );
+    let subtitle = match serial.as_deref() {
+        Some(sn) => format!("S/N {sn} · {part_line}"),
+        None => part_line,
+    };
 
     let wbs_badge = data.wbs_id.as_ref().map(|w| format!("WBS: {w}"));
     let std_badge = resolved_quality_standard_badge(&data.qa_sign_off);
@@ -221,40 +226,40 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         &data.certificate_id,
         &subtitle,
         &badges,
-        Some(data.serial_no.as_str()),
+        Some(serial.as_deref().unwrap_or(&data.certificate_id)),
     )?;
 
-    // Key serialized asset metadata strip.
-    let git_short = data
-        .git_commit
-        .as_deref()
-        .map(|s| s.chars().take(12).collect::<String>())
-        .unwrap_or_else(|| "-".into());
-    doc.draw_kv_strip(&[
-        ("Shipped Serial No.", data.serial_no.0.clone()),
-        ("Part / Revision", format!("{} Rev {}", data.part_id, data.revision)),
-        ("Work Order", data.work_order_id.clone()),
-        (
-            "Sales Order / PO",
-            format!(
-                "{} / {}",
-                data.sales_order_id.as_deref().unwrap_or("-"),
-                data.customer_po.as_deref().unwrap_or("-")
-            ),
+    let mut strip = Vec::new();
+    if let Some(sn) = serial.clone() {
+        strip.push(("Serial No.", sn));
+    }
+    strip.push(("Part / Revision", format!("{} Rev {}", data.part_id, data.revision)));
+    strip.push(("Work Order", data.work_order_id.clone()));
+    if let Some(so) = data.sales_order_id.as_deref() {
+        strip.push(("Sales Order", so.to_string()));
+    }
+    if let Some(po) = data.customer_po.as_deref() {
+        strip.push(("Your PO", po.to_string()));
+    }
+    strip.push(("Issue Date", data.issue_date.to_string()));
+    doc.draw_kv_strip(&strip);
+
+    match data.customer.as_ref() {
+        Some(customer) => doc.draw_two_column_cards(
+            "Manufacturer / Certifying Facility",
+            &data.manufacturer.display_lines(),
+            "Customer / Shipped To",
+            &customer.display_lines(),
         ),
-        ("Issue Date", data.issue_date.to_string()),
-        ("CAD Git Commit", git_short),
-    ]);
+        None => doc.draw_card(
+            "Manufacturer / Certifying Facility",
+            &data.manufacturer.display_lines(),
+        ),
+    }
 
-    doc.draw_two_column_cards(
-        "Manufacturer / Certifying Facility",
-        &data.manufacturer.display_lines(),
-        "Customer / Shipped To",
-        &data.customer.display_lines(),
-    );
-
-    // 1. Frozen As-Built Component Lot Genealogy.
-    doc.draw_section_heading("Frozen As-Built Component Lot Genealogy");
+    if !data.as_built_genealogy.is_empty() {
+        doc.draw_section_heading("As-Built Components");
+    }
     let gen_cols = vec![
         TableColumn::new("Pos", 34.0, Align::Center),
         TableColumn::new("Part ID", 82.0, Align::Left),
@@ -270,22 +275,26 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
         gen_rows.push(TableRow::new(vec![
             CellContent::Monospace(c.bom_position.clone()),
             CellContent::Monospace(c.part_id.0.clone()),
-            CellContent::Monospace(c.revision.0.clone()),
+            CellContent::Monospace(
+                c.revision.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+            ),
             CellContent::Text(c.description.clone()),
-            CellContent::Monospace(c.lot_id.0.clone()),
+            CellContent::Monospace(c.lot_id.as_ref().map(|l| l.0.clone()).unwrap_or_default()),
             CellContent::Monospace(
                 c.child_serial_no
                     .as_ref()
                     .map(|s| s.0.clone())
-                    .unwrap_or_else(|| "-".into()),
+                    .unwrap_or_default(),
             ),
             CellContent::Text(c.supplier_or_plant.clone()),
             CellContent::Monospace(format!("{} {}", format_qty(c.quantity.value), c.quantity.unit.code())),
         ]));
     }
-    doc.draw_table(&gen_cols, &gen_rows);
+    if !gen_rows.is_empty() {
+        doc.draw_table(&gen_cols, &gen_rows);
+    }
 
-    // 2. BOMCAD 3D Digital CAD Verification (`fit` clearance proof in mm, `rule`, `print`).
+    // CAD verification checks (`fit` clearance in mm, `rule`, `print`).
     let mut digital_rows = Vec::new();
     for rec in &data.inspections {
         for dc in &rec.digital_checks {
@@ -312,13 +321,6 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 CheckVerdict::Warn => ("WARN", BadgeStyle::Warn),
                 CheckVerdict::Fail => ("FAIL", BadgeStyle::Fail),
             };
-            let commit = dc
-                .git_commit
-                .as_deref()
-                .or(rec.git_commit.as_deref())
-                .map(|c| c.chars().take(8).collect::<String>())
-                .unwrap_or_else(|| "-".into());
-
             digital_rows.push(TableRow::new(vec![
                 CellContent::Monospace(dc.check_id.clone()),
                 CellContent::Bold(kind_str.into()),
@@ -329,22 +331,20 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 }),
                 CellContent::Monospace(measured_str),
                 CellContent::Monospace(limits_str),
-                CellContent::Monospace(commit),
                 CellContent::Badge(badge_txt.into(), badge_style),
             ]));
         }
     }
 
     if !digital_rows.is_empty() {
-        doc.draw_section_heading("BOMCAD 3D Digital CAD Fit Clearance & Engineering Proofs");
+        doc.draw_section_heading("CAD Verification Checks");
         let dc_cols = vec![
-            TableColumn::new("Check ID", 82.0, Align::Left),
-            TableColumn::new("Kind", 48.0, Align::Center),
-            TableColumn::new("Verification Check / Notes", 156.0, Align::Left),
-            TableColumn::new("Measured", 64.0, Align::Right),
-            TableColumn::new("Spec Limits", 86.0, Align::Right),
-            TableColumn::new("Commit", 48.0, Align::Center),
-            TableColumn::new("Verdict", 52.0, Align::Center),
+            TableColumn::new("Check ID", 86.0, Align::Left),
+            TableColumn::new("Kind", 52.0, Align::Center),
+            TableColumn::new("Verification Check / Notes", 180.0, Align::Left),
+            TableColumn::new("Measured", 70.0, Align::Right),
+            TableColumn::new("Spec Limits", 92.0, Align::Right),
+            TableColumn::new("Verdict", 56.0, Align::Center),
         ];
         doc.draw_table(&dc_cols, &digital_rows);
     }
@@ -371,10 +371,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
                 ""
             };
             phys_rows.push(TableRow::new(vec![
-                CellContent::Monospace(format!(
-                    "{}\n{} · {}",
-                    rec.id, rec.inspector_id, rec.inspected_at
-                )),
+                CellContent::Monospace(format!("{}\n{}", rec.id, rec.inspected_at)),
                 CellContent::Monospace(r.characteristic_id.clone()),
                 CellContent::Text(sample_tag),
                 CellContent::Monospace(format!("{} {unit}", format_fixed(r.nominal, 3))),
@@ -428,7 +425,7 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
     }
 
     if !delta_rows.is_empty() {
-        doc.draw_section_heading("BOMCAD 3D CAD vs. Physical Coupon Calibration Deltas");
+        doc.draw_section_heading("CAD Prediction vs. Measured Coupon");
         let delta_cols = vec![
             TableColumn::new("CAD Fit Check", 110.0, Align::Left),
             TableColumn::new("Linked Characteristic", 120.0, Align::Left),
@@ -446,15 +443,17 @@ pub fn render_coc_pdf(data: &CertificateOfConformanceData) -> PdfResult<Vec<u8>>
     }
     doc.draw_callout_box("Statement of Conformance", &statement_lines);
 
+    let authority = match (
+        data.qa_sign_off.qa_engineer_name.as_deref(),
+        data.qa_sign_off.qa_title.as_deref(),
+    ) {
+        (Some(name), Some(title)) => Some(format!("{name} — {title}")),
+        (Some(name), None) => Some(name.to_string()),
+        _ => None,
+    };
     doc.draw_signature_block(&[
-        (
-            "Quality Assurance Authority",
-            Some(format!(
-                "{} — {}",
-                data.qa_sign_off.qa_engineer_name, data.qa_sign_off.qa_title
-            )),
-        ),
-        ("Inspector ID", Some(data.qa_sign_off.inspector_id.clone())),
+        ("Quality Assurance Authority", authority),
+        ("Inspected By", data.qa_sign_off.inspector_name.clone()),
         (
             "QA Release Date",
             Some(data.qa_sign_off.signed_date.to_string()),

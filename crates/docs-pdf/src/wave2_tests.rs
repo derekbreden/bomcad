@@ -420,17 +420,17 @@ fn bank_reconciliation_pdf_shows_zero_difference_and_cpa_signoff() {
 fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
     let mut fai = As9102FaiDoc {
         branding: sample_branding("Heartland Precision CNC LLC"),
-        customer: sample_party("AeroActuator Systems Inc.", "800 Hangar Way"),
+        customer: Some(sample_party("AeroActuator Systems Inc.", "800 Hangar Way")),
         inspection_date: nd(2026, 6, 12),
-        inspector_name: "Owen Miller".into(),
+        inspector_name: Some("Owen Miller".into()),
         form1: As9102Form1 {
             fai_report_number: "FAI-2026-0088".into(),
             part_number: "AA-7075-HSG".into(),
             part_name: "Actuator Gimbal Housing".into(),
             serial_number: Some("SN-001".into()),
             part_revision_level: "D".into(),
-            drawing_number: "DWG-AA-7075".into(),
-            drawing_revision_level: "D".into(),
+            drawing_number: Some("DWG-AA-7075".into()),
+            drawing_revision_level: Some("D".into()),
             additional_changes: None,
             manufacturing_process_ref: "WO-2026-0312".into(),
             supplier_code: Some("SUP-HPC-09".into()),
@@ -439,7 +439,7 @@ fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
             full_or_partial_fai: "Full FAI".into(),
             reason_for_fai: Some("New part revision D release".into()),
             sub_assemblies: vec![],
-            prepared_by: "Owen Miller".into(),
+            prepared_by: Some("Owen Miller".into()),
             prepared_date: nd(2026, 6, 12),
             reviewed_by: Some("QA Lead".into()),
             reviewed_date: Some(nd(2026, 6, 12)),
@@ -449,19 +449,19 @@ fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
         form2: As9102Form2 {
             materials: vec![As9102MaterialRecord {
                 material_name: "7075-T651 Aluminum Plate".into(),
-                specification_number: "AMS-QQ-A-250/12".into(),
+                specification_number: Some("AMS-QQ-A-250/12".into()),
                 material_code: Some("AL-7075".into()),
-                supplier: "Alro Steel".into(),
-                heat_or_lot_number: "HEAT-7075-88241".into(),
-                mtr_certificate_number: "MTR-2026-4419".into(),
-                customer_approved_supplier: true,
+                supplier: Some("Alro Steel".into()),
+                heat_or_lot_number: Some("HEAT-7075-88241".into()),
+                mtr_certificate_number: Some("MTR-2026-4419".into()),
+                customer_approved_supplier: Some(true),
             }],
             special_processes: vec![As9102SpecialProcessRecord {
                 process_name: "Type III Hard Anodize (Black)".into(),
-                specification_number: "MIL-A-8625F Type III Class 2".into(),
+                specification_number: Some("MIL-A-8625F Type III Class 2".into()),
                 processor_name: "Iowa Metal Finishing".into(),
-                certificate_number: "ANO-2026-1192".into(),
-                customer_approved_processor: true,
+                certificate_number: Some("ANO-2026-1192".into()),
+                customer_approved_processor: Some(true),
             }],
             functional_tests: vec![],
             comments: vec!["MTR and Anodize certificates attached to shipment packet.".into()],
@@ -476,10 +476,10 @@ fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
                 tolerance_plus: d("0.015"),
                 tolerance_minus: d("0.000"),
                 unit: "mm".into(),
-                measured: d("25.008"),
-                gauge_id: "CMM-MIT-01".into(),
+                measured: Some(d("25.008")),
+                gauge_id: Some("CMM-MIT-01".into()),
                 gauge_description: Some("Mitutoyo Crysta-Apex".into()),
-                calibration_expiry: nd(2026, 12, 31),
+                calibration_expiry: Some(nd(2026, 12, 31)),
                 non_conformance_number: None,
                 notes: None,
             },
@@ -492,10 +492,10 @@ fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
                 tolerance_plus: d("0.050"),
                 tolerance_minus: d("0.050"),
                 unit: "mm".into(),
-                measured: d("12.492"),
-                gauge_id: "MIC-042".into(),
+                measured: Some(d("12.492")),
+                gauge_id: Some("MIC-042".into()),
                 gauge_description: None,
-                calibration_expiry: nd(2026, 11, 15),
+                calibration_expiry: Some(nd(2026, 11, 15)),
                 non_conformance_number: None,
                 notes: None,
             },
@@ -515,12 +515,23 @@ fn as9102_fai_renders_all_three_forms_and_flags_expired_gauge_calibration() {
     assert!(text.contains("CMM-MIT-01"));
     assert!(text.contains("FAI COMPLETE"));
 
-    // Expired gauge calibration MUST NOT pass!
-    fai.form3_characteristics[1].calibration_expiry = nd(2026, 5, 1);
+    // A gauge whose calibration had run out does not pass.
+    fai.form3_characteristics[1].calibration_expiry = Some(nd(2026, 5, 1));
     let exp_bytes = render_as9102_fai_pdf(&fai).expect("render FAI with expired gauge");
     let (_, exp_text) = decompress_all_pdf_streams(&exp_bytes);
     assert!(exp_text.contains("GAUGE CAL EXPIRED"));
     assert!(exp_text.contains("CAL EXP"));
+
+    // A characteristic nobody measured reads as open and keeps the report from passing.
+    fai.form3_characteristics[1].calibration_expiry = Some(nd(2027, 5, 1));
+    fai.form3_characteristics[1].measured = None;
+    fai.form3_characteristics[1].gauge_id = None;
+    let open_bytes = render_as9102_fai_pdf(&fai).expect("render FAI with an open characteristic");
+    let (_, open_text) = decompress_all_pdf_streams(&open_bytes);
+    assert!(open_text.contains("FAI INCOMPLETE"), "{open_text}");
+    assert!(open_text.contains("Not measured"), "{open_text}");
+    assert!(open_text.contains("OPEN"), "{open_text}");
+    assert!(!open_text.contains("FAI COMPLETE"), "{open_text}");
 }
 
 #[test]
@@ -573,7 +584,7 @@ fn honest_coc_gate_rejects_missing_physical_measurements_and_strips_uncertified_
     let mut coc = CertificateOfConformanceData {
         certificate_id: "COC-2026-0088".into(),
         issue_date: nd(2026, 6, 12),
-        serial_no: SerialNo::new("SN-001"),
+        serial_no: Some(SerialNo::new("SN-001")),
         part_id: PartId::new("AA-7075-HSG"),
         part_description: "Actuator Gimbal Housing".into(),
         revision: Revision::new("D"),
@@ -581,18 +592,17 @@ fn honest_coc_gate_rejects_missing_physical_measurements_and_strips_uncertified_
         sales_order_id: None,
         customer_po: Some("PO-AA-90210".into()),
         wbs_id: None,
-        git_commit: None,
         manufacturer: sample_party("Heartland Precision CNC LLC", "420 Oak Creek Rd"),
-        customer: sample_party("AeroActuator Systems Inc.", "800 Hangar Way"),
+        customer: Some(sample_party("AeroActuator Systems Inc.", "800 Hangar Way")),
         as_built_genealogy: vec![],
         inspections: vec![valid_insp.clone()],
         conformance_statement:
             "Heartland Precision CNC LLC certifies that unit SN-001 meets Drawing DWG-AA-7075 Rev D."
                 .into(),
         qa_sign_off: QaSignOff {
-            qa_engineer_name: "Owen Miller".into(),
-            qa_title: "Shop Owner / QA".into(),
-            inspector_id: "owen.miller".into(),
+            qa_engineer_name: Some("Owen Miller".into()),
+            qa_title: Some("Shop Owner / QA".into()),
+            inspector_name: Some("owen.miller".into()),
             signed_date: nd(2026, 6, 12),
             // Uncertified ISO 9001 claim with NO certification number!
             quality_standard: Some("ISO 9001:2015".into()),
@@ -780,7 +790,7 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
     let coc = CertificateOfConformanceData {
         certificate_id: "COC-PKT-001".into(),
         issue_date: nd(2026, 6, 12),
-        serial_no: SerialNo::new("SN-001"),
+        serial_no: Some(SerialNo::new("SN-001")),
         part_id: PartId::new("AA-7075-HSG"),
         part_description: "Actuator Gimbal Housing".into(),
         revision: Revision::new("D"),
@@ -788,16 +798,15 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
         sales_order_id: None,
         customer_po: Some("PO-AA-90210".into()),
         wbs_id: None,
-        git_commit: None,
         manufacturer: sample_party("Heartland Precision CNC LLC", "420 Oak Creek Rd"),
-        customer: sample_party("AeroActuator Systems Inc.", "800 Hangar Way"),
+        customer: Some(sample_party("AeroActuator Systems Inc.", "800 Hangar Way")),
         as_built_genealogy: vec![],
         inspections: vec![insp],
         conformance_statement: "Conforms to drawing DWG-AA-7075 Rev D.".into(),
         qa_sign_off: QaSignOff {
-            qa_engineer_name: "Owen Miller".into(),
-            qa_title: "QA".into(),
-            inspector_id: "owen.miller".into(),
+            qa_engineer_name: Some("Owen Miller".into()),
+            qa_title: Some("QA".into()),
+            inspector_name: Some("owen.miller".into()),
             signed_date: nd(2026, 6, 12),
             quality_standard: None,
             atex_or_cert_ref: None,
@@ -808,17 +817,17 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
 
     let fai = As9102FaiDoc {
         branding: sample_branding("Heartland Precision CNC LLC"),
-        customer: sample_party("AeroActuator Systems Inc.", "800 Hangar Way"),
+        customer: Some(sample_party("AeroActuator Systems Inc.", "800 Hangar Way")),
         inspection_date: nd(2026, 6, 12),
-        inspector_name: "Owen Miller".into(),
+        inspector_name: Some("Owen Miller".into()),
         form1: As9102Form1 {
             fai_report_number: "FAI-PKT-001".into(),
             part_number: "AA-7075-HSG".into(),
             part_name: "Actuator Gimbal Housing".into(),
             serial_number: Some("SN-001".into()),
             part_revision_level: "D".into(),
-            drawing_number: "DWG-AA-7075".into(),
-            drawing_revision_level: "D".into(),
+            drawing_number: Some("DWG-AA-7075".into()),
+            drawing_revision_level: Some("D".into()),
             additional_changes: None,
             manufacturing_process_ref: "WO-2026-0312".into(),
             supplier_code: None,
@@ -827,7 +836,7 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
             full_or_partial_fai: "Full FAI".into(),
             reason_for_fai: None,
             sub_assemblies: vec![],
-            prepared_by: "Owen Miller".into(),
+            prepared_by: Some("Owen Miller".into()),
             prepared_date: nd(2026, 6, 12),
             reviewed_by: None,
             reviewed_date: None,
@@ -844,10 +853,10 @@ fn merge_pdf_bytes_combines_five_doc_shipment_cert_packet() {
             tolerance_plus: d("0.015"),
             tolerance_minus: d("0.000"),
             unit: "mm".into(),
-            measured: d("25.002"),
-            gauge_id: "CMM-01".into(),
+            measured: Some(d("25.002")),
+            gauge_id: Some("CMM-01".into()),
             gauge_description: None,
-            calibration_expiry: nd(2026, 12, 31),
+            calibration_expiry: Some(nd(2026, 12, 31)),
             non_conformance_number: None,
             notes: None,
         }],

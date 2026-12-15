@@ -594,32 +594,6 @@ components:
         - can_create_draft_po
         - can_create_requisition
       type: object
-    CertPacketRequest:
-      properties:
-        coc: {}
-        company:
-          type: string
-        drawing_file_ids:
-          items:
-            type: string
-          type: array
-        fai: {}
-        internal_draft_preview:
-          type: boolean
-        mtr_attachment_ids:
-          items:
-            type: string
-          type: array
-        mtr_pdfs_base64:
-          items:
-            type: string
-          type: array
-        packet_id:
-          type: string
-        packing_slip: {}
-        work_order_id:
-          type: string
-      type: object
     ClosePeriodBody:
       properties:
         company:
@@ -3722,21 +3696,6 @@ components:
             - type: string
             - type: "null"
       type: object
-    PickListPdfRequest:
-      properties:
-        company:
-          type: string
-        notes:
-          items:
-            type: string
-          type: array
-        page_size_a4:
-          type: boolean
-        work_order_id:
-          type: string
-      required:
-        - work_order_id
-      type: object
     PostEcoCommentRequest:
       properties:
         body:
@@ -3911,9 +3870,6 @@ components:
       properties:
         company:
           type: string
-        context: {}
-        currency:
-          type: string
         drawing_file_ids:
           items:
             type: string
@@ -3922,28 +3878,12 @@ components:
           type: boolean
         internal_draft_preview:
           type: boolean
-        lines:
-          items: {}
-          type: array
-        order_date:
-          type: string
-        plant_id:
-          type: string
+        page_size_a4:
+          type: boolean
         po_id:
           type: string
-        po_number:
-          type: string
-        purchase_order: {}
-        required_date:
-          type: string
-        status:
-          type: string
-        vendor_confirmed_date:
-          type: string
-        vendor_id:
-          type: string
-        vendor_name:
-          type: string
+      required:
+        - po_id
       type: object
     PushWorkOrdersEcoRequest:
       properties:
@@ -5112,25 +5052,12 @@ components:
       properties:
         company:
           type: string
-        context: {}
-        facility_name:
-          type: string
-        material_spec:
-          type: string
         page_size_a4:
           type: boolean
-        part_description:
-          type: string
-        part_dimensions: {}
-        routing: {}
-        safety_and_tooling_notes:
-          items:
-            type: string
-          type: array
-        work_center_names: {}
-        work_order: {}
         work_order_id:
           type: string
+      required:
+        - work_order_id
       type: object
     UpdateCapa8dBody:
       properties:
@@ -9118,46 +9045,6 @@ paths:
         kind: tenant
         permissions:
           - read_all
-  /api/tenants/{tenant}/docs/cert-packet:
-    post:
-      operationId: render_cert_packet_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/CertPacketRequest"
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Assemble and merge a multi-page customer certification packet PDF
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
   /api/tenants/{tenant}/docs/check:
     post:
       operationId: render_check_pdf
@@ -9230,163 +9117,6 @@ paths:
         - cookieAuth: []
         - bearerAuth: []
       summary: Render a multi-check voucher print run PDF
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/docs/coc:
-    post:
-      operationId: render_coc_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render a validated Certificate of Conformance PDF
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/docs/fai:
-    post:
-      operationId: render_fai_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render an AS9102 First Article Inspection PDF
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/docs/invoice:
-    post:
-      operationId: render_invoice_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema: {}
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: "Render a B2B, live Books, or export commercial invoice PDF"
-      tags:
-        - docs
-      x-bomcad-access:
-        allow_agent: true
-        kind: tenant
-        permissions:
-          - read_all
-  /api/tenants/{tenant}/docs/pick-list:
-    post:
-      operationId: render_pick_list_pdf
-      parameters:
-        - in: path
-          name: tenant
-          required: true
-          schema:
-            type: string
-      requestBody:
-        content:
-          "application/json":
-            schema:
-              $ref: "#/components/schemas/PickListPdfRequest"
-        required: true
-      responses:
-        "200":
-          content:
-            "*/*":
-              schema:
-                format: binary
-                type: string
-          description: Success
-        default:
-          content:
-            "application/json":
-              schema:
-                $ref: "#/components/schemas/ApiErrorEnvelope"
-          description: Canonical error envelope
-      security:
-        - cookieAuth: []
-        - bearerAuth: []
-      summary: Render a warehouse CO27 pick list and kitting sheet PDF
       tags:
         - docs
       x-bomcad-access:

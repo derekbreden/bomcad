@@ -1,66 +1,20 @@
-//! White-label B2B & domestic invoice PDF renderer for `bomcad-books`.
+//! White-label invoice PDF renderer for `bomcad-books`, printed from the invoice record.
 //!
-//! Uses customer [`CompanyBranding`] (never stamping `"BOMCAD INDUSTRIAL ERP"`), renders full
-//! Bill-To & Ship-To street addresses, Customer PO#, Payment Terms (`Net 30`, `Due on Receipt`),
-//! Part Revision / Heat Lots, Remit-To ACH/check instructions, opt-in barcodes (`show_barcode: false`
-//! by default), and live payment links strictly gated by [`is_live_payment_url`].
-
-use std::collections::BTreeMap;
+//! Uses the workspace's [`CompanyBranding`], the customer's PO and the payment terms the invoice
+//! dates imply, part revision / heat lot from a linked shipment, remit-to instructions, opt-in
+//! barcodes (`show_barcode: false` by default), and payment links gated by
+//! [`is_live_payment_url`].
 
 use bomcad_docs_pdf::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PartyAddress, PdfDocument, TableColumn,
-    TableRow,
+    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
 };
 use bomcad_erp_core::{CompanyBranding, ErpError, ErpResult, EventFilter, EventStore};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
 
 use crate::builds_sales::{BooksInvoice, BooksShipment, list_customer_invoices, list_shipments};
 use crate::types::{fmt_money_2, round_ccy};
 use crate::vault::BooksWorkspace;
-
-/// Optional per-line engineering & lot traceability metadata displayed on B2B/manufacturing invoices.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvoiceLineTraceMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heat_lot: Option<String>,
-    #[serde(default)]
-    pub serial_numbers: Vec<String>,
-}
-
-/// Optional white-label B2B / domestic invoice presentation & address metadata.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvoiceRenderOptions {
-    /// Overrides the company branding derived from the workspace vault metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branding: Option<CompanyBranding>,
-    /// Full customer Bill-To postal address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bill_to: Option<PartyAddress>,
-    /// Optional Ship-To / job-site street address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ship_to: Option<PartyAddress>,
-    /// Buyer Purchase Order number (`Customer PO#`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub customer_po: Option<String>,
-    /// Explicit payment terms label (e.g. `"Net 30"`, `"Due on Receipt"`). Auto-derived from due date if omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payment_terms: Option<String>,
-    /// Explicit Remit-To ACH / check payment instructions (falls back to `branding.remit_to_note`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remit_to_instructions: Option<String>,
-    /// Per-line (0-based index) part revision / MTR heat-lot / serial traceability metadata.
-    #[serde(default)]
-    pub line_trace_overrides: BTreeMap<usize, InvoiceLineTraceMeta>,
-    /// Optional live hosted payment URL override (printed ONLY if [`is_live_payment_url`] returns `true`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payment_url_override: Option<String>,
-    #[serde(default)]
-    pub page_size_a4: bool,
-}
 
 /// Returns `true` ONLY for genuine public HTTPS live payment URLs.
 ///
@@ -206,17 +160,14 @@ pub fn company_branding_from_workspace(ws: &BooksWorkspace) -> CompanyBranding {
 
 /// Print the current balance. A future-dated invoice can be previewed as of issue.
 pub fn render_domestic_invoice_pdf(ws: &BooksWorkspace, invoice_id: &str) -> ErpResult<Vec<u8>> {
-    render_domestic_invoice_pdf_with_options(ws, invoice_id, None, &InvoiceRenderOptions::default())
+    render_invoice_pdf(ws, invoice_id, None)
 }
 
-/// Renders a white-label B2B / domestic invoice PDF with full Bill-To/Ship-To addresses,
-/// Customer PO#, Payment Terms, Part Revision/Heat Lots, Remit-To ACH/check instructions,
-/// and live-only payment link gating.
-pub fn render_domestic_invoice_pdf_with_options(
+/// Renders the invoice as the record holds it on `as_of` (today when `None`).
+fn render_invoice_pdf(
     ws: &BooksWorkspace,
     invoice_id: &str,
     as_of: Option<NaiveDate>,
-    options: &InvoiceRenderOptions,
 ) -> ErpResult<Vec<u8>> {
     let inv = match as_of {
         Some(day) => invoice_at(ws, invoice_id, day)?
@@ -237,7 +188,7 @@ pub fn render_domestic_invoice_pdf_with_options(
             }
         }
     };
-    render_invoice(ws, inv, options)
+    render_invoice(ws, inv)
 }
 
 fn invoice_at(
@@ -256,30 +207,19 @@ pub(crate) fn render_invoice_as_of(
     id: &str,
     date: NaiveDate,
 ) -> ErpResult<Vec<u8>> {
-    render_domestic_invoice_pdf_with_options(ws, id, Some(date), &InvoiceRenderOptions::default())
+    render_invoice_pdf(ws, id, Some(date))
 }
 
-fn render_invoice(
-    ws: &BooksWorkspace,
-    inv: BooksInvoice,
-    options: &InvoiceRenderOptions,
-) -> ErpResult<Vec<u8>> {
+fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> {
     let ccy = ws.currency();
-    let branding = options
-        .branding
-        .clone()
-        .unwrap_or_else(|| company_branding_from_workspace(ws));
+    let branding = company_branding_from_workspace(ws);
     let legal_name = if branding.legal_name.trim().is_empty() {
         ws.meta().legal_name.clone()
     } else {
         branding.legal_name.clone()
     };
 
-    let page_size = if options.page_size_a4 {
-        PageSize::A4
-    } else {
-        PageSize::Letter
-    };
+    let page_size = PageSize::Letter;
 
     let mut meta = DocumentMeta::from_branding(
         format!("Invoice {} — {}", inv.invoice_id, legal_name),
@@ -307,23 +247,18 @@ fn render_invoice(
     };
     let status_label = inv.status.to_ascii_uppercase();
 
-    let terms_label = options
-        .payment_terms
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| derive_payment_terms(inv.date, inv.due_date));
-
-    let subtitle = format!("{legal_name} · {terms_label} · {ccy}");
-
-    let mut badges: Vec<(&str, BadgeStyle)> = vec![(status_label.as_str(), badge_style)];
-    let po_badge = options
+    let terms_label = derive_payment_terms(inv.date, inv.due_date);
+    let customer_po = inv
         .customer_po
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|po| format!("PO# {po}"));
+        .map(ToOwned::to_owned);
+
+    let subtitle = format!("{legal_name} · {terms_label} · {ccy}");
+
+    let mut badges: Vec<(&str, BadgeStyle)> = vec![(status_label.as_str(), badge_style)];
+    let po_badge = customer_po.as_deref().map(|po| format!("PO# {po}"));
     if let Some(ref pb) = po_badge {
         badges.push((pb.as_str(), BadgeStyle::Neutral));
     }
@@ -342,19 +277,14 @@ fn render_invoice(
         ("Invoice Date", inv.date.to_string()),
         ("Due Date", inv.due_date.to_string()),
         ("Payment Terms", terms_label.clone()),
-        (
-            "Customer PO#",
-            options
-                .customer_po
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-")
-                .to_string(),
-        ),
+    ];
+    if let Some(ref po) = customer_po {
+        kv.push(("Your PO", po.clone()));
+    }
+    kv.extend([
         ("Currency", ccy.to_string()),
         ("Balance Due", format!("{} {}", fmt_money_2(inv.open_amount), ccy)),
-    ];
+    ]);
     if let Some(ref ship) = linked_shipment {
         kv.push(("Shipment", ship.shipment_id.clone()));
     }
@@ -362,63 +292,23 @@ fn render_invoice(
 
     // FROM & BILL TO address blocks.
     let from_lines = build_from_lines(&branding, &legal_name);
-    let mut bill_to_lines = match &options.bill_to {
-        Some(addr) => addr.display_lines(),
-        None => vec![
-            inv.customer_name.clone(),
-            format!("Customer ID: {}", inv.customer_id),
-        ],
-    };
-    if options.bill_to.is_some() {
-        bill_to_lines.push(format!("Customer ID: {}", inv.customer_id));
-    }
-    if let Some(ref po) = options.customer_po
-        && !po.trim().is_empty()
-    {
-        bill_to_lines.push(format!("Customer PO#: {}", po.trim()));
-    }
+    let bill_to_lines = vec![
+        inv.customer_name.clone(),
+        format!("Customer ID: {}", inv.customer_id),
+    ];
     doc.draw_two_column_cards("FROM", &from_lines, "BILL TO", &bill_to_lines);
 
-    // Optional SHIP TO and/or Shipment & Part/Heat-Lot Traceability cards.
-    if options.ship_to.is_some() || linked_shipment.is_some() {
-        let ship_to_lines = match &options.ship_to {
-            Some(addr) => addr.display_lines(),
-            None => vec![
-                inv.customer_name.clone(),
-                "Same as Bill-To Address".to_string(),
-            ],
-        };
-        let trace_lines = match &linked_shipment {
-            Some(ship) => {
-                let mut t = vec![
-                    format!("Shipment Ref: {}", ship.shipment_id),
-                    format!("Work Order: {}", ship.work_order_id),
-                    format!("Part / Rev: {} Rev {}", ship.finished_part, ship.revision),
-                    format!("Heat / Lot #: {}", ship.component_lot),
-                ];
-                if !ship.serials.is_empty() {
-                    t.push(format!("Serial(s): {}", ship.serials.join(", ")));
-                }
-                t
-            }
-            None => vec![
-                format!("Payment Terms: {terms_label}"),
-                format!(
-                    "Customer PO#: {}",
-                    options
-                        .customer_po
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("-")
-                ),
-            ],
-        };
-        doc.draw_two_column_cards(
-            "SHIP TO",
-            &ship_to_lines,
-            "SHIPMENT & TRACEABILITY",
-            &trace_lines,
-        );
+    if let Some(ref ship) = linked_shipment {
+        let mut trace = vec![
+            format!("Shipment Ref: {}", ship.shipment_id),
+            format!("Work Order: {}", ship.work_order_id),
+            format!("Part / Rev: {} Rev {}", ship.finished_part, ship.revision),
+            format!("Heat / Lot #: {}", ship.component_lot),
+        ];
+        if !ship.serials.is_empty() {
+            trace.push(format!("Serial(s): {}", ship.serials.join(", ")));
+        }
+        doc.draw_card("Shipment & Traceability", &trace);
     }
 
     // Line items table with optional Part Revision / Heat Lot / Serial metadata.
@@ -433,8 +323,7 @@ fn render_invoice(
     let rows: Vec<TableRow> = inv
         .lines
         .iter()
-        .enumerate()
-        .map(|(idx, l)| {
+        .map(|l| {
             let line_total = round_ccy(l.quantity * l.unit_price, ccy);
             let item_label = if l.is_service {
                 "SERVICE".to_string()
@@ -446,21 +335,7 @@ fn render_invoice(
 
             let mut desc = l.description.clone();
             let mut tags = Vec::new();
-            if let Some(meta_ov) = options.line_trace_overrides.get(&idx) {
-                if let Some(ref rev) = meta_ov.revision
-                    && !rev.trim().is_empty()
-                {
-                    tags.push(format!("Rev {}", rev.trim()));
-                }
-                if let Some(ref lot) = meta_ov.heat_lot
-                    && !lot.trim().is_empty()
-                {
-                    tags.push(format!("Heat/Lot: {}", lot.trim()));
-                }
-                if !meta_ov.serial_numbers.is_empty() {
-                    tags.push(format!("S/N: {}", meta_ov.serial_numbers.join(", ")));
-                }
-            } else if let Some(ref ship) = linked_shipment
+            if let Some(ref ship) = linked_shipment
                 && !l.is_service
                 && (l.part_id.trim().is_empty() || l.part_id.trim() == ship.finished_part.as_str())
             {
@@ -499,37 +374,22 @@ fn render_invoice(
         ("Balance Due", format!("{} {}", fmt_money_2(inv.open_amount), ccy), true),
     ]);
 
-    // Remit-To ACH / Check Instructions.
-    let remit_text = options
-        .remit_to_instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let n = branding.remit_to_note.trim();
-            if n.is_empty() { None } else { Some(n) }
-        });
-    let mut remit_lines = Vec::new();
-    match remit_text {
-        Some(custom) => remit_lines.push(custom.to_string()),
-        None => remit_lines.push(format!(
-            "Remit payment to {legal_name} ({terms_label}). Please reference Invoice {} on checks or ACH transfers.",
-            inv.invoice_id
-        )),
+    // Remit-to instructions while anything is owed, with the live payment link when there is one.
+    if inv.open_amount > Decimal::ZERO {
+        let mut remit_lines = vec![match branding.remit_to_note.trim() {
+            "" => format!(
+                "Remit payment to {legal_name} ({terms_label}). Please reference Invoice {} on checks or ACH transfers.",
+                inv.invoice_id
+            ),
+            note => note.to_string(),
+        }];
+        if let Some(url) = inv.payment_link_url.as_deref()
+            && is_live_payment_url(url)
+        {
+            remit_lines.push(format!("Pay Online: {}", url.trim()));
+        }
+        doc.draw_callout_box("Remit-To & Payment Instructions", &remit_lines);
     }
-
-    // Live payment link ONLY when `is_live_payment_url` passes AND balance is still open!
-    let candidate_url = options
-        .payment_url_override
-        .as_deref()
-        .or(inv.payment_link_url.as_deref());
-    if inv.open_amount > Decimal::ZERO
-        && let Some(url) = candidate_url
-        && is_live_payment_url(url)
-    {
-        remit_lines.push(format!("Pay Online: {}", url.trim()));
-    }
-    doc.draw_callout_box("Remit-To & Payment Instructions", &remit_lines);
 
     if !inv.tax_note.trim().is_empty() {
         doc.draw_callout_box("Notes", &[inv.tax_note]);
@@ -597,8 +457,8 @@ mod tests {
 
     use super::*;
     use crate::builds_sales::{
-        CreateInvoiceRequest, InvoiceLineInput, PaymentLinkRequest, create_customer_invoice,
-        create_payment_link,
+        CreateInvoiceRequest, CreateInvoiceV2Request, InvoiceLineInput, PaymentLinkRequest,
+        create_customer_invoice, create_payment_link,
     };
     use crate::types::ActionSignOff;
     use crate::vault::CreateCompanyRequest;
@@ -664,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn domestic_invoice_pdf_uses_white_label_branding_and_blocks_sandbox_links() {
+    fn an_invoice_prints_the_record_with_white_label_branding_and_live_links_only() {
         let tmp = TempDir::new().unwrap();
         let ws = BooksWorkspace::create_blank(
             tmp.path().join("vault"),
@@ -685,9 +545,7 @@ mod tests {
         .unwrap();
 
         let sign = ActionSignOff::owner_confirmed("owen");
-        create_customer_invoice(
-            &ws,
-            CreateInvoiceRequest {
+        let mut request: CreateInvoiceV2Request = CreateInvoiceRequest {
                 invoice_id: "INV-2026-501".into(),
                 date: nd(2026, 6, 1),
                 due_date: Some(nd(2026, 7, 1)),
@@ -706,9 +564,10 @@ mod tests {
                 tax_amount: Some(dec("0.00")),
                 tax_note: "B2B resale exempt on file.".into(),
                 sign_off: sign.clone(),
-            },
-        )
-        .unwrap();
+            }
+            .into();
+        request.customer_po = Some("PO-AA-90210".into());
+        create_customer_invoice(&ws, request).unwrap();
 
         // Without a configured payment processor URL, create_payment_link MUST fail closed!
         let unconfigured_err = create_payment_link(
@@ -748,81 +607,33 @@ mod tests {
             "unexpected error: {fake_url_err}"
         );
 
-        let mut line_traces = BTreeMap::new();
-        line_traces.insert(
-            0,
-            InvoiceLineTraceMeta {
-                revision: Some("D".into()),
-                heat_lot: Some("HEAT-7075-88241".into()),
-                serial_numbers: vec!["SN-001".into(), "SN-002".into()],
-            },
+        let text = extract_pdf_text(
+            &render_invoice_as_of(&ws, "INV-2026-501", nd(2026, 6, 2)).expect("render invoice"),
         );
-
-        let opts = InvoiceRenderOptions {
-            branding: None,
-            bill_to: Some(PartyAddress {
-                name: "AeroActuator Systems Inc.".into(),
-                attention: Some("Accounts Payable".into()),
-                street: "800 Hangar Way".into(),
-                city: "Wichita".into(),
-                state: "KS".into(),
-                postal_code: "67209".into(),
-                country_iso2: "US".into(),
-                tax_id: None,
-                email: Some("ap@aeroactuator.com".into()),
-                phone: None,
-            }),
-            ship_to: Some(PartyAddress {
-                name: "AeroActuator Receiving Dock B".into(),
-                attention: None,
-                street: "804 Hangar Way".into(),
-                city: "Wichita".into(),
-                state: "KS".into(),
-                postal_code: "67209".into(),
-                country_iso2: "US".into(),
-                tax_id: None,
-                email: None,
-                phone: None,
-            }),
-            customer_po: Some("PO-AA-90210".into()),
-            payment_terms: None, // auto-derives Net 30
-            remit_to_instructions: Some(
-                "ACH Routing 073902145 / Acct 884019283 or check payable to Heartland Precision CNC LLC."
-                    .into(),
-            ),
-            line_trace_overrides: line_traces,
-            payment_url_override: None,
-            page_size_a4: false,
-        };
-
-        let pdf_sandbox_blocked =
-            render_domestic_invoice_pdf_with_options(&ws, "INV-2026-501", Some(nd(2026, 6, 2)), &opts)
-                .expect("render B2B invoice");
-        let text = extract_pdf_text(&pdf_sandbox_blocked);
         assert!(!text.contains("BOMCAD INDUSTRIAL ERP"));
         assert!(!text.contains("checkout.sandbox.local"));
         assert!(!text.contains("Pay Online:"));
         assert!(text.contains("Heartland Precision CNC LLC"));
-        assert!(text.contains("800 Hangar Way"));
-        assert!(text.contains("804 Hangar Way"));
-        assert!(text.contains("PO-AA-90210"));
+        assert!(text.contains("PO-AA-90210"), "{text}");
         assert!(text.contains("Net 30"));
-        assert!(text.contains("Rev D"));
-        assert!(text.contains("HEAT-7075-88241"));
-        assert!(text.contains("ACH Routing 073902145"));
+        assert!(text.contains("Remit payment to Heartland Precision CNC LLC"), "{text}");
 
-        // Now supply a REAL live HTTPS payment URL -> MUST appear!
-        let mut live_opts = opts.clone();
-        live_opts.payment_url_override =
-            Some("https://pay.heartlandprecision.com/inv/INV-2026-501".into());
-        let pdf_live = render_domestic_invoice_pdf_with_options(
+        create_payment_link(
             &ws,
-            "INV-2026-501",
-            Some(nd(2026, 6, 2)),
-            &live_opts,
+            PaymentLinkRequest {
+                invoice_id: "INV-2026-501".into(),
+                provider_checkout_url: Some(
+                    "https://pay.heartlandprecision.com/inv/INV-2026-501".into(),
+                ),
+                provider: Some("stripe".into()),
+                sign_off: sign,
+            },
         )
-        .expect("render invoice with live link");
-        let live_text = extract_pdf_text(&pdf_live);
+        .expect("record a live payment link");
+        let live_text = extract_pdf_text(
+            &render_invoice_as_of(&ws, "INV-2026-501", nd(2026, 6, 2))
+                .expect("render invoice with live link"),
+        );
         assert!(live_text.contains("Pay Online: https://pay.heartlandprecision.com/inv/INV-2026-501"));
     }
 }

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bomcad_docs_pdf::{
-    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PartDimensionsMm, PdfDocument,
-    TableColumn, TableRow, TravelerContext, render_shop_floor_traveler_pdf,
+    Align, BadgeStyle, CellContent, DocumentMeta, PageSize, PdfDocument, TableColumn, TableRow,
+    TravelerContext, render_shop_floor_traveler_pdf,
 };
 use bomcad_erp_core::{
     Actor, CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Qty,
@@ -32,44 +32,15 @@ use crate::{
     pdf_artifact, resolve_and_enforce_read,
 };
 
+/// A traveler PDF request: the work order and its routing come from the record by id.
 #[derive(Debug, Deserialize)]
 pub struct TravelerPdfRequest {
     #[serde(default)]
     pub company: Option<String>,
-    #[serde(default)]
-    pub work_order_id: Option<String>,
-    #[serde(default)]
-    pub work_order: Option<WorkOrder>,
-    #[serde(default)]
-    pub routing: Option<Routing>,
-    #[serde(default)]
-    pub context: Option<TravelerContext>,
-    #[serde(default)]
-    pub facility_name: Option<String>,
-    #[serde(default)]
-    pub part_description: Option<String>,
-    #[serde(default)]
-    pub part_dimensions: Option<PartDimensionsMm>,
-    #[serde(default)]
-    pub material_spec: Option<String>,
-    #[serde(default)]
-    pub work_center_names: BTreeMap<WorkCenterId, String>,
-    #[serde(default)]
-    pub safety_and_tooling_notes: Vec<String>,
-    #[serde(default)]
-    pub page_size_a4: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PickListPdfRequest {
-    #[serde(default)]
-    pub company: Option<String>,
-    #[serde(alias = "wo_id", alias = "id")]
+    #[serde(alias = "wo_id")]
     pub work_order_id: String,
     #[serde(default)]
     pub page_size_a4: bool,
-    #[serde(default)]
-    pub notes: Vec<String>,
 }
 
 fn map_master_wo_status(status: MasterWorkOrderStatus) -> WorkOrderStatus {
@@ -92,20 +63,12 @@ pub fn render_traveler(
     let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
     let branding = company_branding_from_master(db, &company)?;
 
-    let (work_order, master_wo_opt): (WorkOrder, Option<WorkOrderRecord>) = match req.work_order {
-        Some(wo) => (wo, None),
-        None => {
-            let wo_id_str = req
-                .work_order_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DocsError::Validation(
-                        "docs/traveler requires either 'work_order' object or 'work_order_id'"
-                            .into(),
-                    )
-                })?;
+    let (work_order, master_wo_opt): (WorkOrder, Option<WorkOrderRecord>) = {
+        {
+            let wo_id_str = req.work_order_id.trim();
+            if wo_id_str.is_empty() {
+                return Err(DocsError::Validation("work_order_id is required".into()));
+            }
             let wo_id = WorkOrderId::new(wo_id_str);
             let mut ops = OpsEngine::new("docs-traveler");
             let _ = ops.replay_orders_from_store(db, Some(&company));
@@ -185,9 +148,8 @@ pub fn render_traveler(
         ));
     }
 
-    let routing: Routing = match req.routing {
-        Some(r) => r,
-        None => {
+    let routing: Routing = {
+        {
             let routing_id_key = master_wo_opt
                 .as_ref()
                 .and_then(|m| m.routing_id.as_deref())
@@ -231,31 +193,23 @@ pub fn render_traveler(
                         })
                         .collect(),
                 },
-                _ => Routing {
-                    id: work_order.routing_id.clone(),
-                    part_id: work_order.part_id.clone(),
-                    revision: work_order.revision.clone(),
-                    plant: work_order.plant.clone(),
-                    operations: vec![RoutingOperation {
-                        seq: 10,
-                        work_center_id: WorkCenterId::new(format!(
-                            "WC-{}-01",
-                            work_order.plant.as_str()
-                        )),
-                        description: format!("Produce {}", work_order.part_id.as_str()),
-                        setup_minutes: Decimal::from(15),
-                        run_minutes_per_unit: Decimal::from(10),
-                        queue_minutes: Decimal::ZERO,
-                        linked_plate_or_guide: None,
-                    }],
-                },
+                _ => {
+                    return Err(DocsError::Unprocessable {
+                        code: "ROUTING_MISSING",
+                        message: format!(
+                            "{} has no routing on record for {}. Add its operations to print a traveler.",
+                            work_order.id.as_str(),
+                            work_order.part_id.as_str()
+                        ),
+                        details: Some(serde_json::json!({ "work_order_id": work_order.id.as_str() })),
+                    });
+                }
             }
         }
     };
 
-    let ctx: TravelerContext = match req.context {
-        Some(c) => c,
-        None => {
+    let ctx: TravelerContext = {
+        {
             let item_name = db
                 .with_reader(|conn| {
                     Ok(
@@ -264,9 +218,8 @@ pub fn render_traveler(
                     )
                 })?
                 .unwrap_or_else(|| work_order.part_id.as_str().to_string());
-            let mut wc_names = req.work_center_names;
-            if wc_names.is_empty()
-                && let Ok(wcs) = db.with_reader(|conn| {
+            let mut wc_names = BTreeMap::new();
+            if let Ok(wcs) = db.with_reader(|conn| {
                     let page = MasterStore::list::<WorkCenterRecord>(
                         conn,
                         &ListQuery {
@@ -284,24 +237,12 @@ pub fn render_traveler(
                 }
             }
             TravelerContext {
-                facility_name: req
-                    .facility_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(branding.legal_name),
-                part_description: req
-                    .part_description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(item_name),
-                part_dimensions: req.part_dimensions,
-                material_spec: req.material_spec,
+                facility_name: branding.legal_name,
+                part_description: item_name,
+                part_dimensions: None,
+                material_spec: None,
                 work_center_names: wc_names,
-                safety_and_tooling_notes: req.safety_and_tooling_notes,
+                safety_and_tooling_notes: Vec::new(),
                 page_size_a4: req.page_size_a4,
             }
         }
@@ -482,7 +423,6 @@ fn render_hydrated_work_order_pick_list_pdf(
     company: &CompanyCode,
     wo_id_str: &str,
     page_size_a4: bool,
-    extra_notes: &[String],
 ) -> DocsResult<Vec<u8>> {
     let wo_trimmed = wo_id_str.trim();
     if wo_trimmed.is_empty() {
@@ -1090,12 +1030,6 @@ fn render_hydrated_work_order_pick_list_pdf(
         }
     }
 
-    for n in extra_notes {
-        let t = n.trim();
-        if !t.is_empty() {
-            callout_notes.push(t.to_string());
-        }
-    }
     if !callout_notes.is_empty() {
         pdf.draw_callout_box("Kitting & Warehouse Instructions", &callout_notes);
     }
@@ -1153,28 +1087,8 @@ pub fn render_work_order_pick_list(
 ) -> DocsResult<PdfArtifact> {
     let company = resolve_and_enforce_read(db, caller, query.company.as_deref())?;
     let bytes =
-        render_hydrated_work_order_pick_list_pdf(db, caller.actor, &company, wo_id, false, &[])?;
+        render_hydrated_work_order_pick_list_pdf(db, caller.actor, &company, wo_id, false)?;
     Ok(pdf_artifact(bytes, &format!("pick-list-{wo_id}")))
-}
-
-pub fn render_pick_list(
-    db: &TenantDb,
-    caller: DocsCaller<'_>,
-    req: PickListPdfRequest,
-) -> DocsResult<PdfArtifact> {
-    let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
-    let bytes = render_hydrated_work_order_pick_list_pdf(
-        db,
-        caller.actor,
-        &company,
-        &req.work_order_id,
-        req.page_size_a4,
-        &req.notes,
-    )?;
-    Ok(pdf_artifact(
-        bytes,
-        &format!("pick-list-{}", req.work_order_id.trim()),
-    ))
 }
 
 #[cfg(test)]
@@ -1547,7 +1461,7 @@ mod tests {
 
         let actor = Actor::system_admin("admin");
         let pdf_bytes =
-            render_hydrated_work_order_pick_list_pdf(&db, &actor, &co, "WO-4001", false, &[])
+            render_hydrated_work_order_pick_list_pdf(&db, &actor, &co, "WO-4001", false)
                 .expect("render pick list pdf");
         assert!(pdf_bytes.starts_with(b"%PDF-"));
         let raw_text = String::from_utf8_lossy(&pdf_bytes);

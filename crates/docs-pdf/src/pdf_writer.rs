@@ -1174,6 +1174,67 @@ impl PdfDocument {
         self.cursor_y = y_bottom - 12.0;
     }
 
+    /// Draws one titled card across the content width, for a party whose counterpart is not on
+    /// record.
+    pub fn draw_card(&mut self, title: &str, lines: &[String]) {
+        let cw = self.content_width();
+        let inner_w = cw - 14.0;
+        let font_size = 8.2;
+        let line_h = 10.8;
+        let mut wrapped: Vec<(String, bool)> = Vec::new();
+        for (idx, l) in lines.iter().enumerate() {
+            let font = if idx == 0 {
+                Font::HelveticaBold
+            } else {
+                Font::Helvetica
+            };
+            for w in wrap_text(l, font, font_size, inner_w) {
+                wrapped.push((w, idx == 0));
+            }
+        }
+        let header_h = 16.0;
+        let total_h = header_h + wrapped.len().max(1) as f64 * line_h + 10.0;
+        self.ensure_space(total_h + 10.0);
+
+        let y_top = self.cursor_y;
+        let y_bottom = y_top - total_h;
+        self.draw_rect(
+            MARGIN_X,
+            y_bottom,
+            cw,
+            total_h,
+            Some(WHITE),
+            Some((BORDER_LIGHT, 0.6)),
+        );
+        self.draw_rect(
+            MARGIN_X,
+            y_top - header_h,
+            cw,
+            header_h,
+            Some(TEAL_LIGHT_BG),
+            Some((BORDER_LIGHT, 0.5)),
+        );
+        self.draw_text(
+            MARGIN_X + 7.0,
+            y_top - header_h + 4.8,
+            &title.to_ascii_uppercase(),
+            Font::HelveticaBold,
+            7.5,
+            TEAL_ACCENT,
+        );
+        let mut ly = y_top - header_h - 11.5;
+        for (line, is_bold) in &wrapped {
+            let (font, color) = if *is_bold {
+                (Font::HelveticaBold, SLATE_DARK)
+            } else {
+                (Font::Helvetica, SLATE_MUTED)
+            };
+            self.draw_text(MARGIN_X + 7.0, ly, line, font, font_size, color);
+            ly -= line_h;
+        }
+        self.cursor_y = y_bottom - 12.0;
+    }
+
     /// Draws an industrial section heading with teal accent indicator bar.
     pub fn draw_section_heading(&mut self, title: &str) {
         self.ensure_space(44.0);

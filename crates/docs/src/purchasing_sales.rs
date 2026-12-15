@@ -2,18 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::str::FromStr;
 
-use bomcad_books::{de_decimal_flex, de_opt_decimal_flex};
-use bomcad_docs_pdf::po_doc::normalize_incoterms_2020;
 use bomcad_docs_pdf::{
     AckStatus, PartyAddress, PoLineExtraMeta, PurchaseOrderDocContext, SalesOrderAckDoc,
     SalesOrderAckLine, ShipmentHold, merge_pdf_bytes, render_purchase_order_pdf_with_meta,
     render_sales_order_ack_pdf,
 };
 use bomcad_erp_core::{
-    CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, PartId, PlantId, Unit,
-    VendorId, WbsId,
+    CompanyBranding, CompanyCode, Currency, EventFilter, EventStore, PlantId, WbsId,
 };
 use bomcad_master::{
     CompanyRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, PoLineRecord,
@@ -38,92 +34,13 @@ use crate::{
     resolve_and_enforce_read, resolve_item_revision_fallback,
 };
 
-#[derive(Debug, Deserialize)]
-pub struct StandalonePoLineInput {
-    #[serde(default)]
-    pub line_no: Option<u32>,
-    #[serde(alias = "item_id")]
-    pub part_id: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(
-        alias = "qty",
-        alias = "qty_ordered",
-        deserialize_with = "de_decimal_flex"
-    )]
-    pub ordered_qty: Decimal,
-    #[serde(default)]
-    pub unit: Option<String>,
-    #[serde(alias = "unit_cost", deserialize_with = "de_decimal_flex")]
-    pub unit_price: Decimal,
-    #[serde(default)]
-    pub item_category: Option<String>,
-    #[serde(default)]
-    pub cost_center: Option<String>,
-    #[serde(default)]
-    pub expense_account: Option<String>,
-    #[serde(default)]
-    pub work_order_id: Option<String>,
-    #[serde(default)]
-    pub wbs_id: Option<String>,
-    #[serde(default, alias = "expected_delivery")]
-    pub required_date: Option<String>,
-    #[serde(default)]
-    pub vendor_confirmed_date: Option<String>,
-    #[serde(default)]
-    pub require_mtr_cert: bool,
-    #[serde(default)]
-    pub revision: Option<String>,
-    #[serde(default)]
-    pub vendor_part_number: Option<String>,
-}
-
+/// A purchase order PDF request: the order comes from the record by id.
 #[derive(Debug, Deserialize)]
 pub struct PurchaseOrderPdfRequest {
     #[serde(default)]
     pub company: Option<String>,
-    #[serde(default, alias = "purchase_order_id")]
-    pub po_id: Option<String>,
-    #[serde(default)]
-    pub purchase_order: Option<PurchaseOrder>,
-    #[serde(default)]
-    pub context: Option<PurchaseOrderDocContext>,
-    #[serde(default, alias = "id")]
-    pub po_number: Option<String>,
-    #[serde(default)]
-    pub vendor_id: Option<String>,
-    #[serde(default)]
-    pub vendor_name: Option<String>,
-    #[serde(default)]
-    pub plant_id: Option<String>,
-    #[serde(default)]
-    pub order_date: Option<String>,
-    #[serde(default)]
-    pub required_date: Option<String>,
-    #[serde(default)]
-    pub vendor_confirmed_date: Option<String>,
-    #[serde(default)]
-    pub currency: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub parent_wo_id: Option<String>,
-    #[serde(default)]
-    pub is_subcontract: bool,
-    #[serde(default)]
-    pub payment_terms: Option<String>,
-    #[serde(default)]
-    pub delivery_terms: Option<String>,
-    #[serde(default)]
-    pub shipping_method: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub freight_amount: Option<Decimal>,
-    #[serde(default, deserialize_with = "de_opt_decimal_flex")]
-    pub tax_amount: Option<Decimal>,
-    #[serde(default)]
-    pub notes: Vec<String>,
-    #[serde(default)]
-    pub lines: Vec<StandalonePoLineInput>,
+    #[serde(alias = "purchase_order_id")]
+    pub po_id: String,
     #[serde(default)]
     pub drawing_file_ids: Vec<String>,
     #[serde(default)]
@@ -132,19 +49,6 @@ pub struct PurchaseOrderPdfRequest {
     pub internal_draft_preview: bool,
     #[serde(default)]
     pub page_size_a4: bool,
-}
-
-fn parse_opt_naive_date(raw: Option<&str>, field: &str) -> DocsResult<Option<NaiveDate>> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .map(Some)
-            .map_err(|_| {
-                DocsError::Validation(format!(
-                    "invalid date '{s}' for '{field}'; expected YYYY-MM-DD"
-                ))
-            }),
-    }
 }
 
 fn naive_date_to_utc(d: NaiveDate) -> DateTime<Utc> {
@@ -160,23 +64,6 @@ fn map_master_po_status(status: PurchaseOrderStatus) -> PoStatus {
         PurchaseOrderStatus::Received => PoStatus::Received,
         PurchaseOrderStatus::Closed => PoStatus::Closed,
         PurchaseOrderStatus::Cancelled => PoStatus::Cancelled,
-    }
-}
-
-fn parse_po_status_str(raw: Option<&str>) -> PoStatus {
-    match raw
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "draft" => PoStatus::Draft,
-        "partially_received" | "partial" => PoStatus::PartiallyReceived,
-        "received" => PoStatus::Received,
-        "invoiced" => PoStatus::Invoiced,
-        "closed" => PoStatus::Closed,
-        "cancelled" | "canceled" => PoStatus::Cancelled,
-        _ => PoStatus::Approved,
     }
 }
 
@@ -563,369 +450,112 @@ pub fn render_purchase_order(
         })?
         .unwrap_or(Currency::USD);
 
-    let mut linked_po_item_ids: Vec<String> = Vec::new();
-    let mut hydrated_po_id: Option<String> = None;
-    let mut explicit_line_meta: BTreeMap<u32, PoLineExtraMeta> = BTreeMap::new();
+    let po_id = req.po_id.trim();
+    if po_id.is_empty() {
+        return Err(DocsError::Validation("po_id is required".into()));
+    }
+    let rec: PurchaseOrderRecord = db
+        .with_reader(|conn| Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id)?.map(|s| s.data)))?
+        .filter(|r| r.company == company)
+        .ok_or_else(|| DocsError::NotFound(format!("purchase order '{po_id}' not found")))?;
+    if !caller.actor.can_access_scope(&company, Some(&rec.plant_id)) {
+        return Err(DocsError::Forbidden(
+            "purchase order plant is outside caller scope".into(),
+        ));
+    }
 
-    let (po, ctx) = if let Some(po_id_raw) = req
-        .po_id
+    let (vendor_party, vendor_rec) = load_vendor_party(db, &company, rec.vendor_id.as_str(), None)?;
+    let ship_to = load_plant_ship_to(db, &company, &rec.plant_id, &buyer)?;
+
+    let mut linked_po_item_ids: Vec<String> = Vec::new();
+    let mut lines = Vec::with_capacity(rec.lines.len());
+    let mut header_wbs: Option<WbsId> = None;
+    for line in &rec.lines {
+        linked_po_item_ids.push(line.item_id.as_str().to_string());
+        if header_wbs.is_none() && line.wbs_id.is_some() {
+            header_wbs = line.wbs_id.clone();
+        }
+        lines.push(build_hydrated_po_line(line, &rec));
+    }
+
+    let mut notes = Vec::new();
+    if let Some(req_d) = rec.required_date.or(rec.expected_date) {
+        notes.push(format!("Required Delivery Date: {req_d}"));
+    }
+    let ack_label = rec
+        .vendor_ack_status
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        let rec: PurchaseOrderRecord = db
-            .with_reader(|conn| {
-                Ok(MasterStore::get::<PurchaseOrderRecord>(conn, po_id_raw)?.map(|s| s.data))
-            })?
-            .filter(|r| r.company == company)
-            .ok_or_else(|| DocsError::NotFound(format!("purchase order '{po_id_raw}' not found")))?;
-
-        if !caller.actor.can_access_scope(&company, Some(&rec.plant_id)) {
-            return Err(DocsError::Forbidden(
-                "purchase order plant is outside caller scope".into(),
-            ));
-        }
-
-        hydrated_po_id = Some(rec.id.clone());
-        let (vendor_party, vendor_rec) = load_vendor_party(
-            db,
-            &company,
-            rec.vendor_id.as_str(),
-            req.vendor_name.as_deref(),
-        )?;
-        let ship_to = load_plant_ship_to(db, &company, &rec.plant_id, &buyer)?;
-
-        let mut lines = Vec::with_capacity(rec.lines.len());
-        let mut header_wbs: Option<WbsId> = None;
-        for line in &rec.lines {
-            linked_po_item_ids.push(line.item_id.as_str().to_string());
-            if header_wbs.is_none() && line.wbs_id.is_some() {
-                header_wbs = line.wbs_id.clone();
-            }
-            lines.push(build_hydrated_po_line(line, &rec));
-        }
-
-        let landed_total: Decimal = rec.landed_cost_charges.iter().map(|c| c.amount).sum();
-        let mut notes = Vec::new();
-        if let Some(req_d) = rec.required_date.or(rec.expected_date) {
-            notes.push(format!("Required Delivery Date: {req_d}"));
-        }
-        let ack_label = rec
-            .vendor_ack_status
+        .map(humanize_vendor_ack_status);
+    if let Some(conf_d) = rec.vendor_confirmed_date {
+        let ack = ack_label
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(humanize_vendor_ack_status);
-        if let Some(conf_d) = rec.vendor_confirmed_date {
-            let ack = ack_label
-                .as_deref()
-                .map(|lbl| format!(" ({lbl})"))
-                .unwrap_or_default();
-            notes.push(format!("Vendor Confirmed Date: {conf_d}{ack}"));
-        } else if let Some(lbl) = ack_label {
-            notes.push(format!("Vendor Acknowledgment Status: {lbl}"));
-        }
-        if let Some(ref wo_id) = rec.parent_wo_id {
-            notes.push(format!("Linked Work Order: {wo_id}"));
-        }
-        if rec.is_subcontract {
-            notes.push(
-                "Subcontract / Outside Processing Order: include process certification & lot traceability on return shipment."
-                    .to_string(),
-            );
-        }
-        if let Some(ref tracking) = rec.tracking_number {
-            let carrier = rec
-                .carrier
-                .as_deref()
-                .map(|c| format!("{c} — "))
-                .unwrap_or_default();
-            notes.push(format!("Shipment Tracking: {carrier}{tracking}"));
-        }
-        for charge in &rec.landed_cost_charges {
-            notes.push(format!(
-                "Landed Cost ({}): {} — {} {}",
-                charge.charge_type,
-                charge.description,
-                charge.amount.round_dp(2),
-                charge.currency
-            ));
-        }
-        notes.extend(req.notes.iter().cloned());
-
-        let payment_terms = req.payment_terms.clone().unwrap_or_else(|| {
-            let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
-            if days == 0 {
-                "Due Upon Receipt".to_string()
-            } else {
-                format!("Net {days}")
-            }
-        });
-        let delivery_terms = normalize_incoterms_2020(
-            req.delivery_terms
-                .as_deref()
-                .unwrap_or("DAP (Delivered at Place)"),
+            .map(|lbl| format!(" ({lbl})"))
+            .unwrap_or_default();
+        notes.push(format!("Vendor Confirmed Date: {conf_d}{ack}"));
+    } else if let Some(lbl) = ack_label {
+        notes.push(format!("Vendor Acknowledgment Status: {lbl}"));
+    }
+    if let Some(ref wo_id) = rec.parent_wo_id {
+        notes.push(format!("Linked Work Order: {wo_id}"));
+    }
+    if rec.is_subcontract {
+        notes.push(
+            "Subcontract / Outside Processing Order: include process certification & lot traceability on return shipment."
+                .to_string(),
         );
-        let (recorded_creator, recorded_approver, recorded_approved_at) =
-            resolve_po_audit_signers(caller, db, &company, &rec.id, rec.status);
-        buyer.attention =
-            resolve_buyer_attention_from_signer(recorded_creator.as_deref(), &branding);
-
-        let proc_po = PurchaseOrder {
-            id: rec.id.clone(),
-            company: rec.company.clone(),
-            plant: rec.plant_id.clone(),
-            vendor_id: rec.vendor_id.clone(),
-            currency: rec.currency,
-            functional_currency: functional_ccy,
-            fx_rate_to_functional: Decimal::ONE,
-            status: map_master_po_status(rec.status),
-            rfq_id: None,
-            created_by: recorded_creator.unwrap_or_default(),
-            approved_by: recorded_approver,
-            created_at: naive_date_to_utc(rec.order_date),
-            approved_at: recorded_approved_at,
-            lines,
-            receipts: Vec::new(),
-            cancel_reason: None,
-        };
-
-        let ctx = req.context.unwrap_or(PurchaseOrderDocContext {
-            buyer,
-            vendor: vendor_party,
-            ship_to,
-            wbs_id: header_wbs,
-            payment_terms,
-            delivery_terms,
-            shipping_method: req.shipping_method.or(rec.carrier),
-            freight_amount: req.freight_amount.unwrap_or(landed_total),
-            tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
-            notes,
-            page_size_a4: req.page_size_a4,
-        });
-        (proc_po, ctx)
-    } else if let Some(proc_po) = req.purchase_order {
-        let ctx = match req.context {
-            Some(c) => c,
-            None => {
-                let (vendor_party, vendor_rec) = load_vendor_party(
-                    db,
-                    &company,
-                    proc_po.vendor_id.as_str(),
-                    req.vendor_name.as_deref(),
-                )?;
-                let ship_to = load_plant_ship_to(db, &company, &proc_po.plant, &buyer)?;
-                let payment_terms = req.payment_terms.unwrap_or_else(|| {
-                    let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
-                    format!("Net {days}")
-                });
-                buyer.attention = resolve_buyer_attention_from_signer(
-                    resolve_actor_id_label_opt(caller, &proc_po.created_by).as_deref(),
-                    &branding,
-                );
-                PurchaseOrderDocContext {
-                    buyer,
-                    vendor: vendor_party,
-                    ship_to,
-                    wbs_id: None,
-                    payment_terms,
-                    delivery_terms: normalize_incoterms_2020(
-                        req.delivery_terms
-                            .as_deref()
-                            .unwrap_or("DAP (Delivered at Place)"),
-                    ),
-                    shipping_method: req.shipping_method,
-                    freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
-                    tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
-                    notes: req.notes,
-                    page_size_a4: req.page_size_a4,
-                }
-            }
-        };
-        (proc_po, ctx)
-    } else {
-        let po_num = req
-            .po_number
+    }
+    if let Some(ref tracking) = rec.tracking_number {
+        let carrier = rec
+            .carrier
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                DocsError::Validation(
-                    "provide po_id, purchase_order, or po_number with vendor_id and lines".into(),
-                )
-            })?
-            .to_string();
-        let vendor_id_str = req
-            .vendor_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                req.vendor_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| DocsError::Validation("vendor_id or vendor_name is required".into()))?;
-        if req.lines.is_empty() {
-            return Err(DocsError::Validation(
-                "purchase order must include at least one line item".into(),
-            ));
-        }
+            .map(|c| format!("{c} — "))
+            .unwrap_or_default();
+        notes.push(format!("Shipment Tracking: {carrier}{tracking}"));
+    }
 
-        let plant_id = PlantId::new(
-            req.plant_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("US-01"),
-        );
-        let ccy = match req
-            .currency
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(c) => Currency::from_str(c)?,
-            None => functional_ccy,
-        };
-        let order_date = parse_opt_naive_date(req.order_date.as_deref(), "order_date")?
-            .unwrap_or_else(|| Utc::now().date_naive());
-        let header_req_date = parse_opt_naive_date(req.required_date.as_deref(), "required_date")?;
-        let header_conf_date = parse_opt_naive_date(
-            req.vendor_confirmed_date.as_deref(),
-            "vendor_confirmed_date",
-        )?;
+    let payment_terms = vendor_rec
+        .as_ref()
+        .map(|v| v.payment_terms_days)
+        .filter(|days| *days > 0)
+        .map(|days| format!("Net {days}"));
+    let (recorded_creator, recorded_approver, recorded_approved_at) =
+        resolve_po_audit_signers(caller, db, &company, &rec.id, rec.status);
+    buyer.attention = resolve_buyer_attention_from_signer(recorded_creator.as_deref(), &branding);
 
-        let (vendor_party, vendor_rec) =
-            load_vendor_party(db, &company, vendor_id_str, req.vendor_name.as_deref())?;
-        let ship_to = load_plant_ship_to(db, &company, &plant_id, &buyer)?;
-
-        let mut lines = Vec::with_capacity(req.lines.len());
-        let mut header_wbs: Option<WbsId> = None;
-        for (idx, inp) in req.lines.iter().enumerate() {
-            let line_no = inp.line_no.unwrap_or((idx + 1) as u32);
-            let unit = match inp.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(u) => Unit::from_str(u)?,
-                None => Unit::Ea,
-            };
-            let req_d =
-                parse_opt_naive_date(inp.required_date.as_deref(), "line.required_date")?
-                    .or(header_req_date);
-            let conf_d = parse_opt_naive_date(
-                inp.vendor_confirmed_date.as_deref(),
-                "line.vendor_confirmed_date",
-            )?;
-            let wbs = inp
-                .wbs_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(WbsId::new);
-            if header_wbs.is_none() && wbs.is_some() {
-                header_wbs = wbs.clone();
-            }
-            let desc = enrich_po_line_description(
-                inp.description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(inp.part_id.trim()),
-                inp.item_category.as_deref().unwrap_or("stock"),
-                inp.cost_center.as_deref(),
-                inp.expense_account.as_deref(),
-                inp.work_order_id.as_deref(),
-                conf_d,
-                inp.require_mtr_cert,
-            );
-            if inp.revision.is_some() || inp.vendor_part_number.is_some() {
-                explicit_line_meta.insert(
-                    line_no,
-                    PoLineExtraMeta {
-                        revision: inp.revision.clone(),
-                        vendor_part_number: inp.vendor_part_number.clone(),
-                    },
-                );
-            }
-            lines.push(PoLine {
-                line_no,
-                part_id: PartId::new(inp.part_id.trim()),
-                description: desc,
-                ordered_qty: inp.ordered_qty,
-                received_qty: Decimal::ZERO,
-                invoiced_qty: Decimal::ZERO,
-                unit,
-                unit_price: inp.unit_price,
-                weight_kg_per_unit: None,
-                wbs_id: wbs,
-                expected_delivery: req_d,
-            });
-        }
-
-        let mut notes = Vec::new();
-        if let Some(d) = header_req_date {
-            notes.push(format!("Required Delivery Date: {d}"));
-        }
-        if let Some(d) = header_conf_date {
-            notes.push(format!("Vendor Confirmed Date: {d}"));
-        }
-        if let Some(ref wo) = req.parent_wo_id
-            && !wo.trim().is_empty()
-        {
-            notes.push(format!("Linked Work Order: {}", wo.trim()));
-        }
-        if req.is_subcontract {
-            notes.push(
-                "Subcontract / Outside Processing Order: include process certification & lot traceability on return shipment."
-                    .to_string(),
-            );
-        }
-        notes.extend(req.notes.iter().cloned());
-
-        let payment_terms = req.payment_terms.unwrap_or_else(|| {
-            let days = vendor_rec.as_ref().map(|v| v.payment_terms_days).unwrap_or(30);
-            format!("Net {days}")
-        });
-        let status = parse_po_status_str(req.status.as_deref());
-
-        buyer.attention = resolve_buyer_attention_from_signer(None, &branding);
-        let proc_po = PurchaseOrder {
-            id: po_num,
-            company: company.clone(),
-            plant: plant_id,
-            vendor_id: VendorId::new(vendor_id_str),
-            currency: ccy,
-            functional_currency: functional_ccy,
-            fx_rate_to_functional: Decimal::ONE,
-            status,
-            rfq_id: None,
-            created_by: String::new(),
-            approved_by: None,
-            created_at: naive_date_to_utc(order_date),
-            approved_at: None,
-            lines,
-            receipts: Vec::new(),
-            cancel_reason: None,
-        };
-        let ctx = req.context.unwrap_or(PurchaseOrderDocContext {
-            buyer,
-            vendor: vendor_party,
-            ship_to,
-            wbs_id: header_wbs,
-            payment_terms,
-            delivery_terms: normalize_incoterms_2020(
-                req.delivery_terms
-                    .as_deref()
-                    .unwrap_or("DAP (Delivered at Place)"),
-            ),
-            shipping_method: req.shipping_method,
-            freight_amount: req.freight_amount.unwrap_or(Decimal::ZERO),
-            tax_amount: req.tax_amount.unwrap_or(Decimal::ZERO),
-            notes,
-            page_size_a4: req.page_size_a4,
-        });
-        (proc_po, ctx)
+    let po = PurchaseOrder {
+        id: rec.id.clone(),
+        company: rec.company.clone(),
+        plant: rec.plant_id.clone(),
+        vendor_id: rec.vendor_id.clone(),
+        currency: rec.currency,
+        functional_currency: functional_ccy,
+        fx_rate_to_functional: Decimal::ONE,
+        status: map_master_po_status(rec.status),
+        rfq_id: None,
+        created_by: recorded_creator.unwrap_or_default(),
+        approved_by: recorded_approver,
+        created_at: naive_date_to_utc(rec.order_date),
+        approved_at: recorded_approved_at,
+        lines,
+        receipts: Vec::new(),
+        cancel_reason: None,
     };
+    let ctx = PurchaseOrderDocContext {
+        buyer,
+        vendor: vendor_party,
+        ship_to,
+        wbs_id: header_wbs,
+        payment_terms,
+        delivery_terms: None,
+        shipping_method: rec.carrier.clone(),
+        freight_amount: Decimal::ZERO,
+        tax_amount: Decimal::ZERO,
+        notes,
+        page_size_a4: req.page_size_a4,
+    };
+    let hydrated_po_id = Some(rec.id.clone());
 
     let mut explicit_drawing_rows: Vec<TenantFileRow> = Vec::new();
     for fid in &req.drawing_file_ids {
@@ -967,7 +597,7 @@ pub fn render_purchase_order(
     }
 
     let sourcing_catalog = SourcingCatalog::rebuild_from_store(db, Some(&company)).ok();
-    let mut line_meta: BTreeMap<u32, PoLineExtraMeta> = explicit_line_meta;
+    let mut line_meta: BTreeMap<u32, PoLineExtraMeta> = BTreeMap::new();
     for line in &po.lines {
         let entry = line_meta.entry(line.line_no).or_default();
         if entry.revision.is_none() {
@@ -1308,7 +938,7 @@ pub fn render_sales_order_acknowledgement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bomcad_erp_core::{Actor, Role};
+    use bomcad_erp_core::{Actor, Role, Unit};
     use bomcad_master::{BusinessProfile, ItemKind};
     use serde_json::json;
 

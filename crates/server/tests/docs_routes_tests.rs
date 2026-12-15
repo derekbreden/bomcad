@@ -61,18 +61,13 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     let router = build_router(app.clone());
     let spec = openapi_json(&route_table());
 
-    // Confirm all 20 PDF routes are emitted into the generated OpenAPI contract.
+    // Confirm every PDF route is emitted into the generated OpenAPI contract.
     for path in [
         "/api/tenants/{tenant}/docs/quote",
-        "/api/tenants/{tenant}/docs/invoice",
         "/api/tenants/{tenant}/docs/traveler",
         "/api/tenants/{tenant}/docs/check",
         "/api/tenants/{tenant}/docs/checks/batch",
-        "/api/tenants/{tenant}/docs/fai",
-        "/api/tenants/{tenant}/docs/coc",
-        "/api/tenants/{tenant}/docs/cert-packet",
         "/api/tenants/{tenant}/docs/purchase-order",
-        "/api/tenants/{tenant}/docs/pick-list",
         "/api/tenants/{tenant}/docs/bank-reconciliation",
         "/api/tenants/{tenant}/books/checks/{id}/pdf",
         "/api/tenants/{tenant}/ops/work-orders/{id}/pick-list.pdf",
@@ -88,6 +83,16 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
             spec["paths"].get(path).is_some(),
             "OpenAPI spec missing PDF route '{path}'"
         );
+    }
+    // Certificates, invoices and pick lists print from the record, never from a request body.
+    for path in [
+        "/api/tenants/{tenant}/docs/invoice",
+        "/api/tenants/{tenant}/docs/fai",
+        "/api/tenants/{tenant}/docs/coc",
+        "/api/tenants/{tenant}/docs/cert-packet",
+        "/api/tenants/{tenant}/docs/pick-list",
+    ] {
+        assert!(spec["paths"].get(path).is_none(), "unexpected route '{path}'");
     }
 
     let qa = app
@@ -506,34 +511,6 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     .await;
     assert_valid_inline_pdf(st, &hdrs, &quote_pdf, "POST /docs/quote");
 
-    // 3. POST /docs/invoice (standalone B2B invoice).
-    let (st, hdrs, inv_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/invoice",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "invoice_number": "INV-2026-01",
-                "invoice_date": "2026-04-12",
-                "due_date": "2026-05-12",
-                "currency": "USD",
-                "customer_name": "Orbital Propulsion Systems",
-                "customer_po": "OPS-PO-774",
-                "lines": [{
-                    "part_id": "IMP-AERO-9",
-                    "description": "Machined Titanium Impeller",
-                    "quantity": "2",
-                    "unit_price": "1250.00",
-                    "revision": "B"
-                }]
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &inv_pdf, "POST /docs/invoice");
-
     // 4. Write a real Books check, then verify POST /docs/check, POST /docs/checks/batch,
     //    GET /books/checks/{id}/pdf, and POST /docs/bank-reconciliation.
     let (st, _, chk_resp) = send_json(
@@ -762,22 +739,6 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     .await;
     assert_valid_inline_pdf(st, &hdrs, &trav_pdf, "POST /docs/traveler");
 
-    let (st, hdrs, pick_post_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/pick-list",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "company": "MP01",
-                "work_order_id": "WO-9001"
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &pick_post_pdf, "POST /docs/pick-list");
-
     let (st, hdrs, pick_get_pdf) = send(
         &router,
         json_req(
@@ -896,60 +857,7 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{r}");
 
-    // 10. FAI (POST + GET), CoC (POST + GET), and Cert Packet (POST + GET).
-    let (st, hdrs, fai_post_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/fai",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "company": "MP01",
-                "customer": {
-                    "name": "Orbital Propulsion Systems",
-                    "street": "900 Launch Blvd",
-                    "city": "Huntsville",
-                    "state": "AL",
-                    "postal_code": "35801",
-                    "country_iso2": "US"
-                },
-                "inspection_date": "2026-04-14",
-                "inspector_name": "Quinn Inspector",
-                "form1": {
-                    "fai_report_number": "FAI-WO-9001",
-                    "part_number": "IMP-AERO-9",
-                    "part_name": "Machined Titanium Impeller",
-                    "part_revision_level": "B",
-                    "drawing_number": "DWG-IMP-9",
-                    "drawing_revision_level": "B",
-                    "manufacturing_process_ref": "WO-9001",
-                    "prepared_by": "Quinn Inspector",
-                    "prepared_date": "2026-04-14"
-                },
-                "form2": {
-                    "materials": [],
-                    "special_processes": []
-                },
-                "form3_characteristics": [{
-                    "char_no": "1",
-                    "reference_location": "Zone A1",
-                    "characteristic_designator": "Critical",
-                    "requirement_description": "Bore Diameter",
-                    "nominal": "25.000",
-                    "tolerance_plus": "0.015",
-                    "tolerance_minus": "0.015",
-                    "unit": "mm",
-                    "measured": "25.004",
-                    "gauge_id": "CMM-01",
-                    "calibration_expiry": "2027-06-30"
-                }]
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &fai_post_pdf, "POST /docs/fai");
-
+    // 10. FAI, CoC and Cert Packet, each printed from the work order's record.
     let (st, hdrs, fai_get_pdf) = send(
         &router,
         json_req(
@@ -963,55 +871,6 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     .await;
     assert_valid_inline_pdf(st, &hdrs, &fai_get_pdf, "GET /ops/work-orders/{id}/fai.pdf");
 
-    let coc_payload = json!({
-        "company": "MP01",
-        "certificate_id": "COC-WO-9001",
-        "issue_date": "2026-04-14",
-        "serial_no": "SN-IMP-001",
-        "part_id": "IMP-AERO-9",
-        "part_description": "Machined Titanium Impeller",
-        "revision": "B",
-        "work_order_id": "WO-9001",
-        "manufacturer": {
-            "name": "Meridian Precision Manufacturing LLC",
-            "street": "410 Aerospace Way",
-            "city": "Wichita",
-            "state": "KS",
-            "postal_code": "67202",
-            "country_iso2": "US"
-        },
-        "customer": {
-            "name": "Orbital Propulsion Systems",
-            "street": "900 Launch Blvd",
-            "city": "Huntsville",
-            "state": "AL",
-            "postal_code": "35801",
-            "country_iso2": "US"
-        },
-        "as_built_genealogy": [],
-        "inspections": [],
-        "conformance_statement": "Certified manufactured and inspected per AS9100D.",
-        "qa_sign_off": {
-            "qa_engineer_name": "Quinn Inspector",
-            "qa_title": "Lead Quality Inspector",
-            "inspector_id": "QA-01",
-            "signed_date": "2026-04-14"
-        }
-    });
-
-    let (st, hdrs, coc_post_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/coc",
-            Some(&owner_auth),
-            None,
-            Some(coc_payload.clone()),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &coc_post_pdf, "POST /docs/coc");
-
     let (st, hdrs, coc_get_pdf) = send(
         &router,
         json_req(
@@ -1024,42 +883,6 @@ async fn end_to_end_white_label_pdf_and_compliance_packet_routes() {
     )
     .await;
     assert_valid_inline_pdf(st, &hdrs, &coc_get_pdf, "GET /ops/work-orders/{id}/coc.pdf");
-
-    let (st, hdrs, cert_post_pdf) = send(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/cert-packet",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "company": "MP01",
-                "work_order_id": "WO-9001",
-                "coc": coc_payload
-            })),
-        ),
-    )
-    .await;
-    assert_valid_inline_pdf(st, &hdrs, &cert_post_pdf, "POST /docs/cert-packet");
-
-    let (st, _, blocked_cert) = send_json(
-        &router,
-        json_req(
-            Method::POST,
-            "/api/tenants/docs-mfg/docs/cert-packet",
-            Some(&owner_auth),
-            None,
-            Some(json!({
-                "company": "MP01",
-                "work_order_id": "WO-9001",
-                "coc": coc_payload,
-                "drawing_file_ids": ["FILE-DRW-UNREL"]
-            })),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{blocked_cert}");
-    assert_eq!(blocked_cert["error"]["code"], "PDM_UNRELEASED_FILE");
 
     let (st, hdrs, cert_get_pdf) = send(
         &router,

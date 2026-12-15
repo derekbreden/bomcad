@@ -7,62 +7,36 @@ use std::sync::Arc;
 
 use bomcad_docs_pdf::{
     As9102Characteristic, As9102FaiDoc, As9102Form1, As9102Form2, As9102MaterialRecord,
-    As9102SpecialProcessRecord, AsBuiltComponentLot, CertificateOfConformanceData, PackingSlipData,
-    PartyAddress, QaSignOff, merge_pdf_bytes, render_as9102_fai_pdf, render_coc_pdf,
-    render_packing_slip_pdf, validate_coc_doc,
+    As9102SpecialProcessRecord, AsBuiltComponentLot, CertificateOfConformanceData, PartyAddress,
+    QaSignOff, merge_pdf_bytes, render_as9102_fai_pdf, render_coc_pdf, validate_coc_doc,
 };
 use bomcad_erp_core::{
-    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, LotId, PartId, PlantId, Qty,
-    Revision, SerialNo, Unit, WbsId,
+    Actor, CompanyBranding, CompanyCode, EventFilter, EventStore, PartId, PlantId, Qty, Revision,
+    Unit, WbsId,
 };
 use bomcad_ledger::{RemnantLedger, StockEventPayload};
 use bomcad_master::{
-    CustomerRecord, ItemRecord, MasterStore, SalesOrderRecord, WorkOrderRecord,
+    BomRecord, CustomerRecord, ItemRecord, ListQuery, MasterStore, PlantRecord, SalesOrderRecord,
+    VendorRecord, WorkOrderRecord,
 };
 use bomcad_ops::{OpsEngine, OutsideProcessRecord, WorkOrderId};
 use bomcad_platform_db::{DrawingBalloonRow, TenantDb, TenantFileRow};
 use bomcad_quality::service::hydrate_quality_engine;
 use bomcad_quality::{Characteristic, InspectionPlanId, InspectionRecord, QualityEngine};
-use chrono::{NaiveDate, Utc};
+use chrono::Utc;
 use rust_decimal::Decimal;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     DocsCaller, DocsError, DocsResult, HydratedPdfQuery, PdfArtifact, collect_entity_tenant_files,
-    company_branding_from_master, decode_base64_standard, enforce_pdm_release_policy,
-    inject_default_branding, is_cad_or_drawing_file, is_pdf_tenant_file, party_from_branding,
-    pdf_artifact, push_unique_pdf, read_tenant_file_bytes, resolve_and_enforce_read,
-    resolve_attachment_pdf_bytes,
+    company_branding_from_master, enforce_pdm_release_policy, is_blocked_pdm_state,
+    is_cad_or_drawing_file, is_pdf_tenant_file, party_from_branding, party_from_postal_address,
+    pdf_artifact, push_unique_pdf, read_tenant_file_bytes, resolve_actor_id_label_opt,
+    resolve_and_enforce_read, resolve_attachment_pdf_bytes,
 };
-
-#[derive(Debug, Deserialize)]
-pub struct CertPacketRequest {
-    #[serde(default)]
-    pub company: Option<String>,
-    #[serde(default)]
-    pub packet_id: Option<String>,
-    #[serde(default)]
-    pub work_order_id: Option<String>,
-    #[serde(default)]
-    pub packing_slip: Option<PackingSlipData>,
-    #[serde(default)]
-    pub coc: Option<CertificateOfConformanceData>,
-    #[serde(default)]
-    pub fai: Option<Value>,
-    #[serde(default)]
-    pub mtr_pdfs_base64: Vec<String>,
-    #[serde(default)]
-    pub mtr_attachment_ids: Vec<String>,
-    #[serde(default)]
-    pub drawing_file_ids: Vec<String>,
-    #[serde(default)]
-    pub internal_draft_preview: bool,
-}
 
 struct HydratedWorkOrderContext {
     wo_id: String,
-    plant: PlantId,
     part_id: PartId,
     part_name: String,
     part_description: String,
@@ -70,10 +44,9 @@ struct HydratedWorkOrderContext {
     sales_order_id: Option<String>,
     customer_po: Option<String>,
     wbs_id: Option<WbsId>,
-    cad_commit: Option<String>,
     branding: CompanyBranding,
     manufacturer: PartyAddress,
-    customer: PartyAddress,
+    customer: Option<PartyAddress>,
     outside_processes: Vec<OutsideProcessRecord>,
     materials: Vec<As9102MaterialRecord>,
     genealogy: Vec<AsBuiltComponentLot>,
@@ -81,71 +54,11 @@ struct HydratedWorkOrderContext {
     remnant_ids: Vec<String>,
 }
 
-fn validate_and_hydrate_coc(
-    db: &TenantDb,
-    actor: &Actor,
-    company: &CompanyCode,
-    coc: &mut CertificateOfConformanceData,
-) -> DocsResult<()> {
-    if coc.inspections.is_empty() {
-        let mut qe = QualityEngine::new("docs-coc");
-        if qe.replay_from_store(db, Some(company)).is_ok() {
-            let mut real_records: Vec<_> = qe
-                .inspections()
-                .values()
-                .filter(|rec| actor.can_access_scope(&rec.company, Some(&rec.plant)))
-                .filter(|rec| !rec.measurements.is_empty())
-                .filter(|rec| {
-                    let serial_match = rec
-                        .serial_no
-                        .as_ref()
-                        .is_some_and(|s| s == &coc.serial_no);
-                    let wo_match = rec
-                        .work_order_id
-                        .as_ref()
-                        .is_some_and(|w| w == &coc.work_order_id);
-                    serial_match || wo_match
-                })
-                .cloned()
-                .collect();
-            real_records.sort_by(|a, b| a.inspected_at.cmp(&b.inspected_at).then(a.id.cmp(&b.id)));
-            coc.inspections = real_records;
-        }
-    }
-
-    let physical_measurements: usize = coc
-        .inspections
-        .iter()
-        .map(|rec| rec.measurements.len())
-        .sum();
-    if physical_measurements == 0 {
-        return Err(DocsError::Unprocessable {
-            code: "COC_EVIDENCE_MISSING",
-            message: "COC_EVIDENCE_MISSING: cannot issue Certificate of Conformance without recorded physical QA inspection measurements".to_string(),
-            details: Some(json!({
-                "certificate_id": coc.certificate_id,
-                "serial_no": coc.serial_no.as_str(),
-                "work_order_id": coc.work_order_id.as_str(),
-                "physical_inspection_count": 0,
-            })),
-        });
-    }
-
-    validate_coc_doc(coc).map_err(|e| {
-        let msg = e.to_string();
-        let lower = msg.to_ascii_lowercase();
-        let code = if lower.contains("physical inspection") || lower.contains("inspector_id") {
-            "COC_EVIDENCE_MISSING"
-        } else {
-            "VALIDATION_ERROR"
-        };
-        DocsError::Unprocessable {
-            code,
-            message: msg,
-            details: Some(json!({
-                "certificate_id": coc.certificate_id,
-            })),
-        }
+fn validate_coc(coc: &CertificateOfConformanceData) -> DocsResult<()> {
+    validate_coc_doc(coc).map_err(|e| DocsError::Unprocessable {
+        code: "COC_EVIDENCE_MISSING",
+        message: e.to_string(),
+        details: Some(json!({ "certificate_id": coc.certificate_id })),
     })
 }
 
@@ -164,7 +77,7 @@ fn hydrate_wo_context(
     })?;
     let ops_wo = ops.work_order(&wo_id).cloned();
 
-    let (plant, part_id, revision, sales_order_id, wbs_id, cad_commit) =
+    let (plant, part_id, revision, sales_order_id, wbs_id) =
         match (ops_wo.as_ref(), master_wo.as_ref()) {
             (Some(o), Some(m)) => (
                 o.plant.clone(),
@@ -172,7 +85,6 @@ fn hydrate_wo_context(
                 o.revision.clone(),
                 m.sales_order_id.clone(),
                 o.wbs_id.clone().or_else(|| m.wbs_id.clone()),
-                o.git_commit.clone().or_else(|| m.cad_commit.clone()),
             ),
             (Some(o), None) => (
                 o.plant.clone(),
@@ -180,7 +92,6 @@ fn hydrate_wo_context(
                 o.revision.clone(),
                 None,
                 o.wbs_id.clone(),
-                o.git_commit.clone(),
             ),
             (None, Some(m)) => {
                 if &m.company != company {
@@ -195,7 +106,6 @@ fn hydrate_wo_context(
                     m.revision.clone(),
                     m.sales_order_id.clone(),
                     m.wbs_id.clone(),
-                    m.cad_commit.clone(),
                 )
             }
             (None, None) => {
@@ -234,56 +144,48 @@ fn hydrate_wo_context(
     let manufacturer = party_from_branding(&branding);
 
     let mut customer_po: Option<String> = None;
-    let mut customer = PartyAddress {
-        name: "Customer".to_string(),
-        attention: None,
-        street: String::new(),
-        city: String::new(),
-        state: String::new(),
-        postal_code: String::new(),
-        country_iso2: "US".to_string(),
-        tax_id: None,
-        email: None,
-        phone: None,
-    };
+    let mut customer: Option<PartyAddress> = None;
     if let Some(ref so_id) = sales_order_id
         && let Some(so) = db.with_reader(|conn| {
             Ok(MasterStore::get::<SalesOrderRecord>(conn, so_id)?.map(|s| s.data))
         })?
     {
         customer_po = so.customer_po.clone();
-        if let Some(cust) = db.with_reader(|conn| {
+        let cust = db.with_reader(|conn| {
             Ok(
                 MasterStore::get::<CustomerRecord>(conn, so.customer_id.as_str())?
                     .map(|s| s.data),
             )
-        })? {
-            let addr = cust
-                .shipping_address
-                .as_ref()
-                .or(cust.billing_address.as_ref());
-            customer = PartyAddress {
-                name: if cust.name.trim().is_empty() {
-                    cust.id.as_str().to_string()
-                } else {
-                    cust.name
-                },
-                attention: None,
-                street: addr.map(|a| a.street.clone()).unwrap_or_default(),
-                city: addr.map(|a| a.city.clone()).unwrap_or_default(),
-                state: addr.map(|a| a.state.clone()).unwrap_or_default(),
-                postal_code: addr.map(|a| a.postal_code.clone()).unwrap_or_default(),
-                country_iso2: addr
-                    .map(|a| a.country_iso2.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "US".to_string()),
-                tax_id: cust.exemption_cert_no,
-                email: cust.email,
-                phone: cust.phone,
-            };
-        } else {
-            customer.name = so.customer_id.as_str().to_string();
-        }
+        })?;
+        customer = Some(match cust {
+            Some(cust) => {
+                let addr = so
+                    .ship_to
+                    .as_ref()
+                    .or(cust.shipping_address.as_ref())
+                    .or(cust.billing_address.as_ref());
+                party_from_postal_address(
+                    if cust.name.trim().is_empty() {
+                        cust.id.as_str().to_string()
+                    } else {
+                        cust.name
+                    },
+                    None,
+                    addr,
+                    cust.email,
+                    cust.phone,
+                    None,
+                )
+            }
+            None => party_from_postal_address(
+                so.customer_id.as_str().to_string(),
+                None,
+                so.ship_to.as_ref(),
+                None,
+                None,
+                None,
+            ),
+        });
     }
 
     let remnant_ledger = RemnantLedger::project_from_store(db, company)?;
@@ -320,34 +222,26 @@ fn hydrate_wo_context(
             {
                 mtr_attachment_ids.push(att.clone());
             }
-            let heat = if rec.heat_number.trim().is_empty() {
-                rec.lot_id
-                    .as_ref()
-                    .map(|l| l.as_str().to_string())
-                    .unwrap_or_else(|| rec.remnant_id.clone())
-            } else {
-                rec.heat_number.clone()
-            };
-            let cert_ref = rec
-                .mtr_attachment_id
-                .clone()
-                .unwrap_or_else(|| format!("MTR-{heat}"));
+            let heat = Some(rec.heat_number.trim())
+                .filter(|h| !h.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| rec.lot_id.as_ref().map(|l| l.as_str().to_string()));
+            let melt = rec
+                .dfars_melt_country
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             materials.push(As9102MaterialRecord {
-                material_name: format!("{} ({})", rec.alloy, rec.part_id.as_str()),
-                specification_number: rec.alloy.clone(),
-                material_code: Some(rec.part_id.as_str().to_string()),
-                supplier: match rec
-                    .dfars_melt_country
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(mc) => format!("Melt Origin: {mc}"),
-                    None => rec.plant.as_str().to_string(),
+                material_name: match melt {
+                    Some(mc) => format!("{} ({}) · melted in {mc}", rec.alloy, rec.part_id.as_str()),
+                    None => format!("{} ({})", rec.alloy, rec.part_id.as_str()),
                 },
+                specification_number: None,
+                material_code: Some(rec.part_id.as_str().to_string()),
+                supplier: None,
                 heat_or_lot_number: heat.clone(),
-                mtr_certificate_number: cert_ref,
-                customer_approved_supplier: true,
+                mtr_certificate_number: None,
+                customer_approved_supplier: None,
             });
             pos_idx += 1;
             let consumed_in = ev
@@ -359,11 +253,14 @@ fn hydrate_wo_context(
             genealogy.push(AsBuiltComponentLot {
                 bom_position: format!("{:02}", pos_idx * 10),
                 part_id: rec.part_id.clone(),
-                revision: Revision::new("A"),
-                description: format!("Bar Stock {} (Heat {})", rec.alloy, heat),
-                lot_id: rec.lot_id.clone().unwrap_or_else(|| LotId::new(&heat)),
+                revision: None,
+                description: match heat.as_deref() {
+                    Some(h) => format!("Bar Stock {} (Heat {h})", rec.alloy),
+                    None => format!("Bar Stock {}", rec.alloy),
+                },
+                lot_id: rec.lot_id.clone(),
                 child_serial_no: None,
-                supplier_or_plant: rec.plant.as_str().to_string(),
+                supplier_or_plant: plant_label(db, &rec.plant),
                 quantity: Qty::new(consumed_in, Unit::In),
             });
         }
@@ -380,23 +277,28 @@ fn hydrate_wo_context(
             && p.order_id.as_deref() == Some(wo_id_str)
         {
             pos_idx += 1;
-            let lot = p
-                .lot_id
-                .clone()
-                .unwrap_or_else(|| LotId::new(format!("LOT-{}", p.part_id.as_str())));
             let src_plant = p
                 .source_key
                 .as_ref()
-                .map(|k| k.plant.as_str())
-                .unwrap_or(plant.as_str());
+                .map(|k| k.plant.clone())
+                .unwrap_or_else(|| plant.clone());
+            let component = db
+                .with_reader(|conn| {
+                    Ok(MasterStore::get::<ItemRecord>(conn, p.part_id.as_str())?.map(|s| s.data))
+                })
+                .ok()
+                .flatten();
             genealogy.push(AsBuiltComponentLot {
                 bom_position: format!("{:02}", pos_idx * 10),
                 part_id: p.part_id.clone(),
-                revision: Revision::new("A"),
-                description: format!("Issued component {}", p.part_id.as_str()),
-                lot_id: lot,
+                revision: component.as_ref().and_then(|c| c.revision.clone()),
+                description: component
+                    .map(|c| c.name)
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| p.part_id.as_str().to_string()),
+                lot_id: p.lot_id.clone(),
                 child_serial_no: p.serial_no.clone(),
-                supplier_or_plant: src_plant.to_string(),
+                supplier_or_plant: plant_label(db, &src_plant),
                 quantity: Qty::new(p.base_qty.abs(), p.base_unit),
             });
         }
@@ -406,7 +308,6 @@ fn hydrate_wo_context(
 
     Ok(HydratedWorkOrderContext {
         wo_id: wo_id_str.to_string(),
-        plant,
         part_id,
         part_name,
         part_description,
@@ -414,7 +315,6 @@ fn hydrate_wo_context(
         sales_order_id,
         customer_po,
         wbs_id,
-        cad_commit,
         branding,
         manufacturer,
         customer,
@@ -424,6 +324,16 @@ fn hydrate_wo_context(
         mtr_attachment_ids,
         remnant_ids,
     })
+}
+
+/// The plant's name as the record holds it, for documents read outside the company.
+fn plant_label(db: &TenantDb, plant: &PlantId) -> String {
+    db.with_reader(|conn| Ok(MasterStore::get::<PlantRecord>(conn, plant.as_str())?.map(|s| s.data)))
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| plant.as_str().to_string())
 }
 
 fn collect_wo_inspections(
@@ -674,11 +584,11 @@ fn find_plan_characteristic_for_balloon<'a>(
     None
 }
 
+/// A ballooned drawing characteristic no inspection has measured yet.
 fn balloon_to_fai_characteristic(
     file: &TenantFileRow,
     balloon: &DrawingBalloonRow,
     plan_char: Option<&Characteristic>,
-    inspection_date: NaiveDate,
 ) -> As9102Characteristic {
     let (nominal, tol_plus, tol_minus, unit, designator, req_desc) = match plan_char {
         Some(c) => {
@@ -723,60 +633,21 @@ fn balloon_to_fai_characteristic(
         tolerance_plus: tol_plus,
         tolerance_minus: tol_minus,
         unit,
-        measured: nominal,
-        gauge_id: "DWG-BALLOON".to_string(),
-        gauge_description: Some(format!("2D Drawing Callout ({})", file.filename)),
-        calibration_expiry: inspection_date,
+        measured: None,
+        gauge_id: None,
+        gauge_description: None,
+        calibration_expiry: None,
         non_conformance_number: None,
         notes: Some(format!(
-            "Drawing {} Balloon #{} (Page {}) — reference callout",
+            "Drawing {} Balloon #{} (Page {})",
             file.filename, balloon.balloon_no, balloon.page
         )),
     }
 }
 
-fn enrich_fai_doc_with_drawing_balloons(
-    db: &TenantDb,
-    company: &CompanyCode,
-    doc: &mut As9102FaiDoc,
-) {
-    let balloons = collect_wo_drawing_balloons(
-        db,
-        company,
-        &doc.form1.part_number,
-        (!doc.form1.manufacturing_process_ref.trim().is_empty())
-            .then_some(doc.form1.manufacturing_process_ref.as_str()),
-    );
-    if balloons.is_empty() {
-        return;
-    }
-
-    let qe_opt = hydrate_quality_engine(db, company, "docs-fai-balloons").ok();
-    let existing_nums: BTreeSet<String> = doc
-        .form3_characteristics
-        .iter()
-        .map(|c| c.char_no.trim().trim_start_matches('#').to_ascii_lowercase())
-        .collect();
-
-    for (file, balloon) in &balloons {
-        let num_key = balloon.balloon_no.to_string();
-        if existing_nums.contains(&num_key) {
-            continue;
-        }
-        let plan_char = qe_opt
-            .as_ref()
-            .and_then(|qe| find_plan_characteristic_for_balloon(qe, balloon));
-        doc.form3_characteristics.push(balloon_to_fai_characteristic(
-            file,
-            balloon,
-            plan_char,
-            doc.inspection_date,
-        ));
-    }
-}
-
 fn build_hydrated_fai_doc(
     db: &TenantDb,
+    caller: DocsCaller<'_>,
     company: &CompanyCode,
     ctx: &HydratedWorkOrderContext,
     qe: &QualityEngine,
@@ -794,14 +665,8 @@ fn build_hydrated_fai_doc(
         for eval in &rec.evaluated_results {
             char_counter += 1;
             let plan_char = plan_opt.and_then(|p| p.characteristic(&eval.characteristic_id));
-            let gauge_id = eval
-                .gauge_id
-                .clone()
-                .unwrap_or_else(|| "UNSPECIFIED".to_string());
-            let gauge = qe.gauge_registry().get(&gauge_id);
-            let cal_expiry = gauge
-                .map(|g| g.calibration_due_date)
-                .unwrap_or(rec.inspected_at);
+            let gauge_id = eval.gauge_id.clone().filter(|g| !g.trim().is_empty());
+            let gauge = gauge_id.as_ref().and_then(|g| qe.gauge_registry().get(g));
             let tol_plus = (eval.max_limit - eval.nominal).abs();
             let tol_minus = (eval.nominal - eval.min_limit).abs();
 
@@ -878,10 +743,10 @@ fn build_hydrated_fai_doc(
                 tolerance_plus: tol_plus,
                 tolerance_minus: tol_minus,
                 unit: eval.measured_in_plan_unit.unit.to_string(),
-                measured: eval.measured_in_plan_unit.value,
+                measured: Some(eval.measured_in_plan_unit.value),
                 gauge_id,
                 gauge_description: gauge.map(|g| format!("{} (S/N {})", g.name, g.serial_no)),
-                calibration_expiry: cal_expiry,
+                calibration_expiry: gauge.map(|g| g.calibration_due_date),
                 non_conformance_number: None,
                 notes,
             });
@@ -911,12 +776,7 @@ fn build_hydrated_fai_doc(
             continue;
         }
         let plan_char = find_plan_characteristic_for_balloon(qe, balloon);
-        characteristics.push(balloon_to_fai_characteristic(
-            file,
-            balloon,
-            plan_char,
-            latest.inspected_at,
-        ));
+        characteristics.push(balloon_to_fai_characteristic(file, balloon, plan_char));
     }
 
     let special_processes: Vec<As9102SpecialProcessRecord> = ctx
@@ -924,41 +784,41 @@ fn build_hydrated_fai_doc(
         .iter()
         .map(|op| As9102SpecialProcessRecord {
             process_name: format!("Outside Process Op {}", op.seq),
-            specification_number: op
-                .po_ref
-                .clone()
-                .unwrap_or_else(|| "Subcontract Special Process".to_string()),
-            processor_name: op.vendor_id.clone(),
-            certificate_number: op
-                .cert_ref
-                .clone()
-                .unwrap_or_else(|| format!("SUB-OP-{}-{}", op.work_order_id.as_str(), op.seq)),
-            customer_approved_processor: true,
+            specification_number: None,
+            processor_name: vendor_label(db, &op.vendor_id),
+            certificate_number: op.cert_ref.clone().filter(|c| !c.trim().is_empty()),
+            customer_approved_processor: None,
         })
         .collect();
 
+    let inspector = resolve_actor_id_label_opt(caller, &latest.inspector_id);
+    let drawing = part_drawing(db, company, ctx.part_id.as_str());
     Ok(As9102FaiDoc {
         branding: ctx.branding.clone(),
         customer: ctx.customer.clone(),
         inspection_date: latest.inspected_at,
-        inspector_name: latest.inspector_id.clone(),
+        inspector_name: inspector.clone(),
         form1: As9102Form1 {
             fai_report_number: format!("FAI-{}", ctx.wo_id),
             part_number: ctx.part_id.as_str().to_string(),
             part_name: ctx.part_name.clone(),
             serial_number: latest.serial_no.as_ref().map(|s| s.as_str().to_string()),
             part_revision_level: ctx.revision.as_str().to_string(),
-            drawing_number: ctx.part_id.as_str().to_string(),
-            drawing_revision_level: ctx.revision.as_str().to_string(),
-            additional_changes: ctx.cad_commit.clone(),
+            drawing_number: drawing.as_ref().and_then(|d| d.doc_number.clone()),
+            drawing_revision_level: drawing.as_ref().and_then(|d| d.revision.clone()),
+            additional_changes: None,
             manufacturing_process_ref: ctx.wo_id.clone(),
-            supplier_code: Some(ctx.plant.as_str().to_string()),
+            supplier_code: None,
             purchase_order_number: ctx.customer_po.clone(),
-            detail_or_assembly: "Detail".to_string(),
+            detail_or_assembly: if part_has_bom(db, company, ctx.part_id.as_str()) {
+                "Assembly".to_string()
+            } else {
+                "Detail".to_string()
+            },
             full_or_partial_fai: "Full FAI".to_string(),
-            reason_for_fai: Some("First Production Run / Live QA Verification".to_string()),
+            reason_for_fai: None,
             sub_assemblies: Vec::new(),
-            prepared_by: latest.inspector_id.clone(),
+            prepared_by: inspector,
             prepared_date: latest.inspected_at,
             reviewed_by: None,
             reviewed_date: None,
@@ -977,27 +837,20 @@ fn build_hydrated_fai_doc(
 }
 
 fn build_hydrated_coc_doc(
+    caller: DocsCaller<'_>,
     ctx: &HydratedWorkOrderContext,
     inspections: Vec<InspectionRecord>,
 ) -> DocsResult<CertificateOfConformanceData> {
     let latest = inspections.last().ok_or_else(|| DocsError::Unprocessable {
         code: "COC_EVIDENCE_MISSING",
         message: format!(
-            "COC_EVIDENCE_MISSING: zero physical QA inspection measurements recorded for work order '{}'",
+            "No inspection with measurements is recorded for work order '{}'.",
             ctx.wo_id
         ),
         details: Some(json!({ "work_order_id": ctx.wo_id })),
     })?;
-
-    let serial_no = latest
-        .serial_no
-        .clone()
-        .unwrap_or_else(|| SerialNo::new(format!("LOT-{}", ctx.wo_id)));
-    let inspector = if latest.inspector_id.trim().is_empty() {
-        "QA-INSPECTOR".to_string()
-    } else {
-        latest.inspector_id.clone()
-    };
+    let serial_no = latest.serial_no.clone();
+    let inspector_name = resolve_actor_id_label_opt(caller, &latest.inspector_id);
     let signed_date = latest.inspected_at;
 
     Ok(CertificateOfConformanceData {
@@ -1011,7 +864,6 @@ fn build_hydrated_coc_doc(
         sales_order_id: ctx.sales_order_id.clone(),
         customer_po: ctx.customer_po.clone(),
         wbs_id: ctx.wbs_id.clone(),
-        git_commit: ctx.cad_commit.clone(),
         manufacturer: ctx.manufacturer.clone(),
         customer: ctx.customer.clone(),
         as_built_genealogy: ctx.genealogy.clone(),
@@ -1024,9 +876,9 @@ fn build_hydrated_coc_doc(
             ctx.wo_id
         ),
         qa_sign_off: QaSignOff {
-            qa_engineer_name: inspector.clone(),
-            qa_title: "Quality Assurance".to_string(),
-            inspector_id: inspector,
+            qa_engineer_name: None,
+            qa_title: None,
+            inspector_name,
             signed_date,
             quality_standard: None,
             atex_or_cert_ref: None,
@@ -1035,184 +887,43 @@ fn build_hydrated_coc_doc(
     })
 }
 
-pub fn render_fai(
-    db: &TenantDb,
-    caller: DocsCaller<'_>,
-    mut payload: Value,
-) -> DocsResult<PdfArtifact> {
-    let req_co = payload
-        .get("company")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let company = resolve_and_enforce_read(db, caller, req_co.as_deref())?;
-    inject_default_branding(&mut payload, db, &company)?;
-    let mut doc: As9102FaiDoc = serde_json::from_value(payload)
-        .map_err(|e| DocsError::Validation(format!("invalid As9102FaiDoc payload: {e}")))?;
-    enrich_fai_doc_with_drawing_balloons(db, &company, &mut doc);
-    let bytes = render_as9102_fai_pdf(&doc)
-        .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
-    Ok(pdf_artifact(bytes, &format!("fai-{}", doc.form1.fai_report_number)))
+/// The released drawing on file for the part, else any drawing for it with a document number.
+fn part_drawing(db: &TenantDb, company: &CompanyCode, part_id: &str) -> Option<TenantFileRow> {
+    let mut drawings: Vec<TenantFileRow> = collect_entity_tenant_files(db, company, None, part_id)
+        .into_iter()
+        .filter(|f| is_cad_or_drawing_file(f))
+        .filter(|f| f.doc_number.as_deref().is_some_and(|n| !n.trim().is_empty()))
+        .collect();
+    drawings.sort_by_key(|f| is_blocked_pdm_state(&f.pdm_state));
+    drawings.into_iter().next()
 }
 
-pub fn render_coc(
-    db: &TenantDb,
-    caller: DocsCaller<'_>,
-    payload: Value,
-) -> DocsResult<PdfArtifact> {
-    let req_co = payload
-        .get("company")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let company = resolve_and_enforce_read(db, caller, req_co.as_deref())?;
-    let mut doc: CertificateOfConformanceData = serde_json::from_value(payload).map_err(|e| {
-        DocsError::Validation(format!(
-            "invalid CertificateOfConformanceData payload: {e}"
-        ))
-    })?;
-    validate_and_hydrate_coc(db, caller.actor, &company, &mut doc)?;
-    let bytes = render_coc_pdf(&doc)
-        .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
-    Ok(pdf_artifact(bytes, &format!("coc-{}", doc.certificate_id)))
+fn part_has_bom(db: &TenantDb, company: &CompanyCode, part_id: &str) -> bool {
+    db.with_reader(|conn| {
+        MasterStore::list::<BomRecord>(
+            conn,
+            &ListQuery {
+                company: Some(company.as_str().to_string()),
+                limit: Some(500),
+                ..Default::default()
+            },
+        )
+    })
+    .map(|page| {
+        page.items
+            .iter()
+            .any(|b| b.data.parent_item_id.as_str() == part_id)
+    })
+    .unwrap_or(false)
 }
 
-pub fn render_cert_packet(
-    db: &Arc<TenantDb>,
-    tenant_dir: &Path,
-    caller: DocsCaller<'_>,
-    req: CertPacketRequest,
-) -> DocsResult<PdfArtifact> {
-    let company = resolve_and_enforce_read(db, caller, req.company.as_deref())?;
-
-    let mut rendered_pdfs: Vec<Vec<u8>> = Vec::new();
-    let mut seen_attachment_hashes: BTreeSet<String> = BTreeSet::new();
-
-    if let Some(ref slip) = req.packing_slip {
-        let bytes = render_packing_slip_pdf(slip).map_err(|e| {
-            DocsError::Validation(format!("packing slip PDF rendering failed: {e}"))
-        })?;
-        rendered_pdfs.push(bytes);
-    }
-
-    if let Some(mut coc) = req.coc {
-        validate_and_hydrate_coc(db, caller.actor, &company, &mut coc)?;
-        let bytes = render_coc_pdf(&coc)
-            .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
-        rendered_pdfs.push(bytes);
-    }
-
-    if let Some(mut fai_val) = req.fai {
-        inject_default_branding(&mut fai_val, db, &company)?;
-        let mut fai_doc: As9102FaiDoc = serde_json::from_value(fai_val).map_err(|e| {
-            DocsError::Validation(format!("invalid As9102FaiDoc in cert-packet: {e}"))
-        })?;
-        enrich_fai_doc_with_drawing_balloons(db, &company, &mut fai_doc);
-        let bytes = render_as9102_fai_pdf(&fai_doc)
-            .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
-        rendered_pdfs.push(bytes);
-    }
-
-    let mut explicit_drawing_rows: Vec<TenantFileRow> = Vec::new();
-    for fid in &req.drawing_file_ids {
-        let trimmed = fid.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let row = db
-            .get_tenant_file(trimmed)?
-            .filter(|r| r.company == company)
-            .ok_or_else(|| DocsError::NotFound(format!("drawing file '{trimmed}' not found")))?;
-        explicit_drawing_rows.push(row);
-    }
-    let explicit_refs: Vec<&TenantFileRow> = explicit_drawing_rows.iter().collect();
-    enforce_pdm_release_policy(&explicit_refs, req.internal_draft_preview, true)?;
-    for row in &explicit_drawing_rows {
-        if is_pdf_tenant_file(row)
-            && let Some(bytes) = read_tenant_file_bytes(tenant_dir, row)
-        {
-            push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
-        }
-    }
-
-    for (idx, b64) in req.mtr_pdfs_base64.iter().enumerate() {
-        let raw = decode_base64_standard(b64)
-            .map_err(|e| DocsError::Validation(format!("mtr_pdfs_base64[{idx}]: {e}")))?;
-        if !raw.starts_with(b"%PDF-") {
-            return Err(DocsError::Validation(format!(
-                "mtr_pdfs_base64[{idx}] is not a valid PDF document (missing %PDF- header)"
-            )));
-        }
-        push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, raw);
-    }
-
-    if let Some(wo_id) = req
-        .work_order_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut wo_files = collect_entity_tenant_files(db, &company, Some("work_order"), wo_id);
-        for extra in collect_entity_tenant_files(db, &company, None, wo_id) {
-            if !wo_files
-                .iter()
-                .any(|existing| existing.file_id == extra.file_id)
-            {
-                wo_files.push(extra);
-            }
-        }
-        let wo_file_refs: Vec<&TenantFileRow> = wo_files.iter().collect();
-        enforce_pdm_release_policy(&wo_file_refs, req.internal_draft_preview, false)?;
-        for row in &wo_files {
-            if is_pdf_tenant_file(row)
-                && let Some(bytes) = read_tenant_file_bytes(tenant_dir, row)
-            {
-                push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
-            }
-        }
-    }
-
-    if !req.mtr_attachment_ids.is_empty() {
-        let mut ws_cache = None;
-        for att_id in &req.mtr_attachment_ids {
-            let trimmed = att_id.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let bytes = resolve_attachment_pdf_bytes(
-                db,
-                tenant_dir,
-                &company,
-                &mut ws_cache,
-                trimmed,
-                req.internal_draft_preview,
-                true,
-            )?
-            .ok_or_else(|| {
-                DocsError::NotFound(format!(
-                    "attachment '{trimmed}' not found in tenant files or Books vault"
-                ))
-            })?;
-            push_unique_pdf(&mut rendered_pdfs, &mut seen_attachment_hashes, bytes);
-        }
-    }
-
-    if rendered_pdfs.is_empty() {
-        return Err(DocsError::Validation(
-            "cert-packet requires at least one document (packing_slip, coc, fai, mtr_pdfs_base64, mtr_attachment_ids, or drawing_file_ids)".into(),
-        ));
-    }
-
-    let slices: Vec<&[u8]> = rendered_pdfs.iter().map(Vec::as_slice).collect();
-    let merged = merge_pdf_bytes(&slices)
-        .map_err(|e| DocsError::Validation(format!("merging cert packet PDFs failed: {e}")))?;
-
-    let stem = req
-        .packet_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|id| format!("cert-packet-{id}"))
-        .unwrap_or_else(|| "cert-packet".to_string());
-    Ok(pdf_artifact(merged, &stem))
+fn vendor_label(db: &TenantDb, vendor_id: &str) -> String {
+    db.with_reader(|conn| Ok(MasterStore::get::<VendorRecord>(conn, vendor_id)?.map(|s| s.data)))
+        .ok()
+        .flatten()
+        .map(|v| v.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| vendor_id.to_string())
 }
 
 pub fn render_work_order_fai(
@@ -1226,7 +937,7 @@ pub fn render_work_order_fai(
     let qe = hydrate_quality_engine(db, &company, "docs-fai")
         .map_err(|e| DocsError::Validation(e.to_string()))?;
     let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
-    let fai_doc = build_hydrated_fai_doc(db, &company, &ctx, &qe, &inspections)?;
+    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &inspections)?;
     let bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("fai-{wo_id}")))
@@ -1244,8 +955,8 @@ pub fn render_work_order_coc(
         .map_err(|e| DocsError::Validation(e.to_string()))?;
     enforce_wo_coc_readiness(&qe, wo_id)?;
     let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
-    let mut coc = build_hydrated_coc_doc(&ctx, inspections)?;
-    validate_and_hydrate_coc(db, caller.actor, &company, &mut coc)?;
+    let coc = build_hydrated_coc_doc(caller, &ctx, inspections)?;
+    validate_coc(&coc)?;
     let bytes = render_coc_pdf(&coc)
         .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
     Ok(pdf_artifact(bytes, &format!("coc-{wo_id}")))
@@ -1265,12 +976,12 @@ pub fn render_work_order_cert_packet(
     enforce_wo_coc_readiness(&qe, wo_id)?;
     let inspections = collect_wo_inspections(&qe, caller.actor, wo_id);
 
-    let mut coc = build_hydrated_coc_doc(&ctx, inspections.clone())?;
-    validate_and_hydrate_coc(db, caller.actor, &company, &mut coc)?;
+    let coc = build_hydrated_coc_doc(caller, &ctx, inspections.clone())?;
+    validate_coc(&coc)?;
     let coc_bytes = render_coc_pdf(&coc)
         .map_err(|e| DocsError::Validation(format!("CoC PDF rendering failed: {e}")))?;
 
-    let fai_doc = build_hydrated_fai_doc(db, &company, &ctx, &qe, &inspections)?;
+    let fai_doc = build_hydrated_fai_doc(db, caller, &company, &ctx, &qe, &inspections)?;
     let fai_bytes = render_as9102_fai_pdf(&fai_doc)
         .map_err(|e| DocsError::Validation(format!("AS9102 FAI PDF rendering failed: {e}")))?;
 

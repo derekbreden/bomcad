@@ -33,8 +33,11 @@ pub struct PurchaseOrderDocContext {
     /// Optional header-level ETO WBS tag; line-level WBS tags are also automatically collected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wbs_id: Option<WbsId>,
-    pub payment_terms: String,
-    pub delivery_terms: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_terms: Option<String>,
+    /// The Incoterms 2020 rule agreed with the vendor, when the record holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_terms: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipping_method: Option<String>,
     #[serde(default)]
@@ -86,10 +89,7 @@ pub fn render_purchase_order_pdf_with_meta(
     let footer_po_ref = format_po_ref(&po.id);
     let mut meta = DocumentMeta::new(
         format!("Purchase Order {}", po.id),
-        format!(
-            "{} · Company {} · Plant {} · {}",
-            footer_po_ref, po.company, po.plant, ctx.buyer.name
-        ),
+        format!("{} · {}", footer_po_ref, ctx.buyer.name),
     );
     meta.subject = format!("Purchase Order {} for Vendor {}", po.id, po.vendor_id);
     meta.author = ctx.buyer.name.clone();
@@ -147,14 +147,8 @@ pub fn render_purchase_order_pdf_with_meta(
         _ => "Pending Buyer Approval".to_string(),
     };
     let subtitle = match &po.rfq_id {
-        Some(rfq) => format!(
-            "Company {} · Plant {} · {} · Awarded from RFQ {}",
-            po.company, po.plant, approval_segment, rfq
-        ),
-        None => format!(
-            "Company {} · Plant {} · {}",
-            po.company, po.plant, approval_segment
-        ),
+        Some(rfq) => format!("{approval_segment} · Awarded from RFQ {rfq}"),
+        None => approval_segment,
     };
     doc.draw_header_banner(
         "PURCHASE ORDER",
@@ -166,29 +160,41 @@ pub fn render_purchase_order_pdf_with_meta(
 
     // Metadata strip (5 single-row cells).
     let order_date = po.created_at.format("%Y-%m-%d").to_string();
-    let delivery_terms = normalize_incoterms_2020(&ctx.delivery_terms);
-    let kv = vec![
+    let delivery_terms = ctx
+        .delivery_terms
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(normalize_incoterms_2020);
+    let payment_terms = ctx
+        .payment_terms
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let mut kv = vec![
         ("Order Date", order_date),
-        ("Vendor ID", po.vendor_id.0.clone()),
+        ("Vendor No.", po.vendor_id.0.clone()),
         ("Currency", po.currency.to_string()),
-        ("Payment Terms", ctx.payment_terms.clone()),
-        ("Incoterms 2020", delivery_terms.clone()),
     ];
+    if let Some(t) = payment_terms {
+        kv.push(("Payment Terms", t.to_string()));
+    }
+    if let Some(ref t) = delivery_terms {
+        kv.push(("Incoterms 2020", t.clone()));
+    }
     doc.draw_kv_strip(&kv);
 
-    // Vendor, Ship-To Plant, and Bill-To address cards.
-    let mut vendor_lines = ctx.vendor.display_lines();
-    vendor_lines.push(format!("Vendor Code: {}", po.vendor_id));
+    // Vendor, Ship-To, and Bill-To address cards.
+    let vendor_lines = ctx.vendor.display_lines();
     let mut ship_to_lines = ctx.ship_to.display_lines();
-    ship_to_lines.push(format!("Receiving Plant: {}", po.plant));
     if let Some(ref w) = ctx.wbs_id {
-        ship_to_lines.push(format!("Project / WBS (Q-Stock): {w}"));
+        ship_to_lines.push(format!("Project: {w}"));
     }
     let bill_to_lines = ctx.buyer.display_lines();
     doc.draw_three_column_cards(
         "Vendor / Supplier",
         &vendor_lines,
-        "Ship To Plant",
+        "Ship To",
         &ship_to_lines,
         "Bill To",
         &bill_to_lines,
@@ -286,18 +292,6 @@ pub fn render_purchase_order_pdf_with_meta(
         format_money(Money::new(grand_total, po.currency)),
         true,
     ));
-    if po.currency != po.functional_currency {
-        let fn_total = Money::new(grand_total * po.fx_rate_to_functional, po.functional_currency);
-        totals.push((
-            "Functional Equiv.",
-            format!(
-                "{} (@ {})",
-                format_money(fn_total),
-                po.fx_rate_to_functional.normalize()
-            ),
-            false,
-        ));
-    }
     doc.draw_totals_box(&totals);
 
     // Payment / Delivery Terms & Notes.
@@ -306,16 +300,22 @@ pub fn render_purchase_order_pdf_with_meta(
         .as_deref()
         .map(|s| format!("   |   Ship Via: {s}"))
         .unwrap_or_default();
-    let mut term_lines = vec![
-        format!(
-            "Payment Terms: {}   |   Incoterms 2020: {}{}",
-            ctx.payment_terms, delivery_terms, ship_via_segment
-        ),
-        format!(
-            "Reference Purchase Order {} on all packing slips, shipping labels, certificates of conformance, and vendor invoices.",
-            po.id
-        ),
-    ];
+    let terms_line = [
+        payment_terms.map(|t| format!("Payment Terms: {t}")),
+        delivery_terms.map(|t| format!("Incoterms 2020: {t}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("   |   ");
+    let mut term_lines = Vec::new();
+    if !terms_line.is_empty() || !ship_via_segment.is_empty() {
+        term_lines.push(format!("{terms_line}{ship_via_segment}").trim_start_matches("   |   ").to_string());
+    }
+    term_lines.push(format!(
+        "Reference Purchase Order {} on all packing slips, shipping labels, certificates of conformance, and vendor invoices.",
+        po.id
+    ));
     term_lines.extend(ctx.notes.iter().cloned());
     doc.draw_callout_box("Terms, Billing & Delivery Instructions", &term_lines);
 
@@ -573,8 +573,8 @@ mod tests {
                 phone: None,
             },
             wbs_id: None,
-            payment_terms: "Net 30".to_string(),
-            delivery_terms: delivery_terms.to_string(),
+            payment_terms: Some("Net 30".to_string()),
+            delivery_terms: Some(delivery_terms.to_string()),
             shipping_method: None,
             freight_amount: Decimal::ZERO,
             tax_amount: Decimal::ZERO,

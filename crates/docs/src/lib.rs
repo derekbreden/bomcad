@@ -13,8 +13,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use bomcad_books::BooksWorkspace;
 use bomcad_books::finance_service::{FinanceError, open_books_workspace, resolve_company_code};
 use bomcad_docs_pdf::PartyAddress;
@@ -362,16 +360,6 @@ pub(crate) fn resolve_item_revision_fallback(
         return Some(rev);
     }
     None
-}
-
-pub(crate) fn decode_base64_standard(input: &str) -> DocsResult<Vec<u8>> {
-    let cleaned: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() {
-        return Err(DocsError::Validation("empty base64 PDF payload".into()));
-    }
-    BASE64
-        .decode(cleaned.as_bytes())
-        .map_err(|e| DocsError::Validation(format!("invalid base64 PDF payload: {e}")))
 }
 
 pub(crate) fn is_pdf_tenant_file(row: &TenantFileRow) -> bool {

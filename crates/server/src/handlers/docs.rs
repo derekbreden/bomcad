@@ -1,16 +1,12 @@
 use axum::http::{HeaderName, StatusCode};
 use bomcad_docs::commercial::{
     BankReconciliationPdfRequest, BatchVoucherCheckPdfRequest, render_bank_reconciliation,
-    render_books_check_by_id, render_check, render_checks_batch, render_invoice, render_quote,
+    render_books_check_by_id, render_check, render_checks_batch, render_quote,
 };
 use bomcad_docs::compliance::{
-    CertPacketRequest, render_cert_packet, render_coc, render_fai, render_work_order_cert_packet,
-    render_work_order_coc, render_work_order_fai,
+    render_work_order_cert_packet, render_work_order_coc, render_work_order_fai,
 };
-use bomcad_docs::production::{
-    PickListPdfRequest, TravelerPdfRequest, render_pick_list, render_traveler,
-    render_work_order_pick_list,
-};
+use bomcad_docs::production::{TravelerPdfRequest, render_traveler, render_work_order_pick_list};
 use bomcad_docs::purchasing_sales::{
     PurchaseOrderPdfRequest, render_purchase_order, render_sales_order_acknowledgement,
 };
@@ -116,54 +112,13 @@ impl ApiSchema for BankReconciliationPdfRequest {
     }
 }
 
-impl ApiSchema for CertPacketRequest {
-    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
-        reg.register("CertPacketRequest", |r| {
-            object_schema(vec![
-                ("company", String::schema(r), false),
-                ("packet_id", String::schema(r), false),
-                ("work_order_id", String::schema(r), false),
-                ("packing_slip", JsonValue::schema(r), false),
-                ("coc", JsonValue::schema(r), false),
-                ("fai", JsonValue::schema(r), false),
-                ("mtr_pdfs_base64", Vec::<String>::schema(r), false),
-                ("mtr_attachment_ids", Vec::<String>::schema(r), false),
-                ("drawing_file_ids", Vec::<String>::schema(r), false),
-                ("internal_draft_preview", bool::schema(r), false),
-            ])
-        })
-    }
-}
-
 impl ApiSchema for TravelerPdfRequest {
     fn schema(reg: &mut SchemaRegistry) -> JsonValue {
         reg.register("TravelerPdfRequest", |r| {
             object_schema(vec![
                 ("company", String::schema(r), false),
-                ("work_order_id", String::schema(r), false),
-                ("work_order", JsonValue::schema(r), false),
-                ("routing", JsonValue::schema(r), false),
-                ("context", JsonValue::schema(r), false),
-                ("facility_name", String::schema(r), false),
-                ("part_description", String::schema(r), false),
-                ("part_dimensions", JsonValue::schema(r), false),
-                ("material_spec", String::schema(r), false),
-                ("work_center_names", JsonValue::schema(r), false),
-                ("safety_and_tooling_notes", Vec::<String>::schema(r), false),
-                ("page_size_a4", bool::schema(r), false),
-            ])
-        })
-    }
-}
-
-impl ApiSchema for PickListPdfRequest {
-    fn schema(reg: &mut SchemaRegistry) -> JsonValue {
-        reg.register("PickListPdfRequest", |r| {
-            object_schema(vec![
-                ("company", String::schema(r), false),
                 ("work_order_id", String::schema(r), true),
                 ("page_size_a4", bool::schema(r), false),
-                ("notes", Vec::<String>::schema(r), false),
             ])
         })
     }
@@ -174,22 +129,11 @@ impl ApiSchema for PurchaseOrderPdfRequest {
         reg.register("PurchaseOrderPdfRequest", |r| {
             object_schema(vec![
                 ("company", String::schema(r), false),
-                ("po_id", String::schema(r), false),
-                ("purchase_order", JsonValue::schema(r), false),
-                ("context", JsonValue::schema(r), false),
-                ("po_number", String::schema(r), false),
-                ("vendor_id", String::schema(r), false),
-                ("vendor_name", String::schema(r), false),
-                ("plant_id", String::schema(r), false),
-                ("order_date", String::schema(r), false),
-                ("required_date", String::schema(r), false),
-                ("vendor_confirmed_date", String::schema(r), false),
-                ("currency", String::schema(r), false),
-                ("status", String::schema(r), false),
-                ("lines", Vec::<JsonValue>::schema(r), false),
+                ("po_id", String::schema(r), true),
                 ("include_linked_drawings", bool::schema(r), false),
                 ("drawing_file_ids", Vec::<String>::schema(r), false),
                 ("internal_draft_preview", bool::schema(r), false),
+                ("page_size_a4", bool::schema(r), false),
             ])
         })
     }
@@ -200,16 +144,6 @@ pub async fn post_quote(
     JsonBody(body): JsonBody<JsonValue>,
 ) -> Result<BinaryReply, ApiError> {
     with_docs_caller(&ctx, |caller| render_quote(&ctx.db, caller, body))
-}
-
-pub async fn post_invoice(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<JsonValue>,
-) -> Result<BinaryReply, ApiError> {
-    let tenant_dir = ctx.tenant_dir()?;
-    with_docs_caller(&ctx, |caller| {
-        render_invoice(&ctx.db, &tenant_dir, caller, body)
-    })
 }
 
 pub async fn post_traveler(
@@ -239,30 +173,6 @@ pub async fn post_checks_batch(
     })
 }
 
-pub async fn post_fai(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<JsonValue>,
-) -> Result<BinaryReply, ApiError> {
-    with_docs_caller(&ctx, |caller| render_fai(&ctx.db, caller, body))
-}
-
-pub async fn post_coc(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<JsonValue>,
-) -> Result<BinaryReply, ApiError> {
-    with_docs_caller(&ctx, |caller| render_coc(&ctx.db, caller, body))
-}
-
-pub async fn post_cert_packet(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<CertPacketRequest>,
-) -> Result<BinaryReply, ApiError> {
-    let tenant_dir = ctx.tenant_dir()?;
-    with_docs_caller(&ctx, |caller| {
-        render_cert_packet(&ctx.db, &tenant_dir, caller, body)
-    })
-}
-
 pub async fn post_purchase_order(
     ctx: TenantContext,
     JsonBody(body): JsonBody<PurchaseOrderPdfRequest>,
@@ -271,13 +181,6 @@ pub async fn post_purchase_order(
     with_docs_caller(&ctx, |caller| {
         render_purchase_order(&ctx.db, &tenant_dir, caller, body)
     })
-}
-
-pub async fn post_pick_list(
-    ctx: TenantContext,
-    JsonBody(body): JsonBody<PickListPdfRequest>,
-) -> Result<BinaryReply, ApiError> {
-    with_docs_caller(&ctx, |caller| render_pick_list(&ctx.db, caller, body))
 }
 
 pub async fn post_bank_reconciliation(
