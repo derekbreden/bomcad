@@ -141,6 +141,7 @@ pub fn parse_movement_type(raw: &str) -> LedgerServiceResult<MovementType> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "101" | "goods_receipt_po" | "gr" | "gr_po" => Ok(MovementType::GoodsReceiptPo),
         "102" | "rev" | "reversal" => Ok(MovementType::Reversal),
+        "201" | "internal_use" => Ok(MovementType::InternalUse),
         "261" | "goods_issue_to_order" | "gi" | "gi_wo" => Ok(MovementType::GoodsIssueToOrder),
         "101-wo" | "101_wo" | "goods_receipt_from_order" | "gr_wo" => {
             Ok(MovementType::GoodsReceiptFromOrder)
@@ -418,6 +419,11 @@ pub fn list_movements(
             Decimal::ZERO
         };
 
+        let change = match (&payload.source_key, &payload.dest_key) {
+            (Some(_), None) => -payload.base_qty.abs(),
+            (None, Some(_)) => payload.base_qty.abs(),
+            _ => payload.base_qty,
+        };
         movements.push(json!({
             "id": ev.id.to_string(),
             "seq": ev.seq,
@@ -428,7 +434,7 @@ pub fn list_movements(
             "part_id": payload.part_id.as_str(),
             "plant": plant.as_str(),
             "sloc": sloc,
-            "qty": payload.base_qty.to_string(),
+            "qty": change.to_string(),
             "unit": payload.base_unit,
             "unit_cost": unit_cost.to_string(),
             "total_value": payload.total_value.to_string(),
@@ -657,6 +663,9 @@ pub fn post_movement(
         .or(req.sto_id)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if mvt_type == MovementType::InternalUse && trim_non_empty(req.reference.as_deref()).is_none() {
+        return Err(LedgerServiceError::Validation("Who took the supplies, or what were they used for?".into()));
+    }
     let movement_ref = req
         .reference
         .unwrap_or_else(|| format!("MVT-{}", mvt_type.sap_code()));

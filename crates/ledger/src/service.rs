@@ -576,7 +576,7 @@ impl LedgerService {
                 stock_event_id,
                 journal_event_id,
             )?,
-            MovementType::GoodsIssueToOrder => Self::build_goods_issue_to_order(
+            MovementType::GoodsIssueToOrder | MovementType::InternalUse => Self::build_goods_issue(
                 ledger,
                 &part_cfg,
                 &movement,
@@ -2057,7 +2057,7 @@ impl LedgerService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_goods_issue_to_order(
+    fn build_goods_issue(
         ledger: &StockLedger,
         part_cfg: &PartValuationConfig,
         m: &MovementRequest,
@@ -2066,9 +2066,18 @@ impl LedgerService {
         _occurred_at: DateTime<Utc>,
         journal_event_id: Option<EventId>,
     ) -> ErpResult<BuiltMovement> {
+        let internal = m.movement_type == MovementType::InternalUse;
+        let order_id = m.order_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if internal {
+            if order_id.is_some() || m.planned_qty.is_some() || m.reference.trim().is_empty() {
+                return Err(ErpError::Validation("For internal use, give a recipient or purpose without a work order.".into()));
+            }
+        } else if order_id.is_none() {
+            return Err(ErpError::Validation("Choose a work order, or issue supplies for internal use.".into()));
+        }
         if !m.bucket.can_issue_or_deliver() {
             return Err(ErpError::Validation(format!(
-                "cannot issue stock to work order from {:?} bucket",
+                "cannot issue stock from {:?} bucket",
                 m.bucket
             )));
         }
@@ -2098,7 +2107,7 @@ impl LedgerService {
             .position(&source_key)
             .map(|p| p.valuation_method)
             .unwrap_or(part_cfg.valuation_method);
-        let (wip_val, usage_var) = if let Some(planned) = m.planned_qty {
+        let (issue_value, usage_var) = if let Some(planned) = m.planned_qty {
             let planned_base = part_cfg.to_base_qty(planned)?;
             if planned_base.value < Decimal::ZERO {
                 return Err(ErpError::Validation(
@@ -2139,20 +2148,23 @@ impl LedgerService {
         };
 
         let eff_wbs = effective_wbs(&m.bucket, None, m.wbs_id.as_ref());
-        let order_id = m.order_id.clone().unwrap_or_else(|| m.reference.clone());
+        let order_id = order_id.unwrap_or(&m.reference);
+        let code = m.movement_type.sap_code();
 
         let mut lines = Vec::new();
-        if !wip_val.is_zero() || (usage_var.is_zero() && dep.total_value.is_zero()) {
-            lines.push(
-                JournalLine::debit(
-                    accounts::INVENTORY_WIP,
-                    wip_val,
-                    func_ccy,
-                    format!("WO issue 261 {order_id}"),
-                )
+        if !issue_value.is_zero() || (usage_var.is_zero() && dep.total_value.is_zero()) {
+            let (account, memo) = if internal {
+                (accounts::OFFICE_SHOP_SUPPLIES, format!("Internal use {order_id}"))
+            } else {
+                (accounts::INVENTORY_WIP, format!("WO issue {code} {order_id}"))
+            };
+            let mut line = JournalLine::debit(account, issue_value, func_ccy, memo)
                 .with_wbs(eff_wbs.clone())
-                .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
-            );
+                .with_part(Some(m.part_id.clone()), m.lot_id.clone());
+            if internal {
+                line.cost_center = m.cost_center.clone();
+            }
+            lines.push(line);
         }
         if usage_var > Decimal::ZERO {
             let mut l = JournalLine::debit(
@@ -2185,7 +2197,7 @@ impl LedgerService {
                         acct.clone(),
                         *amt,
                         func_ccy,
-                        format!("Inventory issue 261 {order_id}"),
+                        format!("Inventory issue {code} {order_id}"),
                     )
                     .with_wbs(eff_wbs.clone())
                     .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
@@ -2200,7 +2212,7 @@ impl LedgerService {
                     src_inv_acct,
                     Decimal::ZERO,
                     func_ccy,
-                    format!("Inventory issue 261 {order_id}"),
+                    format!("Inventory issue {code} {order_id}"),
                 )
                 .with_wbs(eff_wbs.clone())
                 .with_part(Some(m.part_id.clone()), m.lot_id.clone()),
@@ -2211,8 +2223,8 @@ impl LedgerService {
             variance_fields(accounts::MFG_USAGE_VARIANCE, usage_var, func_ccy);
 
         let payload = StockEventPayload {
-            movement_type: MovementType::GoodsIssueToOrder,
-            sap_code: "261".to_string(),
+            movement_type: m.movement_type,
+            sap_code: code.to_string(),
             part_id: m.part_id.clone(),
             posting_date: m.posting_date,
             reference: m.reference.clone(),
@@ -2229,10 +2241,10 @@ impl LedgerService {
             dest_key: None,
             lot_id: m.lot_id.clone(),
             serial_no: m.serial_no.clone(),
-            order_id: Some(order_id),
+            order_id: m.order_id.clone(),
             wbs_id: eff_wbs,
             partner_company: m.partner_company.clone(),
-            wip_delta: wip_val,
+            wip_delta: if internal { Decimal::ZERO } else { issue_value },
             layer_deltas: dep.layer_deltas,
             reservation_deltas: dep.reservation_deltas,
             journal_event_id,
@@ -6371,6 +6383,30 @@ mod special_stock_tests {
         assert_eq!(recon.subledger_stock_value, Decimal::from(375));
         assert_eq!(recon.gl_inventory_total, Decimal::from(375));
         assert_eq!(recon.difference, Decimal::ZERO);
+    }
+
+    #[test]
+    fn a_supply_pickup_expenses_the_stock_without_creating_work_in_progress() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("Kit");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let receipt = MovementRequest::goods_receipt_po(
+            "US01", "P100", "A-4", "PACK", Qty::each(17), Decimal::new(825, 2), today, "Receipt",
+        );
+        LedgerService::post_movement(&store, &actor, &policy, receipt).unwrap();
+        let mut pickup = MovementRequest::goods_issue_to_order(
+            "US01", "P100", "A-4", "PACK", Qty::each(10), today, "Maintenance crew",
+        );
+        pickup.order_id = None;
+        assert!(LedgerService::post_movement(&store, &actor, &policy, pickup.clone()).is_err());
+        pickup.movement_type = MovementType::InternalUse;
+        let posted = LedgerService::post_movement(&store, &actor, &policy, pickup).unwrap();
+        let lines = posted.journal_entry.unwrap().lines;
+        assert!(lines.iter().any(|line| line.account.as_str() == accounts::OFFICE_SHOP_SUPPLIES
+            && line.debit == Decimal::new(8250, 2)));
+        assert!(!lines.iter().any(|line| line.account.as_str() == accounts::INVENTORY_WIP));
+        LedgerService::reverse_movement(&store, &actor, posted.stock_event_id, "Return to shelf", today).unwrap();
     }
 
     #[test]

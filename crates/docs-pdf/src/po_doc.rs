@@ -110,7 +110,21 @@ pub fn render_purchase_order_pdf_with_meta(
         }
     }
 
+    let prepared_by = sanitize_optional_signer(&po.created_by);
+    let approved_by = po.approved_by.as_deref()
+        .filter(|_| po.status != PoStatus::Draft)
+        .and_then(sanitize_optional_signer);
+    let approval_segment = match po.status {
+        PoStatus::Draft => "Pending Buyer Approval".to_string(),
+        PoStatus::Cancelled => po.cancel_reason.clone().unwrap_or_default(),
+        _ if approved_by.is_some() => match po.approved_at {
+            Some(date) => format!("Approved {}", date.format("%Y-%m-%d")),
+            None => "Buyer approval recorded".to_string(),
+        },
+        _ => format!("Order date {}", po.created_at.format("%Y-%m-%d")),
+    };
     let (status_label, status_style) = match po.status {
+        PoStatus::Approved if approved_by.is_none() => ("ISSUED".into(), BadgeStyle::Teal),
         PoStatus::Approved | PoStatus::Received | PoStatus::Invoiced | PoStatus::Closed => {
             (format_po_status(po.status), BadgeStyle::Pass)
         }
@@ -133,19 +147,6 @@ pub fn render_purchase_order_pdf_with_meta(
         badges.push((wb.as_str(), BadgeStyle::Teal));
     }
 
-    let prepared_by = sanitize_optional_signer(&po.created_by);
-    let approved_by = if po.status == PoStatus::Draft {
-        None
-    } else {
-        po.approved_by
-            .as_deref()
-            .and_then(sanitize_optional_signer)
-    };
-    let approval_segment = match (po.status != PoStatus::Draft, approved_by.is_some(), po.approved_at) {
-        (true, true, Some(dt)) => format!("Approved {}", dt.format("%Y-%m-%d")),
-        (true, true, None) => "Approved".to_string(),
-        _ => "Pending Buyer Approval".to_string(),
-    };
     let subtitle = match &po.rfq_id {
         Some(rfq) => format!("{approval_segment} · Awarded from RFQ {rfq}"),
         None => approval_segment,
@@ -187,6 +188,9 @@ pub fn render_purchase_order_pdf_with_meta(
     // Vendor, Ship-To, and Bill-To address cards.
     let vendor_lines = ctx.vendor.display_lines();
     let mut ship_to_lines = ctx.ship_to.display_lines();
+    if ctx.ship_to.street.trim().is_empty() || ctx.ship_to.city.trim().is_empty() {
+        ship_to_lines.push("Confirm address before dispatch".to_string());
+    }
     if let Some(ref w) = ctx.wbs_id {
         ship_to_lines.push(format!("Project: {w}"));
     }
@@ -609,7 +613,20 @@ mod tests {
         let text = extract_pdf_text(&bytes);
 
         assert!(text.contains("DAP Stuttgart Plant P200"));
-        assert!(text.contains("Pending Buyer Approval"));
+        assert!(text.contains("ISSUED"));
+        assert!(!text.contains("Pending Buyer Approval"));
         assert!(!text.contains("local-owner"));
+    }
+
+    #[test]
+    fn supplier_copy_separates_approval_from_the_delivery_address() {
+        let po = sample_po("PO-MH-5003", PoStatus::Approved, Some("Jo Ramos"), None);
+        let mut ctx = sample_ctx("DAP");
+        ctx.ship_to.street.clear();
+        let text = extract_pdf_text(&render_purchase_order_pdf(&po, &ctx).unwrap());
+        assert!(text.contains("APPROVED"));
+        assert!(text.contains("Jo Ramos"));
+        assert!(text.contains("Confirm address before dispatch"));
+        assert!(!text.contains("Pending Buyer Approval"));
     }
 }

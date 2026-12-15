@@ -715,6 +715,8 @@ impl LedgerPolicy {
 pub enum MovementType {
     /// SAP 101: Goods receipt against Purchase Order.
     GoodsReceiptPo,
+    /// SAP 201: Supplies taken for internal use.
+    InternalUse,
     /// SAP 261: Goods issue to Production / Work Order (into WIP `1310`).
     GoodsIssueToOrder,
     /// SAP 101-WO: Goods receipt of manufactured assembly from Work Order (from WIP `1310`).
@@ -762,6 +764,7 @@ impl MovementType {
     pub fn sap_code(self) -> &'static str {
         match self {
             Self::GoodsReceiptPo => "101",
+            Self::InternalUse => "201",
             Self::GoodsIssueToOrder => "261",
             Self::GoodsReceiptFromOrder => "101-WO",
             Self::ByProductReceipt531 => "531",
@@ -801,7 +804,7 @@ impl MovementType {
     pub fn event_type(self) -> &'static str {
         match self {
             Self::GoodsReceiptPo => "stock.received",
-            Self::GoodsIssueToOrder | Self::SalesDelivery => "stock.issued",
+            Self::InternalUse | Self::GoodsIssueToOrder | Self::SalesDelivery => "stock.issued",
             Self::GoodsReceiptFromOrder => "stock.build_completed",
             Self::ByProductReceipt531 => "stock.byproduct_received",
             Self::StorageTransfer | Self::PlantTransfer => "stock.transferred",

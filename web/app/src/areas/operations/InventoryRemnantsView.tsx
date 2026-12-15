@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { DataTable } from "../../components/DataTable";
 import { recordSampleMovement } from "./InventorySample";
+import { ReceivingAddress } from "./ReceivingAddress";
 import { InventoryCount, type CountItem } from "./InventoryCount";
 import { useTransferRequest } from "./useTransferRequest";
 import { DrawerModal } from "../../components/DrawerModal";
@@ -500,8 +501,12 @@ function isOpenPoStatus(status?: string): boolean {
   return s !== "received" && s !== "closed" && s !== "cancelled" && s !== "canceled";
 }
 
-function sumPoLines(po: PurchaseOrderRecord): number {
-  return (po.lines ?? []).reduce((acc, l) => acc + parseDecimal(l.qty_ordered) * parseDecimal(l.unit_cost), 0);
+function sumPoLines(po: PurchaseOrderRecord, basis: "ordered" | "outstanding" = "ordered"): number {
+  return (po.lines ?? []).reduce((sum, line) => {
+    const ordered = parseDecimal(line.qty_ordered);
+    const qty = basis === "ordered" ? ordered : Math.max(0, ordered - parseDecimal(line.qty_received ?? "0"));
+    return sum + qty * parseDecimal(line.unit_cost);
+  }, 0);
 }
 
 const SIGNAL_BY_TONE: Partial<Record<StatusTone, string>> = {
@@ -537,6 +542,7 @@ function formatMovementLabel(typeOrCode: string, showHanaCodes = false): string 
     return showHanaCodes ? "Finished Goods Receipt (101-WO)" : "Finished Goods Receipt";
   if (key === "101-SUB")
     return showHanaCodes ? "Receive from Vendor (101-SUB)" : "Receive from Vendor";
+  if (key === "201" || key === "INTERNALUSE") return showHanaCodes ? "Internal use (201)" : "Internal use";
   if (key === "261" || key.includes("GOODSISSUETOORDER"))
     return showHanaCodes ? "Issue to Work Order (261)" : "Issue to Work Order";
   if (key === "311" || key.includes("TRANSFER"))
@@ -900,6 +906,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   // Drawer: Expedite & Delivery Tracking (`POST /procure/purchase-orders/{id}/expedite`)
   const [expeditingPo, setExpeditingPo] = useState<PurchaseOrderRecord | null>(null);
   const [issuingPoId, setIssuingPoId] = useState<string | null>(null);
+  const [deliveryOrder, setDeliveryOrder] = useState<PurchaseOrderRecord | null>(null);
   const [downloadingPdfPoId, setDownloadingPdfPoId] = useState<string | null>(null);
 
   // Modal: + New Purchase Requisition (Stock & Non-Stock)
@@ -1899,21 +1906,20 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   );
 
   const purchasingSummary = useMemo(() => {
-    let onOrder = 0;
+    const onOrder = new Map<string, number>();
     let openCount = 0;
     let awaitingConfirmation = 0;
     let late = 0;
-    let currency: string | undefined;
     for (const po of purchaseOrders) {
       if (!isOpenPoStatus(po.status) || (po.status ?? "").toLowerCase() === "draft") continue;
+      const remaining = sumPoLines(po, "outstanding");
       openCount += 1;
-      onOrder += sumPoLines(po);
-      currency = currency ?? po.currency;
+      onOrder.set(po.currency, (onOrder.get(po.currency) ?? 0) + remaining);
       const { confirmedDate, delta } = poDelivery(po);
       if ((delta.daysDiff ?? 0) > 0 || delta.tone === "red") late += 1;
       else if (!confirmedDate && delta.tone === "amber") awaitingConfirmation += 1;
     }
-    return { onOrder, openCount, awaitingConfirmation, late, currency };
+    return { onOrder, openCount, awaitingConfirmation, late };
   }, [purchaseOrders]);
 
   const inspectPo = (po: PurchaseOrderRecord) => {
@@ -2355,11 +2361,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   };
 
   const receiptParts = inBrowserSample ? shelfRows.filter((r) => countedParts.has(r.partId)) : shelfRows;
-  const chooseReceiptPart = (part?: ShelfPartRow, selectedPlant?: string) => {
+  const chooseMovementPart = (part?: ShelfPartRow, selectedPlant?: string) => {
     setMvtPartId(part?.partId ?? "");
     setMvtUnit(part?.unit ?? "ea");
     setMvtUnitCost(part && parseDecimal(part.unitCost) > 0 ? part.unitCost : "");
-    const locations = part?.positions.filter((p) => p.bucket === "Unrestricted") ?? [];
+    const unrestricted = part?.positions.filter((p) => p.bucket === "Unrestricted") ?? [];
+    const stocked = unrestricted.filter(p => parseDecimal(p.onHand) > 0);
+    const locations = stocked.length ? stocked : unrestricted;
     const plants = new Set(locations.map((p) => p.plant));
     const plant = selectedPlant || shelfPlantFilter || (plants.size === 1 ? [...plants][0]
       : availableShelfPlants.length <= 1 ? defaultPlantId : "");
@@ -2372,7 +2380,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const openQuickMovementModal = (mode: "full" | "receive", part?: ShelfPartRow) => {
     setMovementQuickMode(mode);
     setMvtType("101");
-    chooseReceiptPart(part ?? (mode === "receive" && receiptParts.length === 1 ? receiptParts[0] : undefined),
+    chooseMovementPart(part ?? (mode === "receive" && receiptParts.length === 1 ? receiptParts[0] : undefined),
       mode === "full" ? shelfPlantFilter || defaultPlantId : undefined);
     setMvtQty("");
     setMvtVendorId("");
@@ -2924,13 +2932,32 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     }
   };
 
-  const handleDownloadPoPdf = async (po: PurchaseOrderRecord) => {
+  const receivingPlant = (po: PurchaseOrderRecord) => {
+    const stored = plantsQuery.data?.items.find(record =>
+      !record.archived && record.data.company === activeCompany && record.data.plant_id === po.plant_id);
+    if (stored) return stored;
+    const country = companiesQuery.data?.items.find(c => c.data.company_code === activeCompany)?.data.country_iso2 || "US";
+    return { id: po.plant_id, data: {
+      company: activeCompany, plant_id: po.plant_id, name: po.plant_id, country_iso2: country,
+      calendar_code: country + "_STD", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      address: undefined,
+    } };
+  };
+  const deliveryPlant = deliveryOrder && receivingPlant(deliveryOrder);
+
+  const handleDownloadPoPdf = async (po: PurchaseOrderRecord, addressSaved = false) => {
     if (!isLiveServerConnected) {
       pushToast({
         tone: "info",
         title: `Purchase Order PDF preview for ${po.id}`,
         detail: "Connect to your workspace to download a branded supplier PO PDF.",
       });
+      return;
+    }
+    const plant = receivingPlant(po);
+    const address = plant?.data.address;
+    if (!addressSaved && plant && (!address?.street?.trim() || !address?.city?.trim())) {
+      setDeliveryOrder(po);
       return;
     }
     setDownloadingPdfPoId(po.id);
@@ -3299,7 +3326,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       pushToast({ tone: "error", title: "Part ID and non-zero quantity are required" });
       return;
     }
-    if (mvtType === "101" && (qtyNum < 0 || !mvtSloc.trim() || !mvtPlant.trim())) {
+    if (!mvtPlant.trim() || !mvtSloc.trim()) {
+      pushToast({ tone: "error", title: "Choose the plant and storage location for this movement." });
+      return;
+    }
+    if ((mvtType === "261" && !mvtOrderId.trim()) || (mvtType === "201" && !mvtReference.trim())) {
+      pushToast({ tone: "error", title: mvtType === "261" ? "Choose a work order or select Internal use." : "Enter the recipient or purpose." });
+      return;
+    }
+    if (mvtType !== "701" && qtyNum < 0) {
       pushToast({ tone: "error", title: "Choose a plant and location and enter a positive quantity." });
       return;
     }
@@ -3319,7 +3354,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           movement_type: mvtType,
           company: activeCompany,
           plant: mvtPlant.trim() || undefined,
-          storage_location: mvtSloc.trim() || "MAIN",
+          storage_location: mvtSloc.trim(),
           part_id: partId,
           qty: mvtQty.trim(),
           unit: mvtUnit.trim() || "ea",
@@ -3328,7 +3363,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           vendor_id: mvtVendorId.trim() || undefined,
           service_fee_total: mvtServiceFee.trim() || undefined,
           dest_storage_location: mvtType === "311" ? mvtDestSloc.trim() || undefined : undefined,
-          order_id: mvtOrderId.trim() || undefined,
+          order_id: mvtType === "201" ? undefined : mvtOrderId.trim() || undefined,
           lot_id: mvtLotId.trim() || undefined,
           reference: mvtReference.trim() || `MVT-${mvtType}`,
           reason: mvtReason.trim() || undefined,
@@ -3714,7 +3749,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
           )}
           {subtab === "purchasing" && purchasingSummary.openCount > 0 && (
             <div className="inline-metric" data-testid="purchasing-summary">
-              <strong className="num">{formatMoney(purchasingSummary.onOrder, purchasingSummary.currency)}</strong>
+              <strong className="num">{Array.from(purchasingSummary.onOrder, ([code, value]) => formatMoney(value, code)).join(" · ")}</strong>
               <span>on order</span>
               {purchasingSummary.awaitingConfirmation > 0 && (
                 <>
@@ -4542,6 +4577,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                           const delivery = poDelivery(po);
                           const statusMeta = formatPoStatus(po.status);
                           const isDraft = (po.status ?? "").toLowerCase() === "draft";
+                          const partial = (po.status ?? "").toLowerCase() === "partially_received";
                           const isOpen = isOpenPoStatus(po.status);
                           const vendorName = vendorNameById.get(po.vendor_id) ?? po.vendor_id;
                           const linkedWo = lines.find((l) => l.work_order_id)?.work_order_id;
@@ -4606,7 +4642,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                 <div className="cell-focal">{vendorName}</div>
                                 <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
                                   <span className="mono">{po.id}</span>
-                                  {(isDraft || !isOpen || (po.status ?? "").toLowerCase() === "partially_received") && (
+                                  {(isDraft || !isOpen || partial) && (
                                     <span> · {statusMeta.label}</span>
                                   )}
                                 </div>
@@ -4617,6 +4653,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                                   : lines.length === 1
                                     ? `${lines[0].qty_ordered} ${lines[0].unit} ${lines[0].description || lines[0].item_id}`
                                     : `${lines[0].description || lines[0].item_id} and ${lines.length - 1} more`}
+                                {partial && lines.length === 1 && (
+                                  <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                    {lines[0].qty_received} received · {formatQty(Math.max(0, parseDecimal(lines[0].qty_ordered) - parseDecimal(lines[0].qty_received ?? "0")))} still due
+                                  </div>
+                                )}
                                 {linkedWo && (
                                   <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
                                     For work order <span className="mono">{linkedWo}</span>
@@ -4644,6 +4685,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                               </td>
                               <td className="align-right money" data-label="Amount" style={{ fontWeight: 600 }}>
                                 {formatMoney(poTotal, po.currency)}
+                                {partial && (
+                                  <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                    {formatMoney(sumPoLines(po, "outstanding"), po.currency)} on order
+                                  </div>
+                                )}
                               </td>
                               <td className="row-actions align-right" onClick={(e) => e.stopPropagation()}>
                                 <RowActionMenu
@@ -5615,6 +5661,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         ))}
       </datalist>
 
+      {deliveryOrder && deliveryPlant && <ReceivingAddress
+        key={deliveryOrder.id} tenant={activeTenant} plant={deliveryPlant} order={deliveryOrder.id}
+        close={() => setDeliveryOrder(null)}
+        download={async () => {
+          setDeliveryOrder(null);
+          await plantsQuery.refetch();
+          await handleDownloadPoPdf(deliveryOrder, true);
+        }} />}
       <DrawerModal
         open={newPoOpen}
         onClose={() => setNewPoOpen(false)}
@@ -7105,6 +7159,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 <option value="101">
                   {profileConfig.showHanaTabs ? "Receive 101 — Add Stock onto Shelf" : "Receive Stock — Add Stock onto Shelf"}
                 </option>
+                <option value="201">
+                  {profileConfig.showHanaTabs ? "Internal use (201) — Shop supplies" : "Internal use — Take supplies from stock"}
+                </option>
                 <option value="261">
                   {profileConfig.showHanaTabs ? "Issue 261 — Issue Parts to Work Order" : "Issue to Work Order — Consume Parts"}
                 </option>
@@ -7142,7 +7199,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <div className="field" style={{ gridColumn: "1 / -1" }}>
               <label htmlFor="mvt-part">Item</label>
               <select id="mvt-part" className="select" required value={mvtPartId}
-                onChange={(e) => chooseReceiptPart(receiptParts.find((row) => row.partId === e.target.value))}>
+                onChange={(e) => chooseMovementPart(receiptParts.find((row) => row.partId === e.target.value))}>
                 <option value="" disabled>Choose an item…</option>
                 {receiptParts.map((row) => <option key={row.partId} value={row.partId}>{row.name} · {row.sku}</option>)}
               </select>
@@ -7158,7 +7215,14 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               value={mvtPartId}
               onChange={(e) => {
                 const val = e.target.value;
+                const row = shelfRows.find(r => r.partId === val || r.sku === val);
+                if (row) {
+                  chooseMovementPart(row);
+                  return;
+                }
                 setMvtPartId(val);
+                setMvtSloc("");
+                setMvtLotId("");
                 const matched = itemsList.find((i) => i.id === val || i.sku === val);
                 if (matched) setMvtUnit(matched.base_unit || "ea");
                 setMvtUnitCost(matched && parseDecimal(matched.standard_unit_cost_6dp) > 0
@@ -7199,18 +7263,23 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             <label htmlFor="mvt-sloc">Storage Location</label>
             <input
               id="mvt-sloc"
-              required={movementQuickMode === "receive"}
+              required
               className="input mono"
+              list="movement-locations"
               value={mvtSloc}
               onChange={(e) => setMvtSloc(e.target.value)}
             />
+            <datalist id="movement-locations">
+              {Array.from(new Set(stockPositions.filter(p => p.partId === mvtPartId && p.plant === mvtPlant)
+                .map(p => p.storageLocation))).map(bin => <option value={bin} key={bin} />)}
+            </datalist>
           </div>
           {(movementQuickMode === "full" || availableShelfPlants.length > 1) && (
             <div className="field">
               <label htmlFor="mvt-plant">Plant</label>
               {movementQuickMode === "receive" ? (
                 <select id="mvt-plant" className="select" required value={mvtPlant}
-                  onChange={(e) => chooseReceiptPart(receiptParts.find((row) => row.partId === mvtPartId), e.target.value)}>
+                  onChange={(e) => chooseMovementPart(receiptParts.find((row) => row.partId === mvtPartId), e.target.value)}>
                   <option value="" disabled>Choose a plant…</option>
                   {availableShelfPlants.map((plant) => <option key={plant} value={plant}>{plant}</option>)}
                 </select>
@@ -7219,7 +7288,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                 id="mvt-plant"
                 className="input mono"
                 value={mvtPlant}
-                onChange={(e) => setMvtPlant(e.target.value)}
+                onChange={(e) => {
+                  const plant = e.target.value;
+                  const row = shelfRows.find(r => r.partId === mvtPartId);
+                  if (plant && row) chooseMovementPart(row, plant);
+                  else {
+                    setMvtPlant(plant);
+                    setMvtSloc("");
+                  }
+                }}
                 placeholder={defaultPlantId}
               />
               )}
@@ -7283,11 +7360,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               {mvtUnitCost && ` · Receiving ${formatMoney(parseDecimal(mvtQty) * parseDecimal(mvtUnitCost), companyCurrency)}`}
             </div>;
           })()}
-          {movementQuickMode === "full" && (
+          {movementQuickMode === "full" && mvtType !== "201" && (
             <div className="field">
-              <label htmlFor="mvt-order">Order ID (optional)</label>
+              <label htmlFor="mvt-order">{mvtType === "261" ? "Work order" : "Order ID (optional)"}</label>
               <input
-                id="mvt-order"
+                id="mvt-order" required={mvtType === "261"}
                 className="input mono"
                 value={mvtOrderId}
                 onChange={(e) => setMvtOrderId(e.target.value)}
@@ -7304,9 +7381,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             />
           </div>
           <div className="field">
-            <label htmlFor="mvt-ref">Reference</label>
+            <label htmlFor="mvt-ref">{mvtType === "201" ? "Recipient or purpose" : "Reference"}</label>
             <input
-              id="mvt-ref"
+              id="mvt-ref" required={mvtType === "201"}
               className="input mono"
               value={mvtReference}
               onChange={(e) => setMvtReference(e.target.value)}
