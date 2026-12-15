@@ -409,7 +409,10 @@ fn create_eco_inner(
             "title must not be empty".into(),
         ));
     }
-    let _ = parse_process_kind(req.process_kind.as_deref())?;
+    let process_kind = trim_opt(req.process_kind);
+    if let Some(kind) = process_kind.as_deref() {
+        parse_process_kind(Some(kind))?;
+    }
     validate_eco_bom_changes(&req.bom_changes)?;
     validate_eco_routing_changes(&req.routing_changes)?;
     validate_eco_after_file_id(
@@ -447,7 +450,7 @@ fn create_eco_inner(
         title: req.title.trim().to_string(),
         reason: trim_opt(req.reason),
         status: "draft".to_string(),
-        process_kind: trim_opt(req.process_kind).or_else(|| Some("subtractive_cnc".to_string())),
+        process_kind,
         before_file_id: trim_opt(req.before_file_id),
         after_file_id: trim_opt(req.after_file_id),
         affected_op_seq: req.affected_op_seq,
@@ -1925,6 +1928,8 @@ mod tests {
             .expect("sales rep creates special-order request");
         assert_eq!(created.data["eco"]["status"], "draft");
         assert_eq!(created.data["eco"]["lane"], "special_order_fast_track");
+        assert!(created.data["eco"]["process_kind"].is_null());
+        assert!(created.data["eco"]["affected_op_seq"].is_null());
         assert_eq!(created.data["eco"]["from_rev"], "A");
         assert_eq!(created.data["eco"]["to_rev"], "B");
         assert_eq!(created.data["eco"]["sales_order_id"], "SO-900");
