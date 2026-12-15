@@ -293,7 +293,7 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
         ("FAI NON-CONFORMANT · FAIL", BadgeStyle::Fail, "FAIL")
     } else if expired > 0 {
         ("FAI FAIL · GAUGE CAL EXPIRED", BadgeStyle::Fail, "FAIL")
-    } else if open > 0 {
+    } else if open > 0 || data.form1.full_or_partial_fai.eq_ignore_ascii_case("partial fai") {
         ("FAI INCOMPLETE", BadgeStyle::Warn, "INCOMPLETE")
     } else {
         ("FAI COMPLETE · PASS", BadgeStyle::Pass, "PASS")
@@ -608,22 +608,16 @@ pub fn render_as9102_fai_pdf(data: &As9102FaiDoc) -> PdfResult<Vec<u8>> {
     }
     doc.draw_table(&char_cols, &char_rows);
 
-    let mut totals = vec![
-        (
-            "Characteristics",
-            data.form3_characteristics.len().to_string(),
-            false,
-        ),
-        ("Passed", passed.to_string(), false),
-        ("Failed / Expired Cal", (failed + expired).to_string(), false),
-    ];
-    if open > 0 {
-        totals.push(("Not Yet Measured", open.to_string(), false));
-    }
-    totals.push(("OVERALL AS9102 FAI VERDICT", verdict.to_string(), true));
-    doc.draw_totals_box(&totals);
+    doc.ensure_space(96.0);
+    doc.draw_kv_strip(&[
+        ("Characteristics", data.form3_characteristics.len().to_string()),
+        ("Passed", passed.to_string()),
+        ("Failed", failed.to_string()),
+        ("Calibration expired", expired.to_string()),
+        ("Not measured", open.to_string()),
+        ("FAI verdict", verdict.to_string()),
+    ]);
 
-    // Form 1 / FAI Sign-Off Block.
     doc.draw_signature_block(&[
         (
             "19. Prepared By (QA / Inspector)",

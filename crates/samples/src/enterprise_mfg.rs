@@ -182,8 +182,8 @@ pub fn build_valve_assy_drawing_pdf_bytes() -> Vec<u8> {
     append_pdf_text(&mut stream, "F2", 9.0, 558.0, 424.0, "DIA 36.00 +/-0.02 mm CTQ");
 
     // Dimension #3: Surface finish callout on spool land.
-    stream.push_str("330 354 m 448 410 l 510 410 l S\n");
-    append_pdf_text(&mut stream, "F2", 9.0, 444.0, 416.0, "Ra 0.8 um FINISH");
+    stream.push_str("330 354 m 432 410 l 510 410 l S\n");
+    append_pdf_text(&mut stream, "F2", 9.0, 432.0, 416.0, "Ra 0.8 um FINISH");
 
     // Inspection balloon markers (1, 2, 3) aligned with seeded DrawingBalloonRow coordinates.
     stream.push_str("0.78 0.14 0.16 RG\n0.78 0.14 0.16 rg\n1.1 w\n");

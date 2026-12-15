@@ -180,8 +180,9 @@ pub fn render_shop_floor_traveler_pdf(
     }
 
     let time_sum = work_order.time_summary(routing);
+    let steps = routing.operations.len();
     let mut mes_card = vec![
-        format!("Routing ID: {} ({} steps)", routing.id, routing.operations.len()),
+        format!("{} · {steps} {}", routing.id, if steps == 1 { "step" } else { "steps" }),
         format!(
             "Target Setup: {} min · Target Run: {} min (Total: {} min)",
             format_fixed(time_sum.planned_setup_minutes, 1),

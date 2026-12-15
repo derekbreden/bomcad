@@ -349,7 +349,7 @@ fn inspection_sheet(
     })?)
 }
 
-fn unmeasured(check: &DrawingCheck) -> As9102Characteristic {
+fn unmeasured(check: &DrawingCheck, drawing: Option<&TenantFileRow>) -> As9102Characteristic {
     let b = &check.balloon;
     let ch = check.characteristic.as_ref();
     As9102Characteristic {
@@ -366,7 +366,15 @@ fn unmeasured(check: &DrawingCheck) -> As9102Characteristic {
         gauge_description: None,
         calibration_expiry: None,
         non_conformance_number: None,
-        notes: Some(check.filename.clone()),
+        notes: drawing_reference(check, drawing),
+    }
+}
+
+fn drawing_reference(check: &DrawingCheck, drawing: Option<&TenantFileRow>) -> Option<String> {
+    if drawing.is_some_and(|f| f.file_id == check.balloon.file_id) {
+        None
+    } else {
+        Some(check.filename.clone())
     }
 }
 
@@ -378,6 +386,7 @@ fn build_hydrated_fai_doc(
     qe: &QualityEngine,
     sheet: &InspectionSheet,
 ) -> DocsResult<As9102FaiDoc> {
+    let drawing = part_drawing(db, company, ctx);
     let inspections = &sheet.inspections;
     let mut used_balloon_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -403,7 +412,7 @@ fn build_hydrated_fai_doc(
                         format!("#{}", balloon.balloon_no),
                         format!("Page {}", balloon.page),
                         balloon.label.clone(),
-                        Some(check.filename.clone()),
+                        drawing_reference(check, drawing.as_ref()),
                     )
                 } else {
                     (
@@ -456,7 +465,7 @@ fn build_hydrated_fai_doc(
 
     characteristics.extend(sheet.drawing.iter()
         .filter(|c| !used_balloon_ids.contains(&c.balloon.id))
-        .map(unmeasured));
+        .map(|check| unmeasured(check, drawing.as_ref())));
 
     let special_processes: Vec<As9102SpecialProcessRecord> = ctx
         .outside_processes
@@ -471,7 +480,6 @@ fn build_hydrated_fai_doc(
         .collect();
 
     let inspector = resolve_actor_id_label_opt(caller, &latest.inspector_id);
-    let drawing = part_drawing(db, company, ctx);
     Ok(As9102FaiDoc {
         branding: ctx.branding.clone(),
         customer: ctx.customer.clone(),
