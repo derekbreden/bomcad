@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bomcad · First customers</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f7f5;color:#172f35;font:16px/1.45 system-ui}
+main{max-width:1150px;margin:auto;padding:32px}
+header,nav,.between{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header{border-bottom:1px solid #ccd7d5;padding-bottom:18px}
+a{color:#00685f;text-underline-offset:4px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(24px,3vw,34px);letter-spacing:-.035em}
+h2{font-size:16px}
+button,select,input,textarea{font:inherit;color:inherit;border:1px solid #c1cfca;border-radius:6px;background:white;padding:8px 12px;min-width:0;max-width:100%}
+button{cursor:pointer}
+select{font-weight:600}
+button:hover,select:hover{border-color:#00685f}
+button[aria-pressed=true]{background:#00685f;color:white;border-color:transparent}
+nav{justify-content:flex-start;margin:24px 0 16px}
+small,label,.muted{color:#47626a;font-size:14px}
+section{border:1px solid #d4ded9;border-radius:14px;overflow:hidden;background:white}
+.lead{padding:26px;background:#e1f3ed}
+#headline{font-size:clamp(24px,3vw,36px);letter-spacing:-.035em;font-weight:650;line-height:1.17;max-width:700px;margin:8px 0}
+.steps{display:grid;grid-template-columns:repeat(3,1fr)}
+.steps div{padding:22px;border-right:1px solid #d4ded9}
+.steps p{margin:8px 0 14px}
+.steps div:last-child{border:0}
+.record{margin-top:20px;padding:22px}
+.grid{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin:14px 0}
+.grid input,textarea{display:block;margin-top:5px;width:100%}
+textarea{resize:vertical}
+#saved{font-size:14px;color:#00685f}
+@media(max-width:800px){main{padding:15px}.steps,.grid{grid-template-columns:1fr 1fr}.steps div{grid-column:1/-1;border-bottom:1px solid #d4ded9}.record,.lead,.steps div{padding:16px}}
+</style>
+<main>
+<header><h1>First customers</h1><a href="inbox.html">Private conversations ↗</a></header>
+<nav><select id="job" aria-label="Customer task"></select>
+<button id="a" aria-pressed="true">Ad A</button><button id="b" aria-pressed="false">Ad B</button>
+<small id="position"></small></nav>
+<section>
+<div class="lead">
+<div class="between"><small id="phrase"></small><strong>Draft · Search</strong></div>
+<p id="headline"></p>
+<p>Try the sample in your browser. Free on your computer or team server. Private hosting by invitation.</p>
+</div>
+<div class="steps">
+<div><h2>1 &nbsp; First useful result</h2><p id="result"></p>
+<a id="landing">Landing page ↗</a> &nbsp; <a id="trial">Try it ↗</a></div>
+<div><h2>2 &nbsp; Their own company</h2><p id="invitation"></p>
+<a id="own">Start options ↗</a></div>
+<div><h2>3 &nbsp; A week later</h2><p id="follow"></p>
+<a href="inbox.html">Check for a request ↗</a></div>
+</div>
+</section>
+<section class="record">
+<div class="between"><h2>Observations</h2><button id="export">Export all records</button></div>
+<form id="notes">
+<div class="grid">
+<label>First visit<input type="date" name="date"></label>
+<label>Spend ($)<input type="number" name="cost" min="0" step=".01"></label>
+<label>Visits<input type="number" name="visits" min="0"></label>
+<label>First result<input type="number" name="results" min="0"></label>
+<label>Own company<input type="number" name="company" min="0"></label>
+<label>Hosted<input type="number" name="hosted" min="0"></label>
+<label>Week two<input type="number" name="returned" min="0"></label>
+<label>Requests<input type="number" name="asked" min="0"></label>
+<label>Paying<input type="number" name="paid" min="0"></label>
+</div>
+<label>Where did people stop? What did they ask us to change?
+<textarea rows="2" name="learning" placeholder="Leave names and private details in the original conversation."></textarea></label>
+</form>
+<div class="between"><small>Manual totals for this ad. Leave unknown counts blank. No visitor tracking.</small><span role="status" id="saved"></span></div>
+</section>
+</main>
+<script>
+const campaigns=/*campaigns*/[];
+const get=id=>document.getElementById(id);
+const choices=get('job'),notes=get('notes'),saved=get('saved');
+const key='bomcad.experiments';
+let variant=0,records={},storage=true;
+try{records=JSON.parse(localStorage.getItem(key)||'{}')}catch{storage=false}
+for(const c of campaigns) choices.add(new Option(c.studio+'  /  '+c.name,c.key));
+function current(){return choices.value+'-'+(variant?'B':'A')}
+function show(){
+  const c=campaigns[choices.selectedIndex];
+  get('a').ariaPressed=String(!variant);
+  get('b').ariaPressed=String(Boolean(variant));
+  get('position').textContent=campaigns.length+' tasks · '+(campaigns.length*2)+' invitations';
+  get('phrase').textContent='Search  /  '+c.phrase;
+  get('headline').textContent=c.ads[variant];
+  for(const id of ['result','follow'])get(id).textContent=c[id];
+  for(const id of ['landing','trial','own']){
+    const link=get(id);
+    link.href=c[id];link.target='_blank';link.rel='noreferrer';
+  }
+  get('invitation').textContent='Open in '+c.name+'. If they choose hosting at $20 per company per month, verify “Hosted Bomcad · '+c.subject+'” opens the same task.';
+  const data=records[current()];
+  for(const input of notes.elements)input.value=data?.[input.name]??'';
+  saved.textContent=!storage?'Storage unavailable. Export before leaving.':data?'Saved in this browser':'No observations yet';
+}
+choices.onchange=()=>{variant=0;show()};
+get('a').onclick=()=>{variant=0;show()};
+get('b').onclick=()=>{variant=1;show()};
+notes.onsubmit=e=>e.preventDefault();
+notes.oninput=()=>{
+  if(!notes.checkValidity()){saved.textContent='Check the figures before saving.';return}
+  records[current()]=Object.fromEntries(new FormData(notes));
+  try{localStorage.setItem(key,JSON.stringify(records));saved.textContent='Saved in this browser'}
+  catch{storage=false;saved.textContent='Export before leaving.'}
+};
+get('export').onclick=()=>{
+  const link=document.createElement('a');
+  link.download='bomcad-experiments.json';
+  link.href=URL.createObjectURL(new Blob([JSON.stringify({campaigns,records},null,2)],{type:'application/json'}));
+  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+show();
+</script>
+</html>

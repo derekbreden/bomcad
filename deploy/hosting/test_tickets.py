@@ -18,7 +18,7 @@ class Support(unittest.TestCase):
             db = desk.connect(root)
             self.addCleanup(db.close)
             desk.add_company(db, DOMAIN, OWNER)
-            number = desk.receive(db, note(sender=OWNER))
+            number = desk.receive(db, note(sender=OWNER, subject="修理" * 97))
             self.assertEqual(number, desk.receive(db, note(sender=OWNER)))
             binary = os.environ["BOMCAD_BIN"]
             with tickets.board(db, root, binary) as owner:
@@ -28,6 +28,7 @@ class Support(unittest.TestCase):
                     self.assertEqual(len(pairs), 1)
                     ticket = pairs[0][1]
                     self.assertEqual(ticket["key"], "SUP-1")
+                    self.assertEqual(ticket["title"], "修理" * 40)
                     self.assertEqual(ticket["status"], status)
                     detail = owner.request(tickets.ISSUES + "/SUP-1")
                     for text in ("Private record", OWNER, "order@example.org", "#access="):

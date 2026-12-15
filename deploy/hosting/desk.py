@@ -19,6 +19,7 @@ import time
 from urllib.parse import quote
 from urllib.request import urlopen
 
+import experiments
 from billing import billing, stripe
 from workspace import STARTS, start_name, start_query
 
@@ -332,6 +333,7 @@ def render(db, root, sample=False):
                            open_count=open_count, company_count=len(companies),
                            threads="".join(cards) or "<p>No requests recorded yet.</p>",
                            companies="".join(servers) or "<p>No companies registered yet.</p>")
+    experiments.render(root)
     path = root / "inbox.html"
     temp = root / ".render"
     temp.write_text(html)

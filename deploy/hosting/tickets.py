@@ -104,7 +104,8 @@ def sync(db, owner):
         token = sha256(row["message_id"].encode()).hexdigest()
         ticket = known.get(token)
         if not ticket:
-            title = " ".join(row["subject"].split()) or "Customer question"
+            subject = " ".join(row["subject"].split()).encode("utf-8")
+            title = subject[:240].decode("utf-8", "ignore") or "Customer question"
             ticket = owner.request(ISSUES, dict(project_key="SUP", title=title,
                 description=f"Private inbox · Request #{row['id']}", labels=["inbox"],
                 custom_fields={"conversation": token}))["issue"]

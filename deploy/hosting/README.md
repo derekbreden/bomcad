@@ -24,6 +24,11 @@ the agreed job there. A person writing from the app can choose to include the st
 screen and version. After replying in the thread, run `python3 desk.py reply 1` with
 the request number. None of the register commands send mail.
 
+The private register's First customers page pairs each proposed search with two
+invitations, a working sample and a specific return visit. Record totals by hand for
+each invitation. The numbers stay in this browser. Export all records for a separate
+copy. Keep names and verbatim customer reports in the original conversation.
+
 ## Run our support board
 
 On the operator Mac run `python3 desk.py tickets --binary /path/to/bomcad --open` with

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import billing
 import desk
+import experiments
 import local_server
 import package
 import rehearse
@@ -88,6 +89,16 @@ class Hosting(unittest.TestCase):
 
     def charge(self, action):
         return billing.billing(self.db, DOMAIN, action, self.api)
+
+    def test_experiments_retain_the_requested_task(self):
+        page = experiments.render(self.root).read_text()
+        for key, slug, _, a, b, *_ in experiments.EXPERIMENTS:
+            with self.subTest(job=key):
+                self.assertTrue(a and b and a != b)
+                self.assertIn(f"https://bomcad.com/{slug}/", page)
+                self.assertIn(f"https://bomcad.com/try/{workspace.start_query(key)}#", page)
+                self.assertEqual(desk.studio_id(workspace.start_name(key)), key)
+        self.assertNotIn("/*campaigns*/", page)
 
     def test_inbox(self):
         item = desk.receive(self.db, note())
