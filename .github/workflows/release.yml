@@ -92,7 +92,7 @@ jobs:
           set -euo pipefail
           npm --prefix step ci --omit=dev
 
-      - name: Sign standalone macOS server binary (when Apple Developer ID secrets are configured)
+      - name: Sign and notarize standalone macOS server binary (when Apple Developer ID secrets are configured)
         id: macos_server_sign
         if: runner.os == 'macOS'
         shell: bash
@@ -100,6 +100,9 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/bomcad"
@@ -130,7 +133,31 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" \
             "$bin"
           codesign --verify --strict --verbose=2 "$bin"
-          echo "status=signed" >> "$GITHUB_OUTPUT"
+
+          if [ -z "${APPLE_ID}" ] || [ -z "${APPLE_PASSWORD}" ] || [ -z "${APPLE_TEAM_ID}" ]; then
+            echo "status=signed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # A bare executable cannot be stapled; macOS finds its ticket online the first time it runs.
+          zip="$RUNNER_TEMP/bomcad-server-notarize.zip"
+          ditto -c -k --keepParent "$bin" "$zip"
+          result="$(xcrun notarytool submit "$zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait --output-format json)"
+          echo "$result"
+          status="$(printf '%s' "$result" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))')"
+          if [ "$status" != "Accepted" ]; then
+            id="$(printf '%s' "$result" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))')"
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            fi
+            echo "::error::Apple notarization of the macOS server binary ended with status '${status}'."
+            exit 1
+          fi
+          echo "status=signed-and-notarized" >> "$GITHUB_OUTPUT"
 
       - name: Validate Windows Azure Artifact Signing secrets
         id: win_server_sign
@@ -631,18 +658,16 @@ jobs:
           set -euo pipefail
           out_dir="dist-release"
           bundle_dir="desktop/tauri/src-tauri/target/release/bundle"
+          version="$(node -p "require('./desktop/tauri/src-tauri/tauri.conf.json').version")"
           mkdir -p "$out_dir"
 
+          # Installers keep one name across releases, so a link to the latest release never changes.
           if [ "${{ runner.os }}" = "macOS" ]; then
-            cp "$bundle_dir"/dmg/*.dmg "$out_dir"/
-            for app in "$bundle_dir"/macos/*.app; do
-              app_name="$(basename "$app" .app)"
-              ditto -c -k --sequesterRsrc --keepParent "$app" "$out_dir/${app_name}-${{ matrix.target }}.app.zip"
-            done
+            cp "$bundle_dir/dmg/Bomcad_${version}_aarch64.dmg" "$out_dir/Bomcad-mac.dmg"
             sign_status="${MACOS_SIGN_STATUS:-unsigned}"
           elif [ "${{ runner.os }}" = "Windows" ]; then
-            cp "$bundle_dir"/msi/*.msi "$out_dir"/
-            cp "$bundle_dir"/nsis/*-setup.exe "$out_dir"/
+            cp "$bundle_dir/nsis/Bomcad_${version}_x64-setup.exe" "$out_dir/Bomcad-windows-setup.exe"
+            cp "$bundle_dir/msi/Bomcad_${version}_x64_en-US.msi" "$out_dir/Bomcad-windows.msi"
             sign_status="${WIN_SIGN_STATUS:-unsigned}"
           fi
 
@@ -741,7 +766,7 @@ jobs:
 
   publish-docker:
     name: Publish Multi-Arch Docker Image
-    needs: build-docker
+    needs: [build-desktop, build-server, build-docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -846,53 +871,44 @@ jobs:
             echo "| Windows Server Binary (\`windows-x86_64\`) | **${win_srv}** |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$mac_desktop" = "signed-and-notarized" ]; then
-            mac_note="Signed and notarized with Apple Developer ID."
-          elif [ "$mac_desktop" = "signed" ]; then
-            mac_note="Signed with Apple Developer ID (notarization not enabled on this run)."
-          else
-            mac_note="Unsigned build: on first launch, right-click **Bomcad** → **Open** → **Open**, or **System Settings → Privacy & Security → Open Anyway**."
+          # Only a download that macOS or Windows would stop needs a word about opening it.
+          first_open=""
+          if [ "$mac_desktop" != "signed-and-notarized" ]; then
+            first_open="${first_open}
+          The first time you open Bomcad on a Mac, macOS stops it. Open **System Settings → Privacy & Security** and click **Open Anyway**."
           fi
-
-          if [ "$win_desktop" = "signed" ]; then
-            win_note="Signed with Azure Artifact Signing (Authenticode)."
-          else
-            win_note="Unsigned build: on Windows SmartScreen, click **More info** → **Run anyway**."
+          if [ "$win_desktop" != "signed" ]; then
+            first_open="${first_open}
+          If Windows SmartScreen stops the installer, click **More info**, then **Run anyway**."
           fi
 
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          raw="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/deploy"
           cat > release-body.md <<EOF
-          ## Desktop Installers (Local-First · MIT Open Source)
+          ## Bomcad on your computer
 
-          Every business workspace stays privately on your computer in its own open \`workspace.sqlite\` file — zero monthly subscription or cloud lock-in.
+          - **Mac** with Apple silicon: \`Bomcad-mac.dmg\`. Open it and drag Bomcad to Applications.
+          - **Windows**, 64-bit: \`Bomcad-windows-setup.exe\` installs Bomcad for you. \`Bomcad-windows.msi\` installs it for everyone on the PC and asks for an administrator.
+          ${first_open}
 
-          - **Mac (Apple Silicon — M1/M2/M3/M4):** Download \`Bomcad_*_aarch64.dmg\`, open it, and drag **Bomcad** to **Applications**. *(${mac_note})*
-          - **Windows (64-bit):** Download \`Bomcad_*_x64-setup.exe\` (recommended) or \`Bomcad_*_x64_en-US.msi\` and double-click to install. *(${win_note})*
+          ## Bomcad for a team
 
-          ## Self-Hosted Team Server — Docker + Caddy Automatic HTTPS
-
-          Multi-arch image (\`linux/amd64\`, \`linux/arm64\`): \`${image}\` (also tagged \`:latest\`).
+          A team server gives everyone the same companies in their browser, over HTTPS. On a server with Docker:
 
           \`\`\`sh
-          cd deploy && cp .env.example .env
-          # Set BOMCAD_DOMAIN=erp.yourcompany.com in .env
+          mkdir bomcad-server && cd bomcad-server
+          for f in docker-compose.yml Caddyfile .env.example; do
+            curl -fsSLO "${raw}/\$f"
+          done
+          cp .env.example .env
           docker compose up -d
           \`\`\`
 
-          ## Standalone Prebuilt Server Archives (No Rust or Git Required)
+          Before the last line, set \`BOMCAD_DOMAIN\` in \`.env\` to the address your team will open. The image is \`${image}\`, for \`linux/amd64\` and \`linux/arm64\`.
 
-          Each archive bundles the \`bomcad\` server binary (with the web app embedded) and replaceable LGPL-2.1 \`step/\` assets:
+          To run the server without Docker, behind your own proxy, take the one for your machine: \`bomcad-server-linux-x86_64.tar.gz\`, \`bomcad-server-linux-aarch64.tar.gz\`, \`bomcad-server-macos-aarch64.tar.gz\`, \`bomcad-server-macos-x86_64.tar.gz\` or \`bomcad-server-windows-x86_64.zip\`. The [team server guide](https://bomcad.com/reference/team-server/) has the commands.
 
-          - \`bomcad-server-macos-aarch64.tar.gz\`
-          - \`bomcad-server-macos-x86_64.tar.gz\`
-          - \`bomcad-server-linux-x86_64.tar.gz\`
-          - \`bomcad-server-linux-aarch64.tar.gz\`
-          - \`bomcad-server-windows-x86_64.zip\`
-          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release files
-
-          **Code signing status for this release:** macOS desktop \`${mac_desktop}\` · Windows desktop \`${win_desktop}\` · macOS server \`${mac_arm_srv}\` / \`${mac_x64_srv}\` · Windows server \`${win_srv}\`.
-
-          ---
+          \`SHA256SUMS.txt\` lists the SHA-256 checksum of every file.
           EOF
 
       - name: Create GitHub Release and attach all assets

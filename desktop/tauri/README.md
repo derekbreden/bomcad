@@ -54,6 +54,6 @@ Configured in `src-tauri/tauri.conf.json`:
 
 Automated installers are built by [`.github/workflows/release.yml`](../../.github/workflows/release.yml):
 
-- **Tag releases (`git tag v2.0.0 && git push origin v2.0.0`):** Builds macOS (`.dmg`, `.app.zip`) and Windows (`.msi`, `-setup.exe`) installers in parallel and publishes them to the GitHub Release via `softprops/action-gh-release@v2`.
-- **Manual builds (`workflow_dispatch`):** Runs the same matrix and uploads installers as downloadable workflow artifacts via `actions/upload-artifact@v4`.
-- **Code signing:** Optional `APPLE_SIGNING_IDENTITY` / notarization and Windows signing environment variables are documented in `.github/workflows/release.yml` so repository signing secrets can be enabled without restructuring the workflow.
+- **Tag releases (`git tag v2.1.0 && git push origin v2.1.0`, matching the version in `tauri.conf.json`):** Builds the macOS and Windows installers in parallel and publishes them to the GitHub Release under names that stay the same from release to release: `Bomcad-mac.dmg`, `Bomcad-windows-setup.exe` and `Bomcad-windows.msi`. Nothing is published unless every installer, server archive and Docker image built.
+- **Manual builds (`workflow_dispatch`):** Runs the same matrix, signing included, and uploads the installers as workflow artifacts via `actions/upload-artifact@v4`.
+- **Code signing:** The macOS app and `.dmg` are signed with Apple Developer ID and notarized; the Windows installers are signed with Azure Artifact Signing. The secrets each needs are listed in `.github/workflows/release.yml`.
