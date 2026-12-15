@@ -77,9 +77,9 @@ nobody chose for them.
 Five checks, and all five are needed. A count says where to look; a reader says whether it is right.
 
 **The cold journey** is the main one: [journey.md](journey.md). Readers who know nothing about
-Bomcad each become one person from [personas.md](personas.md), land on bomcad.com, decide whether to
-download, start Bomcad from nothing and try to do that person's work without a guide. It passes when
-every reader downloads, does their own work unguided, finds nothing written for someone else and
+Bomcad each become one person from [personas.md](personas.md) and land on bomcad.com. Each decides
+whether to try it in a browser, download the app or leave. It passes when every reader chooses to
+stay, does their own work without a guide, finds nothing written for someone else and
 calls it ecstatic, and new readers given nothing from the last report agree.
 
 **The copy read.** Hand a reader every word a person can meet, on the site and in the app, its

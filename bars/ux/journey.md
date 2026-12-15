@@ -18,13 +18,14 @@ the builders: not a session, not a history, not a model family.
 The reader takes it in order, as the person, and writes down what they think at each step before
 taking the next.
 
-1. **Arriving.** Someone mentioned Bomcad to you. Open the site on the device you would use. Within
-   thirty seconds: what is it, and is it for you? Then decide whether to download it or close the
-   tab, and say why, quoting the page. A closed tab ends the journey, and that is the verdict.
-2. **Getting in.** Read the site's directions for getting Bomcad and choose what you would
-   download. The Bomcad you were given stands in for the one you would install. Get from its first
-   screen to the start of your own work without a guide, and note every moment you did not know
-   what to do next.
+1. **Arriving.** Someone mentioned Bomcad to you. Open the site on the device you would use. In
+   thirty seconds, what do you think it is? Is there a reason you’d stay? Decide whether to try it
+   in your browser, download it or leave. Quote what made up your mind. If you leave, that’s the end
+   of the journey and your verdict stands.
+2. **Getting in.** Follow the path you chose. If you choose a download, say which one. The second
+   address stands in for the app you would install. If you start in the browser and later move to
+   the app, say what you expect to find there before you open it. Note when you don’t know what to
+   do next.
 3. **Your work.** Do what people come to you for, as your definition says, in a company like yours:
    start your own, or open the sample most like it. Go where you would go: the drawers and menus, the
    printout you would hand someone, the file you would send your accountant or your supplier, the
@@ -34,7 +35,8 @@ taking the next.
 
 ## The report
 
-1. **Site decision:** download, or close the tab, with the words on the page that decided it.
+1. **Site decision.** Did you try it in your browser, download it or leave? What on the page
+   decided it? If you changed your mind, when and why?
 2. **Verdict:** not ready, frustrating, usable but rough, solid or ecstatic, in two sentences.
 3. **Biggest complaint:** a headline of one to three words, a short blurb, then a little more detail.
 4. **Where I got stuck:** each moment, with its screenshot.
@@ -48,7 +50,7 @@ taking the next.
 
 ## Passing
 
-- Every reader downloads.
+- Every reader chooses to continue in the browser or download the app.
 - Every reader reaches their own work without a guide and does what their definition says people
   come to them for.
 - "Written for someone else" comes back empty from every reader.
@@ -66,6 +68,8 @@ tree's site:
 ```sh
 python3 -m http.server 8000 -d docs
 ```
+
+Start each reader in a clean browser profile. Keep the same profile when that reader returns.
 
 **A Bomcad never opened.** The current build on an empty folder, with nothing on its path that an
 installed app would not have. Hand the reader the sign-in address it prints: it opens the same first

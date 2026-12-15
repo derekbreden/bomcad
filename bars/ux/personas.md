@@ -52,3 +52,52 @@ way.
    - JIRA
    - SolidWorks
    - SolidWorks PDM
+
+## Ray
+
+- Self-employed electrician
+- You call Ray when
+  - The lights go out in half the kitchen
+  - You’re thinking of putting a workshop in the garage and want to know what it would cost
+- Most familiar with the calendar on his phone, text messages and a pad of carbon copies in the van
+
+## Jo
+
+- Runs a neighborhood bicycle shop with one part-time employee
+- You come to Jo when
+  - You need a tube that fits an old bike and want to know if it’s worth driving across town
+  - You want to return a light someone bought you as a gift
+- Most familiar with Square and a shared spreadsheet
+
+## Max
+
+- Builds model trains on weekends
+- You ask Max when
+  - You’ve lost a coupler and the manufacturer stopped making it years ago
+  - You want to put a curve in the track and aren’t sure the long cars will clear the tunnel
+- Most familiar with a set of calipers, Tinkercad and PrusaSlicer
+
+## Nia
+
+- Leads a small software team
+- You go to Nia when
+  - Two customers report the same problem and you want to know whether someone’s already looking at it
+  - A teammate is out sick and you need to decide what can still go out on Friday
+- Most familiar with GitHub, Linear and Slack
+
+## Ruth
+
+- Independent bookkeeper for several local businesses
+- You call Ruth when
+  - The bank says you have more money than you thought and you want to know why
+  - Your accountant wants last quarter’s records and your receipts are in three different places
+- Most familiar with QuickBooks Online, Excel and her clients’ bank websites
+
+## Mateo
+
+- Owns a window cleaning company with three crews
+- You call Mateo when
+  - You need the storefront done before the restaurant opens
+  - Yesterday’s rain washed out a whole morning of appointments
+  - You’re looking at a bill and don’t remember anyone coming that week
+- Most familiar with Jobber, Google Calendar and the crew group text
