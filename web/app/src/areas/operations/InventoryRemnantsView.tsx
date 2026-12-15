@@ -768,7 +768,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const caps = useCapabilities();
   const canPostStock = !inBrowserSample && (!isLiveServerConnected || caps.can_post_stock);
   const canCount = liveAuthenticated && canPostStock && !caps.is_agent;
-  const canAddItem = canCount && (caps.can_edit_engineering_master || caps.is_admin);
+  const canAddItem = inBrowserSample || (canCount && (caps.can_edit_engineering_master || caps.is_admin));
   const [counting, setCounting] = useState<CountItem | "new" | null>(null);
   const canApprovePo = !inBrowserSample && (!isLiveServerConnected || caps.can_approve_po || caps.can_manage_procurement);
   const canCreateDraftPo = !inBrowserSample && (!isLiveServerConnected ||
@@ -1076,6 +1076,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   // Live queries
   const itemsQuery = useQuery({
     queryKey: ["master", activeTenant, "items"],
+    gcTime: inBrowserSample ? Infinity : undefined,
     queryFn: () => bomcadApi.listMaster<ItemRecord>(activeTenant, "items", { include_archived: false }),
     enabled: liveAuthenticated && (subtab === "shelf" || subtab === "purchasing" || subtab === "movements"),
     retry: false,
@@ -1083,6 +1084,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const stockQuery = useQuery({
     queryKey: ["ledger-stock", activeTenant],
+    gcTime: inBrowserSample ? Infinity : undefined,
     queryFn: () => bomcadApi.getStockLedger(activeTenant, { company: activeCompany }),
     enabled:
       liveAuthenticated &&
@@ -1167,6 +1169,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
 
   const multiPlantStockQuery = useQuery({
     queryKey: ["ops-multi-plant-stock", activeTenant, activeCompany],
+    gcTime: inBrowserSample ? Infinity : undefined,
     queryFn: () => bomcadApi.getMultiPlantStock(activeTenant),
     enabled: liveAuthenticated && subtab === "shelf",
     retry: false,
@@ -1180,7 +1183,8 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   });
 
   const movementsQuery = useQuery({
-    queryKey: ["ledger-movements", activeTenant, mvtPartFilter],
+    queryKey: ["ledger-movements", activeTenant, inBrowserSample ? "" : mvtPartFilter],
+    gcTime: inBrowserSample ? Infinity : undefined,
     queryFn: () =>
       bomcadApi.getLedgerMovements(activeTenant, {
         company: activeCompany,
@@ -1949,7 +1953,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
     });
   };
 
+  const countedParts = useMemo(() => new Set(inBrowserSample
+    ? movementsQuery.data?.movements.map((movement) => movement.part_id) : []), [movementsQuery.data]);
   const movementsList = useMemo<StockMovementDto[]>(() => {
+    if (inBrowserSample) {
+      const filter = mvtPartFilter.toLowerCase().trim();
+      return (movementsQuery.data?.movements ?? []).filter((entry) => entry.part_id.toLowerCase().includes(filter));
+    }
     if (isLiveServerConnected) {
       return movementsQuery.data?.movements ?? [];
     }
@@ -1994,7 +2004,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         reversed: false,
       },
     ];
-  }, [movementsQuery.data, isLiveServerConnected]);
+  }, [movementsQuery.data, isLiveServerConnected, mvtPartFilter]);
 
   // Live HANA special stock rows when connected; sample data offline
   const mmbeRows = useMemo<HanaSpecialStockRow[]>(() => {
@@ -3593,6 +3603,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
   const firstItem = !shelfRows.length && canAddItem && !shelfLoading && !itemsQuery.isError && !stockQuery.isError;
   const countItem = counting && counting !== "new" ? counting : undefined;
   const countPlants = availableShelfPlants.length ? availableShelfPlants : [defaultPlantId];
+  const stockedPlants = new Set(countItem?.positions.map((p) => p.plant));
   const countForm = (first: boolean) => (
     <InventoryCount
       key={activeTenant}
@@ -3601,7 +3612,9 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
       currency={companyCurrency}
       units={UNIT_OPTIONS}
       plants={countPlants}
-      initialPlant={shelfPlantFilter || (countPlants.length === 1 ? countPlants[0] : "")}
+      plantNames={new Map(plantsList.map((p) => [p.plant_id, p.name]))}
+      initialPlant={shelfPlantFilter || (countPlants.length === 1 ? countPlants[0]
+        : stockedPlants.size === 1 ? countItem?.positions[0].plant ?? "" : "")}
       item={countItem}
       ids={new Set(shelfRows.flatMap((row) => [row.partId.toLowerCase(), row.sku.toLowerCase()]))}
       load={async (plant, part_id) => {
@@ -3614,13 +3627,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         setCounting(null);
         setSelectedId(id);
         setShelfFilter("all");
-        setShelfSearch("");
-        if (!countItem) void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
-        void invalidateInventoryQueries();
+        setShelfSearch(inBrowserSample ? id : "");
+        if (!inBrowserSample) {
+          if (!countItem) void queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] });
+          void invalidateInventoryQueries();
+        }
         pushToast({
           tone: "ok",
           title: changed ? `${name} · ${qty} ${unit} at ${location}` : "Count matches the shelf",
-          detail: changed ? "Inventory updated." : "No stock moved.",
+          detail: changed ? inBrowserSample ? "Sample updated for this visit." : "Inventory updated." : "No stock moved.",
         });
       }}
     />
@@ -3680,7 +3695,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         <div className="page-actions" style={{ flexWrap: "wrap" }}>
           {subtab === "shelf" && shelfRows.length > 0 && (
             <>
-              {canAddItem && <button type="button" className="btn" data-testid="shelf-add-item"
+              {canAddItem && <button type="button" className={inBrowserSample ? "btn btn-primary" : "btn"} data-testid="shelf-add-item"
                 onClick={() => setCounting("new")}><Plus size={13} />Add item</button>}
               {canPostStock && (
                 <button
@@ -3794,13 +3809,13 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
         </div>
       </div>
 
-      {!inBrowserSample && (<div
+      <div
         className="subtabs"
         role="tablist"
         aria-label={section === "purchasing" ? "Purchasing sections" : "Inventory sections"}
       >
         {SECTION_TABS[section]
-          .filter((tab) => tab !== "hana-mmbe" || profileConfig.showHanaTabs)
+          .filter((tab) => inBrowserSample ? tab === "shelf" || tab === "movements" : tab !== "hana-mmbe" || profileConfig.showHanaTabs)
           .map((tab) => {
             const spec = {
               shelf: { icon: <Boxes size={13} />, label: "Stock on Shelf", count: 0, warn: false },
@@ -3841,11 +3856,11 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               </button>
             );
           })}
-      </div>)}
+      </div>
 
       {subtab === "shelf" && (
         <div data-testid="inv-shelf-panel" style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}>
-          {counting && (countItem ? canCount : canAddItem) && countForm(false)}
+          {counting && (countItem ? canCount || countedParts.has(countItem.partId) : canAddItem) && countForm(false)}
           {firstItem ? countForm(true) : shelfRows.length === 0 ? (
             <div className="ops-empty">
               {shelfLoading ? <p className="ops-empty-text">Loading parts and stock…</p> : (
@@ -3966,7 +3981,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
                         testId: `shelf-receive-${row.partId}`,
                         onClick: () => openQuickMovementModal("receive", row),
                       };
-                      const secondary: RowActionItem | undefined = canCount
+                      const secondary: RowActionItem | undefined = canCount || countedParts.has(row.partId)
                         ? {
                             label: "Count",
                             testId: `shelf-count-${row.partId}`,
@@ -5161,7 +5176,7 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
               />
               <span className="badge badge-neutral mono">{movementsList.length} movements</span>
             </div>
-            <button
+            {!inBrowserSample && <button
               type="button"
               className="btn"
               onClick={() => void movementsQuery.refetch()}
@@ -5169,12 +5184,15 @@ export function InventoryRemnantsView({ section }: { section: InventorySection }
             >
               <RefreshCw size={12} />
               <span>Refresh</span>
-            </button>
+            </button>}
           </div>
 
           {movementsList.length === 0 ? (
             <div className="card-body" style={{ color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
-              {isLiveServerConnected && movementsQuery.isLoading
+              {inBrowserSample ? <button type="button" className="btn" onClick={() => {
+                setSubtab("shelf");
+                setCounting("new");
+              }}>Add your first item</button> : isLiveServerConnected && movementsQuery.isLoading
                 ? "Loading stock movement history…"
                 : "No stock movements recorded yet. Post a movement, receive a purchase order, or issue materials to a work order to build the audit trail."}
             </div>

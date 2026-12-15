@@ -85,6 +85,8 @@ impl ApiSchema for PostMovementBody {
                 ("storage_location", String::schema(r), false),
                 ("part_id", String::schema(r), false),
                 ("qty", String::schema(r), false),
+                ("expected_on_hand", String::schema(r), false),
+                ("expected_reserved", String::schema(r), false),
                 ("unit", String::schema(r), false),
                 ("posting_date", String::schema(r), false),
                 ("bucket", JsonValue::schema(r), false),

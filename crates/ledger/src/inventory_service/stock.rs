@@ -79,6 +79,10 @@ pub struct PostMovementBody {
     pub part_id: Option<String>,
     #[serde(default)]
     pub qty: Option<String>,
+    #[serde(default)]
+    pub expected_on_hand: Option<String>,
+    #[serde(default)]
+    pub expected_reserved: Option<String>,
     #[serde(default = "default_unit_ea")]
     pub unit: String,
     #[serde(default)]
@@ -557,6 +561,13 @@ pub fn post_movement(
     enforce_write(caller, &company, Some(&plant), Permission::PostStock)?;
 
     let mvt_type = parse_movement_type(&req.movement_type)?;
+    if (req.expected_on_hand.is_some() || req.expected_reserved.is_some())
+        && (mvt_type != MovementType::CycleCountAdjustment || req.expected_on_hand.is_none())
+    {
+        return Err(LedgerServiceError::Validation(
+            "A balance check requires a stock count and the previous quantity on hand.".into(),
+        ));
+    }
     let posting_date = parse_date_opt(req.posting_date.as_deref(), "posting_date")?
         .unwrap_or_else(|| Utc::now().date_naive());
 
@@ -821,7 +832,27 @@ pub fn post_movement(
     };
 
     let policy = build_tenant_ledger_policy(db, &company, "ledger-service")?;
-    let res = LedgerService::post_movement(db, caller.actor, &policy, movement)?;
+    let res = if let Some(observed) = req.expected_on_hand.as_deref() {
+        LedgerService::post_observed_count(
+            db,
+            caller.actor,
+            &policy,
+            movement,
+            parse_decimal_req(observed, "expected_on_hand")?,
+            req.expected_reserved
+                .as_deref()
+                .map(|r| parse_decimal_req(r, "expected_reserved"))
+                .transpose()?,
+        )?
+        .ok_or_else(|| {
+            LedgerServiceError::Conflict(
+                "Stock changed while you were counting. Check the latest balance and count again."
+                    .into(),
+            )
+        })?
+    } else {
+        LedgerService::post_movement(db, caller.actor, &policy, movement)?
+    };
 
     let mut order_synced = false;
     if let Some(ref oid) = linked_order_id {

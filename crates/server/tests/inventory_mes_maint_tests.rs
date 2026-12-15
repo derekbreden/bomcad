@@ -852,3 +852,61 @@ async fn end_to_end_ledger_remnants_transfers_wms_mes_and_maintenance() {
         "expected at least 258 OpenAPI operations, got {op_count}"
     );
 }
+
+#[tokio::test]
+async fn counted_stock_matches_only_the_selected_location_and_lot_and_rejects_a_stale_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let booted = boot_local_workspace(&ServerConfig::local(dir.path(), 3480)).unwrap();
+    let auth = format!("Bearer {}", booted.loopback_token);
+    let router = build_router(booted.app);
+    let call =
+        |method, path, body| send_json(&router, json_req(method, path, Some(&auth), None, body));
+    let (status, _, response) = call(
+        Method::POST,
+        "/api/tenants",
+        Some(json!({
+            "slug": "garage", "legal_name": "Garage", "company_code": "US01",
+            "business_profile": "enterprise_mfg", "currency": "USD"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let post = |lot: &str, qty: &str, on_hand: &str, reserved: &str| {
+        call(
+            Method::POST,
+            "/api/tenants/garage/ledger/movements",
+            Some(json!({
+                "company": "US01", "plant": "P100", "storage_location": "Blue crate",
+                "part_id": "M8", "lot_id": lot, "unit": "ea", "unit_cost": "0.25",
+                "movement_type": if qty.starts_with('-') { "702" } else { "701" },
+                "qty": qty, "expected_on_hand": on_hand, "expected_reserved": reserved
+            })),
+        )
+    };
+    for lot in ["A", "B"] {
+        let (status, _, response) = post(lot, "45", "0", "0").await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+    }
+    let (status, _, response) = post("A", "-5", "45.00", "0").await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    for (on_hand, reserved) in [("45", "0"), ("40", "3"), ("90", "0")] {
+        let (status, _, response) = post("A", "-5", on_hand, reserved).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert!(response.to_string().contains("Stock changed"));
+    }
+    let (status, _, response) = call(
+        Method::GET,
+        "/api/tenants/garage/ledger/stock?plant=P100&part_id=M8",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let rows = response["data"]["positions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (lot, expected) in [("A", "40"), ("B", "45")] {
+        let row = rows.iter().find(|p| p["lot_id"] == lot).unwrap();
+        assert_eq!(row["on_hand"], expected);
+    }
+    let (_, _, history) = call(Method::GET, "/api/tenants/garage/ledger/movements", None).await;
+    assert_eq!(history["data"]["count"], 3);
+}

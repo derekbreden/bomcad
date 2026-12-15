@@ -317,15 +317,8 @@ impl LedgerService {
         stock_event_id_override: Option<EventId>,
         journal_event_id_override: Option<EventId>,
     ) -> ErpResult<PreparedMovement> {
-        let stock_aggregate_id = movement.part_id.as_str().to_string();
-        let stock_expected_version = store
-            .query(&EventFilter {
-                aggregate_type: Some("stock".to_string()),
-                aggregate_id: Some(stock_aggregate_id.clone()),
-                ..Default::default()
-            })?
-            .len() as u64;
-        let ledger = StockLedger::project(store, &movement.company)?;
+        let (ledger, stock_aggregate_id, stock_expected_version) =
+            Self::movement_snapshot(store, &movement)?;
         Self::prepare_movement_on_ledger(
             store,
             &ledger,
@@ -338,6 +331,78 @@ impl LedgerService {
             stock_expected_version,
             &[],
         )
+    }
+
+    fn movement_snapshot(
+        store: &dyn EventStore,
+        movement: &MovementRequest,
+    ) -> ErpResult<(StockLedger, String, u64)> {
+        // Read the stream version before projection so an intervening write invalidates the count.
+        let stock_aggregate_id = movement.part_id.as_str().to_string();
+        let stock_expected_version = store
+            .query(&EventFilter {
+                aggregate_type: Some("stock".to_string()),
+                aggregate_id: Some(stock_aggregate_id.clone()),
+                ..Default::default()
+            })?
+            .len() as u64;
+        let ledger = StockLedger::project(store, &movement.company)?;
+        Ok((ledger, stock_aggregate_id, stock_expected_version))
+    }
+
+    /// None means the observed shelf balance no longer matches the selected stock.
+    pub(crate) fn post_observed_count(
+        store: &dyn EventStore,
+        actor: &Actor,
+        policy: &LedgerPolicy,
+        movement: MovementRequest,
+        expected_on_hand: Decimal,
+        expected_reserved: Option<Decimal>,
+    ) -> ErpResult<Option<PostMovementResult>> {
+        Authorizer::check(
+            actor,
+            Permission::PostStock,
+            &movement.company,
+            Some(&movement.plant),
+        )?;
+        let (ledger, part, version) = Self::movement_snapshot(store, &movement)?;
+        let key = StockKey::new(
+            movement.company.clone(),
+            movement.plant.clone(),
+            movement.storage_location.clone(),
+            movement.part_id.clone(),
+            movement.bucket.clone(),
+            movement.lot_id.clone(),
+            movement.serial_no.clone(),
+        );
+        let (on_hand, reserved) = ledger
+            .position(&key)
+            .map(|p| (p.on_hand, p.reserved))
+            .unwrap_or_default();
+        if on_hand != expected_on_hand || expected_reserved.is_some_and(|r| r != reserved) {
+            return Ok(None);
+        }
+        let prepared = Self::prepare_movement_on_ledger(
+            store,
+            &ledger,
+            actor,
+            policy,
+            movement,
+            None,
+            None,
+            part,
+            version,
+            &[],
+        )?;
+        match Self::commit_movement(store, prepared, true) {
+            Ok(result) => Ok(Some(result)),
+            Err(ErpError::ConcurrencyConflict { aggregate, .. })
+                if aggregate.starts_with("stock:") =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1046,12 +1111,24 @@ impl LedgerService {
             );
         }
 
-        let mut prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
+        let prepared = Self::prepare_movement_with_ids(store, actor, policy, movement, None, None)?;
+        Self::commit_movement(store, prepared, false)
+    }
+
+    fn commit_movement(
+        store: &dyn EventStore,
+        mut prepared: PreparedMovement,
+        check_stock: bool,
+    ) -> ErpResult<PostMovementResult> {
         let appended = append_with_unique_journal_ids(
             store,
             &mut prepared.events,
             prepared.journal_entry.as_mut(),
             "JE",
+            check_stock.then_some((
+                prepared.stock_aggregate_id.as_str(),
+                prepared.stock_expected_version,
+            )),
         )?;
         let stock_events = appended
             .iter()
@@ -1424,6 +1501,7 @@ impl LedgerService {
             &mut batch,
             journal_entry.as_mut(),
             "JE",
+            None,
         )?;
         let stock_events = appended
             .iter()
@@ -1749,6 +1827,7 @@ impl LedgerService {
             &mut batch,
             primary_rev_je.as_mut(),
             "JE-REV",
+            None,
         )?;
         let stock_events = appended
             .iter()
@@ -2805,6 +2884,7 @@ impl LedgerService {
             &mut batch,
             Some(&mut recv_je),
             "JE",
+            None,
         )?;
         let stock_events = appended
             .iter()
@@ -6043,31 +6123,23 @@ fn append_with_unique_journal_ids(
     events: &mut [EventEnvelope],
     mut primary_je: Option<&mut JournalEntry>,
     prefix: &str,
+    stock: Option<(&str, u64)>,
 ) -> ErpResult<Vec<EventEnvelope>> {
     let journal_indices: Vec<usize> = events
         .iter()
         .enumerate()
         .filter_map(|(i, ev)| (ev.aggregate_type == "journal").then_some(i))
         .collect();
-    if journal_indices.is_empty() {
-        return store.append(events);
-    }
-
     const MAX_ATTEMPTS: usize = 128;
     for attempt in 0..MAX_ATTEMPTS {
-        let res = if journal_indices.len() == 1 {
-            let je_id = events[journal_indices[0]].aggregate_id.clone();
-            store.append_expected("journal", &je_id, 0, events)
-        } else {
-            let ids: Vec<String> = journal_indices
-                .iter()
-                .map(|&i| events[i].aggregate_id.clone())
-                .collect();
-            let expected: Vec<(&str, &str, u64)> =
-                ids.iter().map(|id| ("journal", id.as_str(), 0)).collect();
-            store.append_expected_all(&expected, events)
-        };
-
+        let mut expected = Vec::with_capacity(journal_indices.len() + 1);
+        if let Some((part, version)) = stock {
+            expected.push(("stock", part, version));
+        }
+        for &idx in &journal_indices {
+            expected.push(("journal", events[idx].aggregate_id.as_str(), 0));
+        }
+        let res = store.append_expected_all(&expected, events);
         match res {
             Ok(appended) => return Ok(appended),
             Err(ErpError::ConcurrencyConflict { aggregate, .. })
@@ -6465,6 +6537,40 @@ mod special_stock_tests {
         )
         .unwrap();
         assert_eq!(gr2027.journal_entry.as_ref().unwrap().id, "JE-2027-0001");
+    }
+
+    #[test]
+    fn count_commit_rejects_stock_added_after_preparation_without_posting_a_journal() {
+        let store = InMemoryEventStore::new();
+        let actor = Actor::system_admin("stock-counter");
+        let policy = LedgerPolicy::new(Currency::USD);
+        let date = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let receipt = || {
+            MovementRequest::goods_receipt_po(
+                "US01",
+                "P100",
+                "A",
+                "M8",
+                Qty::each(5),
+                Decimal::ONE,
+                date,
+                "RECEIPT",
+            )
+        };
+        LedgerService::post_movement(&store, &actor, &policy, receipt()).unwrap();
+        let count =
+            MovementRequest::cycle_count("US01", "P100", "A", "M8", Qty::each(-1), date, "COUNT");
+        let prepared =
+            LedgerService::prepare_movement_with_ids(&store, &actor, &policy, count, None, None)
+                .unwrap();
+        LedgerService::post_movement(&store, &actor, &policy, receipt()).unwrap();
+        let before = store.latest_seq().unwrap();
+        let result = LedgerService::commit_movement(&store, prepared, true);
+        assert!(matches!(
+            result,
+            Err(ErpError::ConcurrencyConflict { aggregate, .. }) if aggregate == "stock:M8"
+        ));
+        assert_eq!(store.latest_seq().unwrap(), before);
     }
 
     #[test]

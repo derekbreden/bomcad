@@ -3202,6 +3202,7 @@ components:
         - ncr
         - capa
         - work_order
+        - service_visit
         - sales_order
         - purchase_order
         - customer
@@ -3726,6 +3727,10 @@ components:
         dest_plant:
           type: string
         dest_storage_location:
+          type: string
+        expected_on_hand:
+          type: string
+        expected_reserved:
           type: string
         fx_rate:
           type: string
@@ -5822,6 +5827,7 @@ components:
       type: object
     WorkflowPreset:
       enum:
+        - service
         - standard
         - engineering_quality
         - customer_escalation

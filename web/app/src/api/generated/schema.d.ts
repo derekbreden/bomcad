@@ -6325,7 +6325,7 @@ export type components = {
             sales_order_id: string;
         };
         /** @enum {string} */
-        LinkedEntityKind: "part" | "eco" | "ncr" | "capa" | "work_order" | "sales_order" | "purchase_order" | "customer" | "drawing" | "cad_file" | "journal_entry" | "url";
+        LinkedEntityKind: "part" | "eco" | "ncr" | "capa" | "work_order" | "service_visit" | "sales_order" | "purchase_order" | "customer" | "drawing" | "cad_file" | "journal_entry" | "url";
         LinkTarget: {
             /** @constant */
             kind: "issue";
@@ -6553,6 +6553,8 @@ export type components = {
             dest_inventory_class?: string;
             dest_plant?: string;
             dest_storage_location?: string;
+            expected_on_hand?: string;
+            expected_reserved?: string;
             fx_rate?: string;
             lot_id?: string;
             movement_type: string;
@@ -7402,7 +7404,7 @@ export type components = {
             transitions: components["schemas"]["WorkflowTransition"][];
         };
         /** @enum {string} */
-        WorkflowPreset: "standard" | "engineering_quality" | "customer_escalation";
+        WorkflowPreset: "service" | "standard" | "engineering_quality" | "customer_escalation";
         WorkflowStatus: {
             category: components["schemas"]["StatusCategory"];
             is_initial?: boolean;

@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { bomcadApi, formatApiError } from "../../api/client";
+import { inBrowserSample } from "../../lib/browserSample";
+import type { ItemKind } from "../../types/domain";
+import { recordSampleCount } from "./InventorySample";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatMoney, todayIsoDate } from "../../lib/format";
 import type { StockPositionRow } from "./InventoryRemnantsView";
@@ -19,6 +22,7 @@ interface CountProps {
   company: string;
   currency: string;
   plants: string[];
+  plantNames: Map<string, string>;
   initialPlant: string;
   units: readonly string[];
   item?: CountItem;
@@ -54,12 +58,12 @@ function countable(positions: StockPositionRow[], plant: string) {
   return positions.filter((p) => p.plant === plant && p.bucket === "Unrestricted");
 }
 
-export function InventoryCount({ tenant, company, currency, item, ids, plants, initialPlant, units, onClose, onSaved, load }: CountProps) {
+export function InventoryCount({ tenant, company, currency, item, ids, plants, plantNames, initialPlant, units, onClose, onSaved, load }: CountProps) {
   const client = useQueryClient();
   const [name, setName] = useState(item?.name ?? "");
   const [code, setCode] = useState<string>();
   const [unit, setUnit] = useState(item?.unit ?? "ea");
-  const [kind, setKind] = useState("purchased");
+  const [kind, setKind] = useState<ItemKind>("purchased");
   const [count, setCount] = useState("");
   const [plant, setPlant] = useState(initialPlant);
   const [positions, setPositions] = useState(item?.positions ?? []);
@@ -84,8 +88,9 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, i
   const difference = countDifference(count.trim(), onHand);
   const gain = Number(difference) > 0;
   const price = cost ?? (item && Number(item.unitCost) > 0 ? item.unitCost : "");
-  const needsValue = !item || (gain && !(Number(selected?.unitCost) > 0));
-  const duplicate = !item && !created && ids.has(part.toLowerCase());
+  const opening = !item && !created;
+  const needsValue = opening || (gain && !(Number(selected?.unitCost) > 0));
+  const duplicate = opening && ids.has(part.toLowerCase());
   const sameLocation = (p: StockPositionRow) => p.storageLocation.toLowerCase() === location.toLowerCase()
     && p.lotId.toLowerCase() === lotId.toLowerCase() && !p.serialNo;
   const conflict = selection === "new" && locations.some(sameLocation);
@@ -93,7 +98,7 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, i
   const excluded = positions.filter((p) => p.plant === plant && p.bucket !== "Unrestricted" && Number(p.onHand) > 0);
   const valid = !duplicate && !conflict && !tooFew && name.trim() && part && plant && location && selection && difference
     && (!needsValue || /^\d+(\.\d{1,6})?$/.test(price.trim()))
-    && (item || gain) && (!serialNo || count === "0" || count === "1");
+    && (!opening || gain) && (!serialNo || count === "0" || count === "1");
 
   const resetCount = (key: string) => {
     setSelection(key);
@@ -104,44 +109,60 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, i
     setError("");
   };
 
+  const balanceChanged = async () => {
+    const latest = await load(plant, part);
+    const fresh = countable(latest, plant);
+    const current = selected
+      ? fresh.find((p) => p.storageLocation === location && p.lotId === lotId && p.serialNo === serialNo)
+      : fresh.find(sameLocation);
+    if (current?.onHand === selected?.onHand && current?.reserved === selected?.reserved) return false;
+    setPositions([...positions.filter((p) => p.plant !== plant), ...latest]);
+    resetCount(current?.id ?? (fresh.length ? "" : "new"));
+    setError("The stock changed while you were counting. Check the new balance and enter the count again.");
+    return true;
+  };
+
   const save = async () => {
     if (!valid || busy) return;
     setBusy(true);
     setError("");
     let catalogSaved = created;
+    const newItem = opening ? {
+      id: part, company, sku: part, name: name.trim(), base_unit: unit, kind,
+      standard_unit_cost_6dp: price.trim(), default_sell_price: "0.00",
+    } : undefined;
+    const reason = `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`;
     try {
-      const latest = await load(plant, part);
-      const fresh = countable(latest, plant);
-      const current = selected
-        ? fresh.find((p) => p.storageLocation === location && p.lotId === lotId && p.serialNo === serialNo)
-        : fresh.find(sameLocation);
-      if (current?.onHand !== selected?.onHand || current?.reserved !== selected?.reserved) {
-        setPositions([...positions.filter((p) => p.plant !== plant), ...latest]);
-        resetCount(current?.id ?? (fresh.length ? "" : "new"));
-        setError("The stock changed while you were counting. Check the new balance and enter the count again.");
-        return;
-      }
-      if (!item && !catalogSaved) {
-        await bomcadApi.createMaster(tenant, "items", {
-          id: part, company, sku: part, name: name.trim(), base_unit: unit, kind,
-          standard_unit_cost_6dp: price.trim(), default_sell_price: "0.00",
+      if (inBrowserSample) {
+        if (difference !== "0") recordSampleCount(client, {
+          tenant, company, currency, name: name.trim(), part, plant, location, lot: lotId, unit,
+          price: needsValue ? price.trim() : selected?.unitCost ?? price.trim(),
+          quantity: count.trim(), difference, reason, newItem,
         });
-        catalogSaved = true;
-        setCreated(true);
-        await client.invalidateQueries({ queryKey: ["master", tenant, "items"], refetchType: "none" });
-        await client.invalidateQueries({ queryKey: ["master-items-sales", tenant] });
-      }
-      if (difference !== "0") {
-        await bomcadApi.postStockMovement(tenant, {
-          movement_type: gain ? "701" : "702", company, plant, part_id: part, storage_location: location,
-          lot_id: lotId || undefined, serial_no: serialNo || undefined, unit, qty: difference,
-          unit_cost: needsValue && gain ? price.trim() : undefined, posting_date: todayIsoDate(),
-          reference: "COUNT", reason: `Counted ${count.trim()} ${unit} at ${location} · previous balance ${onHand}`,
-        });
+      } else {
+        if (await balanceChanged()) return;
+        if (newItem) {
+          await bomcadApi.createMaster(tenant, "items", newItem);
+          catalogSaved = true;
+          setCreated(true);
+          await client.invalidateQueries({ queryKey: ["master", tenant, "items"], refetchType: "none" });
+          await client.invalidateQueries({ queryKey: ["master-items-sales", tenant] });
+        }
+        if (difference !== "0") {
+          await bomcadApi.postStockMovement(tenant, {
+            movement_type: gain ? "701" : "702", company, plant, part_id: part, storage_location: location,
+            lot_id: lotId || undefined, serial_no: serialNo || undefined, unit, qty: difference,
+            expected_on_hand: onHand, expected_reserved: selected?.reserved ?? "0",
+            unit_cost: needsValue && gain ? price.trim() : undefined, posting_date: todayIsoDate(),
+            reference: "COUNT", reason,
+          });
+        }
       }
       onSaved(part, name.trim(), location, count.trim(), unit, difference !== "0");
     } catch (err) {
-      setError((catalogSaved ? "Item saved. Count unconfirmed. " : "") + formatApiError(err).message);
+      const failure = formatApiError(err);
+      if (failure.status === 409 && (item || catalogSaved) && await balanceChanged().catch(() => false)) return;
+      setError((catalogSaved ? "Item saved. Count unconfirmed. " : "") + failure.message);
     } finally {
       setBusy(false);
     }
@@ -170,10 +191,12 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, i
         {plants.length > 1 && <label className="field">Plant
           <select className="select" value={plant} onChange={(e) => {
             setPlant(e.target.value);
-            resetCount(countable(positions, e.target.value).length ? "" : "new");
+            if (item) resetCount(countable(positions, e.target.value).length ? "" : "new");
           }}>
             <option value="">Choose a plant</option>
-            {plants.map((id) => <option key={id}>{id}</option>)}
+            {plants.map((id) => <option key={id} value={id}>
+              {plantNames.get(id) ? `${plantNames.get(id)} (${id})` : id}
+            </option>)}
           </select>
         </label>}
         {excluded.length > 0 && <div className="cell-muted">
@@ -214,24 +237,24 @@ export function InventoryCount({ tenant, company, currency, item, ids, plants, i
               onChange={(e) => setCost(e.target.value)} pattern="[0-9]+([.][0-9]{1,6})?" />
           </label>
           {!item && <label className="field">Item type
-            <select className="select" disabled={created} value={kind} onChange={(e) => setKind(e.target.value)}>
+            <select className="select" disabled={created} value={kind} onChange={(e) => setKind(e.target.value as ItemKind)}>
               <option value="purchased">Purchased</option>
               <option value="manufactured">Manufactured</option>
             </select>
           </label>}
         </div>}
       </fieldset>
-      {!item && difference === "0" && <p role="alert">Enter the opening quantity you have on the shelf.</p>}
-      {difference && selection && !conflict && (item || gain) && <div className="count-summary" aria-live="polite">
-        <span>{item ? "Change on shelf" : "Opening value"}</span>
-        <strong>{item ? difference === "0" ? "No change" : `${gain ? "+" : ""}${difference} ${unit}`
+      {opening && difference === "0" && <p role="alert">Enter the opening quantity you have on the shelf.</p>}
+      {difference && selection && !conflict && (!opening || gain) && <div className="count-summary" aria-live="polite">
+        <span>{opening ? "Opening value" : "Change on shelf"}</span>
+        <strong>{!opening ? difference === "0" ? "No change" : `${gain ? "+" : ""}${difference} ${unit}`
           : price && Number.isFinite(Number(price)) ? formatMoney(Number(difference) * Number(price), currency) : "—"}</strong>
       </div>}
       {error && <p role="alert">{error}</p>}
       <div className="count-actions">
         {onClose && <button type="button" className="btn" disabled={busy} onClick={close}>{created ? "Close" : "Cancel"}</button>}
         <button className="btn btn-primary" type="submit" disabled={busy || !valid} data-testid="save-inventory-count">
-          {busy ? "Checking stock…" : !item && !created ? "Add item and count" : difference === "0" ? "Check balance" : "Save count"}
+          {busy ? "Checking stock…" : opening ? "Add item and count" : difference === "0" ? "Check balance" : "Save count"}
         </button>
       </div>
     </form>

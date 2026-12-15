@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { bomcadApi } from "../../api/client";
+import { bomcadApi, BomcadApiError } from "../../api/client";
 import { jsonResp, renderLive } from "../../test/liveView";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { countDifference } from "./InventoryCount";
@@ -60,6 +60,7 @@ it("shows the first item immediately and retries a failed opening count without 
   expect(items).toMatchObject([{ id: "M8-HEX-BOLTS", data: { name: "M8 hex bolts", standard_unit_cost_6dp: "0.25" } }]);
   expect(movements[0]).toMatchObject({
     movement_type: "701", part_id: "M8-HEX-BOLTS", qty: "45", storage_location: "Blue crate", unit_cost: "0.25",
+    expected_on_hand: "0", expected_reserved: "0",
   });
 });
 
@@ -85,7 +86,10 @@ it("finds a shelf by location and subtracts from physical stock for that plant a
   expect(screen.getByText("-5 ea")).toBeVisible();
   save();
   await waitFor(() => expect(movements).toHaveLength(1));
-  expect(movements[0]).toMatchObject({ plant: "P1", lot_id: "B", qty: "-5", movement_type: "702", storage_location: "Blue crate" });
+  expect(movements[0]).toMatchObject({
+    plant: "P1", lot_id: "B", qty: "-5", movement_type: "702", storage_location: "Blue crate",
+    expected_on_hand: "45", expected_reserved: "10",
+  });
   expect(movements[0]).not.toHaveProperty("unit_cost");
 });
 
@@ -102,6 +106,26 @@ it("requires a fresh count after stock changes and skips posting a matching bala
   save();
   await screen.findByText("Count matches the shelf");
   expect(movements).toEqual([]);
+});
+
+it("rechecks a conflict at commit and never retries the original adjustment automatically", async () => {
+  const rows = [{ ...each }];
+  const { movements } = shelf(rows);
+  const post = vi.spyOn(bomcadApi, "postStockMovement").mockImplementationOnce(async () => {
+    rows[0] = { ...each, on_hand: "48", available: "38" };
+    throw new BomcadApiError(409, "CONFLICT", "Stock changed.");
+  });
+  fireEvent.click(await screen.findByTestId("shelf-count-M8"));
+  enter("Quantity counted (ea)", "40");
+  save();
+  expect(await screen.findByRole("alert")).toHaveTextContent("stock changed");
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(screen.getByLabelText("Quantity counted (ea)")).toHaveValue("");
+  expect(screen.getByTestId("save-inventory-count")).toBeDisabled();
+  enter("Quantity counted (ea)", "47");
+  save();
+  await waitFor(() => expect(movements).toHaveLength(1));
+  expect(movements[0]).toMatchObject({ expected_on_hand: "48", expected_reserved: "10", qty: "-1" });
 });
 
 it("keeps viewing stock independent of posting permission", async () => {
