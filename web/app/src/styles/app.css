@@ -4625,7 +4625,8 @@ textarea {
   top: auto;
   bottom: 42px;
   right: 20px;
-  z-index: 80;
+  z-index: 120;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column-reverse;
   gap: 8px;
