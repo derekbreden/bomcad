@@ -935,7 +935,7 @@ impl ShippingAdapter for ShipStationAdapter {
 // 3. White-Label Communications Adapters (Resend Email & Twilio SMS)
 // ============================================================================
 
-/// White-label outbound email request (uses strictly tenant branding, never hardcoded app names).
+/// Outbound email uses the company’s branding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhiteLabelEmailRequest {
     pub from_name: String,

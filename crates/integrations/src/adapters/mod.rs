@@ -1,4 +1,4 @@
-//! External async HTTP adapters for Wave 3 Bomcad integrations:
+//! HTTP adapters for Bomcad integrations.
 //! - [`banking`]: Plaid & Teller live bank feed adapters with credit-card vs depository sign normalization.
 //! - [`payments`]: Stripe Connect, Square Checkout, AutoPay, and 94-character ACH NACHA file generator.
 //! - [`tax`]: Avalara AvaTax, TaxJar, Stripe Tax, and 50-state+DC Economic Nexus tracker.
@@ -349,7 +349,7 @@ pub struct AdapterStatusEntry {
     pub notes: String,
 }
 
-/// Returns the catalog of all supported Wave 3 adapters with readiness evaluated from `env_lookup`
+/// Reports adapter readiness from `env_lookup`
 /// (never exposing any secret, token, key, or host filesystem path).
 pub fn build_adapter_status_catalog<F>(env_present: F) -> Vec<AdapterStatusEntry>
 where

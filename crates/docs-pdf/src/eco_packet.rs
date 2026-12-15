@@ -493,7 +493,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
     if data.routing_deltas.is_empty() {
         draw_eco_notice_strip(&mut doc, "No routing changes.");
     } else {
-        let rt_cols = vec![
+        let routing_columns = vec![
             TableColumn::new("Action", 68.0, Align::Center),
             TableColumn::new("Op Seq", 46.0, Align::Center),
             TableColumn::new("Operation", 122.0, Align::Left),
@@ -501,7 +501,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
             TableColumn::new("Setup / Run (min)", 88.0, Align::Right),
             TableColumn::new("Note", 124.0, Align::Left),
         ];
-        let rt_rows: Vec<TableRow> = data
+        let routing_rows: Vec<TableRow> = data
             .routing_deltas
             .iter()
             .map(|r| {
@@ -528,7 +528,7 @@ pub fn render_eco_release_packet_pdf_with_signers(
                 ])
             })
             .collect();
-        draw_eco_table(&mut doc, &rt_cols, &rt_rows);
+        draw_eco_table(&mut doc, &routing_columns, &routing_rows);
     }
 
     // 3. Manufacturing and supply-chain impact.

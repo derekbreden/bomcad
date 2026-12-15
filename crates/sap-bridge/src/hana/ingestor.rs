@@ -17,7 +17,7 @@
 //!   `FEBKO`/`FEBEP`/`FEBRE`, `REGUH`, `FQM_FLOW`, `CDHDR`/`CDPOS`, `BUT020`, `ADRC`, `TIBAN`,
 //!   `KNVV`, `KNVP`, `FPLA`/`FPLT`, `EBAN`, `PLAF`, `PBIM`/`PBED`, `JEST`, `LQUA`, `EQUI`, `IFLOT`,
 //!   `AFIH`, `QMEL`, `QMFE`, `STAS`, `PLAS`, `CRTX`, `ANLB`, `ANLZ`, `T093`, `T141T`, `UKM_ITEM`)
-//!   with dual `S4_STD` + `BKQ_LEGACY` fallbacks keeping Gate 6 (`BKQ`) 100% green.
+//!   using the `S4_STD` and `BKQ_LEGACY` mappings.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

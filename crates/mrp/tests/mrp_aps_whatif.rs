@@ -863,10 +863,6 @@ fn rt5_p1_05_aps_bottleneck_attribution_and_sub_day_queue_minutes() {
     );
 }
 
-// ============================================================================
-// Wave 8 Pass 2 Permanent Regression Tests
-// ============================================================================
-
 #[test]
 fn rt4_p2_p1_06_fast_mrp_detects_bom_cycle_through_undeclared_part() {
     let cal = BusinessCalendar::standard_mon_fri("US");
@@ -1680,10 +1676,6 @@ fn rt5_p3_p1_02_cross_shift_bottleneck_and_weekend_7d_handoff() {
     assert_eq!(sched2.order_ctps["PLO-WKND"].ctp_date, d(2026, 12, 19));
 }
 
-// ============================================================================
-// Wave 8 Pass 4 Permanent Regression Tests
-// ============================================================================
-
 #[test]
 fn rt5_p4_p0_02_run_mrp_checked_arithmetic_no_panic_on_overflow() {
     use bomcad_erp_core::ErpError;
@@ -2086,10 +2078,6 @@ fn rt5_p6_p1_02_fast_mrp_rejects_overflowing_quantities_costs_scrap_instead_of_p
     let build_res = FastMrpEngine::build(parts, &bad_edge, &[], &[], 30);
     assert!(matches!(build_res, Err(ErpError::Validation(_))));
 }
-
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT5-P7-P1-01, RT5-P7-P1-02)
-// ============================================================================
 
 #[test]
 fn rt5_p7_p1_01_fast_mrp_run_no_wrap_or_panic_and_aligned_input_validation() {

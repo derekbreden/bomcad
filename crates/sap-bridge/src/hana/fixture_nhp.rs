@@ -1,7 +1,7 @@
 //! Production-realistic S/4HANA 2023 test fixture: **Nordhavn Marine Propulsion GmbH & Co. KG (`NHP`)**,
 //! Client `300` (`DE10` EUR / `US10` USD / `NO10` NOK, Non-Calendar Fiscal Year Variant `V3` Apr–Mar,
 //! Group Currency `EUR`, `SAPHANADB.*` schema-qualified tables, strict `DD03L` column names,
-//! all 14 formerly-phantom tables, 30+ real S/4HANA tables, and fail-closed GDPR HR/Security tables).
+//! and restricted access to HR and security tables).
 
 use std::fs;
 use std::path::Path;

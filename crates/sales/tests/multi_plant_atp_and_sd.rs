@@ -1702,7 +1702,7 @@ fn rt1_p4_p0_06_and_p1_06_sales_payment_days_overflow_and_same_ccy_fx_without_fi
     assert!(res.is_ok(), "invoice_sales_order must not panic on i64::MAX payment_days");
     assert!(matches!(res.unwrap(), Err(ErpError::Validation(_))));
 
-    // 3. RT1-P4-P1-06: same-currency (MXN/MXN) invoice with fx_rate_to_functional = 2.50 and finance = None
+    // same-currency (MXN/MXN) invoice with fx_rate_to_functional = 2.50 and finance = None
     // MUST be rejected unconditionally!
     let fx_err = invoice_sales_order(
         &mut so,
@@ -1761,7 +1761,7 @@ fn rt1_p9_p1_01_and_rt3_p9_p0_01_duplicate_so_id_overflow_and_replay_tenant_guar
         wbs_id: None,
     };
 
-    // 1. Subtotal overflow returns ErpError::Validation instead of panicking (RT4-P9-P0-01).
+    // 1. Subtotal overflow returns ErpError::Validation instead of panicking.
     let ovf = SalesOrder::create(
         "SO-OVF",
         us01.clone(),
@@ -1785,7 +1785,7 @@ fn rt1_p9_p1_01_and_rt3_p9_p0_01_duplicate_so_id_overflow_and_replay_tenant_guar
     );
     assert!(matches!(ovf, Err(ErpError::Validation(_))));
 
-    // 2. Duplicate SalesOrder ID in the same company is rejected (RT1-P9-P1-01).
+    // 2. Duplicate SalesOrder ID in the same company is rejected.
     let so = SalesOrder::create(
         "SO-DUP-001",
         us01.clone(),

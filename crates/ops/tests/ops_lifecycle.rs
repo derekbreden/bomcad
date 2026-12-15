@@ -634,10 +634,6 @@ proptest::proptest! {
     }
 }
 
-// ============================================================================
-// Wave 8 Pass 5 Permanent Regression Tests
-// ============================================================================
-
 #[test]
 fn rt5_p5_p0_01_complete_order_is_atomic_on_validation_and_overflow_errors() {
     use bomcad_erp_core::ErpError;
@@ -1405,7 +1401,7 @@ fn rt3_p9_p0_01_and_rt4_p9_p1_16_ops_replay_guards_and_routing_currency_mismatch
         .unwrap();
     assert_eq!(replayed.work_orders()[&wo_id].status, WorkOrderStatus::Planned);
 
-    // RT4-P9-P1-16: Routing::planned_conversion_cost rejects mismatched WorkCenter.currency!
+    // Work centers must quote their rates in the routing currency.
     let mut bad_wc = WorkCenter::new(
         "WC-JPY",
         PlantId::new("US-01"),

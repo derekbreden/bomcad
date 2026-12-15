@@ -1846,10 +1846,6 @@ proptest! {
     }
 }
 
-// ============================================================================
-// Wave 8 Pass 1 Permanent Regression Tests (RT1-P0-02..07, RT1-P1-01/04/05/10)
-// ============================================================================
-
 #[test]
 fn rt1_p0_02_rejects_mismatched_period_vs_posting_date_closed_bypass() {
     let store = InMemoryEventStore::new();
@@ -2709,10 +2705,6 @@ fn rt1_p1_10_consolidate_group_rejects_duplicate_company_codes() {
         .unwrap_err();
     assert!(matches!(err, ErpError::Validation(_)));
 }
-
-// ============================================================================
-// Wave 8 Pass 2 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt1_p2_p0_02_blocks_settled_or_revalued_invoice_reversal_and_reverses_entry_id_spoofing() {
@@ -3872,10 +3864,6 @@ fn rt1_p2_p1_03_same_day_fx_ic_pairs_eliminate_cleanly_and_matched_credit_notes_
     );
 }
 
-// ============================================================================
-// Wave 8 Pass 3 Permanent Regression Tests (RT1-P3-P0-01/02/04, RT1-P3-P1-02/03/04)
-// ============================================================================
-
 #[test]
 fn rt1_p3_p0_01_auto_reversed_and_out_of_order_fx_reval_clearing_never_corrupts_gl() {
     let engine = FinanceEngine::new("rt1-p3-p0-01");
@@ -4729,10 +4717,6 @@ fn rt1_p3_p1_04_per_part_sto_profit_elimination_prevents_cross_part_markup_bleed
         Some(dec("-100.00"))
     );
 }
-
-// ============================================================================
-// Wave 8 Pass 4 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt1_p4_p0_01_atomic_fx_revaluation_with_next_period_settlement() {
@@ -5746,10 +5730,6 @@ fn rt1_p4_p1_04_credit_note_partner_counterparty_isolation_and_symmetric_fx_reva
         assert_eq!(tb.account_debit_minus_credit(accounts::FX_REALIZED_GAIN_LOSS), dec("-50.00"));
     }
 }
-
-// ============================================================================
-// Wave 8 Pass 5 Permanent Regression Tests (RT1-P5-P0-01, RT1-P5-P1-01, RT1-P5-P1-03)
-// ============================================================================
 
 #[test]
 fn rt1_p5_p0_01_cross_period_reversals_of_ic_sto_and_external_cogs_preserve_consolidation() {
@@ -7620,10 +7600,6 @@ fn rt1_p6_p1_02_ias21_cross_period_reversal_standalone_601_and_ic_ar_zero_1395()
     assert_eq!(p2.balance_sheet.current_period_net_income, Decimal::ZERO);
     assert_eq!(p2.balance_sheet.cta_total, dec("20.00"));
 }
-
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT1-P7-P0-01, RT1-P7-P1-01)
-// ============================================================================
 
 #[test]
 fn rt1_p7_p0_01_fx_revaluation_temporal_reversal_paradox_guards() {

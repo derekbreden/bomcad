@@ -310,7 +310,7 @@ pub struct BoundedTaxQuote {
 /// Calculates US destination sales tax via `bomcad-compliance::UsSalesTaxPack` using the vault's
 /// persisted [`TaxProfile`] (nexus states, exemption certs, custom overrides) merged with any
 /// request-level overrides, enforcing state service/product [`TaxableCategory`] rules and
-/// reporting unverified local-option districts explicitly instead of fabricating another city's tax.
+/// reporting local districts whose rates could not be verified.
 pub fn calculate_bounded_us_tax(
     ws: &BooksWorkspace,
     req: impl Into<BoundedUsTaxV2Request>,

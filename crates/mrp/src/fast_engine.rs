@@ -580,8 +580,8 @@ impl FastMrpEngine {
                 continue;
             }
 
-            // Immutable views of previously computed levels (0..level):
-            // Every parent `p` of every part `c` at `level` strictly has `llc[p] < level`!
+            // Parents have a lower low-level code than their children. The current
+            // level can read those completed results while its parts run in parallel.
             let prev_orders = &all_orders;
             let prev_ranges = &order_ranges;
 

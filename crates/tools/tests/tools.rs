@@ -1679,10 +1679,6 @@ fn all_eight_propose_tools_validate_fail_closed_and_stage_into_tenant_db() {
     assert_eq!(rebuilt_rows, rows);
 }
 
-// ============================================================================
-// Wave 3A (BE-W3-B) Round 2 Unified v2 MCP End-to-End Tests
-// ============================================================================
-
 fn test_company_record(code: &str, name: &str) -> bomcad_master::CompanyRecord {
     bomcad_master::CompanyRecord {
         company_code: bomcad_erp_core::CompanyCode::new(code),

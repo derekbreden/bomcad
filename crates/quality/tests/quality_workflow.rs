@@ -735,10 +735,6 @@ fn rt5_p1_06_complete_corrective_action_enforces_rbac_and_persists_across_replay
     assert_eq!(closed.capa.status, CapaStatus::Closed);
 }
 
-// ============================================================================
-// Wave 8 Pass 4 Permanent Regression Tests
-// ============================================================================
-
 #[test]
 fn rt5_p4_p0_01_capa_blocks_cross_company_ncr_hijack_and_persists_before_mutating() {
     use bomcad_erp_core::{Authorizer, ErpError, EventEnvelope, Permission};
@@ -959,10 +955,6 @@ fn rt5_p4_p0_05_open_ncr_rejects_quarantined_value_overflow_without_panic() {
     );
     assert!(store.query(&EventFilter::default()).unwrap().is_empty());
 }
-
-// ============================================================================
-// Wave 8 Pass 5 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt5_p5_p0_04_characteristic_and_coupon_overflow_rejected_without_panic() {

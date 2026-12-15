@@ -3675,7 +3675,7 @@ fn regression_rt4_p9_p0_02_and_p0_03_export_s4_csv_conserves_transfers_and_expor
     let us_p = PlantId::new("US-01");
     let policy = LedgerPolicy::default();
 
-    // 1. RT4-P9-P0-02: Receive 50 EA @ $100 into RAW1, then execute 311 SLOC transfer RAW1 -> FG01.
+    // Receive 50 EA @ $100 into RAW1, then execute 311 SLOC transfer RAW1 -> FG01.
     LedgerService::post_movement(
         &store,
         &actor,
@@ -3709,7 +3709,7 @@ fn regression_rt4_p9_p0_02_and_p0_03_export_s4_csv_conserves_transfers_and_expor
     )
     .expect("post 311 transfer");
 
-    // 2. RT4-P9-P0-03: Also post a stock receipt + reversal (creating both stock.reversed and journal.reversed)
+    // Also post a stock receipt + reversal (creating both stock.reversed and journal.reversed)
     //    plus a standalone journal entry + FinanceEngine::reverse_journal.
     let gr_to_rev = LedgerService::post_movement(
         &store,
@@ -5259,11 +5259,6 @@ fn regression_rt4_p9_p1_12_strict_ic_matching_uom_conversion_and_scoped_bom_cad_
             && l.matched
     }));
 }
-
-
-// ============================================================================
-// RT4-P10 P0 & P1 Regression Tests (14 Findings)
-// ============================================================================
 
 #[test]
 fn regression_rt4_p10_p0_04_acdoca_fiscal_year_keying_and_mixed_budat() {
@@ -7846,11 +7841,11 @@ fn regression_rt4_p10_p1_13_grir_mr8m_reversals_foc_511_and_mr21_revaluations() 
     let mut pls = BTreeMap::new();
     pls.insert(us_p, us01);
     let reimp = exported.to_extract(ErpOrigin::SapS4Hana, cos, pls).unwrap();
-    let rt_audit = run_shadow_audit(&SapLandscapeSnapshot::new("P1-13-RT-AUD", as_of).with_s4(reimp));
+    let reimport_audit = run_shadow_audit(&SapLandscapeSnapshot::new("P1-13-RT-AUD", as_of).with_s4(reimp));
     assert!(
-        rt_audit.anomalies.is_empty(),
+        reimport_audit.anomalies.is_empty(),
         "MR21 revaluation CSV round-trip must produce 0 anomalies: {:?}",
-        rt_audit.anomalies
+        reimport_audit.anomalies
     );
 }
 

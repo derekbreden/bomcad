@@ -7025,7 +7025,7 @@ TOTAL,,,,,,,0.00,
             Decimal::from_str("102577.15").unwrap()
         );
         assert_eq!(report.trial_balance_debits, report.trial_balance_credits);
-        // Must NEVER synthesize a bogus `-SPLIT-` account!
+        // QuickBooks uses `-SPLIT-` as a marker for multiple accounts.
         assert!(
             !report
                 .trial_balance_lines

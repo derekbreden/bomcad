@@ -1328,10 +1328,6 @@ proptest! {
     }
 }
 
-// ============================================================================
-// Wave 8 Pass 1 Permanent Regression Tests (RT1-P1-02, RT1-P1-03)
-// ============================================================================
-
 #[test]
 fn rt1_p1_02_landed_cost_largest_remainder_never_produces_negative_shares() {
     let targets: Vec<LandedCostTargetLine> = (1..=5)
@@ -1732,10 +1728,6 @@ fn rt1_p1_03_gr_ir_clears_exact_zero_across_fx_partial_rounding_qty_tol_and_bloc
     assert_eq!(net_fn_acct(&[&gr_qty_je, inv_qty_je], accounts::GR_IR_CLEARING), Decimal::ZERO);
     assert_eq!(net_fn_acct(&[&gr_qty_je, inv_qty_je], accounts::PURCHASE_PRICE_VARIANCE), d("5.00"));
 }
-
-// ============================================================================
-// Wave 8 Pass 2 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt1_p2_p0_04_closed_period_and_same_currency_fx_guards_in_po_and_match3() {
@@ -2408,10 +2400,6 @@ fn rt4_p2_p0_02_match3_abs_amount_caps_quantity_overbill_ppv() {
     }
 }
 
-// ============================================================================
-// Wave 8 Pass 3 Permanent Regression Tests (RT1-P3-P0-05, RT1-P3-P1-01, RT5-P3-P0-03)
-// ============================================================================
-
 #[test]
 fn rt1_p3_p0_05_landed_cost_large_charge_and_weights_never_panic() {
     let targets = vec![
@@ -2665,10 +2653,6 @@ fn rt5_p3_p0_03_sourcing_order_qty_and_rank_reject_decimal_overflow_without_pani
         Err(bomcad_erp_core::ErpError::Validation(_))
     ));
 }
-
-// ============================================================================
-// Wave 8 Pass 4 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt1_p4_p0_05_and_rt5_p4_p0_04_rfq_compare_convert_and_match3_checked_arithmetic_and_dates() {
@@ -3180,10 +3164,8 @@ fn rt1_p5_p0_02_and_rt5_p5_p0_03_po_draft_total_and_receive_goods_overflow_and_a
     assert_eq!(po_fx.status, PoStatus::Approved);
     assert!(po_fx.receipts.is_empty());
 
-    // 5) RT1-P5-P0-02 atomicity: each individual line fits in EUR and in USD at override FX=2
-    // (2.5e28 * 2 = 5e28 < Decimal::MAX), but summing both lines in JournalEntry::validate_balanced()
-    // overflows functional debits (10e28 > Decimal::MAX). MUST fail BEFORE store.append so zero
-    // orphaned `po.received` events corrupt the store!
+    // Each conversion fits, but their sum overflows. No receipt can be
+    // written without its balanced journal entry.
     let quarter_plus = d("25000000000000000000000000000"); // 2.5e28
     let mut po_atomic = PurchaseOrder::draft(
         "PO-GR-ATOMIC",

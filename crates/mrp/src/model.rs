@@ -1191,7 +1191,7 @@ impl SupplyRef {
 }
 
 /// Generalized FIFO pegging link supporting `InitialStock`, `ScheduledReceipt` (PO/WO/PR/STO),
-/// and `PlannedOrder` supply documents, preserving [`PeggingLink`] fields unchanged (R9).
+/// and `PlannedOrder` supply documents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupplyPeggingLink {
     pub supply_ref: SupplyRef,

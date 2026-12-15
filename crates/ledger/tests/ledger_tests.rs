@@ -2177,10 +2177,6 @@ proptest! {
     }
 }
 
-// ============================================================================
-// Wave 8 Pass 1 Permanent Regression Tests (RT1-P0-01, RT1-P0-03, RT1-P1-06/07)
-// ============================================================================
-
 #[test]
 fn rt1_p0_01_ledger_enforces_closed_and_soft_closed_period_locks() {
     use bomcad_erp_core::{EventEnvelope, EventStore, FiscalPeriod, PeriodStatus, Role};
@@ -2536,10 +2532,6 @@ fn rt1_p1_07_cross_uom_decimal_drift_drains_cleanly() {
         assert!(pos.layers.is_empty(), "no 1e-28 dust layer should remain");
     }
 }
-
-// ============================================================================
-// Wave 8 Pass 2 Permanent Regression Tests
-// ============================================================================
 
 #[test]
 fn rt1_p2_p0_01_plant_scoped_rbac_on_sto_receive_and_reverse_movement() {
@@ -4128,10 +4120,6 @@ fn rt1_p6_p0_03_reverse_261_after_101_wo_and_601_rejected_wip_non_negative() {
         assert!(matches!(closed_err, ErpError::ClosedPeriod { .. }));
     }
 }
-
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT1-P7-P0-02, RT1-P7-P1-02)
-// ============================================================================
 
 #[test]
 fn rt1_p7_p0_02_temporal_reversal_paradox_blocked_for_stock_mr21_reservations_and_serials() {

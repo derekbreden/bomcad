@@ -2264,11 +2264,6 @@ fn test_sap_repair_copilot_cross_currency_price_alignment_and_reverse_counterpar
     assert_eq!(ver.after_report.anomalies[0].code, "IC-CURRENCY-MISMATCH");
 }
 
-// ============================================================================
-// Wave 8 Regression Tests: RT4-P0-06, RT4-P0-07, RT4-P0-08, RT4-P0-09,
-//                          RT4-P0-10, RT4-P1-01
-// ============================================================================
-
 #[test]
 fn rt4_p0_06_cfdi_multibyte_utf8_fecha_no_panic() {
     let store = InMemoryEventStore::new();
@@ -3266,7 +3261,7 @@ fn rt4_p2_p1_04_post_ap_invoice_multi_company_shared_po_and_rejects_missing_po()
     assert_eq!(us_replayed.status, bomcad_procure::PoStatus::Invoiced);
     assert_eq!(de_replayed.status, bomcad_procure::PoStatus::Draft);
 
-    // 2. Missing / forged PO bypass regression (RT-4 stub removal):
+    // A missing or forged purchase order cannot support this proposal.
     //    If a PostApInvoice proposal targets a PO that does NOT exist in EventStore,
     //    execute MUST fail with ErpError::NotFound and post ZERO GL journals!
     let empty_store = InMemoryEventStore::new();
@@ -4405,7 +4400,7 @@ fn regression_rt4_p3_p0_02_and_p1_04_invoice_vendor_spoof_and_sap_repair_scoping
         other => panic!("expected BlockInvoiceException for blank tax ID, got {other:?}"),
     }
 
-    // 3. RT4-P3-P1-04 & RT3-P3-P0-02: run_sap_repair_from_anomalies scopes anomalies & rescue legs
+    // run_sap_repair_from_anomalies scopes anomalies & rescue legs
     //    BEFORE proposing so scoped actors never leak foreign stock or abort with partial writes!
     let snap = SapLandscapeSnapshot::new("SCOPED-REPAIR-TEST", d(2026, 4, 15));
     let anomalies = vec![
@@ -5333,7 +5328,7 @@ fn regression_rt4_p6_p1_01_post_ap_invoice_blocks_spoofed_preview_and_embedded_i
         ],
     };
 
-    // (A) Exact attack from RT4-P6-P1-01: benign $10 preview/summary hiding $10,000 embedded VendorInvoice.
+    // The displayed $10 total disagrees with the embedded $10,000 vendor invoice.
     let exfil_vi = bomcad_procure::VendorInvoice {
         invoice_id: "INV-EXFIL".into(),
         company: us01.clone(),
@@ -5563,10 +5558,6 @@ fn regression_rt4_p6_p1_04_sap_repair_breaks_overlapping_bom_cycles_in_single_pa
         ver.after_report.anomalies
     );
 }
-
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT4-P7-001)
-// ============================================================================
 
 #[test]
 fn regression_rt4_p7_001_concurrent_post_ap_invoice_po_occ_blocks_overbilling_and_double_posting() {

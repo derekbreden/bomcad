@@ -1923,7 +1923,7 @@ fn parent_assembly_wip_multicurrency_po_and_customer_request_wbs_scoping() {
     assert_eq!(rep.financial_impact.po_exposure, dec("1008.00"));
     assert_eq!(rep.financial_impact.total_transition_cost, dec("269.97")); // $120 + $149.97
 
-    // RT4-P8-003 + RT4-P10-P1-17: Implementing ECO-PORT-99 converts the +$15.00 USD delta into EUR
+    // Implementing ECO-PORT-99 converts the +$15.00 USD delta into EUR
     // at PO FX 1.12 -> 90.00 + 13.39 = 103.39 EUR (preserving negotiated price) and tags Currency::EUR!
     let mut registry = RevisionRegistry::new();
     registry
@@ -2515,7 +2515,7 @@ fn rt4_p9_p1_13_14_15_and_rt3_p9_p0_01_ecm_multiccy_scoping_parent_wo_and_replay
     let buyer = actor_with_role("buyer-p9", Role::Buyer, vec!["US01"]);
     let admin = Actor::system_admin("admin-p9");
 
-    // 1. RT4-P9-P1-13: USD ECO with PO(currency=USD, functional=MXN, fx=20) uses open_value_tx ($1,000 USD),
+    // USD ECO with PO(currency=USD, functional=MXN, fx=20) uses open_value_tx ($1,000 USD),
     //    NOT 20,000 MXN; and rejects mismatched StockPosition.currency / WorkOrder.currency.
     {
         let po_usd_mxn = PurchaseOrder::draft(
@@ -2621,7 +2621,6 @@ fn rt4_p9_p1_13_14_15_and_rt3_p9_p0_01_ecm_multiccy_scoping_parent_wo_and_replay
         assert!(matches!(err, ErpError::Validation(_)));
     }
 
-    // 2. RT4-P9-P1-14 & RT4-P9-P1-15:
     //    - Unrelated-WBS WO & PO under CustomerRequest ECO get ContinueOldRev / Keep.
     //    - Non-mandatory AdapterRequired with est_rework >= inventory_value gets UseAsIs (NOT Scrap).
     //    - Parent WO (ConsumesChangedPart) with issued_qty == 0 gets ReworkInPlace @ $0 and preserves parent revision!
@@ -2963,7 +2962,7 @@ fn rt4_p9_p1_13_14_15_and_rt3_p9_p0_01_ecm_multiccy_scoping_parent_wo_and_replay
         assert_eq!(rep_opt.affected_stock[0].recommended_disposition, StockDisposition::UseAsIs);
         assert_eq!(rep_opt.affected_stock[0].scrap_writeoff, Decimal::ZERO);
 
-        // 3. RT3-P9-P0-01: EcoEngine::replay_from_store ignores cross-plant and invalid-state eco.approved/implemented.
+        // EcoEngine::replay_from_store ignores cross-plant and invalid-state eco.approved/implemented.
         let eco_opt_agg_id = EcmEngine::aggregate_id(&company, &eco_opt);
         store2
             .append(&[

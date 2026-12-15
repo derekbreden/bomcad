@@ -905,9 +905,9 @@ pub struct RecordCustomerCreditRequest {
     pub sign_off: ActionSignOff,
 }
 
-/// Extended v2 customer credit memo request debiting the originating line's `revenue_account`
-/// (never hardcoded `4000`), with optional `rma_restock` (`1320` FG or `1340` Quarantine + FIFO
-/// COGS reversal) and optional direct cash refund (`refund_from_account`, e.g. `1100`).
+/// A credit memo debits each invoice line’s revenue account. A restock reverses
+/// its cost into finished goods (1320) or quarantine (1340). A cash refund
+/// draws on the selected account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordCustomerCreditV2Request {
     pub credit_id: String,

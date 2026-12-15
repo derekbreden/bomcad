@@ -1,4 +1,4 @@
-//! Double-entry stock and inventory valuation kernel (MATDOC + ACDOCA) for BOMCAD Horizon 4.
+//! Double-entry inventory movements and valuation (MATDOC and ACDOCA).
 //!
 //! Provides:
 //! - 7-dimensional [`StockKey`] and SAP special stock buckets ([`StockBucket`]: Unrestricted,

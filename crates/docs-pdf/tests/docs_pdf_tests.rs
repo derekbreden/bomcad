@@ -1819,13 +1819,9 @@ fn hybrid_credit_note_pdfa3b_renders_credit_note_banner_and_round_trips() {
     assert_eq!(extracted, xml.as_bytes());
 }
 
-// ============================================================================
-// Wave 8 Regression Tests (RT2-P0-02, RT2-P0-03, RT2-P0-04, RT5-P0-02, RT2-P1-06)
-// ============================================================================
-
 #[test]
 fn pdf_parser_rejects_self_referential_and_cyclic_indirect_length_without_stack_overflow() {
-    // Regression test for RT2-P0-02: exact 190-byte self-referential indirect /Length PDF.
+    // exact 190-byte self-referential indirect /Length PDF.
     let self_ref_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Length 1 0 R >>\nstream\nabc\nendstream\nendobj\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n83\n%%EOF\n";
     let err = extract_embedded_xml(self_ref_pdf)
         .expect_err("self-referential indirect /Length must return Err without stack overflow");
@@ -1879,7 +1875,7 @@ fn pdf_parser_rejects_self_referential_and_cyclic_indirect_length_without_stack_
 
 #[test]
 fn pdf_parser_rejects_startxref_before_xref_and_xref_obj_overflow_without_panic() {
-    // Regression test for RT2-P0-03: startxref appearing before xref must return PdfError::Parse.
+    // startxref appearing before xref must return PdfError::Parse.
     let hostile = b"%PDF-1.7\nstartxref\n22\nxref\n0 1\n0000000000 65535 f \ntrailer\n<<>>";
     let err = extract_embedded_xml(hostile)
         .expect_err("startxref before xref must return Err without slice panic");
@@ -1897,7 +1893,7 @@ fn pdf_parser_rejects_startxref_before_xref_and_xref_obj_overflow_without_panic(
 
 #[test]
 fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
-    // Regression tests for RT2-P0-04 and RT5-P0-02: UTF-8 multi-byte chars crossing byte indices
+    // UTF-8 multi-byte chars crossing byte indices
     // 8, 10, and 12 in git_commit must truncate on char boundaries without panicking.
     let mut rec = build_sample_inspection();
     rec.git_commit = Some("aaaaaaaébbbb".into()); // byte 8 falls inside 'é' (bytes 7..9)
@@ -2000,7 +1996,6 @@ fn coc_and_traveler_handle_multibyte_utf8_git_commits_without_panic() {
 
 #[test]
 fn pdf_extractor_avoids_endobj_bleeding_and_preserves_accented_filenames() {
-    // Regression tests for RT2-P1-06:
     let inv = build_sample_tax_invoice();
     let xml = sample_en16931_cii_xml(&inv);
 
@@ -2119,7 +2114,6 @@ fn pdf_extractor_avoids_endobj_bleeding_and_preserves_accented_filenames() {
 
 #[test]
 fn rt2_p2_p1_02_hybrid_facturx_pdf_vat_summary_matches_subtotal_and_preserves_fractional_rate() {
-    // Regression test for RT2-P2-P1-02:
     // 45 lines @ 10.02 EUR with French 5.5% reduced TVA:
     //   Subtotal = 450.90 EUR
     //   Per-line rounded tax = 0.55 * 45 = 24.75 EUR
@@ -2209,7 +2203,7 @@ fn rt2_p2_p1_02_hybrid_facturx_pdf_vat_summary_matches_subtotal_and_preserves_fr
 
 #[test]
 fn rt5_p2_p1_06_purchase_order_pdf_preserves_subcent_unit_prices_and_reconciles_extended() {
-    // Regression test for RT5-P2-P1-06: sub-cent industrial wire/fastener unit prices must use
+    // sub-cent industrial wire/fastener unit prices must use
     // adaptive decimal precision (min minor_units, up to 6 significant dp) so they never print as
     // `0.00` or `0.04` and `ordered_qty * displayed_unit_price` reconciles with `Extended`.
     let store = InMemoryEventStore::new();
@@ -2333,13 +2327,8 @@ fn rt5_p2_p1_06_purchase_order_pdf_preserves_subcent_unit_prices_and_reconciles_
     assert!(full_text.contains("(712.50)"));
 }
 
-// ============================================================================
-// Wave 8 Pass 3 Regression Tests (RT2-P3-P1-04, 10, 11, 12)
-// ============================================================================
-
 #[test]
 fn rt2_p3_p1_04_hybrid_pdf_xmp_strips_illegal_xml10_control_chars() {
-    // Regression test for RT2-P3-P1-04:
     // Seller legal_name / invoice description containing XML 1.0 illegal control characters
     // (0x01, 0x0B, 0x0C, 0x1F, 0xFFFE) must be stripped from the PDF/A-3b XMP metadata packet
     // so xmllint validates the extracted XMP packet as well-formed XML.
@@ -2394,7 +2383,6 @@ fn rt2_p3_p1_04_hybrid_pdf_xmp_strips_illegal_xml10_control_chars() {
 
 #[test]
 fn rt2_p3_p1_10_hybrid_and_commercial_invoice_pdfs_preserve_subcent_unit_prices() {
-    // Regression test for RT2-P3-P1-10:
     // qty=1000, unit_price=0.0025 in both render_hybrid_facturx_pdf and
     // render_commercial_invoice_pdf must print "0.0025" alongside extended "2.50" (never "0.00").
     let mut inv = build_sample_tax_invoice();
@@ -2506,7 +2494,6 @@ fn rt2_p3_p1_10_hybrid_and_commercial_invoice_pdfs_preserve_subcent_unit_prices(
 
 #[test]
 fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
-    // Regression test for RT2-P3-P1-11:
     // Non-ASCII document IDs (e.g., "FAC-É2026-001", "CI-MÜLLER-001") must NOT crash
     // draw_header_banner via Code128B across all 6 PDF generators; the visible header keeps
     // the full WinAnsi/UTF-8 document ID while the barcode encodes transliterated ASCII.
@@ -2743,7 +2730,6 @@ fn rt2_p3_p1_11_non_ascii_doc_ids_succeed_across_all_six_pdf_generators() {
 
 #[test]
 fn rt2_p3_p1_12_extract_embedded_xml_caps_flatedecode_bomb_and_handles_indirect_names_with_non_xml_af() {
-    // Regression test for RT2-P3-P1-12:
     // (1) FlateDecode decompression bomb expanding past MAX_EMBEDDED_XML_BYTES (>16 MiB) must
     //     fail fast with PdfError::Compression before allocating unbounded RAM.
     // (2) PDF with /AF [ 5 0 R ] pointing to readme.txt and indirect /Names 4 0 R -> /EmbeddedFiles
@@ -2872,7 +2858,6 @@ fn rt2_p3_p1_12_extract_embedded_xml_caps_flatedecode_bomb_and_handles_indirect_
 
 #[test]
 fn rt2_p4_p1_10_extract_embedded_xml_handles_alphabetical_filespec_keys_with_ef_first() {
-    // Regression test for RT2-P4-P1-10:
     // Standard PDF/A-3b writers sort dictionary keys alphabetically, placing `/EF << /F 5 0 R /UF 5 0 R >>`
     // BEFORE `/F (factur-x.xml)`, `/Type /Filespec`, and `/UF (factur-x.xml)`.
     // Depth-aware key lookup + bounded `/EF` dictionary slicing must extract both filename and stream.
@@ -3099,8 +3084,7 @@ fn rt5_p10_p1_03_traveler_aggregates_multishift_confirmations_and_renders_accura
 }
 
 // ============================================================================
-// RT-2 PDF/A-3b Embedded TrueType Fonts, UTF-16BE /Info, WinAnsi, /Prev, Filters,
-// and Strict Container Verification Regression Tests
+// PDF/A-3b fonts, metadata, filters and container validation
 // ============================================================================
 
 #[test]
@@ -3518,10 +3502,6 @@ fn rt2_verify_pdfa3_facturx_container_rejects_every_container_violation() {
         assert!(err.contains("/AF"), "unexpected error: {err}");
     }
 }
-
-// ============================================================================
-// Pass 2 Red-Team Regression Tests (RT2-P0-01, RT2-P0-02, RT2-P1-01)
-// ============================================================================
 
 #[test]
 fn rt2_p0_01_pdf_dictionary_parser_blocks_comment_hex_escape_and_name_value_bypasses() {

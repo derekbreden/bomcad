@@ -1694,8 +1694,7 @@ mod tests {
         let r1 = updated_routes.iter().find(|r| r.route_id == "ROUTE-001").unwrap();
         assert_eq!(r1.next_due_date, d(2026, 6, 19), "Weekly route must advance +7 days");
 
-        // Wave 1: Verify rainout alias, chemical applicator log, separate proof photo attachment (C7),
-        // and neighborhood/ZIP rollup on profitability!
+        // A delayed visit keeps its application log, photo and sales territory.
         let rainout_req: RecordRouteVisitRequest = serde_json::from_value(serde_json::json!({
             "visit_id": "VIS-RAIN-001",
             "route_id": "ROUTE-001",

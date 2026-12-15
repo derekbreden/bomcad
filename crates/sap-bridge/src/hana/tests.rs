@@ -184,7 +184,6 @@ fn bkq_full_sandbox_ingestion_verifies_h6_01_through_h6_20_and_zero_pii_leaks() 
 
     let report = ingest_hana_sandbox(&source, &db, &opts).expect("ingest BKQ");
 
-    // Verify TenantDb schema version matches LATEST_SCHEMA_VERSION (Wave 0 v2 migration).
     let schema_ver = db.with_reader(current_schema_version).unwrap();
     assert_eq!(schema_ver, LATEST_SCHEMA_VERSION);
 

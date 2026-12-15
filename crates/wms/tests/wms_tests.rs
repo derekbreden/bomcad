@@ -1509,10 +1509,6 @@ fn multi_plant_replay_isolation_and_mixed_lot_policy_and_hu_guards() {
     assert!(matches!(ship_empty, WmsError::InvalidHandlingUnitState { .. }));
 }
 
-// ============================================================================
-// Wave 8 Regression Tests: RT3-P0-08 (Concurrent Pick/Pack + Mixed-Unit Putaway)
-// ============================================================================
-
 #[test]
 fn rt3_p0_08_concurrent_confirm_pick_prevents_negative_and_phantom_stock() {
     use std::sync::{Arc, Barrier};
@@ -1649,7 +1645,7 @@ fn rt3_p0_08_concurrent_confirm_pick_prevents_negative_and_phantom_stock() {
             },
         )
         .unwrap();
-    let wave2 = PickWave::new_draft(
+    let occupancy_pick = PickWave::new_draft(
         "W-OCC-10",
         co,
         plant.clone(),
@@ -1665,7 +1661,7 @@ fn rt3_p0_08_concurrent_confirm_pick_prevents_negative_and_phantom_stock() {
         )],
     )
     .unwrap();
-    session2.create_wave(store2.as_ref(), wave2).unwrap();
+    session2.create_wave(store2.as_ref(), occupancy_pick).unwrap();
     let (released2, _) = session2.release_wave(store2.as_ref(), "W-OCC-10").unwrap();
     let task2_id = released2.tasks[0].task_id.clone();
 
@@ -1972,7 +1968,7 @@ fn rt3_p2_003_non_ascii_gs1_barcodes_return_error_without_panic() {
         auditor_actor("US01", "US-UTF8-1"),
     );
 
-    // Exact repros from RT3-P2-003 plus additional multibyte UTF-8 GS1 payloads.
+    // GS1 payloads containing multibyte UTF-8 characters.
     for hostile in [
         "€€",
         "00a€€€€€€",

@@ -1288,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn rt_p0_04_company_parts_policy_isolates_class_and_standard_cost() {
+    fn company_parts_policy_isolates_class_and_standard_cost() {
         let us01 = CompanyCode::new("US01");
         let mx01 = CompanyCode::new("MX01");
         let de01 = CompanyCode::new("DE01");
@@ -1365,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn rt_p0_04_depletion_credits_position_inventory_class_across_all_5_depletion_movements() {
+    fn depletion_credits_position_inventory_class_across_all_5_depletion_movements() {
         let store = InMemoryEventStore::new();
         let admin = Actor::system_admin("ledger-audit");
         let us01 = CompanyCode::new("US01");
@@ -1556,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn rt_p0_04_reconcile_requires_per_account_equality_across_all_6_inventory_accounts() {
+    fn reconcile_requires_per_account_equality_across_all_6_inventory_accounts() {
         let store = InMemoryEventStore::new();
         let admin = Actor::system_admin("ledger-audit");
         let us01 = CompanyCode::new("US01");

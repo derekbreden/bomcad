@@ -1122,8 +1122,7 @@ impl HanaSandboxStore {
     /// and reconciles them against LIVE `TenantDb` stores (`EventStore`, `MasterStore`,
     /// `proj_stock_positions`).
     ///
-    /// Emits real nonzero variance whenever either the sandbox or the source has diverged — zero
-    /// copied `source == sandbox` fakes and zero hardcoded company/document labels.
+    /// Compares the sandbox and source using each side’s current company and document data.
     pub fn compare_vs_source_live<S: HanaSqlSource + ?Sized>(
         db: &TenantDb,
         source: &S,
@@ -1483,7 +1482,7 @@ impl HanaSandboxStore {
     /// 2. `MasterStore`: restores `master_entities` & `master_accounts` from `hana_baseline_master_snapshot`
     /// 3. `EventStore`: deletes post-baseline events (`seq > baseline_max_seq`) and rebuilds `proj_*`
     ///
-    /// Returns the count of reverted local sandbox deltas (backwards-compatible with Gate 6).
+    /// Returns the number of local sandbox changes reverted.
     pub fn reset_to_snapshot(db: &TenantDb) -> SapBridgeResult<usize> {
         Ok(Self::reset_to_snapshot_detailed(db)?.reverted_delta_count)
     }

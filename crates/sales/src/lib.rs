@@ -1,4 +1,4 @@
-//! Sales & Distribution (SAP SD) and Multi-Plant ATP/CTP Engine for BOMCAD Horizon 4.
+//! Sales orders, delivery and availability across plants.
 //!
 //! Provides:
 //! - [`master`]: [`CustomerMaster`], tiered [`PriceList`] with volume breaks & margin-floor

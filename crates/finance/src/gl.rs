@@ -1986,7 +1986,7 @@ mod tests {
     }
 
     #[test]
-    fn rt_p1_reverse_journal_persists_reason_and_preserves_period_13_december() {
+    fn reverse_journal_persists_reason_and_preserves_period_13_december() {
         let store = InMemoryEventStore::new();
         let admin = Actor::system_admin("fin-ctrl");
         let us01 = CompanyCode::new("US01");
@@ -2071,7 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn wave2_payroll_posts_employer_tax_to_2230_not_2200() {
+    fn payroll_posts_employer_tax_to_2230_not_2200() {
         use crate::payroll::{PayrollBatch, PayrollCostCenterLine};
         use bomcad_erp_core::CostCenter;
 
@@ -2109,7 +2109,7 @@ mod tests {
     }
 
     #[test]
-    fn wave2_audited_period_reopen_rbac_and_reclose() {
+    fn audited_period_reopen_rbac_and_reclose() {
         use bomcad_erp_core::Role;
 
         let store = InMemoryEventStore::new();
@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn wave2_multiline_ap_grain_ar_credit_refund_and_combined_bs() {
+    fn multiline_ap_grain_ar_credit_refund_and_combined_bs() {
         use crate::consolidation::combine_balance_sheets;
         use crate::subledger::{ArCreditRefundRequest, SubledgerDistributionLine};
         use bomcad_erp_core::{

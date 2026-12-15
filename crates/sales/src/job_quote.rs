@@ -528,7 +528,7 @@ pub struct OutsideProcessStep {
     pub lead_days: u32,
 }
 
-/// Extended V2 parametric CNC/job-shop cost model preserving [`JobQuoteCostModel`] unchanged (R9).
+/// Job shop costs by operation, including outside processes and quantity breaks.
 ///
 /// Adds dedicated setup rate, unattended/lights-out spindle rate, consumable carbide tooling cost
 /// per part, outside-process minimum lot floors (primary + multi-step), explicit material scrap

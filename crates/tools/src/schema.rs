@@ -465,7 +465,7 @@ pub(crate) fn app_tools() -> Vec<Tool> {
     ]
 }
 
-/// Horizon 4 & v2 Unified ERP Agent Operator tools offered over MCP alongside [`tools`] and [`app_tools`].
+/// ERP operations available through MCP.
 pub(crate) fn erp_tools() -> Vec<Tool> {
     let reads = Annotations::reads();
     let tenant_dir = || {

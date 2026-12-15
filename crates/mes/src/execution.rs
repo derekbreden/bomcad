@@ -92,8 +92,7 @@ pub enum OperationExecutionStatus {
     Completed,
 }
 
-/// Explicit shop-floor clocking phase distinguishing human Setup, active Run, and lights-out
-/// Unattended Spindle machining so setup vs. run actuals are never fabricated from routing targets.
+/// Elapsed shop time distinguishes setup, attended operation and unattended machining.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TimerPhase {

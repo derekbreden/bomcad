@@ -1,4 +1,4 @@
-//! As-Built 3D Field Digital Twin & 20-Year ECO-Aware Spare Parts Engine for BOMCAD Horizon 4.
+//! Field equipment, installed configurations and revision-aware spare parts.
 //!
 //! Provides:
 //! - [`asset`]: [`InstalledAsset`] freezing shipped `SerialNo`, `CustomerId`, site location,

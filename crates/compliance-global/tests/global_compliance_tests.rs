@@ -902,7 +902,7 @@ fn in_gst_credit_note_pre_april_fy_and_tampered_signed_invoice_payload() {
 
 #[test]
 fn in_gstin_multibyte_utf8_15byte_inputs_return_error_without_panic() {
-    // Regression test for RT2-P0-01: 15-byte multi-byte UTF-8 inputs must never panic on char boundaries.
+    // 15-byte multi-byte UTF-8 inputs must never panic on char boundaries.
     assert!(validate_gstin("€123456789012").is_err());
     assert!(validate_gstin("29AABCU9603éZ5").is_err());
     assert!(compute_gstin_check_char("€12345678901").is_err());
@@ -938,7 +938,7 @@ fn in_gstin_multibyte_utf8_15byte_inputs_return_error_without_panic() {
 
 #[test]
 fn in_gst_short_utf8_legal_name_respects_char_min_length() {
-    // Regression test for RT2-P1-05 (IN): 2-char / 3-byte UTF-8 "éa" must trigger fallback to meet NIC minLength=3.
+    // 2-char / 3-byte UTF-8 "éa" must trigger fallback to meet NIC minLength=3.
     let pack = InGstPack::new();
     let mut inv = make_in_invoice("IN-UTF8-0001", "0001", "INR", in_ka_buyer(), None);
     inv.seller.legal_name = "éa".into();
@@ -977,7 +977,7 @@ fn in_gst_short_utf8_legal_name_respects_char_min_length() {
 
 #[test]
 fn br_nfe_sanitizes_emdash_newlines_and_trailing_space_truncation_to_valid_tstring() {
-    // Regression test for RT2-P1-05 (BR): SEFAZ TString rejects >U+00FF (em-dash), newlines,
+    // SEFAZ TString rejects >U+00FF (em-dash), newlines,
     // trailing spaces after 60-char truncation, and < minLength fields.
     let pack = BrNfePack::new();
     let mut buyer = br_sp_buyer();
@@ -1014,7 +1014,7 @@ fn br_nfe_sanitizes_emdash_newlines_and_trailing_space_truncation_to_valid_tstri
 
 #[test]
 fn rt2_p2_p0_01_br_nfe_rejects_xml_comment_wrapping_and_duplicate_elements() {
-    // Regression test for RT2-P2-P0-01: placing a genuine signed <infNFe> inside an XML comment
+    // placing a genuine signed <infNFe> inside an XML comment
     // immediately before a tampered <infNFe> (same Id) must NEVER pass verify_nfe_signature,
     // validate_artifact, or MockSefazTransport::submit.
     let pack = BrNfePack::new();
@@ -1130,7 +1130,7 @@ fn rt2_p2_p0_01_br_nfe_rejects_xml_comment_wrapping_and_duplicate_elements() {
 
 #[test]
 fn rt2_p2_p0_03_in_gst_irp_envelope_rejects_forged_irn_and_tampered_qr_claims() {
-    // Regression test for RT2-P2-P0-03: IRP envelope validation must recompute IRN from Invoice,
+    // IRP envelope validation must recompute IRN from Invoice,
     // reject Invoice.Irn = null / forged envelope.Irn, and cross-check every SignedQRCode claim.
     let pack = InGstPack::new();
     let irp = MockNicIrpTransport::new();
@@ -1276,7 +1276,7 @@ fn rt2_p2_p0_03_in_gst_irp_envelope_rejects_forged_irn_and_tampered_qr_claims() 
 
 #[test]
 fn rt2_p2_p1_05_multi_slab_tax_breakdown_reconciles_in_gst_and_br_nfe() {
-    // Regression test for RT2-P2-P1-05: multi-slab invoices must emit one TaxBreakdownLine per
+    // multi-slab invoices must emit one TaxBreakdownLine per
     // distinct tax rate slab so every breakdown line reconciles taxable_base * rate == amount.
 
     // 1. India GST Intra-State (18% slab + 5% slab)
@@ -1416,10 +1416,6 @@ fn rt2_p2_p1_05_multi_slab_tax_breakdown_reconciles_in_gst_and_br_nfe() {
     assert_eq!(icms_sum, Decimal::new(30000, 2)); // 180.00 + 120.00
 }
 
-// ============================================================================
-// Wave 8 Pass 3 Regression Tests (RT2-P3-P1-04, 05, 06, 07, 10)
-// ============================================================================
-
 fn resign_nfe_inf(nfe_xml: &str, new_inf_nfe: &str, creds: &RsaX509Credentials) -> String {
     use bomcad_compliance_global::util::{DigestAlgorithm, canonicalize_xml_c14n, digest_base64};
 
@@ -1468,7 +1464,6 @@ fn rt2_p3_p1_04_compliance_global_escape_xml_strips_illegal_xml10_control_chars(
 
 #[test]
 fn rt2_p3_p1_05_br_nfe_reconciles_icmstot_taxes_against_det_imposto() {
-    // Regression test for RT2-P3-P1-05:
     // Tampering <ICMSTot> tax totals (vICMS, vBC, vIPI, vPIS, vCOFINS, vTotTrib) while
     // re-signing <infNFe> with a self-signed A1 key MUST be rejected by BrNfePack::validate_artifact.
     let a1 = RsaX509Credentials::generate_rsa2048("BR-TAMPER-TEST", "BOMCAD", "BR", None)
@@ -1543,7 +1538,6 @@ fn rt2_p3_p1_05_br_nfe_reconciles_icmstot_taxes_against_det_imposto() {
 
 #[test]
 fn rt2_p3_p1_06_br_nfe_and_in_gst_credit_note_negative_qty_normalized_and_standard_rejected() {
-    // Regression test for RT2-P3-P1-06:
     // (1) CreditNote with negative line quantity (-2) must normalize via .abs() so BR NF-e
     //     (finNFe=4) passes SEFAZ nfe_v4.00.xsd and IN GST (DocTyp=CRN) passes NIC v1.1 schema.
     // (2) Standard invoice with negative or zero line quantity must be rejected with Err.
@@ -1603,7 +1597,6 @@ fn rt2_p3_p1_06_br_nfe_and_in_gst_credit_note_negative_qty_normalized_and_standa
 
 #[test]
 fn rt2_p3_p1_07_in_gst_accepts_state_and_non_advl_cess_and_rejects_cnl_irp_envelope() {
-    // Regression test for RT2-P3-P1-07:
     // (1) Valid NIC v1.1 StateCesAmt / StateCesNonAdvlAmt / CesNonAdvlAmt + ValDtls.StCesVal
     //     must be accepted by InGstPack::validate_artifact.
     // (2) An IRP envelope with Status="CNL" (cancelled) or missing Status MUST be rejected.
@@ -1696,7 +1689,6 @@ fn rt2_p3_p1_07_in_gst_accepts_state_and_non_advl_cess_and_rejects_cnl_irp_envel
 
 #[test]
 fn rt2_p3_p1_10_in_gst_preserves_3dp_subcent_unit_price() {
-    // Regression test for RT2-P3-P1-10 (IN GST):
     // qty=1000, unit_price=0.005 must preserve 3dp UnitPrice=0.005 (not 0.01) matching NIC v1.1.
     let in_pack = InGstPack::new();
     let mut inv = make_in_invoice("IN-SUBCENT-01", "8001", "INR", in_mh_buyer(), None);
@@ -1731,13 +1723,8 @@ fn rt2_p3_p1_10_in_gst_preserves_3dp_subcent_unit_price() {
     );
 }
 
-// ============================================================================
-// Wave 8 Pass 4 Regression Tests (RT2-P4-P1-08, RT2-P4-P1-09)
-// ============================================================================
-
 #[test]
 fn rt2_p4_p1_08_br_nfe_enforces_det_tax_math_vpag_and_sefaz_rejects_unbalanced() {
-    // Regression test for RT2-P4-P1-08:
     // (a) A1-signed BR NF-e 4.00 with 18% ICMS, 5% IPI, 1.65% PIS, 7.6% COFINS on vProd=1000.00
     //     where vICMS=0.00, vIPI=0.00, vPIS=0.00, vCOFINS=0.00, vTotTrib=0.00, vNF=1000.00, vPag=0.01
     //     (re-signed with XMLDSig) MUST fail det tax-rate math and vPag reconciliation.
@@ -1836,7 +1823,6 @@ fn rt2_p4_p1_08_br_nfe_enforces_det_tax_math_vpag_and_sefaz_rejects_unbalanced()
 
 #[test]
 fn rt2_p4_p1_09_in_gst_reconciles_totamt_discount_assamt_and_uses_place_of_supply() {
-    // Regression test for RT2-P4-P1-09:
     // (a) Qty=10, UnitPrice=100, TotAmt=1000, Discount=0 with tampered AssAmt=10.0, CgstAmt=0.9,
     //     SgstAmt=0.9, TotItemVal=11.8 (and matching ValDtls) MUST be rejected.
     // (b) BuyerDtls.Pos="27" (Maharashtra) with SellerDtls.Stcd="29", BuyerDtls.Stcd="29" and
@@ -1960,13 +1946,8 @@ fn rt2_p4_p1_09_in_gst_reconciles_totamt_discount_assamt_and_uses_place_of_suppl
     );
 }
 
-// ============================================================================
-// Wave 8 Pass 5 Regression Tests (RT2-P5-02, RT2-P5-03, RT2-P5-04)
-// ============================================================================
-
 #[test]
 fn rt2_p5_02_br_nfe_rejects_comment_split_and_cdata_tampering() {
-    // Regression test for RT2-P5-02 (BR NF-e & MockSefazTransport):
     // XML comment splitting (`999999<!--x-->1050.00`, `999<!--x-->100`) and `<![CDATA[...]]>`
     // payloads in `<infNFe>` and `<protNFe>` MUST accumulate full element text and commit
     // strictly once on Event::End.
@@ -2115,7 +2096,6 @@ fn rt2_p5_02_br_nfe_rejects_comment_split_and_cdata_tampering() {
 
 #[test]
 fn rt2_p5_03_br_nfe_and_in_gst_high_precision_qty_and_unit_price_roundtrip() {
-    // Regression test for RT2-P5-03:
     // High-precision quantities and sub-cent unit prices MUST serialize consistently with
     // tax calculation so calculate_tax -> generate_einvoice -> validate_artifact ->
     // MockTransport::submit succeeds cleanly for both BR NF-e and IN GST.
@@ -2245,7 +2225,6 @@ fn rt2_p5_03_br_nfe_and_in_gst_high_precision_qty_and_unit_price_roundtrip() {
 
 #[test]
 fn rt2_p5_04_in_gst_reconciles_item_othchrg_and_unconditional_totitemval() {
-    // Regression test for RT2-P5-04:
     // (a) Tampered bypass: ItemList[0].OthChrg=50000, TotItemVal=50118, ValDtls.RndOffAmt=0.01,
     //     ValDtls.TotInvVal=118.01 MUST be rejected by BOTH InGstPack::validate_artifact and
     //     MockNicIrpTransport::submit.
@@ -2432,7 +2411,7 @@ fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
     assert!(art.validation.as_ref().unwrap().valid);
     let base_doc: Value = serde_json::from_slice(&art.content).unwrap();
 
-    // (RT2-P6-P1-02a) 1-digit SellerDtls.Stcd="2" against "29..." GSTIN + illegal IGST MUST be rejected!
+    // The seller state must agree with the GSTIN and the interstate tax.
     let mut bad_seller_stcd = base_doc.clone();
     bad_seller_stcd["SellerDtls"]["Stcd"] = serde_json::json!("2");
     bad_seller_stcd["ItemList"][0]["CgstAmt"] = serde_json::json!(0.0);
@@ -2460,7 +2439,7 @@ fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
     );
     assert!(irp.submit(bad_seller_art).is_err());
 
-    // (RT2-P6-P1-02b) 1-digit BuyerDtls.Stcd="2" against "29..." buyer GSTIN MUST also be rejected!
+    // The buyer state must also agree with the GSTIN.
     let mut bad_buyer_stcd = base_doc.clone();
     bad_buyer_stcd["BuyerDtls"]["Stcd"] = serde_json::json!("2");
     let rep_buyer = in_pack
@@ -2482,7 +2461,7 @@ fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
         rep_buyer.errors
     );
 
-    // (RT2-P6-P1-03a) Compliant zero-tax SEZWOP (GstRt=18, IgstAmt=0, CgstAmt=0, SgstAmt=0) MUST PASS!
+    // A zero-tax SEZWOP invoice can carry a nonzero rate.
     let mut sezwop_ok = base_doc.clone();
     sezwop_ok["TranDtls"]["SupTyp"] = serde_json::json!("SEZWOP");
     sezwop_ok["ItemList"][0]["CgstAmt"] = serde_json::json!(0.0);
@@ -2505,7 +2484,7 @@ fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
         rep_sezwop_ok.errors
     );
 
-    // (RT2-P6-P1-03b) Illegal non-zero IGST=180 on SEZWOP MUST BE REJECTED!
+    // Collecting IGST on this SEZWOP invoice invalidates it.
     let mut sezwop_bad = sezwop_ok;
     sezwop_bad["ItemList"][0]["IgstAmt"] = serde_json::json!(180.0);
     sezwop_bad["ItemList"][0]["TotItemVal"] = serde_json::json!(1180.0);
@@ -2530,10 +2509,6 @@ fn rt2_p6_p1_02_and_03_in_gst_exact_state_code_match_and_sezwop_zero_tax() {
         rep_sezwop_bad.errors
     );
 }
-
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT2-P7-P0-01, RT2-P7-P1-01)
-// ============================================================================
 
 #[test]
 fn rt2_p7_p0_01_xxe_doctype_entity_blocked_in_br_nfe_and_c14n() {
@@ -2726,8 +2701,7 @@ fn rt2_p7_p1_01_india_gst_rejects_sub_1e28_and_out_of_precision_json_floats() {
 }
 
 // ============================================================================
-// RT-2 Regression Test: Brazil SEFAZ NF-e 4.00 Full vNF Formula, indTot="0",
-// and All 9 ChaveAcesso Cross-Checks
+// Brazil NF-e totals, indTot exclusions and access key checks
 // ============================================================================
 
 #[test]

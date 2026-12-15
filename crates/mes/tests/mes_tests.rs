@@ -3592,7 +3592,7 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
     };
     mes.register_work_order(&store, &admin, wo, Some(rtg)).unwrap();
 
-    // 1. RT3-P3-P0-01: machine_ratio = Decimal::MAX rejected cleanly on start_operation!
+    // Reject an out-of-range machine ratio when the operation starts.
     let ratio_err = mes
         .start_operation(
             &store,
@@ -3641,7 +3641,7 @@ fn regression_rt3_p3_p0_01_and_p0_06_mes_decimal_overflow_and_qa_ncr_plan_guards
         .expect_err("good_qty=Decimal::MAX + scrap_qty=1 must return Validation error, never panic");
     assert!(matches!(complete_err, ErpError::Validation(_)));
 
-    // 2. RT3-P3-P0-06: Register strict plan for PART-CRITICAL and loose plan for OTHER-BRACKET.
+    // Register strict plan for PART-CRITICAL and loose plan for OTHER-BRACKET.
     let crit_plan = InspectionPlan {
         id: InspectionPlanId::new("QP-MES-PART-CRITICAL"),
         part_id: PartId::new("PART-CRITICAL"),

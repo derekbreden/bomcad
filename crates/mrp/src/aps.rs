@@ -189,7 +189,7 @@ impl ApsConfig {
     }
 
     /// Registers [`WorkCenterExtensions`] (alternate WC, machine count, shifts/day, setup rate)
-    /// for a work center ID without altering [`WorkCenter`] struct fields (R9).
+    /// for a work center ID.
     pub fn set_wc_extensions(
         &mut self,
         wc_id: impl Into<String>,
@@ -1784,7 +1784,6 @@ fn next_working_or_override_day(
 fn round_pct(val: Decimal) -> Decimal {
     val.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)
 }
-
 
 fn day_words(days: i64) -> String {
     if days == 1 {

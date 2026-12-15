@@ -253,7 +253,6 @@ impl As9102FaiPackage {
             )));
         }
 
-        // Enforce fail-closed evidence check: zero fabricated rows ever allowed!
         let readiness = validate_coc_readiness(inspections, &input.work_order_id)?;
 
         let matching: Vec<&InspectionRecord> = inspections

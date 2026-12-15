@@ -1728,7 +1728,7 @@ fn rt1_p9_p1_02_and_rt3_p9_p0_01_duplicate_wbs_and_replay_tenant_guards() {
         )
         .unwrap();
 
-    // 1. Duplicate root_wbs in same company is rejected (RT1-P9-P1-02).
+    // 1. Duplicate root_wbs in same company is rejected.
     let dup = EtoProject::create(mk_input("PRJ-2"), &admin, &store, "eto-test");
     assert!(matches!(dup, Err(ErpError::Validation(_))));
 

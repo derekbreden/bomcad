@@ -1,4 +1,4 @@
-//! Universal Journal FI/CO engine for BOMCAD Horizon 4.
+//! General ledger and cost accounting in the universal journal.
 //!
 //! Provides:
 //! - [`gl`]: Industrial [`ChartOfAccounts`], Universal Journal posting & reversal, and fiscal period

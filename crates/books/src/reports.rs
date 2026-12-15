@@ -1820,8 +1820,8 @@ pub fn financial_statements(
     let ccy = ws.currency();
     let ledger_imbalance = norm_zero((tb.total_debits - tb.total_credits).abs(), ccy);
 
-    // Semantic AccountRole-driven balance & expense aggregation — NEVER hardcode 6200/6210 on ag_farm
-    // (where 6200 is Farm & Crop Insurance and 6210 is Farm Mortgage Interest) or 1100 as the sole bank!
+    // Account numbers vary by chart. On a farm, 6200 is crop insurance and
+    // 6210 is mortgage interest. Aggregate by role across all bank accounts.
     let mut processor_fees = Decimal::ZERO;
     let mut bank_fees = Decimal::ZERO;
     let mut depreciation_expense = Decimal::ZERO;
@@ -4988,7 +4988,7 @@ mod tests {
     }
 
     #[test]
-    fn wave2_voss_dual_basis_grain_settlement_split_draw_cash_flow_and_dimension_pnl() {
+    fn grain_settlement_draws_and_cash_flow_reconcile_on_both_bases() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = new_vault(tmp.path(), "VOSS", "Voss Family Farms LLC");
 
@@ -5455,7 +5455,7 @@ mod tests {
     }
 
     #[test]
-    fn wave2_owen_priya_devon_6dp_landed_cost_multibom_qtybreaks_rma_tips_neg_payout_and_reopen() {
+    fn landed_cost_and_margin_survive_quantity_breaks_returns_and_reopening() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = new_vault(tmp.path(), "SHOP2", "Precision Shop & Service LLC");
 
@@ -5828,7 +5828,7 @@ mod tests {
         )
         .unwrap();
 
-        // 6. Credit memo on service line debits 4300 (NOT hardcoded 4000!) + RMA restock to 1340 Quarantine + cash refund!
+        // Service credit to 4300, quarantine restock to 1340 and a cash refund.
         let crn = record_customer_credit(
             &ws,
             RecordCustomerCreditV2Request {

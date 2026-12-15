@@ -1148,7 +1148,7 @@ fn rt4_p9_p1_16_and_17_workcenter_currency_optional_rule_completeness_and_pruned
     use bomcad_ops::{WorkCenter, WorkCenterId, WorkCenterKind};
     use std::collections::{BTreeMap, BTreeSet};
 
-    // 1. RT4-P9-P1-16: EUR ProductModel with JPY WorkCenter MUST fail validate_definition AND explode!
+    // A EUR product cannot use a JPY work center for its cost.
     let mut bad_wc = WorkCenter::new(
         "WC-JPY",
         "DE-01",
@@ -1214,7 +1214,7 @@ fn rt4_p9_p1_16_and_17_workcenter_currency_optional_rule_completeness_and_pruned
         Err(ConfiguratorError::InvalidModel(_))
     ));
 
-    // 2. RT4-P9-P1-17 (1): Optional characteristic targeted by an active Requires or NumericComparison
+    // Optional characteristic targeted by an active Requires or NumericComparison
     //    rule MUST be rejected as IncompleteConfiguration when left unassigned!
     let mut opt_model = volttrack_model();
     opt_model.characteristics.push(CharacteristicDef {
@@ -1283,7 +1283,7 @@ fn rt4_p9_p1_16_and_17_workcenter_currency_optional_rule_completeness_and_pruned
     ConfigurationSolver::solve_and_validate(&opt_model, &inp_ok)
         .expect("complete configuration with required optional characteristics must succeed");
 
-    // 3. RT4-P9-P1-17 (2): When all enumerated values of drum_diameter_mm are pruned,
+    // When all enumerated values of drum_diameter_mm are pruned,
     //    available_options MUST return numeric_bounds: None (never contradictory Some((800, 800))).
     let vt = volttrack_model();
     let avail = ConfigurationSolver::available_options(

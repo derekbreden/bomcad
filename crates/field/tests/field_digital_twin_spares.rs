@@ -1403,7 +1403,7 @@ fn rt4_p9_p1_18_and_19_spare_uom_conversion_kit_qty_and_replacement_identity_cle
     )
     .unwrap();
 
-    // 1. RT4-P9-P1-18: 1500 Mm cable -> converts to 1.5 M @ $14.50/M = $21.75 (NOT $21,750!)
+    // 1,500 mm costs $21.75 at $14.50 per meter.
     //    + RequiredAdapterKit (Unit::Ea) defaults to 1 Ea @ $50.00 = $50.00 (NOT 1500 Ea or 1.5 Ea!).
     let mut supersessions = SupersessionMap::new();
     supersessions
@@ -1468,7 +1468,7 @@ fn rt4_p9_p1_18_and_19_spare_uom_conversion_kit_qty_and_replacement_identity_cle
     );
     assert!(matches!(bad_uom, Err(ErpError::Validation(_))));
 
-    // 2. RT4-P9-P1-19: Replacing drive_controller_01 with new GEN2 unit clears stale serial_no,
+    // Replacing drive_controller_01 with new GEN2 unit clears stale serial_no,
     //    firmware_version, calibration_cert, and removed subassembly children both in memory and after replay!
     asset
         .record_part_replacement(

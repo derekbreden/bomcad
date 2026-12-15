@@ -1380,7 +1380,7 @@ fn allocate_unique_po_id(
 }
 
 // ============================================================================
-// Wave 3 Honest Deterministic Shortage + 3D Fit Analyzer (Zero Fabrication!)
+// Shortage analysis and geometric fit
 // ============================================================================
 
 /// Real Purchasing Info Record (PIR) quantity price break sourced from master data.
@@ -1476,7 +1476,7 @@ pub struct DeterministicShortageRequest {
     pub part_vendors: BTreeMap<PartId, RealVendorSourcing>,
     /// Verified excess unrestricted stock at donor plants (excluding `ProjectQStock` and donor demand).
     pub cross_plant_excess: Vec<VerifiedCrossPlantExcess>,
-    /// Explicitly quoted vendor expedite options (NEVER synthesized as `lead/3` or `cost*1.12`).
+    /// Expedited delivery options quoted by a supplier.
     pub explicit_expedite_quotes: Vec<ExpediteOption>,
     /// Real catalog `approved_substitutes` or caller-supplied 3D candidates with real meshes/scenes.
     pub substitute_candidates: Vec<SubstituteCandidate>,
@@ -1504,7 +1504,7 @@ pub struct DeterministicShortageV2Request {
     pub part_vendors: BTreeMap<PartId, RealVendorSourcing>,
     /// Verified excess unrestricted stock at donor plants (excluding `ProjectQStock` and donor demand).
     pub cross_plant_excess: Vec<VerifiedCrossPlantExcess>,
-    /// Explicitly quoted vendor expedite options (NEVER synthesized as `lead/3` or `cost*1.12`).
+    /// Expedited delivery options quoted by a supplier.
     pub explicit_expedite_quotes: Vec<ExpediteOption>,
     /// Real catalog `approved_substitutes` or caller-supplied 3D candidates with real meshes/scenes.
     pub substitute_candidates: Vec<SubstituteCandidate>,
@@ -1921,7 +1921,7 @@ pub fn analyze_shortages_deterministic_v2(
             });
         }
 
-        // 3. Evaluate ONLY explicitly provided vendor expedite quotes (zero fabricated lead/3 or *1.12).
+        // Pricing and lead times come from the supplier’s quote.
         for exp in req
             .explicit_expedite_quotes
             .iter()
@@ -2332,7 +2332,7 @@ mod deterministic_analyzer_tests {
             }],
         };
 
-        // 1. With NO vendor/PIR/substitute/excess stock: MUST NOT fabricate ALT-FIT, V-PRIMARY, or fake 1.12x expedite!
+        // Without a source of supply the shortage stays open.
         let req_unsourced = DeterministicShortageRequest {
             company: CompanyCode::new("US01"),
             plant: PlantId::new("US-01"),

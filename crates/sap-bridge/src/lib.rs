@@ -1,5 +1,5 @@
 //! SAP R/3 & S/4HANA importer/exporter, SAP Business One (B1) regional-island federator,
-//! and automated 6-category shadow-diff anomaly detector for BOMCAD Horizon 4.
+//! and automated 6-category shadow-diff anomaly detector.
 //!
 //! Modules:
 //! - [`s4`]: Strongly-typed CSV & JSON parsers/writers for SAP R/3 & S/4HANA tables

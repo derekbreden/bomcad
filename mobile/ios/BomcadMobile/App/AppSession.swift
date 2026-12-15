@@ -7,7 +7,7 @@ import BomcadMobileCore
 /// Single-source-of-truth session state for the connected Bomcad server.
 ///
 /// Guarantees:
-/// - Zero hardcoded accounts, demo servers, or plaintext persisted tokens (tokens live only in iOS Keychain).
+/// - The iOS Keychain stores sign-in tokens.
 /// - Persistent, per-server/tenant-isolated `WKWebsiteDataStore` (`forIdentifier:` on iOS 17+ with `.default()`
 ///   fallback) so `web/app/`'s `IndexedDB` offline queue and Service Worker cache survive backgrounding,
 ///   restarts, and airplane mode.
