@@ -1,12 +1,10 @@
 # Bomcad
 
-**The open-file operating system you run with your agent.** [Bomcad](https://bomcad.com) unites **Engineering**, **Operations**, and **Books** on one open-file SQLite database (`workspace.sqlite`) across **Web**, **Mac (`Bomcad.app`)**, **Cross-Platform Desktop (`desktop/tauri/`)**, **Paired Remote E2EE PWA**, **iOS/iPadOS**, and **Android**.
+[Bomcad](https://bomcad.com) brings engineering, operations and bookkeeping together. Use any one on its own, or share one company file across all three.
 
-- **Engineering** — 3D CAD viewer & exact measurements, Fit clearance/interference checks, Print & CNC manufacturability and G-code analysis, BOM & build planning, and ECO blast radius.
-- **Operations** — Multi-plant MRP II (`MD04`/`MD07`), finite-capacity scheduling (`CM25`), Shop Floor MES & job costing, Quality & fail-closed CoCs/AS9102 FAI, Sales & CPQ (qty-break matrices and 3D variant configurator), SAP HANA Read-Only Sandbox, and Human Approvals (`Pending Review`).
-- **Books** — Double-entry Cash & Accrual accounting, Bank/Card reconciliation, Schedule F / Schedule C / Form 1120-S CPA year-end packs, 1099s, job profitability, and QuickBooks (`.IIF` / CSV / QBO JSON) migration.
-
-Every surface treats **Comfortable | Dense** and **Light | Dark** as first-class modes and keeps a screenshot-legible right-side **Properties Inspector** always available. Each area works standalone out of the box — run Books alone for a farm or service business, Engineering alone on a CAD folder, or all three together on one shared database — with zero in-app AI chat drawers, zero in-app LLM API keys, and zero silent ledger mutations.
+- **Engineering** — Measure 3D models, check clearances, review prints and CNC programs, build a bill of materials and see which jobs an engineering change would affect.
+- **Operations** — Configure and quote an order, plan materials across plants, schedule production, track job costs, inspect parts and issue certificates. Compare a plan with a read-only copy of SAP data.
+- **Books** — Enter checks, bills and invoices, reconcile bank and card statements, compare cash and accrual results, track job profit and prepare year-end records for your accountant. Bring records over from QuickBooks or PcMars.
 
 ![Bomcad showing the pump mount in the Engineering view on Mac](docs/images/hero-3d-1600.webp)
 
@@ -40,43 +38,16 @@ bomcad -s examples/pump-mount/cad/pump-mount.mesh gap pump cover
 
 A [CAD project](crates/project/PROJECT.md) can start as any folder of models, prints, and PDFs. Add a `parts.json` catalog and a `bomcad.toml` to describe assemblies, fits, and costs; [Links](crates/link/LINKS.md) let you and your agent open the exact same view. Reading STEP files from the CLI uses Node and [`step/`](step) ([how it is found](crates/io/FORMATS.md#step-step-stp)).
 
-## Run Bomcad with your own AI agent
+## Work with an AI assistant
 
-Bomcad does not compete with your AI agent or trap you in an in-app chat box. Use **Claude Code**, **Codex**, **Antigravity**, or **OpenCode** directly in two complementary ways:
+Share a screenshot or a supplier's PDF with your assistant, or [connect it to Bomcad](plugin/README.md)
+to work from your records. Ask which orders need a part, then ask for a draft purchase order.
+Follow the link to **Pending Review** to check the order and decide whether to approve it.
 
-### 1. Visual Screenshot + Always-On Properties Inspector (zero setup)
+See [assistant tools](crates/tools/TOOLS.md) for what an assistant can read and draft.
 
-Select any part, work order, quote, vendor bill, invoice, bank line, or MRP exception in Bomcad. The always-on right-side **Properties Inspector** displays stable IDs, company codes, dates, quantities, units, and GL accounts cleanly at a glance. Take a screenshot — or drop supplier invoice PDFs, receipts, or bank CSVs straight into your native agent harness — so your agent reads the exact context without setup.
-
-### 2. 62-Tool MCP Server + Draft-Only Agent Token (`bca_...`) → Human Approvals
-
-Click the in-app **Agents** button (or **Settings › Agents** on Mac) to mint a tenant-scoped, draft-only agent token (`bca_...` — strictly read + draft proposals, never approves or posts to ledgers) and copy ready-to-paste setup snippets for **Claude Code**, **Codex**, **Antigravity**, and **OpenCode**.
-
-Or install the first-party [Bomcad Agent Plugin](plugin/README.md) (or run `bomcad mcp` over stdio) to expose all **62 MCP tools** directly to your harness:
-
-- **51 strictly read-only tools** across Engineering/3D CAD, CNC & G-code analysis, Multi-Plant MRP II (`MD04`/`MD07`/pegging), Quality/CoCs, ECO blast radius, Books dual-basis accounting, 21-entity Master Data, and SAP HANA Sandbox introspection.
-- **11 human-gated `propose_*` write-staging tools** that run deterministic Rust pre-flight checks (balanced debits = credits, active accounts, open periods, live FIFO stock coverage, acyclic BOMs, live 3D `bomcad-fit` clearance) and stage drafts into your **Approvals** (`Pending Review`) inbox with clickable deep links for 1-click human sign-off.
-
-```sh
-# Install the bomcad binary first
-cargo install --path crates/cli
-
-# Codex (directly from GitHub)
-codex plugin marketplace add derekbreden/bomcad
-codex plugin add bomcad@bomcad-local
-
-# Antigravity (from this checkout)
-agy plugin install ./plugin
-
-# Claude Code (directly from GitHub)
-claude plugin marketplace add derekbreden/bomcad
-claude plugin install bomcad@bomcad-local
-
-# Or register standalone stdio MCP directly
-claude mcp add bomcad -- bomcad mcp
-```
-
-See the [Agent plugin guide](plugin/README.md) for full Claude Code, Codex, Antigravity, OpenCode, and Claude Desktop setup (including `BOMCAD_URL`, `BOMCAD_TENANT`, `BOMCAD_TOKEN`, and local `workspace.sqlite` discovery) and the [62-tool MCP reference](crates/tools/TOOLS.md).
+To rebuild the embedded 3D panel, run `(cd web/mcp-app && npm ci && npm run build)` before
+compiling Bomcad. Set `BOMCAD_VIEWER_HTML` to a local HTML file to try changes without recompiling.
 
 ## Clients & Platforms
 
@@ -158,7 +129,7 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 | --- | --- |
 | `crates/scene` `io` `query` `manifold` `pick` `render` `wasm` | 3D geometry & CNC analysis: load CAD formats, measure, pick faces/edges, analyze billet/DFM/turning, render. |
 | `crates/print` `fit` `compare` `project` `link` `stage-*` | Sliced prints & NC G-code analysis, fits, 3D diffs, project folders, links, and staged renderers. |
-| `crates/service` `tools` `mcp` `cli` `ffi` | Unified engine requests, 62-tool MCP server (`bomcad mcp`), CLI (`bomcad`), and native Swift/macOS FFI bridge. |
+| `crates/service` `tools` `mcp` `cli` `ffi` | Unified engine requests, MCP server (`bomcad mcp`), CLI (`bomcad`), and native Swift/macOS FFI bridge. |
 | `crates/platform-db` `auth` `master` `cad-bridge` `integrations` | Database-per-tenant SQLite WAL (`workspace.sqlite`), fail-closed sessions & `bct_`/`bca_` tokens, 21-entity `MasterStore`, CAD/CNC bridge, QuickBooks/SAP migrations, and encrypted credential vault. |
 | `crates/erp-core` `ledger` `finance` `books` `procure` `ops` `mrp` `quality` | Append-only event store, FIFO/remnant `MATDOC` stock ledger, Universal Journal & consolidation, dual-basis Cash & Accrual Books (Schedule F/C/1120-S, bank recon, 1099s), procurement, Shop Floor job costing, multi-plant MRP II (`MD04`/`MD07`/APS), and fail-closed Quality/CoC/AS9102 FAI. |
 | `crates/compliance` `compliance-global` `docs-pdf` | 7-country statutory compliance (US, DE, MX, FR, IT, BR, IN) and pure-Rust PDF 1.7 / hybrid PDF/A-3b document generator (invoices, quotes, checks, POs, travelers, CoCs, FAI packets). |
@@ -179,7 +150,7 @@ Generates a complete, reconciled 12-month multi-entity workspace across `US01` (
 ## Reference
 
 [Links](crates/link/LINKS.md) · [Picks](crates/pick/GRAMMAR.md) ·
-[Projects](crates/project/PROJECT.md) · [Agent tools (62 MCP tools)](crates/tools/TOOLS.md) ·
+[Projects](crates/project/PROJECT.md) · [Agent tools](crates/tools/TOOLS.md) ·
 [Commands](crates/cli/COMMANDS.md) · [File formats](crates/io/FORMATS.md) ·
 [Fit](crates/fit/FIT.md) · [Print](crates/print/PRINT.md) · [Agent plugin](plugin/README.md)
 

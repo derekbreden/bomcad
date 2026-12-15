@@ -34,7 +34,7 @@ Use the `bomcad` MCP server to inspect master data, live FIFO stock and bar-stoc
 - `eco_blast_radius` — live 3D CAD + ERP ECO Blast-Radius Analyzer quantifying subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer Change Order quote deltas, and disposition actions.
 - `quote_matrix_evaluate` — mutually exclusive multi-quantity CNC RFQ pricing matrix (`JobQuoteCostModelV2`) across tiers (never summed).
 - `cnc_analyze_part` & `cnc_analyze_gcode` — 3D CNC billet/DFM/turning analysis and Fanuc/Haas/Mazak/Siemens NC G-code parsing + CAD SHA-256 staleness verification.
-- `erp_overview`, `erp_what_if` (isolated branchable MRP II + finite-capacity APS simulation via `InMemoryEventStore::fork_from`), `erp_atp` (multi-plant ATP/CTP across STO transfer lanes), `erp_configure` (3D geometry-coupled CPQ with `bomcad-fit`), `erp_pick_spare` (serialized field twin ECO supersession), and `erp_reconcile_hsm`.
+- `erp_overview`, `erp_what_if` (isolated branchable MRP II + finite-capacity APS simulation via `InMemoryEventStore::fork_from`), `erp_atp` (multi-plant ATP/CTP across STO transfer lanes), `erp_configure` (3D geometry-coupled CPQ with `bomcad-fit`), and `erp_reconcile_hsm`.
 - Isolated deterministic analyzers (in-memory forks, never mutating live workspaces): `erp_copilot_shortage`, `erp_copilot_invoice_match` (XRechnung / CFDI 4.0 / EDI X12 `810` / SAP IDoc `INVOIC02` 3-way match), `erp_copilot_sap_repair`, and `erp_approval_queue`.
 
 ## 4. Inspect Read-Only SAP HANA Sandboxes (strictly read-only)
