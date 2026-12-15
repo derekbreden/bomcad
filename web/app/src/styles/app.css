@@ -657,6 +657,11 @@ textarea {
   white-space: nowrap;
 }
 
+.topbar-menu-access {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
 .topbar-menu-header-email {
   font-size: 11.5px;
   color: var(--ink-muted);
@@ -4511,6 +4516,26 @@ textarea {
   font-weight: 680;
 }
 
+.account-access {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.account-access span {
+  color: var(--ink-secondary);
+}
+
+.account-tokens > summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.account-tokens > :not(summary) {
+  margin-top: 12px;
+}
+
 .account-identity {
   display: flex;
   flex-direction: column;
@@ -4543,6 +4568,8 @@ textarea {
 
 .account-email-row {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: 8px;

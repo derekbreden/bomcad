@@ -766,6 +766,24 @@ mod tests {
     }
 
     #[test]
+    fn team_members_can_sign_in_with_a_new_or_existing_account() {
+        let svc = AuthService::multi_user(AuthStore::open_in_memory().unwrap());
+        let grant = || GrantMemberInput {
+            email: Some("shari@example.test".into()),
+            role: Some("sales_rep".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            svc.invite_or_grant_member("mill", grant()),
+            Err(MemberError::Validation(message)) if message.contains("create an account")
+        ));
+        svc.register_user("shari@example.test", "Shari", "SalesTeam123!").unwrap();
+        let added = svc.invite_or_grant_member("mill", grant()).unwrap();
+        assert!(!added.created_user);
+        assert!(svc.authenticate_password("shari@example.test", "SalesTeam123!").is_ok());
+    }
+
+    #[test]
     fn member_deactivation_persists_and_blocks_login_sessions_and_tokens() {
         let store = AuthStore::open_in_memory().expect("in-memory auth store");
         let svc = AuthService::multi_user(store);

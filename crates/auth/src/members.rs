@@ -352,9 +352,14 @@ impl AuthService {
                         .filter(|s| !s.is_empty())
                     {
                         Some(pw) => pw.to_string(),
-                        None => {
+                        None if hosted => {
                             temporary_password_generated = true;
                             generate_random_token("invite_")
+                        }
+                        None => {
+                            return Err(MemberError::Validation(
+                                "This person has no account yet. Enter a password or ask them to create an account on this server first.".into(),
+                            ));
                         }
                     };
                     created_user = true;

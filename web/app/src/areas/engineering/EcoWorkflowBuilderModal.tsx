@@ -1,3 +1,4 @@
+import { canonicalRoleKey, formatRoleLabel, normalizeRoleList } from "../../lib/memberRoles";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -66,94 +67,8 @@ const ROLE_OPTIONS = [
   "admin",
 ];
 
-function isReadOnlyRole(role: string): boolean {
-  const lower = role.trim().toLowerCase();
-  return lower === "auditor" || lower === "viewer" || lower === "read_only";
-}
-
-function canonicalRoleKey(role: string): string {
-  switch (role.trim().toLowerCase()) {
-    case "admin":
-    case "administrator":
-    case "owner":
-      return "admin";
-    case "engineer":
-    case "engineering":
-      return "engineer";
-    case "quality":
-    case "quality_inspector":
-    case "qa":
-      return "quality_inspector";
-    case "planner":
-    case "manufacturing":
-    case "mfg":
-      return "planner";
-    case "buyer":
-    case "purchasing":
-    case "procurement":
-      return "buyer";
-    case "accountant":
-    case "finance":
-      return "accountant";
-    case "sales_rep":
-    case "sales":
-      return "sales_rep";
-    case "operator":
-    case "shop_floor_operator":
-    case "shop_floor":
-      return "shop_floor_operator";
-    case "warehouse":
-    case "warehouse_operator":
-    case "warehouse_clerk":
-      return "warehouse_operator";
-    case "viewer":
-    case "auditor":
-    case "read_only":
-      return "auditor";
-    default:
-      return role.trim().toLowerCase();
-  }
-}
-
-function normalizeRoleList(roles: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const r of roles) {
-    if (isReadOnlyRole(r)) continue;
-    const canon = canonicalRoleKey(r);
-    if (canon && !isReadOnlyRole(canon) && !seen.has(canon)) {
-      seen.add(canon);
-      out.push(canon);
-    }
-  }
-  return out;
-}
-
-function formatRoleLabel(role: string): string {
-  switch (canonicalRoleKey(role)) {
-    case "admin":
-      return "Admin";
-    case "engineer":
-      return "Engineering";
-    case "quality_inspector":
-      return "Quality";
-    case "planner":
-      return "Planner / Mfg";
-    case "buyer":
-      return "Purchasing";
-    case "accountant":
-      return "Accounting";
-    case "sales_rep":
-      return "Sales";
-    case "shop_floor_operator":
-      return "Shop Operator";
-    case "warehouse_operator":
-      return "Warehouse Operator";
-    case "auditor":
-      return "Auditor / Read-Only";
-    default:
-      return formatEnumLabel(role);
-  }
+function approvalRoles(roles: string[]): string[] {
+  return normalizeRoleList(roles).filter((role) => role !== "auditor");
 }
 
 function formatLaneLabel(lane?: string | null): string {
@@ -253,7 +168,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
       membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
         ? membersQuery.data.available_roles
         : ROLE_OPTIONS;
-    return normalizeRoleList(raw).filter((role) => !isReadOnlyRole(role));
+    return approvalRoles(raw);
   }, [membersQuery.data?.available_roles]);
 
   const memberDisplayById = useMemo(() => {
@@ -343,7 +258,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
           mode: s.mode || "parallel",
           roles:
             Array.isArray(s.roles) && s.roles.length > 0
-              ? normalizeRoleList(s.roles)
+              ? approvalRoles(s.roles)
               : ["engineer"],
           min_approvals: s.min_approvals ?? 1,
           sla_hours: s.sla_hours ?? null,
@@ -509,7 +424,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             s.sla_hours !== null && s.sla_hours !== undefined && Number(s.sla_hours) > 0
               ? Math.max(1, Math.round(Number(s.sla_hours)))
               : null;
-          const normalizedRoles = normalizeRoleList(s.roles);
+          const normalizedRoles = approvalRoles(s.roles);
           return {
             stage_id: s.stage_id || `stage-${idx + 1}`,
             name: s.name.trim() || `Stage ${idx + 1}`,
@@ -518,7 +433,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
             roles: normalizedRoles.length > 0 ? normalizedRoles : ["engineer"],
             min_approvals: Math.max(1, Number(s.min_approvals ?? 1) || 1),
             sla_hours: stSla,
-            ...(s.escalation_role && !isReadOnlyRole(canonicalRoleKey(s.escalation_role))
+            ...(s.escalation_role && canonicalRoleKey(s.escalation_role) !== "auditor"
               ? { escalation_role: canonicalRoleKey(s.escalation_role) }
               : {}),
           };
@@ -582,7 +497,7 @@ export function EcoWorkflowBuilderModal({ open, onClose }: EcoWorkflowBuilderMod
     setStages((prev) =>
       prev.map((st, idx) => {
         if (idx !== stageIdx) return st;
-        const normalized = normalizeRoleList(st.roles);
+        const normalized = approvalRoles(st.roles);
         const has = normalized.includes(canon);
         if (has && normalized.length <= 1) return { ...st, roles: normalized };
         return {

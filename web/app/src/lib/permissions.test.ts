@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FULL_CAPABILITIES, type CapabilityMap } from "../types/domain";
+import { memberAccess, normalizeRoleList } from "./memberRoles";
 import { canRaiseEscalation, departmentsOf, holdsRole, isReadOnlyMember } from "./permissions";
 
 const NONE: CapabilityMap = Object.fromEntries(
@@ -9,6 +10,12 @@ const NONE: CapabilityMap = Object.fromEntries(
 const only = (caps: Partial<CapabilityMap>): CapabilityMap => ({ ...NONE, ...caps });
 
 describe("role rules", () => {
+  it("shows the company roles once under the same names used to assign them", () => {
+    expect(memberAccess(true, [])).toBe("Administrator · This computer");
+    expect(memberAccess(false, ["sales", "SalesRep", "planner"])).toBe("Sales representative, Planner");
+    expect(normalizeRoleList(["viewer", "read_only", "QualityInspector"])).toEqual(["auditor", "quality_inspector"]);
+  });
+
   it("places each member in the queues their role works", () => {
     expect(departmentsOf(FULL_CAPABILITIES)).toEqual([
       "finance",

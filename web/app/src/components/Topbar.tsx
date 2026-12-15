@@ -8,6 +8,7 @@ import { isTauriRuntime } from "../api/client";
 import { WriteToDerek } from "./WriteToDerek";
 import { TeamMembersModal } from "../areas/engineering/TeamMembersModal";
 import { AboutDialog } from "./AboutDialog";
+import { memberAccess } from "../lib/memberRoles";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -52,6 +53,7 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
     setAuthModalOpen,
     setAgentConnectOpen,
     authUser,
+    activeRoles,
     activeTenant,
     activeTenantProfile,
     isLiveServerConnected,
@@ -200,10 +202,11 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
 
             {userMenuOpen && (
               <div className="topbar-menu-popover" role="menu" data-testid="topbar-user-menu">
-                {authUser && (authUser.display_name || !authUser.localOwner) && (
+                {authUser && (
                   <div className="topbar-menu-header">
                     {authUser.display_name && <div className="topbar-menu-header-name">{authUser.display_name}</div>}
                     {!authUser.localOwner && <div className="topbar-menu-header-email">{authUser.email}</div>}
+                    <div className="topbar-menu-access">{memberAccess(authUser.localOwner, activeRoles)}</div>
                   </div>
                 )}
                 <button
@@ -242,22 +245,24 @@ export function Topbar({ offlineSync, isColdStartGate = false, onOpenBackupResto
                 >
                   <span>{density === "comfortable" ? "Dense layout" : "Comfortable layout"}</span>
                 </button>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={showSapCodes}
-                  className="topbar-menu-item topbar-menu-switch"
-                  data-testid="toggle-show-sap-codes"
-                  onClick={() => setShowSapCodes(!showSapCodes)}
-                >
-                  <span className="topbar-menu-switch-label">Show SAP transaction codes</span>
-                  <span
-                    className={`topbar-switch-track${showSapCodes ? " is-on" : ""}`}
-                    aria-hidden="true"
+                {!isBooksCalm && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={showSapCodes}
+                    className="topbar-menu-item topbar-menu-switch"
+                    data-testid="toggle-show-sap-codes"
+                    onClick={() => setShowSapCodes(!showSapCodes)}
                   >
-                    <span className="topbar-switch-thumb" />
-                  </span>
-                </button>
+                    <span className="topbar-menu-switch-label">Show SAP transaction codes</span>
+                    <span
+                      className={`topbar-switch-track${showSapCodes ? " is-on" : ""}`}
+                      aria-hidden="true"
+                    >
+                      <span className="topbar-switch-thumb" />
+                    </span>
+                  </button>
+                )}
                 {caps.can_manage_members && isLiveServerConnected && !authUser?.localOwner && (
                   <button type="button" role="menuitem" className="topbar-menu-item"
                     onClick={() => { setUserMenuOpen(false); setTeamOpen(true); }}>

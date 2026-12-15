@@ -9,6 +9,7 @@ import {
   setStoredBearerToken,
 } from "../api/client";
 import { useAppState } from "../state/AppStateContext";
+import { formatRoleLabel, memberAccess, memberRoles } from "../lib/memberRoles";
 import { YourNameField } from "./YourNameField";
 
 interface ApiTokenRecord {
@@ -31,20 +32,7 @@ interface MintTokenResponse {
   record: ApiTokenRecord;
 }
 
-const ASSIGNABLE_ROLES: Array<{ value: string; label: string }> = [
-  { value: "admin", label: "Admin" },
-  { value: "accountant", label: "Accountant" },
-  { value: "engineer", label: "Engineer" },
-  { value: "planner", label: "Planner" },
-  { value: "buyer", label: "Buyer" },
-  { value: "sales_rep", label: "Sales Rep" },
-  { value: "warehouse_operator", label: "Warehouse" },
-  { value: "shop_floor_operator", label: "Shop Floor" },
-  { value: "quality_inspector", label: "Quality" },
-  { value: "auditor", label: "Auditor (Read-Only)" },
-];
-
-type AuthTabMode = "login" | "register" | "token" | "tokens";
+type AuthTabMode = "login" | "register" | "token";
 
 export function AuthModal() {
   const queryClient = useQueryClient();
@@ -52,6 +40,7 @@ export function AuthModal() {
     authModalOpen,
     setAuthModalOpen,
     authUser,
+    activeRoles,
     hydrateAuthSession,
     isLiveServerConnected,
     liveAuthenticated,
@@ -74,10 +63,10 @@ export function AuthModal() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // API & Agent Token Management state
+  const [showTokens, setShowTokens] = useState(false);
   const [tokenLabel, setTokenLabel] = useState("");
   const [tokenKind, setTokenKind] = useState<"personal" | "agent">("personal");
-  const [selectedRoles, setSelectedRoles] = useState<string[]>(["admin"]);
+  const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
   const [expiresInDays, setExpiresInDays] = useState<string>("90");
   const [minting, setMinting] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -90,17 +79,15 @@ export function AuthModal() {
 
   useEffect(() => {
     if (!authModalOpen) return;
+    setShowTokens(false);
     setError(null);
     setNewlyMintedSecret(null);
-    if (liveAuthenticated) {
-      setMode("tokens");
-    } else {
-      setMode((prev) => (prev === "tokens" ? "login" : prev));
-    }
+    setMode("login");
+    setSelectedRoles([]);
   }, [authModalOpen, liveAuthenticated]);
 
   const tokensQueryEnabled =
-    authModalOpen && liveAuthenticated && mode === "tokens" && Boolean(activeTenant);
+    authModalOpen && showTokens && liveAuthenticated && Boolean(activeTenant);
 
   const tokensQuery = useQuery({
     queryKey: ["auth-tokens", activeTenant],
@@ -179,7 +166,7 @@ export function AuthModal() {
   const toggleRole = (roleValue: string) => {
     setSelectedRoles((prev) => {
       if (prev.includes(roleValue)) {
-        return prev.length > 1 ? prev.filter((r) => r !== roleValue) : prev;
+        return prev.filter((r) => r !== roleValue);
       }
       return [...prev, roleValue];
     });
@@ -225,11 +212,12 @@ export function AuthModal() {
         isAgent: tokenKind === "agent",
       });
       setTokenLabel("");
+      setSelectedRoles([]);
       void queryClient.invalidateQueries({ queryKey: ["auth-tokens", activeTenant] });
       pushToast({
         tone: "ok",
         title: `Created ${tokenKind === "agent" ? "agent" : "API"} token "${cleanLabel}"`,
-        detail: `It works only for ${activeTenantObj?.legal_name || "this company"}. Copy it now: it won't be shown again.`,
+        detail: `It works only for ${activeTenantObj?.legal_name || "this company"}. Copy it before closing this window.`,
       });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -288,7 +276,7 @@ export function AuthModal() {
     >
       <div
         className="modal-card"
-        style={{ maxWidth: mode === "tokens" ? 620 : 460 }}
+        style={{ maxWidth: showTokens ? 620 : 460 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -309,7 +297,16 @@ export function AuthModal() {
         <div className="modal-body">
           {authUser && (
             <div className="account-identity">
+              <div className="account-access">
+                <strong>{activeTenantLabel}</strong>
+                <span>{memberAccess(authUser.localOwner, activeRoles)}</span>
+              </div>
               <YourNameField />
+              {authUser.localOwner && (
+                <a className="btn-link" href="https://bomcad.com/reference/team-server/#team-members" target="_blank" rel="noopener noreferrer">
+                  Set up separate sign-ins and roles for your team ↗
+                </a>
+              )}
               {!authUser.localOwner && (
                 <div className="account-email-row">
                   <span className="mono">{authUser.email}</span>
@@ -322,59 +319,47 @@ export function AuthModal() {
             </div>
           )}
 
-          {!authUser?.localOwner && (
-          <div className="segmented" style={{ alignSelf: "flex-start", flexWrap: "wrap" }}>
-            {liveAuthenticated && (
+          {!liveAuthenticated && (
+            <div className="segmented" style={{ alignSelf: "flex-start", flexWrap: "wrap" }}>
               <button
                 type="button"
-                className={mode === "tokens" ? "active" : ""}
+                className={mode === "login" ? "active" : ""}
                 onClick={() => {
                   setError(null);
-                  setMode("tokens");
+                  setMode("login");
+                }}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                className={mode === "register" ? "active" : ""}
+                onClick={() => {
+                  setError(null);
+                  setMode("register");
+                }}
+              >
+                Create an account
+              </button>
+              <button
+                type="button"
+                className={mode === "token" ? "active" : ""}
+                onClick={() => {
+                  setError(null);
+                  setMode("token");
                 }}
               >
                 <KeyRound size={11} />
-                <span>Tokens for agents and programs</span>
+                <span>Access token</span>
               </button>
-            )}
-            <button
-              type="button"
-              className={mode === "login" ? "active" : ""}
-              onClick={() => {
-                setError(null);
-                setMode("login");
-              }}
-            >
-              Sign in
-            </button>
-            <button
-              type="button"
-              className={mode === "register" ? "active" : ""}
-              onClick={() => {
-                setError(null);
-                setMode("register");
-              }}
-            >
-              Create an account
-            </button>
-            <button
-              type="button"
-              className={mode === "token" ? "active" : ""}
-              onClick={() => {
-                setError(null);
-                setMode("token");
-              }}
-            >
-              <KeyRound size={11} />
-              <span>Access token</span>
-            </button>
-          </div>
+            </div>
           )}
 
           {error && <div className="banner banner-error">{error}</div>}
 
-          {mode === "tokens" && liveAuthenticated ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {liveAuthenticated ? (
+            <details className="account-tokens" onToggle={(e) => setShowTokens(e.currentTarget.open)}>
+              <summary>API tokens for apps and agents</summary>
               {newlyMintedSecret && (
                 <div
                   className="banner banner-ok"
@@ -382,7 +367,7 @@ export function AuthModal() {
                   style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}
                 >
                   <div style={{ fontWeight: 650, fontSize: "var(--text-xs)" }}>
-                    Copy the token for {newlyMintedSecret.label} now; it won't be shown again:
+                    Copy the token for {newlyMintedSecret.label} before closing this window.
                   </div>
                   <div className="deeplink-box">
                     <code style={{ userSelect: "all" }}>{newlyMintedSecret.rawToken}</code>
@@ -477,24 +462,25 @@ export function AuthModal() {
                   </div>
                   <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                     {tokenKind === "agent"
-                      ? "It can read and propose changes; a person approves each one."
+                      ? "It can read and propose changes. A person approves each one."
                       : "It can do what the roles you choose allow."}
                   </span>
                 </div>
 
                 {tokenKind === "personal" && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {ASSIGNABLE_ROLES.map((role) => {
-                      const active = selectedRoles.includes(role.value);
+                    {memberRoles.map((role) => {
+                      const active = selectedRoles.includes(role);
                       return (
                         <button
-                          key={role.value}
+                          key={role}
                           type="button"
-                          onClick={() => toggleRole(role.value)}
+                          aria-pressed={active}
+                          onClick={() => toggleRole(role)}
                           className={`badge ${active ? "badge-teal" : "badge-neutral"}`}
                           style={{ cursor: "pointer" }}
                         >
-                          {role.label}
+                          {formatRoleLabel(role)}
                         </button>
                       );
                     })}
@@ -603,7 +589,7 @@ export function AuthModal() {
                   </div>
                 )}
               </div>
-            </div>
+            </details>
           ) : (
             <form
               id="auth-form"
@@ -670,7 +656,7 @@ export function AuthModal() {
           <button type="button" className="btn" onClick={() => setAuthModalOpen(false)}>
             Close
           </button>
-          {mode !== "tokens" && (
+          {!liveAuthenticated && (
             <button type="submit" form="auth-form" className="btn btn-primary" disabled={busy}>
               {busy ? "Authenticating…" : mode === "register" ? "Create Account" : "Connect"}
             </button>

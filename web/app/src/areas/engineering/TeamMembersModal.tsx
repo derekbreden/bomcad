@@ -1,116 +1,13 @@
 import { useServerStatus } from "../../api/useServerStatus";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Check, Lock, Plus, Shield, UserPlus, Users } from "lucide-react";
+import { AlertTriangle, Check, Lock, Plus, UserPlus, Users } from "lucide-react";
 import { bomcadApi, formatApiError } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu } from "../../components/RowActionMenu";
-import { formatEnumLabel } from "../../lib/enumLabels";
+import { canonicalRoleKey, formatRoleLabel, memberRoles, normalizeRoleList } from "../../lib/memberRoles";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type { TenantMemberDto } from "../../types/domain";
-
-const DEFAULT_ROLES = [
-  "admin",
-  "engineer",
-  "quality_inspector",
-  "planner",
-  "buyer",
-  "accountant",
-  "sales_rep",
-  "shop_floor_operator",
-  "warehouse_operator",
-  "auditor",
-];
-
-/**
- * Maps `Role` names and their aliases onto the one role ID `POST/PUT /tenants/{tenant}/members`
- * accepts, so editing a member keeps their existing roles (`quality_inspector` and `quality`,
- * `shop_floor_operator` and `operator`, `auditor` and `viewer`, `warehouse_clerk` and
- * `warehouse_operator`, `manufacturing` and `planner`).
- */
-function canonicalRoleKey(role: string): string {
-  switch (role.trim().toLowerCase()) {
-    case "admin":
-    case "administrator":
-    case "owner":
-      return "admin";
-    case "engineer":
-    case "engineering":
-      return "engineer";
-    case "quality":
-    case "quality_inspector":
-    case "qa":
-      return "quality_inspector";
-    case "planner":
-    case "manufacturing":
-    case "mfg":
-      return "planner";
-    case "buyer":
-    case "purchasing":
-    case "procurement":
-      return "buyer";
-    case "accountant":
-    case "finance":
-      return "accountant";
-    case "sales_rep":
-    case "sales":
-      return "sales_rep";
-    case "operator":
-    case "shop_floor_operator":
-    case "shop_floor":
-      return "shop_floor_operator";
-    case "warehouse":
-    case "warehouse_operator":
-    case "warehouse_clerk":
-      return "warehouse_operator";
-    case "viewer":
-    case "auditor":
-    case "read_only":
-      return "auditor";
-    default:
-      return role.trim().toLowerCase();
-  }
-}
-
-function normalizeRoleList(roles: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const r of roles) {
-    const canon = canonicalRoleKey(r);
-    if (canon && !seen.has(canon)) {
-      seen.add(canon);
-      out.push(canon);
-    }
-  }
-  return out;
-}
-
-function formatRoleLabel(role: string): string {
-  switch (canonicalRoleKey(role)) {
-    case "admin":
-      return "Admin";
-    case "engineer":
-      return "Engineering";
-    case "quality_inspector":
-      return "Quality";
-    case "planner":
-      return "Planner / Mfg";
-    case "buyer":
-      return "Purchasing";
-    case "accountant":
-      return "Accounting";
-    case "sales_rep":
-      return "Sales";
-    case "shop_floor_operator":
-      return "Shop Operator";
-    case "warehouse_operator":
-      return "Warehouse";
-    case "auditor":
-      return "Auditor / Read-Only";
-    default:
-      return formatEnumLabel(role);
-  }
-}
 
 export interface TeamMembersModalProps {
   open: boolean;
@@ -139,14 +36,14 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
     const raw =
       membersQuery.data?.available_roles && membersQuery.data.available_roles.length > 0
         ? membersQuery.data.available_roles
-        : DEFAULT_ROLES;
+        : memberRoles;
     return normalizeRoleList(raw);
   }, [membersQuery.data?.available_roles]);
 
   // Add new member form state
   const [newEmail, setNewEmail] = useState("");
   const [newName, setNewName] = useState("");
-  const [newRoles, setNewRoles] = useState<string[]>(["engineer"]);
+  const [newRoles, setNewRoles] = useState<string[]>([]);
   const [newPassword, setNewPassword] = useState("");
   const [adding, setAdding] = useState(false);
 
@@ -162,7 +59,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
       setNewEmail("");
       setNewName("");
       setNewPassword("");
-      setNewRoles(["engineer"]);
+      setNewRoles([]);
     }
   }, [open]);
 
@@ -170,7 +67,6 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
     const canon = canonicalRoleKey(role);
     const normalized = normalizeRoleList(list);
     if (normalized.includes(canon)) {
-      if (normalized.length <= 1) return;
       setList(normalized.filter((r) => r !== canon));
     } else {
       setList([...normalized, canon]);
@@ -179,7 +75,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canManage) return;
+    if (!canManage || newRoles.length === 0) return;
     const email = newEmail.trim();
     if (!email) {
       pushToast({ tone: "warn", title: "Enter an email address for the team member" });
@@ -201,14 +97,12 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
       pushToast({
         tone: "ok",
         title: `Added ${res.member.display_name || res.member.email}`,
-        detail: `${normalizeRoleList(res.member.roles).map(formatRoleLabel).join(", ")}${
-          res.temporary_password_generated && !res.invitation ? " · temporary password created" : ""
-        }.`,
+        detail: normalizeRoleList(res.member.roles).map(formatRoleLabel).join(", "),
       });
       setNewEmail("");
       setNewName("");
       setNewPassword("");
-      setNewRoles(["engineer"]);
+      setNewRoles([]);
     } catch (err) {
       reportApiError("Add team member", err);
     } finally {
@@ -270,8 +164,8 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
     <DrawerModal
       open={open}
       onClose={onClose}
-      title="Team & CCB Approval Roles"
-      subtitle="Assign Engineering, Quality, Manufacturing, and Admin sign-off roles for change reviews and multi-person approvals."
+      title="Team members"
+      subtitle={activeTenantObj?.legal_name}
       variant="modal"
       width="lg"
       testId="team-members-modal"
@@ -288,7 +182,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
           <div className="banner banner-info" data-testid="team-readonly-banner">
             <Lock size={15} style={{ flexShrink: 0 }} />
             <span>
-              <strong>Read-only team roster</strong> — ask a Workspace Admin to add or change roles.
+              An administrator can add people or change their roles.
             </span>
           </div>
         )}
@@ -310,7 +204,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, fontSize: "var(--text-sm)" }}>
             <UserPlus size={14} style={{ color: "var(--accent-ink)" }} />
-            <span>Add Workspace Member</span>
+            <span>Add a team member</span>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
             <label className="form-field">
@@ -327,7 +221,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
               />
             </label>
             <label className="form-field">
-              <span>Display Name</span>
+              <span>Display name</span>
               <input
                 className="input"
                 placeholder="Alex Rivera"
@@ -338,11 +232,11 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
               />
             </label>
             {!hosted && <label className="form-field">
-              <span>Password (optional)</span>
+              <span>Password for a new sign-in</span>
               <input
                 type="password"
                 className="input"
-                placeholder="Auto-generated if blank"
+                placeholder="Blank for existing accounts"
                 disabled={!canManage}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
@@ -351,7 +245,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600 }}>
-              Assigned CCB &amp; Workspace Roles
+              Company roles (choose at least one)
             </span>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {availableRoles.map((role) => {
@@ -364,6 +258,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                     className={`btn ${selected ? "btn-primary" : ""}`}
                     style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
                     onClick={() => toggleRole(newRoles, setNewRoles, role)}
+                    aria-pressed={selected}
                     data-testid={`team-new-role-${role}`}
                   >
                     {selected && <Check size={11} />}
@@ -377,11 +272,11 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={!canManage || adding || !newEmail.trim()}
+              disabled={!canManage || adding || !newEmail.trim() || !newRoles.length}
               data-testid="team-add-submit-btn"
             >
               <Plus size={13} />
-              <span>{adding ? "Adding…" : "Add Team Member"}</span>
+              <span>{adding ? "Adding…" : "Add team member"}</span>
             </button>
           </div>
         </form>
@@ -399,12 +294,8 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
           <div className="card-header">
             <h3 className="card-title">
               <Users size={14} />
-              <span>Workspace Members ({members.length})</span>
+              <span>Members ({members.length})</span>
             </h3>
-            <span className="badge badge-teal">
-              <Shield size={11} />
-              <span>Role-Based Sign-Offs</span>
-            </span>
           </div>
           {membersQuery.isLoading ? (
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
@@ -421,15 +312,15 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
             </div>
           ) : members.length === 0 ? (
             <div className="card-body" style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
-              No team members listed yet. Add reviewers above to enable multi-department CCB approvals.
+              No one has been added to this company yet.
             </div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table stack-on-phone">
                 <thead>
                   <tr>
                     <th>Member</th>
-                    <th>Assigned Roles</th>
+                    <th>Company roles</th>
                     <th>Status</th>
                     <th className="align-right">Actions</th>
                   </tr>
@@ -444,7 +335,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                     const editRoleChoices = normalizeRoleList([...availableRoles, ...editRoles]);
                     return (
                       <tr key={m.user_id} data-testid={`team-member-row-${m.user_id}`}>
-                        <td>
+                        <td data-label="Member">
                           <div style={{ fontWeight: 650 }}>
                             {m.display_name || m.email}
                             {m.is_local_owner && (
@@ -457,7 +348,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                             {m.email}
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Roles">
                           {isEditing ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
@@ -470,6 +361,7 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                                       className={`btn ${sel ? "btn-primary" : ""}`}
                                       style={{ padding: "2px 7px", fontSize: "var(--text-xs)" }}
                                       onClick={() => toggleRole(editRoles, setEditRoles, role)}
+                                      aria-pressed={sel}
                                       data-testid={`team-edit-role-${m.user_id}-${role}`}
                                     >
                                       {sel && <Check size={10} />}
@@ -488,33 +380,16 @@ export function TeamMembersModal({ open, onClose }: TeamMembersModalProps) {
                               </label>
                             </div>
                           ) : (
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                              {roleList.map((r) => (
-                                <span
-                                  key={r}
-                                  className={`badge ${
-                                    r === "admin"
-                                      ? "badge-teal"
-                                      : r === "engineer"
-                                        ? "badge-blue"
-                                        : r === "quality_inspector"
-                                          ? "badge-green"
-                                          : "badge-neutral"
-                                  }`}
-                                >
-                                  {formatRoleLabel(r)}
-                                </span>
-                              ))}
-                            </div>
+                            <span>{roleList.map(formatRoleLabel).join(", ")}</span>
                           )}
                         </td>
-                        <td>
+                        <td data-label="Status">
                           <span className={`status-signal ${m.is_active ? "ok" : "neutral"}`}>
                             <span className="dot" />
                             <span>{m.is_active ? "Active" : "Inactive"}</span>
                           </span>
                         </td>
-                        <td className="align-right">
+                        <td data-label="Actions" className="align-right">
                           {!canManage ? (
                             <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
                               View only

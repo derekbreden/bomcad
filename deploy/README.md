@@ -32,6 +32,19 @@ Open that address in your browser and create the administrator account.
   simpler.
 - **To try it on this computer,** leave `BOMCAD_DOMAIN=localhost` and open `https://localhost`.
 
+## Team members
+
+Give each person the server address. Have them choose **New here? Create an account** and set
+their own password. As administrator, open the company they need and choose **Team members**
+from your account menu.
+
+Enter the email address they used and leave the password blank. Choose their roles and select
+**Add team member**. For example, a sales representative can send a shortage to a planner.
+Give someone who only needs to review the books the **Auditor (read-only)** role.
+
+They can sign in at the same address and open the company. The account menu shows their roles
+in that company. To give them access to another company, open it and add the same email there.
+
 ## Backups and updates
 
 Download a backup of a company from **Download backup** at the bottom of the screen, or from
