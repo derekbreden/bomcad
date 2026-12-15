@@ -15,12 +15,13 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::builds_sales::{
-    BooksInvoice, BooksShipment, EstimateMode, InvoiceLineV2, list_customer_invoices,
-    list_estimates, list_shipments,
+    BooksInvoice, BooksShipment, EstimateMode, InvoiceLineInput, InvoiceLineV2,
+    list_customer_invoices, list_estimates, list_shipments,
 };
 use crate::crm_service::list_service_customers;
 use crate::types::round_ccy;
 use crate::vault::BooksWorkspace;
+use bomcad_master::{CustomerRecord, ListQuery, MasterStore, PostalAddress};
 
 /// Returns `true` ONLY for genuine public HTTPS live payment URLs.
 ///
@@ -204,10 +205,7 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
         .into_iter()
         .find(|e| e.estimate_id == estimate_id.trim())
         .ok_or_else(|| ErpError::NotFound(format!("estimate '{estimate_id}' not found")))?;
-    let customer = list_service_customers(ws)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.customer_id == est.customer_id);
+    let (party, terms_days) = customer_on_file(ws, &est.customer_id, &est.customer_name);
 
     let lines: Vec<InvoiceLineV2> = if est.line_details.is_empty() {
         est.lines.iter().cloned().map(Into::into).collect()
@@ -263,25 +261,10 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
         valid_until: Some(est.valid_until),
         currency: ws.currency(),
         branding: company_branding_from_workspace(ws),
-        customer: PartyAddress {
-            name: est.customer_name.clone(),
-            attention: None,
-            street: String::new(),
-            city: String::new(),
-            state: String::new(),
-            postal_code: String::new(),
-            country_iso2: String::new(),
-            tax_id: None,
-            email: customer.as_ref().and_then(|c| c.email.clone()),
-            phone: customer.as_ref().and_then(|c| c.phone.clone()),
-        },
+        customer: party,
         service_or_property_address: None,
         project_title: None,
-        payment_terms: customer
-            .as_ref()
-            .map(|c| c.payment_terms_days)
-            .filter(|days| *days > 0)
-            .map(|days| format!("Net {days}")),
+        payment_terms: terms_days.map(|days| format!("Net {days}")),
         pricing,
         scope_notes: Vec::new(),
         terms_and_conditions: Vec::new(),
@@ -291,11 +274,98 @@ pub fn render_estimate_pdf(ws: &BooksWorkspace, estimate_id: &str) -> ErpResult<
     render_quote_pdf(&doc).map_err(|e| ErpError::Storage(format!("estimate PDF error: {e}")))
 }
 
-fn invoice_at(
+/// The customer as the documents they receive address them: the name on the record, the billing
+/// address (else the shipping address) from the customer book, their email and phone, and their
+/// payment terms in days when any are recorded.
+fn customer_on_file(
     ws: &BooksWorkspace,
-    id: &str,
-    date: NaiveDate,
-) -> ErpResult<Option<BooksInvoice>> {
+    customer_id: &str,
+    customer_name: &str,
+) -> (PartyAddress, Option<u16>) {
+    let id = customer_id.trim();
+    let name = customer_name.trim();
+    let record: Option<CustomerRecord> = ws.tenant_db().and_then(|db| {
+        db.with_reader(|conn| {
+            MasterStore::list::<CustomerRecord>(
+                conn,
+                &ListQuery {
+                    company: Some(ws.company().as_str().to_string()),
+                    limit: Some(1000),
+                    ..Default::default()
+                },
+            )
+        })
+        .ok()
+        .and_then(|page| {
+            let customers: Vec<CustomerRecord> = page.items.into_iter().map(|s| s.data).collect();
+            let by_id = customers
+                .iter()
+                .position(|c| c.id.as_str() == id || c.code.eq_ignore_ascii_case(id));
+            let by_name = || {
+                customers
+                    .iter()
+                    .position(|c| !name.is_empty() && c.name.trim().eq_ignore_ascii_case(name))
+            };
+            by_id.or_else(by_name).map(|i| customers[i].clone())
+        })
+    });
+    let service = list_service_customers(ws)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.customer_id == id);
+    let address: Option<PostalAddress> = record
+        .as_ref()
+        .and_then(|c| {
+            c.billing_address
+                .clone()
+                .or_else(|| c.shipping_address.clone())
+        })
+        .or_else(|| service.as_ref().and_then(|c| c.billing_address.clone()));
+    let street = address
+        .as_ref()
+        .map(|a| match a.street2.as_deref().map(str::trim) {
+            Some(s2) if !s2.is_empty() => format!("{}, {s2}", a.street.trim()),
+            _ => a.street.trim().to_string(),
+        });
+    let terms_days = record
+        .as_ref()
+        .map(|c| c.payment_terms_days)
+        .or_else(|| service.as_ref().map(|c| c.payment_terms_days))
+        .filter(|days| *days > 0);
+    let party = PartyAddress {
+        name: name.to_string(),
+        attention: None,
+        street: street.unwrap_or_default(),
+        city: address
+            .as_ref()
+            .map(|a| a.city.trim().to_string())
+            .unwrap_or_default(),
+        state: address
+            .as_ref()
+            .map(|a| a.state.trim().to_string())
+            .unwrap_or_default(),
+        postal_code: address
+            .as_ref()
+            .map(|a| a.postal_code.trim().to_string())
+            .unwrap_or_default(),
+        country_iso2: address
+            .as_ref()
+            .map(|a| a.country_iso2.trim().to_string())
+            .unwrap_or_default(),
+        tax_id: None,
+        email: record
+            .as_ref()
+            .and_then(|c| c.email.clone())
+            .or_else(|| service.as_ref().and_then(|c| c.email.clone())),
+        phone: record
+            .as_ref()
+            .and_then(|c| c.phone.clone())
+            .or_else(|| service.as_ref().and_then(|c| c.phone.clone())),
+    };
+    (party, terms_days)
+}
+
+fn invoice_at(ws: &BooksWorkspace, id: &str, date: NaiveDate) -> ErpResult<Option<BooksInvoice>> {
     Ok(list_customer_invoices(ws, date)?
         .invoices
         .into_iter()
@@ -392,10 +462,10 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     // FROM & BILL TO address blocks.
     let from_lines = build_from_lines(&branding, &legal_name);
-    let bill_to_lines = vec![
-        inv.customer_name.clone(),
-        format!("Customer ID: {}", inv.customer_id),
-    ];
+    let mut bill_to_lines = customer_on_file(ws, &inv.customer_id, &inv.customer_name)
+        .0
+        .display_lines();
+    bill_to_lines.push(format!("Customer ID: {}", inv.customer_id));
     doc.draw_two_column_cards("FROM", &from_lines, "BILL TO", &bill_to_lines);
 
     if let Some(ref ship) = linked_shipment {
@@ -413,25 +483,30 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
 
     // Line items table with optional Part Revision / Heat Lot / Serial metadata.
     doc.draw_section_heading("Line Items");
-    let columns = vec![
-        TableColumn::new("Item", 96.0, Align::Left),
-        TableColumn::new("Description / Rev / Lot", 224.0, Align::Left),
+    let part_of = |l: &InvoiceLineInput| -> Option<String> {
+        let part = l.part_id.trim();
+        (!l.is_service && !part.is_empty()).then(|| part.to_string())
+    };
+    let has_parts = inv.lines.iter().any(|l| part_of(l).is_some());
+    let mut columns = Vec::new();
+    if has_parts {
+        columns.push(TableColumn::new("Item", 96.0, Align::Left));
+    }
+    columns.extend([
+        TableColumn::new(
+            if linked_shipment.is_some() { "Description / Rev / Lot" } else { "Description" },
+            if has_parts { 224.0 } else { 320.0 },
+            Align::Left,
+        ),
         TableColumn::new("Qty", 50.0, Align::Right),
         TableColumn::new("Unit Price", 80.0, Align::Right),
         TableColumn::new("Amount", 90.0, Align::Right),
-    ];
+    ]);
     let rows: Vec<TableRow> = inv
         .lines
         .iter()
         .map(|l| {
             let line_total = round_ccy(l.quantity * l.unit_price, ccy);
-            let item_label = if l.is_service {
-                "SERVICE".to_string()
-            } else if l.part_id.trim().is_empty() {
-                "ITEM".to_string()
-            } else {
-                l.part_id.clone()
-            };
 
             let mut desc = l.description.clone();
             let mut tags = Vec::new();
@@ -454,13 +529,17 @@ fn render_invoice(ws: &BooksWorkspace, inv: BooksInvoice) -> ErpResult<Vec<u8>> 
                 desc.push_str(&tags.join(" · "));
             }
 
-            TableRow::new(vec![
-                CellContent::Monospace(item_label),
+            let mut cells = Vec::new();
+            if has_parts {
+                cells.push(CellContent::Monospace(part_of(l).unwrap_or_default()));
+            }
+            cells.extend([
                 CellContent::Text(desc),
                 CellContent::Monospace(l.quantity.normalize().to_string()),
                 CellContent::Monospace(format_unit_price(l.unit_price, ccy)),
                 CellContent::Monospace(format_amount(line_total, ccy)),
-            ])
+            ]);
+            TableRow::new(cells)
         })
         .collect();
     doc.draw_table(&columns, &rows);
@@ -561,6 +640,7 @@ mod tests {
         InvoiceLineInput, PaymentLinkRequest, create_customer_invoice, create_estimate,
         create_payment_link,
     };
+    use crate::crm_service::{UpsertServiceCustomerRequest, upsert_service_customer};
     use crate::types::ActionSignOff;
     use crate::vault::CreateCompanyRequest;
 
@@ -757,6 +837,33 @@ mod tests {
             },
         )
         .unwrap();
+        upsert_service_customer(
+            &ws,
+            UpsertServiceCustomerRequest {
+                customer_id: "CUST-OAKRIDGE".into(),
+                name: "Oakridge Dental Plaza".into(),
+                email: Some("facilities@oakridgedental.example".into()),
+                phone: None,
+                sms_opt_in: false,
+                payment_terms_days: 15,
+                tax_exempt: false,
+                exemption_cert_no: None,
+                default_revenue_account: String::new(),
+                default_tax_zone: None,
+                billing_address: Some(PostalAddress {
+                    street: "1250 Commerce Pkwy".into(),
+                    street2: Some("Suite 200".into()),
+                    city: "Madison".into(),
+                    state: "wi".into(),
+                    postal_code: "53711".into(),
+                    country_iso2: "US".into(),
+                }),
+                properties: Vec::new(),
+                active: true,
+                sign_off: ActionSignOff::owner_confirmed("dana"),
+            },
+        )
+        .unwrap();
         create_estimate(
             &ws,
             CreateEstimateV2Request {
@@ -785,9 +892,43 @@ mod tests {
         assert!(!text.contains("QUOTATION"), "{text}");
         assert!(text.contains("EST-1042"), "{text}");
         assert!(text.contains("Oakridge Dental Plaza"), "{text}");
+        assert!(text.contains("1250 Commerce Pkwy, Suite 200"), "{text}");
+        assert!(text.contains("Madison, WI 53711"), "{text}");
+        assert!(text.contains("facilities@oakridgedental.example"), "{text}");
+        assert!(text.contains("Net 15"), "{text}");
         assert!(text.contains("1,280.00"), "{text}");
         assert!(text.contains("This estimate is valid through 2026-05-02"), "{text}");
         assert!(render_estimate_pdf(&ws, "EST-MISSING").is_err());
+
+        let request: CreateInvoiceV2Request = CreateInvoiceRequest {
+                invoice_id: "INV-1042".into(),
+                date: nd(2026, 4, 20),
+                due_date: Some(nd(2026, 5, 5)),
+                customer_id: "CUST-OAKRIDGE".into(),
+                customer_name: "Oakridge Dental Plaza".into(),
+                shipment_id: None,
+                estimate_id: None,
+                revenue_account: None,
+                lines: vec![InvoiceLineInput {
+                    part_id: String::new(),
+                    description: "Spring hardwood mulch refresh (8 cu yd)".into(),
+                    quantity: dec("1"),
+                    unit_price: dec("1280.00"),
+                    is_service: true,
+                }],
+                tax_amount: Some(dec("0.00")),
+                tax_note: String::new(),
+                sign_off: ActionSignOff::owner_confirmed("dana"),
+            }
+            .into();
+        create_customer_invoice(&ws, request).unwrap();
+        let text =
+            extract_pdf_text(&render_domestic_invoice_pdf(&ws, "INV-1042").expect("render invoice"));
+        assert!(text.contains("1250 Commerce Pkwy, Suite 200"), "{text}");
+        assert!(text.contains("Spring hardwood mulch refresh"), "{text}");
+        assert!(!text.contains("(SERVICE)"), "{text}");
+        assert!(!text.contains("(ITEM)"), "{text}");
+        assert!(text.contains("(DESCRIPTION)"), "{text}");
     }
 
 }

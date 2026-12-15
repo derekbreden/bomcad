@@ -5732,6 +5732,7 @@ fn build_books_subledger_envelopes(
                 .or(cust.billing_address.as_ref())
                 .map(|a| a.state.trim().to_ascii_uppercase())
                 .filter(|s| !s.is_empty()),
+            billing_address: cust.billing_address.clone(),
             properties: Vec::new(),
             active: true,
         };

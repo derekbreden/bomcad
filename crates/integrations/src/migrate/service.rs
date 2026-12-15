@@ -806,6 +806,7 @@ fn hydrate_books_subledgers_from_master(
                         .or(c.billing_address.as_ref())
                         .map(|a| a.state.trim().to_ascii_uppercase())
                         .filter(|s| !s.is_empty()),
+                    billing_address: c.billing_address.clone(),
                     properties: Vec::new(),
                     active: true,
                     sign_off: sign_off.clone(),

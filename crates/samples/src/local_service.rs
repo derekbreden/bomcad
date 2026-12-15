@@ -11,7 +11,7 @@ use bomcad_books::{
 };
 use bomcad_erp_core::{AccountCode, Actor, CompanyCode, CustomerId, Unit};
 use bomcad_master::{
-    MasterStore, RecurringCadence, RecurringScheduleKind, RecurringScheduleRecord,
+    MasterStore, PostalAddress, RecurringCadence, RecurringScheduleKind, RecurringScheduleRecord,
     ServiceItemRecord, ServiceRateKind,
 };
 use bomcad_platform_db::TenantDb;
@@ -233,6 +233,14 @@ pub(crate) fn seed_local_service_workspace(
                 exemption_cert_no: None,
                 default_revenue_account: r.revenue_account.to_string(),
                 default_tax_zone: None,
+                billing_address: Some(PostalAddress {
+                    street: r.street.to_string(),
+                    street2: None,
+                    city: "Madison".to_string(),
+                    state: "WI".to_string(),
+                    postal_code: "53711".to_string(),
+                    country_iso2: "US".to_string(),
+                }),
                 properties: vec![ServiceProperty {
                     property_id: r.property_id.to_string(),
                     label: r.property_label.to_string(),

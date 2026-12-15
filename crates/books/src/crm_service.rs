@@ -26,7 +26,8 @@ use crate::types::{
 use crate::vault::BooksWorkspace;
 use bomcad_erp_core::CustomerId;
 use bomcad_master::{
-    CustomerProperty as MasterCustomerProperty, CustomerRecord as MasterCustomerRecord, MasterStore,
+    CustomerProperty as MasterCustomerProperty, CustomerRecord as MasterCustomerRecord,
+    MasterStore, PostalAddress,
 };
 
 /// Default IRS standard mileage cost rate ($0.70/mile) for service job profitability.
@@ -140,6 +141,9 @@ pub struct ServiceCustomer {
     pub default_revenue_account: AccountCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tax_zone: Option<String>,
+    /// Where invoices and estimates go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_address: Option<PostalAddress>,
     #[serde(default)]
     pub properties: Vec<ServiceProperty>,
     #[serde(default = "default_true")]
@@ -166,6 +170,8 @@ pub struct UpsertServiceCustomerRequest {
     pub default_revenue_account: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tax_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_address: Option<PostalAddress>,
     #[serde(default)]
     pub properties: Vec<ServiceProperty>,
     #[serde(default = "default_true")]
@@ -789,6 +795,7 @@ pub fn upsert_service_customer(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase()),
+        billing_address: req.billing_address.and_then(normalize_postal_address),
         properties: norm_props,
         active: req.active,
     };
@@ -808,6 +815,28 @@ pub fn upsert_service_customer(
     Ok(customer)
 }
 
+/// A postal address with its fields trimmed, or `None` when it holds no street, city or postal
+/// code.
+fn normalize_postal_address(addr: PostalAddress) -> Option<PostalAddress> {
+    let addr = PostalAddress {
+        street: addr.street.trim().to_string(),
+        street2: addr
+            .street2
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        city: addr.city.trim().to_string(),
+        state: addr.state.trim().to_ascii_uppercase(),
+        postal_code: addr.postal_code.trim().to_string(),
+        country_iso2: addr.country_iso2.trim().to_ascii_uppercase(),
+    };
+    (!addr.street.is_empty() || !addr.city.is_empty() || !addr.postal_code.is_empty())
+        .then_some(addr)
+}
+
+/// Writes the service customer into the shared customer record, keeping any address the record
+/// already holds that the service customer does not.
 fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) {
     let Some(tenant_db) = ws.tenant_db() else {
         return;
@@ -830,7 +859,7 @@ fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) 
             notes: p.notes.clone(),
         })
         .collect();
-    let rec = MasterCustomerRecord {
+    let mut rec = MasterCustomerRecord {
         id: CustomerId::new(cust.customer_id.clone()),
         company: ws.company().clone(),
         code: cust.customer_id.clone(),
@@ -838,7 +867,7 @@ fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) 
         email: cust.email.clone(),
         phone: cust.phone.clone(),
         sms_opt_in: cust.sms_opt_in,
-        billing_address: None,
+        billing_address: cust.billing_address.clone(),
         shipping_address: None,
         payment_terms_days: cust.payment_terms_days,
         credit_limit: None,
@@ -856,6 +885,10 @@ fn sync_service_customer_to_master(ws: &BooksWorkspace, cust: &ServiceCustomer) 
     let _ = tenant_db.with_writer_tx(|tx| {
         match MasterStore::get::<MasterCustomerRecord>(tx, &cust.customer_id)? {
             Some(existing) => {
+                if rec.billing_address.is_none() {
+                    rec.billing_address = existing.data.billing_address.clone();
+                }
+                rec.shipping_address = existing.data.shipping_address.clone();
                 let _ = MasterStore::update(tx, &rec, existing.version)?;
             }
             None => {
@@ -2590,6 +2623,7 @@ mod tests {
                     exemption_cert_no: None,
                     default_revenue_account: rev_acct.into(),
                     default_tax_zone: Some(zone.into()),
+                    billing_address: None,
                     properties: vec![ServiceProperty {
                         property_id: format!("PROP-{i:03}"),
                         label: format!("Lot {i:02}"),
