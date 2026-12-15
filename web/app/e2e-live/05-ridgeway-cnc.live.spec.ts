@@ -1,15 +1,4 @@
-/**
- * Wave 3B Live-Server Playwright E2E — Customer 5: Gabe Petrosian
- * **Ridgeway Precision Machining LLC (`ridgeway-cnc` / `RWPM`, `cnc_job_shop`)**
- *
- * Exercises live Haas `.nc` + `17-4PH` DFM, Qty-Break CPQ Quote + Award to SO/WO,
- * 6061-T6 bar stock receipt & remnant saw cut (honest MTR badge & stock buckets),
- * MES Setup/Run/Unattended Spindle + Scrap+Remake, Rev C ECO lifecycle,
- * and certificate release with recorded measurements.
- *
- * ZERO `page.route` API mocking — every single call hits the real compiled `bomcad serve` binary!
- */
-
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import {
   attachLiveAuditor,
@@ -35,18 +24,19 @@ M30
 %
 `;
 
-test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC Job Shop", () => {
+test.describe("Ridgeway Precision Machining", () => {
   let server: LiveBomcadServer;
 
   test.beforeAll(async () => {
-    server = await startLiveBomcadServer();
+    // The registered shop owner is the sole member, including when testing on a desktop.
+    server = await startLiveBomcadServer({ env: { BOMCAD_AUTH_MODE: "multi_user" } });
   });
 
   test.afterAll(async () => {
     await server?.stop();
   });
 
-  test("runs CNC DFM/G-code, CPQ Quote & Award, Bar Remnants, MES Clocking, Rev C ECO, and CoC Gate", async ({
+  test("runs CNC analysis, quotes and cuts a job, certifies it and puts it on hold after a revision", async ({
     page,
   }) => {
     const tenant = "ridgeway-cnc";
@@ -58,7 +48,6 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
       currency: "USD",
     });
 
-    // Seed Plant, Customer, Anodize Subcontractor, Haas VF-2SS Work Center, Item & Routing via live API
     await server.apiFetch(`/tenants/${tenant}/master/plants`, {
       method: "POST",
       body: {
@@ -189,16 +178,14 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     const auditor = attachLiveAuditor(page, {
       allowHttpStatuses: [
         { urlPattern: /\/hana\/coverage$/, status: 404 },
+        { urlPattern: /\/ecm\/ecos\/ECO-RWPM-2026-[CD]\/signoff$/, status: 403 },
       ],
     });
 
-    // =========================================================================
-    // 1. CncGcodeView — Haas `.nc` Analysis + `17-4PH` Aerospace Alloy DFM
-    // =========================================================================
     await server.authenticatePage(page, `#tenants/${tenant}/engineering/cnc`);
     await expect(page.getByRole("heading", { name: /CNC & G-Code Analysis/i })).toBeVisible();
 
-    await page.getByRole("textbox", { name: "G-code source program" }).fill(RIDGEWAY_HAAS_NC);
+    await page.getByRole("textbox", { name: "G-code program" }).fill(RIDGEWAY_HAAS_NC);
     const [ncRes] = await Promise.all([
       page.waitForResponse(
         (res) => res.url().includes(`/tenants/${tenant}/cad/nc-analyze`) && res.request().method() === "POST",
@@ -210,6 +197,9 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await expect(page.getByText("T02").first()).toBeVisible();
     await expect(page.getByRole("cell", { name: /1\/2 IN 3FL CARBIDE ENDMILL/i })).toBeVisible();
 
+    await page.getByLabel("Upload 3D File").setInputFiles(
+      fileURLToPath(new URL("../../../examples/bracket/bracket.step", import.meta.url)),
+    );
     const [dfmRes] = await Promise.all([
       page.waitForResponse(
         (res) => res.url().includes(`/tenants/${tenant}/cad/cnc-analyze`) && res.request().method() === "POST",
@@ -221,10 +211,8 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await expect(dfmCard).toBeVisible();
     await expect(dfmCard.getByText(/17-4PH/i)).toBeVisible();
 
-    // =========================================================================
-    // 2. SalesCpqView — Evaluate Qty-Break Quote + Save + Award to SO/WO
-    // =========================================================================
-    await page.evaluate(() => { location.hash = "operations/quotes"; });
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-quotes").click();
     await expect(page.getByRole("heading", { level: 1, name: "Quotes" })).toBeVisible();
     await page.getByTestId("quote-mode-cnc").click();
     await page.locator("#cpq-quote-no").fill("QT-2026-0088");
@@ -283,12 +271,12 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     await expect(awardDrawer).toBeHidden();
     await expect(page.getByRole("heading", { level: 1, name: "Orders" })).toBeVisible();
     await expect(page.getByText(/PO-HR-9042/).first()).toBeVisible();
+    await page.keyboard.press("Escape");
 
-    // =========================================================================
-    // 3. InventoryRemnantsView — Receive 6061-T6 Bar Stock + Honest MTR + Cut
-    // =========================================================================
-    await page.getByRole("button", { name: /Inventory|Bar Stock|Remnants/i }).click();
-    await expect(page.getByRole("heading", { name: /Inventory Buckets & 6-dp Bar Remnants/i })).toBeVisible();
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("inv-tab-remnants").click();
+    await expect(page.getByRole("heading", { name: "Heat-Tracked Bar Stock Remnants" })).toBeVisible();
 
     await page.getByTestId("receive-bar-stock-btn").click();
     const rcvDrawer = page.getByTestId("receive-bar-stock-drawer");
@@ -313,17 +301,19 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     expect(rcvRes.status()).toBe(201);
     await expect(rcvDrawer).toBeHidden();
 
-    // Verify honest `Missing MTR` badge on REM-6061-01 AND real stock position bucket
     const remRow = page.locator("tr", { hasText: "REM-6061-01" });
     await expect(remRow).toBeVisible();
     await expect(remRow.getByText("Missing MTR")).toBeVisible();
     await expect(remRow.getByText("144.000000")).toBeVisible();
-    const stockRow = page.locator("tr", { hasText: "BAR-6061-2.5X4" }).first();
-    await expect(stockRow).toBeVisible();
-    await expect(stockRow.getByText("Unrestricted")).toBeVisible();
+    await page.getByRole("tab", { name: "Stock on Shelf" }).click();
+    const stockRow = page.getByTestId("shelf-row-BAR-6061-2.5X4");
+    await stockRow.click();
+    await expect(page.getByTestId("properties-inspector")).toContainText("On the shelf");
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
+    await page.getByRole("tab", { name: "Bar Remnants" }).click();
 
-    // Cut 5 blanks × 4.375 in (+ 0.125 in kerf = 22.5 in consumed -> 121.500000 in left)
-    await page.getByRole("textbox", { name: "Work Order ID for saw cut" }).fill(woId);
+    // Five 4.375 inch blanks plus a 0.125 inch kerf per cut consume 22.5 inches.
+    await page.getByLabel("Work Order ID for saw cut").fill(woId);
     await page.getByRole("spinbutton", { name: "Blank count" }).fill("5");
     await page.getByRole("textbox", { name: "Cut length inches" }).fill("4.375000");
     await page.getByRole("textbox", { name: "Saw kerf override inches" }).fill("0.125000");
@@ -339,40 +329,47 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     expect(cutRes.status()).toBe(201);
     await expect(remRow.getByText("121.500000")).toBeVisible();
 
-    // =========================================================================
-    // 4. ShopFloorMesView — Setup / Run / Unattended Spindle + Scrap+Remake
-    // =========================================================================
-    await page.getByRole("button", { name: /Shop Floor \(MES\)/i }).click();
-    await expect(page.getByRole("heading", { name: /Shop Floor Execution \(MES\)/i })).toBeVisible();
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-work").click();
+    await page.getByTestId("sidebar-ops.mes").click();
+    await page.getByRole("tab", { name: "Cards" }).click();
+    await expect(page.getByRole("heading", { name: "Work Orders" })).toBeVisible();
 
-    const woCard = page.locator(".card", { hasText: woId }).first();
+    const woCard = page.getByTestId(`wo-card-${woId}`);
     await expect(woCard).toBeVisible();
 
-    // Clock Setup -> Run -> Unattended Spindle -> Scrap + Remake
-    const [setupRes] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.url().includes(`/tenants/${tenant}/mes/clock`) && res.request().method() === "POST",
-      ),
-      woCard.getByRole("button", { name: /^Setup$/ }).click(),
-    ]);
-    expect(setupRes.status()).toBe(201);
+    const clock = async (button: string, action: string) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(
+          (res) => res.url().endsWith(`/tenants/${tenant}/mes/clock`) && res.request().method() === "POST",
+        ),
+        woCard.getByRole("button", { name: button, exact: true }).click(),
+      ]);
+      expect(response.status()).toBe(201);
+      expect(response.request().postDataJSON()).toMatchObject({ action, work_order_id: woId });
+    };
+    await clock("Setup", "start_setup");
+    await clock("Run", "start_run");
+    await clock("Clock Out", "pause");
+    await expect(woCard.getByText("Paused", { exact: true })).toBeVisible();
 
-    const [runRes] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.url().includes(`/tenants/${tenant}/mes/clock`) && res.request().method() === "POST",
-      ),
-      woCard.getByRole("button", { name: /^Run$/ }).click(),
+    const [reloaded] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/tenants/${tenant}/mes/executions`)),
+      page.reload(),
     ]);
-    expect(runRes.status()).toBe(201);
+    expect((await reloaded.json()).data.executions).toContainEqual(
+      expect.objectContaining({ work_order_id: woId, status: "paused" }),
+    );
+    await page.getByRole("tab", { name: "Cards" }).click();
+    await expect(woCard.getByText("Paused", { exact: true })).toBeVisible();
+    await expect(woCard.getByText("$41.25", { exact: true })).toBeVisible();
+    await expect(woCard).toContainText("Mat $41.25");
+    await captureVisualProof(page, "05-ridgeway-cnc", "paused");
 
-    const [unattRes] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.url().includes(`/tenants/${tenant}/mes/clock`) && res.request().method() === "POST",
-      ),
-      woCard.getByRole("button", { name: /Unattended Spindle/i }).click(),
-    ]);
-    expect(unattRes.status()).toBe(201);
-    await expect(woCard.getByText("Unattended").first()).toBeVisible();
+    await clock("Clock In", "resume");
+    await expect(woCard.getByText("Running", { exact: true })).toBeVisible();
+    await clock("Unattended Spindle", "start_unattended_spindle");
+    await expect(woCard.getByText("Unattended", { exact: true })).toBeVisible();
 
     const [scrapRes] = await Promise.all([
       page.waitForResponse(
@@ -385,75 +382,16 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     expect(scrapRes.status()).toBe(201);
     await expect(page.getByTestId("mes-job-costing-card")).toBeVisible();
 
-    // Capture crisp Shop Floor MES screenshot!
     const shopShot = await captureVisualProof(page, "05-ridgeway-cnc", "shopfloor");
     expect(shopShot).toContain("05-ridgeway-cnc-shopfloor.png");
 
-    // =========================================================================
-    // 5. ChangesEcoView — Create, Approve & Implement Rev C ECO
-    // =========================================================================
-    await page.getByRole("tab", { name: "Engineering" }).click();
-    await page.getByRole("button", { name: /Changes & ECO/i }).click();
-    await expect(page.getByTestId("persisted-ecos-card")).toBeVisible();
-
-    await page.getByTestId("new-eco-btn").click();
-    const ecoDrawer = page.getByTestId("create-eco-drawer");
-    await expect(ecoDrawer).toBeVisible();
-    await ecoDrawer.locator("label", { hasText: "ECO ID" }).locator("input").fill("ECO-RWPM-2026-C");
-    await ecoDrawer.locator("label", { hasText: "Part ID" }).locator("input").fill(woPartId);
-    await ecoDrawer.locator("label", { hasText: "From Revision" }).locator("input").fill(woFromRev);
-    await ecoDrawer.locator("label", { hasText: "To Revision" }).locator("input").fill("C");
-    await ecoDrawer
-      .locator("label", { hasText: "Title" })
-      .locator("input")
-      .fill("Relieve outer housing diameter by 2 mm");
-
-    const [createEcoRes] = await Promise.all([
-      page.waitForResponse(
-        (res) => res.url().includes(`/tenants/${tenant}/ecm/ecos`) && res.request().method() === "POST",
-      ),
-      ecoDrawer.getByRole("button", { name: /^Create ECO$/i }).click(),
-    ]);
-    expect(createEcoRes.status()).toBe(201);
-    await expect(ecoDrawer).toBeHidden();
-
-    const ecoRow = page.getByTestId("eco-row-ECO-RWPM-2026-C");
-    await expect(ecoRow).toBeVisible();
-
-    const [approveEcoRes] = await Promise.all([
-      page.waitForResponse(
-        (res) =>
-          res.url().includes(`/tenants/${tenant}/ecm/ecos/ECO-RWPM-2026-C/approve`) &&
-          res.request().method() === "POST",
-      ),
-      ecoRow.getByRole("button", { name: /^Approve$/i }).click(),
-    ]);
-    expect(approveEcoRes.status()).toBe(200);
-
-    const [implEcoRes] = await Promise.all([
-      page.waitForResponse(
-        (res) =>
-          res.url().includes(`/tenants/${tenant}/ecm/ecos/ECO-RWPM-2026-C/implement`) &&
-          res.request().method() === "POST",
-      ),
-      ecoRow.getByRole("button", { name: /^Implement$/i }).click(),
-    ]);
-    expect(implEcoRes.status()).toBe(200);
-    const implCard = page.getByTestId("eco-implement-result-card");
-    await expect(implCard).toBeVisible();
-    await expect(implCard.getByText(/Item Rev Bumped → C/i)).toBeVisible();
-
-    // =========================================================================
-    // 6. Inspect the order and print its certificate
-    // =========================================================================
-    await page.getByRole("tab", { name: "Operations" }).click();
-    await page.getByRole("button", { name: /Quality & Certs/i }).click();
+    // Measure and certify the original revision before introducing the change.
+    await page.getByTestId("sidebar-ops.quality").click();
     await page.getByTestId("quality-tab-certs").click();
 
     const certRow = page.locator("tr", { hasText: woId }).first();
     await expect(certRow).toBeVisible();
     await expect(certRow.getByTestId("coc-evidence-missing-badge")).toBeVisible();
-
     await expect(certRow.getByTestId(`wo-cert-packet-btn-${woId}`)).toHaveCount(0);
     await page.getByTestId("quality-tab-plans-gauges").click();
     await page.getByTestId("register-gauge-btn").click();
@@ -529,9 +467,118 @@ test.describe("Live E2E 05 — Gabe Petrosian / Ridgeway Precision Machining CNC
     const pdfBuf = await cocOkRes.body();
     expect(pdfBuf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
 
-    // Capture crisp Quality CoC screenshot!
     const qualShot = await captureVisualProof(page, "05-ridgeway-cnc", "quality");
     expect(qualShot).toContain("05-ridgeway-cnc-quality.png");
+
+    const review = page.getByTestId("eco-detail-drawer");
+    const submitRevision = async (from: string, to: string) => {
+      await page.getByTestId("studio-switcher").click();
+      await page.getByTestId("studio-bom").click();
+      await page.getByTestId("sidebar-eng.eco").click();
+      await expect(page.getByTestId("persisted-ecos-card")).toBeVisible();
+
+      await page.getByTestId("new-eco-btn").click();
+      const ecoDrawer = page.getByTestId("create-eco-drawer");
+      await expect(ecoDrawer).toBeVisible();
+      await ecoDrawer.locator("label", { hasText: "ECO ID" }).locator("input").fill(`ECO-RWPM-2026-${to}`);
+      await ecoDrawer.locator("label", { hasText: "Part ID" }).locator("input").fill(woPartId);
+      await ecoDrawer.locator("label", { hasText: "From Revision" }).locator("input").fill(from);
+      await ecoDrawer.locator("label", { hasText: "To Revision" }).locator("input").fill(to);
+      await ecoDrawer
+        .locator("label", { hasText: "Title" })
+        .locator("input")
+        .fill("Relieve outer housing diameter by 2 mm");
+
+      await ecoDrawer.getByLabel("Manufacturing Process").selectOption("subtractive_cnc");
+      const [createEcoRes] = await Promise.all([
+        page.waitForResponse(
+          (res) => res.url().includes(`/tenants/${tenant}/ecm/ecos`) && res.request().method() === "POST",
+        ),
+        ecoDrawer.getByRole("button", { name: /^Create ECO$/i }).click(),
+      ]);
+      expect(createEcoRes.status(), await createEcoRes.text()).toBe(201);
+      await expect(ecoDrawer).toBeHidden();
+
+      const ecoRow = page.getByTestId(`eco-row-ECO-RWPM-2026-${to}`);
+      await expect(ecoRow).toBeVisible();
+
+      for (const file of ["cad/bracket.stl", "docs/assembly.pdf"]) {
+        await review.getByTestId("eco-upload-revise-file-btn").click();
+        await review.getByTestId("eco-inline-upload-file-input").setInputFiles(
+          fileURLToPath(new URL(`../../../examples/pump-mount/${file}`, import.meta.url)),
+        );
+        await expect(review.getByTestId("eco-inline-upload-rev-input")).toHaveValue(to);
+        await review.getByTestId("eco-inline-upload-submit-btn").click();
+        await expect(review.getByTestId("eco-inline-upload-panel")).toBeHidden();
+      }
+      await review.getByTestId("eco-detail-submit-btn").click();
+      await expect(review.getByText("3 required checks left")).toBeVisible();
+      for (const name of [/3D CAD model and drawing/, /BOM redlines/, /Open work orders and purchase orders/]) {
+        const item = review.getByRole("checkbox", { name });
+        await item.click();
+        await expect(item).toBeChecked();
+      }
+    };
+    const signoff = (revision: string) => page.waitForResponse(
+      (res) => res.url().endsWith(`/tenants/${tenant}/ecm/ecos/ECO-RWPM-2026-${revision}/signoff`) &&
+        res.request().method() === "POST",
+    );
+
+    await submitRevision(woFromRev, "C");
+    // A sole owner records an explicit override for each review of their own draft.
+    for (const stage of ["Engineering Review", "Quality Review", "Manufacturing Release"]) {
+      const approve = review.getByRole("button", { name: `Approve ${stage}`, exact: true });
+      const [denied] = await Promise.all([signoff("C"), approve.click()]);
+      expect(denied.status()).toBe(403);
+      const [signed] = await Promise.all([
+        signoff("C"),
+        review.getByTestId("eco-single-owner-override-btn").click(),
+      ]);
+      expect(signed.request().postDataJSON()).toMatchObject({ single_owner_override: true, stage_name: stage });
+      expect(signed.status(), await signed.text()).toBe(200);
+      await expect(approve).toBeHidden();
+    }
+
+    await page.getByTestId("eco-detail-implement-btn").click();
+    const [implEcoRes] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.url().includes(`/tenants/${tenant}/ecm/ecos/ECO-RWPM-2026-C/implement`) &&
+          res.request().method() === "POST",
+      ),
+      page.getByTestId("confirm-implement-eco-btn").click(),
+    ]);
+    expect(implEcoRes.status()).toBe(200);
+    const implCard = page.getByTestId("eco-implement-result-card");
+    await expect(implCard).toBeVisible();
+    await expect(implCard.getByText(/ACT-HSG-204 is now Rev C/i)).toBeVisible();
+
+    // The new revision puts the open order on hold, despite a passing inspection.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-work").click();
+    await page.getByTestId("sidebar-ops.quality").click();
+    await page.getByTestId("quality-tab-certs").click();
+
+    await expect(certRow.getByTestId("coc-evidence-missing-badge")).toContainText("is on hold");
+    await expect(certRow.getByTestId(`wo-cert-packet-btn-${woId}`)).toHaveCount(0);
+
+    // A teammate joins while the author’s drawer is open. The original member list is stale.
+    await submitRevision("C", "D");
+    const reviewer = await server.apiFetch<{ user: { user_id: string } }>("/auth/register", {
+      method: "POST",
+      body: { email: "reviewer@ridgeway.test", display_name: "Priya Sen", password: server.ownerPassword },
+    });
+    await server.apiFetch(`/tenants/${tenant}/members`, {
+      method: "POST",
+      body: { user_id: reviewer.user.user_id, roles: ["engineer"] },
+    });
+    const [sharedDenial] = await Promise.all([
+      signoff("D"),
+      review.getByRole("button", { name: "Approve Engineering Review", exact: true }).click(),
+    ]);
+    expect(sharedDenial.status()).toBe(403);
+    await expect(review.getByText("Another reviewer must approve")).toBeVisible();
+    await expect(review.getByTestId("eco-single-owner-override-btn")).toHaveCount(0);
 
     await auditor.assertClean(page);
   });

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy Sandbox (All 5 Personas + Reset)", () => {
-  test("exercises Viktor, Elena, Kenji, Claudia, Anika, SAP Source Lineage Inspector, Sandbox Delta/Reset & 2x2 Matrix with 0 console errors", async ({
+test.describe("Brenner-Kessler SAP sandbox", () => {
+  test("trace the imported copy through orders, stock, planning, ledgers and engineering, then reset it", async ({
     page,
   }) => {
     const consoleErrors: string[] = [];
@@ -13,8 +13,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
       pageErrors.push(err.message);
     });
 
-    // Simulate static SPA hosting (HTML fallback on /api/status -> stays cleanly in Local Studio Preview
-    // without Vite dev proxy logging an upstream 500 error in browser console).
+    // The standalone preview has no API. Return its HTML fallback without a dev proxy.
     await page.route("**/api/status", (route) =>
       route.fulfill({
         status: 200,
@@ -25,51 +24,47 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
 
     await page.goto("/");
 
-    // Switch Level 2 Scope Selector to Brenner-Kessler Industrial (BKQ HANA Sandbox)
-    const scopeSelect = page.getByLabel(/scope selector/i);
-    await expect(scopeSelect).toBeVisible();
-    await scopeSelect.selectOption("brenner-kessler-bkq");
+    await page.getByLabel("Company scope selector").selectOption("brenner-kessler-bkq");
     await expect(page.getByTestId("sidebar-hana-mandt")).toHaveText("BKQ · MANDT 100");
-    await expect(page.getByTestId("sidebar-pii-masked")).toHaveText("PII MASKED");
+    await expect(page.getByTestId("sidebar-pii-masked")).toHaveText("Personal data masked");
 
     const inspector = page.getByTestId("properties-inspector");
-    await expect(inspector).toBeVisible();
+    const close = inspector.getByRole("button", { name: "Close Properties Inspector" });
+    const sapLineage = inspector.getByTestId("inspector-sap-lineage");
+    const account = page.getByRole("button", { name: "Account", exact: true });
+    await account.click();
+    await page.getByRole("switch", { name: "Show SAP transaction codes" }).click();
+    await account.click();
 
-    // =========================================================================
-    // 1. VIKTOR (Basis / Platform) — Operations -> Integrations & Import
-    // =========================================================================
-    await page.getByRole("tab", { name: "Operations" }).click();
-    const opsNav = page.getByRole("navigation", { name: "Operations destinations" });
-    await opsNav.getByRole("button", { name: /Integrations & Import/i }).click();
+    // Viktor checks mapped records, custom fields and what stays in SAP.
+    await page.getByTestId("sidebar-ops.integrations").click();
+    await expect(page.getByText(/Reading SAP system BKQ, client 100, as of Jun 15, 2026/)).toBeVisible();
+    await expect(page.getByTestId("hana-pii-masked-badge")).toContainText("bank and tax numbers are masked");
+    const compare = page.getByTestId("hana-compare-source");
+    const changes = page.getByTestId("hana-local-delta-count");
+    await expect(changes).toHaveText("Every total matches");
+    const yen = compare.getByRole("row", { name: /1900004891/ });
+    await expect(yen.getByRole("cell", { name: "¥1,542,500" })).toHaveCount(2);
+    await expect(yen.getByRole("cell", { name: "—" })).toBeVisible();
 
-    await expect(page.getByTestId("hana-pii-masked-badge")).toHaveText("PII MASKED");
-    const scorecard = page.getByTestId("hana-coverage-scorecard");
-    await expect(scorecard).toContainText("52/64 Mapped");
-    await expect(scorecard).toContainText("12/64 Preserved Raw");
-    await expect(scorecard).toContainText("0 Silent Drops");
-    await expect(scorecard).toContainText("100%");
-    await expect(scorecard).toContainText("MANDT=100");
-    await expect(scorecard).toContainText("TCURX JPY ×100");
-    await expect(scorecard).toContainText("TCURR 79739384 → 2026-06-15");
+    const coverage = page.getByRole("table").filter({ hasText: "Where they are" });
+    await expect(coverage.locator("tbody tr")).toHaveCount(17);
+    await page.getByRole("button", { name: "Brought in" }).click();
+    await expect(coverage.locator("tbody tr")).toHaveCount(11);
+    await expect(coverage).toContainText("TCURX / TCURR / TCURF");
+    await expect(coverage).toContainText("MSLB / MSKA / MKOL");
+    await page.getByRole("button", { name: "Your own tables" }).click();
+    await expect(coverage.locator("tbody tr")).toHaveCount(3);
+    await expect(coverage.getByRole("row", { name: /ZBK_ECO_REDLINE/ })).toContainText("14");
+    await page.getByRole("button", { name: "Left in SAP" }).click();
+    await expect(coverage.locator("tbody tr")).toHaveCount(3);
+    await expect(coverage.getByRole("row", { name: /TST03/ })).toContainText("Old print jobs");
+    await expect(coverage.getByRole("row", { name: /PCL2/ })).toContainText("employee salaries");
 
-    // Verify Compare vs. HANA Source parity (confirming ¥1,542,500, NOT ¥15,425!)
-    const compareCard = page.getByTestId("hana-compare-source");
-    await expect(compareCard).toContainText("¥1,542,500");
-    await expect(compareCard).toContainText("0.00");
-    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("0 Local Sandbox Deltas");
-
-    // Verify ZZ_* & Z* Search (2B201 -> MARA.ZZ_EXPORT_ECCN, XV-4401A -> SO 0000501887, ZBK_ECO_REDLINE 14 rows)
     const extPanel = page.getByTestId("hana-extension-search");
     await expect(extPanel).toContainText("MARA.ZZ_EXPORT_ECCN");
     await expect(extPanel).toContainText("BK-HSG-400");
-    await extPanel.locator("tbody tr").first().click();
-
-    const sapLineage = page.getByTestId("inspector-sap-lineage");
-    await expect(sapLineage).toBeVisible();
-    await expect(sapLineage).toContainText("SAP Source Lineage & Custom ZZ_* Extensions");
-    await expect(sapLineage).toContainText("MARA");
-    await expect(sapLineage).toContainText("MANDT 100");
-    await expect(page.getByTestId("inspector-zz-extensions")).toContainText("2B201");
+    await expect(extPanel).toContainText("2B201");
 
     const extInput = page.getByTestId("hana-ext-search-input");
     await extInput.fill("XV-4401A");
@@ -80,24 +75,16 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await extInput.fill("ZBK_ECO_REDLINE");
     await page.getByTestId("hana-ext-search-btn").click();
     await expect(extPanel).toContainText("ZBK_ECO_REDLINE");
-    await expect(extPanel).toContainText("14 rows");
+    await expect(extPanel).toContainText("Change 5000000412");
 
-    // Verify unmapped tables show honest business-need reasons
-    await page.getByRole("button", { name: "Explicitly Excluded" }).click();
-    await expect(page.locator("main")).toContainText("TST03");
-    await expect(page.locator("main")).toContainText("PCL2");
-
-    // =========================================================================
-    // 2. ELENA (Sales SD) — Orders
-    // =========================================================================
-    await page.evaluate(() => { location.hash = "operations/orders"; });
+    // Elena releases the credit hold and traces the made-to-order and return documents.
+    await page.getByTestId("studio-orders").click();
     const salesPanel = page.getByTestId("hana-sales-panel");
     await expect(salesPanel).toBeVisible();
 
-    // SO 0000501422: 3 holds + 7-step PRCD_ELEMENTS waterfall + VPRS 30.66%
-    await expect(salesPanel).toContainText("CREDIT BLOCKED (+€18,400.00 over €300,000.00)");
-    await expect(salesPanel).toContainText("DELIVERY BLOCK Z2");
-    await expect(salesPanel).toContainText("BILLING BLOCK 02");
+    await expect(salesPanel).toContainText("Credit hold: +€18,400.00 over the €300,000.00 limit");
+    await expect(salesPanel).toContainText("Delivery block Z2");
+    await expect(salesPanel).toContainText("Billing block 02");
     await page.getByTestId("hana-so-line-0000501422-000010").click();
 
     const waterfall = page.getByTestId("hana-pricing-waterfall");
@@ -110,20 +97,20 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(inspector).toContainText("30.66%");
     await expect(page.getByTestId("inspector-sap-lineage")).toContainText("KNUMV 1000842110");
 
-    // Simulate Credit Release on SO 0000501422 (isolated sandbox mutation)
+    await close.click();
     await page.getByTestId("simulate-credit-release-0000501422").click();
-    await expect(page.getByTestId("hana-credit-status-badge")).toHaveText("CREDIT RELEASED (SANDBOX)");
+    await expect(page.getByTestId("hana-credit-status-badge")).toHaveText("Credit hold released");
 
-    // SO 0000501887: 4-party VBPA + KMAT CUOBJ/AUSP + 6-hop clickable VBFA flow
     await page.getByTestId("hana-so-card-0000501887").click();
+    await close.click();
     const vbpaStrip = page.getByTestId("hana-vbpa-strip");
     for (const pid of ["0000108100", "0000108104", "0000108109", "0000108112"]) {
       await expect(vbpaStrip).toContainText(pid);
     }
     const kmatCard = page.getByTestId("hana-kmat-config");
     await expect(kmatCard).toContainText("000000000000948120");
-    await expect(kmatCard).toContainText("ATEX_ZONE");
-    await expect(kmatCard).toContainText("ZONE1");
+    await expect(kmatCard).toContainText("ATEX zone");
+    await expect(kmatCard).toContainText("Zone 1");
     await expect(kmatCard).toContainText("ZZ_TAG_NO=XV-4401A/B");
 
     for (const hopDoc of [
@@ -136,91 +123,99 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     ]) {
       await page.getByTestId(`vbfa-node-${hopDoc}`).click();
       await expect(page.getByTestId("inspector-record-id")).toHaveText(hopDoc);
+      await close.click();
     }
 
-    // Return Order 0000600311 (AUART RE, 651, struck-through ABGRU 04, CR 0000700109 ZRSK dispute)
     await page.getByTestId("hana-so-card-0000600311").click();
+    await close.click();
     const rejectedLine = page.getByTestId("hana-so-line-0000600311-000020");
     await expect(rejectedLine).toHaveClass(/row-rejected/);
-    await expect(rejectedLine).toContainText("ABGRU 04");
+    await expect(rejectedLine).toContainText("Cancelled by the customer");
     await expect(page.getByTestId("hana-return-dispute-card")).toContainText("Outbound MRP Demand: 0");
     await expect(page.getByTestId("hana-return-dispute-card")).toContainText("€3,900.00");
     await expect(page.getByTestId("hana-return-dispute-card")).toContainText("ZRSK");
 
-    // =========================================================================
-    // 3. KENJI (MRP/MM/PP/QM) — Inventory MMBE & Planning MD04 / EKBE / EORD
-    // =========================================================================
-    await opsNav.getByRole("button", { name: /Parts & Inventory/i }).click();
-    const mmbeMatrix = page.getByTestId("hana-mmbe-matrix");
-    await expect(mmbeMatrix).toBeVisible();
-    await expect(page.getByTestId("batch-expired-B2025-041")).toHaveText("EXPIRED 2026-05-31");
-    await expect(mmbeMatrix).toContainText("50 EA Nettable");
-    await expect(mmbeMatrix).toContainText("100 EA @ $0.00");
-    await expect(mmbeMatrix).toContainText("QALS 01000049210");
-    await expect(mmbeMatrix).toContainText("MSLB");
-    await expect(mmbeMatrix).toContainText("MSKA");
-    await expect(mmbeMatrix).toContainText("MKOL");
+    // Kenji checks usable batches, order-specific stock and planning decisions.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-inventory").click();
+    const stock = page.getByTestId("hana-mmbe-matrix");
+    await expect(stock.getByTestId("batch-expired-B2025-041")).toHaveText("Expired May 31, 2026");
+    await expect(stock.getByRole("row", { name: /In inspection/ })).toContainText("Inspection lot 01000049210");
+    for (const [kind, table] of [
+      ["At a subcontractor", "MSLB"],
+      ["Built for a customer order", "MSKA"],
+      ["Supplier's consignment", "MKOL"],
+    ]) {
+      const row = stock.getByRole("row").filter({ hasText: kind });
+      await expect(row).toContainText("Left out");
+      if (table === "MKOL") {
+        await expect(row).toContainText("100 EA");
+        await expect(row).toContainText("$0.00");
+      }
+      await row.click();
+      await expect(sapLineage).toContainText(table);
+      await close.click();
+    }
+    const batch = stock.getByTestId("mmbe-row-mmbe-mchb-valid");
+    await expect(batch).toContainText("50 EA");
+    await expect(batch).toContainText("Counts");
+    await batch.click();
+    await expect(sapLineage).toContainText("MCHB");
+    await expect(inspector.getByTestId("inspector-zz-extensions")).toContainText("HL-JP-88412");
+    await close.click();
 
-    await page.getByTestId("mmbe-row-mmbe-mchb-valid").click();
-    await expect(page.getByTestId("inspector-sap-lineage")).toContainText("MCHB / MCHA / MCH1");
-    await expect(page.getByTestId("inspector-zz-extensions")).toContainText("HL-JP-88412");
+    await page.getByTestId("sidebar-ops.planning").click();
+    const planning = page.getByTestId("hana-mrp-panel");
+    await expect(planning.getByRole("row", { name: /BK-BEARING-OLD/ })).toContainText("Jun 22");
+    await expect(planning.getByRole("row", { name: /BK-BEARING-CERAMIC/ })).toContainText("Jul 15");
+    await expect(planning.getByRole("row", { name: /BK-PHANTOM-HARNESS/ })).toHaveCount(2);
+    await expect(planning.getByRole("row", { name: /BK-CONN-M12/ })).toContainText("Assembled on the line");
+    await expect(planning.getByRole("row", { name: /BK-ENC-HEIDEN/ })).toContainText("14 EA");
+    await expect(planning.getByRole("row", { name: /BK-ENC-RENISHAW/ })).toContainText("6 EA");
+    await expect(planning.getByRole("row", { name: /Supplier quota 60%/ })).toContainText("12 EA");
+    await expect(planning.getByRole("row", { name: /Supplier quota 40%/ })).toContainText("8 EA");
+    await expect(planning).toContainText("4500088104 was invoiced for 10 more than received");
+    const po = planning.getByTestId("hana-po-4500088104");
+    await expect(po).toContainText("¥125,000");
+    await expect(po).toContainText("Blocked as a source");
+    await expect(po).toContainText("VEND-DE-REXROTH");
 
-    await opsNav.getByRole("button", { name: /Planning \(MD04 \/ MD07 \/ APS\)/i }).click();
-    const mrpPanel = page.getByTestId("hana-mrp-panel");
-    await expect(mrpPanel).toBeVisible();
-    await expect(mrpPanel).toContainText("0 Phantom Orders");
-    await expect(mrpPanel).toContainText("14 + 6 = 20 EA");
-    await expect(mrpPanel).toContainText("BK-BEARING-OLD");
-    await expect(mrpPanel).toContainText("BK-BEARING-CERAMIC");
-    await expect(mrpPanel).toContainText("60 / 40 (12 + 8)");
-
-    const po4500088104 = page.getByTestId("hana-po-4500088104");
-    await expect(po4500088104).toContainText("GR/IR Imbalance: +10 EA (¥125,000)");
-    await expect(page.getByTestId("eord-blocked-4500088104")).toContainText("EORD BLOCKED");
-    await expect(po4500088104).toContainText("VEND-DE-REXROTH");
-
-    // =========================================================================
-    // 4. CLAUDIA (Finance / CO / AA / ML) — Books -> Reports & CPA
-    // =========================================================================
-    await page.getByRole("tab", { name: "Books" }).click();
-    const booksNav = page.getByRole("navigation", { name: "Books destinations" });
-    await booksNav.getByRole("button", { name: /Reports & CPA/i }).click();
-
+    // Claudia compares the two ledgers, open supplier items and asset costs.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-books").click();
+    await page.getByTestId("sidebar-books.reports").click();
     await expect(page.getByTestId("hana-finance-panel")).toBeVisible();
-    await expect(page.getByTestId("hana-tb-delta-badge")).toContainText("Trial Balance Δ = 0.00");
+    await expect(page.getByTestId("hana-tb-delta")).toHaveCount(0);
     await expect(page.getByTestId("hana-tb-row-1550")).toContainText("€48,000.00");
     await expect(page.getByTestId("hana-tb-row-6450")).toContainText("€0.00");
 
-    // Switch 0L IFRS -> 2L US GAAP
     await page.getByTestId("ledger-2l-btn").click();
-    await expect(page.getByTestId("hana-tb-delta-badge")).toContainText("Trial Balance Δ = 0.00");
+    await expect(page.getByTestId("hana-tb-delta")).toHaveCount(0);
     await expect(page.getByTestId("hana-tb-row-1550")).toContainText("€0.00");
     await expect(page.getByTestId("hana-tb-row-6450")).toContainText("€48,000.00");
 
-    // Switch Compare 0L vs 2L + Consolidated BS ($11,718.00 IC profit elim)
     await page.getByTestId("ledger-compare-btn").click();
     await expect(page.getByTestId("hana-tb-row-1550")).toContainText("+€48,000.00");
     await expect(page.getByTestId("hana-consolidated-bs")).toContainText("$11,718.00");
-    await expect(page.getByTestId("hana-consolidated-bs")).toContainText("Consolidated Δ = $0.00");
+    await expect(page.getByTestId("hana-consolidated-bs")).toContainText("$3,842,610.00");
+    await expect(page.getByTestId("hana-consolidated-bs")).toContainText("Liab $1,491,240.00 + Eq $2,351,370.00");
 
-    // FBL1N AP Open & Residual ($4,000.00 / ¥617,000)
     await page.getByTestId("hana-subview-fbl1n").click();
     const fbl1n = page.getByTestId("hana-fbl1n-panel");
     await expect(fbl1n).toContainText("CLEARED (AUGBL 1500000912");
     await expect(fbl1n).toContainText("$4,000.00");
     await expect(fbl1n).toContainText("¥617,000");
     await page.getByTestId("fbl1n-row-1500000912-000004").click();
-    await expect(page.getByTestId("inspector-sap-lineage")).toContainText("TCURX JPY ×100");
+    await expect(sapLineage).toContainText("154.25 yen to the dollar");
+    await close.click();
 
-    // MRBR Blocked Invoice 5105610402 (SPGRP + SPGRM) & 2110 WRX GR/IR Aging
     await page.getByTestId("hana-subview-mrbr").click();
     await expect(page.getByTestId("hana-mrbr-panel")).toContainText("5105610402");
-    await expect(page.getByTestId("hana-mrbr-panel")).toContainText("SPGRP");
-    await expect(page.getByTestId("hana-mrbr-panel")).toContainText("SPGRM");
+    await expect(page.getByTestId("hana-mrbr-panel")).toContainText("Price €145 higher than the order");
+    await expect(page.getByTestId("hana-mrbr-panel")).toContainText("Billed for 10 more than received");
     await expect(page.getByTestId("hana-wrx-aging")).toContainText("€412,850.00");
     await expect(page.getByTestId("hana-wrx-aging")).toContainText("€38,200.00");
 
-    // Controlling P&L + Dual-Book Asset 000001000420 (€420k vs €318k) + CKM3N (PUP €8,942.50)
     await page.getByTestId("hana-subview-controlling").click();
     await expect(page.getByTestId("hana-controlling-pnl")).toContainText("CC-2010-ASM");
     await expect(page.getByTestId("hana-controlling-pnl")).toContainText("PC-DRIVES");
@@ -231,30 +226,32 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await expect(page.getByTestId("hana-dual-book-asset")).toContainText("€318,000.00");
     await expect(page.getByTestId("hana-ckm3n-card")).toContainText("PUP €8,942.50");
 
-    // =========================================================================
-    // 5. ANIKA (Engineering PLM / DMS / ECM) — Changes & ECO + Parts & 3D
-    // =========================================================================
-    await page.getByRole("tab", { name: "Engineering" }).click();
-    const engNav = page.getByRole("navigation", { name: "Engineering destinations" });
-
-    // Parts & 3D: click BK-HSG-400 solid -> verify DMS RL/IA, AUSP, MTR-HL-JP-88412, MMSTA=04 & REVLV drift
-    await engNav.getByRole("button", { name: /Parts & 3D/i }).click();
+    // Anika traces the housing from its CAD model back to the matching custom field.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-cad").click();
     await page.getByTestId("stage-solid-BK-HSG-400").click();
+    await expect(sapLineage).toContainText("SAP Source Lineage & Custom ZZ_* Extensions");
+    await expect(sapLineage).toContainText("MARA");
+    await expect(sapLineage).toContainText("MANDT 100");
+    await expect(inspector.getByTestId("inspector-zz-extensions")).toContainText("2B201");
     await expect(page.getByTestId("inspector-record-id")).toHaveText("BK-HSG-400");
     await expect(inspector).toContainText("CAD-BK-HSG-400 v03");
     await expect(inspector).toContainText("316L-VAR");
-    await expect(inspector).toContainText("2B201");
     await expect(inspector).toContainText("MTR-HL-JP-88412");
+    await close.click();
     await expect(page.getByTestId("hana-dms-card")).toContainText("IA Draft Blocked");
-    await expect(page.getByTestId("plm-revlv-drift-alert")).toContainText("PLM-CROSS-PLANT-REVLV-DRIFT");
+    const drift = page.getByTestId("plm-revlv-drift-alert");
+    await expect(drift).toContainText("Stuttgart (2010) has moved to Rev 03");
+    await expect(drift).toContainText("Milwaukee (1010) can still order Rev 01");
 
-    // Test fail-closed Plant 2010 MARC.MMSTA=04 block
     await page.getByTestId("validate-plant-2010-order-btn").click();
-    await expect(page.getByTestId("mmsta-fail-closed-banner")).toContainText("MARC.MMSTA = 04");
-    await expect(page.getByTestId("toast-error").first()).toContainText("MARC.MMSTA=04");
+    const blocked = page.getByTestId("mmsta-fail-closed-banner");
+    await expect(blocked).toContainText("blocked for purchasing and production in plant 2010");
+    await expect(blocked).toContainText("MARC.MMSTA 04");
 
-    // Changes & ECO: ECM 5000000412 (+18,450 mm³, 3 Scrap WIP / 7 Zero-Cost Cutover, ECM-STALE-ORDER-REV)
-    await engNav.getByRole("button", { name: /Changes & ECO/i }).click();
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-bom").click();
+    await page.getByTestId("sidebar-eng.eco").click();
     const ecmPanel = page.getByTestId("hana-ecm-panel");
     await expect(ecmPanel).toBeVisible();
     await expect(ecmPanel).toContainText("5000000412");
@@ -266,33 +263,31 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     await page.getByTestId("ecm-order-0001004421").click();
     await expect(page.getByTestId("inspector-sap-lineage")).toContainText("AENR / AEOI / AFKO / RESB");
 
-    // =========================================================================
-    // 6. SANDBOX ISOLATION & RESET CHECK + 2x2 THEME/DENSITY + ZERO AI CRUTCHES
-    // =========================================================================
-    await page.getByRole("tab", { name: "Operations" }).click();
-    await opsNav.getByRole("button", { name: /Integrations & Import/i }).click();
+    await close.click();
 
-    // Elena's simulated credit release MUST show up as 1 Local Sandbox Delta
-    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("1 Local Sandbox Delta");
-    await expect(page.getByTestId("hana-compare-source")).toContainText("0000501422");
-
-    // Click Reset to HANA Snapshot -> returns cleanly to 0 Local Sandbox Deltas
+    // The simulated credit release leaves a local change. Resetting restores the hold.
+    await page.getByTestId("sidebar-ops.integrations").click();
+    await expect(changes).toContainText("1 changed here since the copy");
+    await expect(compare).toContainText("0000501422");
+    await page.getByRole("button", { name: "More SAP actions" }).click();
     await page.getByTestId("hana-reset-snapshot-btn").click();
-    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("0 Local Sandbox Deltas");
+    await expect(changes).toHaveText("Every total matches");
+    await expect(compare).not.toContainText("0000501422");
+    await page.getByTestId("studio-orders").click();
+    await expect(page.getByTestId("hana-credit-status-badge")).toContainText("Credit hold: +€18,400.00");
 
-    // Verify 2x2 Studio Craft (Dense + Dark -> Comfortable + Light)
     const html = page.locator("html");
-    await page.getByRole("button", { name: "Dense", exact: true }).click();
-    await page.getByRole("button", { name: "Dark theme" }).click();
+    const density = page.getByTestId("density-toggle-btn");
+    const theme = page.getByTestId("theme-toggle-btn");
+    await density.click();
+    await theme.click();
     await expect(html).toHaveAttribute("data-density", "dense");
     await expect(html).toHaveAttribute("data-theme", "dark");
-
-    await page.getByRole("button", { name: "Comfortable", exact: true }).click();
-    await page.getByRole("button", { name: "Light theme" }).click();
+    await density.click();
+    await theme.click();
     await expect(html).toHaveAttribute("data-density", "comfortable");
     await expect(html).toHaveAttribute("data-theme", "light");
 
-    // Invariants: 0 AI crutches, 0 literal backticks in visible text, 0 console/page errors
     const bodyText = await page.locator("body").innerText();
     expect(bodyText).not.toMatch(/Ask your agent/i);
     expect(bodyText).not.toMatch(/Copy Pick/i);
@@ -302,7 +297,7 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     expect(pageErrors).toEqual([]);
   });
 
-  test("wires live /api/tenants/{tenant}/hana/* endpoints and surfaces honest red error toast on HTTP 422", async ({
+  test("shows the server’s plant block after a 422 and sends requests to the right company", async ({
     page,
   }) => {
     const hanaRequests: string[] = [];
@@ -414,17 +409,17 @@ test.describe("Customer #6 — Brenner-Kessler BKQ Production HANA SQL Full-Copy
     });
 
     await page.goto("/#operations/integrations?tenant=brenner-kessler-bkq");
-    await expect(page.getByText("Saved locally")).toBeVisible();
-    await expect(page.getByTestId("hana-coverage-scorecard")).toContainText("52/64 Mapped");
+    await expect(page.getByRole("button", { name: "Account" })).toContainText("Viktor Lindholm");
+    await expect(page.getByRole("row", { name: /ZBK_ECO_REDLINE/ })).toContainText("14 rows");
     await expect(page.getByTestId("hana-extension-search")).toContainText("Live HANA match for 2B201");
 
+    await page.getByRole("button", { name: "More SAP actions" }).click();
     await page.getByTestId("hana-reset-snapshot-btn").click();
     await expect.poll(() => hanaRequests.some((r) => r.startsWith("POST /api/tenants/brenner-kessler-bkq/hana/reset-snapshot"))).toBe(true);
 
-    // Navigate to Engineering -> Parts & 3D -> trigger real HTTP 422 from live server
-    await page.getByRole("tab", { name: "Engineering" }).click();
+    await page.getByTestId("studio-cad").click();
     await page.getByTestId("validate-plant-2010-order-btn").click();
-    await expect(page.getByTestId("toast-error").first()).toContainText("422 PLANT_MATERIAL_BLOCKED");
+    await expect(page.getByTestId("mmsta-fail-closed-banner")).toContainText("Blocked by MARC.MMSTA");
     await expect(page.getByTestId("toast-error").first()).toContainText("MARC.MMSTA = '04'");
 
     expect(hanaRequests).toContain("GET /api/tenants/brenner-kessler-bkq/hana/coverage");

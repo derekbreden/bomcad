@@ -13,6 +13,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
+import { invalidateWorkOrders } from "../../api/invalidateWorkOrders";
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
@@ -1298,7 +1299,7 @@ export function ChangesEcoView() {
               : "Review stages or checklist required",
           detail:
             err.status === 403
-              ? "Opened review drawer — assign another reviewer or apply Single-Owner Admin Override."
+              ? "Open the approval stage to see who can sign off."
               : err.message,
         });
       } else {
@@ -1365,7 +1366,8 @@ export function ChangesEcoView() {
         queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, id] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "items"] }),
         queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "boms"] }),
-        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+        queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] }),
+        invalidateWorkOrders(queryClient, activeTenant),
       ]);
       const cutoverCount = Array.isArray(res.wip_cutover_warnings)
         ? res.wip_cutover_warnings.length
@@ -1401,7 +1403,7 @@ export function ChangesEcoView() {
       };
       const warnings = Array.isArray(res.wip_cutover_warnings) ? res.wip_cutover_warnings : [];
       setPostImplPushWarnings(warnings);
-      await queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] });
+      await invalidateWorkOrders(queryClient, activeTenant);
       pushToast({
         tone: warnings.length > 0 ? "warn" : "ok",
         title: `${countOf(res.updated_count, "work order")} moved to the new BOM`,

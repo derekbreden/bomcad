@@ -22,6 +22,7 @@ import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
 import { RecordLink, useOpenRecord } from "../../components/RecordLink";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
 import { InspectionDrawer } from "./InspectionDrawer";
+import { invalidateWorkOrders } from "../../api/invalidateWorkOrders";
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
 import {
@@ -1059,18 +1060,10 @@ export function QualityCertsView() {
     }
   };
 
-  const refreshQuality = () => Promise.all([
-    queryClient.invalidateQueries({ queryKey: ["quality-inspections", activeTenant] }),
-    queryClient.invalidateQueries({ queryKey: ["master-work-orders", activeTenant] }),
-    queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
-    queryClient.invalidateQueries({ queryKey: ["ops-work-orders", activeTenant] }),
-    queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
-  ]);
-
   const handleRecordInspection = async (request: CreateQualityInspectionRequest) => {
     const { inspection } = await bomcadApi.createQualityInspection(activeTenant, request);
     await Promise.all([
-      refreshQuality(),
+      invalidateWorkOrders(queryClient, activeTenant),
       queryClient.invalidateQueries({ queryKey: ["quality-plans", activeTenant] }),
     ]);
     setSelectedWoId(request.work_order_id);
@@ -1139,7 +1132,7 @@ export function QualityCertsView() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
         queryClient.invalidateQueries({ queryKey: ["ledger-stock", activeTenant] }),
-        refreshQuality(),
+        invalidateWorkOrders(queryClient, activeTenant),
       ]);
       const ncrData = res.ncr as Record<string, unknown> | undefined;
       const quarantined = Boolean(
@@ -1333,7 +1326,7 @@ export function QualityCertsView() {
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["quality-ncrs", activeTenant] }),
-        refreshQuality(),
+        invalidateWorkOrders(queryClient, activeTenant),
       ]);
       setMrbNcr(null);
       const dispLower = String(mrbDisposition).trim().toLowerCase();

@@ -1,21 +1,3 @@
-/**
- * Wave 3B Live-Server Playwright E2E — Customer 6: Nordhavn Marine Propulsion (`NHP` Client `300`)
- *
- * Imports a real non-BKQ `SAPHANADB.*` SQLite mirror via `IntegrationsImportView` (`source_kind: "sqlite"`,
- * `mandt: "300"`, `mask_pii: true` — NEVER `bkq_fixture`) and exercises ALL 5 employees live:
- * - **Sven** (`IntegrationsImportView` + `Sidebar`): `NHP · MANDT 300`, coverage, GDPR exclusion,
- *   custom Z* table pagination (`ZNH_THRUSTER_SPEC` 120 rows), Compare vs Source & Reset Snapshot.
- * - **Katrin** (`SalesCpqView`): live Nordhavn marine thruster orders (`VKORG != BUKRS`, `EUR`/`NOK`, `VBRK`/`FPLA`).
- * - **Tomasz** (`PlanningApsView` + `InventoryRemnantsView`): live `ekbe_timeline` & `subcontract_summary`
- *   (zero React crash / zero `[object Object]`), `LQUA`/`EQUI`/`AFIH`/`EBAN`/`PLAF`/`PBIM`, live MMBE.
- * - **Miriam** (`ReportsCpaView`): live `DE10` `0L`/`2L` dual-ledger, Treasury (`FEBKO`/`FEBEP`/`REGUH`/
- *   `FQM_FLOW`/`T007A`/`T001B`/`T009`), and Change Audit (`CDHDR`/`CDPOS` with PII-masked IBAN).
- * - **Henrik** (`PartsStageView` + `ChangesEcoView` + `PropertiesInspector`): live Nordhavn PLM materials,
- *   DMS (`DRAW`), Classification (`AUSP`), `QMEL`, `AENR` ECM, and live `GET /hana/lineage/material/NHP-AZI-3500`!
- *
- * ZERO `page.route` API mocking — hits real compiled `bomcad serve`!
- */
-
 import { expect, test } from "@playwright/test";
 import {
   attachLiveAuditor,
@@ -46,7 +28,7 @@ function assertZeroBkqLeakage(text: string, surface: string) {
   expect(text, `${surface} must never render [object Object]`).not.toContain("[object Object]");
 }
 
-test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 Employees", () => {
+test.describe("Nordhavn Marine Propulsion", () => {
   let server: LiveBomcadServer;
 
   test.beforeAll(async () => {
@@ -57,7 +39,7 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     await server?.stop();
   });
 
-  test("imports NHP MANDT 300 via HANA UI and verifies Sven, Katrin, Tomasz, Miriam, and Henrik live", async ({
+  test("imports SAP client 300 and traces its sales, planning, finance and engineering records", async ({
     page,
   }) => {
     const tenant = "nordhavn-nhp";
@@ -71,7 +53,6 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       country_iso2: "DE",
     });
 
-    // Write real SAPHANADB.* SQLite mirror inside the server's workspace root
     const fixture = writeNordhavnSqliteFixture(server.workspaceDir, "nhp_saphanadb_300.sqlite", "SAPHANADB");
 
     const auditor = attachLiveAuditor(page, {
@@ -81,17 +62,14 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       ],
     });
 
-    // =========================================================================
-    // 1. SVEN — IntegrationsImportView: Import NHP MANDT 300 via UI, Coverage,
-    //    GDPR Exclusion, Custom Z* Pagination, Compare vs Source & Reset Snapshot
-    // =========================================================================
+    // Sven checks what the import includes, omits and masks.
     await server.authenticatePage(page, `#tenants/${tenant}/operations/integrations`);
     await expect(page.getByRole("heading", { name: /Integrations & Migration Import/i })).toBeVisible();
 
     await page.getByTestId("hana-sandbox-tab").click();
     await expect(page.getByTestId("hana-setup-empty-card")).toBeVisible();
 
-    await page.getByTestId("hana-connect-open-btn").click();
+    await page.getByRole("button", { name: "Connect SAP", exact: true }).click();
     const connectDrawer = page.getByTestId("hana-connect-drawer");
     await expect(connectDrawer).toBeVisible();
 
@@ -110,16 +88,12 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     expect(importRes.status()).toBe(200);
     await expect(connectDrawer).toBeHidden();
 
-    // Verify dynamic Sidebar badges (`NHP · MANDT 300` + `PII MASKED`)
     await expect(page.getByTestId("sidebar-hana-mandt")).toHaveText(/NHP\s*·\s*MANDT\s*300/i);
-    await expect(page.getByTestId("sidebar-pii-masked")).toHaveText(/PII MASKED/i);
+    await expect(page.getByTestId("sidebar-pii-masked")).toHaveText("Personal data masked");
 
-    // Verify live Coverage Scorecard & GDPR exclusion (zero GDPR secrets, zero BKQ!)
-    const scorecard = page.getByTestId("hana-coverage-scorecard");
-    await expect(scorecard).toBeVisible();
-    await expect(scorecard).toContainText("MANDT=300");
+    await expect(page.getByText(/Reading SAP system NHP, client 300/)).toBeVisible();
+    await expect(page.getByTestId("hana-pii-masked-badge")).toContainText("bank and tax numbers are masked");
 
-    // Verify backend coverage payload explicitly excludes GDPR HR/Security tables (PA0009, etc.)
     const covData = await server.apiFetch<{
       mandt?: string;
       tables_excluded_gdpr?: Array<{ sap_table?: string } | string>;
@@ -141,8 +115,7 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       expect(svenBodyText).not.toContain(secret);
     }
 
-    // Verify custom table pagination (`ZNH_THRUSTER_SPEC`, 120 rows -> 50/page)
-    await page.getByRole("button", { name: /Preserved Raw \/ Z\*/i }).click();
+    await page.getByRole("button", { name: "Your own tables" }).click();
     const inspectZBtn = page.getByTestId("inspect-custom-table-ZNH_THRUSTER_SPEC");
     await expect(inspectZBtn).toBeVisible();
     await inspectZBtn.click();
@@ -157,12 +130,11 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     await customDrawer.getByRole("button", { name: /Close/i }).first().click();
     await expect(customDrawer).toBeHidden();
 
-    // Capture crisp Coverage screenshot before mutating/resetting
     const covShot = await captureVisualProof(page, "06-nordhavn-hana", "coverage");
     expect(covShot).toContain("06-nordhavn-hana-coverage.png");
 
-    // Verify live Compare vs Source catches real variance & Reset Snapshot restores 0.00!
-    await expect(page.getByTestId("hana-compare-source")).toContainText(/Ingestion Variance:\s*0\.00/i);
+    // A journal entry changes only the imported copy. Resetting restores the source totals.
+    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("Every total matches");
 
     await server.apiFetch(`/tenants/${tenant}/finance/journal`, {
       method: "POST",
@@ -186,7 +158,8 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       page.getByTestId("hana-recompare-btn").click(),
     ]);
     expect(cmpMutRes.status()).toBe(200);
-    await expect(page.getByTestId("hana-compare-source")).toContainText(/NONZERO/i);
+    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("Some totals differ");
+    await page.getByRole("button", { name: "More SAP actions" }).click();
 
     const [resetRes] = await Promise.all([
       page.waitForResponse(
@@ -195,13 +168,10 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       page.getByTestId("hana-reset-snapshot-btn").click(),
     ]);
     expect(resetRes.status()).toBe(200);
-    await expect(page.getByTestId("hana-compare-source")).toContainText(/Ingestion Variance:\s*0\.00/i);
+    await expect(page.getByTestId("hana-local-delta-count")).toHaveText("Every total matches");
 
-    // =========================================================================
-    // 2. KATRIN — SalesCpqView: Live Nordhavn Marine Thruster Orders
-    //    (`VKORG != BUKRS`, `EUR`/`NOK`, `VBRK`/`FPLA`, zero BKQ_SALES_ORDERS!)
-    // =========================================================================
-    await page.getByRole("button", { name: /Sales & CPQ/i }).click();
+    // Katrin’s two sales organizations use different currencies.
+    await page.getByTestId("studio-orders").click();
     await expect(page.getByTestId("hana-sales-panel")).toBeVisible();
 
     const so101Card = page.getByTestId("hana-so-card-0007000101");
@@ -209,32 +179,29 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     await expect(so101Card).toBeVisible();
     await expect(so102Card).toBeVisible();
     await expect(so101Card).toContainText("DE10");
-    await expect(so101Card).toContainText("EUR");
+    await expect(so101Card).toContainText("€1,200,000.00");
     await expect(so102Card).toContainText("NO10");
-    await expect(so102Card).toContainText("NOK");
+    await expect(so102Card).toContainText(/NOK\s*425,000\.00/);
 
     await so101Card.click();
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
     await expect(page.getByTestId("hana-sales-panel")).toContainText("NHP-AZI-3500");
     await expect(page.getByTestId("hana-sales-panel")).toContainText("Nordic Offshore Shipping ASA");
-    // Verify VBRK billing doc & FPLA/FPLT billing plans from live API (note if billing_plans vs billing_plan renders)
     await expect(page.getByTestId("hana-sales-panel")).toContainText("0090005001");
 
     const katrinText = await page.locator("main.main-pane").innerText();
     assertZeroBkqLeakage(katrinText, "Katrin SalesCpqView");
 
-    // =========================================================================
-    // 3. TOMASZ — PlanningApsView + InventoryRemnantsView:
-    //    Live `ekbe_timeline` & `subcontract_summary` (ZERO crash / ZERO `[object Object]`),
-    //    live `LQUA`/`EQUI`/`AFIH`/`EBAN`/`PLAF`/`PBIM`, live MMBE (zero BK-ACT-4000!)
-    // =========================================================================
-    await page.getByRole("button", { name: /Planning \(MD04/i }).click();
+    // Tomasz checks purchasing history, subcontracting and warehouse stock.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-inventory").click();
+    await page.getByTestId("sidebar-ops.planning").click();
     await expect(page.getByTestId("hana-mrp-panel")).toBeVisible();
 
     const procurePanel = page.getByTestId("hana-procure-panel");
     await expect(procurePanel).toBeVisible();
     await expect(page.getByTestId("hana-po-4500900001")).toBeVisible();
     await expect(page.getByTestId("hana-po-4500900002")).toBeVisible();
-    // Verify formatted EKBE timeline & subcontract summary (not [object Object]!)
     await expect(procurePanel).toContainText(/5000800001|BWART 101/i);
     await expect(procurePanel).toContainText(/5000800010|541/i);
 
@@ -249,8 +216,7 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     const tomaszPlanText = await page.locator("main.main-pane").innerText();
     assertZeroBkqLeakage(tomaszPlanText, "Tomasz PlanningApsView");
 
-    // Inventory & Remnants — live HANA MMBE + LQUA
-    await page.getByRole("button", { name: /Inventory & Remnants/i }).click();
+    await page.getByTestId("sidebar-ops.inventory").click();
     const mmbeMatrix = page.getByTestId("hana-mmbe-matrix");
     await expect(mmbeMatrix).toBeVisible();
     await expect(mmbeMatrix).toContainText("NHP-AZI-3500");
@@ -261,12 +227,9 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     const tomaszInvText = await page.locator("main.main-pane").innerText();
     assertZeroBkqLeakage(tomaszInvText, "Tomasz InventoryRemnantsView");
 
-    // =========================================================================
-    // 4. MIRIAM — ReportsCpaView: Live `DE10` `0L`/`2L` Dual-Ledger,
-    //    Treasury (`FEBKO`/`FEBEP`/`REGUH`/`FQM_FLOW`/`T007A`/`T001B`),
-    //    and Change Audit (`CDHDR`/`CDPOS` PII-masked IBAN!)
-    // =========================================================================
-    await page.getByRole("tab", { name: "Books" }).click();
+    // Miriam compares ledgers, treasury and the masked change history.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-books").click();
     await page.getByRole("button", { name: /Reports & CPA/i }).click();
     await page.getByTestId("hana-finance-tab").click();
 
@@ -279,14 +242,12 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     expect(coOptions.some((o) => o.includes("DE10"))).toBe(true);
     expect(coOptions.some((o) => o.trim() === "2000")).toBe(false);
 
-    // Check 0L -> 2L -> Compare ledgers
     await expect(page.getByTestId("hana-dual-ledger-tb")).toBeVisible();
     await page.getByTestId("ledger-2l-btn").click();
     await expect(page.getByTestId("hana-dual-ledger-tb")).toContainText(/140000|400000/);
     await page.getByTestId("ledger-compare-btn").click();
     await expect(page.getByTestId("hana-dual-ledger-tb")).toBeVisible();
 
-    // Treasury subview (FEBKO/FEBEP/REGUH/FQM_FLOW/T007A/T001B/T009)
     await page.getByTestId("hana-subview-treasury").click();
     const treasuryPanel = page.getByTestId("hana-treasury-panel");
     await expect(treasuryPanel).toBeVisible();
@@ -297,18 +258,18 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     await expect(treasuryPanel).toContainText("DE10");
     await expect(treasuryPanel).toContainText("V3");
 
-    // Capture crisp Nordhavn Finance / Treasury screenshot!
     const finShot = await captureVisualProof(page, "06-nordhavn-hana", "finance");
     expect(finShot).toContain("06-nordhavn-hana-finance.png");
 
-    // Change Audit subview (CDHDR/CDPOS with PII-masked IBAN & readable ZTERM!)
     await page.getByTestId("hana-subview-change-audit").click();
     const auditPanel = page.getByTestId("hana-change-audit-panel");
     await expect(auditPanel).toBeVisible();
     await expect(auditPanel).toContainText("0000881001");
     await expect(auditPanel).toContainText("NT45");
     await expect(auditPanel).toContainText(/TIBAN\.IBAN|IBAN/i);
-    await expect(auditPanel).toContainText(/PII Masked/i);
+    const bankChange = auditPanel.getByRole("row", { name: /TIBAN.IBAN/ });
+    await expect(bankChange).toContainText("Hidden personal data");
+    await expect(bankChange.getByRole("cell", { name: /^DE00-MASK-/ })).toHaveCount(2);
 
     const miriamText = await page.locator("main.main-pane").innerText();
     assertZeroBkqLeakage(miriamText, "Miriam ReportsCpaView");
@@ -316,18 +277,14 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
       expect(miriamText, `Raw IBAN '${rawIban}' MUST NEVER appear unmasked`).not.toContain(rawIban);
     }
 
-    // =========================================================================
-    // 5. HENRIK — PartsStageView + ChangesEcoView + PropertiesInspector:
-    //    Live Nordhavn PLM materials/DMS/AUSP/QMEL/ECOs + live `GET /hana/lineage/material/...`!
-    // =========================================================================
-    await page.getByRole("tab", { name: "Engineering" }).click();
-    await page.getByRole("button", { name: /^Parts & 3D/i }).click();
+    // Henrik traces a part to its source and checks the corresponding change.
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-cad").click();
     await expect(page.getByTestId("hana-plm-panel")).toBeVisible();
     await expect(page.getByTestId("hana-dms-card")).toContainText("DWG-AZI-3500");
     await expect(page.getByTestId("hana-ausp-card")).toContainText("1A_SUPER");
     await expect(page.getByTestId("hana-qmel-card")).toContainText("000200009911");
 
-    // Clicking Nordhavn material triggers LIVE `GET /hana/lineage/material/NHP-AZI-3500` in PropertiesInspector!
     const [lineageRes] = await Promise.all([
       page.waitForResponse(
         (res) =>
@@ -346,15 +303,17 @@ test.describe("Live E2E 06 — Nordhavn Marine Propulsion (NHP MANDT 300) All 5 
     await expect(lineageBlock).toContainText("MANDT 300");
     await expect(lineageBlock).toContainText("DNV-1A1-ICE");
 
-    // Capture crisp PLM + Live Lineage Inspector screenshot!
     const plmShot = await captureVisualProof(page, "06-nordhavn-hana", "plm-inspector");
     expect(plmShot).toContain("06-nordhavn-hana-plm-inspector.png");
 
+    await page.getByRole("button", { name: "Close Properties Inspector" }).click();
     const henrikPartsText = await page.locator("main.main-pane").innerText();
     assertZeroBkqLeakage(henrikPartsText, "Henrik PartsStageView");
 
-    // Changes & ECO — live Nordhavn HANA ECM (`ECO-NHP-02`)
-    await page.getByRole("button", { name: /Changes & ECO/i }).click();
+    await page.getByTestId("studio-switcher").click();
+    await page.getByTestId("studio-bom").click();
+    await page.getByTestId("sidebar-eng.eco").click();
+    await page.getByTestId("hana-ecm-tab").click();
     const ecmPanel = page.getByTestId("hana-ecm-panel");
     await expect(ecmPanel).toBeVisible();
     await expect(ecmPanel).toContainText("ECO-NHP-02");

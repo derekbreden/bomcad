@@ -30,6 +30,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
+import { invalidateWorkOrders } from "../../api/invalidateWorkOrders";
 import { BomcadApiError, bomcadApi, formatApiError } from "../../api/client";
 import {
   BomcadViewer3D,
@@ -296,11 +297,15 @@ function formatWipWarningText(w: Record<string, unknown>): string {
   return parts.join(" · ") || "Active WIP cutover review required";
 }
 
+type ApprovalAction =
+  | { kind: "approve" }
+  | { kind: "signoff"; stageId: string; stageName: string; role?: string };
+
 function isSelfApprovalError(err: unknown): boolean {
   if (!(err instanceof BomcadApiError)) return false;
   if (err.status === 403) {
     const msg = `${err.code} ${err.message}`.toLowerCase();
-    return msg.includes("separation") || msg.includes("self-approve") || msg.includes("self_approve") || msg.includes("author");
+    return msg.includes("separation of duties") || /self[-_]approve/.test(msg);
   }
   return false;
 }
@@ -704,11 +709,12 @@ export function EcoDetailDrawer({
 
   // Action states
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [sodOverrideContext, setSodOverrideContext] = useState<
-    | { kind: "approve" }
-    | { kind: "signoff"; stageId: string; stageName: string; role?: string; comment?: string }
-    | null
-  >(null);
+  const selfApprovalRef = useRef<HTMLDivElement>(null);
+  const [selfApproval, setSelfApproval] = useState<(ApprovalAction & { canOverride: boolean }) | null>(null);
+
+  useEffect(() => {
+    if (selfApproval) selfApprovalRef.current?.focus();
+  }, [selfApproval]);
 
   // Request changes / Reject inline forms
   const [showRequestChanges, setShowRequestChanges] = useState(false);
@@ -758,7 +764,7 @@ export function EcoDetailDrawer({
 
   // Reset transient panel state when switching ECOs
   useEffect(() => {
-    setSodOverrideContext(null);
+    setSelfApproval(null);
     setShowRequestChanges(false);
     setRequestChangesNote("");
     setShowRejectForm(false);
@@ -970,10 +976,28 @@ export function EcoDetailDrawer({
     }
   };
 
+  const showReviewOptions = async (action: ApprovalAction) => {
+    let canOverride = false;
+    if (caps.is_admin) {
+      try {
+        const team = await queryClient.fetchQuery({
+          queryKey: ["tenant-members", activeTenant],
+          queryFn: () => bomcadApi.listTenantMembers(activeTenant),
+          staleTime: 0,
+          retry: false,
+        });
+        canOverride = !!team.can_manage && team.members.filter(member => member.is_active).length === 1;
+      } catch (err) {
+        reportApiError("Check who can approve this change", err);
+      }
+    }
+    setSelfApproval({ ...action, canOverride });
+  };
+
   const handleApprove = async (singleOwnerOverride = false) => {
     if (!eco) return;
     setBusyAction("approve");
-    setSodOverrideContext(null);
+    setSelfApproval(null);
     try {
       const res = await bomcadApi.approveEco(activeTenant, eco.eco_id, {
         company: activeCompany,
@@ -992,12 +1016,7 @@ export function EcoDetailDrawer({
       });
     } catch (err) {
       if (!singleOwnerOverride && isSelfApprovalError(err)) {
-        setSodOverrideContext({ kind: "approve" });
-        pushToast({
-          tone: "warn",
-          title: "Independent reviewer required",
-          detail: "You drafted this ECO. Another reviewer can approve, or use Single-Owner Admin Override if you are the sole owner.",
-        });
+        await showReviewOptions({ kind: "approve" });
       } else {
         reportApiError(`Approve ${eco.eco_id}`, err);
       }
@@ -1060,7 +1079,7 @@ export function EcoDetailDrawer({
     if (!eco) return;
     const comment = stageComments[stageId]?.trim() || undefined;
     setBusyAction(`signoff-${stageId}`);
-    setSodOverrideContext(null);
+    setSelfApproval(null);
     try {
       const res = await bomcadApi.signoffEco(activeTenant, eco.eco_id, {
         company: activeCompany,
@@ -1085,12 +1104,7 @@ export function EcoDetailDrawer({
       });
     } catch (err) {
       if (!singleOwnerOverride && decision === "approved" && isSelfApprovalError(err)) {
-        setSodOverrideContext({ kind: "signoff", stageId, stageName, role, comment });
-        pushToast({
-          tone: "warn",
-          title: "Independent reviewer required for this stage",
-          detail: "Use Single-Owner Admin Override below if you are the sole workspace owner.",
-        });
+        await showReviewOptions({ kind: "signoff", stageId, stageName, role });
       } else {
         reportApiError(`Sign-off ${stageName}`, err);
       }
@@ -1150,7 +1164,7 @@ export function EcoDetailDrawer({
       };
       await Promise.all([
         refreshEco(),
-        queryClient.invalidateQueries({ queryKey: ["master", activeTenant, "work-orders"] }),
+        invalidateWorkOrders(queryClient, activeTenant),
       ]);
       const warnings = Array.isArray(res.wip_cutover_warnings) ? res.wip_cutover_warnings : [];
       setPushWoWarnings(warnings);
@@ -2310,39 +2324,40 @@ export function EcoDetailDrawer({
               </div>
             )}
 
-          {/* Explicit Single-Owner Admin Override Callout */}
-          {sodOverrideContext && (
+          {selfApproval && (
             <div
               className="banner banner-warn"
+              ref={selfApprovalRef}
+              tabIndex={-1}
+              role="alert"
               data-testid="eco-self-approval-override-box"
               style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
                 <ShieldAlert size={15} style={{ color: "var(--status-orange)" }} />
-                <span>Another Reviewer Must Approve</span>
+                <span>{selfApproval.canOverride ? "Approve your own change" : "Another reviewer must approve"}</span>
               </div>
               <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-                Because you drafted this ECO, another team member must review and sign off before it can be approved.
-                {caps.is_admin
-                  ? " If you are the sole admin in this workspace, you can record a Single-Owner Admin Override."
-                  : " Ask another reviewer or Workspace Admin to complete approval."}
+                {selfApproval.canOverride
+                  ? "You’re the only active member. Approving your own draft records an override in the change history."
+                  : "You drafted this change. Ask another reviewer to sign off."}
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                {caps.is_admin && (
+                {selfApproval.canOverride && (
                   <button
                     type="button"
                     className="btn btn-primary"
                     data-testid="eco-single-owner-override-btn"
                     disabled={busyAction !== null}
                     onClick={() => {
-                      if (sodOverrideContext.kind === "approve") {
+                      if (selfApproval.kind === "approve") {
                         void handleApprove(true);
                       } else {
                         void handleStageSignoff(
-                          sodOverrideContext.stageId,
-                          sodOverrideContext.stageName,
+                          selfApproval.stageId,
+                          selfApproval.stageName,
                           "approved",
-                          sodOverrideContext.role,
+                          selfApproval.role,
                           true,
                         );
                       }
@@ -2355,7 +2370,7 @@ export function EcoDetailDrawer({
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => setSodOverrideContext(null)}
+                  onClick={() => setSelfApproval(null)}
                 >
                   Dismiss
                 </button>
