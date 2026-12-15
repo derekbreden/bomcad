@@ -622,6 +622,15 @@ fn is_pdf_file(row: &TenantFileRow) -> bool {
         || row.mime_type.to_ascii_lowercase().contains("pdf")
 }
 
+/// A model file as a person knows it: its name, else the words for the revised model.
+fn model_file_label(db: &TenantDb, company: &CompanyCode, file_id: &str) -> EcmServiceResult<String> {
+    Ok(db
+        .get_tenant_file(file_id)?
+        .filter(|f| f.company == *company)
+        .map(|f| f.filename)
+        .unwrap_or_else(|| "the revised 3D model".to_string()))
+}
+
 fn is_passing_fit_verdict(verdict: &str) -> bool {
     matches!(
         verdict.trim().to_ascii_lowercase().as_str(),
@@ -684,7 +693,7 @@ pub(crate) fn validate_eco_after_file_id(
     let bf = before_file_id.map(str::trim).filter(|s| !s.is_empty());
     if bf == Some(af) {
         return Err(EcmServiceError::Validation(
-            "after_file_id cannot match before_file_id; attach a new proposed 3D CAD file for the target revision"
+            "The revised 3D model is the same file as the current one; attach the new revision's model"
                 .into(),
         ));
     }
@@ -693,29 +702,29 @@ pub(crate) fn validate_eco_after_file_id(
         .filter(|r| r.company == *company)
     else {
         return Err(EcmServiceError::Validation(format!(
-            "after_file_id '{af}' was not found in the company vault; upload the proposed 3D CAD file first"
+            "That revised 3D model is not among the company's files; upload it first"
         )));
     };
     match classify_vault_file_kind(&row) {
         VaultFileKind::DrawingPdf => {
             return Err(EcmServiceError::Validation(format!(
-                "after_file_id ('{}') is for the proposed 3D CAD file, not a 2D drawing PDF; attach revised 2D drawing PDFs to the ECO via eco_id or revision '{}'",
+                "{} is a drawing, and the revised model must be a 3D CAD file; attach drawings to the ECO or to Rev {} instead",
                 row.filename,
                 eco_to_rev.trim()
             )));
         }
         VaultFileKind::Other => {
             return Err(EcmServiceError::Validation(format!(
-                "after_file_id '{}' ('{}') must be a 3D CAD model file, not a generic attachment",
-                row.file_id, row.filename
+                "{} is not a 3D CAD model; attach the revised model as STEP, STL, 3MF, GLB, OBJ or glTF",
+                row.filename
             )));
         }
         VaultFileKind::CadModel => {}
     }
     if !is_non_obsolete_file(&row) {
         return Err(EcmServiceError::Validation(format!(
-            "after_file_id '{}' ('{}') is obsolete and cannot be used as the proposed target revision CAD file",
-            row.file_id, row.filename
+            "{} is obsolete; attach a current model for the new revision",
+            row.filename
         )));
     }
     if row.pdm_state.trim().eq_ignore_ascii_case("released") {
@@ -730,8 +739,8 @@ pub(crate) fn validate_eco_after_file_id(
                 format!("Rev {file_rev}")
             };
             return Err(EcmServiceError::Validation(format!(
-                "after_file_id '{}' ('{}') is already released at {rev_label}; upload a new proposed Rev {to_rev} 3D CAD file instead of reusing an earlier released file",
-                row.file_id, row.filename
+                "{} is already released as {rev_label}; upload a new model for Rev {to_rev}",
+                row.filename
             )));
         }
     }
@@ -747,8 +756,7 @@ pub(crate) fn validate_eco_after_file_id(
         && !linked_part.eq_ignore_ascii_case(eco_part_id.trim())
     {
         return Err(EcmServiceError::Validation(format!(
-            "after_file_id '{}' ('{}') is linked to part '{}' rather than ECO part '{}'",
-            row.file_id,
+            "{} belongs to part '{}', not to the ECO's part '{}'",
             row.filename,
             linked_part,
             eco_part_id.trim()
@@ -884,19 +892,22 @@ pub(crate) fn check_missing_required_artifacts(
             }
             "fit_check" => match after_file_id {
                 None => Some(
-                    "Attach a revised 3D CAD model (after_file_id) and run a passing 3D clearance fit check on it".to_string(),
+                    "Attach the revised 3D model, then run a fit check on it that passes".to_string(),
                 ),
                 Some(after_fid) => {
                     let runs = db.list_cad_fit_runs(company, None, Some(after_fid))?;
+                    let model = model_file_label(db, company, after_fid)?;
                     match runs.first() {
                         Some(latest) if is_passing_fit_verdict(&latest.verdict) => None,
-                        Some(latest) => Some(format!(
-                            "Latest 3D clearance fit check on attached CAD file '{after_fid}' did not pass (verdict: '{}')",
-                            latest.verdict
+                        Some(latest) if latest.verdict.trim().eq_ignore_ascii_case("warn") => {
+                            Some(format!(
+                                "The last fit check on {model} found clearances too tight; fix them and check again"
+                            ))
+                        }
+                        Some(_) => Some(format!(
+                            "The last fit check on {model} found parts that collide; fix them and check again"
                         )),
-                        None => Some(format!(
-                            "Run a passing 3D clearance fit check on the attached revised CAD file '{after_fid}'"
-                        )),
+                        None => Some(format!("Run a fit check on {model} that passes")),
                     }
                 }
             },
@@ -948,8 +959,7 @@ pub(crate) fn check_missing_required_artifacts(
                             .as_deref()
                             .is_some_and(|d| d.to_ascii_lowercase().contains(other))
                 });
-                (!present)
-                    .then(|| format!("Attach required artifact '{raw_art}' to this ECO or part"))
+                (!present).then(|| format!("Attach '{raw_art}' to this ECO or part"))
             }
         };
         if let Some(reason) = failure_reason {
@@ -1041,7 +1051,7 @@ pub(crate) fn evaluate_eco_fit_rule_gates(
                     .get("error")
                     .and_then(Value::as_str)
                     .or_else(|| entry.get("summary").and_then(Value::as_str))
-                    .unwrap_or("CAD fit clearance rule failed");
+                    .unwrap_or("The fit rule failed");
                 failures.push(json!({
                     "rule_id": rule.rule_id,
                     "rule_name": rule.name,
@@ -1070,8 +1080,8 @@ pub(crate) fn evaluate_eco_fit_rule_gates(
                     "run_id": run.run_id,
                     "verdict": run.verdict,
                     "reason": format!(
-                        "Latest CAD fit/clash verification run '{}' returned '{}'",
-                        run.run_id, run.verdict
+                        "The last fit check on {} found parts that collide",
+                        model_file_label(db, company, &run.file_id)?
                     ),
                 }));
             }
@@ -1085,16 +1095,16 @@ pub(crate) fn evaluate_eco_fit_rule_gates(
                     "rule_name": rule.name,
                     "run_id": run.run_id,
                     "verdict": "stale",
-                    "reason": "No passing CAD fit verification run recorded since this gating rule was created",
+                    "reason": "The fit check has not passed since this rule was added; run it again",
                 }));
             }
             None if has_cad_file => {
                 let reason = match after_file_id {
                     Some(fid) => format!(
-                        "No passing CAD fit verification run recorded for attached CAD file '{fid}'"
+                        "Run a fit check on {} that passes",
+                        model_file_label(db, company, fid)?
                     ),
-                    None => "No passing CAD fit verification run recorded for attached CAD file"
-                        .to_string(),
+                    None => "Run a fit check on the revised 3D model that passes".to_string(),
                 };
                 failures.push(json!({
                     "rule_id": rule.rule_id,
@@ -1126,7 +1136,7 @@ pub(crate) fn enforce_eco_fit_rule_gates(
     Err(EcmServiceError::Unprocessable {
         code: "FIT_RULE_FAILED",
         message: format!(
-            "ECO '{}' is blocked by failing CAD fit rule(s): {}",
+            "ECO '{}' waits on fit rules that have not passed: {}",
             eco.eco_id,
             names.join(", ")
         ),
@@ -1209,8 +1219,7 @@ pub(crate) fn evaluate_checklist_linked_fit_rule_gates(
                 "run_id": null,
                 "verdict": "missing_cad",
                 "reason": format!(
-                    "Checklist item '{}' requires an attached after_file_id CAD model with a passing fit run for rule '{}'",
-                    checklist_label, rule_id
+                    "'{checklist_label}' needs the revised 3D model attached and a fit check that passes '{rule_name}'"
                 ),
             }));
             continue;
@@ -1246,7 +1255,7 @@ pub(crate) fn evaluate_checklist_linked_fit_rule_gates(
                         .get("error")
                         .and_then(Value::as_str)
                         .or_else(|| entry.get("summary").and_then(Value::as_str))
-                        .unwrap_or("Linked CAD fit rule failed with a clash or clearance violation");
+                        .unwrap_or("The fit rule failed: parts collide or sit too close");
                     failures.push(json!({
                         "rule_id": rule_id,
                         "rule_name": rule_name,
@@ -1265,8 +1274,8 @@ pub(crate) fn evaluate_checklist_linked_fit_rule_gates(
                     "run_id": null,
                     "verdict": "missing",
                     "reason": format!(
-                        "No passing CAD fit run recorded for rule '{}' on attached CAD file '{}'",
-                        rule_id, after_fid
+                        "'{checklist_label}' needs a fit check on {} that passes '{rule_name}'",
+                        model_file_label(db, company, after_fid)?
                     ),
                 }));
             }

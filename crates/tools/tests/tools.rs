@@ -121,7 +121,7 @@ fn every_tool_is_described_read_only_and_closed() {
         [
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
             "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
-            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm",
+            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_reconcile_hsm",
             "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue",
             "books_summary", "books_statements", "books_dimension_pnl", "books_stock", "books_invoices",
             "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",
@@ -135,7 +135,7 @@ fn every_tool_is_described_read_only_and_closed() {
             "hana_coverage", "hana_lineage", "hana_search_extensions", "hana_compare_source"
         ]
     );
-    assert_eq!(names.len(), 62);
+    assert_eq!(names.len(), 61);
     let documented = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("TOOLS.md")).unwrap();
     for tool in listed.as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();

@@ -1,6 +1,6 @@
 //! Read-only ERP agent operator MCP tools (`erp_overview`, `erp_configure`, `erp_what_if`,
-//! `erp_atp`, `erp_pick_spare`, `erp_reconcile_hsm`, `erp_copilot_shortage`,
-//! `erp_copilot_invoice_match`, `erp_copilot_sap_repair`, `erp_approval_queue`).
+//! `erp_atp`, `erp_reconcile_hsm`, `erp_copilot_shortage`, `erp_copilot_invoice_match`,
+//! `erp_copilot_sap_repair`, `erp_approval_queue`).
 //!
 //! Each database-backed tool reads a tenant's `workspace.sqlite` (`TenantDb`) through the domain
 //! engines directly without mutating on-disk state.
@@ -622,18 +622,6 @@ pub(crate) fn atp(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResu
         obj.insert("source_mode".to_string(), json!("tenant_db"));
     }
     Ok(ToolResult::Json(val))
-}
-
-// 5. erp_pick_spare
-
-/// `erp_pick_spare`: Reports that installed-base field asset snapshots are not yet stored in `TenantDb`.
-pub(crate) fn pick_spare(tools: &Tools, arguments: &Map<String, Value>) -> Out<ToolResult> {
-    let args = normalize_tenant_arguments(tools, arguments)?;
-    let _ = require_live_tenant_db_read(tools, &args)?;
-    Err(ToolResult::error(
-        "installed-base field asset snapshots (`field_assets`) are not yet stored in TenantDb",
-        "Inspect ECO revisions and supersession blast radius via `eco_blast_radius`.",
-    ))
 }
 
 // 6. erp_reconcile_hsm

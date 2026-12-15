@@ -638,8 +638,8 @@ impl RevisionRegistry {
         let staged_old = if let Some(old) = self.revisions.get(&old_key) {
             if old.status != RevisionStatus::Released {
                 return Err(ErpError::Validation(format!(
-                    "cannot supersede part '{}' rev '{}' in status {:?}; from_rev must be Released",
-                    old.part_id, old.rev, old.status
+                    "Part '{}' rev '{}' must be released before a new revision replaces it",
+                    old.part_id, old.rev
                 )));
             }
             if let Some(existing_sup) = &old.superseded_by {

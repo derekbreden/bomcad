@@ -564,24 +564,6 @@ pub(crate) fn erp_tools() -> Vec<Tool> {
         .title("Check multi-plant ATP/CTP")
         .annotations(reads),
         Tool::new(
-            "erp_pick_spare",
-            "Resolve a 3D solid pick on a shipped serialized field digital twin (`InstalledAsset`) through multi-hop ECO \
-             supersession chains and required retrofit adapter kits, returning a priced spare-parts quote (`4200` Spare \
-             Parts Revenue) without mutating the workspace. Example: {\"workspace\": \"/path/to/volttrack-workspace\", \"serial_no\": \"SN-VT-2016-0042\", \"picked_solid\": \"slip_ring_brush_01@face:3\"}.",
-            object(
-                vec![
-                    ("tenant_dir", tenant_dir()),
-                    ("workspace", workspace()),
-                    ("serial_no", text("Shipped asset serial number (e.g. \"SN-VT-2016-0042\").")),
-                    ("picked_solid", text("3D solid name or viewer pick selector (e.g. \"slip_ring_brush_01@face:3\").")),
-                    ("as_of", text("Optional effective date (YYYY-MM-DD) for ECO supersession and warranty checks.")),
-                ],
-                &["serial_no", "picked_solid"],
-            ),
-        )
-        .title("Resolve 3D pick spare part")
-        .annotations(reads),
-        Tool::new(
             "erp_reconcile_hsm",
             "Run live strictly read-only reconciliation of a `homesodamachine` hardware ledger (`materials.json`, \
              `stock.json`, `purchases.export.json`, `labor.md`, `machine-time.md`, `fitted.json`) into an isolated \
@@ -1253,7 +1235,7 @@ pub(crate) fn propose_tools() -> Vec<Tool> {
     eco_props.push(("cad_project", text("Optional absolute path to a Bomcad CAD project folder for live 3D bomcad-fit / bomcad-compare verification.")));
     eco_props.push(("cad_model", text("Optional part ID or model file in cad_project for 3D fit or compare.")));
     eco_props.push(("cad_digest", text("Optional CAD content digest pinned to the ECO.")));
-    eco_props.push(("process_kind", json!({ "enum": ["subtractive_cnc", "additive_print", "assembly"], "description": "Optional manufacturing process kind for blast-radius cutover rules." })));
+    eco_props.push(("process_kind", json!({ "enum": ["subtractive_cnc", "additive_print", "assembly"], "description": "How the part is made, which decides what can still be reworked." })));
     eco_props.push(("before_file_id", text("Optional tenant before-revision CAD file ID.")));
     eco_props.push(("after_file_id", text("Optional tenant after-revision CAD file ID.")));
     eco_props.push(("place_mes_hold", json!({ "type": "boolean", "description": "When true, place an MES stop-work hold on affected open work orders upon ECO release (default false)." })));
@@ -1619,14 +1601,15 @@ pub(crate) fn cnc_mrp_hana_tools() -> Vec<Tool> {
         // 7. eco_blast_radius
         Tool::new(
             "eco_blast_radius",
-            "Run the live 3D CAD + ERP ECO Blast-Radius Analyzer (`bomcad-ecm::compute_blast_radius`) against a \
-             tenant's live `StockLedger`, open Purchase Orders, open Work Orders, and optional before/after 3D CAD \
-             models: quantifies subtractive-CNC rework impossibility, per-op WIP splits, scrap write-offs, Customer \
-             Change Order quote delta, and concrete disposition actions. \
+            "What an engineering change reaches in a company: its stock, open purchase orders and open work \
+             orders, and, given the models before and after, what changed in 3D. Answers which work in progress \
+             can still be finished at each operation, which machined parts can no longer become the new revision \
+             and must be scrapped, what is written off, the price difference of the customer's change order, and \
+             what to do with each. \
              Example: {\"tenant_dir\": \"/path/to/tenants/cnc-shop\", \"eco_id\": \"ECO-2026-014\", \"part_id\": \"PM-0003\", \"from_revision\": \"A\", \"to_revision\": \"B\", \"process_kind\": \"subtractive_cnc\"}.",
             object(blast_props, &["eco_id", "part_id", "from_revision", "to_revision"]),
         )
-        .title("Compute live ECO blast radius")
+        .title("What an engineering change reaches")
         .annotations(reads),
         // 8. mrp_md04
         Tool::new(

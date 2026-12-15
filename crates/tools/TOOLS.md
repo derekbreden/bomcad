@@ -1,6 +1,6 @@
 # AI assistant tools
 
-An AI assistant connected to Bomcad gets 62 tools. 51 of them only read. The other 11, each named
+An AI assistant connected to Bomcad gets 61 tools. 50 of them only read. The other 11, each named
 `propose_…`, draft a change and leave it in Pending Review. Nothing reaches the books, the orders or
 the stock until a person approves it there.
 
@@ -43,7 +43,7 @@ Every path is absolute.
 
 The 13 CAD tools are also `bomcad` commands of the same name: `bomcad part`, `bomcad bom` and the
 rest give the same answers. The command line also measures a model directly, with `bomcad gap`,
-`bomcad overlap`, `bomcad section` and more (see [Command line](../cli/COMMANDS.md)). The other 49
+`bomcad overlap`, `bomcad section` and more (see [Command line](../cli/COMMANDS.md)). The other 48
 tools are for assistants only.
 
 ## CAD projects and models (13 tools)
@@ -84,7 +84,7 @@ tools are for assistants only.
 | `quality_coc_status` | Whether a certificate of conformance can be issued: the inspections, calibrated gauges and nonconformances behind it, or what is missing or failed. |
 | `eco_blast_radius` | What an engineering change reaches: work in progress at each operation, parts that can no longer be machined to the new design, what is scrapped, the price of the change order to the customer, and what to do with each. |
 
-## Planning and operations (13 tools)
+## Planning and operations (12 tools)
 
 | Tool | What it answers |
 | --- | --- |
@@ -95,7 +95,6 @@ tools are for assistants only.
 | `erp_configure` | A product configured from its options (the samples' `VT-MCR` and `HSM-CFG`): the option rules checked, its bill of materials and routing, its 3D assembly built, and the assembly's clearances checked. |
 | `erp_what_if` | Planning run on a copy of the company with a change made: the shortages, late orders, spending and busy work centers it causes. The company itself is untouched. |
 | `erp_atp` | When an order can be promised: from stock that is free, receipts on the way and transfers between plants, or from what can be built in time (available- and capable-to-promise). |
-| `erp_pick_spare` | For a solid picked on a shipped unit's 3D model, the spare that replaces it now, following every change since and any adapter kit it needs. |
 | `erp_reconcile_hsm` | Checks a hardware studio's ledger folder without changing it: that no bill of materials contains itself, and that spending adds up to the cent. |
 | `erp_copilot_shortage` | For a shortage, the reschedules that would cover it and the substitute parts that fit in 3D, tried on a copy of the company. |
 | `erp_copilot_invoice_match` | A supplier's electronic invoice (XRechnung UBL 2.1, CFDI 4.0, X12 `810` or SAP IDoc `INVOIC02`) matched against its purchase order and what was received. |

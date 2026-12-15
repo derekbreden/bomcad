@@ -6814,7 +6814,7 @@ paths:
       security:
         - cookieAuth: []
         - bearerAuth: []
-      summary: Compare two 3D CAD revisions and compute live ERP ECO blast radius
+      summary: "Compare two revisions of a 3D model and the change's impact on stock, open orders and work in progress"
       tags:
         - ecm
       x-bomcad-access:
@@ -13011,7 +13011,7 @@ paths:
       security:
         - cookieAuth: []
         - bearerAuth: []
-      summary: "Inspect AENR cutover blast radius, DMS packets, and REVLV drift"
+      summary: "Inspect what SAP change numbers (AENR) reach at cutover, their DMS document packets, and revision-level (REVLV) drift"
       tags:
         - hana
       x-bomcad-access:

@@ -68,6 +68,20 @@ pub enum EcoStatus {
     Rejected,
 }
 
+impl EcoStatus {
+    /// Where a change order stands, as a person says it.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Draft => "a draft",
+            Self::Analyzed => "analyzed",
+            Self::PendingApproval => "waiting for approval",
+            Self::Approved => "approved",
+            Self::Implemented => "implemented",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Engineering reason driving cutover urgency and disposition recommendations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -668,8 +682,8 @@ impl EcmEngine {
         authorize_eco_scope(actor, Permission::WriteDraft, eco)?;
         if !matches!(eco.status, EcoStatus::Draft | EcoStatus::Analyzed) {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' cannot be analyzed from status {:?}",
-                eco.status
+                "ECO '{eco_id}' cannot be analyzed now: it is {}",
+                eco.status.words()
             )));
         }
 
@@ -756,13 +770,13 @@ impl EcmEngine {
         authorize_eco_scope(actor, Permission::WriteDraft, eco)?;
         if eco.status != EcoStatus::Analyzed {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' must be Analyzed before submitting for approval, got {:?}",
-                eco.status
+                "ECO '{eco_id}' must be analyzed before it is submitted for approval: it is {}",
+                eco.status.words()
             )));
         }
         if eco.blast_radius.is_none() {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' has no blast-radius analysis attached"
+                "ECO '{eco_id}' has no change-impact analysis yet; analyze it first"
             )));
         }
 
@@ -817,8 +831,8 @@ impl EcmEngine {
         authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if eco.status != EcoStatus::PendingApproval {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' must be PendingApproval to approve, got {:?}",
-                eco.status
+                "ECO '{eco_id}' can be approved only while it waits for approval: it is {}",
+                eco.status.words()
             )));
         }
 
@@ -877,8 +891,8 @@ impl EcmEngine {
         authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if !matches!(eco.status, EcoStatus::Analyzed | EcoStatus::PendingApproval) {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' cannot be rejected from status {:?}",
-                eco.status
+                "ECO '{eco_id}' cannot be rejected now: it is {}",
+                eco.status.words()
             )));
         }
 
@@ -942,8 +956,8 @@ impl EcmEngine {
         authorize_eco_scope(actor, Permission::ApproveEco, eco)?;
         if eco.status != EcoStatus::Approved {
             return Err(ErpError::Validation(format!(
-                "ECO '{eco_id}' must be Approved to implement, got {:?}",
-                eco.status
+                "ECO '{eco_id}' must be approved before it is implemented: it is {}",
+                eco.status.words()
             )));
         }
 

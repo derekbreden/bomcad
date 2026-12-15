@@ -122,7 +122,6 @@ impl ToolSet for Tools {
             "erp_configure" => erp::configure(self, arguments),
             "erp_what_if" => erp::what_if(self, arguments),
             "erp_atp" => erp::atp(self, arguments),
-            "erp_pick_spare" => erp::pick_spare(self, arguments),
             "erp_reconcile_hsm" => erp::reconcile_hsm(self, arguments),
             "erp_copilot_shortage" => erp::copilot_shortage(self, arguments),
             "erp_copilot_invoice_match" => erp::copilot_invoice_match(self, arguments),

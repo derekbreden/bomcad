@@ -1264,7 +1264,7 @@ fn compute_blast_radius_inner(
         (None, None) => None,
         _ => {
             return Err(ErpError::Validation(
-                "blast-radius analysis requires both before_scene and after_scene, or neither"
+                "Comparing the models needs both the model before the change and the model after it"
                     .into(),
             ));
         }
@@ -1805,8 +1805,10 @@ fn evaluate_stock_position(
                                     inventory_value,
                                     Decimal::ZERO,
                                     format!(
-                                        "Non-reworkable {:?} change to rev '{}'; scrap existing '{}' stock",
-                                        eco.interchangeability, eco.to_rev, eco.from_rev
+                                        "Rev '{}' stock cannot be reworked to rev '{}' ({}); scrap it",
+                                        eco.from_rev,
+                                        eco.to_rev,
+                                        interchangeability_words(&eco.interchangeability)
                                     ),
                                 )
                             }
@@ -1914,8 +1916,12 @@ fn evaluate_po_line(
                 (
                     PoDisposition::Keep,
                     format!(
-                        "Non-mandatory ECO '{}' is scoped to WBS {:?}; keep unrelated PO '{}' line {} (WBS {:?})",
-                        eco.id, eco.wbs_id, po.id, line.line_no, line.wbs_id
+                        "ECO '{}' is optional and limited to {}; keep PO '{}' line {}, which is for {}",
+                        eco.id,
+                        project_words(eco.wbs_id.as_ref()),
+                        po.id,
+                        line.line_no,
+                        project_words(line.wbs_id.as_ref())
                     ),
                 )
             } else if cancel_open_pos_for_resourcing && line.received_qty.is_zero() {
@@ -2476,8 +2482,10 @@ fn evaluate_work_order(
                 Decimal::ZERO,
                 Decimal::ZERO,
                 format!(
-                    "WO '{}' has zero sunk WIP ({:?}); cut over BOM/routing in place to rev '{}'",
-                    wo.id, wo.status, eco.to_rev
+                    "WO '{}' ({}) has no work in progress yet; switch its BOM and routing to rev '{}'",
+                    wo.id,
+                    work_order_status_words(wo.status),
+                    eco.to_rev
                 ),
             )
         } else if impact_source == ImpactSource::ConsumesChangedPart
@@ -2531,8 +2539,12 @@ fn evaluate_work_order(
                 scrap_basis,
                 Decimal::ZERO,
                 format!(
-                    "Parent WO '{}' ({:?}) replaces non-reworkable issued component '{}' in place; component scrap write-off {} (parent WIP {} preserved)",
-                    wo.id, wo.status, eco.part_id, scrap_basis, wip_balance
+                    "WO '{}' ({}) replaces its issued '{}', which cannot be reworked; write off {} of that component and keep the order's {} of work in progress",
+                    wo.id,
+                    work_order_status_words(wo.status),
+                    eco.part_id,
+                    scrap_basis,
+                    wip_balance
                 ),
             )
         } else {
@@ -2541,8 +2553,11 @@ fn evaluate_work_order(
                 scrap_basis,
                 Decimal::ZERO,
                 format!(
-                    "In-flight WO '{}' ({:?}) cannot be reworked to rev '{}'; scrap WIP balance {}",
-                    wo.id, wo.status, eco.to_rev, scrap_basis
+                    "WO '{}' ({}) cannot be reworked to rev '{}'; scrap its work in progress ({})",
+                    wo.id,
+                    work_order_status_words(wo.status),
+                    eco.to_rev,
+                    scrap_basis
                 ),
             )
         };
@@ -2689,18 +2704,35 @@ pub fn identify_subtractive_stop_work_and_stale_nc(
         let nc_stale = wo_subtractive && (shape_changed || adds_material || removes_material);
         let reason = if adds_material {
             format!(
-                "STOP-WORK HOLD ({}): subtractive rev {} -> {} adds {:.1} mm³ solid material; in-flight WO '{}' ({:?}) cannot cut old rev and NC toolpath is stale",
-                eco.id, report.from_rev, report.to_rev, added_mm3, wo.work_order_id, wo.status
+                "Stop work on WO '{}' ({}) for {}: rev {} has {:.1} mm³ more material than rev {}, so parts already cut cannot become rev {}, and the NC program is out of date",
+                wo.work_order_id,
+                work_order_status_words(wo.status),
+                eco.id,
+                report.to_rev,
+                added_mm3,
+                report.from_rev,
+                report.to_rev
             )
         } else if removes_material {
             format!(
-                "STOP-WORK HOLD ({}): subtractive rev {} -> {} removes {:.1} mm³ geometry; hold WO '{}' ({:?}) until CAM/NC program is updated to rev {}",
-                eco.id, report.from_rev, report.to_rev, removed_mm3, wo.work_order_id, wo.status, report.to_rev
+                "Stop work on WO '{}' ({}) for {}: rev {} removes {:.1} mm³ from rev {}; hold it until the NC program is updated to rev {}",
+                wo.work_order_id,
+                work_order_status_words(wo.status),
+                eco.id,
+                report.to_rev,
+                removed_mm3,
+                report.from_rev,
+                report.to_rev
             )
         } else {
             format!(
-                "STOP-WORK HOLD ({}): rev {} -> {} supersedes open WO '{}' ({:?}); verify NC program and cutover disposition ({:?})",
-                eco.id, report.from_rev, report.to_rev, wo.work_order_id, wo.status, wo.recommended_disposition
+                "Stop work on WO '{}' ({}) for {}: rev {} replaces rev {}; check the NC program, then {}",
+                wo.work_order_id,
+                work_order_status_words(wo.status),
+                eco.id,
+                report.to_rev,
+                report.from_rev,
+                wip_disposition_words(wo.recommended_disposition)
             )
         };
 
@@ -2761,6 +2793,41 @@ pub fn identify_subtractive_stop_work_and_stale_nc(
         removes_material,
         stop_work_holds,
         stale_nc_programs,
+    }
+}
+
+
+fn work_order_status_words(status: WorkOrderStatus) -> &'static str {
+    match status {
+        WorkOrderStatus::Planned => "planned",
+        WorkOrderStatus::Released => "released",
+        WorkOrderStatus::Kitted => "kitted",
+        WorkOrderStatus::InProgress => "in progress",
+        WorkOrderStatus::Completed => "completed",
+        WorkOrderStatus::Closed => "closed",
+    }
+}
+
+fn interchangeability_words(interchangeability: &Interchangeability) -> String {
+    match interchangeability {
+        Interchangeability::DropIn => "a drop-in replacement".to_string(),
+        Interchangeability::AdapterRequired(kit) => format!("fits with adapter kit {kit}"),
+        Interchangeability::NonInterchangeable => "not interchangeable".to_string(),
+    }
+}
+
+fn wip_disposition_words(disposition: WipDisposition) -> &'static str {
+    match disposition {
+        WipDisposition::ContinueOldRev => "finish it on the old revision",
+        WipDisposition::ReworkInPlace => "rework it in place",
+        WipDisposition::ScrapWip => "scrap its work in progress",
+    }
+}
+
+fn project_words(wbs: Option<&WbsId>) -> String {
+    match wbs {
+        Some(wbs) => format!("project {wbs}"),
+        None => "no project".to_string(),
     }
 }
 

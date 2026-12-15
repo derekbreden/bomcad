@@ -300,7 +300,8 @@ fn h6_20_plant_material_status_mmsta_04_and_cross_plant_revlv_drift() {
     let err_2010 = validate_plant_material_status(Some(""), Some("04"), &t141)
         .expect_err("MMSTA='04' must fail closed");
     let err_msg = err_2010.to_string();
-    assert!(err_msg.contains("MARC.MMSTA = '04'"), "got: {err_msg}");
+    assert!(err_msg.contains("Material status '04'"), "got: {err_msg}");
+    assert!(err_msg.contains("SAP field MARC.MMSTA"), "got: {err_msg}");
 
     // Plant 1010 (Milwaukee): MARA.MSTAE='' and MARC.MMSTA='' -> Allowed!
     let ok_1010 = validate_plant_material_status(Some(""), Some(""), &t141)

@@ -403,7 +403,7 @@ fn mcp_speaks_json_rpc_on_stdio() {
         [
             "project", "parts", "part", "bom", "link", "picture", "measure", "compare", "fit", "print", "checks",
             "pick", "reference", "view_3d", "open_model_file", "viewer_bytes",
-            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_pick_spare", "erp_reconcile_hsm",
+            "erp_overview", "erp_configure", "erp_what_if", "erp_atp", "erp_reconcile_hsm",
             "erp_copilot_shortage", "erp_copilot_invoice_match", "erp_copilot_sap_repair", "erp_approval_queue",
             "books_summary", "books_statements", "books_dimension_pnl", "books_stock", "books_invoices",
             "books_bills", "books_bank_lines", "books_1099", "books_job_profitability",

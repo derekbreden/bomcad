@@ -2781,7 +2781,7 @@ pub(crate) fn eco_blast_radius(tools: &Tools, arguments: &Map<String, Value>) ->
         from_rev: Revision::new(from_rev),
         to_rev: Revision::new(to_rev),
         title: opt_str(arguments, "title")
-            .unwrap_or("ECO Blast-Radius Assessment")
+            .unwrap_or("Engineering change")
             .to_string(),
         description: opt_str(arguments, "description").unwrap_or("").to_string(),
         reason,
@@ -2857,8 +2857,8 @@ pub(crate) fn eco_blast_radius(tools: &Tools, arguments: &Map<String, Value>) ->
 
     let report = compute_blast_radius(&eco, &input).map_err(|e| {
         ToolResult::error(
-            format!("ECO blast-radius computation failed: {e}"),
-            "Check scene paths, BOM lines, and TenantDb state.",
+            format!("The change-impact analysis failed: {e}"),
+            "Check the model paths and the part's bill of materials.",
         )
     })?;
     let actions = report.build_disposition_actions(

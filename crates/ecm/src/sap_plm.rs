@@ -729,19 +729,19 @@ pub fn validate_plant_material_status(
             .find(|r| r.status_code.trim().eq_ignore_ascii_case(code))
             .ok_or_else(|| {
                 ErpError::Validation(format!(
-                    "Blocked by {source_field} = '{code}' (unknown status code not defined in T141; fail-closed)"
+                    "Material status '{code}' in SAP field {source_field} is not one SAP's T141 table defines, so it blocks"
                 ))
             })?;
 
         if rule.block_purchasing || rule.block_production {
             return Err(ErpError::Validation(format!(
-                "Blocked by {source_field} = '{}' (T141: {})",
+                "Material status '{}' ({}) in SAP field {source_field} blocks purchasing and production",
                 rule.status_code, rule.description
             )));
         }
         if rule.warn_purchasing || rule.warn_production {
             warnings.push(format!(
-                "Warning on {source_field} = '{}' (T141: {})",
+                "Material status '{}' ({}) in SAP field {source_field} calls for care",
                 rule.status_code, rule.description
             ));
         }
@@ -790,7 +790,7 @@ pub fn validate_plant_material_status_for_action(
             .find(|r| r.status_code.trim().eq_ignore_ascii_case(code))
             .ok_or_else(|| {
                 ErpError::Validation(format!(
-                    "Blocked by {source_field} = '{code}' (unknown status code not defined in T141; fail-closed)"
+                    "Material status '{code}' in SAP field {source_field} is not one SAP's T141 table defines, so it blocks"
                 ))
             })?;
 
@@ -802,8 +802,15 @@ pub fn validate_plant_material_status_for_action(
         };
         if blocked {
             return Err(ErpError::Validation(format!(
-                "Blocked by {source_field} = '{}' (T141: {}) for {:?}",
-                rule.status_code, rule.description, action
+                "Material status '{}' ({}) in SAP field {source_field} blocks {}",
+                rule.status_code,
+                rule.description,
+                match action {
+                    PlantOrderAction::PurchaseOrder => "purchase orders",
+                    PlantOrderAction::WorkOrder => "work orders",
+                    PlantOrderAction::SalesOrder => "sales orders",
+                    PlantOrderAction::MrpPlanning => "planning",
+                }
             )));
         }
 
@@ -814,7 +821,7 @@ pub fn validate_plant_material_status_for_action(
         };
         if warned {
             warnings.push(format!(
-                "Warning on {source_field} = '{}' (T141: {})",
+                "Material status '{}' ({}) in SAP field {source_field} calls for care",
                 rule.status_code, rule.description
             ));
         }
