@@ -1,0 +1,36 @@
+name: Publish the newest stable Bomcad
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+# Overlapping releases can finish in either order. Pick the version inside the lock.
+concurrency:
+  group: bomcad-stable-downloads
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point desktop and Docker downloads to the same published version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+          docker buildx imagetools create -t "$image:latest" "$image:$tag"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --latest
+          echo "The desktop and team server downloads point to $tag." >> "$GITHUB_STEP_SUMMARY"

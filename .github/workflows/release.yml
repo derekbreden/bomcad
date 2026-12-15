@@ -831,13 +831,11 @@ jobs:
           done
           docker buildx imagetools create \
             -t "${image}:${tag}" \
-            -t "${image}:latest" \
             "${sources[@]}"
           docker buildx imagetools inspect "${image}:${tag}"
           {
             echo "### Docker Image Published"
             echo "- \`${image}:${tag}\` (linux/amd64, linux/arm64)"
-            echo "- \`${image}:latest\` (linux/amd64, linux/arm64)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish-release:
@@ -958,5 +956,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: "Bomcad ${{ github.ref_name }}"
+          make_latest: "false"
           body_path: release-body.md
           files: release-assets/*
+
+  latest:
+    needs: publish-release
+    uses: ./.github/workflows/latest.yml
