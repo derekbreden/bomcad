@@ -1808,6 +1808,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
         typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
       requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
 
+      if (url.pathname.endsWith("/books/op/books.service.jobs.list")) return jsonResp({ ok: true, data: [] });
       if (url.pathname.endsWith("/books/op/books.estimates.list")) {
         return jsonResp({
           ok: true,
@@ -2391,6 +2392,7 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       if (url.pathname.endsWith("/master/quotes")) {
         return jsonResp({ ok: true, data: { items: [{ id: "EST-R3", version: 2, archived: false, data: { id: "EST-R3", status: "sent" } }], total: 1 } });
       }
+      if (url.pathname.endsWith("/books/op/books.service.jobs.list")) return jsonResp({ ok: true, data: [] });
       if (url.pathname.endsWith("/books/op/books.estimates.list")) {
         return jsonResp({
           ok: true,
@@ -3385,7 +3387,8 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
       "enterprise_mfg",
       <Sidebar />,
     );
-    fireEvent.click(screen.getByTestId("sidebar-module-operations"));
+    fireEvent.click(screen.getByTestId("studio-switcher"));
+    fireEvent.click(screen.getByTestId("studio-work"));
     await waitFor(() => {
       const qualBtn = screen.getByRole("button", { name: /Quality/i });
       expect(qualBtn).toHaveTextContent("3");

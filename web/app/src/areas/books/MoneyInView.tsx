@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { ServiceDrafts } from "./components/ServiceDrafts";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -329,7 +330,7 @@ function extractRawRoutes(raw: unknown): LiveServiceRouteRaw[] | null {
       ? ((raw as Record<string, unknown>).routes as unknown[])
       : null;
   if (!list) return null;
-  return (list as Array<Record<string, unknown>>).map((r, idx) => ({
+  return (list as Array<Record<string, unknown>>).filter((r) => r.cadence !== "once").map((r, idx) => ({
     route_id: String(r.route_id ?? r.id ?? `RT-${idx + 1}`),
     name: String(r.name ?? r.customer_name ?? r.customer_id ?? "Recurring Customer"),
     customer_id: String(r.customer_id ?? ""),
@@ -345,7 +346,7 @@ function extractRawRoutes(raw: unknown): LiveServiceRouteRaw[] | null {
         ? r.assigned_crew_id
         : typeof r.crew_id === "string"
           ? r.crew_id
-          : "CREW-1",
+          : "",
   }));
 }
 
@@ -358,10 +359,11 @@ function buildRouteRowsFromLive(
   return rawRoutes.map((r) => {
     const routeVisits = visits.filter((v) => v.route_id === r.route_id);
     const unbilledCount = routeVisits.filter(
-      (v) => v.status === "completed" && !v.billed_invoice_id,
+      (v) => v.status === "completed" && v.visit_date <= todayIsoDate() && !v.billed_invoice_id,
     ).length;
     const latestVisitDate =
       routeVisits
+        .filter((v) => v.status === "completed")
         .map((v) => v.visit_date)
         .filter(Boolean)
         .sort()
@@ -382,7 +384,7 @@ function buildRouteRowsFromLive(
       customer: cust ? `${cust.name} — ${r.name}` : r.name,
       propertyAddress: address,
       frequency: cadenceLabel as DemoRecurringRoute["frequency"],
-      crewId: r.assigned_crew_id || "CREW-1",
+      crewId: r.assigned_crew_id || "Unassigned",
       rate: r.price,
       lastVisitDate: latestVisitDate,
       unbilledVisits: unbilledCount,
@@ -431,16 +433,24 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [previewRoutes, setPreviewRoutes] = useState<DemoRecurringRoute[]>(DEMO_RECURRING_ROUTES);
   const [cachedOfflineRoutes, setCachedOfflineRoutes] = useState<LiveServiceRouteRaw[]>([]);
   const [cachedOfflineCustomers, setCachedOfflineCustomers] = useState<LiveServiceCustomer[]>([]);
+  const [draftVisitId, setDraftVisitId] = useState("");
+  const [postedInvoiceId, setPostedInvoiceId] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   useEffect(() => {
     setSubtab(moneyInTabs[0]);
+    setDraftVisitId("");
+    setPostedInvoiceId("");
   }, [activeTenant, moneyInTabs]);
 
   useNavHintListener(() => {
     const requested = consumeNavHint("bomcad.books.moneyInTab");
     const tab = moneyInTabs.find((t) => t === requested);
     if (tab) setSubtab(tab);
+    const visit = consumeNavHint("bomcad.books.focusVisitId");
+    if (visit) { setDraftVisitId(visit); setSubtab("invoices"); }
+    const posted = consumeNavHint("bomcad.books.focusInvoiceId");
+    if (posted) { setPostedInvoiceId(posted); setSubtab("invoices"); }
   });
 
   // Transactional drawers
@@ -539,7 +549,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   });
 
   const liveRawRoutes = useMemo(() => extractRawRoutes(routesQuery.data), [routesQuery.data]);
-  const liveVisits = useMemo(() => extractLiveVisits(visitsQuery.data), [visitsQuery.data]);
+  const liveVisits = useMemo(() => {
+    const recurring = new Set(liveRawRoutes?.map((route) => route.route_id));
+    return extractLiveVisits(visitsQuery.data).filter((visit) => recurring.has(visit.route_id));
+  }, [visitsQuery.data, liveRawRoutes]);
   const liveCustomers = useMemo(
     () => extractLiveServiceCustomers(customersQuery.data),
     [customersQuery.data],
@@ -580,6 +593,51 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
     return liveAuthenticated ? [] : previewInvoices;
   }, [invoicesQuery.data, liveAuthenticated, previewInvoices]);
 
+  const selectInvoice = useCallback((inv: RichInvoiceRow) => {
+    setSelectedId(inv.id);
+    inspect({
+      id: inv.id,
+      kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
+      area: "books",
+      title: inv.customer,
+      status: {
+        label: inv.status,
+        tone:
+          inv.status === "Paid"
+            ? "green"
+            : inv.status === "Overdue"
+              ? "red"
+              : "teal",
+      },
+      deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
+      sections: [
+        {
+          title: "Receivable Posting",
+          items: [
+            { label: "GL Account", value: "1200 Accounts Receivable", mono: true },
+            { label: "Grand Total", value: formatMoney(inv.total), mono: true },
+            ...(inv.taxAmount
+              ? [{ label: "Sales Tax", value: formatMoney(inv.taxAmount), mono: true }]
+              : []),
+            { label: "Balance Due", value: formatMoney(inv.balanceDue), mono: true },
+            { label: "Due Date", value: inv.dueDate || "—", mono: true },
+            { label: "Source", value: inv.source },
+            ...(inv.paymentLinkUrl
+              ? [{ label: "Payment Link", value: inv.paymentLinkUrl }]
+              : []),
+          ],
+        },
+      ],
+    });
+  }, [activeTenant, inspect]);
+  useEffect(() => {
+    if (!postedInvoiceId || invoicesQuery.isLoading || !liveAuthenticated) return;
+    const posted = invoices.find((inv) => inv.id === postedInvoiceId);
+    if (posted) selectInvoice(posted);
+    else pushToast({ tone: "warn", title: "Couldn’t open invoice " + postedInvoiceId });
+    setPostedInvoiceId("");
+  }, [postedInvoiceId, invoicesQuery.isLoading, liveAuthenticated, invoices, selectInvoice, pushToast]);
+
   const effectiveRawRoutes = useMemo<LiveServiceRouteRaw[]>(() => {
     if (liveRawRoutes) return liveRawRoutes;
     if (liveAuthenticated) return [];
@@ -616,10 +674,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [batching, setBatching] = useState(false);
 
   // Offline-first Field Crew Visit Logger
-  const [visitRouteId, setVisitRouteId] = useState(DEMO_RECURRING_ROUTES[0].routeId);
+  const [visitRouteId, setVisitRouteId] = useState("");
   const [visitDate, setVisitDate] = useState(todayIsoDate);
   const [visitStatus, setVisitStatus] = useState<VisitStatus>("completed");
-  const [visitCrew, setVisitCrew] = useState("CREW-1");
+  const [visitCrew, setVisitCrew] = useState("");
   const [visitDuration, setVisitDuration] = useState(45);
   const [visitMileage, setVisitMileage] = useState("4.2");
   const [visitNotes, setVisitNotes] = useState("");
@@ -631,16 +689,15 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
   const [tagAsVisitProof, setTagAsVisitProof] = useState(false);
   const [savingVisit, setSavingVisit] = useState(false);
 
-  // Keep visitRouteId synced to first live route so we never submit stale demo IDs
   useEffect(() => {
-    if (routes.length === 0) return;
-    if (!routes.some((r) => r.routeId === visitRouteId)) {
-      setVisitRouteId(routes[0].routeId);
-    }
+    if (!routes.some((r) => r.routeId === visitRouteId)) setVisitRouteId(routes[0]?.routeId ?? "");
   }, [routes, visitRouteId]);
+  useEffect(() => {
+    setVisitCrew(effectiveRawRoutes.find((r) => r.route_id === visitRouteId)?.assigned_crew_id ?? "");
+  }, [effectiveRawRoutes, visitRouteId]);
 
   const unbilledCompletedVisits = useMemo(
-    () => liveVisits.filter((v) => v.status === "completed" && !v.billed_invoice_id),
+    () => liveVisits.filter((v) => v.status === "completed" && v.visit_date <= todayIsoDate() && !v.billed_invoice_id),
     [liveVisits],
   );
   const unbilledVisitIds = useMemo(
@@ -693,6 +750,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
           queryClient.invalidateQueries({ queryKey: ["books-invoices", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["statements", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["overview", activeTenant] }),
         ]);
@@ -879,9 +937,10 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
   const handleRecordVisit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const route = routes.find((r) => r.routeId === visitRouteId);
+    if (!route) return;
     setSavingVisit(true);
     try {
-      const route = routes.find((r) => r.routeId === visitRouteId) ?? routes[0];
       // C7: Exact VisitAddOnLine { description, quantity, unit_price, taxable }
       const normalizedAddOns: VisitAddOnLine[] = addOns
         .filter((a) => a.description.trim().length > 0 && parseDecimal(a.unit_price) > 0)
@@ -901,8 +960,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
       const res = await offlineSync.recordServiceVisit({
         tenant: activeTenant,
-        routeId: route?.routeId ?? visitRouteId,
-        propertyName: route?.customer ?? visitRouteId,
+        routeId: route.routeId,
+        propertyName: route.customer,
         visitDate,
         status: visitStatus,
         addOnLines: normalizedAddOns,
@@ -917,6 +976,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
       if (res.mode === "online" && isLiveServerConnected) {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["books-visits", activeTenant] }),
+          queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] }),
           queryClient.invalidateQueries({ queryKey: ["books-routes", activeTenant] }),
         ]);
       }
@@ -1239,6 +1299,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
 
       {subtab === "invoices" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <ServiceDrafts selected={draftVisitId} onSelect={setDraftVisitId} />
           <div className="card">
             <div className="card-header">
               <h2 className="card-title">Invoices and credit memos</h2>
@@ -1287,43 +1348,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               columns={invoiceColumns}
               getRowId={(r) => r.id}
               selectedId={selectedId}
-              onSelectRow={(inv) => {
-                setSelectedId(inv.id);
-                inspect({
-                  id: inv.id,
-                  kind: inv.status === "Credit Memo" ? "Credit Memo" : "Customer Invoice",
-                  area: "books",
-                  title: inv.customer,
-                  status: {
-                    label: inv.status,
-                    tone:
-                      inv.status === "Paid"
-                        ? "green"
-                        : inv.status === "Overdue"
-                          ? "red"
-                          : "teal",
-                  },
-                  deepLink: `bomcad://${activeTenant}/books/invoices/${inv.id}`,
-                  sections: [
-                    {
-                      title: "Receivable Posting",
-                      items: [
-                        { label: "GL Account", value: "1200 Accounts Receivable", mono: true },
-                        { label: "Grand Total", value: formatMoney(inv.total), mono: true },
-                        ...(inv.taxAmount
-                          ? [{ label: "Sales Tax", value: formatMoney(inv.taxAmount), mono: true }]
-                          : []),
-                        { label: "Balance Due", value: formatMoney(inv.balanceDue), mono: true },
-                        { label: "Due Date", value: inv.dueDate || "—", mono: true },
-                        { label: "Source", value: inv.source },
-                        ...(inv.paymentLinkUrl
-                          ? [{ label: "Payment Link", value: inv.paymentLinkUrl }]
-                          : []),
-                      ],
-                    },
-                  ],
-                });
-              }}
+              onSelectRow={selectInvoice}
               searchPlaceholder="Search invoices by number or customer…"
             />
           </div>
@@ -1441,7 +1466,8 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     value={visitRouteId}
                     onChange={(e) => setVisitRouteId(e.target.value)}
                   >
-                    {(routes.length > 0 ? routes : DEMO_RECURRING_ROUTES.slice(0, 1)).map((r) => (
+                    {!routes.length && <option value="">No recurring routes</option>}
+                    {routes.map((r) => (
                       <option key={r.routeId} value={r.routeId}>
                         {r.routeId} — {r.customer}
                       </option>
@@ -1701,7 +1727,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     </button>
                   )}
                 </div>
-                <button type="submit" className="btn btn-primary" disabled={savingVisit}>
+                <button type="submit" className="btn btn-primary" disabled={savingVisit || !visitRouteId}>
                   {savingVisit
                     ? "Saving…"
                     : offlineSync.isOnline

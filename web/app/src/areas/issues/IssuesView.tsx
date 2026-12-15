@@ -8,6 +8,8 @@ import {
   type ProjectMetrics, type StatusCategory,
 } from "../../api/issuesClient";
 import { useQueryErrorToast } from "../../api/useQueryErrorToast";
+import { inBrowserSample } from "../../lib/browserSample";
+import { workBoard } from "./work";
 import { countOf } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
@@ -24,7 +26,7 @@ type IssuesTab = "board" | "backlog" | "list" | "metrics";
 type ListSortKey = "key" | "title" | "priority" | "status" | "due" | "points";
 
 const LIST_LINKED_ENTITY_KINDS: LinkedEntityKind[] = [
-  "part", "eco", "ncr", "capa", "work_order", "sales_order", "purchase_order",
+  "part", "eco", "ncr", "capa", "work_order", "service_visit", "sales_order", "purchase_order",
 ];
 const QUERY_EXAMPLES = [
   "priority >= high AND status != done",
@@ -236,7 +238,7 @@ function BoardTab({
       )}
 
       <div style={S.boardWrap}>
-        <div ref={boardRowRef} onScroll={updateScrollCue} style={S.boardRow}>
+        <div ref={boardRowRef} onScroll={updateScrollCue} style={S.boardRow} className="work-board">
           {columns.map((col) => {
             const atWipLimit = col.status.wip_limit != null && !col.wip_exceeded && col.issues.length === col.status.wip_limit;
             const empty = col.issues.length === 0;
@@ -626,7 +628,7 @@ function MetricsTab({
 export function IssuesView() {
   const { activeTenant, activeCompany, authUser, isLiveServerConnected, liveAuthenticated, pushToast, reportApiError } = useAppState();
   const caps = useCapabilities();
-  const canWrite = !caps.is_agent && caps.can_write_draft;
+  const canWrite = inBrowserSample || !caps.is_agent && caps.can_write_draft;
   const queryClient = useQueryClient();
 
   const [activeTab, setActiveTab] = useState<IssuesTab>("board");
@@ -651,7 +653,14 @@ export function IssuesView() {
   const [filterUnassigned, setFilterUnassigned] = useState(false);
   const [listSort, setListSort] = useState<{ key: ListSortKey; dir: "asc" | "desc" } | null>(null);
 
+  useEffect(() => {
+    setSelectedProjectKey(""); setSelectedSprintId(""); setSelectedIssueKey(null); setCompleteSprintTarget(null);
+    setPendingProjectFromHint(null);
+  }, [activeTenant]);
+
   useNavHintListener(() => {
+    const project = consumeNavHint("bomcad.issues.focusProjectKey");
+    if (project) { setPendingProjectFromHint(project); setActiveTab("board"); }
     const focusKey = consumeNavHint("bomcad.issues.focusIssueKey");
     if (!focusKey?.trim()) return;
     const normalized = focusKey.trim().toUpperCase();
@@ -660,13 +669,9 @@ export function IssuesView() {
     if (dashIdx > 0) setPendingProjectFromHint(normalized.slice(0, dashIdx));
   });
 
-  useEffect(() => {
-    setSelectedProjectKey(""); setSelectedSprintId(""); setSelectedIssueKey(null); setCompleteSprintTarget(null);
-  }, [activeTenant]);
-
-  const queriesEnabled = liveAuthenticated && Boolean(activeTenant);
-  const projectsQuery = useQuery({ queryKey: ["issues", activeTenant, "projects"], queryFn: () => issuesApi.listProjects(activeTenant), enabled: queriesEnabled, retry: false });
-  const membersQuery = useQuery({ queryKey: ["tenant-members", activeTenant], queryFn: () => bomcadApi.listTenantMembers(activeTenant), enabled: queriesEnabled, retry: false });
+  const queriesEnabled = (liveAuthenticated || inBrowserSample) && Boolean(activeTenant);
+  const projectsQuery = useQuery({ queryKey: ["issues", activeTenant, "projects"], queryFn: () => workBoard.listProjects(activeTenant), enabled: queriesEnabled, retry: false });
+  const membersQuery = useQuery({ queryKey: ["tenant-members", activeTenant], queryFn: () => bomcadApi.listTenantMembers(activeTenant), enabled: !inBrowserSample && queriesEnabled, retry: false });
 
   const projects = projectsQuery.data ?? [];
   useEffect(() => {
@@ -700,13 +705,13 @@ export function IssuesView() {
 
   const boardQuery = useQuery({
     queryKey: ["issues", activeTenant, "board", activeProjectKey, selectedSprintId],
-    queryFn: () => issuesApi.getBoard(activeTenant, activeProjectKey, selectedSprintId || undefined),
+    queryFn: () => workBoard.getBoard(activeTenant, activeProjectKey, selectedSprintId || undefined),
     enabled: queriesEnabled && Boolean(activeProjectKey), retry: false,
   });
   const sprintsQuery = useQuery({
     queryKey: ["issues", activeTenant, "sprints", activeProjectKey],
     queryFn: () => issuesApi.listSprints(activeTenant, activeProjectKey),
-    enabled: queriesEnabled && Boolean(activeProjectKey), retry: false,
+    enabled: !inBrowserSample && queriesEnabled && Boolean(activeProjectKey), retry: false,
   });
 
   const trimmedSearch = searchInput.trim();
@@ -741,7 +746,10 @@ export function IssuesView() {
   useQueryErrorToast("issues", issuesQuery.error, queriesEnabled && Boolean(activeProjectKey) && (activeTab === "backlog" || activeTab === "list"));
   useQueryErrorToast("issue metrics", metricsQuery.error, queriesEnabled && Boolean(activeProjectKey) && activeTab === "metrics");
 
-  const invalidateIssues = useCallback(() => { void queryClient.invalidateQueries({ queryKey: ["issues", activeTenant] }); }, [activeTenant, queryClient]);
+  const invalidateIssues = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["issues", activeTenant] });
+    void queryClient.invalidateQueries({ queryKey: ["service-jobs", activeTenant] });
+  }, [activeTenant, queryClient]);
 
   const board = boardQuery.data;
   const sprints = sprintsQuery.data ?? [];
@@ -790,7 +798,7 @@ export function IssuesView() {
       return;
     }
     try {
-      await issuesApi.transitionIssue(activeTenant, issue.key, { expected_version: issue.version, to_status: targetStatus });
+      await workBoard.transitionIssue(activeTenant, issue.key, { expected_version: issue.version, to_status: targetStatus });
       invalidateIssues();
       pushToast({ tone: "ok", title: `${issue.key} moved to ${targetName}` });
     } catch (err) {
@@ -872,11 +880,11 @@ export function IssuesView() {
     return null;
   }, [listSort, queryHints]);
 
-  if (!isLiveServerConnected || projects.length === 0) {
+  if ((!inBrowserSample && !isLiveServerConnected) || projects.length === 0) {
     return (
       <div style={S.stack}>
         <div className="view-header"><h1 className="view-title">Issues</h1></div>
-        {!isLiveServerConnected ? (
+        {!inBrowserSample && !isLiveServerConnected ? (
           <div style={S.emptyBox}>
             <div style={S.emptyIcon}><CheckSquare size={22} strokeWidth={1.75} /></div>
             <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>Connect to your workspace</h2>
@@ -891,7 +899,7 @@ export function IssuesView() {
             <div style={S.emptyIcon}><CheckSquare size={22} strokeWidth={1.75} /></div>
             <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: "var(--ink-primary)" }}>No issue projects yet</h2>
             <p style={{ margin: 0, fontSize: "var(--fs-sm)", color: "var(--ink-muted)", lineHeight: 1.5 }}>
-              Track engineering, quality, and operations work on Kanban or Scrum boards linked directly to Parts, ECOs, NCRs, Work Orders, and Sales Orders.
+              Choose a project name to start your board. Each issue can have an owner, a due date and a link to the work it affects.
             </p>
             {canWrite ? (
               <button type="button" className="btn btn-primary" data-testid="issues-create-first-project-btn" onClick={() => setCreateProjectOpen(true)}>
@@ -928,7 +936,7 @@ export function IssuesView() {
   const activeBoardSprint = selectedSprintId ? (sprints.find((s) => s.id === selectedSprintId) ?? activeSprint) : activeSprint;
 
   return (
-    <div style={S.stack}>
+    <div className="work-issues" style={S.stack}>
       <div className="view-header">
         <div className="page-header-left" style={{ alignItems: "center" }}>
           <h1 className="view-title">Issues</h1>
@@ -938,20 +946,20 @@ export function IssuesView() {
           {activeTab === "board" && board && (
             <span className="num" style={{ fontSize: "var(--fs-sm)", color: "var(--ink-muted)", minWidth: 0 }}>
               {activeBoardSprint ? `${formatShortSprintName(activeBoardSprint.name)} · ` : ""}
-              {boardCounts.open} open{boardCounts.done > 0 ? ` · ${boardCounts.done} done` : ""} · {board.total_story_points} pts
+              {boardCounts.open} open{boardCounts.done > 0 ? ` · ${boardCounts.done} done` : ""}{board.total_story_points > 0 && ` · ${board.total_story_points} pts`}
             </span>
           )}
         </div>
         {canWrite && (
           <div className="view-actions">
             <button type="button" className="btn" data-testid="issues-new-project-btn" onClick={() => setCreateProjectOpen(true)}><Plus size={14} />New project</button>
-            <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>
+            {!inBrowserSample && <button type="button" className="btn" data-testid="issues-project-settings-btn" onClick={() => setProjectSettingsOpen(true)}><Settings2 size={14} />Project settings</button>}
             <button type="button" className="btn btn-primary" data-testid="issues-new-issue-btn" onClick={() => { setCreateIssueSprintId(undefined); setCreateIssueOpen(true); }}><Plus size={14} />New issue</button>
           </div>
         )}
       </div>
 
-      <div className="subtabs" role="tablist" aria-label="Issue views">
+      {!inBrowserSample && <div className="subtabs" role="tablist" aria-label="Issue views">
         {([
           { id: "board", label: "Board", testId: "issues-tab-board" },
           { id: "backlog", label: "Backlog", testId: "issues-tab-backlog", count: board?.backlog_count },
@@ -963,7 +971,7 @@ export function IssuesView() {
             {typeof tab.count === "number" && tab.count > 0 && <span className="tab-count">{tab.count}</span>}
           </button>
         ))}
-      </div>
+      </div>}
 
       {activeTab === "board" && activeProject && (
         <BoardTab
@@ -1144,7 +1152,7 @@ export function IssuesView() {
 
       <CreateProjectModal open={createProjectOpen} tenant={activeTenant} company={activeCompany} members={members} onClose={() => setCreateProjectOpen(false)} onCreated={(created) => { setCreateProjectOpen(false); setSelectedProjectKey(created.key); invalidateIssues(); }} />
       {activeProject && <ProjectSettingsModal open={projectSettingsOpen} tenant={activeTenant} project={activeProject} members={members} canWrite={canWrite} onClose={() => setProjectSettingsOpen(false)} onUpdated={() => { setProjectSettingsOpen(false); invalidateIssues(); }} />}
-      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={() => { setCreateIssueOpen(false); invalidateIssues(); }} />
+      <CreateIssueModal open={createIssueOpen} tenant={activeTenant} projects={projects} defaultProjectKey={activeProjectKey} sprints={sprints} defaultSprintId={createIssueSprintId !== undefined ? createIssueSprintId : (activeSprint?.id ?? null)} defaultParentKey={null} members={members} onClose={() => setCreateIssueOpen(false)} onCreated={(detail) => { setCreateIssueOpen(false); setSelectedProjectKey(detail.issue.project_key); invalidateIssues(); }} />
       {activeProjectKey && <CreateSprintModal open={createSprintOpen} tenant={activeTenant} projectKey={activeProjectKey} onClose={() => setCreateSprintOpen(false)} onCreated={() => { setCreateSprintOpen(false); invalidateIssues(); }} />}
       {activeProjectKey && completeSprintTarget && (
         <CompleteSprintModal open={Boolean(completeSprintTarget)} tenant={activeTenant} projectKey={activeProjectKey} sprint={completeSprintTarget} plannedSprints={plannedSprints} openIssueCount={sprintCompletionCounts.open} doneIssueCount={sprintCompletionCounts.done} onClose={() => setCompleteSprintTarget(null)} onCompleted={() => { setCompleteSprintTarget(null); setSelectedSprintId(""); invalidateIssues(); }} />

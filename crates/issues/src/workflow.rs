@@ -9,6 +9,18 @@ use crate::model::{
 /// Returns one of the built-in workflow presets.
 pub fn preset_workflow(preset: WorkflowPreset) -> Workflow {
     match preset {
+        WorkflowPreset::Service => Workflow {
+            statuses: vec![
+                status("open", "Open", StatusCategory::Todo, None, true),
+                status("in_progress", "In progress", StatusCategory::InProgress, None, false),
+                status("resolved", "Resolved", StatusCategory::Done, None, false),
+            ],
+            transitions: vec![
+                transition("Start work", &["open"], "in_progress", false, false, false),
+                transition("Resolve issue", &["open", "in_progress"], "resolved", true, false, false),
+                transition("Reopen", &["resolved"], "open", false, false, false),
+            ],
+        },
         WorkflowPreset::Standard => Workflow {
             statuses: vec![
                 status("backlog", "Backlog", StatusCategory::Todo, None, true),

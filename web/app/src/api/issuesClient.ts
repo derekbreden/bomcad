@@ -2,7 +2,7 @@ import { apiDownloadBinary, apiRequest } from "./client";
 
 export type BoardKind = "kanban" | "scrum";
 export type StatusCategory = "todo" | "in_progress" | "done";
-export type WorkflowPreset = "standard" | "engineering_quality" | "customer_escalation";
+export type WorkflowPreset = "service" | "standard" | "engineering_quality" | "customer_escalation";
 export type SprintState = "planned" | "active" | "completed";
 export type IssueType = "epic" | "story" | "task" | "bug" | "subtask" | "change_request";
 export type IssuePriority = "lowest" | "low" | "medium" | "high" | "highest";
@@ -27,6 +27,7 @@ export type LinkedEntityKind =
   | "ncr"
   | "capa"
   | "work_order"
+  | "service_visit"
   | "sales_order"
   | "purchase_order"
   | "customer"

@@ -335,6 +335,8 @@ pub(crate) fn seed_local_service_workspace(
         Ok(())
     })?;
 
+    seed_jobs(&ws, db, actor, today)?;
+
     create_customer_invoice(
         &ws,
         CreateInvoiceRequest {
@@ -400,7 +402,8 @@ pub(crate) fn seed_local_service_workspace(
 
     Ok((
         json!({
-            "route_customers": routes.len(),
+            "route_customers": routes.len() + 1,
+            "scheduled_visits": 3,
             "recurring_routes": routes.len(),
             "completed_unbilled_visits": routes.len(),
             "open_invoices": 1,
@@ -408,4 +411,255 @@ pub(crate) fn seed_local_service_workspace(
         }),
         Vec::new(),
     ))
+}
+
+fn seed_jobs(
+    ws: &bomcad_books::BooksWorkspace,
+    db: &TenantDb,
+    actor: &Actor,
+    today: NaiveDate,
+) -> SampleResult<()> {
+    use bomcad_books::{JobSource, ScheduleVisit, schedule_visit};
+    use bomcad_issues::{AddCommentRequest, IssueEngine, Resolution, TransitionIssueRequest};
+
+    #[derive(serde::Deserialize)]
+    struct ServiceBoard {
+        project: Project,
+        visit: Visit,
+        blocker: Blocker,
+        issues: Vec<BoardItem>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Project {
+        key: String,
+        name: String,
+        description: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Visit {
+        name: String,
+        customer: String,
+        price: Decimal,
+        location: String,
+        crew: String,
+        start_time: chrono::NaiveTime,
+    }
+    #[derive(serde::Deserialize)]
+    struct Blocker {
+        title: String,
+        description: String,
+        contact: String,
+        reply: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct BoardItem {
+        title: String,
+        description: String,
+        status: String,
+    }
+
+    let board: ServiceBoard = serde_json::from_str(include_str!("service_board.json"))
+        .map_err(bomcad_erp_core::ErpError::from)?;
+    let project = IssueEngine::create_project(db, actor, serde_json::from_value(json!({
+        "key": board.project.key, "name": board.project.name, "description": board.project.description,
+        "company": ws.company(), "workflow_preset": "service"
+    })).map_err(bomcad_erp_core::ErpError::from)?)?;
+    let schedule = |source, day, time, crew| {
+        schedule_visit(
+            ws,
+            ScheduleVisit {
+                source,
+                visit_date: day,
+                start_time: time,
+                crew_id: crew,
+                project_key: Some(project.key.clone()),
+                notes: None,
+                sign_off: ActionSignOff::owner_confirmed(&actor.id),
+            },
+        )
+    };
+    let visit = schedule(
+        JobSource::Job {
+            name: board.visit.name.clone(),
+            price: board.visit.price,
+            customer: Some(board.visit.customer),
+            customer_id: None,
+            property_id: None,
+            taxable: false,
+            location: Some(board.visit.location),
+        },
+        today,
+        Some(board.visit.start_time),
+        Some(board.visit.crew),
+    )?;
+    let issue = IssueEngine::create_issue(db, actor, serde_json::from_value(json!({
+        "project_key": project.key, "title": board.blocker.title, "description": board.blocker.description,
+        "priority": "high", "due_date": today,
+        "initial_links": [{"kind":"domain_entity", "entity_kind":"service_visit", "entity_id":visit.visit_id, "label":board.visit.name}]
+    })).map_err(bomcad_erp_core::ErpError::from)?)?;
+    let contact = Actor {
+        id: "willow-court-contact".into(),
+        display_name: board.blocker.contact,
+        roles: Vec::new(),
+        allowed_companies: vec![ws.company().clone()],
+        allowed_plants: Vec::new(),
+    };
+    IssueEngine::add_comment(
+        db,
+        &contact,
+        &issue.issue.key,
+        AddCommentRequest {
+            body: board.blocker.reply,
+            internal_only: false,
+        },
+    )?;
+    for item in board.issues {
+        let issue = IssueEngine::create_issue(
+            db,
+            actor,
+            serde_json::from_value(json!({
+                "project_key": project.key, "title": item.title, "description": item.description
+            }))
+            .map_err(bomcad_erp_core::ErpError::from)?,
+        )?;
+        IssueEngine::transition_issue(
+            db,
+            actor,
+            &issue.issue.key,
+            TransitionIssueRequest {
+                expected_version: issue.issue.version,
+                resolution: (item.status == "resolved").then_some(Resolution::Done),
+                to_status: item.status,
+                comment: None,
+            },
+        )?;
+    }
+    for (index, id) in ["RT-HEND-WK", "RT-OAK-WK"].into_iter().enumerate() {
+        schedule(
+            JobSource::Route {
+                route_id: id.to_owned(),
+            },
+            today + ChronoDuration::days(index as i64 + 1),
+            chrono::NaiveTime::from_hms_opt(10 + index as u32, 30, 0),
+            Some("North crew".to_string()),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{resolve_sample_spec, seed_sample_workspace_db};
+    use bomcad_books::{
+        BatchInvoicingMode, BatchInvoicingRequest, CompleteVisit, complete_visit,
+        list_customer_invoices, list_jobs, run_batch_invoicing,
+    };
+    use bomcad_issues::{IssueEngine, Resolution, TransitionIssueRequest};
+
+    #[test]
+    fn linked_job_waits_for_resolution_and_bills_the_reviewed_visit_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(TenantDb::open(tmp.path().join("workspace.sqlite")).unwrap());
+        let spec = resolve_sample_spec("local_service").unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        seed_sample_workspace_db(
+            spec,
+            spec.default_slug,
+            tmp.path(),
+            None,
+            &db,
+            spec.default_legal_name,
+            "owner",
+            "Sam",
+            Some(today),
+        )
+        .unwrap();
+        let ws =
+            open_books_workspace(tmp.path(), &db, &CompanyCode::new(spec.company_code)).unwrap();
+        let job = list_jobs(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|j| !j.issues.is_empty())
+            .unwrap();
+        assert_eq!(job.visit.status, VisitStatus::Scheduled);
+        let key = &job.issues[0].key;
+        let id = &job.visit.visit_id;
+        let invoice_count = || list_customer_invoices(&ws, today).unwrap().invoices.len();
+        let before = invoice_count();
+        let sign_off = ActionSignOff::owner_confirmed("owner");
+        let actor = sign_off.require_confirmed(ws.company(), "resolve").unwrap();
+        let transition = |status: &str| {
+            let current = IssueEngine::get_issue(&db, &actor, key).unwrap();
+            IssueEngine::transition_issue(
+                &db,
+                &actor,
+                key,
+                TransitionIssueRequest {
+                    expected_version: current.issue.version,
+                    to_status: status.to_owned(),
+                    resolution: (status == "resolved").then_some(Resolution::Done),
+                    comment: None,
+                },
+            )
+            .unwrap()
+        };
+        let complete = || {
+            complete_visit(
+                &ws,
+                CompleteVisit {
+                    visit_id: id.clone(),
+                    sign_off: sign_off.clone(),
+                },
+            )
+        };
+        assert!(complete().unwrap_err().to_string().contains(key));
+        transition("in_progress");
+        assert!(complete().is_err());
+        transition("resolved");
+        transition("open");
+        assert!(complete().is_err());
+        transition("resolved");
+        assert_eq!(complete().unwrap().status, VisitStatus::Completed);
+        assert_eq!(complete().unwrap().status, VisitStatus::Completed);
+        let draft = list_jobs(&ws)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.visit.visit_id == *id)
+            .unwrap();
+        assert_eq!(draft.total, dec("185.00"));
+        assert!(!draft.issues[0].open);
+        assert!(draft.visit.billed_invoice_id.is_none());
+        assert_eq!(invoice_count(), before);
+        let request = BatchInvoicingRequest {
+            batch_id: "POST-VISIT".to_string(),
+            mode: BatchInvoicingMode::CompletedVisits,
+            invoice_date: today,
+            through_date: Some(today),
+            filter_ids: vec![id.clone()],
+            tax_zone_rates: Default::default(),
+            invoice_prefix: None,
+            sign_off,
+        };
+        let posted = run_batch_invoicing(&ws, request.clone()).unwrap();
+        assert_eq!(posted.invoices.len(), 1);
+        assert_eq!(posted.invoices[0].subtotal, draft.subtotal);
+        assert_eq!(posted.invoices[0].tax_amount, draft.tax_amount);
+        assert!(
+            run_batch_invoicing(&ws, request.clone())
+                .unwrap()
+                .idempotent_replay
+        );
+        assert!(
+            run_batch_invoicing(
+                &ws,
+                BatchInvoicingRequest {
+                    batch_id: "BATCH".to_string(),
+                    ..request
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(invoice_count(), before + 1);
+    }
 }

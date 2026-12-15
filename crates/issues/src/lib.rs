@@ -17,6 +17,7 @@ mod store;
 pub mod workflow;
 
 pub use engine::IssueEngine;
+pub use relations::LinkedIssue;
 pub use model::{
     AddAttachmentRequest, AddCommentRequest, AddLinkRequest, BoardColumn, BoardKind, BoardView,
     CompleteSprintRequest, CreateIssueRequest, CreateProjectRequest, CreateSprintRequest, Issue,

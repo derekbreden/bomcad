@@ -260,7 +260,7 @@ pub async fn delete_attachment(
 impl_enum_schema!(BoardKind, "BoardKind", ["kanban", "scrum"]);
 impl_enum_schema!(StatusCategory, "StatusCategory", ["todo", "in_progress", "done"]);
 impl_enum_schema!(WorkflowPreset, "WorkflowPreset", [
-    "standard", "engineering_quality", "customer_escalation"
+    "service", "standard", "engineering_quality", "customer_escalation"
 ]);
 impl_enum_schema!(SprintState, "SprintState", ["planned", "active", "completed"]);
 impl_enum_schema!(IssueType, "IssueType", [
@@ -274,7 +274,7 @@ impl_enum_schema!(IssueRelation, "IssueRelation", [
     "blocks", "is_blocked_by", "relates_to", "duplicates", "clones", "causes", "caused_by"
 ]);
 impl_enum_schema!(LinkedEntityKind, "LinkedEntityKind", [
-    "part", "eco", "ncr", "capa", "work_order", "sales_order", "purchase_order",
+    "part", "eco", "ncr", "capa", "work_order", "service_visit", "sales_order", "purchase_order",
     "customer", "drawing", "cad_file", "journal_entry", "url"
 ]);
 

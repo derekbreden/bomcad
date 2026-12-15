@@ -14,6 +14,8 @@ import type {
   ProjectMetrics,
 } from "../../api/issuesClient";
 import { READ_ONLY_CAPABILITIES, type TenantMemberDto, type TenantSummary } from "../../types/domain";
+import { JobsView } from "./JobsView";
+import { browserWork } from "./sampleWork";
 import { IssuesView } from "./IssuesView";
 
 interface CapturedRequest {
@@ -153,13 +155,13 @@ function LiveIssuesBoot({ authSession, children }: { authSession?: AuthMeRespons
   );
 }
 
-function renderLiveIssues(authSession?: AuthMeResponse) {
+function renderLiveIssues(authSession?: AuthMeResponse, view = <IssuesView />) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <AppStateProvider>
         <LiveIssuesBoot authSession={authSession}>
-          <IssuesView />
+          {view}
         </LiveIssuesBoot>
       </AppStateProvider>
     </QueryClientProvider>,
@@ -187,6 +189,35 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
     vi.restoreAllMocks();
     localStorage.clear();
     sessionStorage.clear();
+  });
+
+  it("holds a linked visit, then opens the completed visit in Books without posting an invoice", async () => {
+    const data = browserWork();
+    const [job] = data.jobs();
+    const [blocker] = job.issues;
+    const requests = mockIssuesFetch(async ({ path, body }) => {
+      if (path.endsWith("/issues/projects")) return jsonResp(await data.issues.listProjects(TENANT));
+      if (path.endsWith("/books.service.jobs.list")) return jsonResp(data.jobs());
+      if (path.endsWith("/books.service.visits.complete")) {
+        expect(body).toMatchObject({ visit_id: job.visit.visit_id });
+        data.complete(job.visit.visit_id);
+        return jsonResp(data.jobs()[0].visit);
+      }
+      return jsonResp({});
+    });
+    const held = renderLiveIssues(undefined, <JobsView />);
+    expect(await screen.findByText(blocker.title)).toBeInTheDocument();
+    expect(screen.queryByText("Complete visit")).not.toBeInTheDocument();
+    expect(() => data.complete(job.visit.visit_id)).toThrow(/resolve/i);
+    fireEvent.click(screen.getByText("Open issue"));
+    expect(sessionStorage.getItem("bomcad.issues.focusIssueKey")).toBe(blocker.key);
+    held.unmount();
+    await data.issues.transitionIssue(TENANT, blocker.key, { expected_version: 1, to_status: "resolved", resolution: "done" });
+    renderLiveIssues(undefined, <JobsView />);
+    fireEvent.click(await screen.findByText("Complete visit"));
+    fireEvent.click(await screen.findByText("Review draft"));
+    expect(sessionStorage.getItem("bomcad.books.focusVisitId")).toBe(job.visit.visit_id);
+    expect(requests.some(({ path }) => path.endsWith("/books.service.batch_invoice"))).toBe(false);
   });
 
   it("renders empty state and creates the first project via POST /issues/projects", async () => {
@@ -456,8 +487,13 @@ describe("Issues Workspace HTTP Wire-Contract Suite", () => {
 
     mockIssuesFetch((req) => {
       if (req.method === "GET" && req.path.endsWith("/issues/projects")) return jsonResp([]);
+      if (req.path.endsWith("/books.service.jobs.list")) return jsonResp([]);
       return jsonResp({});
     });
+    const jobs = renderLiveIssues(auditorSession, <JobsView />);
+    expect(await screen.findByText("Schedule your first visit")).toBeInTheDocument();
+    expect(screen.queryByText("New job")).not.toBeInTheDocument();
+    jobs.unmount();
     const emptyRender = renderLiveIssues(auditorSession);
     expect(await screen.findByText("No issue projects yet")).toBeInTheDocument();
     expect(screen.queryByTestId("issues-create-first-project-btn")).not.toBeInTheDocument();

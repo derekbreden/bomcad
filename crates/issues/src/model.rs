@@ -64,6 +64,7 @@ impl StatusCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowPreset {
+    Service,
     Standard,
     EngineeringQuality,
     CustomerEscalation,
@@ -408,6 +409,7 @@ pub enum LinkedEntityKind {
     Ncr,
     Capa,
     WorkOrder,
+    ServiceVisit,
     SalesOrder,
     PurchaseOrder,
     Customer,
@@ -425,6 +427,7 @@ impl LinkedEntityKind {
             Self::Ncr => "ncr",
             Self::Capa => "capa",
             Self::WorkOrder => "work_order",
+            Self::ServiceVisit => "service_visit",
             Self::SalesOrder => "sales_order",
             Self::PurchaseOrder => "purchase_order",
             Self::Customer => "customer",
@@ -442,6 +445,7 @@ impl LinkedEntityKind {
             "ncr" => Some(Self::Ncr),
             "capa" => Some(Self::Capa),
             "work_order" => Some(Self::WorkOrder),
+            "service_visit" => Some(Self::ServiceVisit),
             "sales_order" => Some(Self::SalesOrder),
             "purchase_order" => Some(Self::PurchaseOrder),
             "customer" => Some(Self::Customer),

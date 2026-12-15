@@ -1,6 +1,9 @@
 //! Local service CRM, customer properties, recurring route schedules, visit logging,
 //! 1-click atomic batch invoicing, and job/property profitability reporting.
 
+mod jobs;
+pub use jobs::*;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
@@ -184,6 +187,7 @@ pub struct UpsertServiceCustomerRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteCadence {
+    Once,
     Weekly,
     Biweekly,
     Monthly,
@@ -264,6 +268,7 @@ pub struct UpsertRecurringRouteRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisitStatus {
+    Scheduled,
     Completed,
     #[serde(alias = "rainout")]
     SkippedRain,
@@ -344,6 +349,8 @@ fn default_photo_kind() -> String {
 /// Recorded crew visit against a recurring route & property.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteVisit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appointment: Option<Appointment>,
     pub visit_id: String,
     pub route_id: String,
     pub customer_id: String,
@@ -699,6 +706,15 @@ pub fn upsert_service_customer(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.crm.upsert_customer")?;
+    let (customer, ev) = prepare_customer(ws, req, &actor.id)?;
+    ws.store().append(&[ev])?;
+    sync_service_customer_to_master(ws, &customer);
+    Ok(customer)
+}
+
+fn prepare_customer(
+    ws: &BooksWorkspace, req: UpsertServiceCustomerRequest, actor: &str,
+) -> ErpResult<(ServiceCustomer, EventEnvelope)> {
     let cid = req.customer_id.trim();
     let name = req.name.trim();
     if cid.is_empty() || name.is_empty() {
@@ -803,16 +819,14 @@ pub fn upsert_service_customer(
     let ev = EventEnvelope::new(
         ws.company().clone(),
         None,
-        &actor.id,
+        actor,
         BOOKS_WRITER_ID,
         "books_service_customer",
         cid,
         "books.service_customer_upserted",
         serde_json::to_value(&customer)?,
     );
-    ws.store().append(&[ev])?;
-    sync_service_customer_to_master(ws, &customer);
-    Ok(customer)
+    Ok((customer, ev))
 }
 
 /// A postal address with its fields trimmed, or `None` when it holds no street, city or postal
@@ -924,14 +938,6 @@ pub fn upsert_recurring_route(
     let actor = req
         .sign_off
         .require_confirmed(ws.company(), "books.crm.upsert_route")?;
-    let route_id = req.route_id.trim();
-    let name = req.name.trim();
-    if route_id.is_empty() || name.is_empty() {
-        return Err(ErpError::Validation(
-            "route_id and name must not be empty".into(),
-        ));
-    }
-
     let customers = list_service_customers(ws)?;
     let cust = customers
         .iter()
@@ -939,6 +945,19 @@ pub fn upsert_recurring_route(
         .ok_or_else(|| {
             ErpError::NotFound(format!("service customer '{}' not found", req.customer_id))
         })?;
+    let (route, ev) = prepare_route(ws, req, cust, &actor.id)?;
+    ws.store().append(&[ev])?;
+    Ok(route)
+}
+
+fn prepare_route(
+    ws: &BooksWorkspace, req: UpsertRecurringRouteRequest, cust: &ServiceCustomer, actor: &str,
+) -> ErpResult<(RecurringRoute, EventEnvelope)> {
+    let route_id = req.route_id.trim();
+    let name = req.name.trim();
+    if route_id.is_empty() || name.is_empty() {
+        return Err(ErpError::Validation("Enter a job name and number.".into()));
+    }
     let prop_id = req.property_id.trim();
     if !cust.properties.iter().any(|p| p.property_id == prop_id) {
         return Err(ErpError::NotFound(format!(
@@ -1041,15 +1060,14 @@ pub fn upsert_recurring_route(
     let ev = EventEnvelope::new(
         ws.company().clone(),
         None,
-        &actor.id,
+        actor,
         BOOKS_WRITER_ID,
         "books_recurring_route",
         route_id,
         "books.recurring_route_upserted",
         serde_json::to_value(&route)?,
     );
-    ws.store().append(&[ev])?;
-    Ok(route)
+    Ok((route, ev))
 }
 
 /// Lists all persisted recurring routes with live `next_due_date` after any batch billing runs.
@@ -1155,7 +1173,11 @@ pub fn record_route_visit_v2(
         norm_chems.push(ch);
     }
 
+    if req.status == VisitStatus::Scheduled {
+        return Err(ErpError::Validation("Schedule the visit from Jobs.".into()));
+    }
     let visit = RouteVisit {
+        appointment: None,
         visit_id: visit_id.to_string(),
         route_id: route.route_id,
         customer_id: route.customer_id,
@@ -1386,6 +1408,11 @@ pub fn list_chemical_applications(
 /// Lists all recorded route visits with live billing status (`billed_invoice_id` / `batch_id`)
 /// and attached proof-of-service photos.
 pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
+    Ok(visit_snapshot(ws)?.0)
+}
+
+fn visit_snapshot(ws: &BooksWorkspace) -> ErpResult<(Vec<RouteVisit>, BTreeMap<String, u64>)> {
+    let mut versions = BTreeMap::new();
     let mut events = ws.store().query(&EventFilter {
         company: Some(ws.company().clone()),
         aggregate_type: Some("books_route_visit".to_string()),
@@ -1394,10 +1421,16 @@ pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
     events.sort_by_key(|ev| ev.seq);
     let mut map: BTreeMap<String, RouteVisit> = BTreeMap::new();
     for ev in events {
+        *versions.entry(ev.aggregate_id.clone()).or_default() += 1;
         match ev.event_type.as_str() {
-            "books.route_visit_recorded" => {
+            "books.route_visit_recorded" | "books.route_visit_scheduled" => {
                 if let Ok(v) = serde_json::from_value::<RouteVisit>(ev.payload) {
                     map.insert(v.visit_id.clone(), v);
+                }
+            }
+            "books.route_visit_completed" => {
+                if let Some(visit) = map.get_mut(&ev.aggregate_id) {
+                    visit.status = VisitStatus::Completed;
                 }
             }
             "books.route_visit_billed" => {
@@ -1422,7 +1455,7 @@ pub fn list_route_visits(ws: &BooksWorkspace) -> ErpResult<Vec<RouteVisit>> {
     }
     let mut out: Vec<RouteVisit> = map.into_values().collect();
     out.sort_by(|a, b| a.visit_date.cmp(&b.visit_date).then(a.visit_id.cmp(&b.visit_id)));
-    Ok(out)
+    Ok((out, versions))
 }
 
 /// Convenience wrapper for [`run_batch_invoicing`] in `BatchInvoicingMode::CompletedVisits`.
@@ -1535,9 +1568,12 @@ pub fn run_batch_invoicing(
 
     let mut groups: BTreeMap<(String, String, String), PendingCustomerInvoiceGroup> = BTreeMap::new();
 
+    let mut expected_owned: Vec<(&'static str, String, u64)> =
+        vec![("books_batch_invoicing", batch_id.to_string(), 0)];
+
     match req.mode {
         BatchInvoicingMode::CompletedVisits => {
-            let visits = list_route_visits(ws)?;
+            let (visits, versions) = visit_snapshot(ws)?;
             for v in visits {
                 if v.status != VisitStatus::Completed
                     || v.billed_invoice_id.is_some()
@@ -1571,8 +1607,9 @@ pub fn run_batch_invoicing(
                 });
                 grp.route_ids.insert(route.route_id.clone());
                 grp.visit_ids.push(v.visit_id.clone());
+                expected_owned.push(("books_route_visit", v.visit_id.clone(), versions[&v.visit_id]));
 
-                for item in &route.line_items {
+                for item in jobs::visit_charges(&v, route) {
                     grp.lines.push(PendingBillableLine {
                         description: format!("{} ({})", item.description, v.visit_date),
                         quantity: item.quantity,
@@ -1580,19 +1617,11 @@ pub fn run_batch_invoicing(
                         taxable: item.taxable,
                     });
                 }
-                for addon in &v.add_on_lines {
-                    grp.lines.push(PendingBillableLine {
-                        description: format!("{} ({})", addon.description, v.visit_date),
-                        quantity: addon.quantity,
-                        unit_price: addon.unit_price,
-                        taxable: addon.taxable,
-                    });
-                }
             }
         }
         BatchInvoicingMode::RecurringDue => {
             for route in routes_map.values() {
-                if !route.active || route.next_due_date > through_date {
+                if route.cadence == RouteCadence::Once || !route.active || route.next_due_date > through_date {
                     continue;
                 }
                 if route.end_date.is_some_and(|end| route.next_due_date > end) {
@@ -1670,8 +1699,6 @@ pub fn run_batch_invoicing(
     let seller_info = company_party_info(ws);
 
     let mut all_events: Vec<EventEnvelope> = Vec::new();
-    let mut expected_owned: Vec<(&'static str, String, u64)> =
-        vec![("books_batch_invoicing", batch_id.to_string(), 0)];
     let mut billed_items: Vec<BatchInvoicedItem> = Vec::with_capacity(groups.len());
 
     let mut total_subtotal = Decimal::ZERO;
@@ -2077,6 +2104,7 @@ fn job_profitability_report_inner(
         let key = ensure_prop_row(&mut rows_map, Some(&v.customer_id), &v.property_id);
         let acc = rows_map.get_mut(&key).unwrap();
         match v.status {
+            VisitStatus::Scheduled => continue,
             VisitStatus::Completed => acc.completed_visits += 1,
             VisitStatus::SkippedRain
             | VisitStatus::SkippedLockedGate
@@ -2496,6 +2524,7 @@ fn builtin_tax_zone_rate(zone_upper: &str) -> Option<Decimal> {
 
 fn advance_cadence_date(current: NaiveDate, cadence: RouteCadence, anchor_day: u8) -> NaiveDate {
     match cadence {
+        RouteCadence::Once => current,
         RouteCadence::Weekly => current + chrono::Duration::days(7),
         RouteCadence::Biweekly => current + chrono::Duration::days(14),
         RouteCadence::Monthly => {

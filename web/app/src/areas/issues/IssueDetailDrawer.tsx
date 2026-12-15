@@ -1,3 +1,7 @@
+import { ArrowRight, Check } from "lucide-react";
+import { inBrowserSample } from "../../lib/browserSample";
+import { useJobs, workBoard } from "./work";
+import "./work.css";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Clock, Copy, Download, ExternalLink, Link2, Lock, Paperclip, Plus, Trash2, Upload, X } from "lucide-react";
@@ -81,13 +85,20 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
 
   const detailQuery = useQuery({
     queryKey: ["issues-detail", tenant, issueKey],
-    queryFn: () => issuesApi.getIssue(tenant, issueKey!),
+    queryFn: () => workBoard.getIssue(tenant, issueKey!),
     enabled: Boolean(tenant && issueKey),
     staleTime: 10_000,
   });
 
   const detail = detailQuery.data;
   const issue = detail?.issue;
+  const visitLinks = detail?.links.flatMap(({ target }) =>
+    target.kind === "domain_entity" && target.entity_kind === "service_visit" ? [target] : []) ?? [];
+  const jobs = useJobs(visitLinks.length > 0);
+  const [expanded, setExpanded] = useState(false);
+  const [commenting, setCommenting] = useState(false);
+  const serviceIssue = visitLinks.length > 0 || project?.workflow.statuses.some((st) => st.key === "open") &&
+    project.workflow.statuses.some((st) => st.key === "resolved");
 
   const [drafts, setDrafts] = useState({ title: "", description: "", parent: "", points: "", estimate: "" });
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -100,6 +111,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
   const [comment, setComment] = useState({ body: "", internal: false });
 
   useEffect(() => {
+    setExpanded(false); setCommenting(false);
     setTransitionPrompt(null);
     setLinkForm(INITIAL_LINK_FORM);
     setSubtaskForm({ open: false, title: "" });
@@ -161,7 +173,7 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
   const executeTransition = (tr: WorkflowTransition, resolution?: IssueResolution | null, commentText?: string | null) => {
     if (!issue || !canWrite) return;
     void runAction("Transition issue", async () => {
-      const updated = await issuesApi.transitionIssue(tenant, issue.key, {
+      const updated = await workBoard.transitionIssue(tenant, issue.key, {
         expected_version: issue.version,
         to_status: tr.to,
         resolution: resolution ?? null,
@@ -257,8 +269,9 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
     ev.preventDefault();
     if (!issue || !canWrite || !comment.body.trim()) return;
     void runAction("Post comment", async () => {
-      await issuesApi.addComment(tenant, issue.key, { body: comment.body.trim(), internal_only: comment.internal });
+      await workBoard.addComment(tenant, issue.key, { body: comment.body.trim(), internal_only: comment.internal });
       setComment({ body: "", internal: false });
+      setCommenting(false);
     });
   };
 
@@ -324,6 +337,60 @@ export function IssueDetailDrawer({ tenant, issueKey, project, sprints, members,
     }
     pushToast({ tone: "info", title: `Copied ${issue.key}` });
   };
+
+  if (serviceIssue && !expanded && detail && issue) {
+    const done = issue.status_category === "done";
+    const resolution = visibleTransitions.find((tr) => tr.to === "resolved" && !tr.require_comment);
+    const linkedJobs = visitLinks.map((link) => jobs.data?.find((job) => job.visit.visit_id === link.entity_id));
+    return (
+      <DrawerModal open onClose={onClose} title={issue.title} subtitle={`${issue.key} · ${project?.name ?? issue.project_key}`}
+        variant="drawer" width="md" testId="issue-detail-drawer">
+        <article className="work-detail">
+          <div className="work-row">
+            <strong>{linkedJobs[0]?.customer ?? project?.name}</strong>
+            <span className={done ? "work-state" : "work-hold"}>{formatIssueStatusLabel(issue.status, statusNames)}</span>
+          </div>
+          {issue.description && <p>{issue.description}</p>}
+          {detail.comments.map((c) => (
+            <div className="work-note" key={c.id}>
+              <small>{c.author_name} · {formatShortIssueDate(c.created_at)}{c.internal_only ? " · Internal" : ""}</small>
+              <p>{c.body}</p>
+            </div>
+          ))}
+          {visitLinks.map((link, i) => {
+            const job = linkedJobs[i];
+            return <div className="work-row work-line" key={link.entity_id}>
+              <div>
+                <small>{!done && job?.visit.status === "scheduled" ? "Blocks job" : "Job"} {link.entity_id}</small>
+                <h3>{job?.name ?? link.label}</h3>
+              </div>
+              <button className={done ? "btn btn-primary" : "btn-link"} onClick={() => handleOpenDomainLink("service_visit", link.entity_id)}>
+                Return to job <ArrowRight size={14} />
+              </button>
+            </div>;
+          })}
+          {canWrite && <div className="drawer-actions-row">
+            {resolution && <button className="btn btn-primary" disabled={Boolean(busyAction)}
+              onClick={() => executeTransition(resolution, "done")}><Check size={14} />Resolve issue</button>}
+            {visibleTransitions.filter((tr) => tr !== resolution && !tr.require_comment && !tr.require_resolution).map((tr) => (
+              <button key={tr.to} className="btn" disabled={Boolean(busyAction)} onClick={() => executeTransition(tr)}>{tr.name}</button>
+            ))}
+            <button className="btn-link" disabled={Boolean(busyAction)} onClick={() => setCommenting(!commenting)}>{commenting ? "Cancel" : "Add comment"}</button>
+          </div>}
+          {commenting && canWrite && <form className="work-form" onSubmit={handleAddComment}>
+            <textarea className="textarea" aria-label="Comment" autoFocus rows={3} value={comment.body}
+              onChange={(e) => setComment({ ...comment, body: e.target.value })} />
+            <div className="work-row">
+              <label className="drawer-actions-row"><input type="checkbox" checked={comment.internal}
+                onChange={(e) => setComment({ ...comment, internal: e.target.checked })} />Internal only</label>
+              <button className="btn btn-primary" disabled={Boolean(busyAction) || !comment.body.trim()}>Post comment</button>
+            </div>
+          </form>}
+          {!inBrowserSample && <button className="btn-link" style={{ justifySelf: "start" }} onClick={() => setExpanded(true)}>All issue details <ArrowRight size={14} /></button>}
+        </article>
+      </DrawerModal>
+    );
+  }
 
   return (
     <DrawerModal

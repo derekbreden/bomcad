@@ -1,3 +1,5 @@
+import { inBrowserSample } from "../../lib/browserSample";
+import { useJobs, visitWhen, workBoard } from "./work";
 import React, { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Link2 } from "lucide-react";
 import { formatApiError } from "../../api/client";
@@ -124,7 +126,12 @@ export interface CreateProjectModalProps {
   onCreated: (project: IssueProject) => void;
 }
 
-const EMPTY_PROJECT = { key: "", name: "", description: "", boardKind: "kanban" as BoardKind, preset: "standard" as WorkflowPreset, leadId: "", defaultAssigneeId: "" };
+function suggestKey(name: string) {
+  const words = name.toUpperCase().match(/[A-Z][A-Z0-9]*/g) ?? [];
+  return words.length > 1 ? words.map((w) => w[0]).join("").slice(0, 8) : words[0]?.slice(0, 5) ?? "";
+}
+
+const EMPTY_PROJECT = { customKey: false, key: "", name: "", description: "", boardKind: "kanban" as BoardKind, preset: "service" as WorkflowPreset, leadId: "", defaultAssigneeId: "" };
 
 export function CreateProjectModal({ open, tenant, company, members, onClose, onCreated }: CreateProjectModalProps) {
   const { pushToast } = useAppState();
@@ -144,7 +151,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
     ev.preventDefault();
     if (!canSubmit) return;
     void run(async () => {
-      const created = await issuesApi.createProject(tenant, {
+      const created = await workBoard.createProject(tenant, {
         key: form.key,
         name: form.name.trim(),
         description: form.description.trim(),
@@ -161,19 +168,23 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
   };
 
   return (
-    <FormModal open={open} onClose={onClose} title="New issue project" subtitle={`Company ${company}`} testId="create-project-modal" formId="create-project-form" busy={busy} error={error} submitLabel="Create project" busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-project-btn" onSubmit={handleSubmit}>
+    <FormModal open={open} onClose={onClose} title="New project" testId="create-project-modal" formId="create-project-form" busy={busy} error={error} submitLabel="Create project" busyLabel="Creating..." submitDisabled={!canSubmit} submitTestId="submit-create-project-btn" onSubmit={handleSubmit}>
       <div className="form-grid">
-        <Field label="Project key" htmlFor="project-key-input" hint="2 to 10 characters, starts with a letter">
-          <input id="project-key-input" data-testid="project-key-input" className="input mono" value={form.key} onChange={(ev) => setForm((f) => ({ ...f, key: ev.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) }))} placeholder="ENG" maxLength={10} required />
-        </Field>
         <Field label="Project name" htmlFor="project-name-input">
-          <input id="project-name-input" data-testid="project-name-input" className="input" value={form.name} onChange={(ev) => setForm((f) => ({ ...f, name: ev.target.value }))} placeholder="Engineering & Hardware" maxLength={120} required />
+          <input id="project-name-input" data-testid="project-name-input" className="input" value={form.name} autoFocus
+            onChange={(ev) => { const name = ev.target.value; setForm((f) => ({ ...f, name,
+              key: f.customKey ? f.key : suggestKey(name) })); }}
+            maxLength={120} required />
+        </Field>
+        <Field label="Project key" htmlFor="project-key-input" hint="2 to 10 letters or digits, starting with a letter">
+          <input id="project-key-input" data-testid="project-key-input" className="input mono" value={form.key}
+            onChange={(ev) => setForm((f) => ({ ...f, customKey: true, key: ev.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10) }))} maxLength={10} required />
         </Field>
       </div>
       <Field label="Description" htmlFor="project-desc-input">
         <textarea id="project-desc-input" className="textarea" rows={2} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Scope, ownership, or cadence notes" />
       </Field>
-      <div className="form-grid">
+      {!inBrowserSample && <div className="form-grid">
         <Field label="Board type" htmlFor="project-board-kind-select">
           <select id="project-board-kind-select" data-testid="project-board-kind-select" className="select" value={form.boardKind} onChange={(ev) => setForm((f) => ({ ...f, boardKind: ev.target.value as BoardKind }))}>
             <option value="kanban">{BOARD_KIND_LABELS.kanban}</option>
@@ -185,7 +196,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
             {WORKFLOW_PRESET_SPECS.map((spec) => <option key={spec.value} value={spec.value}>{spec.label}</option>)}
           </select>
         </Field>
-      </div>
+      </div>}
       <div style={{ ...SUBTLE_BOX, display: "flex", flexDirection: "column", gap: "6px" }}>
         <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{presetSpec.summary}</div>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px" }}>
@@ -199,7 +210,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
           ))}
         </div>
       </div>
-      <div className="form-grid">
+      {!inBrowserSample && <div className="form-grid">
         <Field label="Project lead" htmlFor="project-lead-select">
           <select id="project-lead-select" className="select" value={form.leadId} onChange={(ev) => setForm((f) => ({ ...f, leadId: ev.target.value }))}>
             <MemberOptions members={members} currentValue={form.leadId} emptyLabel="No lead" />
@@ -210,7 +221,7 @@ export function CreateProjectModal({ open, tenant, company, members, onClose, on
             <MemberOptions members={members} currentValue={form.defaultAssigneeId} emptyLabel="Unassigned" />
           </select>
         </Field>
-      </div>
+      </div>}
     </FormModal>
   );
 }
@@ -338,7 +349,8 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
   });
   const { busy, error, setError, run } = useModalSubmit("Create issue");
 
-  const defaultLinkKind = defaultLink?.kind ?? "part";
+  const defaultLinkKind = defaultLink?.kind ?? (inBrowserSample ? "service_visit" : "part");
+  const jobs = useJobs(open && form.linkKind === "service_visit");
   const defaultLinkId = defaultLink?.id ?? "";
   const defaultLinkLabel = defaultLink?.label ?? "";
   useEffect(() => {
@@ -370,7 +382,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
       const initialLinks: IssueLinkTarget[] = form.linkEntityId.trim()
         ? [{ kind: "domain_entity", entity_kind: form.linkKind, entity_id: form.linkEntityId.trim(), label: form.linkLabel.trim() || null }]
         : [];
-      const detail = await issuesApi.createIssue(tenant, {
+      const detail = await workBoard.createIssue(tenant, {
         project_key: form.projectKey,
         issue_type: form.issueType,
         title: form.title.trim(),
@@ -400,7 +412,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         </Field>
         <Field label="Issue type" htmlFor="issue-type-select">
           <select id="issue-type-select" data-testid="issue-type-select" className="select" value={form.issueType} onChange={(ev) => setForm((f) => ({ ...f, issueType: ev.target.value as IssueType }))}>
-            {ISSUE_TYPE_OPTIONS.map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
+            {ISSUE_TYPE_OPTIONS.filter((t) => !inBrowserSample || t !== "subtask").map((t) => <option key={t} value={t}>{ISSUE_TYPE_LABELS[t]}</option>)}
           </select>
         </Field>
         <Field label="Priority" htmlFor="issue-priority-select">
@@ -415,7 +427,7 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
       <Field label="Description" htmlFor="issue-desc-input">
         <textarea id="issue-desc-input" className="textarea" rows={3} value={form.description} onChange={(ev) => setForm((f) => ({ ...f, description: ev.target.value }))} placeholder="Context, acceptance criteria, or reproduction notes" />
       </Field>
-      <div className="form-grid">
+      {!inBrowserSample && <div className="form-grid">
         <Field label="Assignee" htmlFor="issue-assignee-select">
           <select id="issue-assignee-select" data-testid="issue-assignee-select" className="select" value={form.assigneeId} onChange={(ev) => setForm((f) => ({ ...f, assigneeId: ev.target.value }))}>
             <MemberOptions members={members} currentValue={form.assigneeId} emptyLabel="Unassigned" />
@@ -430,34 +442,48 @@ export function CreateIssueModal({ open, tenant, projects, defaultProjectKey, sp
         <Field label="Parent key" htmlFor="issue-parent-input">
           <input id="issue-parent-input" className="input mono" value={form.parentKey} onChange={(ev) => setForm((f) => ({ ...f, parentKey: ev.target.value.toUpperCase() }))} placeholder="ENG-12" />
         </Field>
-      </div>
+      </div>}
       <div className="form-grid">
-        <Field label="Story points" htmlFor="issue-points-input">
+        {!inBrowserSample && <Field label="Story points" htmlFor="issue-points-input">
           <input id="issue-points-input" type="number" min={0} max={1000} className="input num" value={form.storyPoints} onChange={(ev) => setForm((f) => ({ ...f, storyPoints: ev.target.value }))} placeholder="3" />
-        </Field>
+        </Field>}
         <Field label="Due date" htmlFor="issue-due-input">
           <input id="issue-due-input" type="date" className="input" value={form.dueDate} onChange={(ev) => setForm((f) => ({ ...f, dueDate: ev.target.value }))} />
         </Field>
-        <Field label="Labels" htmlFor="issue-labels-input">
+        {!inBrowserSample && <Field label="Labels" htmlFor="issue-labels-input">
           <input id="issue-labels-input" className="input" value={form.labelsInput} onChange={(ev) => setForm((f) => ({ ...f, labelsInput: ev.target.value }))} placeholder="tooling, rev-b" />
-        </Field>
+        </Field>}
       </div>
       <details open style={DIVIDER_TOP}>
         <summary style={{ cursor: "pointer", fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: "6px", userSelect: "none" }}>
           <Link2 size={13} /> Link Bomcad record
         </summary>
         <div className="form-grid" style={{ marginTop: "8px" }}>
-          <Field label="Record type" htmlFor="issue-link-kind-select">
-            <select id="issue-link-kind-select" data-testid="issue-link-kind-select" className="select" value={form.linkKind} onChange={(ev) => setForm((f) => ({ ...f, linkKind: ev.target.value as LinkedEntityKind }))}>
+          {!inBrowserSample && <Field label="Record type" htmlFor="issue-link-kind-select">
+            <select id="issue-link-kind-select" data-testid="issue-link-kind-select" className="select" value={form.linkKind} onChange={(ev) => setForm((f) => ({ ...f, linkKind: ev.target.value as LinkedEntityKind, linkEntityId: "", linkLabel: "" }))}>
               {LINKED_ENTITY_OPTIONS.map((k) => <option key={k} value={k}>{LINKED_ENTITY_LABELS[k]}</option>)}
             </select>
-          </Field>
+          </Field>}
+          {form.linkKind === "service_visit" ? (
+            <Field label="Blocks a visit (optional)" htmlFor="issue-visit-select">
+              <select id="issue-visit-select" className="select" value={form.linkEntityId} onChange={(ev) => {
+                const id = ev.target.value;
+                setForm((f) => ({ ...f, linkEntityId: id, linkLabel: jobs.data?.find((job) => job.visit.visit_id === id)?.name ?? "" }));
+              }}>
+                <option value="">No visit</option>
+                {jobs.data?.filter(({ visit }) => visit.status === "scheduled").map(({ visit, name, customer }) => (
+                  <option key={visit.visit_id} value={visit.visit_id}>{visitWhen(visit)} · {customer} · {name}</option>
+                ))}
+              </select>
+            </Field>
+          ) : <>
           <Field label={form.linkKind === "url" ? "URL" : "Record ID"} htmlFor="issue-link-id-input">
             <input id="issue-link-id-input" data-testid="issue-link-id-input" className="input mono" value={form.linkEntityId} onChange={(ev) => setForm((f) => ({ ...f, linkEntityId: ev.target.value }))} placeholder={form.linkKind === "url" ? "https://..." : "PRT-1001"} />
           </Field>
           <Field label="Label (optional)" htmlFor="issue-link-label-input">
             <input id="issue-link-label-input" className="input" value={form.linkLabel} onChange={(ev) => setForm((f) => ({ ...f, linkLabel: ev.target.value }))} placeholder="Spindle housing rev B" />
           </Field>
+          </>}
         </div>
       </details>
     </FormModal>

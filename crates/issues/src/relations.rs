@@ -19,7 +19,49 @@ use crate::store::{
     record_activity,
 };
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LinkedIssue {
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub open: bool,
+    pub note: Option<String>,
+}
+
 impl IssueEngine {
+    /// Read the current state of linked issues in the caller's company and transaction.
+    pub fn issues_for_records(
+        conn: &rusqlite::Connection,
+        company: &bomcad_erp_core::CompanyCode,
+        kind: LinkedEntityKind,
+        id: Option<&str>,
+    ) -> ErpResult<std::collections::BTreeMap<String, Vec<LinkedIssue>>> {
+        let mut result = std::collections::BTreeMap::<String, Vec<LinkedIssue>>::new();
+        if !crate::schema::has_issues_schema(conn)? {
+            return Ok(result);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT l.entity_id, i.issue_key, i.title, i.description, i.status_category,
+                (SELECT c.body FROM issues_comments c
+                 WHERE c.issue_key = i.issue_key AND c.internal_only = 0
+                 ORDER BY c.created_at DESC LIMIT 1)
+             FROM issues_links l JOIN issues_items i ON i.issue_key = l.issue_key
+             WHERE l.entity_kind = ?1 AND i.company = ?2 AND (?3 IS NULL OR l.entity_id = ?3)
+             ORDER BY i.status_category = 'done', i.updated_at DESC",
+        )?;
+        let mut rows = stmt.query(params![kind.as_str(), company.as_str(), id])?;
+        while let Some(row) = rows.next()? {
+            result.entry(row.get(0)?).or_default().push(LinkedIssue {
+                key: row.get(1)?,
+                title: row.get(2)?,
+                description: row.get(3)?,
+                open: row.get::<_, String>(4)? != "done",
+                note: row.get(5)?,
+            });
+        }
+        Ok(result)
+    }
+
     pub fn add_comment(
         db: &TenantDb,
         actor: &Actor,

@@ -99,6 +99,7 @@ pub fn execute_books_op(
         "books.estimates.create"
             | "books.service.customers.upsert"
             | "books.service.routes.upsert"
+            | "books.service.visits.schedule"
     ) {
         Some(&[
             Permission::WriteSales,

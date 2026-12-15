@@ -119,6 +119,7 @@ pub fn is_read_only_books_op(op: &str) -> bool {
             | "books.service.customers.list"
             | "books.service.routes.list"
             | "books.service.visits.list"
+            | "books.service.jobs.list"
             | "books.service.chemical_log"
             | "books.service.profitability"
             | "books.receipts.list"
@@ -396,6 +397,9 @@ pub fn dispatch_json_with_workspace(
             post_ws::<RecordRouteVisitV2Request, _>(ws, &params, record_route_visit_v2)
         }
         "books.service.visits.attach_photo" => post_ws(ws, &params, attach_visit_photo),
+        "books.service.jobs.list" => to_val(crate::crm_service::list_jobs(ws)?),
+        "books.service.visits.schedule" => post_ws(ws, &params, crate::crm_service::schedule_visit),
+        "books.service.visits.complete" => post_ws(ws, &params, crate::crm_service::complete_visit),
         "books.service.visits.list" => to_val(list_route_visits(ws)?),
         "books.service.chemical_log" => {
             let from = opt_date(&params, "from")?;

@@ -1,0 +1,25 @@
+{
+  "project": {
+    "key": "SITE",
+    "name": "Grounds maintenance",
+    "description": "Site access, crew assignments and follow-up for this week’s visits."
+  },
+  "visit": {
+    "name": "Weekly lawn care",
+    "customer": "Willow Court Apartments",
+    "price": "185.00",
+    "location": "520 Willow Court · Rear courtyard",
+    "crew": "Elena Ortiz",
+    "start_time": "09:00:00"
+  },
+  "blocker": {
+    "title": "Side gate locked",
+    "description": "The crew needs access to the back lawn.",
+    "contact": "June Kim",
+    "reply": "I unlocked the side gate. The crew can come back now."
+  },
+  "issues": [
+    { "title": "Check sprinkler heads near the walk", "description": "Mark the two low heads before the mower comes through.", "status": "in_progress" },
+    { "title": "Confirm parking at Oakridge", "description": "The crew can use the loading bay until noon.", "status": "resolved" }
+  ]
+}

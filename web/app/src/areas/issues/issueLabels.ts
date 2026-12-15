@@ -97,6 +97,7 @@ export const LINKED_ENTITY_LABELS: Record<LinkedEntityKind, string> = {
   ncr: "NCR",
   capa: "CAPA",
   work_order: "Work Order",
+  service_visit: "Job",
   sales_order: "Sales Order",
   purchase_order: "Purchase Order",
   customer: "Customer",
@@ -112,6 +113,7 @@ export const LINKED_ENTITY_OPTIONS: LinkedEntityKind[] = [
   "ncr",
   "capa",
   "work_order",
+  "service_visit",
   "sales_order",
   "purchase_order",
   "customer",
@@ -144,6 +146,12 @@ export const WORKFLOW_PRESET_SPECS: Array<{
   summary: string;
   columns: string[];
 }> = [
+  {
+    value: "service",
+    label: "Jobs and visits",
+    summary: "Track a question or a blocker until someone resolves it",
+    columns: ["Open", "In progress", "Resolved"],
+  },
   {
     value: "standard",
     label: "Standard",
