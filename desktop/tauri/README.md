@@ -54,6 +54,6 @@ Configured in `src-tauri/tauri.conf.json`:
 
 Automated installers are built by [`.github/workflows/release.yml`](../../.github/workflows/release.yml):
 
-- **Tag releases (`git tag v2.1.0 && git push origin v2.1.0`, matching the version in `tauri.conf.json`):** Builds the macOS and Windows installers in parallel and publishes them to the GitHub Release under names that stay the same from release to release: `Bomcad-mac.dmg`, `Bomcad-windows-setup.exe` and `Bomcad-windows.msi`. Nothing is published unless every installer, server archive and Docker image built.
+- **Tag releases:** Set the version with `python3 scripts/version.py --set X.Y.Z --commit` (commit message on stdin), push, then tag `vX.Y.Z` and push the tag. The release builds the macOS and Windows installers in parallel and publishes them to the GitHub Release under names that stay the same from release to release: `Bomcad-mac.dmg`, `Bomcad-windows-setup.exe` and `Bomcad-windows.msi`. Nothing is published unless every part of the product declares the tag's version and every installer, server archive and Docker image built.
 - **Manual builds (`workflow_dispatch`):** Runs the same matrix, signing included, and uploads the installers as workflow artifacts via `actions/upload-artifact@v4`.
 - **Code signing:** The macOS app and `.dmg` are signed with Apple Developer ID and notarized; the Windows installers are signed with Azure Artifact Signing. The secrets each needs are listed in `.github/workflows/release.yml`.
