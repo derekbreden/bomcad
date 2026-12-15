@@ -31,7 +31,8 @@ pub async fn get_odata(
     RawQuery(query): RawQuery,
 ) -> Result<RawReply, ApiError> {
     let provider = build_provider(&ctx)?;
-    let resp = dispatch_live_odata(&provider, &Method::GET, &path.rest, &query, &[]).await;
+    let root = format!("/api/tenants/{}/odata", ctx.tenant());
+    let resp = dispatch_live_odata(&provider, &Method::GET, &root, &path.rest, &query, &[]).await;
     Ok(RawReply(resp))
 }
 
@@ -42,6 +43,7 @@ pub async fn post_odata(
     body: RawBody,
 ) -> Result<RawReply, ApiError> {
     let provider = build_provider(&ctx)?;
-    let resp = dispatch_live_odata(&provider, &Method::POST, &path.rest, &query, &body.bytes).await;
+    let root = format!("/api/tenants/{}/odata", ctx.tenant());
+    let resp = dispatch_live_odata(&provider, &Method::POST, &root, &path.rest, &query, &body.bytes).await;
     Ok(RawReply(resp))
 }

@@ -490,6 +490,7 @@ mod tests {
         let resp = dispatch_live_odata(
             &provider,
             &axum::http::Method::GET,
+            crate::odata::ODATA_BASE_PATH,
             "API_PRODUCT_SRV/A_Product('VT-MCR-800')",
             "$expand=to_Plant",
             &[],

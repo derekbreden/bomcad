@@ -33,7 +33,7 @@ use bomcad_sales::{SalesOrder, SalesOrderLine, SalesOrderStatus};
 use crate::error::{WireError, WireResult};
 use crate::odata::{
     CreateSalesOrderRequest, MaterialBomEntity, MaterialBomItemEntity,
-    MaterialDocumentHeaderEntity, MaterialDocumentItemEntity, ODATA_BASE_PATH, ODataDataset,
+    MaterialDocumentHeaderEntity, MaterialDocumentItemEntity, ODataDataset,
     ODataQuery, ProductEntity, ProductPlantEntity, PurchaseOrderEntity, PurchaseOrderItemEntity,
     SalesOrderEntity, SalesOrderItemEntity, collection_response, encode_odata_key_literal,
     handle_metadata, odata_error, odata_json_headers, parse_entity_key, single_entity_response,
@@ -521,22 +521,16 @@ impl LiveODataProvider for TenantDbODataProvider {
     }
 }
 
-/// Dispatches a live OData v4 request directly against `provider` without constructing an inner
-/// Axum router. Accepts both full `/sap/opu/odata4/bomcad/...` paths and short service-relative
-/// paths such as `API_SALES_ORDER_SRV/A_SalesOrder` or `$metadata`.
+/// The router decodes the path once. Responses link back to the same service root.
 pub async fn dispatch_live_odata(
     provider: &dyn LiveODataProvider,
     method: &Method,
+    service_root: &str,
     rel_path: &str,
     raw_query: &str,
     body: &[u8],
 ) -> Response {
-    let trimmed = rel_path.trim().trim_start_matches('/');
-    let stripped = trimmed
-        .strip_prefix("sap/opu/odata4/bomcad/")
-        .or_else(|| trimmed.strip_prefix("sap/opu/odata4/bomcad"))
-        .unwrap_or(trimmed)
-        .trim_start_matches('/');
+    let stripped = rel_path.trim_start_matches('/');
 
     if stripped == "$metadata" {
         return if *method == Method::GET {
@@ -582,10 +576,10 @@ pub async fn dispatch_live_odata(
             };
             obj.insert(
                 "@odata.context".to_string(),
-                Value::String(format!("{ODATA_BASE_PATH}/$metadata#A_SalesOrder/$entity")),
+                Value::String(format!("{service_root}/$metadata#A_SalesOrder/$entity")),
             );
             let location = format!(
-                "{ODATA_BASE_PATH}/API_SALES_ORDER_SRV/A_SalesOrder('{}')",
+                "{service_root}/API_SALES_ORDER_SRV/A_SalesOrder('{}')",
                 encode_odata_key_literal(&created.sales_order)
             );
             let mut headers = odata_json_headers();
@@ -614,7 +608,7 @@ pub async fn dispatch_live_odata(
 
     match (service, segment) {
         ("API_PRODUCT_SRV", "A_Product") => match provider.list_products() {
-            Ok(items) => collection_response("A_Product", &items, &query, &["to_Plant"]),
+            Ok(items) => collection_response(service_root, "A_Product", &items, &query, &["to_Plant"]),
             Err(e) => provider_error_response(e),
         },
         ("API_PRODUCT_SRV", seg) => {
@@ -626,14 +620,14 @@ pub async fn dispatch_live_odata(
             };
             match provider.list_products() {
                 Ok(items) => match items.iter().find(|p| p.product == key) {
-                    Some(entity) => single_entity_response("A_Product", entity, &query, &["to_Plant"]),
+                    Some(entity) => single_entity_response(service_root, "A_Product", entity, &query, &["to_Plant"]),
                     None => odata_error(StatusCode::NOT_FOUND, format!("A_Product('{key}') not found")),
                 },
                 Err(e) => provider_error_response(e),
             }
         }
         ("API_BILL_OF_MATERIAL_SRV", "MaterialBOM") => match provider.list_boms() {
-            Ok(items) => collection_response("MaterialBOM", &items, &query, &["to_BillOfMaterialItem"]),
+            Ok(items) => collection_response(service_root, "MaterialBOM", &items, &query, &["to_BillOfMaterialItem"]),
             Err(e) => provider_error_response(e),
         },
         ("API_BILL_OF_MATERIAL_SRV", seg) => {
@@ -646,7 +640,7 @@ pub async fn dispatch_live_odata(
             match provider.list_boms() {
                 Ok(items) => match items.iter().find(|b| b.bill_of_material == key) {
                     Some(entity) => {
-                        single_entity_response("MaterialBOM", entity, &query, &["to_BillOfMaterialItem"])
+                        single_entity_response(service_root, "MaterialBOM", entity, &query, &["to_BillOfMaterialItem"])
                     }
                     None => {
                         odata_error(StatusCode::NOT_FOUND, format!("MaterialBOM('{key}') not found"))
@@ -656,7 +650,7 @@ pub async fn dispatch_live_odata(
             }
         }
         ("API_SALES_ORDER_SRV", "A_SalesOrder") => match provider.list_sales_orders() {
-            Ok(items) => collection_response("A_SalesOrder", &items, &query, &["to_Item"]),
+            Ok(items) => collection_response(service_root, "A_SalesOrder", &items, &query, &["to_Item"]),
             Err(e) => provider_error_response(e),
         },
         ("API_SALES_ORDER_SRV", seg) => {
@@ -668,7 +662,7 @@ pub async fn dispatch_live_odata(
             };
             match provider.list_sales_orders() {
                 Ok(items) => match items.iter().find(|o| o.sales_order == key) {
-                    Some(entity) => single_entity_response("A_SalesOrder", entity, &query, &["to_Item"]),
+                    Some(entity) => single_entity_response(service_root, "A_SalesOrder", entity, &query, &["to_Item"]),
                     None => {
                         odata_error(StatusCode::NOT_FOUND, format!("A_SalesOrder('{key}') not found"))
                     }
@@ -677,7 +671,7 @@ pub async fn dispatch_live_odata(
             }
         }
         ("API_PURCHASEORDER_PROCESS_SRV", "PurchaseOrder") => match provider.list_purchase_orders() {
-            Ok(items) => collection_response("PurchaseOrder", &items, &query, &["to_PurchaseOrderItem"]),
+            Ok(items) => collection_response(service_root, "PurchaseOrder", &items, &query, &["to_PurchaseOrderItem"]),
             Err(e) => provider_error_response(e),
         },
         ("API_PURCHASEORDER_PROCESS_SRV", seg) => {
@@ -690,7 +684,7 @@ pub async fn dispatch_live_odata(
             match provider.list_purchase_orders() {
                 Ok(items) => match items.iter().find(|p| p.purchase_order == key) {
                     Some(entity) => {
-                        single_entity_response("PurchaseOrder", entity, &query, &["to_PurchaseOrderItem"])
+                        single_entity_response(service_root, "PurchaseOrder", entity, &query, &["to_PurchaseOrderItem"])
                     }
                     None => {
                         odata_error(StatusCode::NOT_FOUND, format!("PurchaseOrder('{key}') not found"))
@@ -702,6 +696,7 @@ pub async fn dispatch_live_odata(
         ("API_MATERIAL_DOCUMENT_SRV", "A_MaterialDocumentHeader") => {
             match provider.list_material_documents() {
                 Ok(items) => collection_response(
+                    service_root,
                     "A_MaterialDocumentHeader",
                     &items,
                     &query,
@@ -720,6 +715,7 @@ pub async fn dispatch_live_odata(
             match provider.list_material_documents() {
                 Ok(items) => match items.iter().find(|d| d.material_document == key) {
                     Some(entity) => single_entity_response(
+                        service_root,
                         "A_MaterialDocumentHeader",
                         entity,
                         &query,
@@ -1340,7 +1336,9 @@ mod tests {
         body: &[u8],
     ) -> Response {
         let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-        dispatch_live_odata(provider, &method, path, query, body).await
+        let root = crate::odata::ODATA_BASE_PATH;
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        dispatch_live_odata(provider, &method, root, relative, query, body).await
     }
 
     async fn get_json(provider: &Arc<TenantDbODataProvider>, uri: &str) -> (StatusCode, Value) {

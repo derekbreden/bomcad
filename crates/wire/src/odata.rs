@@ -2526,6 +2526,7 @@ fn entity_set_schema_fields(entity_set: &str) -> Option<&'static [&'static str]>
 }
 
 pub(crate) fn collection_response<T: Serialize>(
+    service_root: &str,
     entity_set: &str,
     items: &[T],
     query: &ODataQuery,
@@ -2545,10 +2546,10 @@ pub(crate) fn collection_response<T: Serialize>(
     };
 
     let context = if query.select.is_empty() {
-        format!("{ODATA_BASE_PATH}/$metadata#{entity_set}")
+        format!("{service_root}/$metadata#{entity_set}")
     } else {
         format!(
-            "{ODATA_BASE_PATH}/$metadata#{entity_set}({})",
+            "{service_root}/$metadata#{entity_set}({})",
             query.select.join(",")
         )
     };
@@ -2564,6 +2565,7 @@ pub(crate) fn collection_response<T: Serialize>(
 }
 
 pub(crate) fn single_entity_response<T: Serialize>(
+    service_root: &str,
     entity_set: &str,
     entity: &T,
     query: &ODataQuery,
@@ -2589,10 +2591,10 @@ pub(crate) fn single_entity_response<T: Serialize>(
         );
     };
     let context = if query.select.is_empty() {
-        format!("{ODATA_BASE_PATH}/$metadata#{entity_set}/$entity")
+        format!("{service_root}/$metadata#{entity_set}/$entity")
     } else {
         format!(
-            "{ODATA_BASE_PATH}/$metadata#{entity_set}({})/$entity",
+            "{service_root}/$metadata#{entity_set}({})/$entity",
             query.select.join(",")
         )
     };

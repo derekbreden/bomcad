@@ -932,9 +932,9 @@ fn idoc_bommat04_multilevel_xml_and_flat_roundtrip() {
     let from_flat = Bommat04Idoc::parse_flat(&flat).expect("BOMMAT04 parse_flat");
     assert_eq!(from_flat, idoc);
 
-    let (rt_stko, rt_stpo) = from_flat.to_s4_rows();
-    assert_eq!(rt_stko, stko);
-    assert_eq!(rt_stpo, stpo);
+    let (exported_headers, exported_items) = from_flat.to_s4_rows();
+    assert_eq!(exported_headers, stko);
+    assert_eq!(exported_items, stpo);
 }
 
 #[test]
@@ -1484,18 +1484,21 @@ fn build_s4_dataset() -> Arc<ODataDataset> {
 }
 
 fn odata_router(dataset: Arc<ODataDataset>) -> axum::Router {
-    axum::Router::new().fallback(move |req: Request<Body>| {
-        let ds = Arc::clone(&dataset);
-        async move {
-            let method = req.method().clone();
-            let path = req.uri().path().to_string();
-            let query = req.uri().query().unwrap_or("").to_string();
-            let bytes = to_bytes(req.into_body(), 1024 * 1024)
-                .await
-                .unwrap_or_default();
-            dispatch_live_odata(ds.as_ref(), &method, &path, &query, &bytes).await
-        }
-    })
+    use axum::extract::Path;
+    use axum::routing::any;
+    let root = bomcad_wire::ODATA_BASE_PATH;
+    axum::Router::new().route(
+        &format!("{root}/{{*rest}}"),
+        any(move |Path(rest): Path<String>, req: Request<Body>| {
+            let ds = Arc::clone(&dataset);
+            async move {
+                let method = req.method().clone();
+                let query = req.uri().query().unwrap_or("").to_owned();
+                let bytes = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                dispatch_live_odata(ds.as_ref(), &method, root, &rest, &query, &bytes).await
+            }
+        }),
+    )
 }
 
 async fn send_get(app: &axum::Router, uri: &str) -> (StatusCode, String, String) {
@@ -2049,11 +2052,6 @@ async fn odata_v4_bomcad_aggregate_bridge_and_auto_so_id() {
     assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
 }
 
-// ============================================================================
-// Wave 8 Regression Tests: RT4-P0-01, RT4-P0-02, RT4-P0-04, RT4-P0-05,
-//                          RT4-P1-02, RT4-P1-03, RT4-P1-04
-// ============================================================================
-
 #[tokio::test]
 async fn rt4_p0_01_odata_filter_depth_and_length_limits_prevent_stack_overflow() {
     let app = odata_router(build_s4_dataset());
@@ -2098,7 +2096,7 @@ async fn rt4_p0_01_odata_filter_depth_and_length_limits_prevent_stack_overflow()
 
 #[test]
 fn rt4_p0_02_and_p1_02_idoc_xml_depth_limit_and_truncation_rejection() {
-    // RT4-P0-02: 25,000 nested <E1MARAM SEGMENT="1"> must fail cleanly without stack overflow on drop!
+    // Reject deeply nested segments without overflowing the stack during cleanup.
     let mut deep_xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><MATMAS05><IDOC BEGIN="1"><EDI_DC40 SEGMENT="1"><TABNAM>EDI_DC40</TABNAM><DOCNUM>0000000000000001</DOCNUM><IDOCTYP>MATMAS05</IDOCTYP><MESTYP>MATMAS</MESTYP><CREDAT>20260410</CREDAT></EDI_DC40>"#,
     );
@@ -2128,7 +2126,7 @@ fn rt4_p0_02_and_p1_02_idoc_xml_depth_limit_and_truncation_rejection() {
         Err(WireError::IdocParse(_))
     ));
 
-    // RT4-P1-02: Truncated INVOIC02 XML with second E1EDP01 cut off mid-tag MUST be rejected!
+    // An unfinished second E1EDP01 segment invalidates the invoice.
     let truncated_invoic02 = r#"<?xml version="1.0" encoding="UTF-8"?>
 <INVOIC02>
   <IDOC BEGIN="1">
@@ -3844,10 +3842,6 @@ fn regression_rt4_p6_p1_02_idoc_xml_rejects_multiple_idocs_dup_edi_dc40_and_dup_
     assert!(Orders05Idoc::parse_xml(dup_hdr_orders).is_err());
 }
 
-// ============================================================================
-// Wave 8 Pass 7 Permanent Regression Tests (RT4-P7-002, RT4-P7-003)
-// ============================================================================
-
 #[test]
 fn regression_rt4_p7_002_invoic02_e1edp26_e1edp04_conflict_and_duplicate_e1eds01_rejected() {
     let co = CompanyCode::new("US01");
@@ -5023,10 +5017,6 @@ async fn regression_rt4_p9_p1_06_odata_iso_date_boolean_predicates_dup_options_a
     assert_eq!(st_exp_one, StatusCode::BAD_REQUEST);
 }
 
-// ============================================================================
-// Pass 10 Regressions (RT4-P10-P0-01 .. RT4-P10-P1-09)
-// ============================================================================
-
 #[test]
 fn regression_rt4_p10_p0_01_tax_invoice_to_vendor_invoice_rejects_credit_notes_and_bad_fx() {
     let cfg = X12EnvelopeConfig::default();
@@ -6198,11 +6188,11 @@ fn regression_rt4_p10_p1_08_statutory_zero_rate_vat_categories_roundtrip() {
     assert_eq!(idoc.taxes.len(), 1);
     assert_eq!(idoc.taxes[0].mwskz, "S");
     let xml = idoc.to_xml().unwrap();
-    let rt_idoc = Invoic02Idoc::parse_xml(&xml)
+    let parsed_invoice = Invoic02Idoc::parse_xml(&xml)
         .unwrap()
         .to_tax_invoice(CompanyCode::new("DE01"))
         .unwrap();
-    let cats_idoc: Vec<&str> = rt_idoc.lines.iter().map(|l| l.tax_category.as_str()).collect();
+    let cats_idoc: Vec<&str> = parsed_invoice.lines.iter().map(|l| l.tax_category.as_str()).collect();
     assert_eq!(cats_idoc, vec!["E", "AE", "K", "G", "S"]);
 
     // 3. Pure Reverse Charge (tax_total=0, all lines AE) also preserves AE across both formats.
