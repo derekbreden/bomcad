@@ -1958,6 +1958,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
   const [selectedVbfaDoc, setSelectedVbfaDoc] = useState<string | null>(null);
   const [releasingId, setReleasingId] = useState<string | null>(null);
 
+  const viewStock = (part: string) => {
+    emitNavHints({
+      "bomcad.inventory.tab": "shelf",
+      [`bomcad.inventory.item.${activeTenant}.${activeCompany}`]: part,
+    });
+    navigate("ops.inventory");
+  };
   const openOrder = (id: string) => {
     if (workspace !== "orders") return salesLink("orders", "focusOrderId", id, navigate);
     pendingFocusOrderRef.current = id;
@@ -6598,7 +6605,13 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                   <div className="drawer-body">
                     {/* Drawer action strip */}
                     <div className="drawer-actions-row">
-                      {!shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
+                      {inBrowserSample && !shipClosed && !shipBlocked && activeSelectedOrder.lines.length > 0 && (
+                        <button type="button" className="btn btn-primary" data-testid="so-view-stock"
+                          onClick={() => viewStock(activeSelectedOrder.lines[0].item_id)}>
+                          View {activeSelectedOrder.lines[0].item_id} in inventory
+                        </button>
+                      )}
+                      {!inBrowserSample && !shipClosed && !shipBlocked && activeDiagnostics?.can_ship && caps.can_post_stock && (
                         <button
                           type="button"
                           className="btn btn-primary"
@@ -6888,7 +6901,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                           earlier than order date ({formatShortDate(activeSelectedOrder.order_date, true)}
                           ). Confirm delivery date with the customer.
                         </div>
-                        {caps.can_write_sales && !shipClosed && (
+                        {!inBrowserSample && caps.can_write_sales && !shipClosed && (
                           <div className="issue-acts">
                             <button
                               type="button"
@@ -6936,7 +6949,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                   Ready to ship
                                 </strong>{" "}
                                 <span style={{ color: "var(--ink-secondary)" }}>
-                                  — stock, credit and address are all in order.
+                                  {inBrowserSample ? "· Stock covers all lines in this sample." : "· Stock, credit and address are all in order."}
                                 </span>
                               </div>
                             </div>
@@ -7443,13 +7456,7 @@ function SalesWorkspace({ workspace }: { workspace: SalesWorkspaceName }) {
                                         {
                                           label: "View in inventory",
                                           testId: `so-line-inventory-${line.line_no}`,
-                                          onClick: () => {
-                                            emitNavHints({
-                                              "bomcad.inventory.tab": "shelf",
-                                              [`bomcad.inventory.item.${activeTenant}.${activeCompany}`]: line.item_id,
-                                            });
-                                            navigate("ops.inventory");
-                                          },
+                                          onClick: () => viewStock(line.item_id),
                                         },
                                         ...(!shipClosed &&
                                         isLiveServerConnected &&

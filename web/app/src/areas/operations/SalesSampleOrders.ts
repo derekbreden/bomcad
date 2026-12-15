@@ -109,7 +109,8 @@ export function refreshSampleSupply(client: QueryClient, tenant: string, company
       });
       return {
         ...line, part_id: line.item_id, qty_shipped: "0", qty_open: line.qty_ordered,
-        on_hand: plant?.unrestricted ?? "0", available: decimal(available), shortfall: short, short_by_date: short,
+        on_hand: plant?.unrestricted ?? "0", available: decimal(available), earlier_demand: decimal(ahead),
+        shortfall: short, short_by_date: short,
         status: short === "0" ? "available" : available > 0 ? "partial" : "short",
       };
     });
@@ -145,10 +146,10 @@ export function checkSampleStock(client: QueryClient, tenant: string, request: S
   const first = order && order.order.plant_id === plant && order.line_availability.find((l) =>
     l.item_id === request.part_id && (request.sales_order_line === undefined || l.line_no === request.sales_order_line));
   const stocks = (part?.by_plant ?? []).map((p) => {
-    const earlier = Number(p.open_demand_qty);
-    const available = first && p.plant_id === plant ? Number(first.available) : Math.max(0, Number(p.available) - earlier);
-    return { plant: p.plant_id, on_hand: p.unrestricted, available: decimal(available),
-      earlier_demand: first && p.plant_id === plant ? decimal(Number(p.available) - available) : decimal(earlier) };
+    const earlier = first && p.plant_id === plant && "earlier_demand" in first
+      ? Number(first.earlier_demand) : Number(p.open_demand_qty);
+    const available = Math.max(0, Number(p.available) - earlier);
+    return { plant: p.plant_id, on_hand: p.unrestricted, available: decimal(available), earlier_demand: decimal(earlier) };
   });
   const local = stocks.find((p) => p.plant === plant)?.available ?? "0";
   const requested = Number(request.qty_requested);

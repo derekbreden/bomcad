@@ -65,7 +65,10 @@ it("carries a shelf count, selling price and plant into an order and keeps the u
   expect(firstOrder(client)).toMatchObject({ payment_terms_days: 0, lines: [{qty_ordered: "7", unit_price: "12.95"}] });
   expect(checkSampleStock(client, slug, {company: code, part_id: "TUBE", requested_plant: "P100", qty_requested: "6"}))
     .toMatchObject({ promised_qty: "5", shortage_qty: "1" });
+  expect(screen.queryByTestId("so-action-ship")).toBeNull();
+  click("so-view-stock");
   visit(client, "inventory");
+  expect(screen.getByTestId("shelf-search-input")).toHaveValue("TUBE");
   const row = await screen.findByTestId("shelf-row-TUBE");
   expect(row).toHaveTextContent("12 ea");
   expect(row).toHaveTextContent("5 to spare");
@@ -112,6 +115,9 @@ it("checks a new quote behind existing demand, records acceptance, converts once
     customer_po: "PO-811", plant_id: "P100",
     lines: [{qty_ordered: "15", unit_price: "560.00"}, {qty_ordered: "10", unit_price: "78.00"}],
   });
+  expect(checkSampleStock(client, slug, {company: code, part_id: "MHC-VALVE-ASSY", requested_plant: "P100",
+    qty_requested: "15", sales_order_id: order.id, sales_order_line: 1}).plant_stocks)
+    .toContainEqual(expect.objectContaining({plant: "P100", earlier_demand: "30", available: "0"}));
   visit(client, "orders");
   expect(await screen.findByTestId("sales-order-detail-panel")).toHaveTextContent(order.id);
   visit(client, "quotes");
