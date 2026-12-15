@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import { isHanaSandboxTenant } from "../data/hanaSandboxData";
-import { useShowSapCodes } from "../lib/preferences";
+import { useShowDeveloperBar, useShowSapCodes } from "../lib/preferences";
 import { getProfileConfig } from "../lib/profiles";
 import type { OfflineSyncState } from "../offline/useOfflineSync";
 import type { StreamStatus } from "../api/sse";
@@ -64,6 +64,7 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
   } = useAppState();
   const caps = useCapabilities();
   const [showSapCodes, setShowSapCodes] = useShowSapCodes();
+  const [showDeveloperBar, setShowDeveloperBar] = useShowDeveloperBar();
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
@@ -289,6 +290,22 @@ export function Topbar({ isColdStartGate = false, onOpenBackupRestore }: TopbarP
                     >
                       <Terminal size={14} style={{ color: "var(--accent-ink)" }} />
                       <span>Connect AI agent (MCP)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showDeveloperBar}
+                      className="topbar-menu-item topbar-menu-switch"
+                      data-testid="toggle-show-developer-bar"
+                      onClick={() => setShowDeveloperBar(!showDeveloperBar)}
+                    >
+                      <span className="topbar-menu-switch-label">Show developer bar</span>
+                      <span
+                        className={`topbar-switch-track${showDeveloperBar ? " is-on" : ""}`}
+                        aria-hidden="true"
+                      >
+                        <span className="topbar-switch-thumb" />
+                      </span>
                     </button>
                   </>
                 )}

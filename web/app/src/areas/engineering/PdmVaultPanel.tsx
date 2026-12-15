@@ -1,11 +1,13 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ExternalLink,
   FileText,
   GitBranch,
   Link2,
   Lock,
   LockOpen,
+  ShieldCheck,
   Upload,
 } from "lucide-react";
 import { bomcadApi } from "../../api/client";
@@ -16,11 +18,11 @@ import {
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
 import { RowActionMenu, type RowActionItem } from "../../components/RowActionMenu";
-import { formatPdmState } from "../../lib/enumLabels";
+import { formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
 import { arrayBufferToBase64, formatShortDate } from "../../lib/format";
 import { consumeNavHint, useNavHintListener } from "../../lib/navHints";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
-import type { PdmLifecycleState, TenantFileMeta } from "../../types/domain";
+import type { EcoRecordDto, PdmLifecycleState, TenantFileMeta } from "../../types/domain";
 import { DrawingViewerModal } from "./DrawingViewerModal";
 
 function isCadModelFilename(filename: string): boolean {
@@ -36,6 +38,32 @@ function isPdfFile(f: TenantFileMeta): boolean {
 
 function isConfiguratorQuoteMesh(f: TenantFileMeta): boolean {
   return (f.linked_entity_kind ?? "").trim().toLowerCase() === "configurator_quote";
+}
+
+function isEcoApprovedOrImplemented(status?: string | null): boolean {
+  const k = (status ?? "").trim().toLowerCase();
+  return k === "approved" || k === "implemented";
+}
+
+function ecoAuthorizesFile(eco: EcoRecordDto, file: TenantFileMeta): boolean {
+  const fileId = file.file_id.trim();
+  const linkedId = (file.linked_entity_id ?? "").trim();
+  const linkedKind = (file.linked_entity_kind ?? "").trim().toLowerCase();
+  const fileEcoId = (file.eco_id ?? "").trim();
+  const ecoId = eco.eco_id.trim();
+  const ecoPart = (eco.part_id ?? "").trim();
+  if (
+    (eco.after_file_id ?? "").trim() === fileId ||
+    (eco.before_file_id ?? "").trim() === fileId
+  ) {
+    return true;
+  }
+  if (linkedKind === "eco" && linkedId === ecoId) return true;
+  if (linkedId && ecoPart && linkedId === ecoPart) return true;
+  if (fileEcoId === ecoId && (!linkedId || linkedId === ecoPart || linkedId === ecoId)) {
+    return true;
+  }
+  return false;
 }
 
 function formatRevDisplay(rev?: string | null): string {
@@ -114,8 +142,16 @@ export function PdmVaultPanel({
   downloadingFileId,
 }: PdmVaultPanelProps) {
   const queryClient = useQueryClient();
-  const { activeTenant, activeTenantObj, authUser, liveAuthenticated, inspect, pushToast, reportApiError } =
-    useAppState();
+  const {
+    activeTenant,
+    activeTenantObj,
+    authUser,
+    liveAuthenticated,
+    inspect,
+    navigate,
+    pushToast,
+    reportApiError,
+  } = useAppState();
   const caps = useCapabilities();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
 
@@ -131,7 +167,7 @@ export function PdmVaultPanel({
   const [partFilterOnly, setPartFilterOnly] = useState(false);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
 
-  // Upload to PDM modal (direct upload into "released" is strictly blocked!)
+  // Upload to PDM modal (direct upload into "released" is blocked)
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadFileObj, setUploadFileObj] = useState<File | null>(null);
   const [uploadDocNumber, setUploadDocNumber] = useState("");
@@ -139,16 +175,25 @@ export function PdmVaultPanel({
   const [uploadPdmState, setUploadPdmState] = useState<"in_work" | "pending_approval">("in_work");
   const [uploadEntityKind, setUploadEntityKind] = useState("drawing");
   const [uploadLinkedId, setUploadLinkedId] = useState("");
+  const [uploadEcoId, setUploadEcoId] = useState("");
   const [uploading, setUploading] = useState(false);
+
+  // Release revision ECO picker modal
+  const [releaseTarget, setReleaseTarget] = useState<TenantFileMeta | null>(null);
+  const [releaseEcoId, setReleaseEcoId] = useState("");
+  const [releaseNote, setReleaseNote] = useState("");
+  const [releaseEcoTouched, setReleaseEcoTouched] = useState(false);
 
   useNavHintListener(() => {
     if (consumeNavHint("bomcad.pdm.openUpload") !== "1") return;
     const hintedPartId = consumeNavHint("bomcad.pdm.uploadPartId")?.trim() || selectedPartId;
     const hintedRev = consumeNavHint("bomcad.pdm.uploadRev")?.trim() || "B";
+    const hintedEcoId = consumeNavHint("bomcad.pdm.uploadEcoId")?.trim() || "";
     if (!canEditEng) return;
     setUploadLinkedId(hintedPartId);
     setUploadDocNumber(hintedPartId ? `DRW-${hintedPartId}` : "");
     setUploadRevision(hintedRev);
+    setUploadEcoId(hintedEcoId);
     setUploadPdmState("in_work");
     setUploadOpen(true);
   });
@@ -184,6 +229,73 @@ export function PdmVaultPanel({
     enabled: Boolean(referencesFile) && liveAuthenticated,
     retry: false,
   });
+
+  const ecosQuery = useQuery({
+    queryKey: ["ecm-ecos", activeTenant],
+    queryFn: () => bomcadApi.listEcos(activeTenant),
+    enabled: liveAuthenticated && (uploadOpen || Boolean(releaseTarget)),
+    retry: false,
+  });
+
+  const allEcos = useMemo(() => ecosQuery.data?.ecos ?? [], [ecosQuery.data?.ecos]);
+
+  const uploadEcoOptions = useMemo(() => {
+    const partLower = (uploadLinkedId.trim() || selectedPartId).trim().toLowerCase();
+    return [...allEcos].sort((a, b) => {
+      const aMatch = partLower && (a.part_id ?? "").trim().toLowerCase() === partLower ? 0 : 1;
+      const bMatch = partLower && (b.part_id ?? "").trim().toLowerCase() === partLower ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.eco_id.localeCompare(b.eco_id);
+    });
+  }, [allEcos, selectedPartId, uploadLinkedId]);
+
+  const approvedEcos = useMemo(
+    () => allEcos.filter((eco) => isEcoApprovedOrImplemented(eco.status)),
+    [allEcos],
+  );
+
+  const { matchingApprovedEcos, otherApprovedEcos } = useMemo(() => {
+    if (!releaseTarget) {
+      return { matchingApprovedEcos: [] as EcoRecordDto[], otherApprovedEcos: [] as EcoRecordDto[] };
+    }
+    const matching: EcoRecordDto[] = [];
+    const other: EcoRecordDto[] = [];
+    for (const eco of approvedEcos) {
+      if (ecoAuthorizesFile(eco, releaseTarget)) matching.push(eco);
+      else other.push(eco);
+    }
+    const linkedEcoId = (releaseTarget.eco_id ?? "").trim();
+    matching.sort((a, b) => {
+      if (a.eco_id === linkedEcoId && b.eco_id !== linkedEcoId) return -1;
+      if (b.eco_id === linkedEcoId && a.eco_id !== linkedEcoId) return 1;
+      return a.eco_id.localeCompare(b.eco_id);
+    });
+    return { matchingApprovedEcos: matching, otherApprovedEcos: other };
+  }, [approvedEcos, releaseTarget]);
+
+  const releaseLinkedEco = useMemo(() => {
+    const linkedId = (releaseTarget?.eco_id ?? "").trim();
+    if (!linkedId) return null;
+    return allEcos.find((eco) => eco.eco_id === linkedId) ?? null;
+  }, [allEcos, releaseTarget?.eco_id]);
+
+  useEffect(() => {
+    if (!releaseTarget || releaseEcoTouched) return;
+    const linkedEcoId = (releaseTarget.eco_id ?? "").trim();
+    if (linkedEcoId && approvedEcos.some((e) => e.eco_id === linkedEcoId)) {
+      setReleaseEcoId(linkedEcoId);
+      return;
+    }
+    if (matchingApprovedEcos.length > 0) {
+      setReleaseEcoId(matchingApprovedEcos[0].eco_id);
+      return;
+    }
+    if (approvedEcos.length > 0) {
+      setReleaseEcoId(approvedEcos[0].eco_id);
+      return;
+    }
+    setReleaseEcoId("");
+  }, [approvedEcos, matchingApprovedEcos, releaseEcoTouched, releaseTarget]);
 
   const needsMemberLookup = useMemo(
     () =>
@@ -355,23 +467,63 @@ export function PdmVaultPanel({
     }
   };
 
-  const handleTransition = async (file: TenantFileMeta, toState: PdmLifecycleState) => {
+  const handleTransition = async (
+    file: TenantFileMeta,
+    toState: PdmLifecycleState,
+    opts?: { ecoId?: string; note?: string },
+  ): Promise<boolean> => {
     setBusyFileId(file.file_id);
     try {
       const res = await bomcadApi.transitionFilePdm(activeTenant, file.file_id, {
         company: activeCompany,
         to_state: toState,
+        eco_id: opts?.ecoId?.trim() || undefined,
+        note: opts?.note?.trim() || undefined,
       });
       await refreshFiles();
       pushToast({
         tone: "ok",
         title: `${file.filename} → ${formatPdmState(res.pdm_state)}`,
-        detail: `State updated from ${formatPdmState(res.previous_state)}.`,
+        detail: opts?.ecoId?.trim()
+          ? `Authorized under ${opts.ecoId.trim()} (updated from ${formatPdmState(res.previous_state)}).`
+          : `State updated from ${formatPdmState(res.previous_state)}.`,
       });
+      return true;
     } catch (err) {
       reportApiError(`Transition ${file.filename}`, err);
+      return false;
     } finally {
       setBusyFileId(null);
+    }
+  };
+
+  const openReleaseModal = (file: TenantFileMeta) => {
+    setReleaseTarget(file);
+    setReleaseEcoId("");
+    setReleaseNote("");
+    setReleaseEcoTouched(false);
+  };
+
+  const handleConfirmRelease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!releaseTarget || !canReleaseOrObsolete) return;
+    const chosenEcoId = releaseEcoId.trim();
+    if (!chosenEcoId) {
+      pushToast({
+        tone: "warn",
+        title: "Select an approved ECO to authorize release",
+      });
+      return;
+    }
+    const ok = await handleTransition(releaseTarget, "released", {
+      ecoId: chosenEcoId,
+      note: releaseNote.trim() || undefined,
+    });
+    if (ok) {
+      setReleaseTarget(null);
+      setReleaseEcoId("");
+      setReleaseNote("");
+      setReleaseEcoTouched(false);
     }
   };
 
@@ -409,6 +561,7 @@ export function PdmVaultPanel({
       // Never allow direct upload into "released" — enforce draft/review lifecycle.
       const safeInitialState: "in_work" | "pending_approval" =
         uploadPdmState === "pending_approval" ? "pending_approval" : "in_work";
+      const trimmedEcoId = uploadEcoId.trim() || undefined;
       const uploaded = await bomcadApi.uploadFile(activeTenant, {
         company: activeCompany,
         filename: uploadFileObj.name,
@@ -420,15 +573,20 @@ export function PdmVaultPanel({
         doc_number: uploadDocNumber.trim() || undefined,
         revision: uploadRevision.trim() || "A",
         pdm_state: safeInitialState,
+        eco_id: trimmedEcoId,
       });
       await refreshFiles();
+      if (trimmedEcoId) {
+        await queryClient.invalidateQueries({ queryKey: ["ecm-eco-detail", activeTenant, trimmedEcoId] });
+      }
       setUploadOpen(false);
       setUploadFileObj(null);
       setUploadDocNumber("");
+      setUploadEcoId("");
       pushToast({
         tone: "ok",
         title: `Added ${uploaded.filename} to PDM Vault`,
-        detail: `${uploaded.doc_number ? `Doc ${uploaded.doc_number} · ` : ""}${formatRevDisplay(uploaded.revision || "A")} · ${formatPdmState(uploaded.pdm_state)}`,
+        detail: `${uploaded.doc_number ? `Doc ${uploaded.doc_number} · ` : ""}${formatRevDisplay(uploaded.revision || "A")} · ${formatPdmState(uploaded.pdm_state)}${trimmedEcoId ? ` · ${trimmedEcoId}` : ""}`,
       });
     } catch (err) {
       reportApiError("PDM Vault upload", err);
@@ -492,6 +650,7 @@ export function PdmVaultPanel({
                 onClick={() => {
                   setUploadLinkedId(selectedPartId);
                   setUploadDocNumber(selectedPartId ? `DRW-${selectedPartId}` : "");
+                  setUploadEcoId("");
                   setUploadPdmState("in_work");
                   setUploadOpen(true);
                 }}
@@ -630,8 +789,8 @@ export function PdmVaultPanel({
                     overflow.push({
                       label: "Release revision",
                       disabled: isBusy || isCheckedOut,
-                      title: isCheckedOut ? "Check in file before releasing" : "Release controlled revision",
-                      onClick: () => void handleTransition(f, "released"),
+                      title: isCheckedOut ? "Check in file before releasing" : "Release controlled revision under an approved ECO",
+                      onClick: () => openReleaseModal(f),
                       testId: `pdm-transition-released-${f.file_id}`,
                     });
                   }
@@ -884,6 +1043,212 @@ export function PdmVaultPanel({
               />
             </label>
           </div>
+          <label className="field">
+            <span>Linked ECO (optional)</span>
+            <select
+              className="select"
+              value={uploadEcoId}
+              onChange={(e) => setUploadEcoId(e.target.value)}
+              data-testid="pdm-upload-eco-select"
+            >
+              <option value="">None — link to an ECO later</option>
+              {uploadEcoOptions.map((eco) => (
+                <option key={eco.eco_id} value={eco.eco_id}>
+                  {eco.eco_id} · {eco.title} ({formatStatusLabel(eco.status)})
+                </option>
+              ))}
+            </select>
+          </label>
+        </form>
+      </DrawerModal>
+
+      {/* Release Controlled Revision ECO Picker Modal */}
+      <DrawerModal
+        open={Boolean(releaseTarget)}
+        onClose={() => setReleaseTarget(null)}
+        title={
+          releaseTarget
+            ? `Release Revision · ${releaseTarget.doc_number || releaseTarget.filename}`
+            : "Release Revision"
+        }
+        subtitle="Controlled CAD models and 2D engineering drawings release under an Approved or Implemented ECO."
+        variant="modal"
+        width="sm"
+        testId="pdm-release-modal"
+        footer={
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => setReleaseTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="pdm-release-form"
+              className="btn btn-primary"
+              disabled={
+                !releaseTarget ||
+                !releaseEcoId.trim() ||
+                busyFileId === releaseTarget.file_id ||
+                !canReleaseOrObsolete
+              }
+              data-testid="pdm-release-confirm-btn"
+            >
+              <ShieldCheck size={13} />
+              <span>
+                {releaseTarget && busyFileId === releaseTarget.file_id
+                  ? "Releasing…"
+                  : "Release Revision"}
+              </span>
+            </button>
+          </div>
+        }
+      >
+        <form
+          id="pdm-release-form"
+          onSubmit={(e) => void handleConfirmRelease(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          {releaseTarget && (
+            <div
+              style={{
+                padding: "8px 10px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-panel)",
+                fontSize: "var(--fs-xs)",
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 6,
+                alignItems: "center",
+              }}
+            >
+              <strong className="mono">{releaseTarget.filename}</strong>
+              <span className="badge badge-neutral mono">
+                {formatRevDisplay(releaseTarget.revision)}
+              </span>
+              {releaseTarget.linked_entity_id && (
+                <span className="badge badge-neutral mono">
+                  {releaseTarget.linked_entity_id}
+                </span>
+              )}
+              {releaseTarget.eco_id && (
+                <span className="badge badge-teal mono">
+                  Linked {releaseTarget.eco_id}
+                </span>
+              )}
+            </div>
+          )}
+
+          {ecosQuery.isLoading ? (
+            <div style={{ fontSize: "var(--fs-sm)", color: "var(--ink-secondary)" }}>
+              Loading approved ECOs…
+            </div>
+          ) : approvedEcos.length === 0 ? (
+            <div
+              className="banner banner-warn"
+              data-testid="pdm-release-no-eco-banner"
+              style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}
+            >
+              <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-primary)" }}>
+                <strong>No approved ECO is available yet.</strong>{" "}
+                {releaseLinkedEco
+                  ? `${releaseLinkedEco.eco_id} (${releaseLinkedEco.title}) is currently ${formatStatusLabel(releaseLinkedEco.status)}. Approve or implement it in Changes & ECO before releasing this revision.`
+                  : "Approve or implement an Engineering Change Order for this part in Changes & ECO before releasing this controlled revision."}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="pdm-release-open-eco-btn"
+                onClick={() => {
+                  setReleaseTarget(null);
+                  navigate("eng.eco");
+                }}
+              >
+                <ExternalLink size={12} />
+                <span>Open Changes &amp; ECO</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {releaseTarget?.linked_entity_id && matchingApprovedEcos.length === 0 && (
+                <div
+                  className="banner banner-warn"
+                  data-testid="pdm-release-part-mismatch-banner"
+                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}
+                >
+                  <div style={{ fontSize: "var(--fs-xs)", color: "var(--ink-primary)" }}>
+                    No approved ECO currently references{" "}
+                    <strong className="mono">{releaseTarget.linked_entity_id}</strong>.
+                    {releaseLinkedEco && !isEcoApprovedOrImplemented(releaseLinkedEco.status)
+                      ? ` Linked ${releaseLinkedEco.eco_id} is ${formatStatusLabel(releaseLinkedEco.status)}.`
+                      : " Approve an ECO for this part in Changes & ECO if release is rejected."}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: "var(--fs-xs)" }}
+                    data-testid="pdm-release-open-eco-btn"
+                    onClick={() => {
+                      setReleaseTarget(null);
+                      navigate("eng.eco");
+                    }}
+                  >
+                    <ExternalLink size={11} />
+                    <span>Open Changes &amp; ECO</span>
+                  </button>
+                </div>
+              )}
+
+              <label className="field">
+                <span>Authorizing ECO (Approved or Implemented)</span>
+                <select
+                  className="select"
+                  value={releaseEcoId}
+                  onChange={(e) => {
+                    setReleaseEcoTouched(true);
+                    setReleaseEcoId(e.target.value);
+                  }}
+                  data-testid="pdm-release-eco-select"
+                >
+                  <option value="">Choose authorizing ECO…</option>
+                  {matchingApprovedEcos.length > 0 && otherApprovedEcos.length > 0 ? (
+                    <>
+                      <optgroup label="Matching Part / File ECOs">
+                        {matchingApprovedEcos.map((eco) => (
+                          <option key={eco.eco_id} value={eco.eco_id}>
+                            {eco.eco_id} · {eco.title} ({formatStatusLabel(eco.status)})
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Other Approved ECOs">
+                        {otherApprovedEcos.map((eco) => (
+                          <option key={eco.eco_id} value={eco.eco_id}>
+                            {eco.eco_id} · {eco.part_id} · {eco.title} ({formatStatusLabel(eco.status)})
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  ) : (
+                    (matchingApprovedEcos.length > 0 ? matchingApprovedEcos : approvedEcos).map((eco) => (
+                      <option key={eco.eco_id} value={eco.eco_id}>
+                        {eco.eco_id} · {eco.title} ({formatStatusLabel(eco.status)})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <label className="field">
+                <span>Release Note (optional)</span>
+                <input
+                  className="input"
+                  placeholder="Released per approved ECO sign-off"
+                  value={releaseNote}
+                  onChange={(e) => setReleaseNote(e.target.value)}
+                  data-testid="pdm-release-note-input"
+                />
+              </label>
+            </>
+          )}
         </form>
       </DrawerModal>
 

@@ -8,6 +8,8 @@ import {
   useAppState,
 } from "../../state/AppStateContext";
 import { ToastStack } from "../../components/ToastStack";
+import { OpenEscalationsChip } from "../../components/OpenEscalationsChip";
+import { BOMCAD_NAV_HINT_EVENT } from "../../lib/navHints";
 import { PlanningApsView } from "./PlanningApsView";
 import { InventoryRemnantsView } from "./InventoryRemnantsView";
 import { ShopFloorMesView } from "./ShopFloorMesView";
@@ -1918,43 +1920,62 @@ describe("Operations Area Live HTTP Wire-Contract Suite", () => {
   it("SalesCpqView renders mobile sales order cards with Order, Customer, Total, Resolve button and empty Escalations CTA", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/master/sales-orders")) {
-        return jsonResp({ ok: true, data: { items: [{ id: "SO-2026-104", version: 1, archived: false, data: {
-          id: "SO-2026-104", customer_id: "CUST-1", plant_id: "US01-01", order_date: "2026-06-10", requested_date: "2026-06-20",
-          currency: "USD", status: "open", delivery_block: "credit_hold", lines: [{ line_no: 1, item_id: "PRT-1", description: "Valve", qty_ordered: "10", unit_price: "250.00", unit: "ea" }],
-        } }] } });
-      }
-      if (url.pathname.endsWith("/master/customers")) {
-        return jsonResp({ ok: true, data: { items: [{ id: "CUST-1", version: 1, archived: false, data: { id: "CUST-1", name: "Acme Robotics", currency: "USD" } }] } });
-      }
-      if (url.pathname.endsWith("/sales/orders/readiness-summary")) {
-        return jsonResp({ ok: true, data: { company: "US01", orders: [{ order_id: "SO-2026-104", status: "open", ready_to_ship: false, blocker_error_count: 1, blocker_warning_count: 0, total_net_short_qty: "0", top_blocker_title: "Credit hold active", top_blocker_department: "Finance" }] } });
-      }
-      if (url.pathname.endsWith("/escalations")) {
-        return jsonResp({ ok: true, data: { company: "US01", total: 0, overdue_count: 0, pre_order_count: 0, department_counts: {}, escalations: [] } });
-      }
-      if (url.pathname.endsWith("/diagnostics")) {
-        return jsonResp({ ok: true, data: { order_id: "SO-2026-104", ready_to_ship: false, blockers: [{ code: "CREDIT_HOLD", severity: "error", title: "Credit hold active", detail: "Requires Finance release", department: "Finance" }], line_availability: [] } });
-      }
-      return jsonResp({ ok: true, data: { items: [], quotes: [], families: [], positions: [], members: [] } });
+      if (url.pathname.endsWith("/master/sales-orders")) return jsonResp({ ok: true, data: { items: [{ id: "SO-2026-104", version: 1, archived: false, data: { id: "SO-2026-104", customer_id: "CUST-1", plant_id: "US01-01", order_date: "2026-06-10", requested_date: "2026-06-20", currency: "USD", status: "open", delivery_block: "credit_hold", lines: [{ line_no: 1, item_id: "PRT-1", description: "Valve", qty_ordered: "10", unit_price: "250.00", unit: "ea" }] } }] } });
+      if (url.pathname.endsWith("/master/customers")) return jsonResp({ ok: true, data: { items: [{ id: "CUST-1", version: 1, archived: false, data: { id: "CUST-1", name: "Acme Robotics", currency: "USD" } }] } });
+      if (url.pathname.endsWith("/sales/orders/readiness-summary")) return jsonResp({ ok: true, data: { company: "US01", orders: [{ order_id: "SO-2026-104", status: "open", ready_to_ship: false, blocker_error_count: 1, blocker_warning_count: 0, total_net_short_qty: "0", top_blocker_title: "Credit hold active", top_blocker_department: "Finance" }] } });
+      if (url.pathname.endsWith("/escalations")) return jsonResp({ ok: true, data: { company: "US01", total: 0, overdue_count: 0, pre_order_count: 0, department_counts: {}, escalations: [] } });
+      if (url.pathname.endsWith("/diagnostics")) return jsonResp({ ok: true, data: { order_id: "SO-2026-104", ready_to_ship: false, blockers: [{ code: "CREDIT_HOLD", severity: "error", title: "Credit hold active", detail: "Requires Finance release", department: "Finance" }], line_availability: [] } });
+      if (url.pathname.endsWith("/configurator/families")) return jsonResp({ ok: true, data: { families: [{ family_id: "MHC-VLV-CFG", name: "Modular Valve", description: "Valve", revision: "A", base_price: "520.00", currency: "USD", super_bom_items: 5, super_routing_ops: 3, characteristics: [{ name: "body", label: "Body", characteristic: { type: "enum", domain: ["316SS", "Brass", "Ti"] }, default: "316SS" }, { name: "port", label: "Port", characteristic: { type: "enum", domain: ["P1", "P2", "P3", "P4", "P5", "P6"] }, default: "P1" }] }] } });
+      if (url.pathname.endsWith("/configurator/configure")) return jsonResp({ ok: true, data: { status: "verified", family_id: "MHC-VLV-CFG", configured_sku: "MHC-VLV-CFG-316", solid_count: 5, triangle_count: 312, qty: 1, currency: "USD", unit_price: "520.00", mesh_url: "/api/tenants/ridgeway-cnc/cad/models/m1" } });
+      return jsonResp({ ok: true, data: { items: [], quotes: [], families: [], positions: [], members: [], pruned: [] } });
     });
-
-    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, { capabilities: { can_write_sales: true } });
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <SalesCpqView />, { capabilities: { can_write_sales: true, can_configure_quote: true } });
     const mobileCards = await screen.findByTestId("sales-orders-mobile-cards");
     const card = within(mobileCards).getByTestId("so-mobile-card-SO-2026-104");
-    expect(card.textContent).toContain("SO-2026-104");
-    expect(card.textContent).toContain("Acme Robotics");
-    expect(card.textContent).toContain("$2,500.00");
-    expect(card.textContent).toContain("Blocked");
+    expect(card.textContent).toMatch(/SO-2026-104.*Blocked.*Acme Robotics.*\$2,500\.00/s);
     const resolveBtn = within(card).getByTestId("so-mobile-action-SO-2026-104");
     expect(resolveBtn).toHaveTextContent(/^Resolve$/);
     fireEvent.click(resolveBtn);
     expect(await screen.findByTestId("so-escalations-section")).toBeInTheDocument();
-
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Sales Orders");
+    expect(screen.getByTestId("sales-tab-price-lists")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("sales-tab-configurator"));
+    expect((await screen.findByTestId("cfg-opt-body")).tagName).toBe("DIV");
+    expect(screen.getByTestId("cfg-pill-body-316SS")).toBeInTheDocument();
+    expect(screen.getByTestId("cfg-opt-port").tagName).toBe("SELECT");
+    expect(screen.queryByTestId("cfg-pill-port-P1")).not.toBeInTheDocument();
+    const statusPill = await screen.findByTestId("configurator-viewer-status-pill");
+    await waitFor(() => expect(statusPill.textContent).toContain("MHC-VLV-CFG-316 · Ready"));
+    expect(statusPill.textContent).not.toContain("tris");
     fireEvent.click(screen.getByTestId("sales-tab-escalations"));
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Escalations");
+    expect(screen.queryByText(/Open backlog/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("sales-tab-price-lists")).not.toBeInTheDocument();
+    expect(screen.getByTestId("escalations-header-new-btn")).toHaveTextContent("New Escalation");
     const logBtn = await screen.findByTestId("escalations-empty-create-btn");
     expect(logBtn).toHaveTextContent(/Log escalation/i);
     fireEvent.click(logBtn);
     expect(await screen.findByTestId("create-escalation-modal")).toBeInTheDocument();
+  });
+
+  it("SalesPriceListsDrawer shows read-only View sheet and short placeholder for SalesRep; OpenEscalationsChip emits escalations nav hint", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/sales/price-lists")) return jsonResp({ ok: true, data: { company: "US01", count: 1, price_lists: [{ id: "PL-STD", name: "Standard Commercial", currency: "USD", valid_from: "2026-01-01", entries: { "MHC-VLV": { part_id: "MHC-VLV", description: "Check Valve", base_unit_price: "600.00", max_discount_pct: "10", volume_tiers: [{ min_qty: "25", unit_price: "540.00" }] } }, discount_rules: [{ name: "Gold Tier", customer_tier: "Gold", min_qty: "10", discount_pct: "5" }] }] } });
+      if (url.pathname.endsWith("/escalations")) return jsonResp({ ok: true, data: { escalations: [{ id: "ESC-1", status: "open", department: "engineering" }] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+    const navEvents: Array<Record<string, string>> = [];
+    const onHint = (e: Event) => navEvents.push((e as CustomEvent<Record<string, string>>).detail);
+    window.addEventListener(BOMCAD_NAV_HINT_EVENT, onHint);
+    renderLiveOps("ridgeway-cnc", "cnc_job_shop", <><OpenEscalationsChip departments={["engineering"]} defaultFilterDepartment="engineering" /><SalesPriceListsDrawer open onClose={() => {}} tenant="ridgeway-cnc" company="US01" isLiveServerConnected customers={[]} items={[]} onToast={() => {}} onError={() => {}} /></>, { capabilities: { can_write_sales: true, can_manage_finance_master: false } });
+    expect(screen.getByPlaceholderText("e.g. 540.00")).toBeInTheDocument();
+    expect(screen.queryByTestId("vk11-new-price-list-btn")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId("price-list-view-PL-STD"));
+    const sheet = await screen.findByTestId("price-list-sheet-PL-STD");
+    expect(sheet.textContent).toMatch(/MHC-VLV.*\$600\.00.*25\+ → \$540\.00.*10\.0%.*Gold Tier/s);
+    fireEvent.click(await screen.findByTestId("open-escalations-chip"));
+    window.removeEventListener(BOMCAD_NAV_HINT_EVENT, onHint);
+    expect(navEvents.some((d) => d["bomcad.sales.tab"] === "escalations" && d["bomcad.sales.escalationDept"] === "engineering")).toBe(true);
   });
 });

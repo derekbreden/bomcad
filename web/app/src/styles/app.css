@@ -3320,7 +3320,7 @@ textarea {
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     gap: 16px;
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--line-default);
     width: 100%;
   }
   .sales-subtabs-list::-webkit-scrollbar {
@@ -3361,5 +3361,26 @@ textarea {
   }
   .welcome-auth-card {
     padding: 18px 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .sales-subtabs-bar {
+    gap: 6px;
+  }
+  .sales-subtabs-list {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    row-gap: 2px;
+    column-gap: 12px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--line-default);
+  }
+  .sales-subtabs-list .subtab {
+    padding: 5px 0 6px;
+    font-size: 12.5px;
+  }
+  .sales-subtabs-list .subtab.active::after {
+    bottom: 0;
   }
 }

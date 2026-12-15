@@ -9,6 +9,7 @@ import { DEMO_ENGINEERING_PARTS } from "../../data/demoWorkspace";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal, todayIsoDate } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomLineRecord,
@@ -83,13 +84,12 @@ export function MaterialsBomView() {
     liveAuthenticated,
     selectedPartId: ctxSelectedPartId,
     setSelectedPartId,
-    hanaMeta,
     inspect,
     navigate,
     pushToast,
     reportApiError,
   } = useAppState();
-  const showSapCodes = hanaMeta.active;
+  const [showSapCodes] = useShowSapCodes();
 
   const canEditBom = !isLiveServerConnected || caps.can_edit_engineering_master;
   const canCreatePo =

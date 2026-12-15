@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ClipboardCheck, Package, ReceiptText } from "lucide-react";
+import { ChevronDown, ClipboardCheck, Package, ReceiptText } from "lucide-react";
 import { DrawerModal } from "../../components/DrawerModal";
 import { bomcadApi } from "../../api/client";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
@@ -22,6 +22,8 @@ export interface CoaAccountOption {
   name: string;
   accountType: string;
   role: string;
+  parentCode?: string;
+  isHeader?: boolean;
 }
 
 const PREVIEW_EXPENSE_ACCOUNTS: CoaAccountOption[] = [
@@ -31,7 +33,7 @@ const PREVIEW_EXPENSE_ACCOUNTS: CoaAccountOption[] = [
   { code: "6500", name: "General & Admin Expense", accountType: "expense", role: "admin" },
 ];
 
-function extractCoaExpenseOptions(
+function parseActiveCoaAccounts(
   rawAccounts: Array<Record<string, unknown>> | undefined,
 ): CoaAccountOption[] {
   if (!Array.isArray(rawAccounts) || rawAccounts.length === 0) return [];
@@ -44,8 +46,23 @@ function extractCoaExpenseOptions(
     const name = String(raw.name ?? code).trim();
     const accountType = String(raw.account_type ?? raw.kind ?? "").trim().toLowerCase();
     const role = String(raw.role ?? "").trim().toLowerCase();
-    active.push({ code, name, accountType, role });
+    const parentCode = String(raw.parent_code ?? raw.parentCode ?? "").trim() || undefined;
+    const isHeader =
+      raw.is_header === true ||
+      raw.is_group === true ||
+      raw.is_summary === true ||
+      raw.isHeader === true ||
+      raw.isGroup === true;
+    active.push({ code, name, accountType, role, parentCode, isHeader });
   }
+  return active;
+}
+
+function extractCoaExpenseOptions(
+  rawAccounts: Array<Record<string, unknown>> | undefined,
+): CoaAccountOption[] {
+  const active = parseActiveCoaAccounts(rawAccounts);
+  if (active.length === 0) return [];
   const expenseLike = active.filter(
     (a) =>
       a.accountType === "expense" ||
@@ -64,42 +81,100 @@ function extractCoaExpenseOptions(
 const EXCLUDED_DEFAULT_EXPENSE_RE =
   /direct\s*labor|labor\s*applied|overhead\s*applied|absorption/i;
 
+const SUMMARY_EXPENSE_NAME_RE =
+  /^(?:(?:total\s+|farm\s+|shop\s+overhead\s*(?:&|and)\s*)?operating(?:\s*(?:&|and)\s*financial)?\s+expenses?|(?:total\s+)?expenses?)$/i;
+
+const NON_MRO_ROLE_RE = /payroll|depreciation|variance|fx_|interest|cogs|cost_absorption/i;
+
 function isExcludedDefaultExpenseAccount(opt: CoaAccountOption): boolean {
   if (opt.code.trim() === "5200") return true;
   return EXCLUDED_DEFAULT_EXPENSE_RE.test(`${opt.role} ${opt.name}`);
 }
 
-function selectDefaultExpenseAccount(options: CoaAccountOption[]): string {
-  if (options.length === 0) return "";
-  const eligible = options.filter((opt) => !isExcludedDefaultExpenseAccount(opt));
-  if (eligible.length === 0) return "";
-  const preferred = eligible.find((opt) => {
+function isSummaryExpenseAccount(opt: CoaAccountOption, parentCodes: Set<string>): boolean {
+  const code = opt.code.trim();
+  if (opt.isHeader) return true;
+  if (parentCodes.has(code)) return true;
+  if (/000$/.test(code)) return true;
+  return SUMMARY_EXPENSE_NAME_RE.test(opt.name.trim());
+}
+
+function pickPreferredExpenseAccount(pool: CoaAccountOption[]): CoaAccountOption | undefined {
+  const isExpenseOrUntyped = (opt: CoaAccountOption) =>
+    opt.accountType === "expense" || opt.accountType === "";
+  const isNonMro = (opt: CoaAccountOption) =>
+    opt.accountType === "cogs" || NON_MRO_ROLE_RE.test(opt.role);
+
+  const suppliesOrMro = pool.find((opt) => {
+    if (!isExpenseOrUntyped(opt) || isNonMro(opt)) return false;
     const hay = `${opt.role} ${opt.name}`.toLowerCase();
     return (
       hay.includes("supplies") ||
       hay.includes("tooling") ||
       hay.includes("consumable") ||
       hay.includes("mro") ||
-      hay.includes("maintenance") ||
-      hay.includes("shop") ||
-      hay.includes("office") ||
-      hay.includes("purchasing")
+      hay.includes("office")
     );
   });
-  if (preferred) return preferred.code;
-  const operatingExpense = eligible.find(
+  if (suppliesOrMro) return suppliesOrMro;
+
+  const maintenanceOrShop = pool.find((opt) => {
+    if (!isExpenseOrUntyped(opt) || isNonMro(opt)) return false;
+    const hay = `${opt.role} ${opt.name}`.toLowerCase();
+    return (
+      hay.includes("maintenance") ||
+      hay.includes("repair") ||
+      hay.includes("purchasing") ||
+      hay.includes("shop")
+    );
+  });
+  if (maintenanceOrShop) return maintenanceOrShop;
+
+  const operatingSixSeries = pool.find(
+    (opt) =>
+      opt.accountType === "expense" &&
+      !isNonMro(opt) &&
+      /^6\d+$/.test(opt.code.trim()),
+  );
+  if (operatingSixSeries) return operatingSixSeries;
+
+  const operatingExpense = pool.find(
     (opt) =>
       opt.accountType === "expense" &&
       (opt.role.includes("operating") ||
         opt.role.includes("expense") ||
         opt.role.includes("admin") ||
-        opt.code.startsWith("6")),
+        opt.code.trim().startsWith("6")),
   );
-  if (operatingExpense) return operatingExpense.code;
-  const firstExpense = eligible.find((opt) => opt.accountType === "expense");
-  if (firstExpense) return firstExpense.code;
-  return "";
+  if (operatingExpense) return operatingExpense;
+
+  return pool.find((opt) => opt.accountType === "expense");
 }
+
+function selectDefaultExpenseAccount(options: CoaAccountOption[]): string {
+  if (options.length === 0) return "";
+  const eligible = options.filter((opt) => !isExcludedDefaultExpenseAccount(opt));
+  if (eligible.length === 0) return "";
+
+  const parentCodes = new Set(
+    options
+      .map((opt) => opt.parentCode?.trim())
+      .filter((code): code is string => Boolean(code)),
+  );
+  const leafEligible = eligible.filter((opt) => !isSummaryExpenseAccount(opt, parentCodes));
+  if (leafEligible.length > 0) {
+    const leafMatch = pickPreferredExpenseAccount(leafEligible);
+    if (leafMatch) return leafMatch.code;
+  }
+
+  return pickPreferredExpenseAccount(eligible)?.code ?? "";
+}
+
+const COMPACT_FIELD_STYLE: React.CSSProperties = { gap: 2, minWidth: 0 };
+const FULL_WIDTH_FIELD_STYLE: React.CSSProperties = {
+  ...COMPACT_FIELD_STYLE,
+  gridColumn: "1 / -1",
+};
 
 export interface ExtendedRequisitionRecord extends PurchaseRequisitionRecord {
   item_category?: ReqCategory | string;
@@ -182,22 +257,9 @@ export function PoNewRequisitionModal({
   });
 
   const allCoaAccountOptions = useMemo<CoaAccountOption[]>(() => {
-    const raw = coaAccounts ?? accountsQuery.data?.accounts;
-    if (!Array.isArray(raw) || raw.length === 0) {
-      return isLiveServerConnected ? [] : PREVIEW_EXPENSE_ACCOUNTS;
-    }
-    const active: CoaAccountOption[] = [];
-    for (const item of raw) {
-      if (!item || typeof item !== "object") continue;
-      if (item.is_active === false || item.active === false) continue;
-      const code = String(item.code ?? "").trim();
-      if (!code) continue;
-      const name = String(item.name ?? code).trim();
-      const accountType = String(item.account_type ?? item.kind ?? "").trim().toLowerCase();
-      const role = String(item.role ?? "").trim().toLowerCase();
-      active.push({ code, name, accountType, role });
-    }
-    return active;
+    const parsed = parseActiveCoaAccounts(coaAccounts ?? accountsQuery.data?.accounts);
+    if (parsed.length > 0) return parsed;
+    return isLiveServerConnected ? [] : PREVIEW_EXPENSE_ACCOUNTS;
   }, [coaAccounts, accountsQuery.data, isLiveServerConnected]);
 
   const expenseAccountOptions = useMemo<CoaAccountOption[]>(() => {
@@ -300,6 +362,44 @@ export function PoNewRequisitionModal({
       null
     );
   }, [expenseAccount, expenseAccountOptions, allCoaAccountOptions]);
+
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
+
+  const updateScrollCue = useCallback(() => {
+    const scrollEl = contentRef.current?.closest(".modal-body") as HTMLElement | null;
+    if (!scrollEl) {
+      setHasMoreBelow(false);
+      return;
+    }
+    const remaining = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    setHasMoreBelow(remaining > 6);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setHasMoreBelow(false);
+      return;
+    }
+    const contentEl = contentRef.current;
+    const scrollEl = contentEl?.closest(".modal-body") as HTMLElement | null;
+    updateScrollCue();
+    if (!scrollEl) return;
+
+    scrollEl.addEventListener("scroll", updateScrollCue, { passive: true });
+    window.addEventListener("resize", updateScrollCue);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(updateScrollCue);
+      observer.observe(scrollEl);
+      if (contentEl) observer.observe(contentEl);
+    }
+    return () => {
+      scrollEl.removeEventListener("scroll", updateScrollCue);
+      window.removeEventListener("resize", updateScrollCue);
+      observer?.disconnect();
+    };
+  }, [open, prMode, useOneTimeVendor, selectedExpenseAccountOption, updateScrollCue]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -472,8 +572,8 @@ export function PoNewRequisitionModal({
       title={isNonStockMode ? "Non-Stock / Direct-Expense Requisition" : "New Purchase Requisition"}
       subtitle={
         isNonStockMode
-          ? "Request direct-expense tooling, supplies, or job services with Chart-of-Accounts validation and optional one-time vendor onboarding."
-          : "Request catalog inventory parts ready for buyer conversion into a supplier purchase order."
+          ? "Direct-expense tooling, supplies, or services with CoA validation."
+          : "Request catalog inventory parts for buyer purchase order conversion."
       }
       variant="modal"
       width="md"
@@ -503,431 +603,488 @@ export function PoNewRequisitionModal({
         </div>
       }
     >
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div
-          className="segmented"
-          role="group"
-          aria-label="Requisition type"
-          style={{ width: "100%" }}
-        >
-          <button
-            type="button"
-            className={!isNonStockMode ? "active" : ""}
-            data-testid="pr-mode-stock-btn"
-            style={{ flex: 1, justifyContent: "center" }}
-            onClick={() => {
-              setPrMode("stock");
-              setCategory("stock");
-              setUseOneTimeVendor(false);
-            }}
+      <div ref={contentRef} style={{ margin: "-4px 0" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Requisition type"
+            style={{ width: "100%" }}
           >
-            <Package size={12} />
-            <span>Stock Item PR</span>
-          </button>
-          <button
-            type="button"
-            className={isNonStockMode ? "active" : ""}
-            data-testid="pr-mode-non-stock-btn"
-            style={{ flex: 1, justifyContent: "center" }}
-            onClick={() => {
-              setPrMode("non_stock");
-              setCategory("non_stock");
-            }}
-          >
-            <ReceiptText size={12} />
-            <span>Non-Stock / Direct Expense</span>
-          </button>
-        </div>
-
-        <form id="new-requisition-form" onSubmit={(e) => void handleSubmit(e)} className="form-grid">
-          {!isNonStockMode && (
-            <>
-              <div className="field">
-                <label htmlFor="new-req-id">Requisition #</label>
-                <input
-                  id="new-req-id"
-                  className="input mono"
-                  required
-                  value={reqId}
-                  onChange={(e) => setReqId(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="new-req-item">Part ID</label>
-                <input
-                  id="new-req-item"
-                  className="input mono"
-                  list="req-part-options"
-                  required
-                  placeholder="Choose or enter part ID"
-                  value={itemId}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setItemId(val);
-                    const matched = itemsList.find((it) => it.id === val || it.sku === val);
-                    if (matched) {
-                      setDescription(matched.name);
-                      setUnit(matched.base_unit || "ea");
-                      if (parseDecimal(matched.standard_unit_cost_6dp) > 0) {
-                        setEstimatedUnitCost(matched.standard_unit_cost_6dp);
-                      }
-                    }
-                  }}
-                />
-              </div>
-            </>
-          )}
-
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="new-req-desc">Description</label>
-            <input
-              id="new-req-desc"
-              className="input"
-              data-testid="new-req-description"
-              required={isNonStockMode}
-              placeholder={
-                isNonStockMode
-                  ? "e.g. Custom carbide end mills or outside heat treat for Job WO-102"
-                  : "Part description"
-              }
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="new-req-qty">Quantity</label>
-            <input
-              id="new-req-qty"
-              className="input mono num"
-              data-testid="new-req-qty"
-              required
-              value={qty}
-              onChange={(e) => setQty(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="new-req-unit">Unit</label>
-            <select
-              id="new-req-unit"
-              className="select mono"
-              value={unit}
-              onChange={(e) => setUnit(e.target.value)}
+            <button
+              type="button"
+              className={!isNonStockMode ? "active" : ""}
+              data-testid="pr-mode-stock-btn"
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                setPrMode("stock");
+                setCategory("stock");
+                setUseOneTimeVendor(false);
+              }}
             >
-              {UNIT_OPTIONS.map((u) => (
-                <option key={u} value={u}>
-                  {u}
-                </option>
-              ))}
-            </select>
+              <Package size={12} />
+              <span>Stock Item PR</span>
+            </button>
+            <button
+              type="button"
+              className={isNonStockMode ? "active" : ""}
+              data-testid="pr-mode-non-stock-btn"
+              style={{ flex: 1, justifyContent: "center" }}
+              onClick={() => {
+                setPrMode("non_stock");
+                setCategory("non_stock");
+              }}
+            >
+              <ReceiptText size={12} />
+              <span>Non-Stock / Direct Expense</span>
+            </button>
           </div>
-          <div className="field">
-            <label htmlFor="new-req-unit-cost">
-              {isNonStockMode ? "Estimated Unit Cost (required)" : "Estimated Unit Cost"}
-            </label>
-            <input
-              id="new-req-unit-cost"
-              className="input mono num"
-              data-testid="new-req-unit-cost"
-              required={isNonStockMode}
-              placeholder={isNonStockMode ? "e.g. 85.00" : "e.g. 24.50"}
-              value={estimatedUnitCost}
-              onChange={(e) => setEstimatedUnitCost(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="new-req-currency">Currency</label>
-            <input
-              id="new-req-currency"
-              className="input mono"
-              data-testid="new-req-currency"
-              maxLength={3}
-              placeholder={defaultCurrency || "USD"}
-              value={currency}
-              onChange={(e) => setCurrency(e.target.value.toUpperCase())}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="new-req-needed">Needed By</label>
-            <input
-              id="new-req-needed"
-              type="date"
-              className="input mono"
-              data-testid="new-req-needed-date"
-              required
-              value={neededDate}
-              onChange={(e) => setNeededDate(e.target.value)}
-            />
-          </div>
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <label htmlFor="new-req-plant">Location / Plant</label>
-            {sortedPlantsList.length > 0 ? (
+
+          <form
+            id="new-requisition-form"
+            onSubmit={(e) => void handleSubmit(e)}
+            className="form-grid"
+            style={{ rowGap: 7, columnGap: 10 }}
+          >
+            {!isNonStockMode && (
+              <>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-id">Requisition #</label>
+                  <input
+                    id="new-req-id"
+                    className="input mono"
+                    required
+                    value={reqId}
+                    onChange={(e) => setReqId(e.target.value)}
+                  />
+                </div>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-item">Part ID</label>
+                  <input
+                    id="new-req-item"
+                    className="input mono"
+                    list="req-part-options"
+                    required
+                    placeholder="Choose or enter part ID"
+                    value={itemId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setItemId(val);
+                      const matched = itemsList.find((it) => it.id === val || it.sku === val);
+                      if (matched) {
+                        setDescription(matched.name);
+                        setUnit(matched.base_unit || "ea");
+                        if (parseDecimal(matched.standard_unit_cost_6dp) > 0) {
+                          setEstimatedUnitCost(matched.standard_unit_cost_6dp);
+                        }
+                      }
+                    }}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="field" style={FULL_WIDTH_FIELD_STYLE}>
+              <label htmlFor="new-req-desc">Description</label>
+              <input
+                id="new-req-desc"
+                className="input"
+                data-testid="new-req-description"
+                required={isNonStockMode}
+                placeholder={
+                  isNonStockMode
+                    ? "e.g. Custom carbide end mills or outside heat treat for Job WO-102"
+                    : "Part description"
+                }
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-qty">Quantity</label>
+              <input
+                id="new-req-qty"
+                className="input mono num"
+                data-testid="new-req-qty"
+                required
+                value={qty}
+                onChange={(e) => setQty(e.target.value)}
+              />
+            </div>
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-unit">Unit</label>
               <select
-                id="new-req-plant"
-                className="select"
-                style={{ width: "100%" }}
-                value={plantId}
-                onChange={(e) => setPlantId(e.target.value)}
+                id="new-req-unit"
+                className="select mono"
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
               >
-                {sortedPlantsList.map((p) => (
-                  <option key={p.plant_id} value={p.plant_id}>
-                    {p.name && p.name !== p.plant_id ? `${p.plant_id} — ${p.name}` : p.plant_id}
+                {UNIT_OPTIONS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
                   </option>
                 ))}
               </select>
-            ) : (
-              <input
-                id="new-req-plant"
-                className="input mono"
-                value={plantId}
-                onChange={(e) => setPlantId(e.target.value)}
-              />
-            )}
-          </div>
-
-          {isNonStockMode && (
-            <>
-              <div className="field">
-                <label htmlFor="new-req-expense">Expense Account (CoA)</label>
-                <input
-                  id="new-req-expense"
-                  className="input mono"
-                  data-testid="new-req-expense-account"
-                  list="req-expense-account-options"
-                  required
-                  value={expenseAccount}
-                  onChange={(e) => {
-                    expenseAccountTouchedRef.current = true;
-                    setExpenseAccount(e.target.value);
-                  }}
-                  placeholder={defaultExpenseAccount || "Select expense account"}
-                />
-                {selectedExpenseAccountOption && (
-                  <span
-                    data-testid="new-req-expense-account-name"
-                    style={{
-                      fontSize: "var(--text-xs)",
-                      color: "var(--text-secondary)",
-                      marginTop: 2,
-                    }}
-                  >
-                    {selectedExpenseAccountOption.code} — {selectedExpenseAccountOption.name}
-                  </span>
-                )}
-              </div>
-              <div className="field">
-                <label htmlFor="new-req-cc">Cost Center (optional)</label>
-                <input
-                  id="new-req-cc"
-                  className="input mono"
-                  data-testid="new-req-cost-center"
-                  value={costCenter}
-                  onChange={(e) => setCostCenter(e.target.value)}
-                  placeholder="e.g. SHOP-CNC"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="new-req-wo">Work Order / Job (optional)</label>
-                {openWorkOrders.length > 0 ? (
-                  <select
-                    id="new-req-wo"
-                    className="select mono"
-                    data-testid="new-req-work-order"
-                    value={workOrderId}
-                    onChange={(e) => setWorkOrderId(e.target.value)}
-                  >
-                    <option value="">None (direct expense / overhead)</option>
-                    {openWorkOrders.map((wo) => (
-                      <option key={wo.id} value={wo.id}>
-                        {wo.id} · {wo.item_id} (Due {wo.due_date})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    id="new-req-wo"
-                    className="input mono"
-                    data-testid="new-req-work-order"
-                    placeholder="Optional Work Order ID (e.g. WO-8821)"
-                    value={workOrderId}
-                    onChange={(e) => setWorkOrderId(e.target.value)}
-                  />
-                )}
-              </div>
-              <div className="field">
-                <label htmlFor="new-req-urgency">Urgency</label>
-                <select
-                  id="new-req-urgency"
-                  className="select"
-                  data-testid="new-req-urgency"
-                  value={urgency}
-                  onChange={(e) => setUrgency(e.target.value as PrUrgency)}
-                >
-                  {URGENCY_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field" style={{ gridColumn: "1 / -1" }}>
-                <label htmlFor="new-req-justification">Business Justification (optional)</label>
-                <input
-                  id="new-req-justification"
-                  className="input"
-                  data-testid="new-req-justification"
-                  placeholder="e.g. Replacement tooling needed to hold bore tolerance on Job WO-102"
-                  value={justification}
-                  onChange={(e) => setJustification(e.target.value)}
-                />
-              </div>
-            </>
-          )}
-
-          {/* Supplier Selection or Inline One-Time Vendor Request */}
-          <div className="field" style={{ gridColumn: "1 / -1" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <label htmlFor="new-req-vendor">
-                {useOneTimeVendor ? "One-Time Vendor Request" : "Preferred Supplier (optional)"}
-              </label>
-              {isNonStockMode && (
-                <label
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: "var(--text-xs)",
-                    fontWeight: 500,
-                    cursor: "pointer",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={useOneTimeVendor}
-                    onChange={(e) => setUseOneTimeVendor(e.target.checked)}
-                    data-testid="new-req-otv-toggle"
-                  />
-                  <span>Request One-Time Vendor</span>
-                </label>
-              )}
             </div>
-
-            {!useOneTimeVendor ? (
-              vendorsList.length > 0 ? (
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-unit-cost">
+                {isNonStockMode ? "Estimated Unit Cost (required)" : "Estimated Unit Cost"}
+              </label>
+              <input
+                id="new-req-unit-cost"
+                className="input mono num"
+                data-testid="new-req-unit-cost"
+                required={isNonStockMode}
+                placeholder={isNonStockMode ? "e.g. 85.00" : "e.g. 24.50"}
+                value={estimatedUnitCost}
+                onChange={(e) => setEstimatedUnitCost(e.target.value)}
+              />
+            </div>
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-currency">Currency</label>
+              <input
+                id="new-req-currency"
+                className="input mono"
+                data-testid="new-req-currency"
+                maxLength={3}
+                placeholder={defaultCurrency || "USD"}
+                value={currency}
+                onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+              />
+            </div>
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-needed">Needed By</label>
+              <input
+                id="new-req-needed"
+                type="date"
+                className="input mono"
+                data-testid="new-req-needed-date"
+                required
+                value={neededDate}
+                onChange={(e) => setNeededDate(e.target.value)}
+              />
+            </div>
+            <div className="field" style={COMPACT_FIELD_STYLE}>
+              <label htmlFor="new-req-plant">Location / Plant</label>
+              {sortedPlantsList.length > 0 ? (
                 <select
-                  id="new-req-vendor"
+                  id="new-req-plant"
                   className="select"
-                  value={preferredVendorId}
-                  onChange={(e) => {
-                    const vid = e.target.value;
-                    setPreferredVendorId(vid);
-                    const vend = vendorsList.find((v) => v.id === vid);
-                    if (vend?.currency?.trim()) {
-                      setCurrency(vend.currency.trim().toUpperCase());
-                    }
-                  }}
+                  style={{ width: "100%" }}
+                  value={plantId}
+                  onChange={(e) => setPlantId(e.target.value)}
                 >
-                  <option value="">— Optional: select supplier —</option>
-                  {vendorsList.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name} ({v.code || v.id})
+                  {sortedPlantsList.map((p) => (
+                    <option key={p.plant_id} value={p.plant_id}>
+                      {p.name && p.name !== p.plant_id ? `${p.plant_id} — ${p.name}` : p.plant_id}
                     </option>
                   ))}
                 </select>
               ) : (
                 <input
-                  id="new-req-vendor"
+                  id="new-req-plant"
                   className="input mono"
-                  placeholder="Optional vendor ID"
-                  value={preferredVendorId}
-                  onChange={(e) => {
-                    const vid = e.target.value;
-                    setPreferredVendorId(vid);
-                    const vend = vendorsList.find((v) => v.id === vid);
-                    if (vend?.currency?.trim()) {
-                      setCurrency(vend.currency.trim().toUpperCase());
-                    }
-                  }}
+                  value={plantId}
+                  onChange={(e) => setPlantId(e.target.value)}
                 />
-              )
-            ) : (
-              <div
-                data-testid="new-req-otv-fields"
+              )}
+            </div>
+
+            {isNonStockMode && (
+              <>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-expense">Expense Account (CoA)</label>
+                  <input
+                    id="new-req-expense"
+                    className="input mono"
+                    data-testid="new-req-expense-account"
+                    list="req-expense-account-options"
+                    required
+                    value={expenseAccount}
+                    onChange={(e) => {
+                      expenseAccountTouchedRef.current = true;
+                      setExpenseAccount(e.target.value);
+                    }}
+                    placeholder={defaultExpenseAccount || "Select expense account"}
+                  />
+                  {selectedExpenseAccountOption && (
+                    <span
+                      data-testid="new-req-expense-account-name"
+                      style={{
+                        fontSize: "var(--text-xs)",
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.25,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={`${selectedExpenseAccountOption.code} — ${selectedExpenseAccountOption.name}`}
+                    >
+                      {selectedExpenseAccountOption.code} — {selectedExpenseAccountOption.name}
+                    </span>
+                  )}
+                </div>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-cc">Cost Center (optional)</label>
+                  <input
+                    id="new-req-cc"
+                    className="input mono"
+                    data-testid="new-req-cost-center"
+                    value={costCenter}
+                    onChange={(e) => setCostCenter(e.target.value)}
+                    placeholder="e.g. SHOP-CNC"
+                  />
+                </div>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-wo">Work Order / Job (optional)</label>
+                  {openWorkOrders.length > 0 ? (
+                    <select
+                      id="new-req-wo"
+                      className="select mono"
+                      data-testid="new-req-work-order"
+                      value={workOrderId}
+                      onChange={(e) => setWorkOrderId(e.target.value)}
+                    >
+                      <option value="">None — direct expense</option>
+                      {openWorkOrders.map((wo) => (
+                        <option key={wo.id} value={wo.id}>
+                          {wo.id} · {wo.item_id} (Due {wo.due_date})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="new-req-wo"
+                      className="input mono"
+                      data-testid="new-req-work-order"
+                      placeholder="e.g. WO-8821"
+                      value={workOrderId}
+                      onChange={(e) => setWorkOrderId(e.target.value)}
+                    />
+                  )}
+                </div>
+                <div className="field" style={COMPACT_FIELD_STYLE}>
+                  <label htmlFor="new-req-urgency">Urgency</label>
+                  <select
+                    id="new-req-urgency"
+                    className="select"
+                    data-testid="new-req-urgency"
+                    value={urgency}
+                    onChange={(e) => setUrgency(e.target.value as PrUrgency)}
+                  >
+                    {URGENCY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field" style={FULL_WIDTH_FIELD_STYLE}>
+                  <label htmlFor="new-req-justification">Business Justification (optional)</label>
+                  <input
+                    id="new-req-justification"
+                    className="input"
+                    data-testid="new-req-justification"
+                    placeholder="e.g. Replacement tooling needed to hold bore tolerance on Job WO-102"
+                    value={justification}
+                    onChange={(e) => setJustification(e.target.value)}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="field" style={FULL_WIDTH_FIELD_STYLE}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <label htmlFor="new-req-vendor">
+                  {useOneTimeVendor ? "One-Time Vendor Request" : "Preferred Supplier (optional)"}
+                </label>
+                {isNonStockMode && (
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: "var(--text-xs)",
+                      fontWeight: 500,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={useOneTimeVendor}
+                      onChange={(e) => setUseOneTimeVendor(e.target.checked)}
+                      data-testid="new-req-otv-toggle"
+                    />
+                    <span>Request One-Time Vendor</span>
+                  </label>
+                )}
+              </div>
+
+              {!useOneTimeVendor ? (
+                vendorsList.length > 0 ? (
+                  <select
+                    id="new-req-vendor"
+                    className="select"
+                    value={preferredVendorId}
+                    onChange={(e) => {
+                      const vid = e.target.value;
+                      setPreferredVendorId(vid);
+                      const vend = vendorsList.find((v) => v.id === vid);
+                      if (vend?.currency?.trim()) {
+                        setCurrency(vend.currency.trim().toUpperCase());
+                      }
+                    }}
+                  >
+                    <option value="">— Optional: select supplier —</option>
+                    {vendorsList.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} ({v.code || v.id})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="new-req-vendor"
+                    className="input mono"
+                    placeholder="Optional vendor ID"
+                    value={preferredVendorId}
+                    onChange={(e) => {
+                      const vid = e.target.value;
+                      setPreferredVendorId(vid);
+                      const vend = vendorsList.find((v) => v.id === vid);
+                      if (vend?.currency?.trim()) {
+                        setCurrency(vend.currency.trim().toUpperCase());
+                      }
+                    }}
+                  />
+                )
+              ) : (
+                <div
+                  data-testid="new-req-otv-fields"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                    padding: 10,
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-panel)",
+                    marginTop: 2,
+                  }}
+                >
+                  <div className="field" style={FULL_WIDTH_FIELD_STYLE}>
+                    <label htmlFor="otv-vendor-name">Vendor Legal Name</label>
+                    <input
+                      id="otv-vendor-name"
+                      className="input"
+                      required
+                      placeholder="e.g. Specialty Carbide Grinding LLC"
+                      value={otvVendorName}
+                      onChange={(e) => setOtvVendorName(e.target.value)}
+                      data-testid="new-req-otv-vendor-name"
+                    />
+                  </div>
+                  <div className="field" style={COMPACT_FIELD_STYLE}>
+                    <label htmlFor="otv-email">Vendor Email</label>
+                    <input
+                      id="otv-email"
+                      type="email"
+                      className="input"
+                      placeholder="orders@vendor.com"
+                      value={otvEmail}
+                      onChange={(e) => setOtvEmail(e.target.value)}
+                      data-testid="new-req-otv-email"
+                    />
+                  </div>
+                  <div className="field" style={COMPACT_FIELD_STYLE}>
+                    <label htmlFor="otv-tax-id">Tax ID / EIN</label>
+                    <input
+                      id="otv-tax-id"
+                      className="input mono"
+                      placeholder="e.g. 47-1234567"
+                      value={otvTaxId}
+                      onChange={(e) => setOtvTaxId(e.target.value)}
+                      data-testid="new-req-otv-tax-id"
+                    />
+                  </div>
+                  <div className="field" style={FULL_WIDTH_FIELD_STYLE}>
+                    <label htmlFor="otv-justification">One-Time Vendor Justification</label>
+                    <input
+                      id="otv-justification"
+                      className="input"
+                      placeholder="Sole local source for emergency grind turnaround"
+                      value={otvJustification}
+                      onChange={(e) => setOtvJustification(e.target.value)}
+                      data-testid="new-req-otv-justification"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+            <datalist id="req-expense-account-options" data-testid="new-req-expense-datalist">
+              {expenseAccountOptions.map((acct) => (
+                <option key={acct.code} value={acct.code}>
+                  {acct.code} — {acct.name}
+                </option>
+              ))}
+            </datalist>
+            <datalist id="req-part-options">
+              {itemsList.map((it) => (
+                <option key={it.id} value={it.id}>
+                  {it.name}
+                </option>
+              ))}
+            </datalist>
+          </form>
+        </div>
+        {hasMoreBelow && (
+          <div
+            data-testid="new-req-scroll-cue"
+            aria-hidden="true"
+            style={{
+              position: "sticky",
+              bottom: 0,
+              height: 0,
+              overflow: "visible",
+              pointerEvents: "none",
+              zIndex: 2,
+            }}
+          >
+            <div
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                bottom: 0,
+                padding: "16px 0 4px",
+                background: "linear-gradient(to bottom, transparent, var(--bg-elevated) 72%)",
+                display: "flex",
+                justifyContent: "center",
+                alignItems: "flex-end",
+              }}
+            >
+              <span
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: 8,
-                  padding: 10,
-                  borderRadius: "var(--radius-sm)",
-                  border: "1px solid var(--border-hairline)",
-                  background: "var(--bg-panel)",
-                  marginTop: 4,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: "11px",
+                  fontWeight: 500,
+                  color: "var(--ink-secondary)",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--line-subtle)",
+                  borderRadius: 999,
+                  padding: "1px 8px",
+                  boxShadow: "var(--shadow-btn)",
                 }}
               >
-                <div className="field" style={{ gridColumn: "1 / -1" }}>
-                  <label htmlFor="otv-vendor-name">Vendor Legal Name</label>
-                  <input
-                    id="otv-vendor-name"
-                    className="input"
-                    required
-                    placeholder="e.g. Specialty Carbide Grinding LLC"
-                    value={otvVendorName}
-                    onChange={(e) => setOtvVendorName(e.target.value)}
-                    data-testid="new-req-otv-vendor-name"
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="otv-email">Vendor Email</label>
-                  <input
-                    id="otv-email"
-                    type="email"
-                    className="input"
-                    placeholder="orders@vendor.com"
-                    value={otvEmail}
-                    onChange={(e) => setOtvEmail(e.target.value)}
-                    data-testid="new-req-otv-email"
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="otv-tax-id">Tax ID / EIN</label>
-                  <input
-                    id="otv-tax-id"
-                    className="input mono"
-                    placeholder="e.g. 47-1234567"
-                    value={otvTaxId}
-                    onChange={(e) => setOtvTaxId(e.target.value)}
-                    data-testid="new-req-otv-tax-id"
-                  />
-                </div>
-                <div className="field" style={{ gridColumn: "1 / -1" }}>
-                  <label htmlFor="otv-justification">One-Time Vendor Justification</label>
-                  <input
-                    id="otv-justification"
-                    className="input"
-                    placeholder="Sole local source for emergency grind turnaround"
-                    value={otvJustification}
-                    onChange={(e) => setOtvJustification(e.target.value)}
-                    data-testid="new-req-otv-justification"
-                  />
-                </div>
-              </div>
-            )}
+                <ChevronDown size={11} />
+                <span>More fields below</span>
+              </span>
+            </div>
           </div>
-          <datalist id="req-expense-account-options" data-testid="new-req-expense-datalist">
-            {expenseAccountOptions.map((acct) => (
-              <option key={acct.code} value={acct.code}>
-                {acct.code} — {acct.name}
-              </option>
-            ))}
-          </datalist>
-          <datalist id="req-part-options">
-            {itemsList.map((it) => (
-              <option key={it.id} value={it.id}>
-                {it.name}
-              </option>
-            ))}
-          </datalist>
-        </form>
+        )}
       </div>
     </DrawerModal>
   );

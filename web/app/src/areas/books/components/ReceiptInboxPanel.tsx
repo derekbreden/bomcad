@@ -85,6 +85,19 @@ export interface ReceiptInboxPanelProps {
   onUploadFiles?: (files: FileList | File[]) => Promise<void> | void;
 }
 
+export function formatReceiptMimeType(mimeType: string): string {
+  const normalized = (mimeType || "").split(";")[0].trim().toLowerCase();
+  if (!normalized) return "FILE";
+  if (normalized === "image/jpeg" || normalized === "image/jpg") return "JPG";
+  if (normalized === "image/png") return "PNG";
+  if (normalized === "application/pdf") return "PDF";
+  if (normalized === "image/webp") return "WEBP";
+  if (normalized === "image/heic" || normalized === "image/heif") return "HEIC";
+  if (normalized === "image/tiff") return "TIFF";
+  if (normalized === "application/octet-stream") return "FILE";
+  return normalized.replace(/^(image|application)\//, "").toUpperCase();
+}
+
 function base64ToBlobUrl(base64: string, mimeType: string): string {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -979,16 +992,16 @@ export function ReceiptInboxPanel({
           <div className="table-wrap">
             <table
               className="data-table data-table--compact"
-              style={{ tableLayout: "fixed", width: "100%", minWidth: 900 }}
+              style={{ tableLayout: "fixed", width: "100%", minWidth: 880 }}
             >
               <colgroup>
-                <col style={{ width: 100 }} />
-                <col style={{ width: 140 }} />
+                <col style={{ width: 88 }} />
+                <col style={{ width: 128 }} />
                 <col />
                 <col />
-                <col style={{ width: 96 }} />
-                <col style={{ width: 126 }} />
-                <col style={{ width: 196 }} />
+                <col style={{ width: 84 }} />
+                <col style={{ width: 132 }} />
+                <col style={{ width: 218 }} />
               </colgroup>
               <thead>
                 <tr>
@@ -1086,6 +1099,7 @@ export function ReceiptInboxPanel({
                         </div>
                         <div
                           className="mono"
+                          data-testid={`receipt-mime-${rec.receipt_id}`}
                           style={{
                             fontSize: "var(--text-xs)",
                             color: "var(--text-muted)",
@@ -1095,7 +1109,7 @@ export function ReceiptInboxPanel({
                           }}
                           title={rec.mime_type}
                         >
-                          {rec.mime_type}
+                          {formatReceiptMimeType(rec.mime_type)}
                         </div>
                       </td>
                       <td
@@ -1258,7 +1272,8 @@ export function ReceiptInboxPanel({
                               style={{
                                 height: 26,
                                 minHeight: 26,
-                                padding: "0 8px",
+                                padding: "0 6px",
+                                gap: 4,
                                 fontSize: 12,
                                 color: "var(--ink-primary)",
                                 fontWeight: 500,
@@ -1276,7 +1291,8 @@ export function ReceiptInboxPanel({
                               style={{
                                 height: 26,
                                 minHeight: 26,
-                                padding: "0 8px",
+                                padding: "0 6px",
+                                gap: 4,
                                 fontSize: 12,
                                 color: "var(--accent-ink)",
                                 fontWeight: 500,

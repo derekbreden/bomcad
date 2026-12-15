@@ -1112,17 +1112,23 @@ export function FarmRegistersPanel() {
             />
           </div>
         </div>
-        <div className="card-body" style={{ paddingTop: 8, paddingBottom: 8 }}>
-          <div className="subtabs" role="tablist" style={{ flexWrap: "wrap", margin: 0 }}>
+        <div className="card-body" style={{ padding: "6px 12px" }}>
+          <div
+            className="subtabs"
+            role="tablist"
+            data-testid="farm-registers-tablist"
+            style={{ flexWrap: "nowrap", overflowX: "auto", gap: 12, margin: 0 }}
+          >
             <button
               type="button"
               role="tab"
               aria-selected={tab === "tickets"}
               className={`subtab${tab === "tickets" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("tickets")}
               data-testid="farm-tab-tickets"
             >
-              <Truck size={13} />
+              <Truck size={12} />
               <span>Scale Tickets ({tickets.length})</span>
             </button>
             <button
@@ -1130,10 +1136,11 @@ export function FarmRegistersPanel() {
               role="tab"
               aria-selected={tab === "contracts"}
               className={`subtab${tab === "contracts" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("contracts")}
               data-testid="farm-tab-contracts"
             >
-              <FileSpreadsheet size={13} />
+              <FileSpreadsheet size={12} />
               <span>Grain Contracts ({contracts.length})</span>
             </button>
             <button
@@ -1141,10 +1148,11 @@ export function FarmRegistersPanel() {
               role="tab"
               aria-selected={tab === "bins"}
               className={`subtab${tab === "bins" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("bins")}
               data-testid="farm-tab-bins"
             >
-              <Warehouse size={13} />
+              <Warehouse size={12} />
               <span>On-Farm Bins ({bins.length})</span>
             </button>
             <button
@@ -1152,10 +1160,11 @@ export function FarmRegistersPanel() {
               role="tab"
               aria-selected={tab === "patronage"}
               className={`subtab${tab === "patronage" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("patronage")}
               data-testid="farm-tab-patronage"
             >
-              <Scale size={13} />
+              <Scale size={12} />
               <span>1099-PATR &amp; Equity ({patronageList.length})</span>
             </button>
             <button
@@ -1163,10 +1172,11 @@ export function FarmRegistersPanel() {
               role="tab"
               aria-selected={tab === "ccc"}
               className={`subtab${tab === "ccc" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("ccc")}
               data-testid="farm-tab-ccc"
             >
-              <Landmark size={13} />
+              <Landmark size={12} />
               <span>USDA CCC Loans ({cccLoans.length})</span>
             </button>
             <button
@@ -1174,10 +1184,11 @@ export function FarmRegistersPanel() {
               role="tab"
               aria-selected={tab === "crop_share"}
               className={`subtab${tab === "crop_share" ? " active" : ""}`}
+              style={{ fontSize: 12, padding: "6px 0 8px", gap: 4, flexShrink: 0 }}
               onClick={() => setTab("crop_share")}
               data-testid="farm-tab-crop-share"
             >
-              <Handshake size={13} />
+              <Handshake size={12} />
               <span>Crop-Share / Form 4835 ({leases.length})</span>
             </button>
           </div>

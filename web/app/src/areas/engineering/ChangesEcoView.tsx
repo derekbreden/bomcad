@@ -30,6 +30,7 @@ import { BKQ_ECM_5000000412, isHanaSandboxTenant } from "../../data/hanaSandboxD
 import { formatEnumLabel, formatStatusLabel } from "../../lib/enumLabels";
 import { formatMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
 import { consumeNavHint, emitNavHints, useNavHintListener } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   BomRecord,
@@ -663,8 +664,7 @@ export function ChangesEcoView() {
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const isOfflineBkq = !isLiveServerConnected && isHanaSandboxTenant(activeTenant);
   const showHanaEcm = isLiveServerConnected ? hanaMeta.active : isOfflineBkq;
-  const showHanaTabs = showHanaEcm;
-  const showSapCodes = showHanaTabs;
+  const [showSapCodes] = useShowSapCodes();
 
   const [subtab, setSubtab] = useState<"cnc-eco" | "eto" | "hana-ecm">(
     showHanaEcm ? "hana-ecm" : "cnc-eco",
@@ -3282,7 +3282,7 @@ export function ChangesEcoView() {
                   <h2 className="card-title">
                     <Layers size={14} />
                     <span>
-                      {showHanaTabs
+                      {showSapCodes
                         ? "Production Order Cutover Impact (AFKO / RESB)"
                         : "Production Order Cutover Impact"}
                     </span>

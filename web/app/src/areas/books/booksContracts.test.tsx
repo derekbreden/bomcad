@@ -6,6 +6,7 @@ import { AppStateProvider, useAppState } from "../../state/AppStateContext";
 import { Sidebar } from "../../components/Sidebar";
 import { getUserInitials } from "../../components/Topbar";
 import { ToastStack } from "../../components/ToastStack";
+import { WelcomeSetupView } from "../../components/WelcomeSetupView";
 import { BankingReconView } from "./BankingReconView";
 import { BooksOverviewView } from "./BooksOverviewView";
 import { MoneyOutView } from "./MoneyOutView";
@@ -28,7 +29,7 @@ import { DisposeAssetModal, RegisterFixedAssetModal, RegisterLoanModal } from ".
 import { CheckbookWriteCheckModal } from "./components/CheckbookActionModals";
 import { NewVendorBillModal } from "./components/VendorBillCheckModals";
 import { QuickBooksImportModal } from "./components/QuickBooksImportModal";
-import { ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
+import { formatReceiptMimeType, ReceiptInboxPanel } from "./components/ReceiptInboxPanel";
 import type { OfflineSyncState } from "../../offline/useOfflineSync";
 import type { BusinessProfile, TenantSummary } from "../../types/domain";
 
@@ -3742,7 +3743,12 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
 
     renderLiveView("callahan-farm", "ag_farm", <ReceiptInboxPanel stagedPreviewReceipts={[]} coaAccounts={coa} />);
 
-    // Approved receipt exposes View receipt preview
+    // Approved receipt exposes View receipt preview and short MIME label
+    expect(await screen.findByTestId("receipt-mime-RCP-APP-1")).toHaveTextContent("JPG");
+    expect(screen.getByTestId("receipt-mime-RCP-PEND-2")).toHaveTextContent("PNG");
+    expect(formatReceiptMimeType("application/pdf")).toBe("PDF");
+    expect(formatReceiptMimeType("image/webp")).toBe("WEBP");
+    expect(formatReceiptMimeType("image/tiff")).toBe("TIFF");
     const viewReceiptBtn = await screen.findByTestId("view-receipt-file-RCP-APP-1");
     fireEvent.click(viewReceiptBtn);
     const previewModal = await screen.findByTestId("receipt-file-preview-modal");
@@ -3776,5 +3782,166 @@ describe("Books Area Live HTTP Wire-Contract Suite", () => {
     const approveDrawer = await screen.findByTestId("approve-receipt-drawer");
     const splitAcct = within(approveDrawer).getByTestId("receipt-split-account-0") as HTMLInputElement;
     expect(splitAcct.value).toBe("6280 — Farm Supplies");
+  });
+
+  it("BooksOverviewView labels the setup menu Setup & import and MoneyInView uses farm labels while hiding duplicate quick panel on Farm Registers", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/overview")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            books: { checking_balance: "14500.00", ar_open_total: "2200.00" },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/finance/statements")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            balance_sheet: { assets: { "1100": "14500.00" }, liabilities: {} },
+            income_statement: { total_revenue: "48000.00", total_opex: "12000.00", net_income: "36000.00" },
+          },
+        });
+      }
+      return jsonResp({ ok: true, data: [] });
+    });
+
+    const overviewView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <BooksOverviewView offlineQueuedCount={0} />,
+    );
+    const setupBtn = await screen.findByTestId("books-overview-more-btn");
+    expect(setupBtn).toHaveTextContent("Setup & import");
+    fireEvent.click(setupBtn);
+    expect(screen.getByTestId("books-overview-tax-info-btn")).toHaveTextContent("Farm tax info");
+    expect(screen.getByTestId("books-overview-opening-bal-btn")).toHaveTextContent("Opening balances");
+    expect(screen.getByTestId("books-overview-qb-import-btn")).toHaveTextContent(
+      "Import PcMars or QuickBooks",
+    );
+    overviewView.unmount();
+
+    const moneyInView = renderLiveView(
+      "callahan-farm",
+      "ag_farm",
+      <MoneyInView offlineSync={makeMockOfflineSync()} />,
+    );
+
+    expect(await screen.findByTestId("record-deposit-btn")).toHaveTextContent("Customer Deposit");
+    expect(screen.getByTestId("credit-memo-btn")).toHaveTextContent("Credit Memo");
+    expect(screen.getByTestId("ag-domain-quick-panel")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("tab-farm-registers"));
+    expect(screen.queryByTestId("ag-domain-quick-panel")).toBeNull();
+    const farmTablist = await screen.findByTestId("farm-registers-tablist");
+    expect(farmTablist.style.flexWrap).toBe("nowrap");
+    expect(within(farmTablist).getAllByRole("tab")).toHaveLength(6);
+    moneyInView.unmount();
+  });
+
+  it("WelcomeSetupView renders team-server administrator copy in multi-user mode and tucks Workspace ID behind an optional toggle", async () => {
+    const requests: CapturedRequest[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: parsedBody });
+
+      if (url.pathname === "/api/status") {
+        return jsonResp({
+          ok: true,
+          data: {
+            status: "ok",
+            version: "1.0.0",
+            auth_mode: "multi_user",
+            loopback_enabled: false,
+            needs_setup: true,
+          },
+        });
+      }
+      if (url.pathname === "/api/tenants" && init?.method === "POST") {
+        return jsonResp({
+          ok: true,
+          data: {
+            slug: (parsedBody as Record<string, unknown>)?.slug ?? "prairie-fab",
+            coa_accounts_seeded: 42,
+            health: makeTenant("prairie-fab", "hardware_d2c"),
+          },
+        });
+      }
+      if (url.pathname === "/api/tenants") {
+        return jsonResp({ ok: true, data: { tenants: [makeTenant("prairie-fab", "hardware_d2c")] } });
+      }
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    function SetupHarness({ mode }: { mode: "auth" | "onboarding" }) {
+      const { setNeedsSetup } = useAppState();
+      useEffect(() => {
+        setNeedsSetup(true);
+      }, [setNeedsSetup]);
+      return <WelcomeSetupView mode={mode} />;
+    }
+
+    const qcAuth = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const authView = render(
+      <QueryClientProvider client={qcAuth}>
+        <AppStateProvider>
+          <SetupHarness mode="auth" />
+        </AppStateProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Create Administrator Account" })).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(
+        "Your team workspace is stored privately on your self-hosted server — export full backups anytime.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Engineering, operations, sales, and double-entry books/i),
+    ).toBeInTheDocument();
+    authView.unmount();
+
+    const qcOnboard = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onboardView = render(
+      <QueryClientProvider client={qcOnboard}>
+        <AppStateProvider>
+          <WelcomeSetupView mode="onboarding" />
+        </AppStateProvider>
+      </QueryClientProvider>,
+    );
+
+    const mfgCard = screen.getByTestId("seed-sample-enterprise_mfg");
+    const mfgHeader = screen.getByTestId("sample-card-header-enterprise_mfg");
+    expect(mfgHeader.textContent).toContain("Midwest Hydraulic Controls");
+    expect(mfgHeader.textContent).not.toContain("Manufacturing —");
+    expect(mfgCard.textContent).toContain("Sales Orders, CRM & 3D Configurator");
+
+    expect(screen.queryByLabelText("Workspace ID")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Company Name"), {
+      target: { value: "Prairie Fab" },
+    });
+    expect(screen.queryByLabelText("Workspace ID")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("onboarding-slug-toggle"));
+    expect((screen.getByLabelText("Workspace ID") as HTMLInputElement).value).toBe("prairie-fab");
+
+    fireEvent.click(screen.getByTestId("onboarding-slug-toggle"));
+    expect(screen.queryByLabelText("Workspace ID")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Create Business Workspace/i }));
+    await waitFor(() => {
+      expect(requests.some((r) => r.path === "/api/tenants" && r.method === "POST")).toBe(true);
+    });
+    const createReq = requests.find((r) => r.path === "/api/tenants" && r.method === "POST")!;
+    expect(createReq.body).toMatchObject({
+      slug: "prairie-fab",
+      legal_name: "Prairie Fab",
+    });
+    onboardView.unmount();
   });
 });

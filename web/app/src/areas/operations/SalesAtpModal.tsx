@@ -14,6 +14,7 @@ import { bomcadApi } from "../../api/client";
 import { DrawerModal } from "../../components/DrawerModal";
 import { formatEnumLabel } from "../../lib/enumLabels";
 import { parseDecimal, todayIsoDate } from "../../lib/format";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useCapabilities } from "../../state/AppStateContext";
 import type {
   ItemRecord,
@@ -139,6 +140,7 @@ export function SalesAtpModal({
   onError,
 }: SalesAtpModalProps) {
   const caps = useCapabilities();
+  const [showSapCodes] = useShowSapCodes();
   const canStageSto =
     caps.can_write_sales || caps.can_write_draft || caps.can_edit_planning_params || caps.is_admin;
   const defaultPlant = plants[0]?.data?.plant_id ?? plants[0]?.id ?? "MAIN";
@@ -301,7 +303,11 @@ export function SalesAtpModal({
       variant="modal"
       width="xl"
       testId="sales-atp-modal"
-      title="Multi-Plant Availability & Delivery Promise (CO09)"
+      title={
+        showSapCodes
+          ? "Multi-Plant Availability & Delivery Promise (CO09)"
+          : "Multi-Plant Availability & Delivery Promise"
+      }
       subtitle={
         initial?.description
           ? `${initial.partId} — ${initial.description}`

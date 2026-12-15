@@ -1085,7 +1085,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                     onClick: () => void handleDownloadInvoicePdf(inv),
                   },
                   {
-                    label: "Issue Credit / RMA",
+                    label: isAgFarm ? "Issue Credit Memo" : "Issue Credit / RMA",
                     disabled: !canIssueCreditNote,
                     dividerBefore: true,
                     onClick: openCreditAction,
@@ -1106,7 +1106,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
                 inv.status !== "Credit Memo"
                   ? [
                       {
-                        label: "Issue Credit / RMA",
+                        label: isAgFarm ? "Issue Credit Memo" : "Issue Credit / RMA",
                         disabled: !canIssueCreditNote,
                         onClick: openCreditAction,
                       },
@@ -1118,7 +1118,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         },
       },
     ],
-    [activeTenant, isLiveServerConnected, canPostCashReceipt, canIssueCreditNote],
+    [activeTenant, isLiveServerConnected, isAgFarm, canPostCashReceipt, canIssueCreditNote],
   );
 
   const routeColumns = useMemo<ColumnDef<DemoRecurringRoute, unknown>[]>(
@@ -1218,7 +1218,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               data-testid="record-deposit-btn"
             >
               <Landmark size={13} />
-              <span>Deposit (2400)</span>
+              <span>{isAgFarm ? "Customer Deposit" : "Deposit (2400)"}</span>
             </button>
           )}
           {canIssueCreditNote && (
@@ -1232,7 +1232,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
               data-testid="credit-memo-btn"
             >
               <RotateCcw size={13} />
-              <span>Credit / RMA</span>
+              <span>{isAgFarm ? "Credit Memo" : "Credit / RMA"}</span>
             </button>
           )}
           {showServiceTabs && (
@@ -1252,7 +1252,7 @@ export function MoneyInView({ offlineSync }: MoneyInViewProps) {
         </div>
       </div>
 
-      {activeTenantProfile === "ag_farm" && <AgDomainQuickPanel />}
+      {isAgFarm && subtab !== "farm" && <AgDomainQuickPanel />}
 
       <div className="subtabs" role="tablist">
         {showServiceTabs && (

@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Calculator,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Plus,
   Save,
   Tag,
@@ -108,6 +110,18 @@ export function SalesPriceListsDrawer({
   });
 
   const priceLists = useMemo(() => priceListsQuery.data?.price_lists ?? [], [priceListsQuery.data]);
+  const [expandedListId, setExpandedListId] = useState<string | null>(null);
+  const itemById = useMemo(() => {
+    const map = new Map<string, ItemRecord>();
+    for (const it of items) {
+      map.set(it.id, it.data);
+      if (it.data.id) map.set(it.data.id, it.data);
+      if (it.data.sku) map.set(it.data.sku, it.data);
+    }
+    return map;
+  }, [items]);
+  const toggleExpandedList = (id: string) =>
+    setExpandedListId((prev) => (prev === id ? null : id));
 
   // Editor state
   const [editingMode, setEditingMode] = useState(false);
@@ -431,7 +445,7 @@ export function SalesPriceListsDrawer({
                       className="input mono num"
                       value={lookupProposedPrice}
                       onChange={(e) => setLookupProposedPrice(e.target.value)}
-                      placeholder="Test a custom quote price"
+                      placeholder="e.g. 540.00"
                     />
                   </div>
                 </div>
@@ -965,48 +979,266 @@ export function SalesPriceListsDrawer({
                       </tr>
                     </thead>
                     <tbody>
-                      {priceLists.map((pl) => (
-                        <tr key={pl.id} style={{ cursor: "default" }}>
-                          <td>
-                            <div style={{ fontWeight: 650 }}>{pl.name}</div>
-                            <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-                              {pl.id}
-                            </div>
-                          </td>
-                          <td className="mono">{pl.currency}</td>
-                          <td className="mono date-cell" style={{ fontSize: "var(--text-xs)" }}>
-                            {pl.valid_from || "Always"} → {pl.valid_to || "Open"}
-                          </td>
-                          <td className="align-right mono num">{Object.keys(pl.entries ?? {}).length}</td>
-                          <td className="align-right mono num">{(pl.discount_rules ?? []).length}</td>
-                          <td className="r">
-                            <RowActionMenu
-                              primary={
-                                canManagePriceLists
-                                  ? {
-                                      label: "Edit",
-                                      onClick: () => openEditPriceList(pl),
-                                    }
-                                  : {
-                                      label: "Test in Lookup",
-                                      onClick: () => setLookupPriceListId(pl.id),
-                                    }
-                              }
-                              overflow={
-                                canManagePriceLists
-                                  ? [
-                                      {
-                                        label: "Test in Lookup",
-                                        onClick: () => setLookupPriceListId(pl.id),
-                                      },
-                                    ]
-                                  : []
-                              }
-                              menuLabel={`Actions for price list ${pl.name}`}
-                            />
-                          </td>
-                        </tr>
-                      ))}
+                      {priceLists.map((pl) => {
+                        const isExpanded = expandedListId === pl.id;
+                        const sheetEntries = Object.values(pl.entries ?? {}).sort((a, b) =>
+                          a.part_id.localeCompare(b.part_id),
+                        );
+                        const sheetRules = pl.discount_rules ?? [];
+                        return (
+                          <React.Fragment key={pl.id}>
+                            <tr
+                              style={{ cursor: "pointer" }}
+                              onClick={() => toggleExpandedList(pl.id)}
+                            >
+                              <td>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  {isExpanded ? (
+                                    <ChevronDown size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                                  ) : (
+                                    <ChevronRight size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                                  )}
+                                  <div>
+                                    <div style={{ fontWeight: 650 }}>{pl.name}</div>
+                                    <div className="mono" style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                                      {pl.id}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="mono">{pl.currency}</td>
+                              <td className="mono date-cell" style={{ fontSize: "var(--text-xs)" }}>
+                                {pl.valid_from || "Always"} → {pl.valid_to || "Open"}
+                              </td>
+                              <td className="align-right mono num">{sheetEntries.length}</td>
+                              <td className="align-right mono num">{sheetRules.length}</td>
+                              <td className="r">
+                                <RowActionMenu
+                                  primary={{
+                                    label: isExpanded ? "Hide" : "View",
+                                    testId: `price-list-view-${pl.id}`,
+                                    onClick: () => toggleExpandedList(pl.id),
+                                  }}
+                                  secondary={
+                                    canManagePriceLists
+                                      ? {
+                                          label: "Edit",
+                                          testId: `price-list-edit-${pl.id}`,
+                                          onClick: () => openEditPriceList(pl),
+                                        }
+                                      : {
+                                          label: "Test in Lookup",
+                                          onClick: () => setLookupPriceListId(pl.id),
+                                        }
+                                  }
+                                  overflow={
+                                    canManagePriceLists
+                                      ? [
+                                          {
+                                            label: "Test in Lookup",
+                                            onClick: () => setLookupPriceListId(pl.id),
+                                          },
+                                        ]
+                                      : []
+                                  }
+                                  menuLabel={`Actions for price list ${pl.name}`}
+                                />
+                              </td>
+                            </tr>
+                            {isExpanded && (
+                              <tr
+                                key={`${pl.id}-sheet`}
+                                data-testid={`price-list-sheet-${pl.id}`}
+                                style={{ cursor: "default", background: "var(--bg-subtle, var(--bg-panel))" }}
+                              >
+                                <td colSpan={6} style={{ padding: "12px 14px" }}>
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        flexWrap: "wrap",
+                                        gap: 8,
+                                      }}
+                                    >
+                                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                        <span style={{ fontWeight: 650, fontSize: "var(--text-sm)" }}>
+                                          {pl.name}
+                                        </span>
+                                        <span className="badge badge-neutral mono">{pl.id}</span>
+                                        <span className="badge badge-teal mono">{pl.currency}</span>
+                                        {!canManagePriceLists && (
+                                          <span className="badge badge-neutral">Read-only</span>
+                                        )}
+                                      </div>
+                                      <span className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                        Valid {pl.valid_from || "Always"} → {pl.valid_to || "Open"}
+                                      </span>
+                                    </div>
+
+                                    <div>
+                                      <div className="kpi-label" style={{ marginBottom: 6 }}>
+                                        Part Prices, Volume Breaks &amp; Margin Caps ({sheetEntries.length})
+                                      </div>
+                                      {sheetEntries.length === 0 ? (
+                                        <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                          No part prices configured on this price list.
+                                        </div>
+                                      ) : (
+                                        <div className="table-wrap">
+                                          <table className="data-table">
+                                            <thead>
+                                              <tr>
+                                                <th>Part</th>
+                                                <th className="align-right">Base Price</th>
+                                                <th>Volume Breaks</th>
+                                                <th className="align-right">Max Disc %</th>
+                                                <th className="align-right">Min Floor</th>
+                                                <th className="align-right">Lookup</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody>
+                                              {sheetEntries.map((entry) => {
+                                                const catalogItem = itemById.get(entry.part_id);
+                                                const desc = entry.description || catalogItem?.name || "";
+                                                const basePrice = parseDecimal(entry.base_unit_price);
+                                                const maxDiscPct = Math.min(
+                                                  100,
+                                                  Math.max(0, parseDecimal(entry.max_discount_pct ?? 0)),
+                                                );
+                                                const minFloor = basePrice * (1 - maxDiscPct / 100);
+                                                const sortedTiers = [...(entry.volume_tiers ?? [])].sort(
+                                                  (a, b) => parseDecimal(a.min_qty) - parseDecimal(b.min_qty),
+                                                );
+                                                return (
+                                                  <tr key={entry.part_id} style={{ cursor: "default" }}>
+                                                    <td>
+                                                      <div className="mono" style={{ fontWeight: 600 }}>
+                                                        {entry.part_id}
+                                                      </div>
+                                                      {desc && (
+                                                        <div
+                                                          className="cell-muted"
+                                                          style={{ fontSize: "var(--text-xs)" }}
+                                                        >
+                                                          {desc}
+                                                        </div>
+                                                      )}
+                                                    </td>
+                                                    <td className="align-right mono num">
+                                                      {formatMoney(basePrice, pl.currency)}
+                                                      {entry.unit ? (
+                                                        <span className="cell-muted">/{entry.unit}</span>
+                                                      ) : null}
+                                                    </td>
+                                                    <td>
+                                                      {sortedTiers.length > 0 ? (
+                                                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                                          {sortedTiers.map((tier, tidx) => (
+                                                            <span
+                                                              key={`${entry.part_id}-tier-${tidx}`}
+                                                              className="badge badge-neutral mono"
+                                                            >
+                                                              {String(tier.min_qty)}+ →{" "}
+                                                              {formatMoney(tier.unit_price, pl.currency)}
+                                                            </span>
+                                                          ))}
+                                                        </div>
+                                                      ) : (
+                                                        <span className="cell-muted">—</span>
+                                                      )}
+                                                    </td>
+                                                    <td className="align-right mono num">
+                                                      {entry.max_discount_pct !== undefined &&
+                                                      entry.max_discount_pct !== null
+                                                        ? `${maxDiscPct.toFixed(1)}%`
+                                                        : "—"}
+                                                    </td>
+                                                    <td className="align-right mono num">
+                                                      {formatMoney(minFloor, pl.currency)}
+                                                    </td>
+                                                    <td className="r">
+                                                      <button
+                                                        type="button"
+                                                        className="row-act-btn"
+                                                        onClick={() => {
+                                                          setLookupPriceListId(pl.id);
+                                                          setLookupPartId(entry.part_id);
+                                                        }}
+                                                      >
+                                                        Test
+                                                      </button>
+                                                    </td>
+                                                  </tr>
+                                                );
+                                              })}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <div>
+                                      <div className="kpi-label" style={{ marginBottom: 6 }}>
+                                        Discount Rules ({sheetRules.length})
+                                      </div>
+                                      {sheetRules.length === 0 ? (
+                                        <div className="cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                          No customer-tier discount rules configured on this price list.
+                                        </div>
+                                      ) : (
+                                        <div className="table-wrap">
+                                          <table className="data-table">
+                                            <thead>
+                                              <tr>
+                                                <th>Rule</th>
+                                                <th>Customer Tier</th>
+                                                <th>Part</th>
+                                                <th className="align-right">Min Qty</th>
+                                                <th className="align-right">Discount</th>
+                                                <th>Validity</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody>
+                                              {sheetRules.map((rule, ridx) => (
+                                                <tr key={`${pl.id}-rule-${ridx}`} style={{ cursor: "default" }}>
+                                                  <td style={{ fontWeight: 550 }}>{rule.name}</td>
+                                                  <td>
+                                                    {rule.customer_tier
+                                                      ? normalizeCustomerTierOption(rule.customer_tier)
+                                                      : "All Tiers"}
+                                                  </td>
+                                                  <td className="mono">{rule.part_id || "All Parts"}</td>
+                                                  <td className="align-right mono num">
+                                                    {rule.min_qty !== undefined &&
+                                                    rule.min_qty !== null &&
+                                                    String(rule.min_qty).trim() !== ""
+                                                      ? String(rule.min_qty)
+                                                      : "Any"}
+                                                  </td>
+                                                  <td className="align-right mono num">
+                                                    -{parseDecimal(rule.discount_pct).toFixed(1)}%
+                                                  </td>
+                                                  <td className="mono cell-muted" style={{ fontSize: "var(--text-xs)" }}>
+                                                    {rule.valid_from || rule.valid_to
+                                                      ? `${rule.valid_from || "Always"} → ${rule.valid_to || "Open"}`
+                                                      : "List default"}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

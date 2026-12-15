@@ -8,7 +8,6 @@ import {
   FileUp,
   ListTree,
   LogIn,
-  MoreHorizontal,
   Printer,
   Receipt,
   RefreshCw,
@@ -396,15 +395,17 @@ export function BooksOverviewView({ offlineQueuedCount }: BooksOverviewViewProps
                 <div className="topbar-menu-wrap" ref={moreMenuRef}>
                   <button
                     type="button"
-                    className="btn btn-icon"
-                    aria-label="More workspace actions"
+                    className="btn"
                     aria-haspopup="menu"
                     aria-expanded={moreMenuOpen}
                     title="Setup, import & backup"
                     onClick={() => setMoreMenuOpen((v) => !v)}
                     data-testid="books-overview-more-btn"
                   >
-                    <MoreHorizontal size={15} />
+                    <span>{canEditBooks ? "Setup & import" : "Backup"}</span>
+                    <span aria-hidden="true" style={{ fontSize: 10, lineHeight: 1 }}>
+                      ▾
+                    </span>
                   </button>
                   {moreMenuOpen && (
                     <div

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -39,10 +39,17 @@ import {
   requiresServerCadConversion,
 } from "../../components/BomcadViewer3D";
 import { DrawerModal } from "../../components/DrawerModal";
-import { isHanaSandboxTenant } from "../../data/hanaSandboxData";
 import { formatEnumLabel, formatPdmState, formatStatusLabel } from "../../lib/enumLabels";
-import { formatMoney, formatSignedMoney, parseDecimal, todayIsoDate, triggerBlobDownload } from "../../lib/format";
+import {
+  arrayBufferToBase64,
+  formatMoney,
+  formatSignedMoney,
+  parseDecimal,
+  todayIsoDate,
+  triggerBlobDownload,
+} from "../../lib/format";
 import { emitNavHints } from "../../lib/navHints";
+import { useShowSapCodes } from "../../lib/preferences";
 import { useAppState, useCapabilities } from "../../state/AppStateContext";
 import type {
   CapabilityMap,
@@ -59,6 +66,8 @@ import type {
   TenantMemberDto,
 } from "../../types/domain";
 import { DrawingViewerModal } from "./DrawingViewerModal";
+
+const ECO_ARTIFACT_FILE_ACCEPT = ".step,.stp,.3mf,.glb,.gltf,.stl,.obj,.pdf";
 
 interface EcoShortComponentDto {
   part_id: string;
@@ -596,16 +605,13 @@ export function EcoDetailDrawer({
     activeRoles,
     activeTenant,
     activeTenantObj,
-    hanaMeta,
-    isLiveServerConnected,
     liveAuthenticated,
     theme,
     navigate,
-    setSelectedPartId,
     pushToast,
     reportApiError,
   } = useAppState();
-  const showSapCodes = isLiveServerConnected ? hanaMeta.active : isHanaSandboxTenant(activeTenant);
+  const [showSapCodes] = useShowSapCodes();
   const activeCompany = activeTenantObj?.companies?.[0] ?? "US01";
   const canEditEng = caps.can_edit_engineering_master;
   const canReviewEco = caps.can_review_eco || caps.can_approve_eco;
@@ -715,6 +721,17 @@ export function EcoDetailDrawer({
     initialCompareLayout?: "overlay" | "side_by_side";
   } | null>(null);
 
+  // Inline revised 3D CAD / 2D PDF artifact uploader inside the ECO drawer
+  const inlineUploadPanelRef = useRef<HTMLFormElement | null>(null);
+  const inlineUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [showInlineUpload, setShowInlineUpload] = useState(false);
+  const [inlineUploadFile, setInlineUploadFile] = useState<File | null>(null);
+  const [inlineUploadRev, setInlineUploadRev] = useState("");
+  const [inlineUploadDocNumber, setInlineUploadDocNumber] = useState("");
+  const [inlineUploadDocTouched, setInlineUploadDocTouched] = useState(false);
+  const [inlineUploadSetAfterFile, setInlineUploadSetAfterFile] = useState(true);
+  const [showSubmitMissingConfirm, setShowSubmitMissingConfirm] = useState(false);
+
   // Action states
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [sodOverrideContext, setSodOverrideContext] = useState<
@@ -790,6 +807,13 @@ export function EcoDetailDrawer({
     setCadBeforeFileId("");
     setCadAfterFileId("");
     setDrawingModalState(null);
+    setShowInlineUpload(false);
+    setInlineUploadFile(null);
+    setInlineUploadRev("");
+    setInlineUploadDocNumber("");
+    setInlineUploadDocTouched(false);
+    setInlineUploadSetAfterFile(true);
+    setShowSubmitMissingConfirm(false);
   }, [ecoId]);
 
   // Pre-select direct-build open work orders when detail loads
@@ -942,8 +966,13 @@ export function EcoDetailDrawer({
     }
   };
 
-  const handleSubmitForReview = async () => {
+  const handleSubmitForReview = async (confirmWithMissing = false) => {
     if (!eco) return;
+    if (!confirmWithMissing && hasMissingArtifacts) {
+      setShowSubmitMissingConfirm(true);
+      return;
+    }
+    setShowSubmitMissingConfirm(false);
     setBusyAction("submit");
     try {
       const res = await bomcadApi.submitEco(activeTenant, eco.eco_id, {
@@ -1413,6 +1442,10 @@ export function EcoDetailDrawer({
     }
     return { missingArtifactReasonMap: reasonMap, extraArtifactReasons: extras };
   }, [approvalProgress]);
+  const hasMissingArtifacts =
+    missingArtifacts.length > 0 ||
+    missingArtifactReasonMap.size > 0 ||
+    extraArtifactReasons.length > 0;
   const fitGateFailures: Array<Record<string, unknown>> = Array.isArray(detail?.fit_gate_failures)
     ? (detail.fit_gate_failures as Array<Record<string, unknown>>)
     : Array.isArray(approvalProgress.fit_gate_failures)
@@ -1492,21 +1525,106 @@ export function EcoDetailDrawer({
     : [];
   const statusLower = String(eco?.status ?? "draft").toLowerCase();
   const canEditDraft = canEditEng && (statusLower === "draft" || statusLower === "changes_requested");
+  const canUploadArtifact =
+    !caps.is_agent &&
+    (canEditEng || caps.can_manage_quality || caps.is_admin) &&
+    (statusLower === "draft" || statusLower === "changes_requested" || statusLower === "in_review");
   const canLinkJira = canEditDraft || canEditEng || caps.can_write_draft;
   const canPushToWorkOrders =
     canPushWoCap && (statusLower === "approved" || statusLower === "implemented");
 
-  const handleJumpToPdmUpload = () => {
-    if (!eco) return;
-    setSelectedPartId(eco.part_id);
-    emitNavHints({
-      "bomcad.parts.focusPdm": "1",
-      "bomcad.pdm.openUpload": "1",
-      "bomcad.pdm.uploadPartId": eco.part_id,
-      "bomcad.pdm.uploadRev": eco.to_rev || "B",
-    });
-    onClose();
-    navigate("eng.parts");
+  const openInlineArtifactUpload = (preferredKind?: "cad" | "drawing") => {
+    if (!eco || !canUploadArtifact) return;
+    setShowSubmitMissingConfirm(false);
+    setShowInlineUpload(true);
+    setInlineUploadRev((prev) => prev.trim() || eco.to_rev || "B");
+    if (!inlineUploadDocTouched) {
+      const prefix = preferredKind === "drawing" ? "DRW" : "CAD";
+      setInlineUploadDocNumber(`${prefix}-${eco.part_id}`);
+    }
+    window.setTimeout(() => {
+      const panel = inlineUploadPanelRef.current;
+      if (panel && typeof panel.scrollIntoView === "function") {
+        panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      inlineUploadInputRef.current?.focus();
+    }, 0);
+  };
+
+  const handleInlineArtifactFileChange = (file: File | null) => {
+    setInlineUploadFile(file);
+    if (!file || !eco) return;
+    const lower = file.name.toLowerCase();
+    const isPdf = lower.endsWith(".pdf") || (file.type || "").toLowerCase().includes("pdf");
+    if (!inlineUploadDocTouched) {
+      setInlineUploadDocNumber(`${isPdf ? "DRW" : "CAD"}-${eco.part_id}`);
+    }
+  };
+
+  const handleInlineArtifactUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!eco || !canUploadArtifact) return;
+    if (!inlineUploadFile) {
+      pushToast({ tone: "warn", title: "Choose a 3D CAD model or 2D drawing PDF to upload" });
+      return;
+    }
+    const lower = inlineUploadFile.name.toLowerCase();
+    const isPdf =
+      lower.endsWith(".pdf") || (inlineUploadFile.type || "").toLowerCase().includes("pdf");
+    const isCad =
+      !isPdf &&
+      (isLocalDirectCadFormat(inlineUploadFile.name) ||
+        requiresServerCadConversion(inlineUploadFile.name));
+    const targetRev = inlineUploadRev.trim() || eco.to_rev || "B";
+    setBusyAction("upload-artifact");
+    try {
+      const buf = await inlineUploadFile.arrayBuffer();
+      const uploaded = await bomcadApi.uploadFile(activeTenant, {
+        company: activeCompany,
+        filename: inlineUploadFile.name,
+        mime_type:
+          inlineUploadFile.type || (isPdf ? "application/pdf" : "application/octet-stream"),
+        content_base64: arrayBufferToBase64(buf),
+        linked_entity_kind: isPdf ? "drawing" : "cad_model",
+        linked_entity_id: eco.part_id,
+        doc_number: inlineUploadDocNumber.trim() || undefined,
+        revision: targetRev,
+        pdm_state: "in_work",
+        eco_id: eco.eco_id,
+      });
+
+      let attachedAsAfterFile = false;
+      if (isCad && canEditDraft && inlineUploadSetAfterFile) {
+        await bomcadApi.patchEco(activeTenant, eco.eco_id, {
+          company: activeCompany,
+          after_file_id: uploaded.file_id,
+        });
+        attachedAsAfterFile = true;
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tenant-files", activeTenant] }),
+        refreshEco(),
+      ]);
+
+      setInlineUploadFile(null);
+      setInlineUploadDocTouched(false);
+      setShowInlineUpload(false);
+      if (inlineUploadInputRef.current) {
+        inlineUploadInputRef.current.value = "";
+      }
+      pushToast({
+        tone: "ok",
+        title: `Uploaded ${uploaded.filename} to ${eco.eco_id}`,
+        detail: `${eco.part_id} · Rev ${targetRev}${
+          attachedAsAfterFile ? " · set as ECO After File" : ""
+        }.`,
+      });
+    } catch (err) {
+      reportApiError(`Upload artifact to ${eco.eco_id}`, err);
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const matchesAnyWorkflowStage = useMemo(() => {
@@ -2259,6 +2377,92 @@ export function EcoDetailDrawer({
             )}
           </div>
 
+          {/* Missing Artifacts Confirmation before Submit for Review */}
+          {showSubmitMissingConfirm &&
+            hasMissingArtifacts &&
+            (statusLower === "draft" || statusLower === "changes_requested") && (
+              <div
+                className="banner banner-warn"
+                data-testid="eco-submit-missing-artifacts-confirm"
+                style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
+                  <AlertTriangle size={15} style={{ color: "var(--status-orange)", flexShrink: 0 }} />
+                  <span>Required Artifacts Still Missing</span>
+                </div>
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                  Submitting now will route {eco.eco_id} into CCB review, but approval stays blocked until the missing artifacts below are attached:
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                  {missingArtifacts.map((art) => (
+                    <span key={`submit-warn-${art}`} className="badge badge-red">
+                      {formatArtifactLabel(art)}
+                    </span>
+                  ))}
+                </div>
+                {(missingArtifactReasonMap.size > 0 || extraArtifactReasons.length > 0) && (
+                  <div
+                    style={{
+                      fontSize: "var(--text-xs)",
+                      color: "var(--text-primary)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 2,
+                    }}
+                  >
+                    {missingArtifacts.map((art) => {
+                      const reason = missingArtifactReasonMap.get(art.trim().toLowerCase());
+                      if (!reason) return null;
+                      return (
+                        <div key={`submit-reason-${art}`}>
+                          <strong>{formatArtifactLabel(art)}:</strong> {reason}
+                        </div>
+                      );
+                    })}
+                    {extraArtifactReasons.map((reason, idx) => (
+                      <div key={`submit-extra-reason-${idx}`}>{reason}</div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {canUploadArtifact && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      data-testid="eco-submit-upload-first-btn"
+                      onClick={() =>
+                        openInlineArtifactUpload(
+                          missingArtifacts.some((a) => a.toLowerCase().includes("drawing"))
+                            ? "drawing"
+                            : "cad",
+                        )
+                      }
+                    >
+                      <Upload size={12} />
+                      <span>Upload Artifact First</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busyAction !== null}
+                    data-testid="eco-submit-confirm-anyway-btn"
+                    onClick={() => void handleSubmitForReview(true)}
+                  >
+                    <Send size={12} />
+                    <span>{busyAction === "submit" ? "Submitting…" : "Submit Anyway"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setShowSubmitMissingConfirm(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
           {/* Explicit Single-Owner Admin Override Callout */}
           {sodOverrideContext && (
             <div
@@ -3009,9 +3213,38 @@ export function EcoDetailDrawer({
               data-testid="eco-approval-gates-banner"
               style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
-                <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
-                <span>Requirements Blocking Approval</span>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  width: "100%",
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650 }}>
+                  <ShieldAlert size={15} style={{ color: "var(--status-red)", flexShrink: 0 }} />
+                  <span>Requirements Blocking Approval</span>
+                </div>
+                {canUploadArtifact && hasMissingArtifacts && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 9px", fontSize: "var(--text-xs)" }}
+                    data-testid="eco-banner-upload-artifact-btn"
+                    onClick={() =>
+                      openInlineArtifactUpload(
+                        missingArtifacts.some((a) => a.toLowerCase().includes("drawing"))
+                          ? "drawing"
+                          : "cad",
+                      )
+                    }
+                  >
+                    <Upload size={12} />
+                    <span>Upload artifact</span>
+                  </button>
+                )}
               </div>
               {(missingArtifacts.length > 0 ||
                 missingArtifactReasonMap.size > 0 ||
@@ -3431,16 +3664,18 @@ export function EcoDetailDrawer({
                 <span className="badge badge-neutral mono">
                   {ecoDrawingFiles.length} 2D drawing{ecoDrawingFiles.length === 1 ? "" : "s"}
                 </span>
-                {canEditDraft && (
+                {canUploadArtifact && (
                   <button
                     type="button"
-                    className="btn"
+                    className={`btn${showInlineUpload ? " btn-primary" : ""}`}
                     style={{ padding: "3px 8px", fontSize: "var(--text-xs)" }}
-                    onClick={handleJumpToPdmUpload}
+                    onClick={() =>
+                      showInlineUpload ? setShowInlineUpload(false) : openInlineArtifactUpload()
+                    }
                     data-testid="eco-upload-revise-file-btn"
                   >
                     <Upload size={12} />
-                    <span>Upload / Revise File</span>
+                    <span>{showInlineUpload ? "Hide Uploader" : "Upload Revised File"}</span>
                   </button>
                 )}
                 {ecoDrawingFiles.length > 0 && (
@@ -3468,6 +3703,147 @@ export function EcoDetailDrawer({
               </div>
             </div>
             <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {/* Inline Revised 3D CAD & 2D Drawing Uploader (Draft, Changes Requested, and In Review) */}
+              {canUploadArtifact && showInlineUpload && (
+                <form
+                  ref={inlineUploadPanelRef}
+                  onSubmit={(e) => void handleInlineArtifactUpload(e)}
+                  data-testid="eco-inline-upload-panel"
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-strong)",
+                    background: "var(--bg-panel)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <Upload size={13} style={{ color: "var(--accent)" }} />
+                      <strong style={{ fontSize: "var(--text-xs)" }}>
+                        Upload Revised 3D CAD or 2D Drawing PDF
+                      </strong>
+                      <span className="badge badge-neutral mono">{eco.part_id}</span>
+                      <span className="badge badge-teal mono">{eco.eco_id}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={() => setShowInlineUpload(false)}
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "minmax(0, 1.8fr) minmax(0, 1fr) 90px",
+                      gap: 8,
+                    }}
+                  >
+                    <label className="form-field">
+                      <span>File (.step, .stp, .3mf, .glb, .gltf, .stl, .obj, .pdf)</span>
+                      <input
+                        ref={inlineUploadInputRef}
+                        type="file"
+                        className="input"
+                        accept={ECO_ARTIFACT_FILE_ACCEPT}
+                        data-testid="eco-inline-upload-file-input"
+                        onChange={(e) =>
+                          handleInlineArtifactFileChange(e.target.files?.[0] ?? null)
+                        }
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>Document Number</span>
+                      <input
+                        className="input mono"
+                        placeholder={`DRW-${eco.part_id}`}
+                        value={inlineUploadDocNumber}
+                        data-testid="eco-inline-upload-doc-input"
+                        onChange={(e) => {
+                          setInlineUploadDocTouched(true);
+                          setInlineUploadDocNumber(e.target.value);
+                        }}
+                      />
+                    </label>
+                    <label className="form-field">
+                      <span>Revision</span>
+                      <input
+                        className="input mono"
+                        placeholder={eco.to_rev || "B"}
+                        value={inlineUploadRev}
+                        data-testid="eco-inline-upload-rev-input"
+                        onChange={(e) => setInlineUploadRev(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  {canEditDraft &&
+                    inlineUploadFile &&
+                    !(
+                      inlineUploadFile.name.toLowerCase().endsWith(".pdf") ||
+                      (inlineUploadFile.type || "").toLowerCase().includes("pdf")
+                    ) && (
+                      <label
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: "var(--text-xs)",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={inlineUploadSetAfterFile}
+                          onChange={(e) => setInlineUploadSetAfterFile(e.target.checked)}
+                          data-testid="eco-inline-upload-set-after-checkbox"
+                        />
+                        <span>Also attach this 3D CAD file as the ECO After File</span>
+                      </label>
+                    )}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
+                      Enters the PDM vault as In work linked to {eco.part_id} (Rev{" "}
+                      {inlineUploadRev.trim() || eco.to_rev || "B"}) and {eco.eco_id}.
+                    </span>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      style={{ padding: "4px 10px", fontSize: "var(--text-xs)" }}
+                      disabled={!inlineUploadFile || busyAction !== null}
+                      data-testid="eco-inline-upload-submit-btn"
+                    >
+                      <Upload size={12} />
+                      <span>
+                        {busyAction === "upload-artifact"
+                          ? "Uploading…"
+                          : "Upload & Attach to ECO"}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {/* 3D CAD Revision Preview / Side-by-Side Compare */}
               {ecoCadFiles.length === 0 ? (
                 <div
@@ -3480,13 +3856,29 @@ export function EcoDetailDrawer({
                     color: "var(--text-secondary)",
                     display: "flex",
                     alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
                     gap: 8,
                   }}
                 >
-                  <Box size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                  <span>
-                    No 3D CAD model files linked to <strong className="mono">{eco.part_id}</strong> or affected parts yet.
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Box size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    <span>
+                      No 3D CAD model files linked to <strong className="mono">{eco.part_id}</strong> or affected parts yet.
+                    </span>
                   </span>
+                  {canUploadArtifact && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
+                      onClick={() => openInlineArtifactUpload("cad")}
+                      data-testid="eco-cad-empty-upload-btn"
+                    >
+                      <Upload size={11} />
+                      <span>Upload 3D CAD</span>
+                    </button>
+                  )}
                 </div>
               ) : ecoCadFiles.length >= 2 && selectedBeforeCad && selectedAfterCad ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -3807,16 +4199,16 @@ export function EcoDetailDrawer({
                     <span>
                       No 2D drawing PDFs linked to {eco.part_id} or affected parts yet.
                     </span>
-                    {canEditDraft && (
+                    {canUploadArtifact && (
                       <button
                         type="button"
                         className="btn"
                         style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                        onClick={handleJumpToPdmUpload}
+                        onClick={() => openInlineArtifactUpload("drawing")}
                         data-testid="eco-drawing-upload-revise-btn"
                       >
                         <Upload size={11} />
-                        <span>Upload / Revise File</span>
+                        <span>Upload 2D PDF</span>
                       </button>
                     )}
                   </div>
@@ -3930,7 +4322,7 @@ export function EcoDetailDrawer({
                               </div>
                             );
                           })}
-                          {canEditDraft && !hasLinkedRevDrawing && (
+                          {canUploadArtifact && !hasLinkedRevDrawing && (
                             <div
                               data-testid="eco-drawing-revise-hint"
                               style={{
@@ -3944,17 +4336,17 @@ export function EcoDetailDrawer({
                               }}
                             >
                               <span>
-                                Upload revised 2D PDF for Rev {eco.to_rev} in Drawings &amp; Vault (2D drawings attach independently of the 3D CAD After File).
+                                Upload a revised 2D PDF for Rev {eco.to_rev} directly in this ECO (2D drawings attach independently of the 3D CAD After File).
                               </span>
                               <button
                                 type="button"
                                 className="btn"
                                 style={{ padding: "2px 8px", fontSize: "var(--text-xs)" }}
-                                onClick={handleJumpToPdmUpload}
+                                onClick={() => openInlineArtifactUpload("drawing")}
                                 data-testid="eco-drawing-upload-revise-btn"
                               >
                                 <Upload size={11} />
-                                <span>Upload / Revise File</span>
+                                <span>Upload 2D PDF</span>
                               </button>
                             </div>
                           )}

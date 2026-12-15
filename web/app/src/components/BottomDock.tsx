@@ -9,6 +9,7 @@ import { useState } from "react";
 import { Check, ChevronDown, ChevronUp, CloudOff, Copy, Download, Terminal, Upload } from "lucide-react";
 import { bomcadApi } from "../api/client";
 import { triggerBlobDownload } from "../lib/format";
+import { useShowDeveloperBar } from "../lib/preferences";
 import { getProfileConfig } from "../lib/profiles";
 import { useAppState, useCapabilities } from "../state/AppStateContext";
 import type { StreamStatus } from "../api/sse";
@@ -42,6 +43,7 @@ export function BottomDock({
     reportApiError,
   } = useAppState();
   const caps = useCapabilities();
+  const [showDeveloperBar] = useShowDeveloperBar();
 
   const [devExpanded, setDevExpanded] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -56,7 +58,7 @@ export function BottomDock({
   });
 
   const isBooksCalm = profileConfig.isCalmBooksFirst && !showAllWorkspaces;
-  const showDevelopers = caps.can_manage_agents && !isBooksCalm;
+  const showDevelopers = caps.can_manage_agents && !isBooksCalm && showDeveloperBar;
   const queuedCount = offlineSync.queued.length;
   const companyLabel = activeTenantObj?.legal_name || activeTenant || "Workspace";
   const deepLink = `bomcad://${activeTenant}/${area}/${destination.split(".")[1] ?? destination}`;

@@ -1790,12 +1790,19 @@ export function SalesCpqView() {
   const [autoOpenEscalationCreate, setAutoOpenEscalationCreate] = useState(false);
   const [initialEscalationDept, setInitialEscalationDept] = useState<string | null>(null);
   const escFormRef = useRef<HTMLFormElement | null>(null);
-  const openNewEscalationInHub = useCallback((dept?: string | null) => {
-    setInitialEscalationDept(dept ?? null);
-    setAutoOpenEscalationCreate(true);
-    setOrderDrawerOpen(false);
-    setSubtab("escalations");
+  const selectSubtab = useCallback((next: SalesSubtab) => {
+    setSubtab(next);
+    emitNavHints({ "bomcad.sales.tab": next });
   }, []);
+  const openNewEscalationInHub = useCallback(
+    (dept?: string | null) => {
+      setInitialEscalationDept(dept ?? null);
+      setAutoOpenEscalationCreate(true);
+      setOrderDrawerOpen(false);
+      selectSubtab("escalations");
+    },
+    [selectSubtab],
+  );
 
   // Staged Approval Banner (VKM3 / PricingApproval 202 Accepted), MTO WO Banner & Request Engineering ECO Drawer
   const [stagedApprovalBanner, setStagedApprovalBanner] = useState<{
@@ -2556,6 +2563,13 @@ export function SalesCpqView() {
     () => allHubEscalations.filter((t) => t.status !== "resolved" && t.status !== "closed").length,
     [allHubEscalations],
   );
+  const overdueEscalationsCount = useMemo(() => {
+    const raw = openEscalationsBadgeQuery.data as Record<string, unknown> | undefined;
+    if (typeof raw?.overdue_count === "number") return raw.overdue_count;
+    return allHubEscalations.filter(
+      (t) => t.status !== "resolved" && t.status !== "closed" && Boolean(t.is_overdue),
+    ).length;
+  }, [openEscalationsBadgeQuery.data, allHubEscalations]);
   const openHubEscCountByOrder = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of allHubEscalations) {
@@ -5739,106 +5753,149 @@ export function SalesCpqView() {
   // ==========================================================================
   return (
     <>
-      <div className="page-header">
-        <div className="page-header-left">
-          <h1 className="page-title">Sales Orders</h1>
-        </div>
-        <div className="page-actions">
-          <div className="inline-metric">
-            <span>Open backlog ({orderKpis.openCount})</span>
-            <strong className="num">
-              {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
-            </strong>
-            {orderKpis.blockedCount > 0 && (
-              <span style={{ color: "var(--err-ink)" }}>
-                · {orderKpis.blockedCount} blocked
-              </span>
+      {subtab === "escalations" ? (
+        <div className="page-header" data-testid="escalations-page-header">
+          <div
+            className="page-header-left"
+            style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
+          >
+            <h1 className="page-title">Escalations</h1>
+            <p
+              style={{
+                margin: 0,
+                fontSize: "var(--fs-sm, 12.5px)",
+                color: "var(--ink-secondary, var(--text-muted))",
+              }}
+            >
+              Cross-department holds, exceptions, and approval requests
+            </p>
+          </div>
+          <div className="page-actions">
+            <div className="inline-metric" data-testid="escalations-open-metric">
+              <span>Open escalations</span>
+              <strong className="num">{openEscalationsCount}</strong>
+              {overdueEscalationsCount > 0 && (
+                <span style={{ color: "var(--err-ink)" }}>
+                  · {overdueEscalationsCount} overdue
+                </span>
+              )}
+            </div>
+            {canLogEscalation && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-testid="escalations-header-new-btn"
+                disabled={!isLiveServerConnected}
+                onClick={() => openNewEscalationInHub(null)}
+              >
+                <Plus size={14} />
+                <span>New Escalation</span>
+              </button>
             )}
           </div>
+        </div>
+      ) : (
+        <div className="page-header">
+          <div className="page-header-left">
+            <h1 className="page-title">Sales Orders</h1>
+          </div>
+          <div className="page-actions">
+            <div className="inline-metric">
+              <span>Open backlog ({orderKpis.openCount})</span>
+              <strong className="num">
+                {formatMoney(orderKpis.openValue, orderKpis.primaryCurrency)}
+              </strong>
+              {orderKpis.blockedCount > 0 && (
+                <span style={{ color: "var(--err-ink)" }}>
+                  · {orderKpis.blockedCount} blocked
+                </span>
+              )}
+            </div>
 
-          {subtab === "quotes" && quoteMode === "cnc" && (
-            <>
-              {isLiveServerConnected && (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="evaluate-quote-matrix-btn"
-                    disabled={evaluatingMatrix}
-                    onClick={() => void handleEvaluateLiveMatrix()}
-                  >
-                    <Calculator size={13} />
-                    <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
-                  </button>
-                  {caps.can_write_sales && (
+            {subtab === "quotes" && quoteMode === "cnc" && (
+              <>
+                {isLiveServerConnected && (
+                  <>
                     <button
                       type="button"
                       className="btn"
-                      data-testid="save-quote-btn"
-                      disabled={savingQuote}
-                      onClick={() => void handleSaveCncQuote()}
+                      data-testid="evaluate-quote-matrix-btn"
+                      disabled={evaluatingMatrix}
+                      onClick={() => void handleEvaluateLiveMatrix()}
                     >
-                      <Save size={13} />
-                      <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
+                      <Calculator size={13} />
+                      <span>{evaluatingMatrix ? "Evaluating…" : "Evaluate Matrix"}</span>
                     </button>
-                  )}
-                </>
-              )}
-              <button
-                type="button"
-                className="btn"
-                data-testid="download-quote-pdf-btn"
-                onClick={() => void handleDownloadCncQuotePdf()}
-              >
-                <Download size={13} />
-                <span>Quote PDF</span>
-              </button>
-            </>
-          )}
-
-          {subtab === "quotes" && quoteMode === "standard" && (
-            <>
-              {caps.can_write_sales && (
+                    {caps.can_write_sales && (
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid="save-quote-btn"
+                        disabled={savingQuote}
+                        onClick={() => void handleSaveCncQuote()}
+                      >
+                        <Save size={13} />
+                        <span>{savingQuote ? "Saving…" : "Save Quote"}</span>
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   type="button"
                   className="btn"
-                  data-testid="save-standard-quote-btn"
-                  disabled={savingStdQuote}
-                  onClick={() => void handleSaveStandardQuote()}
+                  data-testid="download-quote-pdf-btn"
+                  onClick={() => void handleDownloadCncQuotePdf()}
                 >
-                  <Save size={13} />
-                  <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
+                  <Download size={13} />
+                  <span>Quote PDF</span>
                 </button>
-              )}
+              </>
+            )}
+
+            {subtab === "quotes" && quoteMode === "standard" && (
+              <>
+                {caps.can_write_sales && (
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="save-standard-quote-btn"
+                    disabled={savingStdQuote}
+                    onClick={() => void handleSaveStandardQuote()}
+                  >
+                    <Save size={13} />
+                    <span>{savingStdQuote ? "Saving…" : "Save Quote"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="download-standard-quote-pdf-btn"
+                  onClick={() => void handleDownloadStandardQuotePdf()}
+                >
+                  <Download size={13} />
+                  <span>Quote PDF</span>
+                </button>
+              </>
+            )}
+
+            {caps.can_write_sales && (
               <button
                 type="button"
-                className="btn"
-                data-testid="download-standard-quote-pdf-btn"
-                onClick={() => void handleDownloadStandardQuotePdf()}
+                className="btn btn-primary"
+                data-testid="new-sales-order-btn"
+                onClick={() => {
+                  setEditingOrderEntry(null);
+                  setSoPrefill(null);
+                  setSoModalOpen(true);
+                }}
               >
-                <Download size={13} />
-                <span>Quote PDF</span>
+                <Plus size={14} />
+                <span>New Sales Order</span>
               </button>
-            </>
-          )}
-
-          {caps.can_write_sales && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="new-sales-order-btn"
-              onClick={() => {
-                setEditingOrderEntry(null);
-                setSoPrefill(null);
-                setSoModalOpen(true);
-              }}
-            >
-              <Plus size={14} />
-              <span>New Sales Order</span>
-            </button>
-          )}
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Hairline Subtabs + Secondary Modal Actions */}
       <div className="subtabs sales-subtabs-bar">
@@ -5853,7 +5910,7 @@ export function SalesCpqView() {
             aria-selected={subtab === "orders"}
             className={`subtab${subtab === "orders" ? " active" : ""}`}
             data-testid="sales-tab-orders"
-            onClick={() => setSubtab("orders")}
+            onClick={() => selectSubtab("orders")}
           >
             <span>Orders</span>
             <span className="tab-count">{salesOrderEntries.length}</span>
@@ -5865,7 +5922,7 @@ export function SalesCpqView() {
             aria-selected={subtab === "quotes"}
             className={`subtab${subtab === "quotes" ? " active" : ""}`}
             data-testid="sales-tab-quotes"
-            onClick={() => setSubtab("quotes")}
+            onClick={() => selectSubtab("quotes")}
           >
             <span>Quotes</span>
             {unifiedQuotes.length > 0 && <span className="tab-count">{unifiedQuotes.length}</span>}
@@ -5877,7 +5934,7 @@ export function SalesCpqView() {
             aria-selected={subtab === "escalations"}
             className={`subtab${subtab === "escalations" ? " active" : ""}`}
             data-testid="sales-tab-escalations"
-            onClick={() => setSubtab("escalations")}
+            onClick={() => selectSubtab("escalations")}
           >
             <span>Escalations</span>
             {openEscalationsCount > 0 && <span className="tab-count">{openEscalationsCount}</span>}
@@ -5889,7 +5946,7 @@ export function SalesCpqView() {
             aria-selected={subtab === "configurator"}
             className={`subtab${subtab === "configurator" ? " active" : ""}`}
             data-testid="sales-tab-configurator"
-            onClick={() => setSubtab("configurator")}
+            onClick={() => selectSubtab("configurator")}
           >
             <span>Configurator</span>
           </button>
@@ -5900,7 +5957,7 @@ export function SalesCpqView() {
             aria-selected={subtab === "customers"}
             className={`subtab${subtab === "customers" ? " active" : ""}`}
             data-testid="sales-tab-customers"
-            onClick={() => setSubtab("customers")}
+            onClick={() => selectSubtab("customers")}
           >
             <span>Customer 360</span>
             {liveCustomers.length > 0 && <span className="tab-count">{liveCustomers.length}</span>}
@@ -5913,53 +5970,55 @@ export function SalesCpqView() {
               aria-selected={subtab === "hana-sd"}
               className={`subtab${subtab === "hana-sd" ? " active" : ""}`}
               data-testid="sales-tab-hana"
-              onClick={() => setSubtab("hana-sd")}
+              onClick={() => selectSubtab("hana-sd")}
             >
               <span>SAP SD Sandbox</span>
             </button>
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, paddingBottom: 6 }}>
-          <button
-            type="button"
-            className="btn"
-            style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
-            data-testid="sales-tab-atp"
-            onClick={() => {
-              setAtpInitial(
-                activeSelectedOrder?.lines?.[0]
-                  ? {
-                      partId: activeSelectedOrder.lines[0].item_id,
-                      description: activeSelectedOrder.lines[0].description,
-                      requestedPlant: resolveLineFulfillmentPlant(
-                        activeSelectedOrder.lines[0],
-                        activeSelectedOrder.plant_id,
-                      ),
-                      qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
-                      requestedDate: activeSelectedOrder.requested_date,
-                      salesOrderId: activeSelectedOrder.id,
-                    }
-                  : null,
-              );
-              setAtpModalOpen(true);
-            }}
-          >
-            <Calendar size={12} />
-            <span>Check availability</span>
-          </button>
+        {subtab !== "escalations" && (
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, paddingBottom: 6 }}>
+            <button
+              type="button"
+              className="btn"
+              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+              data-testid="sales-tab-atp"
+              onClick={() => {
+                setAtpInitial(
+                  activeSelectedOrder?.lines?.[0]
+                    ? {
+                        partId: activeSelectedOrder.lines[0].item_id,
+                        description: activeSelectedOrder.lines[0].description,
+                        requestedPlant: resolveLineFulfillmentPlant(
+                          activeSelectedOrder.lines[0],
+                          activeSelectedOrder.plant_id,
+                        ),
+                        qtyRequested: activeSelectedOrder.lines[0].qty_ordered,
+                        requestedDate: activeSelectedOrder.requested_date,
+                        salesOrderId: activeSelectedOrder.id,
+                      }
+                    : null,
+                );
+                setAtpModalOpen(true);
+              }}
+            >
+              <Calendar size={12} />
+              <span>Check availability</span>
+            </button>
 
-          <button
-            type="button"
-            className="btn"
-            style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
-            data-testid="sales-tab-price-lists"
-            onClick={() => setPriceListsOpen(true)}
-          >
-            <Tag size={12} />
-            <span>Price Lists</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              className="btn"
+              style={{ minHeight: 26, padding: "2px 9px", fontSize: "12px" }}
+              data-testid="sales-tab-price-lists"
+              onClick={() => setPriceListsOpen(true)}
+            >
+              <Tag size={12} />
+              <span>Price Lists</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* =====================================================================
@@ -8509,7 +8568,7 @@ export function SalesCpqView() {
                           style={{ fontSize: "11.5px" }}
                           onClick={() => {
                             setOrderDrawerOpen(false);
-                            setSubtab("escalations");
+                            selectSubtab("escalations");
                           }}
                         >
                           Open Escalations Hub →
@@ -8662,7 +8721,7 @@ export function SalesCpqView() {
                                     onClick={() => {
                                       setFocusEscalationId(ticket.id);
                                       setOrderDrawerOpen(false);
-                                      setSubtab("escalations");
+                                      selectSubtab("escalations");
                                     }}
                                   >
                                     Open thread →
@@ -8902,7 +8961,7 @@ export function SalesCpqView() {
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
             setOrderDrawerOpen(true);
-            setSubtab("orders");
+            selectSubtab("orders");
           }}
           onOpenProposal={(proposalId) => {
             setFocusedProposalId(proposalId);
@@ -8929,7 +8988,7 @@ export function SalesCpqView() {
           onOpenOrder={(orderId) => {
             setSelectedSoId(orderId);
             setOrderDrawerOpen(true);
-            setSubtab("orders");
+            selectSubtab("orders");
           }}
           onOpenQuote={(quoteId) => {
             setFocusedQuoteId(quoteId);
@@ -8996,7 +9055,7 @@ export function SalesCpqView() {
                   });
                   if (ticketId) {
                     setFocusEscalationId(ticketId);
-                    setSubtab("escalations");
+                    selectSubtab("escalations");
                   }
                 } catch (err) {
                   reportApiError(`Request Finance release for ${custName}`, err);
@@ -10216,7 +10275,7 @@ export function SalesCpqView() {
       {subtab === "configurator" && (
         <div
           data-testid="sales-configurator-panel"
-          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-md)" }}
+          style={{ display: "flex", flexDirection: "column", gap: "var(--gap-sm)" }}
         >
           {!isLiveServerConnected ? (
             <div className="card">
@@ -10327,19 +10386,19 @@ export function SalesCpqView() {
                       style={{
                         display: "grid",
                         gridTemplateColumns: "minmax(290px, 390px) minmax(0, 1fr)",
-                        gap: "var(--gap-md)",
+                        gap: "var(--gap-sm)",
                         alignItems: "start",
                       }}
                     >
                       {/* LEFT COLUMN: Option Pickers with Live Domain Pruning */}
                       <div className="card" data-testid="configurator-options-card">
-                        <div className="card-header">
+                        <div className="card-header" style={{ padding: "8px 12px" }}>
                           <div>
                             <h2 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                               <Sliders size={14} />
                               <span>{activeFamily.name}</span>
                             </h2>
-                            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-muted)", marginTop: 2 }}>
+                            <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: 1 }}>
                               Rev {activeFamily.revision} · {activeFamily.super_bom_items} BOM parts ·{" "}
                               {activeFamily.super_routing_ops} ops
                             </div>
@@ -10350,96 +10409,111 @@ export function SalesCpqView() {
                         </div>
                         <div
                           className="card-body"
-                          style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                          style={{ display: "flex", flexDirection: "column", gap: 6, padding: "10px 12px" }}
                         >
                           {parsedFamilyCharacteristics.map((ch) => {
                             const curVal = configSelections[ch.name] ?? ch.defaultValue;
                             const prunedMap = prunedByCharacteristic.get(ch.name);
                             const prunedList = prunedMap ? Array.from(prunedMap.entries()) : [];
+                            const useEnumPills = ch.kind === "enum" && ch.enumOptions.length <= 5;
 
                             return (
-                              <div className="field" key={ch.name}>
-                                <label htmlFor={`cfg-opt-${ch.name}`}>
+                              <div className="field" key={ch.name} style={{ gap: 3 }}>
+                                <label
+                                  id={`cfg-opt-label-${ch.name}`}
+                                  htmlFor={useEnumPills ? undefined : `cfg-opt-${ch.name}`}
+                                  style={{ fontSize: "11.5px", lineHeight: 1.2 }}
+                                >
                                   {ch.label}
                                   {ch.unit ? ` (${ch.unit})` : ""}
                                 </label>
                                 {ch.kind === "enum" ? (
                                   <>
-                                    <select
-                                      id={`cfg-opt-${ch.name}`}
-                                      data-testid={`cfg-opt-${ch.name}`}
-                                      className="select"
-                                      value={String(curVal)}
-                                      onChange={(e) =>
-                                        setConfigSelections((prev) => ({
-                                          ...prev,
-                                          [ch.name]: e.target.value,
-                                        }))
-                                      }
-                                    >
-                                      {ch.enumOptions.map((opt) => {
-                                        const pruned = prunedMap?.get(opt);
-                                        return (
-                                          <option key={opt} value={opt}>
-                                            {pruned ? `${opt} (Incompatible — ${pruned.ruleId})` : opt}
-                                          </option>
-                                        );
-                                      })}
-                                    </select>
-                                    {/* Interactive pill strip showing pruned incompatible options dimmed with plain-English tooltip */}
-                                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                                      {ch.enumOptions.map((opt) => {
-                                        const pruned = prunedMap?.get(opt);
-                                        const isPicked = String(curVal) === opt;
-                                        return (
-                                          <button
-                                            key={opt}
-                                            type="button"
-                                            data-testid={`cfg-pill-${ch.name}-${opt}`}
-                                            title={
-                                              pruned
-                                                ? `Unavailable (${pruned.ruleId}): ${pruned.reason}`
-                                                : `Select ${opt}`
-                                            }
-                                            onClick={() =>
-                                              setConfigSelections((prev) => ({
-                                                ...prev,
-                                                [ch.name]: opt,
-                                              }))
-                                            }
-                                            style={{
-                                              fontSize: "11px",
-                                              padding: "2px 7px",
-                                              borderRadius: "var(--radius-sm)",
-                                              border: isPicked
-                                                ? "1px solid var(--accent)"
-                                                : pruned
-                                                  ? "1px dashed var(--border-strong)"
-                                                  : "1px solid var(--border-hairline)",
-                                              background: isPicked ? "var(--accent-soft)" : "var(--bg-panel)",
-                                              color: isPicked
-                                                ? "var(--accent)"
-                                                : pruned
-                                                  ? "var(--text-muted)"
-                                                  : "var(--text-primary)",
-                                              opacity: pruned ? 0.48 : 1,
-                                              textDecoration: pruned ? "line-through" : "none",
-                                              cursor: "pointer",
-                                              fontWeight: isPicked ? 700 : 500,
-                                            }}
-                                          >
-                                            {opt}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
+                                    {useEnumPills ? (
+                                      <div
+                                        role="group"
+                                        aria-labelledby={`cfg-opt-label-${ch.name}`}
+                                        data-testid={`cfg-opt-${ch.name}`}
+                                        style={{ display: "flex", gap: 4, flexWrap: "wrap" }}
+                                      >
+                                        {ch.enumOptions.map((opt) => {
+                                          const pruned = prunedMap?.get(opt);
+                                          const isPicked = String(curVal) === opt;
+                                          return (
+                                            <button
+                                              key={opt}
+                                              type="button"
+                                              aria-pressed={isPicked}
+                                              data-testid={`cfg-pill-${ch.name}-${opt}`}
+                                              title={
+                                                pruned
+                                                  ? `Unavailable (${pruned.ruleId}): ${pruned.reason}`
+                                                  : `Select ${opt}`
+                                              }
+                                              onClick={() =>
+                                                setConfigSelections((prev) => ({
+                                                  ...prev,
+                                                  [ch.name]: opt,
+                                                }))
+                                              }
+                                              style={{
+                                                fontSize: "11.5px",
+                                                lineHeight: 1.25,
+                                                padding: "3px 8px",
+                                                borderRadius: "var(--radius-sm)",
+                                                border: isPicked
+                                                  ? "1px solid var(--accent)"
+                                                  : pruned
+                                                    ? "1px dashed var(--border-strong)"
+                                                    : "1px solid var(--border-hairline)",
+                                                background: isPicked ? "var(--accent-soft)" : "var(--bg-panel)",
+                                                color: isPicked
+                                                  ? "var(--accent)"
+                                                  : pruned
+                                                    ? "var(--text-muted)"
+                                                    : "var(--text-primary)",
+                                                opacity: pruned ? 0.48 : 1,
+                                                textDecoration: pruned ? "line-through" : "none",
+                                                cursor: "pointer",
+                                                fontWeight: isPicked ? 700 : 500,
+                                              }}
+                                            >
+                                              {opt}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <select
+                                        id={`cfg-opt-${ch.name}`}
+                                        data-testid={`cfg-opt-${ch.name}`}
+                                        className="select"
+                                        value={String(curVal)}
+                                        onChange={(e) =>
+                                          setConfigSelections((prev) => ({
+                                            ...prev,
+                                            [ch.name]: e.target.value,
+                                          }))
+                                        }
+                                      >
+                                        {ch.enumOptions.map((opt) => {
+                                          const pruned = prunedMap?.get(opt);
+                                          return (
+                                            <option key={opt} value={opt}>
+                                              {pruned ? `${opt} (Incompatible — ${pruned.ruleId})` : opt}
+                                            </option>
+                                          );
+                                        })}
+                                      </select>
+                                    )}
                                     {prunedList.length > 0 && (
                                       <div
                                         data-testid={`cfg-pruned-info-${ch.name}`}
                                         style={{
                                           fontSize: "11px",
+                                          lineHeight: 1.3,
                                           color: "var(--text-muted)",
-                                          marginTop: 3,
+                                          marginTop: 2,
                                         }}
                                       >
                                         {prunedList.slice(0, 2).map(([val, info]) => (
@@ -10456,7 +10530,7 @@ export function SalesCpqView() {
                                       display: "inline-flex",
                                       alignItems: "center",
                                       gap: 8,
-                                      paddingTop: 4,
+                                      paddingTop: 2,
                                       fontWeight: 500,
                                       color: "var(--text-primary)",
                                     }}
@@ -10523,9 +10597,11 @@ export function SalesCpqView() {
                             );
                           })}
 
-                          <div style={{ display: "grid", gridTemplateColumns: "100px 1fr", gap: 8 }}>
-                            <div className="field">
-                              <label htmlFor="cfg-qty">Quantity</label>
+                          <div style={{ display: "grid", gridTemplateColumns: "92px 1fr", gap: 8, marginTop: 2 }}>
+                            <div className="field" style={{ gap: 3 }}>
+                              <label htmlFor="cfg-qty" style={{ fontSize: "11.5px", lineHeight: 1.2 }}>
+                                Quantity
+                              </label>
                               <input
                                 id="cfg-qty"
                                 data-testid="configurator-qty-input"
@@ -10536,8 +10612,10 @@ export function SalesCpqView() {
                                 onChange={(e) => setConfigQty(Math.max(1, Number(e.target.value) || 1))}
                               />
                             </div>
-                            <div className="field">
-                              <label htmlFor="cfg-customer">Customer</label>
+                            <div className="field" style={{ gap: 3 }}>
+                              <label htmlFor="cfg-customer" style={{ fontSize: "11.5px", lineHeight: 1.2 }}>
+                                Customer
+                              </label>
                               <select
                                 id="cfg-customer"
                                 data-testid="configurator-customer-select"
@@ -10571,7 +10649,7 @@ export function SalesCpqView() {
                             data-testid="configurator-run-btn"
                             disabled={configuringVariant}
                             onClick={() => void handleRunConfigurator()}
-                            style={{ width: "100%", justifyContent: "center" }}
+                            style={{ width: "100%", justifyContent: "center", marginTop: 2 }}
                           >
                             <Box size={14} />
                             <span>
@@ -10745,19 +10823,35 @@ export function SalesCpqView() {
 
                         {/* 3D Assembly Viewport Card */}
                         <div className="card">
-                          <div className="card-header">
+                          <div className="card-header" style={{ padding: "8px 12px" }}>
                             <h3 className="card-title" style={{ fontSize: "var(--text-sm)" }}>
                               <Box size={13} />
                               <span>3D Configured Assembly</span>
                             </h3>
                             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                              {(configResult?.solid_count ?? 0) > 0 ? (
-                                <span className="badge badge-neutral mono">
-                                  {configResult?.solid_count} solids · {configResult?.triangle_count ?? 0} tris
-                                </span>
-                              ) : (
-                                <span className="badge badge-teal mono">{activeFamily.family_id}</span>
-                              )}
+                              <span
+                                className={`badge ${
+                                  configuringVariant
+                                    ? "badge-neutral"
+                                    : configResult
+                                      ? configResult.status === "verified"
+                                        ? "badge-green"
+                                        : "badge-red"
+                                      : "badge-teal"
+                                } mono`}
+                                data-testid="configurator-viewer-status-pill"
+                              >
+                                {configResult?.configured_sku || activeFamily.family_id} ·{" "}
+                                {configuringVariant
+                                  ? "Checking…"
+                                  : configResult
+                                    ? configResult.status === "verified"
+                                      ? "Ready"
+                                      : configResult.status === "blocked_by_geometry"
+                                        ? "Fit Issue"
+                                        : "Incompatible"
+                                    : "Ready"}
+                              </span>
                             </div>
                           </div>
                           <div className="card-body" style={{ padding: 0 }}>
@@ -10769,6 +10863,7 @@ export function SalesCpqView() {
                                 fileName={`${configResult.configured_sku ?? configResult.family_id}.mesh`}
                                 theme={theme}
                                 selectedSolid={selectedConfigSolid}
+                                hideBuiltinToolbar
                                 height={340}
                                 onSelectSolid={(detail) => {
                                   setSelectedConfigSolid(detail.solid);

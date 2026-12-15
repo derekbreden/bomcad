@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   AppStateProvider,
@@ -12,6 +12,9 @@ import { ToastStack } from "../../components/ToastStack";
 import { PropertiesInspector } from "../../components/PropertiesInspector";
 import { requiresServerCadConversion } from "../../components/BomcadViewer3D";
 import { WelcomeSetupView } from "../../components/WelcomeSetupView";
+import { setShowSapCodes } from "../../lib/preferences";
+import { MrpItemMasterModal } from "../operations/MrpItemMasterModal";
+import { SalesAtpModal } from "../operations/SalesAtpModal";
 import { CncGcodeView } from "./CncGcodeView";
 import { ChangesEcoView } from "./ChangesEcoView";
 import { EcoDetailDrawer } from "./EcoDetailDrawer";
@@ -1668,5 +1671,272 @@ describe("Engineering Area & Inspector Live HTTP Wire-Contract Suite", () => {
     expect(mfgHeader.textContent).toContain("Multi-Plant MRP");
     const onboardingShell = screen.getByTestId("welcome-onboarding-view");
     expect(parseInt(onboardingShell.style.paddingBottom, 10)).toBeGreaterThanOrEqual(32);
+  });
+
+  it("PdmVaultPanel supports Linked ECO on upload and prompts for an Approved/Implemented ECO before releasing a revision", async () => {
+    const requests: CapturedRequest[] = [];
+    const draftEco = { eco_id: "ECO-DRAFT-1", part_id: "PRT-VLV-10", from_rev: "A", to_rev: "B", title: "Draft Valve Relief", status: "draft" };
+    const approvedEco = { eco_id: "ECO-APP-2", part_id: "PRT-VLV-10", from_rev: "A", to_rev: "B", title: "Approved Seal Groove Rev B", status: "approved" };
+    let liveEcos = [draftEco, approvedEco];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+      if (url.pathname.endsWith("/ecm/ecos")) return jsonResp({ ok: true, data: { ecos: liveEcos } });
+      if (url.pathname.endsWith("/files") && method === "POST") {
+        const b = (parsedBody ?? {}) as Record<string, unknown>;
+        return jsonResp({
+          ok: true,
+          data: { file_id: "FILE-NEW-1", filename: b.filename, mime_type: b.mime_type, size_bytes: 16, sha256: "a".repeat(32), url: "/api/tenants/ridgeway-cnc/files/FILE-NEW-1", revision: b.revision ?? "B", pdm_state: b.pdm_state ?? "in_work", eco_id: b.eco_id ?? null },
+        });
+      }
+      if (url.pathname.endsWith("/files/FILE-DRW-1/transition")) {
+        const b = (parsedBody ?? {}) as Record<string, unknown>;
+        return jsonResp({ ok: true, data: { file: { file_id: "FILE-DRW-1", filename: "valve-body.pdf", pdm_state: "released", eco_id: b.eco_id }, previous_state: "pending_approval", pdm_state: "released" } });
+      }
+      if (url.pathname.endsWith("/files")) return jsonResp({ ok: true, data: { files: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const pendingPdf = {
+      file_id: "FILE-DRW-1", filename: "valve-body.pdf", mime_type: "application/pdf", size_bytes: 4096,
+      sha256: "1".repeat(32), url: "/api/tenants/ridgeway-cnc/files/FILE-DRW-1", linked_entity_kind: "drawing",
+      linked_entity_id: "PRT-VLV-10", doc_number: "DRW-PRT-VLV-10", pdm_state: "pending_approval", revision: "B", eco_id: "ECO-APP-2",
+    };
+
+    const first = renderLiveEng(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <PdmVaultPanel files={[pendingPdf]} selectedPartId="PRT-VLV-10" active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
+    );
+    await screen.findByTestId("pdm-file-row-FILE-DRW-1");
+
+    // Upload modal populates Linked ECO selector and sends eco_id on upload
+    fireEvent.click(screen.getByTestId("pdm-upload-open-btn"));
+    const ecoSelect = (await screen.findByTestId("pdm-upload-eco-select")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(ecoSelect.textContent).toContain("ECO-DRAFT-1 · Draft Valve Relief (Draft)");
+      expect(ecoSelect.textContent).toContain("ECO-APP-2 · Approved Seal Groove Rev B (Approved)");
+    });
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+    const pdfFile = new File([pdfBytes], "rev-b.pdf", { type: "application/pdf" });
+    Object.defineProperty(pdfFile, "arrayBuffer", { value: async () => pdfBytes.buffer });
+    fireEvent.change(screen.getByTestId("pdm-upload-file-input"), { target: { files: [pdfFile] } });
+    fireEvent.change(ecoSelect, { target: { value: "ECO-DRAFT-1" } });
+    fireEvent.click(screen.getByTestId("pdm-upload-submit-btn"));
+    await waitFor(() => {
+      expect(requests.find((r) => r.method === "POST" && r.path.endsWith("/files"))?.body).toMatchObject({ filename: "rev-b.pdf", eco_id: "ECO-DRAFT-1" });
+    });
+
+    // Release revision opens ECO picker, pre-selects linked approved ECO, and sends eco_id
+    fireEvent.click(screen.getByRole("button", { name: /Actions for valve-body\.pdf/i }));
+    fireEvent.click(screen.getByTestId("pdm-transition-released-FILE-DRW-1"));
+    const releaseEcoSelect = (await screen.findByTestId("pdm-release-eco-select")) as HTMLSelectElement;
+    await waitFor(() => expect(releaseEcoSelect.value).toBe("ECO-APP-2"));
+    expect(requests.some((r) => r.path.endsWith("/transition"))).toBe(false);
+    fireEvent.click(screen.getByTestId("pdm-release-confirm-btn"));
+    await waitFor(() => {
+      expect(requests.find((r) => r.path.endsWith("/files/FILE-DRW-1/transition"))?.body).toMatchObject({ to_state: "released", eco_id: "ECO-APP-2" });
+    });
+    first.unmount();
+
+    // When no approved ECO exists yet, show clear guidance and link to Changes & ECO
+    liveEcos = [draftEco];
+    renderLiveEng(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <PdmVaultPanel files={[{ ...pendingPdf, eco_id: "ECO-DRAFT-1" }]} selectedPartId="PRT-VLV-10" active3dFileId={null} downloadingFileId={null} onLoad3dFile={vi.fn()} onDownloadFile={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Actions for valve-body\.pdf/i }));
+    fireEvent.click(screen.getByTestId("pdm-transition-released-FILE-DRW-1"));
+    expect((await screen.findByTestId("pdm-release-no-eco-banner")).textContent).toContain("ECO-DRAFT-1");
+    expect(screen.getByTestId("pdm-release-open-eco-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("pdm-release-confirm-btn")).toBeDisabled();
+  });
+
+  it("EcoDetailDrawer provides inline revised CAD/PDF upload in Draft and In Review, banner shortcut, and missing-artifact submit confirmation", async () => {
+    const requests: CapturedRequest[] = [];
+    let currentStatus: "draft" | "in_review" = "draft";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const parsedBody = typeof init?.body === "string" && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      requests.push({ method, path: url.pathname, search: url.search, body: parsedBody });
+      if (url.pathname.endsWith("/ecm/ecos/ECO-UP-1/detail")) {
+        return jsonResp({
+          ok: true,
+          data: {
+            eco: { eco_id: "ECO-UP-1", part_id: "PRT-BODY-5", from_rev: "A", to_rev: "B", title: "Strengthen flange wall", status: currentStatus, lane: "standard_ccb" },
+            workflow: null, signoffs: [], checklist: [], comments: [], audit_events: [], current_bom_lines: [], open_work_orders: [],
+            approval_progress: {
+              ready_to_approve: false, remaining_stages: [], incomplete_required_checklist_count: 0,
+              missing_required_artifacts: currentStatus === "draft" ? ["cad_model", "drawing_pdf"] : ["drawing_pdf"],
+              missing_required_artifact_reasons: { cad_model: "Attach revised 3D CAD model for Rev B", drawing_pdf: "Attach revised 2D drawing PDF for Rev B" },
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith("/files") && method === "POST") {
+        const b = (parsedBody ?? {}) as Record<string, unknown>;
+        return jsonResp({ ok: true, data: { file_id: "FILE-ECO-UP-9", filename: b.filename, mime_type: b.mime_type, size_bytes: 32, sha256: "b".repeat(32), url: "/api/tenants/ridgeway-cnc/files/FILE-ECO-UP-9", revision: b.revision, pdm_state: "in_work", eco_id: b.eco_id } });
+      }
+      if (url.pathname.endsWith("/ecm/ecos/ECO-UP-1") && method === "PATCH") return jsonResp({ ok: true, data: { eco: { eco_id: "ECO-UP-1", status: currentStatus } } });
+      if (url.pathname.endsWith("/ecm/ecos/ECO-UP-1/submit")) return jsonResp({ ok: true, data: { eco: { eco_id: "ECO-UP-1", status: "in_review" }, workflow: null, checklist: [] } });
+      if (url.pathname.endsWith("/comments")) return jsonResp({ ok: true, data: { comments: [] } });
+      if (url.pathname.endsWith("/files")) return jsonResp({ ok: true, data: { files: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const draftRender = renderLiveEng(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <EcoDetailDrawer ecoId="ECO-UP-1" onClose={vi.fn()} onOpenImplement={vi.fn()} workflows={[]} members={[]} liveItems={[]} />,
+    );
+
+    // Submit with missing artifacts opens inline confirmation rather than firing /submit immediately
+    fireEvent.click(await screen.findByTestId("eco-detail-submit-btn"));
+    const confirmBanner = await screen.findByTestId("eco-submit-missing-artifacts-confirm");
+    expect(confirmBanner.textContent).toContain("3D CAD Model");
+    expect(confirmBanner.textContent).toContain("2D Drawing PDF");
+    expect(requests.some((r) => r.path.endsWith("/submit"))).toBe(false);
+
+    // Upload Artifact First opens inline uploader accepting CAD and PDF formats
+    fireEvent.click(screen.getByTestId("eco-submit-upload-first-btn"));
+    const uploadInput = (await screen.findByTestId("eco-inline-upload-file-input")) as HTMLInputElement;
+    for (const ext of [".step", ".stp", ".3mf", ".glb", ".gltf", ".stl", ".obj", ".pdf"]) {
+      expect(uploadInput.accept).toContain(ext);
+    }
+    const stepBytes = new Uint8Array([0x53, 0x54, 0x45, 0x50]);
+    const stepFile = new File([stepBytes], "body-rev-b.step", { type: "model/step" });
+    Object.defineProperty(stepFile, "arrayBuffer", { value: async () => stepBytes.buffer });
+    fireEvent.change(uploadInput, { target: { files: [stepFile] } });
+    fireEvent.click(screen.getByTestId("eco-inline-upload-submit-btn"));
+    await waitFor(() => {
+      expect(requests.find((r) => r.method === "POST" && r.path.endsWith("/files"))?.body).toMatchObject({
+        filename: "body-rev-b.step", linked_entity_kind: "cad_model", linked_entity_id: "PRT-BODY-5", revision: "B", eco_id: "ECO-UP-1",
+      });
+    });
+    await waitFor(() => {
+      expect(requests.find((r) => r.method === "PATCH" && r.path.endsWith("/ecm/ecos/ECO-UP-1"))?.body).toMatchObject({ after_file_id: "FILE-ECO-UP-9" });
+    });
+
+    // Confirming Submit Anyway submits explicitly
+    fireEvent.click(screen.getByTestId("eco-detail-submit-btn"));
+    fireEvent.click(await screen.findByTestId("eco-submit-confirm-anyway-btn"));
+    await waitFor(() => expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/submit"))).toBe(true));
+    draftRender.unmount();
+
+    // In Review status: banner shortcut opens inline uploader and uploads 2D PDF without patching ECO
+    requests.length = 0;
+    currentStatus = "in_review";
+    renderLiveEng(
+      "ridgeway-cnc",
+      "cnc_job_shop",
+      <EcoDetailDrawer ecoId="ECO-UP-1" onClose={vi.fn()} onOpenImplement={vi.fn()} workflows={[]} members={[]} liveItems={[]} />,
+    );
+    fireEvent.click(await screen.findByTestId("eco-banner-upload-artifact-btn"));
+    const reviewInput = (await screen.findByTestId("eco-inline-upload-file-input")) as HTMLInputElement;
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+    const drwPdf = new File([pdfBytes], "body-rev-b.pdf", { type: "application/pdf" });
+    Object.defineProperty(drwPdf, "arrayBuffer", { value: async () => pdfBytes.buffer });
+    fireEvent.change(reviewInput, { target: { files: [drwPdf] } });
+    fireEvent.click(screen.getByTestId("eco-inline-upload-submit-btn"));
+    await waitFor(() => {
+      expect(requests.find((r) => r.method === "POST" && r.path.endsWith("/files"))?.body).toMatchObject({
+        filename: "body-rev-b.pdf", linked_entity_kind: "drawing", linked_entity_id: "PRT-BODY-5", revision: "B", eco_id: "ECO-UP-1",
+      });
+    });
+    expect(requests.some((r) => r.method === "PATCH")).toBe(false);
+  });
+
+  it("useShowSapCodes hides SAP codes by default and toggles them live across MaterialsBomView, ChangesEcoView, EcoDetailDrawer, MrpItemMasterModal, and SalesAtpModal", async () => {
+    setShowSapCodes(false);
+    const sampleEco = { eco_id: "ECO-SAP-1", part_id: "NH-PUMP-900", from_rev: "A", to_rev: "B", title: "Seal upgrade", status: "draft", effective_date: "2026-08-01" };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/master/boms")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "BOM-1", version: 1, archived: false, data: { id: "BOM-1", company: "DK10", plant_id: "DK10", parent_item_id: "NH-PUMP-900", revision: "A", base_qty: "1", lines: [{ component_item_id: "NH-SEAL-1", qty_per: "1", unit: "ea" }] } }] } });
+      }
+      if (url.pathname.endsWith("/master/items")) {
+        return jsonResp({ ok: true, data: { items: [{ id: "NH-SEAL-1", version: 1, archived: false, data: { id: "NH-SEAL-1", sku: "NH-SEAL-1", name: "Marine Seal", kind: "purchased" } }] } });
+      }
+      if (url.pathname.endsWith("/ecm/ecos")) return jsonResp({ ok: true, data: { ecos: [sampleEco] } });
+      if (url.pathname.endsWith("/ecm/ecos/ECO-SAP-1/detail")) {
+        return jsonResp({
+          ok: true,
+          data: { eco: sampleEco, workflow: null, signoffs: [], checklist: [], comments: [], audit_events: [], current_bom_lines: [], open_work_orders: [], approval_progress: { ready_to_approve: false, remaining_stages: [], incomplete_required_checklist_count: 0 } },
+        });
+      }
+      if (url.pathname.endsWith("/files")) return jsonResp({ ok: true, data: { files: [] } });
+      if (url.pathname.endsWith("/comments")) return jsonResp({ ok: true, data: { comments: [] } });
+      return jsonResp({ ok: true, data: {} });
+    });
+
+    const hanaOpts = { companies: ["DK10"], hanaCoverage: { sid: "NHP", mandt: "300", tables_discovered: 98, tables_imported: 98, companies: ["DK10"], plants: ["DK10"] } };
+
+    const bomRender = renderLiveEng("nordhavn-hana", "enterprise_mfg", <MaterialsBomView />, hanaOpts);
+    await screen.findByTestId("bom-explosion-table");
+    expect(document.body.textContent).not.toContain("DATUV");
+    expect(document.body.textContent).not.toContain("CS15");
+    act(() => setShowSapCodes(true));
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("DATUV");
+      expect(document.body.textContent).toContain("CS15");
+    });
+    bomRender.unmount();
+
+    setShowSapCodes(false);
+    const ecoViewRender = renderLiveEng("nordhavn-hana", "enterprise_mfg", <ChangesEcoView />, hanaOpts);
+    fireEvent.click(await screen.findByTestId("eco-tab-queue"));
+    const ecoRow = await screen.findByTestId("eco-row-ECO-SAP-1");
+    expect(ecoRow.textContent).not.toContain("DATUV");
+    act(() => setShowSapCodes(true));
+    await waitFor(() => expect(ecoRow.textContent).toContain("DATUV 2026-08-01"));
+    ecoViewRender.unmount();
+
+    setShowSapCodes(false);
+    const drawerRender = renderLiveEng("nordhavn-hana", "enterprise_mfg", <EcoDetailDrawer ecoId="ECO-SAP-1" onClose={vi.fn()} onOpenImplement={vi.fn()} workflows={[]} members={[]} liveItems={[]} />, hanaOpts);
+    const drawer = await screen.findByTestId("eco-detail-drawer");
+    expect(drawer.textContent).not.toContain("DATUV");
+    expect(drawer.textContent).not.toContain("CS15");
+    act(() => setShowSapCodes(true));
+    await waitFor(() => {
+      expect(drawer.textContent).toContain("DATUV 2026-08-01");
+      expect(drawer.textContent).toContain("Where Used (CS15)");
+    });
+    drawerRender.unmount();
+
+    setShowSapCodes(false);
+    const mmRender = renderLiveEng(
+      "nordhavn-hana",
+      "enterprise_mfg",
+      <MrpItemMasterModal open mode="edit" existingRow={{ id: "NH-SEAL-1", code: "NH-SEAL-1", name: "Marine Seal", version: 1 }} activeCompany="DK10" defaultPlant="DK10" plantsList={[]} vendorsList={[]} catalogItems={[]} onClose={vi.fn()} onSubmitPayload={vi.fn(async () => {})} pushToast={vi.fn()} />,
+      hanaOpts,
+    );
+    const mmModal = await screen.findByTestId("mm02-item-modal");
+    expect(mmModal.textContent).not.toContain("(MM02)");
+    expect(mmModal.textContent).not.toContain("(MMSTA)");
+    act(() => setShowSapCodes(true));
+    await waitFor(() => {
+      expect(mmModal.textContent).toContain("Material Master (MM02)");
+      expect(mmModal.textContent).toContain("(MMSTA)");
+    });
+    mmRender.unmount();
+
+    setShowSapCodes(false);
+    renderLiveEng(
+      "nordhavn-hana",
+      "enterprise_mfg",
+      <SalesAtpModal open onClose={vi.fn()} tenant="nordhavn-hana" company="DK10" isLiveServerConnected={false} initial={{ partId: "NH-SEAL-1", requestedPlant: "DK10", qtyRequested: "5" }} items={[]} plants={[]} onOpenApprovals={vi.fn()} onToast={vi.fn()} onError={vi.fn()} />,
+      hanaOpts,
+    );
+    const atpModal = await screen.findByTestId("sales-atp-modal");
+    expect(atpModal.textContent).toContain("Multi-Plant Availability & Delivery Promise");
+    expect(atpModal.textContent).not.toContain("(CO09)");
+    act(() => setShowSapCodes(true));
+    await waitFor(() => expect(atpModal.textContent).toContain("Multi-Plant Availability & Delivery Promise (CO09)"));
   });
 });

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { bomcadApi } from "../api/client";
+import { emitNavHints } from "../lib/navHints";
 import { useAppState } from "../state/AppStateContext";
 
 interface OpenEscalationsChipProps {
@@ -61,17 +62,20 @@ export function OpenEscalationsChip({
       className={className ?? "btn btn-ghost btn-sm"}
       data-testid="open-escalations-chip"
       onClick={() => {
-        try {
-          sessionStorage.setItem("bomcad.sales.tab", "escalations");
-          if (defaultFilterDepartment) {
-            sessionStorage.setItem("bomcad.sales.escalationDept", defaultFilterDepartment);
-          } else {
+        if (!defaultFilterDepartment) {
+          try {
             sessionStorage.removeItem("bomcad.sales.escalationDept");
+          } catch {
+            // ignore storage access issues
           }
-        } catch {
-          // ignore storage access issues
         }
-        navigate("operations/sales");
+        emitNavHints({
+          "bomcad.sales.tab": "escalations",
+          ...(defaultFilterDepartment
+            ? { "bomcad.sales.escalationDept": defaultFilterDepartment }
+            : {}),
+        });
+        navigate("ops.sales");
       }}
       style={{
         display: "inline-flex",

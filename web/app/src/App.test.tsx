@@ -707,14 +707,24 @@ describe("Bomcad Unified Web App (Engineering · Operations · Books)", () => {
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
   });
 
-  it("opens AgentConnectModal from collapsed BottomDock Agents (MCP) trigger with Screenshot + MCP options and zero in-app chat box", () => {
+  it("keeps BottomDock calm by default, opens AgentConnectModal from Topbar user menu, and reveals developer bar only when toggled on", () => {
+    window.localStorage.removeItem("bomcad.show_developer_bar");
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline preview"));
     renderApp();
 
-    fireEvent.click(screen.getByTestId("dock-agents-btn"));
+    expect(screen.queryByTestId("dock-developers-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("dock-agents-btn")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("topbar-user-menu-btn"));
+    fireEvent.click(screen.getByTestId("toggle-show-developer-bar"));
+    expect(screen.getByTestId("dock-developers-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("dock-agents-btn")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("topbar-user-menu-agents"));
     expect(screen.getByText(/Screenshot \+ Inspector/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Claude Code/i).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toMatch(/Ask your agent/i);
+    window.localStorage.removeItem("bomcad.show_developer_bar");
   });
 
   it("enforces server-truth RBAC capabilities from /api/auth/me (hides Developers/Agents dock for non-admin roles)", async () => {
