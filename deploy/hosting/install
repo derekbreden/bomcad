@@ -1,0 +1,38 @@
+#!/bin/bash
+# Run on a dedicated Debian 13 machine. Prepare the two root-only files first.
+set -euo pipefail
+cd "$(dirname "$0")"
+[[ $EUID == 0 ]]
+for file in /etc/bomcad/{company,backup}.env; do
+    [[ -f $file && ! -L $file && $(stat -c '%u %a' "$file") == '0 600' ]] ||
+        { echo "Prepare $file, owned by root with mode 600." >&2; exit 1; }
+done
+domain=$(sed -n 's/^BOMCAD_DOMAIN=//p' /etc/bomcad/company.env)
+[[ "$domain" =~ ^[a-z0-9][a-z0-9.-]+\.[a-z]+$ ]]
+grep -Eq '^BOMCAD_HOSTED_OWNER=[^ ]+@[^ ]+$' /etc/bomcad/company.env
+grep -Eq '^RESTIC_REPOSITORY=s3:https://[^/]+/.+' /etc/bomcad/backup.env
+grep -Eq '^RESTIC_PASSWORD=.+$' /etc/bomcad/backup.env
+if [[ -e /etc/caddy/Caddyfile ]] && ! grep -qx '# Bomcad dedicated server' /etc/caddy/Caddyfile; then
+    echo "This host already has a Caddy configuration." >&2; exit 1
+fi
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y python3 ca-certificates nodejs restic caddy curl util-linux
+python3 -c 'import sys; assert sys.version_info >= (3,12)'
+if ! id -u bomcad >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir /var/lib/bomcad --shell /usr/sbin/nologin bomcad
+fi
+install -d -m 700 -o bomcad -g bomcad /var/lib/bomcad
+install -d -m 755 /opt/bomcad
+install -m 644 workspace.py package.py /opt/bomcad/
+install -m 700 bomcad-host /usr/local/sbin/
+install -m 644 bomcad.service bomcad-backup.{service,timer} /etc/systemd/system/
+{
+    echo '# Bomcad dedicated server'
+    sed -e 's/{$BOMCAD_DOMAIN:localhost}/'"$domain"'/' -e 's/bomcad:3480/127.0.0.1:3480/' ../Caddyfile
+} > /etc/caddy/Caddyfile
+caddy validate --config /etc/caddy/Caddyfile
+systemctl daemon-reload
+systemctl enable bomcad.service
+systemctl enable --now caddy.service bomcad-backup.timer
+systemctl reload caddy.service

@@ -1,0 +1,63 @@
+#!/bin/bash
+# Dedicated machine. Only the operator can invoke this command.
+set -euo pipefail
+umask 077
+cd /var/lib/bomcad
+exec 9>/run/bomcad-maintenance.lock
+flock -n 9 || { echo 'Maintenance is already running.' >&2; exit 1; }
+tool=/opt/bomcad
+run_private() {
+    systemd-run --quiet --pipe --wait --collect --service-type=exec \
+        --uid=bomcad --working-directory=/var/lib/bomcad --property=UMask=0077 \
+        --property=EnvironmentFile=/etc/bomcad/company.env \
+        --property=EnvironmentFile=/etc/bomcad/backup.env \
+        --setenv=HOME=/var/lib/bomcad "$@"
+}
+operate() {
+    run_private /usr/bin/python3 "$tool/workspace.py" "$@"
+}
+case "${1:-}" in
+    init)
+        run_private /usr/bin/restic init
+        exit ;;
+    snapshots)
+        run_private /usr/bin/restic snapshots --tag company --json
+        exit ;;
+    status|invite)
+        operate "$@"
+        exit ;;
+    backup) [[ $# == 1 ]] ;;
+    activate) [[ $# == 2 ]] ;;
+    recover) [[ $# == 3 && ! -e current ]] ;;
+    *) echo "Use init, activate VERSION, invite EMAIL, status, backup, snapshots or recover VERSION SNAPSHOT." >&2; exit 2 ;;
+esac
+
+# Download before interrupting the company. The active pointer only moves after verification.
+stage=
+finish() {
+    result=$?
+    trap - EXIT
+    if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
+    if [[ -e current ]]; then
+        systemctl start bomcad.service
+        if ! curl -fs --retry 30 --retry-delay 2 --retry-connrefused --max-time 5 http://127.0.0.1:3480/api/status >/dev/null; then
+            echo "Check the Bomcad service before returning the company to the team." >&2
+            exit 1
+        fi
+    fi
+    exit "$result"
+}
+if [[ $1 != backup ]]; then
+    stage=$(mktemp -d /var/lib/bomcad/.package-XXXXXXXX)
+    chown bomcad:bomcad "$stage"
+fi
+trap finish EXIT
+if [[ -n "$stage" ]]; then
+    run_private /usr/bin/python3 "$tool/package.py" "$2" "$stage/server"
+fi
+systemctl stop bomcad.service
+case "$1" in
+    backup) operate backup ;;
+    activate) operate activate "$2" "$stage/server" ;;
+    recover) operate recover "$2" "$stage/server" "$3" ;;
+esac

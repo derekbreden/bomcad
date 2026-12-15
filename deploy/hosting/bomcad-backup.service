@@ -1,0 +1,8 @@
+[Unit]
+Description=Encrypted offsite copy of the Bomcad company
+After=network-online.target
+ConditionPathExists=/var/lib/bomcad/current/data/.bomcad/auth.sqlite
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bomcad-host backup

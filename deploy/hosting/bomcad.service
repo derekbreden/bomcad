@@ -1,0 +1,24 @@
+[Unit]
+Description=Bomcad company
+After=network.target
+ConditionPathExists=/var/lib/bomcad/current/app/bomcad
+
+[Service]
+Type=simple
+User=bomcad
+Group=bomcad
+WorkingDirectory=/var/lib/bomcad
+EnvironmentFile=/etc/bomcad/company.env
+Environment=HOME=/var/lib/bomcad
+ExecStart=/usr/bin/python3 /opt/bomcad/workspace.py serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bomcad
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

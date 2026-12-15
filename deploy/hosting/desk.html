@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Bomcad · Conversations</title>
+<style>
+* {{ box-sizing: border-box }}
+body {{ margin: 0; background: #f4f6f7; color:#152b3a; font: 16px/1.5 system-ui,sans-serif }}
+main {{ max-width: 910px; padding: 54px 28px; margin: auto }}
+header, article {{ display: flex; gap: 16px; align-items: center; justify-content: space-between }}
+header {{ margin-bottom: 36px; color: #0c665c }}
+header strong {{ font-size: 17px }}
+header a {{ background:#005f56; color:white; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600 }}
+a {{ text-decoration: none; color: #005f56 }}
+a:hover {{ text-decoration: underline }}
+h1 {{ margin:0; font-size: clamp(28px,6vw,40px); letter-spacing: -.04em; line-height:1.15 }}
+h2 {{ font-size: 20px; margin: 32px 0 10px }}
+h3 {{ font-size: 17px; margin: 4px 0 }}
+p,small {{ color: #49606c; font-size: 14px; margin: 4px 0 }}
+article {{ background:white; border:1px solid #d9e2e5; border-radius: 12px; padding: 20px; margin-bottom: 10px; overflow-wrap: anywhere }}
+b {{ background: #fff0cb; color: #804610; border-radius: 24px; padding: 6px 12px; font-size: 13px; flex-shrink: 0 }}
+.green {{ background: #def5ec; color: #025e49 }}
+@media(max-width:600px) {{ main {{ padding:24px 16px }} article {{ align-items: start; flex-direction: column }} }}
+</style>
+<main>
+<header><strong>Bomcad &nbsp; / &nbsp; {banner}</strong><a href="{gmail}">Open mail ↗</a></header>
+<h1>Conversations</h1>
+<p>Updated {updated}</p>
+<h2>Requests</h2>
+{threads}
+<h2>Hosted companies</h2>
+{companies}
+</main>
+</html>

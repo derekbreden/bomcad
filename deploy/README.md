@@ -39,6 +39,12 @@ Download a backup of a company from **Download backup** at the bottom of the scr
 restore, Bomcad saves a copy of the company as it was. Every company and account lives in the
 `bomcad_data` Docker volume, so back that volume up with the rest of your server.
 
+Before a different release opens its databases, Bomcad copies the workspace into
+`.bomcad/.recovery/before-…`. The copy includes sign-ins, the vault key, company databases
+and attachments. Keep it private. Leave room for it on disk. If the copy fails, the new
+version stops before opening the company. For managed servers, see
+[hosting and recovery](hosting/README.md).
+
 To move to the newest Bomcad:
 
 ```sh
